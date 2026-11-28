@@ -254,6 +254,10 @@ export class HostRuntime {
       this.#adapter = this.injectedAdapter
       if (!this.#adapter || !this.credentials) throw new PluginError('invalid_argument', 'source and host credentials are required')
       await this.#adapter.open({ metadata: { get: key => this.#store.getMeta(`source:${key}`), set: (key, value) => this.#store.setMeta(`source:${key}`, value) } })
+      // A committed message reference is bound to the Host identity. The
+      // adapter is created before enrollment, so publish the resolved id once
+      // the runtime knows it.
+      if (this.#config.hostId) this.#adapter.hostId = this.#config.hostId
       const identity = await loadOrCreateHostIdentity({ credentials: this.credentials, store: this.#store, logger: this.#logger })
       // One Host-owned grant store and one command journal over the existing
       // state store. Every trust write shares the store's IMMEDIATE transaction.
