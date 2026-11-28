@@ -56,7 +56,7 @@ function selfStatusRequest({ grantId = 'grant-1', challenge = CHALLENGE, request
     host_id: HOST_ID,
     kind: 'REQUEST_KIND_SELF_STATUS',
     protocol_version: 1,
-    relay_version: 5,
+    relay_version: 6,
     expires_at_unix_ms: Date.now() + 5_000,
     body: proto.encode('whalerein.v1.SelfStatusRequest', { grant_id: grantId, challenge }),
     ...overrides,
@@ -74,7 +74,7 @@ function selfStatusReply({ requestId = 's1', grantId = 'grant-1', active = true 
       active,
     }),
     protocol_version: 1,
-    relay_version: 5,
+    relay_version: 6,
   })
 }
 
@@ -210,7 +210,7 @@ test('a self-status reply is one inline QoS 1 HostResult on the service reply to
     assert.equal(result.request_id, 's1')
     assert.equal(result.host_id, HOST_ID)
     assert.equal(result.status, 'succeeded')
-    assert.equal(result.relay_version, 5)
+    assert.equal(result.relay_version, 6)
     const status = proto.decode('whalerein.v1.SelfStatus', result.result_body)
     assert.equal(status.grant_id, 'grant-1')
     assert.deepEqual(Buffer.from(status.challenge), CHALLENGE)

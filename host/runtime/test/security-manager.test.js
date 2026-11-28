@@ -361,7 +361,7 @@ test('when request frame channel/MAC/AAD checks pass, results are sealed to that
     expires_at_unix_ms: 5000,
     channel_id: device.channelId,
     protocol_version: 1,
-    relay_version: 5,
+    relay_version: 6,
     connection_ref: device.connectionRef,
     grant_generation: device.grantGeneration,
     enrollment_generation: device.enrollmentGeneration,
@@ -439,7 +439,7 @@ test('when a record is replayed or uses a retired nonce, the channel rejects it 
     expires_at_unix_ms: 5000,
     channel_id: device.channelId,
     protocol_version: 1,
-    relay_version: 5,
+    relay_version: 6,
     connection_ref: device.connectionRef,
     grant_generation: device.grantGeneration,
     enrollment_generation: device.enrollmentGeneration,
@@ -480,7 +480,7 @@ test('a query admitted on a retired client key is rejected after rotation', asyn
     const request = {
       request_id: requestId, host_id: hostId, device_id: 'device-1', kind: 'REQUEST_KIND_QUERY',
       command_id: '', expires_at_unix_ms: 5000, channel_id: channel.channelId,
-      protocol_version: 1, relay_version: 5, connection_ref: channel.connectionRef,
+      protocol_version: 1, relay_version: 6, connection_ref: channel.connectionRef,
       grant_generation: channel.grantGeneration, enrollment_generation: channel.enrollmentGeneration,
     }
     const aad = requestAad({
@@ -761,7 +761,7 @@ test('a device receive advertisement keeps its own channel-scoped generation, in
         profile: 'TRANSPORT_PROFILE_COMPACT',
         budget: transportProfileBudget('compact'),
         connection_generation: 3,
-        relay_version: 5,
+        relay_version: 6,
       },
     })
     // HostReady's broker generation (7) is never compared with the device's
@@ -791,7 +791,7 @@ test('a reconnect installs a fresh advertisement and old channel data never refr
         profile: 'TRANSPORT_PROFILE_COMPACT',
         budget: transportProfileBudget('compact'),
         connection_generation: 11,
-        relay_version: 5,
+        relay_version: 6,
       },
     })
     const second = establishChannel({
@@ -800,7 +800,7 @@ test('a reconnect installs a fresh advertisement and old channel data never refr
         profile: 'TRANSPORT_PROFILE_ROOMY',
         budget: transportProfileBudget('roomy'),
         connection_generation: 12,
-        relay_version: 5,
+        relay_version: 6,
       },
     })
     assert.notEqual(first.ready.receive.connection_generation, second.ready.receive.connection_generation,
@@ -818,7 +818,7 @@ test('a reconnect installs a fresh advertisement and old channel data never refr
         profile: 'TRANSPORT_PROFILE_COMPACT',
         budget: transportProfileBudget('compact'),
         connection_generation: 11,
-        relay_version: 5,
+        relay_version: 6,
       },
     })
     assert.equal(security.getChannelReceive(stale.channelId).connection_generation, 11)
@@ -861,11 +861,11 @@ test('an absent channel receive advertisement adds no cap and a malformed one fa
       return () => security.handleChannelHandshake({ connection_ref: '0123456789abcdef:test', channel_id: channelId, device_id: 'device-1', protocol_version: 1, body: noise.writeMessage(hello) })
     }
     // A per-leg generation is accepted without any cross-leg comparison.
-    assert.ok(attempt({ profile: 'TRANSPORT_PROFILE_DEFAULT', budget: transportProfileBudget('default'), connection_generation: 2, relay_version: 5 })() instanceof Uint8Array)
+    assert.ok(attempt({ profile: 'TRANSPORT_PROFILE_DEFAULT', budget: transportProfileBudget('default'), connection_generation: 2, relay_version: 6 })() instanceof Uint8Array)
     // Malformed, contradictory, missing and unknown-profile advertisements
     // fail explicitly before the channel becomes usable.
     assert.throws(attempt({ profile: 'TRANSPORT_PROFILE_DEFAULT', connection_generation: 1 }), (error) => error.code === 'invalid_argument')
-    assert.throws(attempt({ profile: 'TRANSPORT_PROFILE_DEFAULT', budget: { ...transportProfileBudget('default'), envelope_bytes: 1 }, connection_generation: 1, relay_version: 5 }), (error) => error.code === 'invalid_argument')
+    assert.throws(attempt({ profile: 'TRANSPORT_PROFILE_DEFAULT', budget: { ...transportProfileBudget('default'), envelope_bytes: 1 }, connection_generation: 1, relay_version: 6 }), (error) => error.code === 'invalid_argument')
     assert.throws(attempt({ profile: 'TRANSPORT_PROFILE_DEFAULT', budget: transportProfileBudget('default'), connection_generation: 0 }), (error) => error.code === 'invalid_argument')
     assert.throws(() => attempt({ profile: 'TRANSPORT_PROFILE_FUTURE', budget: transportProfileBudget('default'), connection_generation: 1 }), (error) => error.code === 'protocol_version_incompatible')
     assert.equal(security.listChannels().length, 1, 'only the advertisement-free channel was installed')

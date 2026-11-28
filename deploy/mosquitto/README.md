@@ -69,7 +69,7 @@ External traffic is safe when:
 `/readyz` on Access reports these conditions. A broker that never receives a
 policy confirmation does not authorize external clients. `/readyz` does not
 report a Host's or client's relay epoch; use the Host/client diagnostics and the
-[cutover gate](../README.md#coordinated-relay-cutover-epoch-5).
+[cutover gate](../README.md#coordinated-relay-cutover-epoch-6).
 
 ## Operations
 
@@ -83,8 +83,9 @@ report a Host's or client's relay epoch; use the Host/client diagnostics and the
 - Revocation is complete only after PostgreSQL commit, a broker acknowledgement
   and the connection closure. `$CONTROL/whalerein/v1` returns the applied
   generation and the number of matched connections.
-- Schema rollback: the broker itself keeps its schema, but relay epoch 5
-  adds Access migrations for query-scoped temporary ciphertext. The
+- Schema rollback: the broker itself keeps its schema, but relay epoch 6
+  adds Access migrations for the deployment-fixed object backend and query-scoped
+  temporary ciphertext. The
   older Access binary rejects the newer ledger, so rollback is a whole-release
   restore, not a broker-only restart against the migrated database.
 
@@ -133,7 +134,7 @@ sibling reconnect does not clear another receiver's limits. Access publishes
 `notice` only from a durably committed status change, and a notice is not an
 execution acknowledgement.
 
-No `.../live` Host topic exists in epoch 5. There is no fragment or
+No `.../live` Host topic exists in epoch 6. There is no fragment or
 transfer-receipt topic. A PUBLISH larger than
 `max_packet_size` is a broker/protocol error; Access must select inline or a
 reference before publishing, never truncate.

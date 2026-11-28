@@ -16,6 +16,7 @@ import (
 
 func externalConfig(keys ...config.ExternalVerificationKey) config.Config {
 	cfg := config.Default()
+	cfg.Storage.Backend = config.StorageBackendAccessHTTP
 	cfg.Mode = "external"
 	cfg.External = config.ExternalConfig{
 		ServiceIdentity:  "https://access.fixture.test",

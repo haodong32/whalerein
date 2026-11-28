@@ -123,7 +123,8 @@
             "RelayEpoch": {
               "values": {
                 "RELAY_EPOCH_UNSPECIFIED": 0,
-                "RELAY_EPOCH_V5": 5
+                "RELAY_EPOCH_V5": 5,
+                "RELAY_EPOCH_V6": 6
               },
               "reserved": [
                 [
@@ -306,6 +307,68 @@
                 "connection_ref": {
                   "type": "string",
                   "id": 15
+                },
+                "part_intents": {
+                  "rule": "repeated",
+                  "type": "RelayObjectPartIntent",
+                  "id": 16
+                }
+              }
+            },
+            "RelayObjectPartIntent": {
+              "fields": {
+                "part_number": {
+                  "type": "uint32",
+                  "id": 1
+                },
+                "part_bytes": {
+                  "type": "uint64",
+                  "id": 2
+                },
+                "md5": {
+                  "type": "bytes",
+                  "id": 3
+                }
+              }
+            },
+            "RelayObjectPartGrant": {
+              "fields": {
+                "part_number": {
+                  "type": "uint32",
+                  "id": 1
+                },
+                "part_bytes": {
+                  "type": "uint64",
+                  "id": 2
+                },
+                "md5": {
+                  "type": "bytes",
+                  "id": 3
+                },
+                "url": {
+                  "type": "string",
+                  "id": 4
+                },
+                "headers": {
+                  "rule": "repeated",
+                  "type": "RelayObjectHeader",
+                  "id": 5
+                },
+                "expires_at_unix_ms": {
+                  "type": "int64",
+                  "id": 6
+                }
+              }
+            },
+            "RelayObjectHeader": {
+              "fields": {
+                "name": {
+                  "type": "string",
+                  "id": 1
+                },
+                "value": {
+                  "type": "string",
+                  "id": 2
                 }
               }
             },
@@ -334,6 +397,35 @@
                 "upload_timeout_ms": {
                   "type": "uint32",
                   "id": 6
+                },
+                "upload_parts": {
+                  "rule": "repeated",
+                  "type": "RelayObjectPartGrant",
+                  "id": 7
+                },
+                "upload_id": {
+                  "type": "string",
+                  "id": 8
+                },
+                "part_expires_at_unix_ms": {
+                  "type": "int64",
+                  "id": 9
+                }
+              }
+            },
+            "RelayObjectPartResult": {
+              "fields": {
+                "part_number": {
+                  "type": "uint32",
+                  "id": 1
+                },
+                "etag": {
+                  "type": "string",
+                  "id": 2
+                },
+                "part_bytes": {
+                  "type": "uint64",
+                  "id": 3
                 }
               }
             },
@@ -358,6 +450,40 @@
                 "signature": {
                   "type": "bytes",
                   "id": 5
+                },
+                "completed_parts": {
+                  "rule": "repeated",
+                  "type": "RelayObjectPartResult",
+                  "id": 6
+                }
+              }
+            },
+            "RelayObjectDownloadPlan": {
+              "fields": {
+                "url": {
+                  "type": "string",
+                  "id": 1
+                },
+                "headers": {
+                  "rule": "repeated",
+                  "type": "RelayObjectHeader",
+                  "id": 2
+                },
+                "expires_at_unix_ms": {
+                  "type": "int64",
+                  "id": 3
+                },
+                "ciphertext_bytes": {
+                  "type": "uint64",
+                  "id": 4
+                },
+                "sha256": {
+                  "type": "bytes",
+                  "id": 5
+                },
+                "owner_node_id": {
+                  "type": "string",
+                  "id": 6
                 }
               }
             },

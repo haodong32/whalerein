@@ -246,12 +246,17 @@ type CleanupConfig struct {
 	PairingTokenRetention Duration `yaml:"pairing_token_retention"`
 }
 
-// StorageConfig bounds one node's temporary ciphertext quota directory.
+// StorageConfig selects the one object transport used by this deployment.
 //
-// The store is disabled unless an operator enables it and supplies an absolute
-// writable root. Byte limits are ordered object <= host <= node and a minimum
-// filesystem reserve is checked against actual free space before admission.
+// Storage.Backend is required and fixed for the deployment: either
+// "access-http" (Access streams ciphertext through its authorized HTTP route
+// and uses a node-local quota directory) or "s3" (Access issues signed part
+// uploads and download plans while SQLite remains authoritative). S3 settings
+// are only read in s3 mode. Byte limits are ordered object <= host <= node and
+// a minimum filesystem reserve is checked against actual free space before
+// admission in access-http mode.
 type StorageConfig struct {
+	Backend               string   `yaml:"backend"`
 	Enabled               bool     `yaml:"enabled"`
 	RootDir               string   `yaml:"root_dir"`
 	NodeID                string   `yaml:"node_id"`
@@ -267,6 +272,21 @@ type StorageConfig struct {
 	CleanupBatch          int      `yaml:"cleanup_batch"`
 	UploadTimeout         Duration `yaml:"upload_timeout"`
 	ReadTimeout           Duration `yaml:"read_timeout"`
+	S3                    S3Config `yaml:"s3"`
+}
+
+// S3Config holds the S3-compatible object provider settings. Credentials are
+// secrets and are never included in Redacted.
+type S3Config struct {
+	Bucket          string   `yaml:"bucket"`
+	Region          string   `yaml:"region"`
+	Endpoint        string   `yaml:"endpoint"`
+	ForcePathStyle  bool     `yaml:"force_path_style"`
+	Prefix          string   `yaml:"prefix"`
+	PresignTTL      Duration `yaml:"presign_ttl"`
+	AccessKeyID     string   `yaml:"access_key_id"`
+	SecretAccessKey string   `yaml:"secret_access_key"`
+	SessionToken    string   `yaml:"session_token"`
 }
 
 // ProtocolConfig pins the supported wire protocol version.
@@ -288,6 +308,16 @@ const (
 	MinSupportedProtocolVersion = 1
 	MaxSupportedProtocolVersion = 1
 )
+
+// Storage backends. One deployment uses exactly one backend for every object;
+// there is no client selector and no runtime fallback.
+const (
+	StorageBackendAccessHTTP = "access-http"
+	StorageBackendS3         = "s3"
+)
+
+// MaxS3PresignTTL bounds how long an issued part or read URL can stay valid.
+const MaxS3PresignTTL = 7 * 24 * time.Hour
 
 // tlsBrokerSchemes are the broker URL schemes that require TLS verification.
 func tlsBrokerScheme(scheme string) bool {
@@ -369,6 +399,8 @@ func Default() Config {
 			PairingTokenRetention: Duration(24 * time.Hour),
 		},
 		Storage: StorageConfig{
+			// Backend is intentionally unset: an operator must choose exactly
+			// one transport and an omitted value fails validation.
 			RootDir:               "/var/lib/whalerein/payloads",
 			NodeID:                "access",
 			MaxObjectBytes:        16 << 20,
@@ -382,6 +414,10 @@ func Default() Config {
 			CleanupBatch:          100,
 			UploadTimeout:         Duration(2 * time.Minute),
 			ReadTimeout:           Duration(60 * time.Second),
+			S3: S3Config{
+				Prefix:     "whalerein-relay",
+				PresignTTL: Duration(10 * time.Minute),
+			},
 		},
 		Transport: TransportConfig{Profile: whalereinv1.DefaultTransportProfile},
 		Protocol:  ProtocolConfig{Version: 1},
@@ -718,9 +754,25 @@ func (c Config) Validate() error {
 	return nil
 }
 
-// validateStorage checks the temporary ciphertext quota settings and proves
-// the root directory is writable before any listener opens.
+// validateStorage selects exactly one deployment-fixed object backend and
+// checks only the settings that backend reads.
 func (c Config) validateStorage() []string {
+	switch c.Storage.Backend {
+	case StorageBackendAccessHTTP:
+		return c.validateHTTPStorage()
+	case StorageBackendS3:
+		return c.validateS3Storage()
+	case "":
+		return []string{`storage.backend is required and must be "access-http" or "s3"`}
+	default:
+		return []string{`storage.backend must be exactly "access-http" or "s3"`}
+	}
+}
+
+// validateHTTPStorage checks the temporary ciphertext quota settings and proves
+// the root directory is writable before any listener opens. S3 settings are not
+// read in this mode.
+func (c Config) validateHTTPStorage() []string {
 	if !c.Storage.Enabled {
 		return nil
 	}
@@ -758,6 +810,44 @@ func (c Config) validateStorage() []string {
 		}
 	}
 	return problems
+}
+
+// validateS3Storage checks the provider settings used by the s3 backend. It
+// deliberately does not require root_dir and never touches the filesystem, so
+// an s3 deployment needs no payload volume.
+func (c Config) validateS3Storage() []string {
+	var problems []string
+	add := func(condition bool, message string) {
+		if condition {
+			problems = append(problems, message)
+		}
+	}
+	s3 := c.Storage.S3
+	add(strings.TrimSpace(s3.Bucket) == "", "storage.s3.bucket is required")
+	add(strings.TrimSpace(s3.Region) == "", "storage.s3.region is required")
+	add(strings.TrimSpace(s3.AccessKeyID) == "", "storage.s3.access_key_id is required")
+	add(strings.TrimSpace(s3.SecretAccessKey) == "", "storage.s3.secret_access_key is required")
+	add(!safeObjectPrefix(s3.Prefix),
+		`storage.s3.prefix must be printable, must not start with "/" and must not contain ".."`)
+	add(s3.PresignTTL <= 0, "storage.s3.presign_ttl must be positive")
+	add(s3.PresignTTL.D() > MaxS3PresignTTL, "storage.s3.presign_ttl must not exceed 7 days")
+	add(c.Storage.UploadTimeout <= 0, "storage.upload_timeout must be positive")
+	add(c.Storage.ReadTimeout <= 0, "storage.read_timeout must be positive")
+	return problems
+}
+
+// safeObjectPrefix reports whether a configured S3 prefix is a safe,
+// printable object-key prefix. An empty prefix addresses the bucket root.
+func safeObjectPrefix(prefix string) bool {
+	if strings.HasPrefix(prefix, "/") || strings.Contains(prefix, "..") {
+		return false
+	}
+	for _, char := range prefix {
+		if char < 0x20 || char > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 // ensureStorageRoot creates the quota directory and proves it is writable with
@@ -849,6 +939,7 @@ func (c Config) Redacted() map[string]any {
 		"client_reference_enabled":       strings.TrimSpace(c.HTTP.ClientReference.Key) != "",
 		"client_reference_window":        c.HTTP.ClientReference.Window,
 		"storage_enabled":                c.Storage.Enabled,
+		"storage_backend":                c.Storage.Backend,
 		"storage_root_configured":        c.Storage.RootDir != "",
 		"storage_node_id":                c.Storage.NodeID,
 		"storage_max_object_bytes":       c.Storage.MaxObjectBytes,
@@ -858,5 +949,10 @@ func (c Config) Redacted() map[string]any {
 		"storage_max_active_uploads":     c.Storage.MaxActiveUploads,
 		"storage_free_space_reserve":     c.Storage.FreeSpaceReserveBytes,
 		"storage_retention":              c.Storage.Retention.D().String(),
+		"storage_s3_bucket":              c.Storage.S3.Bucket,
+		"storage_s3_region":              c.Storage.S3.Region,
+		"storage_s3_endpoint":            c.Storage.S3.Endpoint,
+		"storage_s3_prefix":              c.Storage.S3.Prefix,
+		"storage_s3_presign_ttl":         c.Storage.S3.PresignTTL.D().String(),
 	}
 }

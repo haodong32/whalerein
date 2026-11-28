@@ -13,9 +13,8 @@ use tokio::time::Instant;
 use prost::Message;
 use whalerein_proto::{
     CommandAccepted, CommandResult, ErrorCode, GetCommandResult, HostRequest, PayloadPurpose,
-    PayloadReference, RelayObjectFinishRequest, RelayObjectReserveRequest, RequestKind,
-    RequestPayload, RequestReceipt, RequestState, RequestStateNotice, RequestTransportMetadata,
-    ResponsePayload,
+    PayloadReference, RelayObjectReserveRequest, RequestKind, RequestPayload, RequestReceipt,
+    RequestState, RequestStateNotice, RequestTransportMetadata, ResponsePayload,
 };
 
 use crate::access::{
@@ -1113,7 +1112,7 @@ impl CommandService {
         digest: &[u8],
     ) -> CoreResult<PayloadReference> {
         let reserve = RelayObjectReserveRequest {
-            relay_version: crate::access::transport::RELAY_EPOCH_V5,
+            relay_version: crate::access::transport::RELAY_EPOCH_V6,
             host_id: request.host_id.clone(),
             device_id: request.device_id.clone(),
             session_id: self
@@ -1133,42 +1132,18 @@ impl CommandService {
             // Only Host result objects refer to an existing query waiter.
             ..Default::default()
         };
-        let reservation = self.access.reserve_relay_object(&reserve).await?;
-        if let Err(error) = self.access.upload_relay_object(&reservation, body).await {
-            let _ = self
-                .access
-                .delete_relay_object(&reservation.object_id)
-                .await;
-            return Err(error.into());
-        }
-        let finish = RelayObjectFinishRequest {
-            relay_version: crate::access::transport::RELAY_EPOCH_V5,
-            ciphertext_bytes: body.len() as u64,
-            sha256: digest.to_vec(),
-            signed_at_unix_ms: 0,
-            signature: Vec::new(),
-        };
-        match self
-            .access
-            .finish_relay_object(&reservation.object_id, &finish)
-            .await
-        {
-            Ok(object) => Ok(PayloadReference {
-                object_id: object.object_id,
-                owner_node_id: object.owner_node_id,
-                ciphertext_bytes: object.ciphertext_bytes,
-                sha256: object.sha256,
-                expires_at_unix_ms: object.expires_at_unix_ms,
-                purpose: object.purpose,
-            }),
-            Err(error) => {
-                let _ = self
-                    .access
-                    .delete_relay_object(&reservation.object_id)
-                    .await;
-                Err(error.into())
-            }
-        }
+        // Reserve, upload and finish stay one operation inside the Access
+        // client: backend selection, part numbers and ETags never reach this
+        // business-facing layer.
+        let object = self.access.publish_relay_object(&reserve, body).await?;
+        Ok(PayloadReference {
+            object_id: object.object_id,
+            owner_node_id: object.owner_node_id,
+            ciphertext_bytes: object.ciphertext_bytes,
+            sha256: object.sha256,
+            expires_at_unix_ms: object.expires_at_unix_ms,
+            purpose: object.purpose,
+        })
     }
 
     /// Resolve a stored status copy to its complete verified result body so the
@@ -1493,7 +1468,7 @@ fn build_request(
         command_id: command_id.to_owned(),
         payload_digest,
         expires_at_unix_ms,
-        relay_version: crate::access::transport::RELAY_EPOCH_V5,
+        relay_version: crate::access::transport::RELAY_EPOCH_V6,
         trace_id: random_id(16),
         protocol_version: PROTOCOL_VERSION,
         channel_id: channel_id.to_owned(),
@@ -3378,7 +3353,8 @@ mod relay_command_tests {
     use crate::api::test_support::{MockResponse, MockServer};
     use std::sync::{Arc, Mutex};
     use whalerein_proto::{
-        RelayObject, RelayObjectReservation, RequestKind, RequestReceipt, RequestState,
+        RelayObject, RelayObjectFinishRequest, RelayObjectReservation, RequestKind, RequestReceipt,
+        RequestState,
     };
 
     fn service(server: &MockServer, cache: Arc<Cache>) -> CommandService {
@@ -3418,17 +3394,36 @@ mod relay_command_tests {
                 .unwrap()
                 .push(format!("{} {}", mock.method, mock.path));
             match (mock.method.as_str(), mock.path.as_str()) {
-                ("POST", "/v1/relay/objects") => MockResponse::json(
-                    200,
-                    &RelayObjectReservation {
-                        object_id: object_id.clone(),
-                        owner_node_id: "node-1".into(),
-                        upload_path: format!("/v1/relay/objects/{object_id}"),
-                        max_bytes: 1024 * 1024,
-                        expires_at_unix_ms: 9,
-                        upload_timeout_ms: 5_000,
-                    },
-                ),
+                ("POST", "/v1/relay/objects") => {
+                    let reserve: whalerein_proto::RelayObjectReserveRequest =
+                        serde_json::from_slice(&mock.body).unwrap();
+                    if !reserve.part_intents.is_empty() {
+                        // An `access-http` deployment rejects part
+                        // declarations, so the client negotiates once without
+                        // them before uploading through the Access path.
+                        return MockResponse::json(
+                            409,
+                            &whalerein_proto::ErrorResponse {
+                                code: ErrorCode::Conflict as i32,
+                                message: "parts are not supported by this deployment".into(),
+                                reason: "contract_mismatch".into(),
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    MockResponse::json(
+                        200,
+                        &RelayObjectReservation {
+                            object_id: object_id.clone(),
+                            owner_node_id: "node-1".into(),
+                            upload_path: format!("/v1/relay/objects/{object_id}"),
+                            max_bytes: 1024 * 1024,
+                            expires_at_unix_ms: 9,
+                            upload_timeout_ms: 5_000,
+                            ..Default::default()
+                        },
+                    )
+                }
                 ("PUT", _) => MockResponse::empty(204),
                 ("POST", path) if path.ends_with("/finish") => {
                     let finish: RelayObjectFinishRequest =
@@ -3519,6 +3514,10 @@ mod relay_command_tests {
                 assert_eq!(
                     order.lock().unwrap().as_slice(),
                     [
+                        // The first reservation probes with part intents; the
+                        // HTTP deployment rejects them and the client retries
+                        // the same reservation without parts.
+                        "POST /v1/relay/objects".to_owned(),
                         "POST /v1/relay/objects".to_owned(),
                         format!("PUT /v1/relay/objects/{}", "f".repeat(32)),
                         format!("POST /v1/relay/objects/{}/finish", "f".repeat(32)),
@@ -3729,7 +3728,7 @@ mod relay_command_tests {
             command_id: "c-1".into(),
             updated_at_unix_ms: updated,
             result_reference: None,
-            relay_version: crate::access::transport::RELAY_EPOCH_V5,
+            relay_version: crate::access::transport::RELAY_EPOCH_V6,
         }
     }
 

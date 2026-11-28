@@ -1,6 +1,6 @@
 //! Complete-message relay transport.
 //!
-//! One coordinated relay epoch (`relay_version = 5`) carries a complete
+//! One coordinated relay epoch (`relay_version = 6`) carries a complete
 //! application message as exactly one MQTT PUBLISH. Each hop selects the
 //! representation for its own outgoing packet:
 //!
@@ -27,7 +27,7 @@ use whalerein_proto::{
 };
 
 /// The only accepted MQTT relay epoch.
-pub const RELAY_EPOCH_V5: u32 = 5;
+pub const RELAY_EPOCH_V6: u32 = 6;
 
 /// Default logical envelope retained for callers that only need the baseline.
 pub const MESSAGE_BYTES: usize = 16 * 1024 * 1024;
@@ -252,7 +252,7 @@ impl TransportBudget {
             profile: self.profile.wire() as i32,
             budget: Some(self.wire_budget()),
             connection_generation: generation,
-            relay_version: RELAY_EPOCH_V5,
+            relay_version: RELAY_EPOCH_V6,
         })
     }
 
@@ -279,9 +279,8 @@ impl TransportBudget {
         if advertisement.connection_generation == 0 {
             return Err("receive advertisement generation missing".into());
         }
-        if advertisement.relay_version != RELAY_EPOCH_V5 {
-            return Err("receive advertisement relay epoch is not supported".into());
-        }
+        require_relay_epoch(advertisement.relay_version)
+            .map_err(|_| "receive advertisement relay epoch is not supported".to_string())?;
         let profile = match whalerein_proto::TransportProfile::try_from(advertisement.profile) {
             Ok(whalerein_proto::TransportProfile::Default) => TransportProfile::Default,
             Ok(whalerein_proto::TransportProfile::Compact) => TransportProfile::Compact,
@@ -317,7 +316,7 @@ pub fn resolve_transport_settings(settings: &TransportSettings) -> Result<Transp
     TransportBudget::resolve(settings)
 }
 
-/// A peer that does not advertise epoch 5 is rejected explicitly. There is no
+/// A peer that does not advertise epoch 6 is rejected explicitly. There is no
 /// unframed v2 acceptance, no fragment fallback and no mixed-epoch route.
 pub fn protocol_incompatible(detail: &'static str) -> AccessError {
     AccessError {
@@ -349,13 +348,13 @@ fn payload_too_large(detail: &'static str) -> AccessError {
     }
 }
 
-/// Reject a relay envelope whose epoch is not the coordinated epoch 5.
+/// Reject a relay envelope whose epoch is not the coordinated epoch 6.
 pub fn require_relay_epoch(version: u32) -> Result<(), AccessError> {
-    if version == RELAY_EPOCH_V5 {
+    if version == RELAY_EPOCH_V6 {
         Ok(())
     } else {
         Err(protocol_incompatible(
-            "unsupported MQTT relay epoch; upgrade the peer to relay epoch 5",
+            "unsupported MQTT relay epoch; upgrade the peer to relay epoch 6",
         ))
     }
 }
@@ -414,7 +413,7 @@ pub fn validate_request_representation(request: &HostRequest) -> Result<(), Acce
     Ok(())
 }
 
-/// Validate the per-hop representation rule for an epoch-5 query reply.
+/// Validate the per-hop representation rule for an epoch-6 query reply.
 ///
 /// A reply carries the original request identity, the coordinated epoch and
 /// exactly one complete body representation. A bodyless reply is a legitimate
@@ -638,7 +637,7 @@ mod tests {
             host_id: "h".into(),
             device_id: "d".into(),
             kind: kind as i32,
-            relay_version: RELAY_EPOCH_V5,
+            relay_version: RELAY_EPOCH_V6,
             ..Default::default()
         }
     }
@@ -686,13 +685,13 @@ mod tests {
     }
 
     #[test]
-    fn only_epoch_four_is_accepted() {
-        // Epoch 3 is reserved: it is never accepted and has no dual path.
-        for version in [0u32, 2, RELAY_EPOCH_V5 - 1] {
+    fn only_the_coordinated_epoch_is_accepted() {
+        // Epoch 5 is retired: it is never accepted and has no dual path.
+        for version in [0u32, 2, RELAY_EPOCH_V6 - 1] {
             let error = require_relay_epoch(version).unwrap_err();
             assert_eq!(error.code, Some(ErrorCode::ProtocolVersionIncompatible));
         }
-        assert!(require_relay_epoch(RELAY_EPOCH_V5).is_ok());
+        assert!(require_relay_epoch(RELAY_EPOCH_V6).is_ok());
 
         let mut request = request(RequestKind::Command);
         request.body = b"abc".to_vec();
@@ -712,7 +711,7 @@ mod tests {
             channel_id: "c".into(),
             nonce: vec![1; 12],
             ciphertext: vec![2; 4],
-            relay_version: RELAY_EPOCH_V5,
+            relay_version: RELAY_EPOCH_V6,
             ..Default::default()
         };
         assert!(validate_event_representation(&inline).is_ok());
@@ -725,7 +724,7 @@ mod tests {
         assert!(validate_event_representation(&inline_only).is_ok());
         let mut neither = EventEnvelope {
             nonce: vec![1; 12],
-            relay_version: RELAY_EPOCH_V5,
+            relay_version: RELAY_EPOCH_V6,
             ..Default::default()
         };
         assert!(validate_event_representation(&neither).is_err());
@@ -747,7 +746,7 @@ mod tests {
         let mut live = EventEnvelope {
             nonce: vec![1; 12],
             ciphertext: vec![2; 4],
-            relay_version: RELAY_EPOCH_V5,
+            relay_version: RELAY_EPOCH_V6,
             ..Default::default()
         };
         assert!(validate_live_event_representation(&live).is_ok());

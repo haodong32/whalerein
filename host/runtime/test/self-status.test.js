@@ -139,7 +139,7 @@ function frame({ grantId, challenge = CHALLENGE, requestId, expiresAt, overrides
     host_id: HOST_ID,
     kind: 'REQUEST_KIND_SELF_STATUS',
     protocol_version: 1,
-    relay_version: 5,
+    relay_version: 6,
     expires_at_unix_ms: expiresAt ?? T0 + 5_000,
     body: proto.encode('whalerein.v1.SelfStatusRequest', { grant_id: grantId, challenge }),
     ...overrides,
@@ -172,7 +172,7 @@ test('an active grant answers succeeded/active and echoes the exact claim', asyn
     assert.equal(result.host_id, HOST_ID)
     assert.equal(result.status, 'succeeded')
     assert.equal(result.protocol_version, 1)
-    assert.equal(result.relay_version, 5)
+    assert.equal(result.relay_version, 6)
     assert.equal(ctx.access.results.length, 0, 'the reply never uses the ordinary result lane')
     const status = decodeStatus(result)
     assert.equal(status.grant_id, grant.grantId)
@@ -243,7 +243,7 @@ test('a wrong host, wrong kind, bad protocol, bad body or bad claim gets no repl
       ['wrong host', frame({ grantId: grant.grantId, overrides: { host_id: 'host-2' } })],
       ['wrong kind', frame({ grantId: grant.grantId, overrides: { kind: 'REQUEST_KIND_QUERY' } })],
       ['wrong protocol', frame({ grantId: grant.grantId, overrides: { protocol_version: 99 } })],
-      ['wrong relay epoch', frame({ grantId: grant.grantId, overrides: { relay_version: 4 } })],
+      ['wrong relay epoch', frame({ grantId: grant.grantId, overrides: { relay_version: 5 } })],
       ['missing request id', frame({ grantId: grant.grantId, overrides: { request_id: '' } })],
       ['malformed body', frame({ grantId: grant.grantId, overrides: { body: Buffer.from('not a SelfStatusRequest') } })],
       ['empty body', frame({ grantId: grant.grantId, overrides: { body: new Uint8Array(0) } })],

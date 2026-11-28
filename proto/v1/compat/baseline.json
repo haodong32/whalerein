@@ -628,6 +628,10 @@
       {
         "name": "RELAY_EPOCH_V5",
         "number": 5
+      },
+      {
+        "name": "RELAY_EPOCH_V6",
+        "number": 6
       }
     ],
     "RequestKind": [
@@ -1737,6 +1741,15 @@
           "type_name": "whalerein.v1.TextContent"
         },
         {
+          "json_name": "toolActivity",
+          "name": "tool_activity",
+          "number": 8,
+          "oneof": "content",
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.ToolActivity"
+        },
+        {
           "json_name": "notice",
           "name": "notice",
           "number": 5,
@@ -1762,15 +1775,6 @@
           "repeated": false,
           "type": "TYPE_MESSAGE",
           "type_name": "whalerein.v1.ReasoningContent"
-        },
-        {
-          "json_name": "toolActivity",
-          "name": "tool_activity",
-          "number": 8,
-          "oneof": "content",
-          "repeated": false,
-          "type": "TYPE_MESSAGE",
-          "type_name": "whalerein.v1.ToolActivity"
         }
       ]
     },
@@ -5537,6 +5541,53 @@
         }
       ]
     },
+    "RelayObjectDownloadPlan": {
+      "fields": [
+        {
+          "json_name": "url",
+          "name": "url",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "headers",
+          "name": "headers",
+          "number": 2,
+          "repeated": true,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.RelayObjectHeader"
+        },
+        {
+          "json_name": "expiresAtUnixMs",
+          "name": "expires_at_unix_ms",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_INT64"
+        },
+        {
+          "json_name": "ciphertextBytes",
+          "name": "ciphertext_bytes",
+          "number": 4,
+          "repeated": false,
+          "type": "TYPE_UINT64"
+        },
+        {
+          "json_name": "sha256",
+          "name": "sha256",
+          "number": 5,
+          "repeated": false,
+          "type": "TYPE_BYTES"
+        },
+        {
+          "json_name": "ownerNodeId",
+          "name": "owner_node_id",
+          "number": 6,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        }
+      ]
+    },
     "RelayObjectFinishRequest": {
       "fields": [
         {
@@ -5573,6 +5624,129 @@
           "number": 5,
           "repeated": false,
           "type": "TYPE_BYTES"
+        },
+        {
+          "json_name": "completedParts",
+          "name": "completed_parts",
+          "number": 6,
+          "repeated": true,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.RelayObjectPartResult"
+        }
+      ]
+    },
+    "RelayObjectHeader": {
+      "fields": [
+        {
+          "json_name": "name",
+          "name": "name",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "value",
+          "name": "value",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        }
+      ]
+    },
+    "RelayObjectPartGrant": {
+      "fields": [
+        {
+          "json_name": "partNumber",
+          "name": "part_number",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "partBytes",
+          "name": "part_bytes",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_UINT64"
+        },
+        {
+          "json_name": "md5",
+          "name": "md5",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_BYTES"
+        },
+        {
+          "json_name": "url",
+          "name": "url",
+          "number": 4,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "headers",
+          "name": "headers",
+          "number": 5,
+          "repeated": true,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.RelayObjectHeader"
+        },
+        {
+          "json_name": "expiresAtUnixMs",
+          "name": "expires_at_unix_ms",
+          "number": 6,
+          "repeated": false,
+          "type": "TYPE_INT64"
+        }
+      ]
+    },
+    "RelayObjectPartIntent": {
+      "fields": [
+        {
+          "json_name": "partNumber",
+          "name": "part_number",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "partBytes",
+          "name": "part_bytes",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_UINT64"
+        },
+        {
+          "json_name": "md5",
+          "name": "md5",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_BYTES"
+        }
+      ]
+    },
+    "RelayObjectPartResult": {
+      "fields": [
+        {
+          "json_name": "partNumber",
+          "name": "part_number",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "etag",
+          "name": "etag",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "partBytes",
+          "name": "part_bytes",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_UINT64"
         }
       ]
     },
@@ -5619,6 +5793,28 @@
           "number": 6,
           "repeated": false,
           "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "uploadParts",
+          "name": "upload_parts",
+          "number": 7,
+          "repeated": true,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.RelayObjectPartGrant"
+        },
+        {
+          "json_name": "uploadId",
+          "name": "upload_id",
+          "number": 8,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "partExpiresAtUnixMs",
+          "name": "part_expires_at_unix_ms",
+          "number": 9,
+          "repeated": false,
+          "type": "TYPE_INT64"
         }
       ]
     },
@@ -5729,6 +5925,14 @@
           "number": 15,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "partIntents",
+          "name": "part_intents",
+          "number": 16,
+          "repeated": true,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.RelayObjectPartIntent"
         }
       ]
     },
@@ -5933,6 +6137,24 @@
           "type_name": "whalerein.v1.CreateSession"
         },
         {
+          "json_name": "readPendingQueue",
+          "name": "read_pending_queue",
+          "number": 280,
+          "oneof": "payload",
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.ReadPendingQueue"
+        },
+        {
+          "json_name": "updatePendingQueue",
+          "name": "update_pending_queue",
+          "number": 281,
+          "oneof": "payload",
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.UpdatePendingQueue"
+        },
+        {
           "json_name": "listQuestions",
           "name": "list_questions",
           "number": 260,
@@ -5967,24 +6189,6 @@
           "repeated": false,
           "type": "TYPE_MESSAGE",
           "type_name": "whalerein.v1.CancelQuestionAnswer"
-        },
-        {
-          "json_name": "readPendingQueue",
-          "name": "read_pending_queue",
-          "number": 280,
-          "oneof": "payload",
-          "repeated": false,
-          "type": "TYPE_MESSAGE",
-          "type_name": "whalerein.v1.ReadPendingQueue"
-        },
-        {
-          "json_name": "updatePendingQueue",
-          "name": "update_pending_queue",
-          "number": 281,
-          "oneof": "payload",
-          "repeated": false,
-          "type": "TYPE_MESSAGE",
-          "type_name": "whalerein.v1.UpdatePendingQueue"
         },
         {
           "json_name": "forkSession",
@@ -6330,21 +6534,6 @@
           "type_name": "whalerein.v1.Pong"
         },
         {
-          "json_name": "errorCode",
-          "name": "error_code",
-          "number": 8,
-          "repeated": false,
-          "type": "TYPE_ENUM",
-          "type_name": "whalerein.v1.ErrorCode"
-        },
-        {
-          "json_name": "errorDetail",
-          "name": "error_detail",
-          "number": 9,
-          "repeated": false,
-          "type": "TYPE_STRING"
-        },
-        {
           "json_name": "approvalList",
           "name": "approval_list",
           "number": 10,
@@ -6462,6 +6651,15 @@
           "type_name": "whalerein.v1.LifecycleReceipt"
         },
         {
+          "json_name": "pendingQueue",
+          "name": "pending_queue",
+          "number": 280,
+          "oneof": "payload",
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.PendingQueue"
+        },
+        {
           "json_name": "questionPage",
           "name": "question_page",
           "number": 260,
@@ -6498,15 +6696,6 @@
           "type_name": "whalerein.v1.QuestionCancelReceipt"
         },
         {
-          "json_name": "pendingQueue",
-          "name": "pending_queue",
-          "number": 280,
-          "oneof": "payload",
-          "repeated": false,
-          "type": "TYPE_MESSAGE",
-          "type_name": "whalerein.v1.PendingQueue"
-        },
-        {
           "json_name": "openAttachmentResult",
           "name": "open_attachment_result",
           "number": 320,
@@ -6532,6 +6721,21 @@
           "repeated": false,
           "type": "TYPE_MESSAGE",
           "type_name": "whalerein.v1.CloseAttachmentResult"
+        },
+        {
+          "json_name": "errorCode",
+          "name": "error_code",
+          "number": 8,
+          "repeated": false,
+          "type": "TYPE_ENUM",
+          "type_name": "whalerein.v1.ErrorCode"
+        },
+        {
+          "json_name": "errorDetail",
+          "name": "error_detail",
+          "number": 9,
+          "repeated": false,
+          "type": "TYPE_STRING"
         }
       ]
     },
@@ -7209,13 +7413,6 @@
           "type": "TYPE_STRING"
         },
         {
-          "json_name": "archived",
-          "name": "archived",
-          "number": 11,
-          "repeated": false,
-          "type": "TYPE_BOOL"
-        },
-        {
           "json_name": "queuedPrompts",
           "name": "queued_prompts",
           "number": 12,
@@ -7236,6 +7433,13 @@
           "repeated": false,
           "type": "TYPE_MESSAGE",
           "type_name": "whalerein.v1.SourceCapabilities"
+        },
+        {
+          "json_name": "archived",
+          "name": "archived",
+          "number": 11,
+          "repeated": false,
+          "type": "TYPE_BOOL"
         }
       ]
     },
@@ -7491,27 +7695,6 @@
           "type": "TYPE_BOOL"
         },
         {
-          "json_name": "questionsRead",
-          "name": "questions_read",
-          "number": 260,
-          "repeated": false,
-          "type": "TYPE_BOOL"
-        },
-        {
-          "json_name": "questionsAnswerOpen",
-          "name": "questions_answer_open",
-          "number": 261,
-          "repeated": false,
-          "type": "TYPE_BOOL"
-        },
-        {
-          "json_name": "questionsAnswerContinued",
-          "name": "questions_answer_continued",
-          "number": 262,
-          "repeated": false,
-          "type": "TYPE_BOOL"
-        },
-        {
           "json_name": "pendingQueueRead",
           "name": "pending_queue_read",
           "number": 280,
@@ -7536,6 +7719,27 @@
           "json_name": "pendingQueueSteer",
           "name": "pending_queue_steer",
           "number": 283,
+          "repeated": false,
+          "type": "TYPE_BOOL"
+        },
+        {
+          "json_name": "questionsRead",
+          "name": "questions_read",
+          "number": 260,
+          "repeated": false,
+          "type": "TYPE_BOOL"
+        },
+        {
+          "json_name": "questionsAnswerOpen",
+          "name": "questions_answer_open",
+          "number": 261,
+          "repeated": false,
+          "type": "TYPE_BOOL"
+        },
+        {
+          "json_name": "questionsAnswerContinued",
+          "name": "questions_answer_continued",
+          "number": 262,
           "repeated": false,
           "type": "TYPE_BOOL"
         },

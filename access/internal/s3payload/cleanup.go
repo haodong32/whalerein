@@ -1,0 +1,332 @@
+package s3payload
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/whalerein/whalerein/access/internal/store"
+)
+
+// Plan authorizes one direct read. Only a ready, unexpired object owned by this
+// destination can be planned; the URL lifetime is bounded by the remaining
+// object lifetime so a plan can never outlive the metadata it came from.
+func (s *Service) Plan(ctx context.Context, objectID string, now time.Time) (DownloadPlan, error) {
+	if s == nil || s.store == nil {
+		return DownloadPlan{}, fmt.Errorf("%w: service is not initialized", ErrUnavailable)
+	}
+	if err := validateObjectID(objectID); err != nil {
+		return DownloadPlan{}, err
+	}
+	if now.IsZero() {
+		now = s.now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	object, err := s.loadObject(ctx, objectID)
+	if err != nil {
+		return DownloadPlan{}, err
+	}
+	switch object.State {
+	case store.PayloadReady:
+	case store.PayloadReserved:
+		return DownloadPlan{}, ErrNotReady
+	case store.PayloadExpired, store.PayloadDeleted:
+		return DownloadPlan{}, ErrExpired
+	default:
+		return DownloadPlan{}, ErrNotFound
+	}
+	if !object.ExpiresAt.After(now) {
+		return DownloadPlan{}, ErrExpired
+	}
+	if object.UploadKey == "" {
+		return DownloadPlan{}, fmt.Errorf("%w: object has no storage key", ErrConflict)
+	}
+	ttl, err := s.presignTTL(object.ExpiresAt, now)
+	if err != nil {
+		return DownloadPlan{}, err
+	}
+	url, err := s.presignGet(ctx, object.UploadKey, ttl)
+	if err != nil {
+		return DownloadPlan{}, err
+	}
+	return DownloadPlan{
+		URL:       url,
+		Headers:   map[string]string{},
+		ExpiresAt: now.Add(ttl),
+		Length:    object.Length,
+		Digest:    append([]byte(nil), object.Digest...),
+	}, nil
+}
+
+// Cancel fences one object in SQLite first, then settles the provider attempt.
+// It returns nil only when the bytes are confirmed gone (and the charge was
+// released exactly once) or a bounded cleanup retry is durably scheduled.
+func (s *Service) Cancel(ctx context.Context, objectID string, now time.Time) error {
+	if s == nil || s.store == nil {
+		return fmt.Errorf("%w: service is not initialized", ErrUnavailable)
+	}
+	if err := validateObjectID(objectID); err != nil {
+		return err
+	}
+	if now.IsZero() {
+		now = s.now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	if _, err := s.loadObject(ctx, objectID); err != nil {
+		return err
+	}
+	// Fencing happens before any provider call: a concurrent Plan can no longer
+	// sign the object and a racing Complete cannot be published.
+	object, err := s.store.CancelPayload(ctx, store.PayloadReadScope{ObjectID: objectID}, now)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("%w: cancellation was not recorded", ErrUnavailable)
+	}
+	if object.State == store.PayloadDeleted {
+		return nil
+	}
+	if err := s.settleObject(ctx, object); err != nil {
+		if retryErr := s.scheduleCleanupRetry(ctx, object); retryErr != nil {
+			return retryErr
+		}
+		return nil
+	}
+	if _, err := s.store.MarkPayloadDeleted(ctx, objectID, s.now().UTC()); err != nil {
+		if retryErr := s.scheduleCleanupRetry(ctx, object); retryErr != nil {
+			return retryErr
+		}
+		return nil
+	}
+	return nil
+}
+
+// scheduleCleanupRetry keeps the row charged and durably schedules another
+// cleanup attempt. It returns an error only when the retry could not be
+// recorded, because then Cancel cannot honestly report a scheduled cleanup.
+func (s *Service) scheduleCleanupRetry(ctx context.Context, object store.PayloadObject) error {
+	// Cleanup attempts with an independent context: the caller's request may
+	// already be cancelled, but the durable retry must still be recorded.
+	markCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.store.MarkPayloadCleanupFailure(markCtx, object.ObjectID, s.now().UTC(), cleanupRetry(object.CleanupTries)); err != nil {
+		return fmt.Errorf("%w: cleanup retry was not scheduled", ErrUnavailable)
+	}
+	return nil
+}
+
+// cleanupRetry is a bounded exponential backoff derived from the durable
+// attempt count. It never exceeds one hour, so a broken provider keeps a
+// charged object but is retried at a predictable rate.
+func cleanupRetry(attempts int) time.Duration {
+	retry := time.Minute
+	for index := 0; index < attempts && retry < time.Hour; index++ {
+		retry *= 2
+	}
+	if retry > time.Hour {
+		retry = time.Hour
+	}
+	return retry
+}
+
+// settleObject drives one provider attempt to a confirmed terminal state:
+// abort the multipart upload, wait for ListParts to become terminal, delete the
+// completed key to settle a racing Complete, then verify absence. A nil return
+// is the only state in which cleanup may mark the row deleted and release the
+// charge.
+func (s *Service) settleObject(ctx context.Context, object store.PayloadObject) error {
+	if object.UploadKey == "" {
+		return fmt.Errorf("%w: object has no storage key", ErrConflict)
+	}
+	if object.UploadID != "" {
+		if err := s.abortUpload(ctx, object.UploadKey, object.UploadID); err != nil {
+			return err
+		}
+		if err := s.awaitTerminalParts(ctx, object); err != nil {
+			return err
+		}
+	}
+	// Two delete/head rounds settle a Complete that raced the abort. The second
+	// round only runs when the first deletion was not yet visible.
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := s.deleteObject(ctx, object.UploadKey); err != nil {
+			return err
+		}
+		_, found, err := s.headObject(ctx, object.UploadKey)
+		if err != nil {
+			return err
+		}
+		if !found {
+			break
+		}
+		if attempt == 1 {
+			return fmt.Errorf("%w: object still present after deletion", ErrUnavailable)
+		}
+	}
+	if object.UploadID != "" {
+		_, terminal, err := s.listUploadParts(ctx, object.UploadKey, object.UploadID)
+		if err != nil {
+			return err
+		}
+		if !terminal {
+			return fmt.Errorf("%w: multipart upload is still listed", ErrUnavailable)
+		}
+	}
+	return nil
+}
+
+// awaitTerminalParts repeats Abort/ListParts a bounded number of times. Some
+// S3-compatible providers only hide the upload after a short delay; treating a
+// still-listed part list as success would release the charge too early.
+func (s *Service) awaitTerminalParts(ctx context.Context, object store.PayloadObject) error {
+	for attempt := 0; attempt < 3; attempt++ {
+		count, terminal, err := s.listUploadParts(ctx, object.UploadKey, object.UploadID)
+		if err != nil {
+			return err
+		}
+		if terminal || count == 0 {
+			return nil
+		}
+		if err := s.abortUpload(ctx, object.UploadKey, object.UploadID); err != nil {
+			return err
+		}
+		if attempt < 2 {
+			if err := sleepContext(ctx, 25*time.Millisecond); err != nil {
+				return fmt.Errorf("%w: cleanup interrupted", ErrUnavailable)
+			}
+		}
+	}
+	return fmt.Errorf("%w: multipart upload did not become terminal", ErrUnavailable)
+}
+
+func sleepContext(ctx context.Context, duration time.Duration) error {
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// Cleanup expires elapsed S3 objects, settles each claimed provider attempt and
+// releases a charge exactly once. Failed or uncertain attempts stay charged and
+// are retried with bounded backoff across restarts.
+func (s *Service) Cleanup(ctx context.Context) (CleanupResult, error) {
+	result := CleanupResult{}
+	if s == nil || s.store == nil {
+		return result, fmt.Errorf("%w: service is not initialized", ErrUnavailable)
+	}
+	now := s.now().UTC()
+	expired, err := s.store.S3ExpirePayloads(ctx, now, cleanupBatch)
+	if err != nil {
+		return result, fmt.Errorf("%w: expiry pass failed", ErrUnavailable)
+	}
+	result.Expired = len(expired)
+	claimed, err := s.store.S3ClaimPayloadCleanup(ctx, now, cleanupBatch, cleanupLease)
+	if err != nil {
+		return result, fmt.Errorf("%w: cleanup claim failed", ErrUnavailable)
+	}
+	var errs []error
+	for _, object := range claimed {
+		if err := s.settleObject(ctx, object); err != nil {
+			result.Failed++
+			if retryErr := s.scheduleCleanupRetry(ctx, object); retryErr != nil {
+				errs = append(errs, retryErr)
+			}
+			errs = append(errs, err)
+			continue
+		}
+		deleted, err := s.store.MarkPayloadDeleted(ctx, object.ObjectID, s.now().UTC())
+		if err != nil {
+			result.Failed++
+			if retryErr := s.scheduleCleanupRetry(ctx, object); retryErr != nil {
+				errs = append(errs, retryErr)
+			}
+			errs = append(errs, fmt.Errorf("%w: deletion was not recorded", ErrUnavailable))
+			continue
+		}
+		if deleted {
+			result.Deleted++
+			result.ReclaimedBytes += object.Reserved
+		}
+	}
+	if _, err := s.store.S3DeletePayloadTombstones(ctx, now.Add(-tombstoneRetention), cleanupBatch); err != nil {
+		errs = append(errs, fmt.Errorf("%w: tombstone sweep failed", ErrUnavailable))
+	}
+	if result.Expired > 0 || result.Deleted > 0 || result.Failed > 0 {
+		// Aggregate counts only: no object id, key, URL or provider body.
+		s.logger.Info("s3 payload cleanup pass",
+			"expired", result.Expired,
+			"deleted", result.Deleted,
+			"failed", result.Failed,
+			"reclaimed_bytes", result.ReclaimedBytes)
+	}
+	return result, errors.Join(errs...)
+}
+
+// Recover reconciles durable rows with a persisted provider upload id after a
+// restart or a lost provider response. It never releases quota: a matching
+// completed object is published when the row still allows it, and everything
+// else is fenced for confirmed cleanup.
+func (s *Service) Recover(ctx context.Context) error {
+	if s == nil || s.store == nil {
+		return fmt.Errorf("%w: service is not initialized", ErrUnavailable)
+	}
+	now := s.now().UTC()
+	var errs []error
+	if _, err := s.store.S3ExpirePayloads(ctx, now, cleanupBatch); err != nil {
+		errs = append(errs, fmt.Errorf("%w: expiry pass failed", ErrUnavailable))
+	}
+	pending, err := s.store.S3PendingUploads(ctx, recoverBatch*recoverRounds)
+	if err != nil {
+		return fmt.Errorf("%w: reconciliation query failed", ErrUnavailable)
+	}
+	repairs := 0
+	for _, object := range pending {
+		length, found, err := s.headObject(ctx, object.UploadKey)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if found {
+			if object.State == store.PayloadReserved && object.ExpiresAt.After(now) && length == object.Length {
+				if _, err := s.confirmObject(ctx, object, now); err == nil {
+					repairs++
+					continue
+				} else {
+					errs = append(errs, err)
+					continue
+				}
+			}
+			// Expired, length-mismatched or otherwise disallowed completed bytes
+			// must be deleted, not published.
+			s.scheduleCleanup(object.ObjectID)
+			continue
+		}
+		if object.State != store.PayloadReserved {
+			// Cleanup owns expired rows.
+			continue
+		}
+		if object.UpdatedAt.Add(s.config.UploadTimeout).After(now) {
+			// The upload window is still open; a receiver may be mid-part.
+			continue
+		}
+		// A stale reservation without a visible object cannot become ready.
+		// Expire it so cleanup aborts the attempt and releases only after proof.
+		if _, err := s.store.CancelPayload(ctx, store.PayloadReadScope{ObjectID: object.ObjectID}, now); err != nil {
+			errs = append(errs, fmt.Errorf("%w: stale reservation was not fenced", ErrUnavailable))
+			continue
+		}
+		repairs++
+	}
+	if repairs > 0 {
+		s.logger.Info("s3 payload recovered", "repairs", repairs)
+	}
+	return errors.Join(errs...)
+}

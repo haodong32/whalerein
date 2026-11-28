@@ -191,7 +191,7 @@ fn event(core: &Core, session: &str, watch: &str) -> EventEnvelope {
         created_at_unix_ms: 1,
         nonce: frame.nonce,
         ciphertext: frame.ciphertext,
-        relay_version: 5,
+        relay_version: 6,
         ..Default::default()
     }
 }
@@ -339,7 +339,7 @@ async fn accepted_command_recovers_result_without_resending() {
 }
 
 #[tokio::test]
-#[ignore = "epoch-5 command revocation needs the integration revocation notice fixture (AC-19)"]
+#[ignore = "epoch-6 command revocation needs the integration revocation notice fixture (AC-19)"]
 async fn revocation_while_waiting_for_command_ends_pairing() {
     let (_dir, core, access, _listener) = setup().await;
     access.host.lock().unwrap().revoke_after_command = true;
@@ -635,7 +635,7 @@ fn sealed_event(core: &Core, update: SessionUpdate) -> EventEnvelope {
         created_at_unix_ms: 1,
         nonce: frame.nonce,
         ciphertext: frame.ciphertext,
-        relay_version: 5,
+        relay_version: 6,
         ..Default::default()
     }
 }

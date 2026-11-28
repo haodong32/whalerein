@@ -27,6 +27,7 @@ fs4 = "1.1"
 getrandom = "0.3"
 hex = "0.4"
 hkdf = "0.12"
+md-5 = "0.10"
 prost = "0.14"
 rand = "0.9"
 rusqlite = { version = "0.37", features = ["bundled"] }

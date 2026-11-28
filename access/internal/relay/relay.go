@@ -1,15 +1,17 @@
 // Package relay owns the authorization and lifecycle policy for the
 // node-scoped temporary ciphertext directory.
 //
-// It sits between the public HTTP surface and access/internal/payload. The HTTP
-// layer extracts headers and bodies; this package authenticates the Host
-// signature or Device bearer, validates the exact scope, length, digest and
-// expiry, and rechecks the active grant revisions before releasing bytes. A
-// Device bearer is verified before any object read. A Host proof is verified
-// against the key of the Host stored on the object, so the owner is read first,
-// but a missing object never answers differently from a rejected proof for an
-// unauthenticated caller. It never inspects ciphertext and never logs an object
-// id, path or content.
+// It sits between the public HTTP surface and exactly one physical backend:
+// the node-local access/internal/payload service for `access-http`, or
+// access/internal/s3payload for `s3`. The HTTP layer extracts headers and
+// bodies; this package authenticates the Host signature or Device bearer,
+// validates the exact scope, length, digest, part manifest and expiry, and
+// rechecks the active grant revisions before releasing bytes or a download
+// plan. A Device bearer is verified before any object read. A Host proof is
+// verified against the key of the Host stored on the object, so the owner is
+// read first, but a missing object never answers differently from a rejected
+// proof for an unauthenticated caller. It never inspects ciphertext and never
+// logs an object id, path, URL or content.
 package relay
 
 import (
@@ -36,7 +38,7 @@ import (
 
 // Epoch is the only relay contract this build serves. Every request must carry
 // it or fails with ErrEpoch (protocol_version_incompatible).
-const Epoch uint32 = 5
+const Epoch uint32 = 6
 
 // Terminal relay errors. The HTTP layer maps each to the stable wire status and
 // error code from proto/v1/WIRE.md.
@@ -55,6 +57,20 @@ var (
 	ErrPressure       = errors.New("relay storage pressure")
 	ErrDigestMismatch = errors.New("relay payload digest mismatch")
 	ErrUnavailable    = errors.New("relay directory is unavailable")
+	// ErrBackendMismatch reports a request shape or object row that belongs to
+	// the other deployment-fixed backend. There is no fallback.
+	ErrBackendMismatch = errors.New("relay object backend mismatch")
+	// ErrContractMismatch reports a part manifest or completion that does not
+	// match the reservation's frozen partition.
+	ErrContractMismatch = errors.New("relay object contract mismatch")
+	// ErrProviderUnavailable reports that the object provider could not be
+	// reached or refused the operation. Access never retries through another
+	// backend.
+	ErrProviderUnavailable = errors.New("relay object provider unavailable")
+	// ErrPendingVerification reports an effect that may have succeeded at the
+	// provider but was not confirmed. The object stays reserved and charged;
+	// no reference and no success receipt may be emitted.
+	ErrPendingVerification = errors.New("relay object verification pending")
 )
 
 // WrongOwnerError carries the requested owner node so the HTTP layer can name
@@ -80,7 +96,11 @@ var (
 // payload store keeps the authoritative quota; these values only shape the
 // reservation reply and the request expiry bound.
 type Config struct {
-	Enabled          bool
+	Enabled bool
+	// Backend is the deployment-fixed object transport: "access-http" or
+	// "s3". Empty keeps access-http for tests and older wiring. It is never
+	// client-selectable.
+	Backend          string
 	NodeID           string
 	OwnerID          string
 	UploadPathPrefix string
@@ -142,6 +162,7 @@ type Dependencies struct {
 	Auth        AuthService
 	Store       Store
 	Payloads    Payloads
+	Backend     Backend
 	QueryScopes QueryScopes
 	Config      Config
 	Now         func() time.Time
@@ -153,7 +174,8 @@ type Dependencies struct {
 type Service struct {
 	auth        AuthService
 	store       Store
-	payloads    Payloads
+	backend     Backend
+	mode        BackendMode
 	queryScopes QueryScopes
 	config      Config
 	now         func() time.Time
@@ -170,9 +192,30 @@ func New(deps Dependencies) (*Service, error) {
 	if deps.Metrics == nil {
 		deps.Metrics = diagnostics.NewMetrics()
 	}
+	mode, err := parseBackendMode(deps.Config.Backend)
+	if err != nil {
+		return nil, err
+	}
+	if deps.Backend != nil {
+		// One deployment serves one backend. A configured mode that disagrees
+		// with the injected adapter is a wiring error, never a fallback.
+		if deps.Config.Backend != "" && deps.Backend.Mode() != mode {
+			return nil, fmt.Errorf("relay: configured backend %q does not match adapter %q", mode, deps.Backend.Mode())
+		}
+		mode = deps.Backend.Mode()
+	}
 	if deps.Config.Enabled {
-		if deps.Auth == nil || deps.Store == nil || deps.Payloads == nil {
-			return nil, errors.New("relay: auth, store and payloads are required when enabled")
+		if deps.Auth == nil || deps.Store == nil {
+			return nil, errors.New("relay: auth and store are required when enabled")
+		}
+		if deps.Backend == nil {
+			if mode != BackendAccessHTTP {
+				return nil, errors.New("relay: an s3 backend is required when storage.backend is s3")
+			}
+			if deps.Payloads == nil {
+				return nil, errors.New("relay: a payload service is required for the access-http backend")
+			}
+			deps.Backend = NewAccessHTTPBackend(deps.Payloads)
 		}
 		if strings.TrimSpace(deps.Config.owner()) == "" {
 			return nil, errors.New("relay: an owner node id is required when enabled")
@@ -181,10 +224,16 @@ func New(deps Dependencies) (*Service, error) {
 			return nil, errors.New("relay: a positive retention is required when enabled")
 		}
 	}
+	if deps.Backend == nil && deps.Payloads != nil {
+		// A disabled directory still exposes routes; keep the historical
+		// access-http adapter so capability errors remain stable.
+		deps.Backend = NewAccessHTTPBackend(deps.Payloads)
+	}
 	return &Service{
 		auth:        deps.Auth,
 		store:       deps.Store,
-		payloads:    deps.Payloads,
+		backend:     deps.Backend,
+		mode:        mode,
 		queryScopes: deps.QueryScopes,
 		config:      deps.Config,
 		now:         deps.Now,
@@ -227,6 +276,9 @@ type ReserveRequest struct {
 	RequestID            string
 	ConnectionRef        string
 	EnrollmentGeneration uint64
+	// PartIntents is the ordered direct-upload manifest. It must be empty in
+	// access-http mode and complete in s3 mode.
+	PartIntents []PartIntent
 }
 
 // Reservation is the accepted reservation returned to the caller.
@@ -237,6 +289,10 @@ type Reservation struct {
 	MaxBytes        uint64
 	ExpiresAtUnixMs int64
 	UploadTimeoutMS uint32
+	// The direct-upload plan is populated only in s3 mode.
+	UploadID            string
+	Parts               []PartGrant
+	PartExpiresAtUnixMs int64
 }
 
 // ObjectRequest is the shared path-header envelope for upload, finish, fetch
@@ -262,6 +318,9 @@ type FinishRequest struct {
 	ObjectRequest
 	CiphertextBytes uint64
 	SHA256          []byte
+	// CompletedParts is the ascending direct-upload completion. It must be
+	// empty in access-http mode and match the frozen manifest in s3 mode.
+	CompletedParts []PartResult
 }
 
 // UploadTarget is the authorized destination for one exact-length upload. The
@@ -277,13 +336,17 @@ type UploadTarget struct {
 	DeviceID  string
 }
 
-// FetchResult is one authorized reader plus the metadata required for the
-// response headers. The caller closes Body.
+// FetchResult is one authorized read plus the metadata required for the
+// response headers. Exactly one of Body (access-http stream) or Plan (s3
+// direct read) is set. The caller closes Body when present.
 type FetchResult struct {
 	Body            io.ReadCloser
 	Length          int64
 	Digest          []byte
 	ExpiresAtUnixMs int64
+	Plan            *DownloadPlan
+	Mode            BackendMode
+	OwnerNodeID     string
 }
 
 // Object is the published ciphertext metadata.
@@ -337,6 +400,9 @@ func (s *Service) Reserve(ctx context.Context, req ReserveRequest) (reservation 
 	if err := s.validateReserve(req); err != nil {
 		return Reservation{}, err
 	}
+	if err := s.validateReserveParts(req); err != nil {
+		return Reservation{}, err
+	}
 	grant, err := s.authorizeReserve(ctx, req)
 	if err != nil {
 		return Reservation{}, err
@@ -357,7 +423,7 @@ func (s *Service) Reserve(ctx context.Context, req ReserveRequest) (reservation 
 		messageID = ""
 		enrollment = int64Ptr(grant.EnrollmentGeneration)
 	}
-	object, err := s.payloads.Reserve(ctx, payload.ReserveInput{
+	object, grants, err := s.backend.Reserve(ctx, payload.ReserveInput{
 		ObjectID:                   objectID,
 		HostID:                     req.HostID,
 		DeviceID:                   req.DeviceID,
@@ -375,7 +441,7 @@ func (s *Service) Reserve(ctx context.Context, req ReserveRequest) (reservation 
 		DeviceRevocationGeneration: int64Ptr(grant.DeviceRevocationGeneration),
 		EnrollmentGeneration:       enrollment,
 		ConnectionRef:              req.ConnectionRef,
-	})
+	}, req.PartIntents)
 	if err != nil {
 		return Reservation{}, translate(err)
 	}
@@ -383,14 +449,51 @@ func (s *Service) Reserve(ctx context.Context, req ReserveRequest) (reservation 
 	if timeout <= 0 {
 		timeout = time.Minute
 	}
-	return Reservation{
+	reservation = Reservation{
 		ObjectID:        object.ObjectID,
 		OwnerNodeID:     object.OwnerID,
-		UploadPath:      s.config.uploadPrefix() + "/" + object.ObjectID,
 		MaxBytes:        uint64(object.Length),
 		ExpiresAtUnixMs: object.ExpiresAt.UnixMilli(),
 		UploadTimeoutMS: uint32(timeout / time.Millisecond),
-	}, nil
+	}
+	if s.mode == BackendS3 {
+		// Direct part uploads replace the node-scoped upload path. The caller
+		// must never be given both plans.
+		reservation.UploadID = object.UploadID
+		reservation.Parts = grants
+		reservation.PartExpiresAtUnixMs = earliestGrantExpiry(grants)
+	} else {
+		reservation.UploadPath = s.config.uploadPrefix() + "/" + object.ObjectID
+	}
+	return reservation, nil
+}
+
+// validateReserveParts enforces the deployment-fixed part-manifest rule before
+// any grant, session or storage work: access-http never accepts a manifest and
+// s3 requires the complete ordered partition.
+func (s *Service) validateReserveParts(req ReserveRequest) error {
+	if s.mode != BackendS3 {
+		if len(req.PartIntents) != 0 {
+			return fmt.Errorf("%w: part intents are only valid for the s3 backend", ErrBackendMismatch)
+		}
+		return nil
+	}
+	return validatePartIntents(req.PartIntents, int64(req.CiphertextBytes))
+}
+
+// earliestGrantExpiry bounds the caller's direct-upload loop by the first
+// expiring signed part URL.
+func earliestGrantExpiry(grants []PartGrant) int64 {
+	var earliest time.Time
+	for _, grant := range grants {
+		if earliest.IsZero() || grant.ExpiresAt.Before(earliest) {
+			earliest = grant.ExpiresAt
+		}
+	}
+	if earliest.IsZero() {
+		return 0
+	}
+	return earliest.UnixMilli()
 }
 
 func (s *Service) validateReserve(req ReserveRequest) error {
@@ -593,6 +696,9 @@ func (s *Service) PrepareUpload(ctx context.Context, req UploadRequest) (UploadT
 	if err != nil {
 		return UploadTarget{}, err
 	}
+	if s.mode != BackendAccessHTTP {
+		return UploadTarget{}, fmt.Errorf("%w: direct uploads are not available for the s3 backend", ErrBackendMismatch)
+	}
 	if !req.HasContentLength {
 		return UploadTarget{}, fmt.Errorf("%w: Content-Length is required", ErrInvalid)
 	}
@@ -619,10 +725,13 @@ func (s *Service) Upload(ctx context.Context, target UploadTarget, body io.Reade
 	if !s.Enabled() {
 		return ErrDisabled
 	}
+	if s.mode != BackendAccessHTTP {
+		return fmt.Errorf("%w: direct uploads are not available for the s3 backend", ErrBackendMismatch)
+	}
 	if body == nil || target.Length <= 0 {
 		return fmt.Errorf("%w: upload target is incomplete", ErrInvalid)
 	}
-	return translate(s.payloads.Write(ctx, target.Ref, read))
+	return translate(s.backend.Write(ctx, target.Ref, read))
 }
 
 // Finish verifies the declared length and digest and publishes the staged
@@ -668,6 +777,13 @@ func (s *Service) Finish(ctx context.Context, req FinishRequest) (Object, error)
 		}
 		return Object{}, ErrDigestMismatch
 	}
+	if err := s.validateFinishParts(object, req.CompletedParts); err != nil {
+		s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFinish, observation.OutcomeError, 0)
+		if s.metrics != nil {
+			s.metrics.ObserveAccessStage("relay_finish", time.Since(started), string(observation.OutcomeError))
+		}
+		return Object{}, err
+	}
 	// finish records the declared, authorized length before verification; the
 	// verify stage records the digest-verified logical bytes exactly once.
 	s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFinish, observation.OutcomeOK, int(object.Length))
@@ -675,7 +791,7 @@ func (s *Service) Finish(ctx context.Context, req FinishRequest) (Object, error)
 		s.metrics.ObserveAccessStage("relay_finish", time.Since(started), string(observation.OutcomeOK))
 	}
 	verifyStarted := time.Now()
-	finished, err := s.payloads.Finish(ctx, refFor(object))
+	finished, err := s.backend.Finish(ctx, refFor(object), req.CompletedParts)
 	if err != nil {
 		s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayVerify, observation.OutcomeError, 0)
 		if s.metrics != nil {
@@ -689,6 +805,24 @@ func (s *Service) Finish(ctx context.Context, req FinishRequest) (Object, error)
 		s.metrics.ObserveAccessStageBytes("relay_verify", int64(finished.Length))
 	}
 	return objectResult(finished), nil
+}
+
+// validateFinishParts enforces the deployment-fixed completion shape. In
+// access-http mode the local staged file is verified, so a completed-parts list
+// is a caller contract error. In s3 mode the reported parts must reproduce the
+// frozen manifest exactly, including non-empty provider ETags.
+func (s *Service) validateFinishParts(object store.PayloadObject, parts []PartResult) error {
+	if s.mode != BackendS3 {
+		if len(parts) != 0 {
+			return fmt.Errorf("%w: completed parts are only valid for the s3 backend", ErrContractMismatch)
+		}
+		return nil
+	}
+	manifest, err := decodePartManifest(object.PartManifest)
+	if err != nil {
+		return err
+	}
+	return validateCompletedParts(parts, manifest)
 }
 
 // Fetch rechecks authority and opens the exact ciphertext. The caller streams
@@ -719,7 +853,37 @@ func (s *Service) Fetch(ctx context.Context, req ObjectRequest) (FetchResult, er
 		}
 		return FetchResult{}, ErrForbidden
 	}
-	reader, opened, err := s.payloads.Open(ctx, refFor(object))
+	if s.mode == BackendS3 {
+		plan, err := s.backend.Plan(ctx, refFor(object))
+		if err != nil {
+			s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFetch, observation.OutcomeError, 0)
+			if s.metrics != nil {
+				s.metrics.ObserveAccessStage("relay_fetch", time.Since(started), string(observation.OutcomeError))
+			}
+			return FetchResult{}, translate(err)
+		}
+		if err := s.normalizePlan(&plan, object); err != nil {
+			s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFetch, observation.OutcomeError, 0)
+			if s.metrics != nil {
+				s.metrics.ObserveAccessStage("relay_fetch", time.Since(started), string(observation.OutcomeError))
+			}
+			return FetchResult{}, err
+		}
+		s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFetch, observation.OutcomeOK, int(object.Length))
+		if s.metrics != nil {
+			s.metrics.ObserveAccessStage("relay_fetch", time.Since(started), string(observation.OutcomeOK))
+			s.metrics.ObserveAccessStageBytes("relay_fetch", object.Length)
+		}
+		return FetchResult{
+			Plan:            &plan,
+			Mode:            BackendS3,
+			OwnerNodeID:     object.OwnerID,
+			Length:          object.Length,
+			Digest:          append([]byte(nil), object.Digest...),
+			ExpiresAtUnixMs: plan.ExpiresAt.UnixMilli(),
+		}, nil
+	}
+	reader, opened, err := s.backend.Open(ctx, refFor(object))
 	if err != nil {
 		s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFetch, observation.OutcomeError, 0)
 		if s.metrics != nil {
@@ -734,10 +898,36 @@ func (s *Service) Fetch(ctx context.Context, req ObjectRequest) (FetchResult, er
 	}
 	return FetchResult{
 		Body:            reader,
+		Mode:            BackendAccessHTTP,
+		OwnerNodeID:     opened.OwnerID,
 		Length:          opened.Length,
 		Digest:          append([]byte(nil), opened.Digest...),
 		ExpiresAtUnixMs: opened.ExpiresAt.UnixMilli(),
 	}, nil
+}
+
+// normalizePlan validates the provider plan against the authoritative object
+// row and caps its lifetime by the object deadline. A plan that disagrees with
+// the verified length or digest is a contract failure, never a fallback.
+func (s *Service) normalizePlan(plan *DownloadPlan, object store.PayloadObject) error {
+	if plan == nil || strings.TrimSpace(plan.URL) == "" {
+		return fmt.Errorf("%w: provider returned no download plan", ErrProviderUnavailable)
+	}
+	if plan.Length != 0 && plan.Length != object.Length {
+		return fmt.Errorf("%w: plan length does not match the object", ErrContractMismatch)
+	}
+	if len(plan.Digest) != 0 && !bytes.Equal(plan.Digest, object.Digest) {
+		return fmt.Errorf("%w: plan digest does not match the object", ErrContractMismatch)
+	}
+	if plan.ExpiresAt.IsZero() || object.ExpiresAt.Before(plan.ExpiresAt) {
+		plan.ExpiresAt = object.ExpiresAt
+	}
+	if !plan.ExpiresAt.After(s.now()) {
+		return ErrExpired
+	}
+	plan.Length = object.Length
+	plan.Digest = append([]byte(nil), object.Digest...)
+	return nil
 }
 
 // Delete cancels one object. It is idempotent for the same authorized scope and
@@ -757,7 +947,7 @@ func (s *Service) Delete(ctx context.Context, req ObjectRequest) (DeleteResult, 
 	}
 	live := (object.State == store.PayloadReserved || object.State == store.PayloadReady) &&
 		object.ExpiresAt.After(s.now())
-	if err := s.payloads.Cancel(ctx, refFor(object)); err != nil {
+	if err := s.backend.Cancel(ctx, refFor(object)); err != nil {
 		translated := translate(err)
 		// A concurrent cleanup can remove the row between the metadata read
 		// and the cancel. The exact scope is already terminal, so the repeated
@@ -768,6 +958,23 @@ func (s *Service) Delete(ctx context.Context, req ObjectRequest) (DeleteResult, 
 		return DeleteResult{}, translated
 	}
 	return DeleteResult{Cancelled: live}, nil
+}
+
+// Recover reconciles attempts whose provider outcome was not confirmed. It is
+// idempotent and bounded; startup wiring calls it before serving traffic.
+func (s *Service) Recover(ctx context.Context) error {
+	if !s.Enabled() || s.backend == nil {
+		return ErrDisabled
+	}
+	return translate(s.backend.Recover(ctx))
+}
+
+// Cleanup runs one bounded cleanup pass through the active backend.
+func (s *Service) Cleanup(ctx context.Context) error {
+	if !s.Enabled() || s.backend == nil {
+		return ErrDisabled
+	}
+	return translate(s.backend.Cleanup(ctx))
 }
 
 // loadObject performs the checks shared by every object route: epoch, owner,
@@ -831,6 +1038,11 @@ func (s *Service) loadObject(ctx context.Context, req ObjectRequest, verify func
 		if err := s.checkGrant(ctx, object); err != nil {
 			return store.PayloadObject{}, err
 		}
+	}
+	// An object row belongs to exactly one backend. Rows from the other
+	// deployment mode are refused rather than reinterpreted.
+	if objectMode(object.Backend) != s.mode {
+		return store.PayloadObject{}, fmt.Errorf("%w: object belongs to the %s backend", ErrBackendMismatch, objectMode(object.Backend))
 	}
 	return object, nil
 }
@@ -1016,6 +1228,9 @@ func translate(err error) error {
 		return ErrForbidden
 	case errors.Is(err, payload.ErrDigestMismatch):
 		return ErrDigestMismatch
+	case errors.Is(err, ErrBackendMismatch), errors.Is(err, ErrContractMismatch),
+		errors.Is(err, ErrProviderUnavailable), errors.Is(err, ErrPendingVerification):
+		return err
 	case errors.Is(err, io.ErrUnexpectedEOF):
 		// A client that stops before its declared Content-Length has not
 		// completed the reserved upload; it is a conflict, not a server fault.

@@ -35,7 +35,7 @@ function envelope(hostId, requestId, body) {
     result_body: body,
     completed_at_unix_ms: 1,
     protocol_version: 1,
-    relay_version: 5,
+    relay_version: 6,
   })
 }
 
@@ -56,7 +56,7 @@ function packetSize(topic, bodyLength, hostId) {
     result_body: new Uint8Array(bodyLength),
     completed_at_unix_ms: 1,
     protocol_version: 1,
-    relay_version: 5,
+    relay_version: 6,
   }).length
   return publishPacketBytes(topic, size, { propertiesBytes: REPLY_PROPERTIES_BYTES })
 }

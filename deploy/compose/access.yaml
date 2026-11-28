@@ -106,9 +106,14 @@ cleanup:
 # filesystem. Production TLS/ingress and multi-node owner paths are operator
 # inputs, not settings in this file.
 storage:
+  # One deployment-fixed object transport. The value is persisted in SQLite at
+  # startup; switching it while objects are live is rejected. Drain transfers
+  # and verify cleanup before changing it, then restart Access.
+  backend: "${WHALEREIN_STORAGE_BACKEND:-access-http}"
+  # access-http only. Mounted by the Compose payload volume; Access creates
+  # objects/ and tmp/ here and proves the directory writable before /readyz
+  # turns green. s3 deployments leave this unused and do not need the volume.
   enabled: true
-  # Mounted by the Compose payload volume. Access creates objects/ and tmp/
-  # here and proves the directory writable before /readyz turns green.
   root_dir: "/var/lib/whalerein/payloads"
   # Stable node identity and the opaque owner id carried in a PayloadReference.
   # Keep node_id unique per Access node; owner_id defaults to node_id.
@@ -132,6 +137,19 @@ storage:
   # retention.
   upload_timeout: 2m
   read_timeout: 60s
+  # s3 only; ignored for access-http. Compose passes these as environment
+  # variables, which may be empty for an access-http deployment. Credentials
+  # are never written to this file or logged.
+  s3:
+    bucket: "${WHALEREIN_S3_BUCKET:-}"
+    region: "${WHALEREIN_S3_REGION:-}"
+    endpoint: "${WHALEREIN_S3_ENDPOINT:-}"
+    force_path_style: false
+    prefix: "whalerein-relay"
+    presign_ttl: 10m
+    access_key_id: "${WHALEREIN_S3_ACCESS_KEY_ID:-}"
+    secret_access_key: "${WHALEREIN_S3_SECRET_ACCESS_KEY:-}"
+    session_token: "${WHALEREIN_S3_SESSION_TOKEN:-}"
 
 protocol:
   version: 1

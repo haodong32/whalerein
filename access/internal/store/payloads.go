@@ -73,6 +73,15 @@ type PayloadObject struct {
 	EnrollmentGeneration *int64
 	ConnectionRef        string
 	IssuedAt             *time.Time
+	// Backend is the deployment-fixed object transport that owns the bytes:
+	// "access-http" or "s3". UploadID, UploadKey and Destination identify the
+	// provider multipart attempt for restart reconciliation. PartManifest is
+	// the frozen JSON list of declared part intents.
+	Backend      string
+	UploadID     string
+	UploadKey    string
+	Destination  string
+	PartManifest []byte
 }
 
 // PayloadReservation is one admission request. ReservedBytes is the charged
@@ -103,6 +112,13 @@ type PayloadReservation struct {
 	// submitted the original query.
 	EnrollmentGeneration *int64
 	ConnectionRef        string
+	// Backend defaults to "access-http" when empty, so existing callers keep
+	// the local transport. S3 reservations must set it explicitly.
+	Backend      string
+	UploadID     string
+	UploadKey    string
+	Destination  string
+	PartManifest []byte
 }
 
 // PayloadLimits bounds one reservation. The store compares every limit inside
@@ -156,7 +172,8 @@ const payloadColumns = `object_id, node_id, owner_id, host_id, device_id, app_se
 	reserved_bytes, length_bytes, digest, expires_at, created_at, updated_at,
 	ready_at, reader_count, cleanup_attempts, next_attempt_at,
 	grant_generation, revocation_generation, device_revocation_generation,
-	enrollment_generation, connection_ref, issued_at`
+	enrollment_generation, connection_ref, issued_at, backend, upload_id,
+	upload_key, destination, part_manifest`
 
 func scanPayload(row pgx.Row) (PayloadObject, error) {
 	var object PayloadObject
@@ -172,6 +189,8 @@ func scanPayload(row pgx.Row) (PayloadObject, error) {
 		&object.ReadyAt, &object.ReaderCount, &object.CleanupTries,
 		&object.NextAttempt, &grant, &revocation, &deviceRevocation,
 		&enrollment, &object.ConnectionRef, &issuedAt,
+		&object.Backend, &object.UploadID, &object.UploadKey,
+		&object.Destination, &object.PartManifest,
 	)
 	if err != nil {
 		return PayloadObject{}, wrapRequestScan(err)
@@ -235,9 +254,11 @@ func (s *Store) ReservePayload(ctx context.Context, reservation PayloadReservati
 			channel_id, request_id, message_id, event_id, purpose, part_id,
 			state, reserved_bytes, length_bytes, digest, expires_at, created_at,
 			updated_at, grant_generation, revocation_generation,
-			device_revocation_generation, enrollment_generation, connection_ref)
+			device_revocation_generation, enrollment_generation, connection_ref,
+			backend, upload_id, upload_key, destination, part_manifest)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-			'reserved', $13, $14, $15, $16, $17, $17, $18, $19, $20, $21, $22)`,
+			'reserved', $13, $14, $15, $16, $17, $17, $18, $19, $20, $21, $22,
+			$23, $24, $25, $26, $27)`,
 		reservation.ObjectID, reservation.NodeID, reservation.OwnerID, reservation.HostID,
 		reservation.DeviceID, reservation.AppSession, reservation.ChannelID,
 		reservation.RequestID, reservation.MessageID, reservation.EventID,
@@ -245,7 +266,8 @@ func (s *Store) ReservePayload(ctx context.Context, reservation PayloadReservati
 		reservation.Length, reservation.Digest, reservation.ExpiresAt, now,
 		reservation.GrantGeneration, reservation.RevocationGeneration,
 		reservation.DeviceRevocationGeneration, reservation.EnrollmentGeneration,
-		reservation.ConnectionRef)
+		reservation.ConnectionRef, reservation.backendName(), reservation.UploadID,
+		reservation.UploadKey, reservation.Destination, reservation.PartManifest)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return PayloadAdmission{}, ErrPayloadDuplicate
@@ -261,6 +283,14 @@ func (s *Store) ReservePayload(ctx context.Context, reservation PayloadReservati
 		return PayloadAdmission{}, err
 	}
 	return PayloadAdmission{Object: object}, nil
+}
+
+// backendName defaults an unset backend to the local HTTP transport.
+func (r PayloadReservation) backendName() string {
+	if r.Backend == "" {
+		return "access-http"
+	}
+	return r.Backend
 }
 
 func (r PayloadReservation) validate(limits PayloadLimits) error {

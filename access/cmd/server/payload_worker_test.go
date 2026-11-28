@@ -58,6 +58,7 @@ func (payloadWorkerStore) PayloadStats(context.Context, string, time.Time) (stor
 
 func TestPayloadConfigAndOwnerResolution(t *testing.T) {
 	cfg := config.Default()
+	cfg.Storage.Backend = config.StorageBackendAccessHTTP
 	cfg.Storage.Enabled = true
 	cfg.Storage.RootDir = t.TempDir()
 	cfg.Storage.NodeID = "node"
@@ -87,6 +88,7 @@ func TestRunServerWithStoreRejectsConfigurationBeforeDatabase(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := config.Default()
+			cfg.Storage.Backend = config.StorageBackendAccessHTTP
 			mutate(&cfg)
 			ops := startupStoreOps{
 				open:    func(context.Context, string) (*store.Store, error) { t.Fatal("database opened"); return nil, nil },
@@ -130,6 +132,9 @@ http:
   client_reference:
     key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
     window: "daily"
+storage:
+  backend: "access-http"
+  enabled: false
 `
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
@@ -164,12 +169,14 @@ func TestRunServerWithStoreRejectsStorageAndBrokerConfiguration(t *testing.T) {
 		close:   func(*store.Store) {},
 	}
 	invalidStorage := config.Default()
+	invalidStorage.Storage.Backend = config.StorageBackendAccessHTTP
 	invalidStorage.Storage.Enabled = true
 	invalidStorage.Storage.RootDir = "relative/payloads"
 	if err := runServerWithStore(context.Background(), invalidStorage, logger, ops); err == nil {
 		t.Fatal("relative storage root accepted")
 	}
 	invalidBroker := config.Default()
+	invalidBroker.Storage.Backend = config.StorageBackendAccessHTTP
 	invalidBroker.Broker.URL = "http://127.0.0.1:1"
 	if err := runServerWithStore(context.Background(), invalidBroker, logger, ops); err == nil {
 		t.Fatal("unsupported broker scheme accepted")

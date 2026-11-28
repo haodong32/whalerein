@@ -25,6 +25,7 @@ Unknown modes fail configuration validation; there is no external-account fallba
 | `internal/events/` | Route opaque events by outer device ID. |
 | `internal/broker/` | MQTT, topics, transient query admission and correlation, presence, disconnect. |
 | `internal/payload/` | Node-local temporary ciphertext admission, staged write, hard expiry, reader leases, reconciliation and cleanup. |
+| `internal/relay/`, `internal/s3payload/` | Deployment-fixed object-backend seam: authorization, part manifest, signed S3 upload/download plans, Complete/Abort and bounded cleanup. |
 | `internal/store/` | SQL, transactions, migrations, cleanup. |
 | `internal/clientaddr/` | Ingress client address resolution, windowed pseudonyms, log redaction. |
 | `internal/config/`, `internal/diagnostics/` | Validated configuration, redacted logs, metrics. |
@@ -98,9 +99,11 @@ transactions short; a busy or full disk is a retryable failure, never a durable
 receipt.
 A partial unique `(host_id, device_id, command_id)` index enforces control dedupe.
 Forwarding work stays on the request row; revocation replay stays on the grant.
-Temporary ciphertext capacity is charged from reservation until successful file
-deletion: partial, ready and pending-cleanup bytes count against per-object,
-per-host and per-node limits, and only a committed object is readable.
+In `access-http` mode, temporary ciphertext capacity is charged from reservation
+until successful file deletion: partial, ready and pending-cleanup bytes count
+against per-object, per-host and per-node limits, and only a committed object is
+readable. In `s3` mode the same SQLite lifecycle governs provider parts and the
+object, with no local payload file.
 Migrations remove the former fixed `local` workspace table and the duplicate
 `devices.auth_hash`; no account/tenant model is pre-installed in Standalone mode.
 
@@ -164,7 +167,7 @@ results cannot restore expired bodies. Access never generates DSH success.
 
 ## Query admission
 
-The epoch-5 query lane is transient. A Device publishes one `HostRequest` on
+The epoch-6 query lane is transient. A Device publishes one `HostRequest` on
 `.../h/<host>/d/<device>/query` at QoS 1 with the fixed response topic, the
 `request_id` as Correlation Data, a deadline-derived Message Expiry Interval and
 the Broker-stamped `whalerein-connection` property. Access admits it only when
@@ -215,7 +218,7 @@ path: the JSON body is a `HostRequest` whose `kind` must be
 whose routing, identity, reference, transport and generation fields must be
 absent. Access re-encodes the decoded `SelfStatusRequest` into a fresh envelope
 with its own single-use correlation id, the bounded HTTP trace id, a
-five-second expiry and `relay_version=5`, so a caller cannot supply an identity
+five-second expiry and `relay_version=6`, so a caller cannot supply an identity
 or an ordinary request.
 
 Access publishes that envelope on the private service topic
@@ -249,7 +252,7 @@ caller retries as pending.
 The Host contract is the security boundary this lane depends on. Access forwards
 one `HostRequest{kind=SELF_STATUS, request_id=<Access random>, host_id=<path>,
 body=SelfStatusRequest{grant_id, challenge}, expires_at_unix_ms=<now+5s>,
-protocol_version=1, relay_version=5, trace_id=<bounded HTTP trace>}` with no
+protocol_version=1, relay_version=6, trace_id=<bounded HTTP trace>}` with no
 `device_id`, command id, channel id, reference or transport metadata; the Host
 resolves the device from its retained grant row. The Host must treat the service
 topic as purpose-only, bind the fresh challenge to the device-possession proof
@@ -283,17 +286,29 @@ published replays after restart or broker recovery. A late read may return the
 recorded outcome but cannot reopen execution. Authorization revocation remains
 independent and stronger than transport or lease liveness.
 
-## Temporary ciphertext storage
+## Object transport
 
-Oversized relay payloads and attachment parts use one dedicated quota directory
-per Access node. SQLite records the opaque object id, owning node/owner,
-complete scope (host, optional device/session/channel, exactly one request,
-message or event identity, purpose and part), the request, enrollment
-generation and Broker connection reference for a query-scoped result, grant
-fence revisions, state, charged and exact bytes, SHA-256 digest, hard expiry,
-reader count and bounded cleanup retry state. Capacity is charged from
-reservation until the file is deleted: partial, ready and expired bytes all
-count against per-object, per-host and per-node limits plus object and
+Relay epoch 6 has exactly one deployment-fixed object backend for every relayed
+payload and attachment part: `access-http` or `s3`. `storage.backend` is
+required and persisted in SQLite at startup. There is no client selector, no
+runtime fallback and no mixed-mode object. When any object row is live or
+pending cleanup, a different configured backend is rejected; with no rows, the
+binding is updated. An operation on an object whose recorded backend differs
+from the running mode is `backend_mismatch` (`409 conflict`). SQLite remains
+authoritative for authorization, reservation, quota, publication, completion,
+abort and cleanup in both modes.
+
+### access-http
+
+Access streams ciphertext in one authorized request. The object directory uses
+one dedicated quota directory per Access node. SQLite records the opaque object
+id, owning node/owner, complete scope (host, optional device/session/channel,
+exactly one request, message or event identity, purpose and part), the request,
+enrollment generation and Broker connection reference for a query-scoped
+result, grant fence revisions, state, charged and exact bytes, SHA-256 digest,
+hard expiry, reader count and bounded cleanup retry state. Capacity is charged
+from reservation until the file is deleted: partial, ready and expired bytes
+all count against per-object, per-host and per-node limits plus object and
 active-upload counts.
 
 Admission reserves atomically under node- and host-scoped advisory locks and
@@ -312,6 +327,26 @@ missing, and removes orphan files without live metadata in bounded batches.
 Cleanup failures remain charged and retry with a bounded backoff. The package
 emits bounded aggregate metrics only; object ids, paths, content and
 credentials never appear in logs or metrics.
+
+### s3
+
+Access returns per-part signed upload grants, validates the ordered part
+manifest (`part_number`, exact `part_bytes`, MD5), and owns the provider
+Complete/Abort lifecycle for the confirmed effect. The same authorized object
+`GET` returns a short-lived `RelayObjectDownloadPlan` JSON instead of a stream;
+the caller reads the signed URL directly and still verifies whole-object length,
+SHA-256 and AEAD. A wrong response shape for the deployment, an expired plan or
+a manifest mismatch is a typed transport error with no retry through the other
+backend.
+
+Provider settings are validated before any listener opens: bucket, region,
+credentials, a printable prefix without a leading `/` or `..`, a positive part
+size at most 5 GiB, and a positive presign lifetime at most 7 days. The payload
+quota directory is not required and is never created or checked in `s3` mode;
+SQLite still records object/upload identity, lifecycle and quota. Revocation
+fences new authorization and future plan issuance, but an already-issued S3 URL
+remains usable only for ciphertext until it expires; supported receivers reject
+late results whose authorization was revoked.
 
 ## Pairing and revocation
 
@@ -430,7 +465,7 @@ not the normal host's topic permissions or protocol execution.
 
 See the [wire contract](../../proto/v1/WIRE.md#logical-mqtt-transport) for the
 complete-packet relay. Access publishes one MQTT 5 PUBLISH per application
-message it relays and requires `relay_version=5` on every request, result,
+message it relays and requires `relay_version=6` on every request, result,
 event, query request/reply, readiness proof and receive advertisement it
 handles; a direct preview enforces the same epoch at its Host publisher. A hop
 computes the exact
@@ -487,7 +522,7 @@ budget; a grant or App-session revocation fences all of them.
 
 Conversation payloads remain opaque to Access. The typed v1 Harness contract changes Host/Core domain handling, not grant ownership or server session authority. Bulk MQTT admission waits within bounded count/byte/context limits; controls bypass bulk admission.
 
-A valid epoch-5 HostReady re-establishes transport capability after an Access
+A valid epoch-6 HostReady re-establishes transport capability after an Access
 restart even when the Host stayed connected. Access answers it with one
 `REQUEST_KIND_ACCESS_READY` request carrying Access's own receive advertisement
 and refreshes it only when the effective budget or connection generation

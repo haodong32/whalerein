@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use md5::{Digest as _, Md5};
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Client, StatusCode};
 use ring::signature::Ed25519KeyPair;
@@ -15,11 +16,12 @@ use url::Url;
 use whalerein_proto::{
     ErrorCode, ErrorResponse, HostDirectory, HostInfo, HostList, HostRequest, OnlineStatus,
     PairingClaimRequest, PairingClaimResponse, PayloadReference, RelayObject,
-    RelayObjectDeleteResult, RelayObjectFinishRequest, RelayObjectReservation,
+    RelayObjectDeleteResult, RelayObjectDownloadPlan, RelayObjectFinishRequest, RelayObjectHeader,
+    RelayObjectPartGrant, RelayObjectPartIntent, RelayObjectPartResult, RelayObjectReservation,
     RelayObjectReserveRequest, RequestKind, RequestReceipt, RequestState,
 };
 
-use crate::access::transport::{TransportBudget, RELAY_EPOCH_V5};
+use crate::access::transport::{TransportBudget, RELAY_EPOCH_V6};
 use crate::api::{error_code_name, CoreError, CoreResult};
 use crate::diagnostics::journal::{request_id_for_log, DiagnosticKind, Diagnostics};
 use crate::util::now_unix_ms;
@@ -132,6 +134,22 @@ impl AccessError {
             self.kind,
             AccessErrorKind::Transport | AccessErrorKind::NotSent
         ) && self.status.is_none()
+    }
+
+    /// Reason that must close a long-lived observation because authority
+    /// ended. Object-transport reasons are scoped to one request and keep the
+    /// numeric error code instead of masquerading as an authorization end.
+    pub(crate) fn terminal_authority_reason(&self) -> Option<&str> {
+        if self.reason.is_empty()
+            || matches!(
+                self.reason.as_str(),
+                "backend_mismatch" | "contract_mismatch" | "provider_unavailable"
+            )
+        {
+            None
+        } else {
+            Some(self.reason.as_str())
+        }
     }
 }
 
@@ -661,32 +679,109 @@ impl AccessClient {
         .await
     }
 
-    /// Reserve exact bytes and scope in the Access temporary ciphertext
-    /// directory. The reservation is the only object the caller may upload.
-    pub async fn reserve_relay_object(
+    /// Reserve the exact bytes and scope, upload them through the deployment
+    /// selected by Access, and publish the object. A returned object is ready
+    /// to reference; any failure leaves no referenced object behind.
+    ///
+    /// Part declarations are S3-only, but the client may not know the
+    /// deployment before it reserves. It therefore probes with the ordered
+    /// part intents first and, only when Access reports that this deployment
+    /// rejects parts, retries the same reservation once without them. Access
+    /// stays authoritative: the retry is mode negotiation with one node, not
+    /// a fallback to a different backend.
+    pub async fn publish_relay_object(
+        &self,
+        request: &RelayObjectReserveRequest,
+        body: &[u8],
+    ) -> Result<RelayObject, AccessError> {
+        if body.is_empty()
+            || body.len() as u64 != request.ciphertext_bytes
+            || request.sha256.len() != 32
+            || crate::util::sha256(body).as_slice() != request.sha256.as_slice()
+        {
+            return Err(AccessError::protocol(
+                "ciphertext does not match the reservation",
+            ));
+        }
+        let part_intents = relay_object_part_intents(body)?;
+        let mut reserve = request.clone();
+        reserve.part_intents = part_intents.clone();
+
+        let reservation = self.reserve_relay_object(&reserve).await?;
+        // Deleting an object is idempotent. Every failure and every dropped
+        // (cancelled) future releases through this guard, so an abandoned
+        // reservation cannot stay charged until Access expiry.
+        let mut abort = RelayObjectAbort::new(self, &reservation.object_id);
+        let completed_parts = if reservation.upload_parts.is_empty() {
+            self.upload_relay_object(&reservation, body).await?;
+            Vec::new()
+        } else {
+            self.upload_relay_object_parts(&reservation, &part_intents, body)
+                .await?
+        };
+        let finish = RelayObjectFinishRequest {
+            relay_version: request.relay_version,
+            ciphertext_bytes: request.ciphertext_bytes,
+            sha256: request.sha256.clone(),
+            signed_at_unix_ms: request.signed_at_unix_ms,
+            signature: request.signature.clone(),
+            completed_parts,
+        };
+        let object = self
+            .finish_relay_object(&reservation.object_id, &finish)
+            .await?;
+        if object.ciphertext_bytes != request.ciphertext_bytes
+            || object.sha256.as_slice() != request.sha256.as_slice()
+        {
+            return Err(AccessError::protocol(
+                "published relay object does not match the reservation",
+            ));
+        }
+        abort.disarm();
+        Ok(object)
+    }
+
+    /// One reservation attempt under the current epoch. The result shape must
+    /// describe exactly one physical backend: an HTTP upload path or a full
+    /// ordered part manifest.
+    async fn reserve_relay_object(
         &self,
         request: &RelayObjectReserveRequest,
     ) -> Result<RelayObjectReservation, AccessError> {
         let url = self.endpoint(&["v1", "relay", "objects"])?;
-        let reservation: RelayObjectReservation = self
-            .send(self.request(reqwest::Method::POST, url, None).json(request))
-            .await?;
-        if reservation.object_id.is_empty()
-            || reservation.object_id.len() != 32
-            || !reservation
-                .object_id
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit())
-            || reservation.upload_path.is_empty()
-        {
-            return Err(AccessError::protocol("invalid relay object reservation"));
-        }
+        let result = self
+            .send(
+                self.request(reqwest::Method::POST, url, None)
+                    .header(RELAY_EPOCH_HEADER, RELAY_EPOCH_V6.to_string())
+                    .json(request),
+            )
+            .await;
+        // A deployment that rejects part declarations is the only reason to
+        // retry the same reservation, and it is retried exactly once.
+        let result = match result {
+            Err(error)
+                if !request.part_intents.is_empty() && indicates_http_only_deployment(&error) =>
+            {
+                let mut probe = request.clone();
+                probe.part_intents.clear();
+                let url = self.endpoint(&["v1", "relay", "objects"])?;
+                self.send(
+                    self.request(reqwest::Method::POST, url, None)
+                        .header(RELAY_EPOCH_HEADER, RELAY_EPOCH_V6.to_string())
+                        .json(&probe),
+                )
+                .await
+            }
+            other => other,
+        };
+        let reservation: RelayObjectReservation = result?;
+        validate_relay_object_reservation(&reservation)?;
         Ok(reservation)
     }
 
-    /// Upload exactly the reserved ciphertext length. The body is never
-    /// buffered, inspected or re-encoded by Access.
-    pub async fn upload_relay_object(
+    /// Upload exactly the reserved ciphertext length through the owning Access
+    /// node. The body is never buffered, inspected or re-encoded by Access.
+    async fn upload_relay_object(
         &self,
         reservation: &RelayObjectReservation,
         bytes: &[u8],
@@ -701,11 +796,12 @@ impl AccessClient {
             .http
             .put(url)
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .header(RELAY_EPOCH_HEADER, RELAY_EPOCH_V5.to_string())
+            .header(RELAY_EPOCH_HEADER, RELAY_EPOCH_V6.to_string())
             .header(reqwest::header::CONTENT_LENGTH, bytes.len().to_string())
             .header(TRACE_HEADER, self.trace_id())
             .timeout(self.transfer_timeout());
-        // The directory authenticates the Device bearer on every route.
+        // The directory authenticates the Device bearer on every route. A
+        // signed provider URL never receives this credential.
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
         }
@@ -720,16 +816,96 @@ impl AccessClient {
         Err(parse_error_response(response, MAX_ERROR_BODY_BYTES).await)
     }
 
+    /// Upload every declared part directly to its short-lived signed URL. The
+    /// headers Access returns are applied verbatim (including `Content-MD5`),
+    /// the provider ETag is collected, and no WhaleRein credential leaves the
+    /// Access origin. Parts are sent sequentially in manifest order so the
+    /// completed list is already ascending.
+    async fn upload_relay_object_parts(
+        &self,
+        reservation: &RelayObjectReservation,
+        intents: &[RelayObjectPartIntent],
+        body: &[u8],
+    ) -> Result<Vec<RelayObjectPartResult>, AccessError> {
+        if reservation.upload_parts.len() != intents.len() {
+            return Err(AccessError::protocol(
+                "relay object part manifest does not match the reservation",
+            ));
+        }
+        let mut completed = Vec::with_capacity(intents.len());
+        let mut offset = 0usize;
+        for (intent, grant) in intents.iter().zip(&reservation.upload_parts) {
+            if grant.part_number != intent.part_number
+                || grant.part_bytes != intent.part_bytes
+                || grant.md5.as_slice() != intent.md5.as_slice()
+            {
+                return Err(AccessError::protocol(
+                    "relay object part grant does not match the manifest",
+                ));
+            }
+            let start = offset;
+            let end = start
+                .checked_add(usize::try_from(intent.part_bytes).unwrap_or(usize::MAX))
+                .ok_or_else(|| AccessError::protocol("relay object part is too large"))?;
+            let part = body
+                .get(start..end)
+                .ok_or_else(|| AccessError::protocol("relay object part is out of bounds"))?;
+            offset = end;
+            self.part_deadline(grant.expires_at_unix_ms)?;
+            let url = signed_url(&grant.url)?;
+            let mut request = self
+                .http
+                .put(url)
+                .header(reqwest::header::CONTENT_LENGTH, part.len().to_string())
+                .timeout(self.part_timeout(grant.expires_at_unix_ms));
+            for header in &grant.headers {
+                request = apply_signed_header(request, header, Some(part.len() as u64))?;
+            }
+            let response = request
+                .body(bytes::Bytes::copy_from_slice(part))
+                .send()
+                .await
+                .map_err(|_| AccessError::transport("relay object part upload failed"))?;
+            if !response.status().is_success() {
+                return Err(parse_error_response(response, MAX_ERROR_BODY_BYTES).await);
+            }
+            let etag = response
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| {
+                    !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+                })
+                .ok_or_else(|| AccessError::protocol("relay object part has no ETag"))?;
+            completed.push(RelayObjectPartResult {
+                part_number: intent.part_number,
+                etag: etag.to_owned(),
+                part_bytes: intent.part_bytes,
+            });
+        }
+        if offset != body.len() {
+            return Err(AccessError::protocol(
+                "relay object part manifest does not cover the ciphertext",
+            ));
+        }
+        Ok(completed)
+    }
+
     /// Publish the reserved object only after the upload validated. Until this
     /// call succeeds, no reference may be submitted or published.
-    pub async fn finish_relay_object(
+    async fn finish_relay_object(
         &self,
         object_id: &str,
         finish: &RelayObjectFinishRequest,
     ) -> Result<RelayObject, AccessError> {
         let url = self.endpoint(&["v1", "relay", "objects", object_id, "finish"])?;
         let object: RelayObject = self
-            .send(self.request(reqwest::Method::POST, url, None).json(finish))
+            .send(
+                self.request(reqwest::Method::POST, url, None)
+                    .header(RELAY_EPOCH_HEADER, RELAY_EPOCH_V6.to_string())
+                    .json(finish),
+            )
             .await?;
         if object.object_id != object_id {
             return Err(AccessError::protocol("relay object identity mismatch"));
@@ -737,19 +913,24 @@ impl AccessClient {
         Ok(object)
     }
 
-    /// Fetch one complete referenced ciphertext. A missing, short, long or
-    /// corrupt stream is an error and never a completed message.
+    /// Fetch one complete referenced ciphertext through the single authorized
+    /// object-read route. The owning Access node either streams the ciphertext
+    /// (`application/octet-stream`) or returns a short-lived direct download
+    /// plan (`application/json`). Both paths end in exact length, SHA-256 and
+    /// AEAD verification, and neither retries through another backend.
     pub async fn fetch_relay_object(
         &self,
         reference: &PayloadReference,
     ) -> Result<Vec<u8>, AccessError> {
         let url = self.endpoint(&["v1", "relay", "objects", &reference.object_id])?;
-        let limit = usize::try_from(reference.ciphertext_bytes).unwrap_or(usize::MAX);
         let mut request = self
             .http
             .get(url)
-            .header(RELAY_EPOCH_HEADER, RELAY_EPOCH_V5.to_string())
-            .header(reqwest::header::ACCEPT, "application/octet-stream")
+            .header(RELAY_EPOCH_HEADER, RELAY_EPOCH_V6.to_string())
+            .header(
+                reqwest::header::ACCEPT,
+                "application/octet-stream, application/json",
+            )
             .header(TRACE_HEADER, self.trace_id())
             .timeout(self.transfer_timeout());
         // The directory rechecks the authenticated Device principal on every
@@ -764,7 +945,81 @@ impl AccessClient {
         if !response.status().is_success() {
             return Err(parse_error_response(response, MAX_ERROR_BODY_BYTES).await);
         }
-        read_bounded(response, limit).await
+        match response_content_type(&response) {
+            Some(RelayObjectResponseType::Json) => {
+                let bytes = read_bounded(response, MAX_DOWNLOAD_PLAN_BYTES).await?;
+                let plan: RelayObjectDownloadPlan = crate::api::decode_json(&bytes)?;
+                self.fetch_relay_object_plan(reference, plan).await
+            }
+            Some(RelayObjectResponseType::Stream) => {
+                let limit = usize::try_from(reference.ciphertext_bytes)
+                    .map_err(|_| AccessError::protocol("relay object length is too large"))?;
+                let bytes = read_bounded(response, limit).await?;
+                verify_reference_bytes(reference, &bytes)?;
+                Ok(bytes)
+            }
+            None => Err(AccessError::protocol(
+                "unexpected relay object response representation",
+            )),
+        }
+    }
+
+    /// Read a direct download plan, verify it against the reference, then GET
+    /// the signed URL with exactly the headers the plan lists. The provider
+    /// never receives the WhaleRein bearer.
+    async fn fetch_relay_object_plan(
+        &self,
+        reference: &PayloadReference,
+        plan: RelayObjectDownloadPlan,
+    ) -> Result<Vec<u8>, AccessError> {
+        validate_download_plan(reference, &plan)?;
+        let url = signed_url(&plan.url)?;
+        let mut request = self
+            .http
+            .get(url)
+            .timeout(self.plan_timeout(plan.expires_at_unix_ms));
+        for header in &plan.headers {
+            request = apply_signed_header(request, header, None)?;
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|_| AccessError::transport("relay object download failed"))?;
+        if !response.status().is_success() {
+            return Err(parse_error_response(response, MAX_ERROR_BODY_BYTES).await);
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length != reference.ciphertext_bytes)
+        {
+            return Err(AccessError::protocol(
+                "relay object download length does not match the reference",
+            ));
+        }
+        let limit = usize::try_from(reference.ciphertext_bytes)
+            .map_err(|_| AccessError::protocol("relay object length is too large"))?;
+        let bytes = read_bounded(response, limit).await?;
+        verify_reference_bytes(reference, &bytes)?;
+        Ok(bytes)
+    }
+
+    /// Bound one signed request by both the transfer budget and the grant
+    /// deadline, so an expired plan can never keep a bulk transfer alive.
+    fn plan_timeout(&self, expires_at_unix_ms: i64) -> Duration {
+        let remaining = expires_at_unix_ms.saturating_sub(now_unix_ms());
+        let remaining = Duration::from_millis(u64::try_from(remaining).unwrap_or(0));
+        self.transfer_timeout().min(remaining)
+    }
+
+    fn part_timeout(&self, expires_at_unix_ms: i64) -> Duration {
+        self.plan_timeout(expires_at_unix_ms)
+    }
+
+    fn part_deadline(&self, expires_at_unix_ms: i64) -> Result<(), AccessError> {
+        if expires_at_unix_ms <= now_unix_ms() {
+            return Err(AccessError::protocol("relay object part grant has expired"));
+        }
+        Ok(())
     }
 
     /// Bounded, idempotent release of a reserved or ready object. Best effort:
@@ -776,7 +1031,7 @@ impl AccessClient {
         let url = self.endpoint(&["v1", "relay", "objects", object_id])?;
         self.send(
             self.request(reqwest::Method::DELETE, url, None)
-                .header(RELAY_EPOCH_HEADER, RELAY_EPOCH_V5.to_string()),
+                .header(RELAY_EPOCH_HEADER, RELAY_EPOCH_V6.to_string()),
         )
         .await
     }
@@ -1075,6 +1330,18 @@ pub fn is_terminal(status: i32) -> bool {
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const HTTP_OVERHEAD_BYTES: u64 = 1024 * 1024;
 
+/// One direct-upload part for an `s3` deployment. Access freezes the manifest
+/// at reservation time, so the value is part of the wire contract and cannot
+/// be tuned per request.
+pub const RELAY_OBJECT_PART_BYTES: usize = 8 * 1024 * 1024;
+const MAX_RELAY_OBJECT_PARTS: usize = 10_000;
+/// A download plan is a handful of small fields; this bound stops a hostile or
+/// broken node from turning the JSON branch into an unbounded allocation.
+const MAX_DOWNLOAD_PLAN_BYTES: usize = 64 * 1024;
+const MAX_PLAN_URL_BYTES: usize = 8 * 1024;
+const MAX_PLAN_HEADERS: usize = 32;
+const MAX_SIGNED_HEADER_VALUE_BYTES: usize = 8 * 1024;
+
 pub(crate) fn https_body_limit(result_max_bytes: u64) -> usize {
     let encoded = result_max_bytes
         .saturating_mul(4)
@@ -1177,6 +1444,268 @@ pub fn status_to_error_code(status: StatusCode) -> Option<ErrorCode> {
         500..=599 => ErrorCode::Unavailable,
         _ => return None,
     })
+}
+
+enum RelayObjectResponseType {
+    Json,
+    Stream,
+}
+
+fn response_content_type(response: &reqwest::Response) -> Option<RelayObjectResponseType> {
+    let value = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)?
+        .to_str()
+        .ok()?;
+    let media_type = value.split(';').next()?.trim().to_ascii_lowercase();
+    match media_type.as_str() {
+        "application/json" => Some(RelayObjectResponseType::Json),
+        "application/octet-stream" => Some(RelayObjectResponseType::Stream),
+        _ => None,
+    }
+}
+
+/// Split the complete ciphertext into the ordered part manifest an `s3`
+/// deployment requires. The final part is the remainder; the lengths are exact
+/// and cover the whole object. MD5 is only a provider-side transport checksum:
+/// the whole-object SHA-256 remains the integrity authority.
+fn relay_object_part_intents(body: &[u8]) -> Result<Vec<RelayObjectPartIntent>, AccessError> {
+    if body.is_empty() {
+        return Err(AccessError::protocol("relay object ciphertext is empty"));
+    }
+    let count = body.len().div_ceil(RELAY_OBJECT_PART_BYTES);
+    if count > MAX_RELAY_OBJECT_PARTS {
+        return Err(AccessError {
+            kind: AccessErrorKind::Protocol,
+            status: None,
+            code: Some(ErrorCode::PayloadTooLarge),
+            message: "relay object exceeds the maximum part count".into(),
+            reason: String::new(),
+        });
+    }
+    let mut parts = Vec::with_capacity(count);
+    for (index, chunk) in body.chunks(RELAY_OBJECT_PART_BYTES).enumerate() {
+        let part_number =
+            u32::try_from(index + 1).map_err(|_| AccessError::protocol("too many parts"))?;
+        parts.push(RelayObjectPartIntent {
+            part_number,
+            part_bytes: chunk.len() as u64,
+            md5: Md5::digest(chunk).to_vec(),
+        });
+    }
+    Ok(parts)
+}
+
+/// A reservation must describe exactly one backend. Both carriers together,
+/// neither carrier, or a malformed part manifest could let a caller upload to
+/// a destination the server did not authorize.
+fn validate_relay_object_reservation(
+    reservation: &RelayObjectReservation,
+) -> Result<(), AccessError> {
+    if reservation.object_id.is_empty()
+        || reservation.object_id.len() != 32
+        || !reservation
+            .object_id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(AccessError::protocol("invalid relay object reservation"));
+    }
+    match (
+        reservation.upload_path.is_empty(),
+        reservation.upload_parts.is_empty(),
+    ) {
+        (false, true) => Ok(()),
+        (true, false) => {
+            if reservation.upload_parts.len() > MAX_RELAY_OBJECT_PARTS {
+                return Err(AccessError::protocol(
+                    "relay object reservation has too many parts",
+                ));
+            }
+            for (index, part) in reservation.upload_parts.iter().enumerate() {
+                validate_part_grant(part, index)?;
+            }
+            Ok(())
+        }
+        _ => Err(AccessError::protocol(
+            "relay object reservation does not select exactly one backend",
+        )),
+    }
+}
+
+fn validate_part_grant(part: &RelayObjectPartGrant, index: usize) -> Result<(), AccessError> {
+    let expected = u32::try_from(index + 1)
+        .map_err(|_| AccessError::protocol("invalid relay object part grant"))?;
+    if part.part_number != expected
+        || part.part_bytes == 0
+        || part.md5.len() != 16
+        || part.expires_at_unix_ms <= 0
+        || part.url.is_empty()
+        || part.url.len() > MAX_PLAN_URL_BYTES
+        || part.headers.len() > MAX_PLAN_HEADERS
+    {
+        return Err(AccessError::protocol("invalid relay object part grant"));
+    }
+    Ok(())
+}
+
+/// The plan is a capability for the exact object the reference names. A
+/// mismatched owner, length or digest is treated as a substituted object and
+/// rejected before any provider request.
+fn validate_download_plan(
+    reference: &PayloadReference,
+    plan: &RelayObjectDownloadPlan,
+) -> Result<(), AccessError> {
+    if plan.owner_node_id.is_empty() || plan.owner_node_id != reference.owner_node_id {
+        return Err(AccessError::protocol(
+            "relay object download plan owner does not match the reference",
+        ));
+    }
+    if plan.ciphertext_bytes != reference.ciphertext_bytes
+        || plan.ciphertext_bytes == 0
+        || plan.sha256.len() != 32
+        || plan.sha256.as_slice() != reference.sha256.as_slice()
+    {
+        return Err(AccessError::protocol(
+            "relay object download plan does not match the reference",
+        ));
+    }
+    if plan.expires_at_unix_ms <= now_unix_ms() {
+        return Err(AccessError::protocol(
+            "relay object download plan has expired",
+        ));
+    }
+    if plan.url.is_empty()
+        || plan.url.len() > MAX_PLAN_URL_BYTES
+        || plan.headers.len() > MAX_PLAN_HEADERS
+    {
+        return Err(AccessError::protocol("invalid relay object download plan"));
+    }
+    Ok(())
+}
+
+fn verify_reference_bytes(reference: &PayloadReference, bytes: &[u8]) -> Result<(), AccessError> {
+    if bytes.len() as u64 != reference.ciphertext_bytes {
+        return Err(AccessError::protocol(
+            "relay object length does not match the reference",
+        ));
+    }
+    if crate::util::sha256(bytes).as_slice() != reference.sha256.as_slice() {
+        return Err(AccessError::protocol(
+            "relay object digest does not match the reference",
+        ));
+    }
+    Ok(())
+}
+
+fn signed_url(raw: &str) -> Result<Url, AccessError> {
+    let url = Url::parse(raw).map_err(|_| AccessError::protocol("invalid signed object URL"))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(AccessError::protocol("invalid signed object URL"));
+    }
+    Ok(url)
+}
+
+/// Apply one server-supplied header verbatim. Credential-bearing or
+/// request-framing names are refused so a plan can never forward the WhaleRein
+/// bearer, redirect the connection or smuggle a body length.
+///
+/// A provider part signature covers `Content-Length`, and Access forwards that
+/// signed header. The upload already sets the exact part length, so a listed
+/// value is accepted only when it matches and is then skipped instead of being
+/// duplicated. A download has no body, so any listed length is refused.
+fn apply_signed_header(
+    builder: reqwest::RequestBuilder,
+    header: &RelayObjectHeader,
+    body_length: Option<u64>,
+) -> Result<reqwest::RequestBuilder, AccessError> {
+    let name = header.name.trim().to_ascii_lowercase();
+    if name == "content-length" {
+        let listed = header.value.trim().parse::<u64>().ok();
+        return match (body_length, listed) {
+            (Some(expected), Some(listed)) if expected == listed => Ok(builder),
+            _ => Err(AccessError::protocol("invalid signed object header")),
+        };
+    }
+    if name.is_empty()
+        || header.value.len() > MAX_SIGNED_HEADER_VALUE_BYTES
+        || matches!(
+            name.as_str(),
+            "authorization"
+                | "proxy-authorization"
+                | "cookie"
+                | "host"
+                | "transfer-encoding"
+                | "connection"
+        )
+    {
+        return Err(AccessError::protocol("invalid signed object header"));
+    }
+    let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+        .map_err(|_| AccessError::protocol("invalid signed object header"))?;
+    let value = reqwest::header::HeaderValue::from_str(&header.value)
+        .map_err(|_| AccessError::protocol("invalid signed object header"))?;
+    Ok(builder.header(name, value))
+}
+
+/// Whether an Access error means "this deployment has no part uploads".
+///
+/// Access is authoritative and may express the rejection as a 409 backend or
+/// contract mismatch, or as a request-level `invalid_argument` when the body
+/// fails validation. Any other error is final. Callers retry at most once and
+/// only with the same signed reservation, now without parts.
+fn indicates_http_only_deployment(error: &AccessError) -> bool {
+    match error.status {
+        Some(409) => matches!(
+            error.reason.as_str(),
+            "backend_mismatch" | "contract_mismatch"
+        ),
+        Some(400) => error.code == Some(ErrorCode::InvalidArgument),
+        _ => false,
+    }
+}
+
+/// Best-effort release for a reservation abandoned by cancellation. A dropped
+/// future cannot await the DELETE, so it schedules one bounded request; a
+/// normal failure path also relies on the same idempotent release.
+struct RelayObjectAbort<'a> {
+    client: &'a AccessClient,
+    object_id: String,
+    armed: bool,
+}
+
+impl<'a> RelayObjectAbort<'a> {
+    fn new(client: &'a AccessClient, object_id: &str) -> Self {
+        Self {
+            client,
+            object_id: object_id.to_owned(),
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RelayObjectAbort<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let client = self.client.clone();
+        let object_id = std::mem::take(&mut self.object_id);
+        // Ciphertext, URLs and object identity are never logged.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(async move {
+                let _ = client.delete_relay_object(&object_id).await;
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1775,9 +2304,14 @@ mod transport_tests {
 mod relay_tests {
     use super::*;
     use crate::access::transport::resolve_reference;
-    use crate::api::test_support::{MockResponse, MockServer};
+    use crate::api::test_support::{read_request, MockRequest, MockResponse, MockServer};
     use std::sync::{Arc, Mutex};
-    use whalerein_proto::{PayloadPurpose, RelayObject, RelayObjectReservation};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use whalerein_proto::{
+        PayloadPurpose, RelayObject, RelayObjectHeader, RelayObjectPartGrant,
+        RelayObjectReservation,
+    };
 
     fn reference(bytes: &[u8]) -> PayloadReference {
         PayloadReference {
@@ -1790,42 +2324,191 @@ mod relay_tests {
         }
     }
 
+    fn reserve_request(body: &[u8]) -> RelayObjectReserveRequest {
+        RelayObjectReserveRequest {
+            relay_version: RELAY_EPOCH_V6,
+            host_id: "h".into(),
+            device_id: "d".into(),
+            session_id: String::new(),
+            channel_id: "c".into(),
+            purpose: PayloadPurpose::Result as i32,
+            part_id: String::new(),
+            ciphertext_bytes: body.len() as u64,
+            sha256: crate::util::sha256(body).to_vec(),
+            expires_at_unix_ms: 9,
+            signed_at_unix_ms: 0,
+            signature: Vec::new(),
+            request_id: String::new(),
+            enrollment_generation: 0,
+            connection_ref: String::new(),
+            part_intents: Vec::new(),
+        }
+    }
+
+    struct RawResponse {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl RawResponse {
+        fn json<T: serde::Serialize>(status: u16, value: &T) -> Self {
+            Self {
+                status,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: serde_json::to_vec(value).unwrap(),
+            }
+        }
+
+        fn empty(status: u16) -> Self {
+            Self {
+                status,
+                headers: Vec::new(),
+                body: Vec::new(),
+            }
+        }
+    }
+
+    /// A minimal HTTP/1.1 fixture that can script status, headers and body.
+    /// The shared Access mock always reports `Content-Type: application/json`,
+    /// so direct-provider behavior (ETag, media-type selection) needs this.
+    struct RawServer {
+        url: Url,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl RawServer {
+        async fn start(
+            handler: impl Fn(MockRequest) -> RawResponse + Send + Sync + 'static,
+        ) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let handler = Arc::new(handler);
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let handler = handler.clone();
+                    tokio::spawn(async move {
+                        if let Some(request) = read_request(&mut stream).await {
+                            let response = handler(request);
+                            let reason = if response.status < 300 { "OK" } else { "Error" };
+                            let mut head = format!(
+                                "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                                response.status,
+                                reason,
+                                response.body.len()
+                            );
+                            for (name, value) in response.headers {
+                                head.push_str(&format!("{name}: {value}\r\n"));
+                            }
+                            head.push_str("\r\n");
+                            let _ = stream.write_all(head.as_bytes()).await;
+                            let _ = stream.write_all(&response.body).await;
+                            let _ = stream.shutdown().await;
+                        }
+                    });
+                }
+            });
+            Self {
+                url: Url::parse(&format!("http://{address}")).unwrap(),
+                task,
+            }
+        }
+
+        fn url(&self) -> Url {
+            self.url.clone()
+        }
+    }
+
+    impl Drop for RawServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    fn shared_base() -> Arc<Mutex<Option<String>>> {
+        Arc::new(Mutex::new(None))
+    }
+
+    fn base_url(shared: &Arc<Mutex<Option<String>>>) -> String {
+        shared
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("base url")
+            .trim_end_matches('/')
+            .to_owned()
+    }
+
     #[tokio::test]
-    async fn reserves_uploads_and_finishes_exact_ciphertext_in_order() {
+    async fn probes_with_parts_then_retries_once_without_them_for_an_http_deployment() {
         let calls = Arc::new(Mutex::new(Vec::<String>::new()));
         let observed = calls.clone();
         let object_id = "c".repeat(32);
-        let served_object_id = object_id.clone();
-        let server = MockServer::start(Arc::new(move |mock| {
+        let served = object_id.clone();
+        let body = b"cipher-!".to_vec();
+        let served_body = body.clone();
+        let server = RawServer::start(move |mock| {
             observed
                 .lock()
                 .unwrap()
                 .push(format!("{} {}", mock.method, mock.path));
             match (mock.method.as_str(), mock.path.as_str()) {
-                ("POST", "/v1/relay/objects") => MockResponse::json(
-                    200,
-                    &RelayObjectReservation {
-                        object_id: served_object_id.clone(),
-                        owner_node_id: "node-1".into(),
-                        upload_path: format!("/v1/relay/objects/{served_object_id}"),
-                        max_bytes: 8,
-                        expires_at_unix_ms: 9,
-                        upload_timeout_ms: 5_000,
-                    },
-                ),
-                ("PUT", path) if path == format!("/v1/relay/objects/{served_object_id}") => {
-                    assert_eq!(mock.headers.get("whalerein-relay-epoch").unwrap(), "5");
-                    assert_eq!(mock.headers.get("content-length").unwrap(), "8");
-                    assert_eq!(mock.body, b"cipher-!");
-                    MockResponse::empty(204)
+                ("POST", "/v1/relay/objects") => {
+                    let reserve: RelayObjectReserveRequest =
+                        serde_json::from_slice(&mock.body).unwrap();
+                    assert_eq!(reserve.relay_version, RELAY_EPOCH_V6);
+                    if reserve.part_intents.is_empty() {
+                        assert_eq!(mock.headers.get("whalerein-relay-epoch").unwrap(), "6");
+                        return RawResponse::json(
+                            200,
+                            &RelayObjectReservation {
+                                object_id: served.clone(),
+                                owner_node_id: "node-1".into(),
+                                upload_path: format!("/v1/relay/objects/{served}"),
+                                max_bytes: 8,
+                                expires_at_unix_ms: 9,
+                                upload_timeout_ms: 5_000,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    // The first probe always declares the exact manifest.
+                    assert_eq!(reserve.part_intents.len(), 1);
+                    assert_eq!(reserve.part_intents[0].part_number, 1);
+                    assert_eq!(reserve.part_intents[0].part_bytes, 8);
+                    // An `access-http` deployment rejects parts by contract,
+                    // and the client retries the same reservation once.
+                    RawResponse::json(
+                        409,
+                        &whalerein_proto::ErrorResponse {
+                            code: ErrorCode::Conflict as i32,
+                            message: "parts are not supported".into(),
+                            reason: "contract_mismatch".into(),
+                            ..Default::default()
+                        },
+                    )
                 }
-                ("POST", path)
-                    if path == format!("/v1/relay/objects/{served_object_id}/finish") =>
-                {
-                    MockResponse::json(
+                ("PUT", path) if path == format!("/v1/relay/objects/{served}") => {
+                    assert_eq!(mock.headers.get("whalerein-relay-epoch").unwrap(), "6");
+                    assert_eq!(mock.headers.get("content-length").unwrap(), "8");
+                    assert_eq!(
+                        mock.headers.get("authorization").unwrap(),
+                        "Bearer device-token"
+                    );
+                    assert_eq!(mock.body, served_body);
+                    RawResponse::empty(204)
+                }
+                ("POST", path) if path == format!("/v1/relay/objects/{served}/finish") => {
+                    let finish: RelayObjectFinishRequest =
+                        serde_json::from_slice(&mock.body).unwrap();
+                    assert!(finish.completed_parts.is_empty());
+                    RawResponse::json(
                         200,
                         &RelayObject {
-                            object_id: served_object_id.clone(),
+                            object_id: served.clone(),
                             owner_node_id: "node-1".into(),
                             purpose: PayloadPurpose::Result as i32,
                             ciphertext_bytes: 8,
@@ -1834,52 +2517,20 @@ mod relay_tests {
                         },
                     )
                 }
-                _ => MockResponse::empty(404),
+                _ => RawResponse::empty(404),
             }
-        }))
+        })
         .await;
         let client = AccessClient::new(server.url(), Some("device-token".into())).unwrap();
-        let reservation = client
-            .reserve_relay_object(&RelayObjectReserveRequest {
-                relay_version: RELAY_EPOCH_V5,
-                host_id: "h".into(),
-                device_id: "d".into(),
-                session_id: String::new(),
-                channel_id: "c".into(),
-                purpose: PayloadPurpose::Result as i32,
-                part_id: String::new(),
-                ciphertext_bytes: 8,
-                sha256: crate::util::sha256(b"cipher-!").to_vec(),
-                expires_at_unix_ms: 9,
-                signed_at_unix_ms: 0,
-                signature: Vec::new(),
-                request_id: String::new(),
-                enrollment_generation: 0,
-                connection_ref: String::new(),
-            })
-            .await
-            .unwrap();
-        client
-            .upload_relay_object(&reservation, b"cipher-!")
-            .await
-            .unwrap();
         let object = client
-            .finish_relay_object(
-                &object_id,
-                &RelayObjectFinishRequest {
-                    relay_version: RELAY_EPOCH_V5,
-                    ciphertext_bytes: 8,
-                    sha256: crate::util::sha256(b"cipher-!").to_vec(),
-                    signed_at_unix_ms: 0,
-                    signature: Vec::new(),
-                },
-            )
+            .publish_relay_object(&reserve_request(&body), &body)
             .await
             .unwrap();
         assert_eq!(object.object_id, object_id);
         assert_eq!(
             *calls.lock().unwrap(),
             vec![
+                "POST /v1/relay/objects".to_owned(),
                 "POST /v1/relay/objects".to_owned(),
                 format!("PUT /v1/relay/objects/{object_id}"),
                 format!("POST /v1/relay/objects/{object_id}/finish"),
@@ -1888,7 +2539,352 @@ mod relay_tests {
     }
 
     #[tokio::test]
-    async fn resolves_an_exact_reference_and_rejects_truncation_and_corruption() {
+    async fn uploads_every_part_with_listed_headers_and_finishes_the_manifest() {
+        let base = shared_base();
+        let served_base = base.clone();
+        let object_id = "d".repeat(32);
+        let served_object = object_id.clone();
+        let finish_object = object_id.clone();
+        let body = vec![7u8; RELAY_OBJECT_PART_BYTES + 5];
+        let served_body = body.clone();
+        let expected_digest = crate::util::sha256(&body).to_vec();
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let observed = calls.clone();
+        let expected_first_md5 = Md5::digest(&body[..RELAY_OBJECT_PART_BYTES]).to_vec();
+        let expected_last_md5 = Md5::digest(&body[RELAY_OBJECT_PART_BYTES..]).to_vec();
+        let server = RawServer::start(move |mock| {
+            observed
+                .lock()
+                .unwrap()
+                .push(format!("{} {}", mock.method, mock.path));
+            match (mock.method.as_str(), mock.path.as_str()) {
+                ("POST", "/v1/relay/objects") => {
+                    let reserve: RelayObjectReserveRequest =
+                        serde_json::from_slice(&mock.body).unwrap();
+                    assert_eq!(reserve.part_intents.len(), 2);
+                    assert_eq!(reserve.part_intents[0].part_bytes, 8 * 1024 * 1024);
+                    assert_eq!(reserve.part_intents[0].md5, expected_first_md5);
+                    assert_eq!(reserve.part_intents[1].part_number, 2);
+                    assert_eq!(reserve.part_intents[1].part_bytes, 5);
+                    assert_eq!(reserve.part_intents[1].md5, expected_last_md5);
+                    let grants = reserve
+                        .part_intents
+                        .iter()
+                        .map(|part| RelayObjectPartGrant {
+                            part_number: part.part_number,
+                            part_bytes: part.part_bytes,
+                            md5: part.md5.clone(),
+                            url: format!("{}/part/{}", base_url(&served_base), part.part_number),
+                            headers: vec![
+                                RelayObjectHeader {
+                                    name: "Content-Length".into(),
+                                    value: part.part_bytes.to_string(),
+                                },
+                                RelayObjectHeader {
+                                    name: "Content-MD5".into(),
+                                    value: base64::engine::general_purpose::STANDARD
+                                        .encode(&part.md5),
+                                },
+                                RelayObjectHeader {
+                                    name: "x-provider".into(),
+                                    value: "yes".into(),
+                                },
+                            ],
+                            expires_at_unix_ms: now_unix_ms() + 60_000,
+                        })
+                        .collect();
+                    RawResponse::json(
+                        200,
+                        &RelayObjectReservation {
+                            object_id: served_object.clone(),
+                            owner_node_id: "node-1".into(),
+                            upload_path: String::new(),
+                            max_bytes: served_body.len() as u64,
+                            expires_at_unix_ms: now_unix_ms() + 60_000,
+                            upload_timeout_ms: 5_000,
+                            upload_parts: grants,
+                            upload_id: "upload-1".into(),
+                            part_expires_at_unix_ms: now_unix_ms() + 60_000,
+                        },
+                    )
+                }
+                ("PUT", "/part/1") => {
+                    assert_eq!(mock.body.len(), RELAY_OBJECT_PART_BYTES);
+                    assert_part_headers(&mock, &expected_first_md5);
+                    RawResponse {
+                        status: 200,
+                        headers: vec![("ETag".into(), "\"etag-1\"".into())],
+                        body: Vec::new(),
+                    }
+                }
+                ("PUT", "/part/2") => {
+                    assert_eq!(mock.body, &served_body[RELAY_OBJECT_PART_BYTES..]);
+                    assert_part_headers(&mock, &expected_last_md5);
+                    RawResponse {
+                        status: 200,
+                        headers: vec![("ETag".into(), "\"etag-2\"".into())],
+                        body: Vec::new(),
+                    }
+                }
+                ("POST", path) if path == format!("/v1/relay/objects/{finish_object}/finish") => {
+                    let finish: RelayObjectFinishRequest =
+                        serde_json::from_slice(&mock.body).unwrap();
+                    assert_eq!(
+                        finish
+                            .completed_parts
+                            .iter()
+                            .map(|part| (part.part_number, part.etag.as_str(), part.part_bytes))
+                            .collect::<Vec<_>>(),
+                        vec![
+                            (1, "\"etag-1\"", RELAY_OBJECT_PART_BYTES as u64),
+                            (2, "\"etag-2\"", 5),
+                        ]
+                    );
+                    RawResponse::json(
+                        200,
+                        &RelayObject {
+                            object_id: finish_object.clone(),
+                            owner_node_id: "node-1".into(),
+                            purpose: PayloadPurpose::Result as i32,
+                            ciphertext_bytes: served_body.len() as u64,
+                            sha256: expected_digest.clone(),
+                            expires_at_unix_ms: now_unix_ms() + 60_000,
+                        },
+                    )
+                }
+                _ => RawResponse::empty(404),
+            }
+        })
+        .await;
+        *base.lock().unwrap() = Some(server.url().to_string());
+        let client = AccessClient::new(server.url(), Some("device-token".into())).unwrap();
+        let object = client
+            .publish_relay_object(&reserve_request(&body), &body)
+            .await
+            .unwrap();
+        assert_eq!(object.object_id, object_id);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                "POST /v1/relay/objects".to_owned(),
+                "PUT /part/1".to_owned(),
+                "PUT /part/2".to_owned(),
+                format!("POST /v1/relay/objects/{object_id}/finish"),
+            ]
+        );
+    }
+
+    fn assert_part_headers(mock: &MockRequest, md5: &[u8]) {
+        // The provider URL receives every planned header verbatim and never
+        // the WhaleRein bearer or trace header.
+        assert_eq!(
+            mock.headers.get("content-md5").unwrap(),
+            &base64::engine::general_purpose::STANDARD.encode(md5)
+        );
+        assert_eq!(mock.headers.get("x-provider").unwrap(), "yes");
+        assert!(!mock.headers.contains_key("authorization"));
+        assert!(!mock.headers.contains_key("x-whalerein-trace-id"));
+    }
+
+    #[tokio::test]
+    async fn a_json_download_plan_fetches_the_signed_url_and_verifies_the_bytes() {
+        let body = b"payload".to_vec();
+        let base = shared_base();
+        let served_base = base.clone();
+        let signed_calls = Arc::new(Mutex::new(0u32));
+        let observed_signed = signed_calls.clone();
+        let object_id = "b".repeat(32);
+        let served_object = object_id.clone();
+        let plan_body = body.clone();
+        let server = MockServer::start(Arc::new(move |mock| {
+            match (mock.method.as_str(), mock.path.as_str()) {
+                ("GET", path) if path == format!("/v1/relay/objects/{served_object}") => {
+                    assert!(mock
+                        .headers
+                        .get("accept")
+                        .unwrap()
+                        .contains("application/json"));
+                    MockResponse::json(
+                        200,
+                        &RelayObjectDownloadPlan {
+                            url: format!("{}/signed/object", base_url(&served_base)),
+                            headers: vec![RelayObjectHeader {
+                                name: "x-signed".into(),
+                                value: "yes".into(),
+                            }],
+                            expires_at_unix_ms: now_unix_ms() + 60_000,
+                            ciphertext_bytes: plan_body.len() as u64,
+                            sha256: crate::util::sha256(&plan_body).to_vec(),
+                            owner_node_id: "node-1".into(),
+                        },
+                    )
+                }
+                ("GET", "/signed/object") => {
+                    *observed_signed.lock().unwrap() += 1;
+                    assert_eq!(mock.headers.get("x-signed").unwrap(), "yes");
+                    assert!(!mock.headers.contains_key("authorization"));
+                    MockResponse {
+                        status: 200,
+                        body: plan_body.clone(),
+                        delay_ms: 0,
+                    }
+                }
+                _ => MockResponse::empty(404),
+            }
+        }))
+        .await;
+        *base.lock().unwrap() = Some(server.url().to_string());
+        let client = AccessClient::new(server.url(), Some("device-token".into())).unwrap();
+        let bytes = resolve_reference(&client, &reference(b"payload"), 1024)
+            .await
+            .unwrap();
+        assert_eq!(bytes, body);
+        assert_eq!(*signed_calls.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_mismatched_or_expired_download_plan_is_rejected_before_the_signed_url() {
+        for mutate in ["owner", "length", "digest", "expired", "url"] {
+            let signed_calls = Arc::new(Mutex::new(0u32));
+            let observed_signed = signed_calls.clone();
+            let base = shared_base();
+            let served_base = base.clone();
+            let object_id = "b".repeat(32);
+            let served_object = object_id.clone();
+            let server = MockServer::start(Arc::new(move |mock| {
+                match (mock.method.as_str(), mock.path.as_str()) {
+                    ("GET", path) if path == format!("/v1/relay/objects/{served_object}") => {
+                        let mut plan = RelayObjectDownloadPlan {
+                            url: format!("{}/signed/object", base_url(&served_base)),
+                            headers: Vec::new(),
+                            expires_at_unix_ms: now_unix_ms() + 60_000,
+                            ciphertext_bytes: 7,
+                            sha256: crate::util::sha256(b"payload").to_vec(),
+                            owner_node_id: "node-1".into(),
+                        };
+                        match mutate {
+                            "owner" => plan.owner_node_id = "other".into(),
+                            "length" => plan.ciphertext_bytes = 8,
+                            "digest" => plan.sha256 = vec![0; 32],
+                            "expired" => plan.expires_at_unix_ms = now_unix_ms() - 1,
+                            "url" => plan.url.clear(),
+                            _ => unreachable!(),
+                        }
+                        MockResponse::json(200, &plan)
+                    }
+                    ("GET", "/signed/object") => {
+                        *observed_signed.lock().unwrap() += 1;
+                        MockResponse {
+                            status: 200,
+                            body: b"payload".to_vec(),
+                            delay_ms: 0,
+                        }
+                    }
+                    _ => MockResponse::empty(404),
+                }
+            }))
+            .await;
+            *base.lock().unwrap() = Some(server.url().to_string());
+            let client = AccessClient::new(server.url(), Some("device-token".into())).unwrap();
+            let error = client
+                .fetch_relay_object(&reference(b"payload"))
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind, AccessErrorKind::Protocol, "{mutate}");
+            assert_eq!(*signed_calls.lock().unwrap(), 0, "{mutate}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_unexpected_response_shapes_and_unverified_stream_bytes() {
+        let bodies = [
+            // JSON content type with a body that is not a plan.
+            ("application/json", b"ciphertext".to_vec()),
+            // A stream on a JSON-shaped request is just bytes, so a declared
+            // length/digest mismatch still fails before completion.
+            ("application/octet-stream", b"pa".to_vec()),
+            // Neither supported representation is a typed error.
+            ("text/plain", b"payload".to_vec()),
+        ];
+        for (content_type, body) in bodies {
+            let server = RawServer::start(move |_| RawResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), content_type.into())],
+                body: body.clone(),
+            })
+            .await;
+            let client = AccessClient::new(server.url(), Some("device-token".into())).unwrap();
+            let error = client
+                .fetch_relay_object(&reference(b"payload"))
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind, AccessErrorKind::Protocol);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_part_grant_that_disagrees_with_the_manifest_never_uploads() {
+        let base = shared_base();
+        let served_base = base.clone();
+        let body = b"cipher-!".to_vec();
+        let max_bytes = body.len() as u64;
+        let puts = Arc::new(Mutex::new(0u32));
+        let observed_puts = puts.clone();
+        let object_id = "e".repeat(32);
+        let server =
+            RawServer::start(
+                move |mock| match (mock.method.as_str(), mock.path.as_str()) {
+                    ("POST", "/v1/relay/objects") => {
+                        let reserve: RelayObjectReserveRequest =
+                            serde_json::from_slice(&mock.body).unwrap();
+                        let part = &reserve.part_intents[0];
+                        RawResponse::json(
+                            200,
+                            &RelayObjectReservation {
+                                object_id: object_id.clone(),
+                                owner_node_id: "node-1".into(),
+                                upload_path: String::new(),
+                                max_bytes,
+                                expires_at_unix_ms: now_unix_ms() + 60_000,
+                                upload_timeout_ms: 5_000,
+                                upload_parts: vec![RelayObjectPartGrant {
+                                    part_number: part.part_number,
+                                    part_bytes: part.part_bytes,
+                                    // The grant names different bytes than the frozen
+                                    // manifest, so the client refuses to upload.
+                                    md5: vec![0; 16],
+                                    url: format!("{}/part/1", base_url(&served_base)),
+                                    headers: Vec::new(),
+                                    expires_at_unix_ms: now_unix_ms() + 60_000,
+                                }],
+                                upload_id: "upload-1".into(),
+                                part_expires_at_unix_ms: now_unix_ms() + 60_000,
+                            },
+                        )
+                    }
+                    ("PUT", _) => {
+                        *observed_puts.lock().unwrap() += 1;
+                        RawResponse::empty(200)
+                    }
+                    ("DELETE", _) => {
+                        RawResponse::json(200, &RelayObjectDeleteResult { cancelled: true })
+                    }
+                    _ => RawResponse::empty(404),
+                },
+            )
+            .await;
+        *base.lock().unwrap() = Some(server.url().to_string());
+        let client = AccessClient::new(server.url(), Some("device-token".into())).unwrap();
+        let error = client
+            .publish_relay_object(&reserve_request(&body), &body)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, AccessErrorKind::Protocol);
+        assert_eq!(*puts.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn resolves_an_exact_stream_and_rejects_truncation_and_corruption() {
         for (body, expected) in [
             (b"payload".to_vec(), true),
             (b"payloa".to_vec(), false),
@@ -1933,6 +2929,66 @@ mod relay_tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, Some(ErrorCode::Expired));
+    }
+
+    #[test]
+    fn signed_headers_accept_the_matching_part_length_and_refuse_unsafe_values() {
+        let header = |name: &str, value: &str| RelayObjectHeader {
+            name: name.into(),
+            value: value.into(),
+        };
+        let builder = || reqwest::Client::new().put("http://127.0.0.1/object");
+        // Access signs the exact part length into the provider grant. The
+        // upload already sets it, so the listed value is accepted and skipped.
+        assert!(apply_signed_header(builder(), &header("Content-Length", "8"), Some(8)).is_ok());
+        assert!(apply_signed_header(builder(), &header("content-length", " 8 "), Some(8)).is_ok());
+        // A different length, a non-numeric value, or any length on a bodyless
+        // download is refused before a request is sent.
+        assert!(apply_signed_header(builder(), &header("Content-Length", "9"), Some(8)).is_err());
+        assert!(
+            apply_signed_header(builder(), &header("Content-Length", "eight"), Some(8)).is_err()
+        );
+        assert!(apply_signed_header(builder(), &header("Content-Length", "0"), None).is_err());
+        // WhaleRein credentials and request framing never leave the origin.
+        for name in ["Authorization", "Cookie", "Host", "Transfer-Encoding"] {
+            assert!(apply_signed_header(builder(), &header(name, "x"), Some(8)).is_err());
+        }
+        assert!(apply_signed_header(builder(), &header("Content-MD5", "md5"), Some(8)).is_ok());
+    }
+
+    #[test]
+    fn object_transport_reasons_keep_their_numeric_codes() {
+        for (status, code, reason, expected) in [
+            (
+                409,
+                ErrorCode::Conflict,
+                "backend_mismatch",
+                ErrorCode::Conflict,
+            ),
+            (
+                409,
+                ErrorCode::Conflict,
+                "contract_mismatch",
+                ErrorCode::Conflict,
+            ),
+            (
+                503,
+                ErrorCode::Unavailable,
+                "provider_unavailable",
+                ErrorCode::Unavailable,
+            ),
+        ] {
+            let error = AccessError {
+                kind: AccessErrorKind::Http,
+                status: Some(status),
+                code: Some(code),
+                message: "rejected".into(),
+                reason: reason.into(),
+            };
+            assert!(error.terminal_authority_reason().is_none());
+            let mapped = crate::api::CoreError::from(error);
+            assert_eq!(mapped.code(), error_code_name(expected), "{reason}");
+        }
     }
 }
 

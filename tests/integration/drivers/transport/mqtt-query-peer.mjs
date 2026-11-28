@@ -1,4 +1,4 @@
-// Raw MQTT 5 peer for the epoch-5 reserved-property and reply-target rules.
+// Raw MQTT 5 peer for the epoch-6 reserved-property and reply-target rules.
 //
 // Modes:
 //   forge <hostId> <deviceId> <deviceToken> <accessPassword>
@@ -63,7 +63,7 @@ function hostRequest(hostId, deviceId) {
     device_id: deviceId,
     kind: 'REQUEST_KIND_QUERY',
     protocol_version: 1,
-    relay_version: 5,
+    relay_version: 6,
     expires_at_unix_ms: Date.now() + 30000,
     body: randomBytes(32),
   })
@@ -188,7 +188,7 @@ async function target(hostId, deviceId, token, accessPassword) {
       device_id: deviceId,
       status: 'succeeded',
       protocol_version: 1,
-      relay_version: 5,
+      relay_version: 6,
       result_body: randomBytes(16),
     })
     await access.publishAsync(replyTopic, result('stale-target'), {

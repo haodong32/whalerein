@@ -120,7 +120,7 @@ function request({ channel, payload, kind = 'REQUEST_KIND_QUERY', commandId = ''
     payload_digest: commandId === '' ? new Uint8Array(0) : sha256Bytes(frame),
     expires_at_unix_ms: deadline,
     protocol_version: 1,
-    relay_version: 5,
+    relay_version: 6,
     channel_id: channel.channelId,
     body: frame,
     connection_ref: channel.connectionRef,

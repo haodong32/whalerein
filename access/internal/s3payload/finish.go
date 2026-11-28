@@ -1,0 +1,152 @@
+package s3payload
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/whalerein/whalerein/access/internal/store"
+)
+
+// Finish validates the receiver's part receipt against the frozen manifest,
+// completes the multipart upload at the provider and only publishes the row
+// after HeadObject proves the exact ciphertext length.
+//
+// Outcomes:
+//   - confirmed: row is ready and a publication receipt is returned;
+//   - pending: the provider may have applied the completion but Access could
+//     not prove it. The row stays reserved and charged; Recover or a retry
+//     reconciles it without inventing a ready object;
+//   - failed: the provider definitively rejected the attempt. The row is
+//     fenced for cleanup and its charge is released only after confirmed
+//     deletion.
+func (s *Service) Finish(ctx context.Context, objectID string, parts []PartResult, now time.Time) (store.PayloadObject, error) {
+	if s == nil || s.store == nil {
+		return store.PayloadObject{}, fmt.Errorf("%w: service is not initialized", ErrUnavailable)
+	}
+	if err := validateObjectID(objectID); err != nil {
+		return store.PayloadObject{}, err
+	}
+	if now.IsZero() {
+		now = s.now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	object, err := s.loadObject(ctx, objectID)
+	if err != nil {
+		return store.PayloadObject{}, err
+	}
+	manifest, err := decodePartManifest(object.PartManifest)
+	if err != nil {
+		return store.PayloadObject{}, err
+	}
+	if err := matchPartResults(manifest, parts); err != nil {
+		return store.PayloadObject{}, err
+	}
+	switch object.State {
+	case store.PayloadReady:
+		// A repeated Finish after a durable confirmation is idempotent and must
+		// not touch the provider again.
+		if !object.ExpiresAt.After(now) {
+			return store.PayloadObject{}, ErrExpired
+		}
+		return object, nil
+	case store.PayloadReserved:
+	case store.PayloadExpired, store.PayloadDeleted:
+		return store.PayloadObject{}, ErrExpired
+	default:
+		return store.PayloadObject{}, ErrNotReady
+	}
+	if object.UploadID == "" || object.UploadKey == "" {
+		return store.PayloadObject{}, fmt.Errorf("%w: reservation has no upload identity", ErrConflict)
+	}
+	if !object.ExpiresAt.After(now) {
+		s.scheduleCleanup(object.ObjectID)
+		return store.PayloadObject{}, ErrExpired
+	}
+
+	completeErr := s.completeUpload(ctx, object.UploadKey, object.UploadID, parts)
+	if completeErr != nil {
+		switch classifyProviderError(completeErr) {
+		case providerAmbiguous:
+			// Keep reserved and charged. Never publish from a guess and never
+			// abort: the provider may already hold a complete object.
+			return store.PayloadObject{}, ambiguousError("complete multipart upload")
+		case providerNotFound:
+			// A retry after a lost response commonly lands here: the first
+			// completion consumed the upload id. Publish only if the exact
+			// object is now visible; otherwise the attempt is definitively gone.
+			return s.reconcileAfterMissingUpload(ctx, object, now)
+		default:
+			s.scheduleCleanup(object.ObjectID)
+			return store.PayloadObject{}, definitiveError("complete multipart upload", completeErr)
+		}
+	}
+	return s.confirmCompleted(ctx, object, now)
+}
+
+// reconcileAfterMissingUpload distinguishes a retry after an ambiguous earlier
+// completion from an upload that genuinely vanished. Only an exact provider
+// object can be published.
+func (s *Service) reconcileAfterMissingUpload(ctx context.Context, object store.PayloadObject, now time.Time) (store.PayloadObject, error) {
+	length, found, err := s.headObject(ctx, object.UploadKey)
+	if err != nil {
+		return store.PayloadObject{}, ambiguousError("verify completed object")
+	}
+	if !found {
+		s.scheduleCleanup(object.ObjectID)
+		return store.PayloadObject{}, fmt.Errorf("%w: multipart upload no longer exists", ErrFailed)
+	}
+	if length != object.Length {
+		s.scheduleCleanup(object.ObjectID)
+		return store.PayloadObject{}, fmt.Errorf("%w: %w", ErrFailed, ErrLengthMismatch)
+	}
+	return s.confirmObject(ctx, object, now)
+}
+
+// confirmCompleted verifies a successful completion before publication. The
+// provider receipt is not trusted for length: only HeadObject decides.
+func (s *Service) confirmCompleted(ctx context.Context, object store.PayloadObject, now time.Time) (store.PayloadObject, error) {
+	length, found, err := s.headObject(ctx, object.UploadKey)
+	if err != nil || !found {
+		// The completion succeeded, so absence here is a consistency question,
+		// not a definitive failure. Preserve the reservation and reconcile.
+		return store.PayloadObject{}, ambiguousError("verify completed object")
+	}
+	if length != object.Length {
+		s.scheduleCleanup(object.ObjectID)
+		return store.PayloadObject{}, fmt.Errorf("%w: %w", ErrFailed, ErrLengthMismatch)
+	}
+	return s.confirmObject(ctx, object, now)
+}
+
+// confirmObject durably publishes one verified object. A store error after the
+// provider object is complete is pending, never failed: the bytes exist and
+// reconciliation can confirm the row without another provider call.
+func (s *Service) confirmObject(ctx context.Context, object store.PayloadObject, now time.Time) (store.PayloadObject, error) {
+	ready, err := s.store.ConfirmPayloadReady(ctx, object.ObjectID, object.Length, object.Digest, now)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			// A concurrent cancel or expiry fenced publication. Cleanup owns the
+			// provider object from here and the charge stays until it is gone.
+			return store.PayloadObject{}, ErrExpired
+		}
+		return store.PayloadObject{}, fmt.Errorf("%w: ready confirmation unavailable", ErrPending)
+	}
+	return ready, nil
+}
+
+func (s *Service) loadObject(ctx context.Context, objectID string) (store.PayloadObject, error) {
+	object, err := s.store.GetPayload(ctx, objectID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.PayloadObject{}, ErrNotFound
+		}
+		return store.PayloadObject{}, fmt.Errorf("%w: metadata unavailable", ErrUnavailable)
+	}
+	if err := s.ownsObject(object); err != nil {
+		return store.PayloadObject{}, err
+	}
+	return object, nil
+}

@@ -1,4 +1,4 @@
-// Calculate the exact encoded epoch-5 request budget for fixture identities.
+// Calculate the exact encoded epoch-6 request budget for fixture identities.
 // No message contents, ciphertext or credential material are emitted.
 //
 // Epoch 5 keeps a small complete request inline and uploads a larger one as a

@@ -82,6 +82,7 @@ func TestRunLineRefreshesPolicyAndLogsFailures(t *testing.T) {
 	ops := make(chan string, 8)
 	manager := testLineManager(t, lineControl(t, nil, ops))
 	cfg := config.Default()
+	cfg.Storage.Backend = config.StorageBackendAccessHTTP
 	cfg.Line.HeartbeatInterval = config.Duration(10 * time.Millisecond)
 	cfg.Line.ReconcileInterval = config.Duration(10 * time.Millisecond)
 	cfg.Line.PolicyTTL = config.Duration(time.Second)

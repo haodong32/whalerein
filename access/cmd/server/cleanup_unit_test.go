@@ -250,6 +250,7 @@ func TestServerStartupFailsClosedAndReleasesOpenedStore(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			closed, migrated := 0, 0
 			cfg := config.Default()
+			cfg.Storage.Backend = config.StorageBackendAccessHTTP
 			cfg.DatabasePath = "fixture"
 			cfg.Broker.URL = "tcp://127.0.0.1:1"
 			cfg.Listen = "127.0.0.1:0"
@@ -504,6 +505,7 @@ func closedListenerOnce(t *testing.T) net.Listener {
 
 func TestRunServerWithStoreStartsServersAndStopsOnCancellation(t *testing.T) {
 	cfg := config.Default()
+	cfg.Storage.Backend = config.StorageBackendAccessHTTP
 	cfg.DatabasePath = "fixture"
 	cfg.PublicURL = "https://access.example.com"
 	cfg.Broker.URL = "tcp://127.0.0.1:1"

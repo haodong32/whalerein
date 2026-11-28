@@ -24,6 +24,8 @@ broker:
   password: "${BROKER_PASSWORD}"
 internal:
   callback_token: "${INTERNAL_TOKEN}"
+storage:
+  backend: access-http
 `
 
 func env(lookup map[string]string) func(string) (string, bool) {

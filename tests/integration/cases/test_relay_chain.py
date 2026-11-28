@@ -60,7 +60,7 @@ def test_ac02_inline_result_stays_inline(scenario, paired_device):
         f"SELECT count(*) FROM {scenario.schema}.requests "
         f"WHERE device_id='{paired_device.identity['device_id']}' AND kind IN (1,2,3)",
     )
-    assert rows.strip() in ("", "0"), "an epoch-5 query must not create a durable request row"
+    assert rows.strip() in ("", "0"), "an epoch-6 query must not create a durable request row"
 
 
 @pytest.mark.relay_directory
@@ -79,7 +79,7 @@ def test_ac01_above_result_uses_the_access_directory(scenario, paired_device):
         f"SELECT count(*) FROM {scenario.schema}.requests "
         f"WHERE device_id='{paired_device.identity['device_id']}' AND kind IN (1,2,3)",
     )
-    assert rows.strip() in ("", "0"), "an epoch-5 query must not create a durable request row"
+    assert rows.strip() in ("", "0"), "an epoch-6 query must not create a durable request row"
     # The directory is real: the case root contains one ready RESULT object.
     objects = psql(
         scenario.schema,
@@ -109,7 +109,7 @@ def test_ac02_duplicate_result_read_is_harmless(scenario, paired_device):
         f"SELECT count(*) FROM {scenario.schema}.requests WHERE kind=2 "
         f"AND device_id='{paired_device.identity['device_id']}'",
     )
-    assert int(rows) == 0, "epoch-5 queries are transient and create no durable row"
+    assert int(rows) == 0, "epoch-6 queries are transient and create no durable row"
 
 
 class LiveTopicObserver:

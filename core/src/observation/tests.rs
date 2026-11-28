@@ -11,7 +11,10 @@ use rumqttc::v5::mqttbytes::v5::{Packet, Publish};
 use rumqttc::v5::mqttbytes::QoS;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use whalerein_proto::{EventEnvelope, EventPayload, SessionKey as WireSessionKey, SessionUpdate};
+use whalerein_proto::{
+    EventEnvelope, EventPayload, PayloadPurpose, PayloadReference, SessionKey as WireSessionKey,
+    SessionUpdate,
+};
 
 async fn setup(sync_history: bool) -> (tempfile::TempDir, Core, FakeAccess, TcpListener) {
     let access = FakeAccess::start().await;
@@ -156,7 +159,7 @@ fn seal(core: &Core, update: SessionUpdate) -> EventEnvelope {
         created_at_unix_ms: 1,
         nonce: frame.nonce,
         ciphertext: frame.ciphertext,
-        relay_version: 5,
+        relay_version: 6,
         ..Default::default()
     }
 }
@@ -832,6 +835,94 @@ async fn session_observation_ac_17_cancellation_stops_an_idle_observation() {
 }
 
 #[tokio::test]
+async fn session_observation_cancellation_interrupts_a_stalled_referenced_fetch() {
+    let (_dir, core, access, listener) = setup(false).await;
+    let key = core.session_key("session-1").await.unwrap();
+    let object_id = "a".repeat(32);
+    let (tx, peer) = spawn_peer(listener);
+    let cancellation = Cancellation::new();
+    let mut observation = core
+        .observe_session(
+            &key,
+            ObservationInterests::questions(),
+            cancellation.clone(),
+        )
+        .await
+        .unwrap();
+    // Seal after the observation owns the current channel, so this control
+    // event is admitted and reaches the referenced-object fetch.
+    let mut envelope = seal(
+        &core,
+        SessionUpdate {
+            watch_id: "watch-1".into(),
+            session: Some(WireSessionKey {
+                host_id: "host-1".into(),
+                session_id: "session-1".into(),
+            }),
+            payload: None,
+        },
+    );
+    let ciphertext = envelope.ciphertext.clone();
+    envelope.ciphertext.clear();
+    envelope.payload_reference = Some(PayloadReference {
+        object_id: object_id.clone(),
+        owner_node_id: "node-1".into(),
+        ciphertext_bytes: ciphertext.len() as u64,
+        sha256: crate::util::sha256(&ciphertext).to_vec(),
+        expires_at_unix_ms: 1,
+        purpose: PayloadPurpose::Result as i32,
+    });
+    // The fake Access holds the object read open for longer than the whole
+    // test, so only cancellation can end the observation promptly.
+    access
+        .host
+        .lock()
+        .unwrap()
+        .relay_objects
+        .insert(object_id, (ciphertext, 5_000));
+    // Wait until the observation acknowledged its subscriptions; a QoS 0
+    // control publication before that would be dropped by the raw peer.
+    let connected = tokio::time::Instant::now() + Duration::from_secs(5);
+    while core
+        .connection_snapshot(&key.host_id)
+        .map(|snapshot| snapshot.state)
+        .unwrap_or(crate::runtime::ConnectionState::Disconnected)
+        != crate::runtime::ConnectionState::Connected
+    {
+        assert!(
+            tokio::time::Instant::now() < connected,
+            "observation never connected"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tx.send(envelope).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while access.host.lock().unwrap().relay_object_reads == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the referenced fetch never started"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    cancellation.cancel();
+    // WatchClosed/revocation and user cancellation share this select, so the
+    // stalled bulk transfer is dropped instead of blocking the observation.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), async {
+            loop {
+                if observation.next_event().await.is_none() {
+                    return;
+                }
+            }
+        })
+        .await
+        .is_ok(),
+        "cancellation did not interrupt the stalled referenced fetch"
+    );
+    peer.abort();
+}
+
+#[tokio::test]
 async fn session_observation_ac_27_answer_heartbeat_renews_the_original_request_only() {
     let (_dir, core, access, _listener) = setup(false).await;
     let key = core.session_key("session-1").await.unwrap();
@@ -1325,7 +1416,7 @@ async fn session_observation_rejects_an_epoch_three_event() {
     let peer = tokio::spawn(async move {
         let mut stream = subscribe(&listener).await;
         let mut event = delta_event(&peer_core, "session-1", "watch-1", 1, "old");
-        event.relay_version = crate::access::transport::RELAY_EPOCH_V5 - 1;
+        event.relay_version = crate::access::transport::RELAY_EPOCH_V6 - 1;
         // The one-shot event can race the observer's subscription on a loaded
         // host. Repeating the same protocol violation keeps the fixture
         // deterministic; the first received copy still ends the observation.

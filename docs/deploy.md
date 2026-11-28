@@ -138,14 +138,26 @@ reclaimed. Acceptance evidence: `TestRequestMetadataRetentionPolicy` proves an
 expired query row is deleted, the expired command bodies are cleared, and the
 command deduplication row survives exactly once.
 
-## Temporary ciphertext capacity
+## Object transport
 
-Oversized relay payloads and attachment parts use one quota directory per Access
-node (`storage.root_dir`), backed in Compose by the named
-`whalerein-access-payloads` volume. SQLite records every reservation; the
-files are disposable. Capacity is charged from reservation until file deletion,
-so partial, ready and expired ciphertext all count against the configured
-object/host/node limits plus the object and active-upload counts.
+Relay epoch 6 uses exactly one deployment-fixed object transport for every
+relayed payload and attachment part: `storage.backend` is `access-http` or
+`s3`. It is not a per-request selector and there is no runtime fallback or mixed
+mode. SQLite records every reservation and remains authoritative for
+authorization, quota, completion, abort and cleanup in both modes. A configured
+backend that differs from the startup-persisted binding is rejected while any
+object row is live or pending cleanup; switch only after a full drain and
+verified cleanup, as described in
+[the deployment assets](../deploy/README.md#switching-object-transport).
+
+### access-http payload capacity
+
+In `access-http` mode oversized relay payloads and attachment parts use one
+quota directory per Access node (`storage.root_dir`), backed in Compose by the
+named `whalerein-access-payloads` volume. The files are disposable and capacity
+is charged from reservation until file deletion, so partial, ready and expired
+ciphertext all count against the configured object/host/node limits plus the
+object and active-upload counts.
 
 The Compose values are development defaults, not a sizing plan:
 
@@ -168,11 +180,12 @@ check. Startup reconciliation repairs stale
 reservations, orphan files and missing ready files in bounded batches; cleanup
 failures stay charged and retry with bounded backoff.
 
-`/readyz` adds a `storage` check when storage is enabled. It proves the temp
-directory is writable and that free space is at least the reserve. It does not
-prove that the volume is large enough for future growth, that cleanup has
-reclaimed everything, or that no reserved writer is stalled. Watch these bounded
-metrics:
+`/readyz` adds a `storage` check in `access-http` mode when storage is enabled.
+It proves the temp directory is writable and that free space is at least the
+reserve. It does not prove that the volume is large enough for future growth,
+that cleanup has reclaimed everything, or that no reserved writer is stalled. An
+`s3` deployment has no payload-directory check, and neither mode proves provider
+credentials or reachability from `/readyz`. Watch these bounded metrics:
 
 ```text
 payload_free_bytes
@@ -184,14 +197,37 @@ payload_admission_refusals_total
 payload_expired_backlog_seconds
 ```
 
-When the reserve is reached, admission fails closed (`429 quota_exceeded` or
-`503 storage_pressure`); MQTT delivery is not paused by a full payload volume.
-Disabling storage removes the `/readyz` storage check but also disables reference
-resolution, so keep it enabled whenever the envelope can exceed the packet
-budget. Access does not currently validate `max_object_bytes <= envelope_bytes`
-at startup; treat that relation as an operator invariant.
-A real disk-full drill is an environment-specific acceptance item. Do not point
-the volume at a network filesystem or delete files behind Access's back.
+When the reserve is reached in `access-http` mode, admission fails closed
+(`429 quota_exceeded` or `503 storage_pressure`); MQTT delivery is not paused by
+a full payload volume. Disabling storage in `access-http` mode removes the
+`/readyz` storage check but also disables reference resolution, so keep it
+enabled whenever the envelope can exceed the packet budget. Access does not
+currently validate `max_object_bytes <= envelope_bytes` at startup; treat that
+relation as an operator invariant. A real disk-full drill is an
+environment-specific acceptance item. Do not point the volume at a network
+filesystem or delete files behind Access's back.
+
+### s3 provider settings
+
+In `s3` mode Access does not use a payload volume or `storage.root_dir`; it
+issues signed per-part upload grants, validates the ordered part manifest and
+owns Complete/Abort. An authorized object `GET` returns a short-lived
+`RelayObjectDownloadPlan` JSON instead of a stream, and the caller reads the
+signed URL directly. Required settings are `storage.s3.bucket`,
+`storage.s3.region`, `storage.s3.access_key_id` and
+`storage.s3.secret_access_key`; `endpoint` is empty for the provider default or
+an absolute URL for an S3-compatible service. `prefix` must be printable, must
+not start with `/` and must not contain `..`. `presign_ttl` must be positive and
+at most 7 days, and the upload/read timeouts must be positive. Credentials are never written to Compose
+files, logged or included in the redacted configuration summary.
+
+Real COS/provider interoperability, bucket policy, CORS, credential scope, clock
+skew and presign expiry are an **operator gate**: the in-process
+S3-compatible fake used by tests is not evidence for a real provider. Verify the
+provider and run a drain before switching an existing deployment; an S3 URL
+already issued before revocation can read ciphertext until it expires, and
+supported receivers reject late revoked results. There is no automatic fallback
+to `access-http`.
 
 ## SQLite restart, locked storage and disk-full
 

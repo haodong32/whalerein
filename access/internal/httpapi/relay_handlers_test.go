@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/whalerein/whalerein/access/internal/payload"
 	"github.com/whalerein/whalerein/access/internal/relay"
@@ -119,7 +120,7 @@ func relayReserveBody(epoch uint32) []byte {
 
 func TestRelayReserveRouteDecodesAndReturnsReservation(t *testing.T) {
 	f, fake := newRelayFixture(t)
-	recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/relay/objects", relayReserveBody(5), nil)
+	recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/relay/objects", relayReserveBody(relay.Epoch), nil)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
 	}
@@ -133,7 +134,7 @@ func TestRelayReserveRouteDecodesAndReturnsReservation(t *testing.T) {
 		t.Fatalf("reservation = %+v", &reservation)
 	}
 	got := fake.lastReserve
-	if got.RelayVersion != 5 || got.HostID != "h1" || got.DeviceID != "d1" || got.SessionID != "s1" ||
+	if got.RelayVersion != relay.Epoch || got.HostID != "h1" || got.DeviceID != "d1" || got.SessionID != "s1" ||
 		got.ChannelID != "c1" || got.Purpose != whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT ||
 		got.CiphertextBytes != 4 || !bytes.Equal(got.SHA256, []byte("digest")) ||
 		got.ExpiresAtUnixMs != 2 || got.SignedAtUnixMs != 1 || !bytes.Equal(got.Signature, []byte("signature")) {
@@ -143,7 +144,7 @@ func TestRelayReserveRouteDecodesAndReturnsReservation(t *testing.T) {
 
 func TestRelayReserveRoutePassesBearerAndOwnerHeader(t *testing.T) {
 	f, fake := newRelayFixture(t)
-	recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/relay/objects", relayReserveBody(5), map[string]string{
+	recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/relay/objects", relayReserveBody(relay.Epoch), map[string]string{
 		"Authorization":      "Bearer device-token",
 		RelayOwnerNodeHeader: "node-2",
 	})
@@ -192,7 +193,7 @@ func TestRelayUploadRequiresEpochAndStreamsExactBody(t *testing.T) {
 	fake.prepareErr = nil
 
 	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPut, path, []byte("body"), map[string]string{
-		RelayEpochHeader:         "4",
+		RelayEpochHeader:         "6",
 		RelayHostSignedAtHeader:  "1700000000000",
 		RelayHostSignatureHeader: base64.RawURLEncoding.EncodeToString([]byte("sig")),
 		RelayOwnerNodeHeader:     "",
@@ -214,7 +215,7 @@ func TestRelayUploadRequiresEpochAndStreamsExactBody(t *testing.T) {
 func TestRelayUploadCapsBodyAtReservedLength(t *testing.T) {
 	f, fake := newRelayFixture(t)
 	recorder := doRequest(t, f.server.PublicHandler(), http.MethodPut, "/v1/relay/objects/"+relayTestObjectID,
-		[]byte("0123456789"), map[string]string{RelayEpochHeader: "4"})
+		[]byte("0123456789"), map[string]string{RelayEpochHeader: "6"})
 	// The handler caps the stream at the reserved length plus one; the extra
 	// byte is a conflict, never an internal error and never a complete upload.
 	assertError(t, recorder, http.StatusConflict, whalereinv1.ErrorCode_conflict)
@@ -241,7 +242,7 @@ func TestRelayUploadMissingContentLength(t *testing.T) {
 func TestRelayFinishRoute(t *testing.T) {
 	f, fake := newRelayFixture(t)
 	body, _ := protojson.Marshal(&whalereinv1.RelayObjectFinishRequest{
-		RelayVersion: 5, CiphertextBytes: 4, Sha256: []byte("digest"),
+		RelayVersion: relay.Epoch, CiphertextBytes: 4, Sha256: []byte("digest"),
 		SignedAtUnixMs: 1, Signature: []byte("signature"),
 	})
 	recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost,
@@ -257,7 +258,7 @@ func TestRelayFinishRoute(t *testing.T) {
 		object.GetPurpose() != whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT {
 		t.Fatalf("object = %+v", &object)
 	}
-	if fake.lastFinish.ObjectID != relayTestObjectID || fake.lastFinish.RelayVersion != 5 ||
+	if fake.lastFinish.ObjectID != relayTestObjectID || fake.lastFinish.RelayVersion != relay.Epoch ||
 		fake.lastFinish.CiphertextBytes != 4 || !bytes.Equal(fake.lastFinish.SHA256, []byte("digest")) {
 		t.Fatalf("finish request = %+v", fake.lastFinish)
 	}
@@ -276,7 +277,7 @@ func TestRelayFetchStreamsExactCiphertextHeaders(t *testing.T) {
 		Digest: digest, ExpiresAtUnixMs: 1_700_000_000_000,
 	}
 	recorder := doRequest(t, f.server.PublicHandler(), http.MethodGet,
-		"/v1/relay/objects/"+relayTestObjectID, nil, map[string]string{RelayEpochHeader: "4"})
+		"/v1/relay/objects/"+relayTestObjectID, nil, map[string]string{RelayEpochHeader: "6"})
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
 	}
@@ -307,7 +308,7 @@ func TestRelayFetchRequiresEpoch(t *testing.T) {
 func TestRelayDeleteRoute(t *testing.T) {
 	f, fake := newRelayFixture(t)
 	recorder := doRequest(t, f.server.PublicHandler(), http.MethodDelete,
-		"/v1/relay/objects/"+relayTestObjectID, nil, map[string]string{RelayEpochHeader: "4"})
+		"/v1/relay/objects/"+relayTestObjectID, nil, map[string]string{RelayEpochHeader: "6"})
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
 	}
@@ -321,7 +322,7 @@ func TestRelayDeleteRoute(t *testing.T) {
 
 	fake.deleteResult = relay.DeleteResult{Cancelled: false}
 	recorder = doRequest(t, f.server.PublicHandler(), http.MethodDelete,
-		"/v1/relay/objects/"+relayTestObjectID, nil, map[string]string{RelayEpochHeader: "4"})
+		"/v1/relay/objects/"+relayTestObjectID, nil, map[string]string{RelayEpochHeader: "6"})
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d", recorder.Code)
 	}
@@ -337,7 +338,7 @@ func TestRelayWrongOwnerHeaderAndReason(t *testing.T) {
 	f, fake := newRelayFixture(t)
 	fake.fetchErr = &relay.WrongOwnerError{Requested: "node-2"}
 	recorder := doRequest(t, f.server.PublicHandler(), http.MethodGet,
-		"/v1/relay/objects/"+relayTestObjectID, nil, map[string]string{RelayEpochHeader: "4"})
+		"/v1/relay/objects/"+relayTestObjectID, nil, map[string]string{RelayEpochHeader: "6"})
 	assertError(t, recorder, http.StatusConflict, whalereinv1.ErrorCode_conflict)
 	if recorder.Header().Get(RelayOwnerNodeHeader) != "node-2" {
 		t.Fatalf("owner header = %q", recorder.Header().Get(RelayOwnerNodeHeader))
@@ -370,13 +371,17 @@ func TestRelayErrorMappingAndDisabledCapability(t *testing.T) {
 		{"quota", relay.ErrQuota, http.StatusTooManyRequests, whalereinv1.ErrorCode_rate_limited, "quota_exceeded"},
 		{"pressure", relay.ErrPressure, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, "storage_pressure"},
 		{"unavailable", relay.ErrUnavailable, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, ""},
+		{"backend mismatch", relay.ErrBackendMismatch, http.StatusConflict, whalereinv1.ErrorCode_conflict, "backend_mismatch"},
+		{"contract mismatch", relay.ErrContractMismatch, http.StatusConflict, whalereinv1.ErrorCode_conflict, "contract_mismatch"},
+		{"provider unavailable", relay.ErrProviderUnavailable, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, "provider_unavailable"},
+		{"pending verification", relay.ErrPendingVerification, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, "verification_pending"},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
 			f, fake := newRelayFixture(t)
 			fake.fetchErr = test.err
 			recorder := doRequest(t, f.server.PublicHandler(), http.MethodGet,
-				"/v1/relay/objects/"+relayTestObjectID, nil, map[string]string{RelayEpochHeader: "4"})
+				"/v1/relay/objects/"+relayTestObjectID, nil, map[string]string{RelayEpochHeader: "6"})
 			assertError(t, recorder, test.status, test.code)
 			if test.reason != "" {
 				var response whalereinv1.ErrorResponse
@@ -401,7 +406,7 @@ func TestRelayErrorMappingAndDisabledCapability(t *testing.T) {
 		t.Fatal(err)
 	}
 	recorder := doRequest(t, server.PublicHandler(), http.MethodGet,
-		"/v1/relay/objects/"+relayTestObjectID, nil, map[string]string{RelayEpochHeader: "4"})
+		"/v1/relay/objects/"+relayTestObjectID, nil, map[string]string{RelayEpochHeader: "6"})
 	assertError(t, recorder, http.StatusNotImplemented, whalereinv1.ErrorCode_unsupported_capability)
 }
 
@@ -409,7 +414,7 @@ func TestRelayErrorsDoNotEchoSecrets(t *testing.T) {
 	f, fake := newRelayFixture(t)
 	fake.fetchErr = errors.New("ciphertext=TOPSECRET token=SECRET_ABC_123")
 	recorder := doRequest(t, f.server.PublicHandler(), http.MethodGet,
-		"/v1/relay/objects/"+relayTestObjectID, nil, map[string]string{RelayEpochHeader: "4"})
+		"/v1/relay/objects/"+relayTestObjectID, nil, map[string]string{RelayEpochHeader: "6"})
 	if recorder.Code != http.StatusInternalServerError {
 		t.Fatalf("status = %d", recorder.Code)
 	}
@@ -422,5 +427,117 @@ func TestRelayErrorsDoNotEchoSecrets(t *testing.T) {
 	}
 	if response.GetMessage() != "internal error" {
 		t.Fatalf("message = %q", response.GetMessage())
+	}
+}
+
+func TestRelayReserveRouteReturnsDirectPartPlan(t *testing.T) {
+	f, fake := newRelayFixture(t)
+	fake.reservation = relay.Reservation{
+		ObjectID: relayTestObjectID, OwnerNodeID: "node-1",
+		MaxBytes: 4, ExpiresAtUnixMs: 2, UploadTimeoutMS: 30000,
+		UploadID: "upload-1",
+		Parts: []relay.PartGrant{
+			{Number: 1, Bytes: 4, MD5: bytes.Repeat([]byte{1}, 16), URL: "https://provider/part-1",
+				Headers: map[string]string{"Content-MD5": "one"}, ExpiresAt: time.UnixMilli(1_700_000_000_000)},
+		},
+		PartExpiresAtUnixMs: 1_700_000_000_000,
+	}
+	body := &whalereinv1.RelayObjectReserveRequest{
+		RelayVersion: relay.Epoch, HostId: "h1", DeviceId: "d1", SessionId: "s1", ChannelId: "c1",
+		Purpose:         whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT,
+		CiphertextBytes: 4, Sha256: []byte("digest"), ExpiresAtUnixMs: 2, SignedAtUnixMs: 1,
+		PartIntents: []*whalereinv1.RelayObjectPartIntent{
+			{PartNumber: 1, PartBytes: 4, Md5: bytes.Repeat([]byte{1}, 16)},
+		},
+	}
+	data, _ := protojson.Marshal(body)
+	recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/relay/objects", data, nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	var reservation whalereinv1.RelayObjectReservation
+	if err := protojson.Unmarshal(recorder.Body.Bytes(), &reservation); err != nil {
+		t.Fatal(err)
+	}
+	if reservation.GetUploadPath() != "" || reservation.GetUploadId() != "upload-1" ||
+		reservation.GetPartExpiresAtUnixMs() != 1_700_000_000_000 ||
+		len(reservation.GetUploadParts()) != 1 ||
+		reservation.GetUploadParts()[0].GetUrl() != "https://provider/part-1" ||
+		reservation.GetUploadParts()[0].GetPartBytes() != 4 {
+		t.Fatalf("reservation = %+v", &reservation)
+	}
+	if len(fake.lastReserve.PartIntents) != 1 || fake.lastReserve.PartIntents[0].Number != 1 ||
+		fake.lastReserve.PartIntents[0].Bytes != 4 || len(fake.lastReserve.PartIntents[0].MD5) != 16 {
+		t.Fatalf("decoded part intents = %+v", fake.lastReserve.PartIntents)
+	}
+}
+
+func TestRelayFinishRoutePassesCompletedParts(t *testing.T) {
+	f, fake := newRelayFixture(t)
+	body, _ := protojson.Marshal(&whalereinv1.RelayObjectFinishRequest{
+		RelayVersion: relay.Epoch, CiphertextBytes: 4, Sha256: []byte("digest"),
+		SignedAtUnixMs: 1, Signature: []byte("signature"),
+		CompletedParts: []*whalereinv1.RelayObjectPartResult{
+			{PartNumber: 1, Etag: "etag-1", PartBytes: 4},
+		},
+	})
+	recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost,
+		"/v1/relay/objects/"+relayTestObjectID+"/finish", body, nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if len(fake.lastFinish.CompletedParts) != 1 || fake.lastFinish.CompletedParts[0] != (relay.PartResult{Number: 1, ETag: "etag-1", Bytes: 4}) {
+		t.Fatalf("completed parts = %+v", fake.lastFinish.CompletedParts)
+	}
+}
+
+func TestRelayFetchS3PlanJSONShape(t *testing.T) {
+	f, fake := newRelayFixture(t)
+	fake.fetchResult = relay.FetchResult{
+		Mode:            relay.BackendS3,
+		OwnerNodeID:     "node-1",
+		Length:          4,
+		Digest:          []byte{1, 2, 3, 4},
+		ExpiresAtUnixMs: 1_700_000_000_000,
+		Plan: &relay.DownloadPlan{
+			URL:       "https://provider/object?signature=x",
+			Headers:   map[string]string{"x-provider": "value", "a-first": "1"},
+			ExpiresAt: time.UnixMilli(1_700_000_000_000),
+			Length:    4,
+			Digest:    []byte{1, 2, 3, 4},
+		},
+	}
+	headers := map[string]string{RelayEpochHeader: "6"}
+	first := doRequest(t, f.server.PublicHandler(), http.MethodGet,
+		"/v1/relay/objects/"+relayTestObjectID, nil, headers)
+	if first.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", first.Code, first.Body.String())
+	}
+	if got := first.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("content type = %q", got)
+	}
+	if got := first.Header().Get(ObjectExpiresHeader); got != "1700000000000" {
+		t.Fatalf("expires header = %q", got)
+	}
+	if first.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("cache control = %q", first.Header().Get("Cache-Control"))
+	}
+	var plan whalereinv1.RelayObjectDownloadPlan
+	if err := protojson.Unmarshal(first.Body.Bytes(), &plan); err != nil {
+		t.Fatal(err)
+	}
+	if plan.GetUrl() != "https://provider/object?signature=x" ||
+		plan.GetExpiresAtUnixMs() != 1_700_000_000_000 || plan.GetCiphertextBytes() != 4 ||
+		!bytes.Equal(plan.GetSha256(), []byte{1, 2, 3, 4}) || plan.GetOwnerNodeId() != "node-1" {
+		t.Fatalf("plan = %+v", &plan)
+	}
+	// Header order is sorted, so the same plan renders byte-for-byte the same.
+	if len(plan.GetHeaders()) != 2 || plan.GetHeaders()[0].GetName() != "a-first" {
+		t.Fatalf("headers = %+v", plan.GetHeaders())
+	}
+	second := doRequest(t, f.server.PublicHandler(), http.MethodGet,
+		"/v1/relay/objects/"+relayTestObjectID, nil, headers)
+	if first.Body.String() != second.Body.String() {
+		t.Fatalf("plan JSON is not deterministic: %s vs %s", first.Body.String(), second.Body.String())
 	}
 }

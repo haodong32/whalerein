@@ -530,7 +530,7 @@ impl HostConnection {
         if result.host_id != self.host_id || result.device_id != self.device_id {
             return true;
         }
-        if result.relay_version != crate::access::transport::RELAY_EPOCH_V5 {
+        if crate::access::transport::require_relay_epoch(result.relay_version).is_err() {
             return true;
         }
         // The reply must be addressed to this connection's session. Core does

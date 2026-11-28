@@ -756,7 +756,7 @@ test('a shared event route uses a relation-valid overridden receive budget as it
   }
   const other = establishChannel({
     hostId: 'h', deviceId: 'second', security: ctx.security, store: ctx.store,
-    receive: { profile: 'TRANSPORT_PROFILE_DEFAULT', budget: override, connection_generation: 9, relay_version: 5 },
+    receive: { profile: 'TRANSPORT_PROFILE_DEFAULT', budget: override, connection_generation: 9, relay_version: 6 },
   })
   assert.equal(ctx.security.getChannelReceive(other.channelId).budget.envelope_bytes, 2048)
   await ctx.events.watch('d', ctx.channel.channelId, 's', undefined, CONV)
@@ -805,7 +805,7 @@ test('an oversized live delta is split before sealing into packet-sized previews
     const packetSize = publishPacketBytes(topic, bytes.length, { qos: 0 })
     assert.ok(packetSize <= transportBudget.packet_bytes, `${packetSize} > ${transportBudget.packet_bytes}`)
     const envelope = codec().decode('whalerein.v1.EventEnvelope', bytes)
-    assert.equal(envelope.relay_version, 5)
+    assert.equal(envelope.relay_version, 6)
     assert.equal((envelope.ciphertext ?? new Uint8Array(0)).length > 0, true, 'previews stay inline on MQTT')
     const payload = openEventEnvelope({ envelope, cipher: ctx.channel.cipher, hostId: 'h', deviceId: 'd' })
     assert.equal(payload.update.reset, undefined, 'a live preview never becomes a HistoryReset')
@@ -836,7 +836,7 @@ test('each device receive budget governs its own direct preview route', async (t
     hostId: 'h', deviceId: 'second', security: ctx.security, store: ctx.store,
     receive: {
       profile: 'TRANSPORT_PROFILE_DEFAULT', budget: override,
-      connection_generation: 9, relay_version: 5,
+      connection_generation: 9, relay_version: 6,
     },
   })
   await ctx.events.watch('d', ctx.channel.channelId, 's', undefined, CONV)

@@ -118,14 +118,21 @@ Important constraints and indexes:
 - partial `temporary_ciphertext_objects (expires_at)` and `(next_attempt_at)` indexes for expiry and cleanup.
 - partial `temporary_ciphertext_objects (node_id)` index for active uploads.
 
-Temporary ciphertext lives in one dedicated quota directory per node. Every
+Object transport is fixed per deployment by `storage.backend`: `access-http`
+or `s3`, with no client selector and no runtime fallback. In `access-http` mode
+temporary ciphertext lives in one dedicated quota directory per node. Every
 object names one host, one purpose and exactly one authoritative parent
 identity (request, message or event), plus optional device, App session,
 channel and part fields. Its metadata is bounded by `storage.max_objects` and
 its files are deleted in bounded cleanup batches; expired and pending-cleanup
 bytes stay charged until deletion. The free-space reserve is measured on Unix
 filesystems; enabling the store on another platform fails startup instead of
-silently skipping the reserve. Object ids, paths, ciphertext and credentials are never logged.
+silently skipping the reserve. In `s3` mode Access issues signed part uploads
+and download plans and does not open a local payload directory; SQLite keeps the
+same object/upload lifecycle and quota authority. A configured backend that
+differs from the startup-persisted binding is rejected while any object row is
+live or pending cleanup. Object ids, paths, ciphertext and credentials are never
+logged.
 Presence remains broker-derived. No users, subscriptions or payment records
 are stored. Standalone is the default. External account mode validates signed
 Host and Device authorization against the configured issuer and region.
@@ -154,6 +161,13 @@ export WHALEREIN_HOST_PROVISIONING_TOKEN='replace-me-too'
 export WHALEREIN_BROKER_PASSWORD='replace-me-three'
 export WHALEREIN_INTERNAL_TOKEN='replace-me-four'
 export WHALEREIN_BROKER_URL='tcp://127.0.0.1:1883'
+# Required object transport; choose exactly one.
+export WHALEREIN_STORAGE_BACKEND='access-http'
+# s3 only; never commit these values.
+# export WHALEREIN_S3_BUCKET='relay-objects'
+# export WHALEREIN_S3_REGION='ap-example-1'
+# export WHALEREIN_S3_ACCESS_KEY_ID='replace-me'
+# export WHALEREIN_S3_SECRET_ACCESS_KEY='replace-me-too'
 ```
 
 Configuration summary:
@@ -185,7 +199,9 @@ Configuration summary:
 | `revocation.ack_timeout` | host acknowledgement wait |
 | `presence.cache_ttl` | broker presence cache |
 | `cleanup.*` | cleanup interval and token retention |
-| `storage.*` | temporary ciphertext quota directory: enabled/root, node/owner id, per-object/host/node bytes, object and active-upload counts, free-space reserve, retention cap, cleanup and I/O timeouts |
+| `storage.backend` | required, exactly `access-http` or `s3`; one fixed object transport per deployment, changed only after drain and verified cleanup |
+| `storage.*` | `access-http` quota directory: enabled/root, node/owner id, per-object/host/node bytes, object and active-upload counts, free-space reserve, retention cap, cleanup and I/O timeouts |
+| `storage.s3.*` | `s3` provider: bucket, region, optional endpoint and path style, safe prefix, part size, presign TTL and credentials; no credentials are logged |
 | `protocol.version` | supported wire version; only 1-1 is accepted, and any other value fails startup with the supported range |
 | `http.client_address.trusted_proxies` | CIDRs allowed to set `X-Whalerein-Client-IP`; empty means direct deployment |
 | `http.client_reference.key` / `window` | 256-bit master key (standard base64) and `monthly`/`daily` pseudonym window; the key is a secret and no reference is emitted without it |
@@ -622,8 +638,8 @@ logs include original revocation timestamps instead of implying a new revoke.
 ### Stable identity and complete-packet relay
 
 Access publishes one complete MQTT 5 message per PUBLISH and requires
-`relay_version=4` on requests, results, events, readiness proofs and receive
-advertisements. Epoch 3 is retired and rejected with
+`relay_version=6` on requests, results, events, readiness proofs and receive
+advertisements. Epoch 5 and earlier are retired and rejected with
 `protocol_version_incompatible`. A hop selects inline or reference from the exact encoded
 packet and the minimum of the local profile, broker and receiver packet limits;
 an oversized durable body is staged as exact ciphertext and published only as a
@@ -645,6 +661,17 @@ publisher. Explicit overrides must satisfy the same relations. The HTTP
 result-body budget derives from the selected profile (24 MiB for the default
 16 MiB envelope) so base64 expansion and JSON framing always fit. Configuration
 changes take effect only after a process restart.
+
+Object transport uses relay epoch 6 and exactly one deployment-fixed backend.
+`access-http` streams ciphertext in one authorized object `GET` under a local
+read lease; `s3` returns per-part signed upload grants and a short-lived
+`RelayObjectDownloadPlan` JSON from the same `GET`, and owns Complete/Abort.
+SQLite remains authoritative in both modes, and the payload volume exists only
+for `access-http`. A wrong backend, expired plan or part-manifest mismatch is a
+typed transport error; there is no automatic retry through the other backend.
+Revocation fences new authorization and future plan issuance, but an S3 URL
+already issued can read ciphertext until its presign TTL expires; supported
+receivers reject late revoked results.
 
 Pairing consumes the invitation and writes device/grant/activation-outbox state
 in one SQLite transaction. The existing requests queue retries idempotent

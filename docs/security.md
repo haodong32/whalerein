@@ -113,6 +113,20 @@ observation and execution regardless of a fresh heartbeat. Cancellation notices
 carry bounded host/device/request/command/digest/deadline metadata and no question
 or answer content.
 
+Object transport is fixed per deployment to `access-http` or `s3`, with no
+client selector and no runtime fallback. In `access-http` mode Access streams
+ciphertext in one authorized request after checking the current
+grant/session/channel/purpose scope. In `s3` mode Access issues short-lived
+signed part-upload and read URLs; a URL signature grants access to that exact
+ciphertext object only, carries no WhaleRein credential, and cannot disclose
+plaintext keys or business content. Access still owns authorization, object
+lifecycle, Complete/Abort and quota, and SQLite remains authoritative in both
+modes. Revocation fences new authorization and future plan issuance, but it
+cannot retract a signed URL already issued: that URL remains usable only for
+ciphertext until its bounded `presign_ttl` expires. Supported receivers reject a
+late result whose authorization was revoked and never retry through the other
+backend.
+
 Revocation clears client pairing/cache but retains key identity; explicit `forget`
 requires no active pairing. Local file deletion does not revoke remote grants.
 For lost credentials, revoke the confirmed old device ID through host/admin

@@ -23,7 +23,7 @@ export {
 }
 
 /** The one coordinated MQTT relay epoch. There is no fallback or dual epoch. */
-export const RELAY_VERSION = 5
+export const RELAY_VERSION = 6
 
 export const DEFAULT_ENVELOPE_BYTES = TRANSPORT_PROFILES[DEFAULT_TRANSPORT_PROFILE].envelopeBytes
 

@@ -58,7 +58,7 @@ review/confirmation. Follow the [diagnostic privacy rules](security.md#diagnosti
 | Access unreachable | Verify advertised URL, listener and TLS/CA trust; probe `/healthz` and `/readyz`. |
 | Liveness passes, readiness fails | Inspect PostgreSQL and Access MQTT connection/subscription. |
 | Host offline | Check plugin host ID, MQTT credentials, subscription and HostReady; directory presence is Broker-derived and must recover from lifecycle events or a snapshot after Access restart. |
-| `protocol_version_incompatible` / upgrade prompt | The peer uses a retired relay epoch (3 or 4) or a retired frame. Deploy the matching epoch-5 Access, plugin, Host, Core and client set; there is no mixed-epoch or fallback path. |
+| `protocol_version_incompatible` / upgrade prompt | The peer uses a retired relay epoch (3, 4 or 5) or a retired frame. Deploy the matching epoch-6 Access, plugin, Host, Core and client set; there is no mixed-epoch or fallback path. |
 | Retired HTTP handshake/query path fails | Post-pairing Noise and session queries now use the MQTT 5 query lane. Upgrade the client; do not retry the old HTTPS route. |
 | Query reply times out | Check that the Device is subscribed to its own `.../d/{device_id}/reply`, the fixed response topic and Correlation Data match, the connection reference is current, and the original deadline has not elapsed. Access restart drops transient waiters; retry a safe read within the caller deadline. |
 | Live previews stop while control continues | Previews are QoS 0 and may drop. Check the direct `.../d/{device_id}/live` subscription and the Device grant. A lost preview is repaired by the committed control message or an authoritative history read; it is not a control failure. |

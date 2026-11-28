@@ -161,7 +161,7 @@ export class FakeAccessSimulator {
       ? { correlationData: Buffer.from(request.request_id), responseTopic: this.resultTopic,
           messageExpiryInterval: Math.max(1, Math.ceil((Number(request.expires_at_unix_ms) - Date.now()) / 1000)) }
       : undefined
-    const bytes = this.codec.encode('whalerein.v1.HostRequest', { relay_version: 5, ...request })
+    const bytes = this.codec.encode('whalerein.v1.HostRequest', { relay_version: 6, ...request })
     // The simulated Device -> Access hop may deliver an oversized complete
     // request out of band; real Access would resolve it from HTTPS.
     if (this.broker.maxPacketBytes !== Infinity && bytes.length > this.broker.maxPacketBytes) {

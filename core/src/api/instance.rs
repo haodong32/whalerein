@@ -513,7 +513,7 @@ mod tests {
 
     #[tokio::test]
     async fn standalone_live_envelope_resolution_requires_only_valid_inline_ciphertext() {
-        use crate::access::{transport::RELAY_EPOCH_V5, DeliveryClass};
+        use crate::access::{transport::RELAY_EPOCH_V6, DeliveryClass};
         let root = tempfile::tempdir().unwrap();
         let selected = file(
             root.path(),
@@ -523,7 +523,7 @@ mod tests {
         );
         let core = Core::open(&selected, Arc::new(MemorySecretStore::new())).unwrap();
         let mut envelope = whalerein_proto::EventEnvelope {
-            relay_version: RELAY_EPOCH_V5,
+            relay_version: RELAY_EPOCH_V6,
             nonce: vec![1],
             ciphertext: vec![2],
             ..Default::default()

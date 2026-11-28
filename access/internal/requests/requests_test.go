@@ -360,7 +360,7 @@ func validRequest(now time.Time, commandID string) *whalereinv1.HostRequest {
 		PayloadDigest:   []byte("digest"),
 		ExpiresAtUnixMs: now.Add(5 * time.Minute).UnixMilli(),
 		ProtocolVersion: 1,
-		RelayVersion:    5,
+		RelayVersion:    RelayEpoch,
 		ChannelId:       "channel-1",
 		TraceId:         "trace-1",
 		Body:            []byte("ciphertext"),

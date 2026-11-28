@@ -22,7 +22,7 @@ async fn main() {
         client.run(
             || false,
             |event| {
-                assert_eq!(event.relay_version, 5);
+                assert_eq!(event.relay_version, 6);
                 let inline = !event.ciphertext.is_empty();
                 let referenced = event.payload_reference.is_some();
                 assert!(inline != referenced);

@@ -169,7 +169,7 @@ class RelayDirectory:
         purpose="PAYLOAD_PURPOSE_RESULT",
         part_id="",
         expires_at_ms=None,
-        epoch=5,
+        epoch=6,
         owner_node=None,
     ):
         import base64
@@ -207,7 +207,7 @@ class RelayDirectory:
             **(headers or {}),
         }
 
-    def upload(self, token, reservation, ciphertext, epoch=5, headers=None, owner_node=None):
+    def upload(self, token, reservation, ciphertext, epoch=6, headers=None, owner_node=None):
         status, response_headers, payload = relay_http(
             reservation["uploadPath"],
             "PUT",
@@ -223,7 +223,7 @@ class RelayDirectory:
         return status, response_headers, payload
 
     def finish(self, token, object_id, ciphertext, *, digest=None, declared_bytes=None,
-               epoch=5, owner_node=None):
+               epoch=6, owner_node=None):
         import base64
         import hashlib
 
@@ -249,7 +249,7 @@ class RelayDirectory:
             origin=self.origin,
         )
 
-    def fetch(self, token, object_id, epoch=5, owner_node=None):
+    def fetch(self, token, object_id, epoch=6, owner_node=None):
         return relay_http(
             f"/v1/relay/objects/{object_id}",
             "GET",
@@ -262,7 +262,7 @@ class RelayDirectory:
             origin=self.origin,
         )
 
-    def delete(self, token, object_id, epoch=5, owner_node=None):
+    def delete(self, token, object_id, epoch=6, owner_node=None):
         return relay_http(
             f"/v1/relay/objects/{object_id}",
             "DELETE",
@@ -833,6 +833,9 @@ admission:
   max_background_loads: 64
 internal:
   callback_token: "${WHALEREIN_INTERNAL_TOKEN}"
+storage:
+  backend: "access-http"
+  enabled: false
 log:
   level: error
 """.replace("__ACCESS_CLIENT_ID__", self.access_client_id))
@@ -889,15 +892,22 @@ log:
             "upload_timeout": limits.get("upload_timeout", "10s"),
             "read_timeout": limits.get("read_timeout", "10s"),
         }
-        # A production-shaped absolute root is required; values are YAML scalars.
-        self.config.write_text(
-            self.config.read_text().rstrip("\n")
-            + "\nstorage:\n  enabled: true\n"
+        # A production-shaped absolute root is required; values are YAML
+        # scalars. The base fixture keeps storage disabled, so this replaces
+        # that single block instead of appending a duplicate YAML key.
+        text = self.config.read_text()
+        marker = 'storage:\n  backend: "access-http"\n  enabled: false\n'
+        assert marker in text, "base Access fixture storage block missing"
+        text = text.replace(
+            marker,
+            'storage:\n  backend: "access-http"\n  enabled: true\n'
             + f'  root_dir: {_json.dumps(str(root))}\n'
             + '  node_id: "node-integration"\n'
             + '  owner_id: "node-integration"\n'
-            + "".join(f"  {key}: {value}\n" for key, value in values.items())
+            + "".join(f"  {key}: {value}\n" for key, value in values.items()),
+            1,
         )
+        self.config.write_text(text)
         self.access_url = "http://127.0.0.1:18080"
         self.relay_directory = RelayDirectory()
 

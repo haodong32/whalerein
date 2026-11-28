@@ -1,4 +1,4 @@
-// One epoch-5 transport probe per AC subcase. Each invocation prints one JSON
+// One epoch-6 transport probe per AC subcase. Each invocation prints one JSON
 // fact object; the Python case asserts the named identity. Only counts, sizes
 // and stable codes are printed, never ciphertext or message content.
 
@@ -36,7 +36,7 @@ function envelope(hostId, body, requestId = randomUUID(), extra = {}) {
     result_body: body,
     completed_at_unix_ms: 1,
     protocol_version: 1,
-    relay_version: 5,
+    relay_version: 6,
     ...extra,
   })
 }
@@ -59,7 +59,7 @@ function eventEnvelope(hostId, length) {
     nonce: Buffer.alloc(12),
     ciphertext: bytes(length),
     created_at_unix_ms: 1,
-    relay_version: 5,
+    relay_version: 6,
   })
 }
 
@@ -157,7 +157,7 @@ async function caseReferenceLimit() {
     purpose: 'PAYLOAD_PURPOSE_RESULT',
   }
   const payload = proto.encode('whalerein.v1.HostResult', {
-    request_id: randomUUID(), host_id: hostId, status: 'succeeded', relay_version: 5,
+    request_id: randomUUID(), host_id: hostId, status: 'succeeded', relay_version: 6,
     result_reference: reference,
   })
   let code = ''
@@ -199,7 +199,7 @@ async function caseLegacy() {
   const stub = createRelayStub()
   const transport = new RelayTransport({ publish: async () => {}, relay: stub.relay })
   const codes = {}
-  for (const epoch of [0, 2, 3, 4]) {
+  for (const epoch of [0, 2, 3, 4, 5]) {
     try {
       await transport.sendComplete(topic, proto.encode('whalerein.v1.HostResult', {
         request_id: randomUUID(), host_id: hostId, status: 'succeeded', result_body: bytes(16), relay_version: epoch,
@@ -212,7 +212,7 @@ async function caseLegacy() {
   // A mixed artifact with both representations is never admitted either.
   try {
     await transport.sendComplete(topic, proto.encode('whalerein.v1.HostResult', {
-      request_id: randomUUID(), host_id: hostId, status: 'succeeded', result_body: bytes(16), relay_version: 5,
+      request_id: randomUUID(), host_id: hostId, status: 'succeeded', result_body: bytes(16), relay_version: 6,
       result_reference: { object_id: 'f'.repeat(32), owner_node_id: 'n', ciphertext_bytes: 16, sha256: Buffer.alloc(32), expires_at_unix_ms: Date.now() + 60000, purpose: 'PAYLOAD_PURPOSE_RESULT' },
     }), { kind: 'result' })
     codes.mixed = 'accepted'
@@ -240,7 +240,7 @@ async function caseLegacy() {
       await new Promise((resolve) => setTimeout(resolve, 300))
       assert.equal(delivered, 0, 'a legacy epoch must not reach the Host business handler')
       await publisher.publishAsync(requestTopic, proto.encode('whalerein.v1.HostRequest', {
-        request_id: validId, host_id: hostId, kind: 'REQUEST_KIND_QUERY', relay_version: 5,
+        request_id: validId, host_id: hostId, kind: 'REQUEST_KIND_QUERY', relay_version: 6,
         body: Buffer.from('valid'), protocol_version: 1, expires_at_unix_ms: Date.now() + 30000,
       }), { qos: 1, properties: {
         messageExpiryInterval: 30, correlationData: Buffer.from(validId),
@@ -457,7 +457,7 @@ async function caseLiveInlineAndDrop() {
       nonce: Buffer.alloc(12),
       ciphertext: bytes(8),
       created_at_unix_ms: 1,
-      relay_version: 5,
+      relay_version: 6,
       payload_reference: {
         object_id: 'f'.repeat(32),
         owner_node_id: 'node-fixture',
