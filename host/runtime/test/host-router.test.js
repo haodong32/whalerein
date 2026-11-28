@@ -150,6 +150,7 @@ test('when the host router receives an invalid envelope, it rejects it before ca
   try {
     await ctx.host.start()
     assert.equal(ctx.host.started, true)
+    assert.equal(ctx.adapter.hostId, 'host-1', 'the Source observes the Host identity')
     let result = await send(ctx.access, baseRequest({ kind: 'REQUEST_KIND_UNSPECIFIED', request_id: 'r-unsupported' }))
     assert.equal(result.status, 'rejected')
     assert.equal(result.error_code, 'invalid_argument')
