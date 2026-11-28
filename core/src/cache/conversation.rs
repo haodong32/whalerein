@@ -517,15 +517,19 @@ impl Cache {
                 return Err(CacheError::Corrupt);
             }
             if known_projection == projection && page.snapshot && page.complete {
-                let current: Option<(String, String)> = tx
-                    .query_row(
-                        "SELECT cursor,projection FROM conversation_views
-                         WHERE host_id=?1 AND session_id=?2",
-                        params![key.host_id, key.session_id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()?;
-                if current == Some((batch.to_cursor.clone(), projection.clone())) {
+                // The receipt proves this exact replacement batch already
+                // committed in this namespace, so a replay is a no-op even
+                // after newer pages advanced the view: re-applying it would
+                // delete their messages and move the cursor backwards. A batch
+                // still staged for its final page is not applied yet and keeps
+                // the completion path below.
+                let staged: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM conversation_stage_messages
+                     WHERE host_id=?1 AND session_id=?2)",
+                    params![key.host_id, key.session_id],
+                    |row| row.get(0),
+                )?;
+                if !staged {
                     return Ok(false);
                 }
             }
@@ -767,6 +771,34 @@ mod tests {
             source: whalerein_proto::HistorySource::Online as i32,
         }
     }
+    #[test]
+    fn replaying_an_applied_replacement_snapshot_keeps_newer_history() {
+        let cache = Cache::open_in_memory([1; 32]).unwrap();
+        let snapshot = page("a", "start", "one", "one", true, true, "first");
+        assert!(cache.apply_history_page(&snapshot).unwrap());
+        assert!(cache
+            .apply_history_page(&page("a", "one", "two", "two", true, false, "second"))
+            .unwrap());
+        assert_eq!(cache.history_messages(&key("a")).unwrap().len(), 2);
+
+        // The receipt identifies this exact batch, so re-delivering it after a
+        // lost acknowledgement must be a no-op. Re-applying it would erase the
+        // delta committed after it and move the view cursor backwards.
+        assert!(!cache.apply_history_page(&snapshot).unwrap());
+        let messages = cache.history_messages(&key("a")).unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .map(|m| m.message_id.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert_eq!(
+            cache.history_cursor(&key("a")).unwrap().as_deref(),
+            Some("two")
+        );
+    }
+
     #[test]
     fn snapshot_staging_is_atomic_and_host_scoped() {
         let cache = Cache::open_in_memory([1; 32]).unwrap();
