@@ -2,6 +2,11 @@
 
 import Foundation
 
+struct ConversationScrollRequest: Equatable, Sendable {
+    let id: Int
+    let animated: Bool
+}
+
 @MainActor
 extension ConversationModel {
     // MARK: - UI state

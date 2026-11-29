@@ -12,11 +12,6 @@
 import Foundation
 import Observation
 
-struct ConversationScrollRequest: Equatable, Sendable {
-    let id: Int
-    let animated: Bool
-}
-
 @MainActor
 @Observable
 final class ConversationModel {
