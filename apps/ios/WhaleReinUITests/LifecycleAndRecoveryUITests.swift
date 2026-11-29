@@ -32,7 +32,12 @@ final class LifecycleAndRecoveryUITests: WhaleReinUITestCase {
 
         let restored = waitFor("composer.field", timeout: 20)
         XCTAssertEqual(restored.value as? String, "resume draft")
-        XCTAssertFalse(element("privacy.shield").exists)
+        // The shield drops once the resumed app has unlocked its state; give
+        // that asynchronous resume a bounded window instead of sampling once.
+        XCTAssertTrue(
+            waitForDisappearance("privacy.shield", timeout: 10),
+            "the privacy shield stayed up after a successful resume"
+        )
         XCTAssertTrue(waitFor("message.msg-0320").waitForExistence(timeout: 20))
     }
 
