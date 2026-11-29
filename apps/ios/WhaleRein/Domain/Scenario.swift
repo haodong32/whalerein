@@ -67,6 +67,7 @@ struct FixtureScenario: Equatable, Sendable {
     var streamOnOpen = false
     var lateEventLeak = false
     var sendUncertain = false
+    var sendRejected = false
     /// Echo the committed user message back from the Host with a Core message
     /// id, exercising optimistic-send deduplication.
     var sendEcho = false

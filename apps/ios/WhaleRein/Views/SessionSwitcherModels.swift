@@ -18,6 +18,5 @@ struct SessionSwitcherActions {
     var selectHost: (String) async -> Void
     var selectSession: (SessionSummary) -> Void
     var openConversation: (String, SessionSummary) -> Void
-    var addHost: () -> Void
     var close: () -> Void
 }

@@ -14,6 +14,12 @@ struct ComposerView: View {
 
     var body: some View {
         VStack(spacing: 6) {
+            if !model.queue.items.isEmpty {
+                ScrollView {
+                    QueueSurfaceView(model: model)
+                }
+                .frame(maxHeight: 160)
+            }
             sessionStatusLine
             statusLines
             if let management {
@@ -93,12 +99,14 @@ struct ComposerView: View {
                     .accessibilityIdentifier("conversation.cached")
             }
             if model.isRunning {
-                Text(L10n.sessionsRunning.key)
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1)
-                    .background(Color(.tertiarySystemFill), in: Capsule())
-                    .accessibilityIdentifier("conversation.running")
+                Button(role: .destructive) {
+                    Task { await model.stopRun() }
+                } label: {
+                    Label(L10n.conversationStop.key, systemImage: "stop.circle")
+                }
+                .font(.caption2.weight(.semibold))
+                .disabled(!model.canStop)
+                .accessibilityIdentifier("composer.stop")
             }
             Spacer(minLength: 0)
             if model.watchEnded {
@@ -122,51 +130,6 @@ struct ComposerView: View {
 
     private var statusLines: some View {
         VStack(alignment: .leading, spacing: 2) {
-            if let key = model.sendStatusKey {
-                statusLabel(key.key, systemImage: "paperplane", color: .secondary)
-                    .accessibilityIdentifier("conversation.sendStatus")
-            }
-            if let key = model.operationStatusKey {
-                statusLabel(key.key, systemImage: "envelope.badge", color: .secondary)
-                    .accessibilityIdentifier("conversation.operationStatus")
-            }
-            if model.operationInputRequired {
-                statusLabel(L10n.conversationOperationInputRequired.key, systemImage: "questionmark.circle", color: .secondary)
-                    .accessibilityIdentifier("conversation.operationInputRequired")
-            }
-            if let reference = model.operationReferenceText {
-                HStack(spacing: 4) {
-                    Image(systemName: "text.magnifyingglass")
-                        .accessibilityHidden(true)
-                    Text(verbatim: reference)
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("conversation.operationReference")
-            }
-            if let key = model.operationReadErrorKey {
-                statusLabel(key.key, systemImage: "exclamationmark.triangle", color: .orange)
-                    .accessibilityIdentifier("conversation.operationReadError")
-            }
-            if model.canRecoverSend || model.canReadExactReply {
-                HStack(spacing: 12) {
-                    if model.canRecoverSend {
-                        Button(L10n.conversationOperationRecover.key) {
-                            Task { await model.recoverSendResult() }
-                        }
-                        .font(.caption)
-                        .accessibilityIdentifier("conversation.operationRecover")
-                    }
-                    if model.canReadExactReply {
-                        Button(L10n.conversationOperationReadExact.key) {
-                            Task { await model.readExactReply() }
-                        }
-                        .font(.caption)
-                        .accessibilityIdentifier("conversation.operationReadExact")
-                    }
-                }
-            }
             if let key = model.stopStatusKey {
                 statusLabel(key.key, systemImage: "stop.circle", color: .secondary)
                     .accessibilityIdentifier("conversation.stopStatus")
@@ -176,10 +139,6 @@ struct ComposerView: View {
                 // told it may not survive a restart when storage failed.
                 statusLabel(key.key, systemImage: "externaldrive.badge.exclamationmark", color: .orange)
                     .accessibilityIdentifier("composer.draftStorageWarning")
-            }
-            if let key = model.sendErrorKey {
-                statusLabel(key.key, systemImage: "exclamationmark.triangle", color: .red)
-                    .accessibilityIdentifier("composer.error")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

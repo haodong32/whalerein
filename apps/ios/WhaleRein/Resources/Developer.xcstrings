@@ -2856,6 +2856,40 @@
           }
         }
       }
+    },
+    "scenario.conversation.send-rejected.title": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send rejected"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发送被拒绝"
+          }
+        }
+      }
+    },
+    "scenario.conversation.send-rejected.notes": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The Host rejects a submitted message."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Host 拒绝提交的消息。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

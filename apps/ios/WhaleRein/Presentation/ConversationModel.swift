@@ -254,11 +254,14 @@ final class ConversationModel {
     }
 
     struct OptimisticMessage {
+        enum DisplayStatus: Equatable { case sending, failed, uncertain, sent }
         var commandId: String?
         var committedMessageId: String?
         var deliveryId: String?
         var preservesPosition = false
         var queuedBehindRun = false
+        var displayStatus: DisplayStatus = .sending
+        var draftEditID: UUID?
 
         func matches(_ message: ConversationMessage) -> Bool {
             if let deliveryId, !deliveryId.isEmpty, let committedDelivery = message.deliveryId {

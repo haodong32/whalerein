@@ -76,8 +76,16 @@ extension ConversationModel {
     }
 
     func appendPendingSend(_ command: PendingCommand, text: String, queuedBehindRun: Bool) {
+        if let retry = state.messages.last(where: {
+            guard let previous = optimisticMessages[$0.messageId] else { return false }
+            return previous.displayStatus == .failed && previous.draftEditID == draftEditID
+        }) {
+            removePendingSend(localID: retry.messageId)
+        }
         let messageID = "local-\(command.id)"
-        optimisticMessages[messageID] = OptimisticMessage(queuedBehindRun: queuedBehindRun)
+        optimisticMessages[messageID] = OptimisticMessage(
+            queuedBehindRun: queuedBehindRun, draftEditID: draftEditID
+        )
         state.messages.append(
             ConversationMessage(
                 messageId: messageID,
@@ -98,18 +106,25 @@ extension ConversationModel {
 
     func settlePendingSend(localID: String, receipt: CommandReceipt) {
         guard var pending = optimisticMessages[localID] else { return }
-        guard receipt.status != .rejected, receipt.status != .cancelled else {
-            removePendingSend(localID: localID)
-            return
-        }
         pending.commandId = receipt.commandId
         pending.committedMessageId = receipt.messageId ?? pending.committedMessageId
         pending.deliveryId = receipt.deliveryId ?? pending.deliveryId
+        switch receipt.status {
+        case .rejected, .cancelled: pending.displayStatus = .failed
+        case .uncertain: pending.displayStatus = .uncertain
+        case .accepted, .confirmed: pending.displayStatus = .sent
+        }
         if messages.contains(where: { $0.role == .user && pending.matches($0) }) {
             removePendingSend(localID: localID)
         } else {
             optimisticMessages[localID] = pending
         }
+    }
+
+    func failPendingSend(localID: String) {
+        guard var pending = optimisticMessages[localID] else { return }
+        pending.displayStatus = .failed
+        optimisticMessages[localID] = pending
     }
 
     func removePendingSend(_ command: PendingCommand) {

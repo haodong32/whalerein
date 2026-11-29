@@ -146,7 +146,6 @@ struct RootView: View {
             selectHost: { await app.selectHostInSwitcher($0) },
             selectSession: { app.selectSessionInSwitcher($0) },
             openConversation: { app.openConversation(hostId: $0, session: $1) },
-            addHost: { app.openManualPairing() },
             close: { app.dismissSheet() }
         )
     }

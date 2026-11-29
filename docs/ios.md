@@ -95,14 +95,24 @@ sidebar, and narrower Catalyst windows fall back to the sheet.
 
 The sheet and sidebar share `SessionSwitcherContent`, so both list authorized
 Hosts and the selected Host's sessions with the same states, selection
-checkmarks and actions. Tapping a Host loads its sessions in place, and tapping
-a session replaces the root conversation (and dismisses the sheet when open).
+checkmarks and actions. During the current app run, the switcher retains the
+last Host list and each visited Host's sessions, so reopening it or returning to
+a Host displays those lists immediately. Pull to refresh requests current data;
+when refresh fails, the previous list remains visible with an error and retry.
+Tapping a session replaces the root conversation (and dismisses the sheet when open).
+The sheet toolbar and sidebar header offer a new-session button when the
+selected Host supports creation. Adding a Host remains available in Settings.
 The sidebar uses a native sidebar list over `.regularMaterial` and has no Close
 control; the sheet keeps its Close control. Settings
 (`conversation.settings`) is available from the toolbar, and diagnostics is
 available in Settings.
 Forget and revoke return to the invitation flow and clear the conversation and
 switcher state.
+
+The composer displays a pending queue above the input only while it has items.
+Outgoing messages enter the transcript when submitted; sending, failed, and
+unconfirmed states appear with their own message, while accepted messages have
+no success label. A running session retains a Stop action near the composer.
 
 Orientations: iPhone supports portrait, landscape left and landscape right
 (upside-down remains disabled); iPad supports all four. The app keeps automatic

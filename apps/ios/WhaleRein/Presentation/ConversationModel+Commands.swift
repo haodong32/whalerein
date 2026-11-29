@@ -9,6 +9,11 @@ extension ConversationModel {
     func send() async {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, inFlightSend == nil, pendingSubmission == nil, !watchEnded else { return }
+        let command = PendingCommand(
+            id: UUID().uuidString,
+            kind: .send(text: text),
+            submittedAt: now()
+        )
         // Resolve the delivery mode before claiming the submission: an
         // unsupported mode is rejected locally and must not block the composer.
         let choice: DeliveryChoice
@@ -17,14 +22,11 @@ extension ConversationModel {
         } catch {
             let code = (error as? SessionServiceError)?.code ?? .internalError
             state = ConversationReduce.reduce(state, .commandErrorRaised(code))
+            appendPendingSend(command, text: text, queuedBehindRun: false)
+            failPendingSend(localID: "local-\(command.id)")
             reportFatalIfNeeded(code)
             return
         }
-        let command = PendingCommand(
-            id: UUID().uuidString,
-            kind: .send(text: text),
-            submittedAt: now()
-        )
         let submissionEpoch = authoritativeRunEpoch
         let submittedEditID = draftEditID
         let submittedDraft = draft
@@ -97,9 +99,12 @@ extension ConversationModel {
                 }
             }
         } catch {
+            let localID = "local-\(command.id)"
+            failPendingSend(localID: localID)
             if isClosed {
                 outgoingStore?.updateClosedSend(
-                    scope: outgoingScope, localID: "local-\(command.id)", submission: nil, receipt: nil
+                    scope: outgoingScope, localID: localID,
+                    submission: optimisticMessages[localID], receipt: nil
                 )
                 return
             }
@@ -107,7 +112,6 @@ extension ConversationModel {
             // retried; a late settlement of the failed command cannot re-arm it.
             let code = (error as? SessionServiceError)?.code ?? .internalError
             state = ConversationReduce.reduce(state, .sendRejected(command, code))
-            removePendingSend(command)
             reportFatalIfNeeded(code)
         }
     }

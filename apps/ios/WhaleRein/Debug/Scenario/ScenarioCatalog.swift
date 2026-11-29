@@ -210,6 +210,14 @@ enum ScenarioCatalog {
                 fixture: FixtureScenario(initiallyPaired: true, sendUncertain: true)
             ),
             Scenario(
+                id: "conversation.send-rejected",
+                category: .conversation,
+                title: "Send rejected",
+                notes: "The Host rejects a submitted message.",
+                launch: LaunchOverrides(serviceMode: .fixtures, resetState: true),
+                fixture: FixtureScenario(initiallyPaired: true, sendRejected: true)
+            ),
+            Scenario(
                 id: "conversation.send-echo",
                 category: .conversation,
                 title: "Send echo deduplication",

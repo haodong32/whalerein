@@ -9,7 +9,6 @@ struct ConversationView: View {
     /// Presentation inputs the shell owns; the screen does not read it.
     let reasoningVisible: Bool
     var management: SessionManagementModel? = nil
-    @State private var showsControls = false
     let isCached: Bool
     /// True while this model is still the shell's current conversation.
     let isCurrent: () -> Bool
@@ -21,11 +20,6 @@ struct ConversationView: View {
         .navigationTitle(model.sessionTitle)
         .inlineNavigationTitle()
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button { showsControls = true } label: { Image(systemName: "ellipsis.circle") }
-                    .accessibilityLabel(Text("conversation.controls"))
-                    .accessibilityIdentifier("conversation.controls")
-            }
             ToolbarItem(placement: .principal) {
                 VStack(spacing: 1) {
                     Text(model.sessionTitle)
@@ -36,9 +30,6 @@ struct ConversationView: View {
                     )
                 }
             }
-        }
-        .sheet(isPresented: $showsControls) {
-            ConversationControlsView(model: model)
         }
         .task {
             await model.start()

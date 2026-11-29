@@ -487,6 +487,11 @@ final class FixtureSessionService: SessionService {
 
         commandCounter += 1
         let receiptId = String(format: "cmd-%04d", commandCounter)
+        if options.sendRejected {
+            return CommandReceipt(
+                commandId: receiptId, requestId: "req-\(receiptId)", status: .rejected, delivery: delivery
+            )
+        }
         let uncertain = options.sendUncertain && !didReturnUncertain
         if uncertain { didReturnUncertain = true }
         if !capabilities.running {

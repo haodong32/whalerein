@@ -309,8 +309,8 @@ struct SendDeduplicationTests {
         #expect(model.messages.map(\.messageId) == ["committed-id"])
     }
 
-    @Test("a rejected send removes the pending row and retains the draft")
-    func rejectionRemovesPendingPresentation() async {
+    @Test("a rejected send keeps the failed row and retains the draft")
+    func rejectionKeepsFailedPresentation() async throws {
         let service = StubSessionService()
         service.sendHandler = { _, _, _, _ in
             CommandReceipt(commandId: "cmd", requestId: "req", status: .rejected, delivery: .send)
@@ -318,7 +318,8 @@ struct SendDeduplicationTests {
         let model = await makeStartedConversation(service: service)
         model.draft = "equal"
         await model.send()
-        #expect(model.messages.isEmpty)
+        let message = try #require(model.messages.first)
+        #expect(model.optimisticMessages[message.messageId]?.displayStatus == .failed)
         #expect(model.draft == "equal")
         #expect(model.lastSendStatus == .rejected)
     }

@@ -94,23 +94,20 @@ struct QueueSurfaceView: View {
     }
 
     private func queueItem(_ item: QueueItem) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(item.placement)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 0)
-                actions(item)
+        HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(item.blocks.enumerated()), id: \.offset) { _, block in
+                    blockView(block)
+                }
+                if item.actions.isEmpty {
+                    Text(L10nKey.queueBlockUnavailable.key)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("queue.item.unavailable.\(item.itemID)")
+                }
             }
-            ForEach(Array(item.blocks.enumerated()), id: \.offset) { _, block in
-                blockView(block)
-            }
-            if item.actions.isEmpty {
-                Text(L10nKey.queueBlockUnavailable.key)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("queue.item.unavailable.\(item.itemID)")
-            }
+            Spacer(minLength: 0)
+            actions(item)
         }
         .padding(8)
         .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 10))

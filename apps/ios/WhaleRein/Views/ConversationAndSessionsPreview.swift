@@ -84,7 +84,6 @@ private struct ConversationFixturePreview: View {
                 },
                 selectSession: { _ in },
                 openConversation: { _, _ in },
-                addHost: {},
                 close: {}
             )
         )
