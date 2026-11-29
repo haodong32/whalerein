@@ -1,0 +1,54 @@
+{
+  "name": "@whalerein/ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": [
+    "**/*.css"
+  ],
+  "exports": {
+    ".": "./src/index.ts",
+    "./styles.css": "./src/styles.css"
+  },
+  "license": "AGPL-3.0-only",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "packageManager": "pnpm@12.21.0",
+  "peerDependencies": {
+    "svelte": "^5.58.0"
+  },
+  "dependencies": {
+    "@fontsource-variable/noto-sans-sc": "5.3.1",
+    "@lucide/svelte": "^1.76.0",
+    "bits-ui": "^2.21.0",
+    "svelte-sonner": "^1.2.3"
+  },
+  "scripts": {
+    "dev": "vite --config vite.config.ts",
+    "build": "vite build --config vite.config.ts",
+    "build:preview": "vite build --config vite.config.ts",
+    "preview": "vite preview --config vite.config.ts",
+    "fmt": "prettier --write .",
+    "fmt:check": "prettier --check .",
+    "lint": "svelte-check --tsconfig ./tsconfig.json --threshold error",
+    "test": "node --test --test-concurrency=1 --test-reporter=spec test/gallery.test.mjs",
+    "test:visual": "node --test --test-concurrency=1 --test-reporter=spec --test-name-pattern \"visual-baselines\" test/gallery.test.mjs",
+    "install-browser": "playwright install chromium",
+    "test:acceptance": "node --test --test-concurrency=1 --test-reporter=spec --test-name-pattern \"AC-01\\\\.(exports|light-dark|keyboard-focus|narrow-and-accessible|assets-licenses)\" test/gallery.test.mjs"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.0",
+    "@internationalized/date": "3.12.4",
+    "@playwright/test": "1.65.1",
+    "@sveltejs/vite-plugin-svelte": "^7.3.1",
+    "@types/node": "^26.6.6",
+    "pngjs": "7.0.0",
+    "prettier": "^3.10.1",
+    "prettier-plugin-svelte": "^4.2.0",
+    "svelte": "^5.58.0",
+    "svelte-check": "^4.7.8",
+    "typescript": "^6.0.3",
+    "vite": "^8.3.8"
+  }
+}
