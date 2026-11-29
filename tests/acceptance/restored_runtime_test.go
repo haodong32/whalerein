@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -21,7 +22,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -62,7 +62,7 @@ const restoredAccessConfig = `mode: standalone
 listen: "127.0.0.1:%d"
 internal_listen: "0.0.0.0:%d"
 public_url: "http://127.0.0.1:%d"
-database_url: "${WHALEREIN_RESTORE_DATABASE_URL}"
+database_path: "${WHALEREIN_RESTORE_DATABASE_PATH}"
 admin_token: "${WHALEREIN_RESTORE_ADMIN_TOKEN}"
 host_provisioning_token: "${WHALEREIN_RESTORE_HOST_TOKEN}"
 
@@ -91,6 +91,24 @@ requests:
   forward_interval: 100ms
   retry_interval: 500ms
   lease: 2s
+
+storage:
+  backend: access-http
+  enabled: true
+  root_dir: "${WHALEREIN_RESTORE_PAYLOAD_DIR}"
+  node_id: "restored-access"
+  owner_id: "restored-access"
+  max_object_bytes: 16777216
+  max_host_bytes: 268435456
+  max_node_bytes: 1073741824
+  max_objects: 1024
+  max_active_uploads: 16
+  free_space_reserve_bytes: 1073741824
+  retention: 24h
+  cleanup_interval: 30s
+  cleanup_batch: 100
+  upload_timeout: 2m
+  read_timeout: 60s
 
 internal:
   callback_token: "${WHALEREIN_RESTORE_INTERNAL_TOKEN}"
@@ -129,20 +147,19 @@ plugin_opt_policy_ttl_ms 15000
 `
 
 // startRestoredRuntime builds the configured Access binary and starts it, plus
-// a uniquely named broker container, against the restored scratch database.
+// a uniquely named broker container, against the restored SQLite snapshot.
 // The required restart commands from newStack are still validated: this case
 // belongs to the deployment suite and must not silently degrade to SQL checks.
-func startRestoredRuntime(t *testing.T, s *stack, scratch string) *restoredRuntime {
+func startRestoredRuntime(t *testing.T, s *stack, snapshotPath string) *restoredRuntime {
 	t.Helper()
-	return startRestoredRuntimeFor(t, s, databaseURLFor(scratch))
+	return startRestoredRuntimeFor(t, s, snapshotPath)
 }
 
 // startRestoredRuntimeFor is the same isolated Access-plus-broker harness as
-// startRestoredRuntime, but the caller supplies the retained database URL. The
+// startRestoredRuntime, but the caller supplies the retained SQLite file. The
 // coordinated-cutover fixture uses this to start the current build against a
-// snapshot that lives in its own disposable PostgreSQL container instead of
-// the configured deployment server.
-func startRestoredRuntimeFor(t *testing.T, s *stack, databaseURL string) *restoredRuntime {
+// stopped-stack snapshot instead of the configured deployment server.
+func startRestoredRuntimeFor(t *testing.T, s *stack, databasePath string) *restoredRuntime {
 	t.Helper()
 	// newStack already required the deployment restart contract. Reading the
 	// broker restart command here keeps that configuration failure explicit.
@@ -234,8 +251,13 @@ func startRestoredRuntimeFor(t *testing.T, s *stack, databaseURL string) *restor
 	}
 	process := exec.Command(binary, "--config", accessConfigPath)
 	process.Dir = repositoryRoot()
+	payloadDir := filepath.Join(workDir, "payloads")
+	if err := os.MkdirAll(payloadDir, 0o700); err != nil {
+		t.Fatalf("create restored payload directory: %v", err)
+	}
 	process.Env = append(os.Environ(),
-		"WHALEREIN_RESTORE_DATABASE_URL="+databaseURL,
+		"WHALEREIN_RESTORE_DATABASE_PATH="+databasePath,
+		"WHALEREIN_RESTORE_PAYLOAD_DIR="+payloadDir,
 		"WHALEREIN_RESTORE_ADMIN_TOKEN="+adminToken,
 		"WHALEREIN_RESTORE_HOST_TOKEN="+hostToken,
 		"WHALEREIN_RESTORE_BROKER_PASSWORD="+brokerPassword,
@@ -344,9 +366,9 @@ func (r *restoredRuntime) publishHostResult(t *testing.T, host *mqttClient, host
 // reconnectReplay drives the documented HostReady → revocation replay → final
 // notice handshake from the restored runtime. It asserts that the restored
 // pending revocation is only recorded after the Host acknowledges it.
-func (r *restoredRuntime) reconnectReplay(t *testing.T, restored *pgxpool.Pool, host *mqttClient, hostID, oldDevice string) {
+func (r *restoredRuntime) reconnectReplay(t *testing.T, restored *sql.DB, host *mqttClient, hostID, oldDevice string) {
 	t.Helper()
-	ready, err := proto.Marshal(&whalereinv1.HostReady{HostId: hostID})
+	ready, err := proto.Marshal(&whalereinv1.HostReady{HostId: hostID, Receive: acceptanceAdvertisement(1), RelayVersion: relayEpochV6})
 	if err != nil {
 		t.Fatalf("encode HostReady: %v", err)
 	}
@@ -355,6 +377,7 @@ func (r *restoredRuntime) reconnectReplay(t *testing.T, restored *pgxpool.Pool, 
 		ResultBody:        ready,
 		CompletedAtUnixMs: time.Now().UnixMilli(),
 		ProtocolVersion:   1,
+		RelayVersion:      relayEpochV6,
 	})
 
 	deadline := time.Now().Add(30 * time.Second)
@@ -363,6 +386,11 @@ func (r *restoredRuntime) reconnectReplay(t *testing.T, restored *pgxpool.Pool, 
 		request := nextSentRequest(t, host, hostID, time.Until(deadline))
 		if request == nil {
 			break
+		}
+		if request.GetKind() == whalereinv1.RequestKind_REQUEST_KIND_ACCESS_READY {
+			// Epoch 6 announces the Access readiness receipt on the query lane
+			// before it replays any retained revocation.
+			continue
 		}
 		if request.GetKind() != whalereinv1.RequestKind_REQUEST_KIND_REVOCATION {
 			t.Fatalf("restored Access sent %s before revocation replay finished", request.GetKind())
@@ -382,11 +410,11 @@ func (r *restoredRuntime) reconnectReplay(t *testing.T, restored *pgxpool.Pool, 
 				if !found {
 					t.Fatalf("restored replay did not include the restored revoked device")
 				}
-				var replayed bool
-				if err := restored.QueryRow(context.Background(), "SELECT replayed_at IS NOT NULL FROM grants WHERE host_id=$1 AND device_id=$2", hostID, oldDevice).Scan(&replayed); err != nil {
+				var replayed int
+				if err := restored.QueryRowContext(context.Background(), "SELECT replayed_at IS NOT NULL FROM grants WHERE host_id=$1 AND device_id=$2", hostID, oldDevice).Scan(&replayed); err != nil {
 					t.Fatalf("read replay state before acknowledgement: %v", err)
 				}
-				if replayed {
+				if replayed != 0 {
 					t.Fatal("restored Access marked a revocation replayed before the Host acknowledged it")
 				}
 			}
@@ -405,6 +433,7 @@ func (r *restoredRuntime) reconnectReplay(t *testing.T, restored *pgxpool.Pool, 
 			ResultBody:        ack,
 			CompletedAtUnixMs: time.Now().UnixMilli(),
 			ProtocolVersion:   1,
+			RelayVersion:      relayEpochV6,
 		})
 		if notice.GetFinal() {
 			sawFinal = true
@@ -418,8 +447,8 @@ func (r *restoredRuntime) reconnectReplay(t *testing.T, restored *pgxpool.Pool, 
 		t.Fatal("restored Access never sent the final revocation notice after acknowledgement")
 	}
 	waitFor(t, 10*time.Second, "recorded revocation replay", func() bool {
-		var replayed bool
-		return restored.QueryRow(context.Background(), "SELECT replayed_at IS NOT NULL FROM grants WHERE host_id=$1 AND device_id=$2", hostID, oldDevice).Scan(&replayed) == nil && replayed
+		var replayed int
+		return restored.QueryRowContext(context.Background(), "SELECT replayed_at IS NOT NULL FROM grants WHERE host_id=$1 AND device_id=$2", hostID, oldDevice).Scan(&replayed) == nil && replayed != 0
 	})
 }
 
@@ -449,45 +478,40 @@ func TestHistoricalRestoreRunsRestoredInstallation(t *testing.T) {
 	freshCommand := uniqueID("restore-fresh-command")
 	freshRequest := uniqueID("restore-fresh-request")
 
-	seedGrant(t, s.db, oldHost, oldDevice, oldToken)
 	tokenHash := sha256.Sum256([]byte(oldInvitation))
-	if _, err := s.db.Exec(ctx, `INSERT INTO pairing_tokens (token_hash, host_id, expires_at) VALUES ($1,$2,now() + interval '10 minutes')`, tokenHash[:], oldHost); err != nil {
-		t.Fatalf("seed old invitation: %v", err)
-	}
-	insertRequest(t, s.db, oldHost, oldDevice, completedRequest, completedCommand, 3, "succeeded", time.Now().Add(time.Hour), "none", []byte("completed-body"), []byte("completed-result"))
-	insertRequest(t, s.db, oldHost, oldDevice, unresolvedRequest, unresolvedCommand, 3, "host_accepted", time.Now().Add(time.Hour), "published", []byte("unresolved-body"), nil)
-	if _, err := s.db.Exec(ctx, "UPDATE requests SET forward_attempts=1, forward_provenance_known=true WHERE request_id=$1", unresolvedRequest); err != nil {
-		t.Fatalf("record unresolved command source invocation: %v", err)
-	}
-	insertRequest(t, s.db, oldHost, oldDevice, queuedRequest, "", 1, "received", time.Now().Add(time.Hour), "pending", []byte("queued-body"), nil)
-	t.Cleanup(func() {
-		_, _ = s.db.Exec(context.Background(), "DELETE FROM requests WHERE request_id IN ($1,$2,$3)", completedRequest, unresolvedRequest, queuedRequest)
-		_, _ = s.db.Exec(context.Background(), "DELETE FROM pairing_tokens WHERE token_hash=$1", tokenHash[:])
-		_, _ = s.db.Exec(context.Background(), "DELETE FROM grants WHERE host_id=$1", oldHost)
-		_, _ = s.db.Exec(context.Background(), "DELETE FROM device_credentials WHERE device_id IN ($1,$2)", oldDevice, freshDevice)
-		_, _ = s.db.Exec(context.Background(), "DELETE FROM devices WHERE device_id IN ($1,$2)", oldDevice, freshDevice)
-		_, _ = s.db.Exec(context.Background(), "DELETE FROM hosts WHERE host_id=$1", oldHost)
+	snapshotPath := filepath.Join(t.TempDir(), "restored-snapshot.db")
+	s.withStoppedDatabase(t, func(db *sql.DB) {
+		seedGrant(t, db, oldHost, oldDevice, oldToken)
+		if _, err := db.ExecContext(ctx, `INSERT INTO pairing_tokens (token_hash, host_id, expires_at) VALUES ($1,$2,$3)`, tokenHash[:], oldHost, unixMilli(time.Now().Add(10*time.Minute))); err != nil {
+			t.Fatalf("seed old invitation: %v", err)
+		}
+		insertRequest(t, db, oldHost, oldDevice, completedRequest, completedCommand, 3, "succeeded", time.Now().Add(time.Hour), "none", []byte("completed-body"), []byte("completed-result"))
+		insertRequest(t, db, oldHost, oldDevice, unresolvedRequest, unresolvedCommand, 3, "host_accepted", time.Now().Add(time.Hour), "published", []byte("unresolved-body"), nil)
+		if _, err := db.ExecContext(ctx, "UPDATE requests SET forward_attempts=1, forward_provenance_known=true WHERE request_id=$1", unresolvedRequest); err != nil {
+			t.Fatalf("record unresolved command source invocation: %v", err)
+		}
+		insertRequest(t, db, oldHost, oldDevice, queuedRequest, "", 1, "received", time.Now().Add(time.Hour), "pending", []byte("queued-body"), nil)
+		snapshotDatabase(t, db, snapshotPath)
 	})
-
-	restored, scratch := scratchRestore(t, s)
+	restored := openDatabase(t, snapshotPath)
 
 	// An untouched restore is the hazard: the old credential, grant and
 	// recorded command all still exist.
 	var activeGrants int
-	if err := restored.QueryRow(ctx, "SELECT count(*) FROM grants WHERE host_id=$1 AND device_id=$2 AND revoked_at IS NULL", oldHost, oldDevice).Scan(&activeGrants); err != nil {
+	if err := restored.QueryRowContext(ctx, "SELECT count(*) FROM grants WHERE host_id=$1 AND device_id=$2 AND revoked_at IS NULL", oldHost, oldDevice).Scan(&activeGrants); err != nil {
 		t.Fatalf("count untouched restored grant: %v", err)
 	}
 	if activeGrants != 1 {
 		t.Fatalf("untouched restore active grants = %d, want 1 (proving the hazard)", activeGrants)
 	}
-	var invitationUnused bool
-	if err := restored.QueryRow(ctx, "SELECT used_at IS NULL FROM pairing_tokens WHERE token_hash=$1", tokenHash[:]).Scan(&invitationUnused); err != nil {
+	var invitationUnused int
+	if err := restored.QueryRowContext(ctx, "SELECT used_at IS NULL FROM pairing_tokens WHERE token_hash=$1", tokenHash[:]).Scan(&invitationUnused); err != nil {
 		t.Fatalf("read untouched restored invitation: %v", err)
 	}
-	if !invitationUnused {
+	if invitationUnused == 0 {
 		t.Fatal("untouched restore already marked the old invitation used; the test would not prove invalidation")
 	}
-	if _, err := restored.Exec(ctx, restoreInvalidationSQL); err != nil {
+	if _, err := restored.ExecContext(ctx, restoreInvalidationSQL); err != nil {
 		t.Fatalf("apply documented restore invalidation: %v", err)
 	}
 
@@ -496,7 +520,7 @@ func TestHistoricalRestoreRunsRestoredInstallation(t *testing.T) {
 	// set and is the positive control for every restored-runtime assertion.
 	seedGrant(t, restored, oldHost, freshDevice, freshToken)
 
-	runtime := startRestoredRuntime(t, s, scratch)
+	runtime := startRestoredRuntime(t, s, snapshotPath)
 
 	host := &mqttClient{}
 	host.connect(t, runtime.mqttAddr, "whalerein-host-"+oldHost, "host:"+oldHost, runtime.hostToken)
@@ -586,6 +610,7 @@ func TestHistoricalRestoreRunsRestoredInstallation(t *testing.T) {
 			PayloadDigest:   digest[:],
 			ExpiresAtUnixMs: time.Now().Add(time.Hour).UnixMilli(),
 			ProtocolVersion: 1,
+			RelayVersion:    relayEpochV6,
 			Body:            commandBody,
 		})
 		if status != http.StatusOK {
@@ -642,6 +667,7 @@ func TestHistoricalRestoreRunsRestoredInstallation(t *testing.T) {
 			ResultBody:        resultBody,
 			CompletedAtUnixMs: time.Now().UnixMilli(),
 			ProtocolVersion:   1,
+			RelayVersion:      relayEpochV6,
 		})
 		waitFor(t, 10*time.Second, "fresh command success", func() bool {
 			state, status := requestStateFor(runtime, t, freshToken, freshRequest)
@@ -652,13 +678,13 @@ func TestHistoricalRestoreRunsRestoredInstallation(t *testing.T) {
 		// autonomous retry: the source was never invoked again.
 		var statusName, forwardState string
 		var attempts int
-		if err := restored.QueryRow(ctx, "SELECT status, forward_state, forward_attempts FROM requests WHERE request_id=$1", unresolvedRequest).Scan(&statusName, &forwardState, &attempts); err != nil {
+		if err := restored.QueryRowContext(ctx, "SELECT status, forward_state, forward_attempts FROM requests WHERE request_id=$1", unresolvedRequest).Scan(&statusName, &forwardState, &attempts); err != nil {
 			t.Fatalf("read unresolved restored command: %v", err)
 		}
 		if statusName != "unknown" || forwardState != "none" || attempts != 1 {
 			t.Fatalf("unresolved command = %s/%s attempts=%d, want unknown/none attempts=1", statusName, forwardState, attempts)
 		}
-		if err := restored.QueryRow(ctx, "SELECT status, forward_state FROM requests WHERE request_id=$1", queuedRequest).Scan(&statusName, &forwardState); err != nil {
+		if err := restored.QueryRowContext(ctx, "SELECT status, forward_state FROM requests WHERE request_id=$1", queuedRequest).Scan(&statusName, &forwardState); err != nil {
 			t.Fatalf("read restored queued request: %v", err)
 		}
 		if statusName != "unknown" || forwardState != "none" {

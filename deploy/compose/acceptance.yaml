@@ -1,0 +1,28 @@
+# Acceptance-only override for the Compose stack.
+#
+# The deployment acceptance suite drives a real node and inspects its durable
+# state, so it needs the node-local SQLite file on the host. The base stack
+# keeps that directory in a Docker-managed volume; this override mounts a host
+# directory instead and runs Access as the invoking user, so the test process
+# and the container can both use the same WAL database.
+#
+# Usage (the base file stays authoritative for every non-acceptance run):
+#   export WHALEREIN_ACCEPTANCE_DATA_DIR="$PWD/.data/acceptance/data"
+#   export WHALEREIN_ACCEPTANCE_UID="$(id -u)"
+#   export WHALEREIN_ACCEPTANCE_GID="$(id -g)"
+#   mkdir -p "$WHALEREIN_ACCEPTANCE_DATA_DIR"
+#   docker compose -f deploy/compose/stack.yaml -f deploy/compose/acceptance.yaml up -d --build
+#
+# See docs/testing.md#deployment-acceptance.
+
+services:
+  access:
+    user: "${WHALEREIN_ACCEPTANCE_UID:?set WHALEREIN_ACCEPTANCE_UID}:${WHALEREIN_ACCEPTANCE_GID:?set WHALEREIN_ACCEPTANCE_GID}"
+    volumes:
+      # Replaces the access-data named volume at the same container path. The
+      # host directory must be writable by WHALEREIN_ACCEPTANCE_UID.
+      - "${WHALEREIN_ACCEPTANCE_DATA_DIR:?set WHALEREIN_ACCEPTANCE_DATA_DIR}:/var/lib/whalerein/data"
+      # Replaces the access-payloads volume with the same ownership rule: the
+      # image's named volume is owned by the image user, which is not the
+      # invoking user this override runs as.
+      - "${WHALEREIN_ACCEPTANCE_DATA_DIR:?set WHALEREIN_ACCEPTANCE_DATA_DIR}/payloads:/var/lib/whalerein/payloads"

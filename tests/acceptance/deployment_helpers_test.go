@@ -4,10 +4,11 @@ package acceptance
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,28 +18,150 @@ import (
 
 	"github.com/eclipse/paho.golang/packets"
 	"github.com/eclipse/paho.golang/paho"
-	"github.com/jackc/pgx/v5/pgxpool"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"google.golang.org/protobuf/encoding/protojson"
+	_ "modernc.org/sqlite"
 )
+
+// The suite drives a real deployment whose durable state is one node-local
+// SQLite database. The Compose acceptance override exposes that file on the
+// host, so the test seeds and inspects state through the same WAL database
+// Access uses. It never starts Access itself: every assertion is against the
+// deployed containers.
 
 func uniqueID(prefix string) string {
 	return fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
 }
 
+// unixMilli matches the integer-millisecond timestamp representation of the
+// SQLite schema.
+func unixMilli(at time.Time) int64 {
+	return at.UTC().UnixMilli()
+}
+
+func currentMilli() int64 {
+	return unixMilli(time.Now())
+}
+
+// databasePath returns the host path of the acceptance deployment's SQLite
+// file. WHALEREIN_ACCEPTANCE_DATABASE wins; otherwise the file is derived from
+// the directory the Compose acceptance override mounted.
+func databasePath(t *testing.T) string {
+	t.Helper()
+	if path := strings.TrimSpace(os.Getenv("WHALEREIN_ACCEPTANCE_DATABASE")); path != "" {
+		return path
+	}
+	directory := strings.TrimSpace(os.Getenv("WHALEREIN_ACCEPTANCE_DATA_DIR"))
+	if directory == "" {
+		t.Fatalf("WHALEREIN_ACCEPTANCE_DATA_DIR or WHALEREIN_ACCEPTANCE_DATABASE is required for the deployment acceptance suite; see docs/testing.md#deployment-acceptance")
+	}
+	return filepath.Join(directory, "access.db")
+}
+
+// openDatabase opens one SQLite database with the same pragmas the Access node
+// uses. WAL lets the test write while Access serves the same file.
+func openDatabase(t *testing.T, path string) *sql.DB {
+	t.Helper()
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("acceptance database %s is not readable: %v", path, err)
+	}
+	dsn := "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("open acceptance database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.PingContext(context.Background()); err != nil {
+		t.Fatalf("ping acceptance database: %v", err)
+	}
+	return db
+}
+
+// seedGrant writes one paired Host/device credential and grant. It is the
+// deployment fixture equivalent of an earlier successful pairing, and it stays
+// outside the product so a line case can start from a real durable grant.
+func seedGrant(t *testing.T, db *sql.DB, hostID, deviceID, token string) {
+	t.Helper()
+	ctx := context.Background()
+	hash := sha256.Sum256([]byte(token))
+	statements := []struct {
+		statement string
+		args      []any
+	}{
+		{"INSERT INTO hosts (host_id) VALUES ($1) ON CONFLICT DO NOTHING", []any{hostID}},
+		{"INSERT INTO devices (device_id, public_key_fingerprint) VALUES ($1, '') ON CONFLICT DO NOTHING", []any{deviceID}},
+		{"INSERT INTO device_credentials (auth_hash, device_id) VALUES ($1, $2) ON CONFLICT DO NOTHING", []any{hash[:], deviceID}},
+		{"INSERT INTO grants (host_id, device_id) VALUES ($1, $2) ON CONFLICT DO NOTHING", []any{hostID, deviceID}},
+	}
+	for _, entry := range statements {
+		if _, err := db.ExecContext(ctx, entry.statement, entry.args...); err != nil {
+			t.Fatalf("seed %q: %v", entry.statement, err)
+		}
+	}
+}
+
 // insertRequest writes one durable request row. Command rows (non-empty
 // command_id) are deduplication records; query rows (empty command_id, kind 1
 // or 2) are disposable request metadata.
-func insertRequest(t *testing.T, db *pgxpool.Pool, hostID, deviceID, requestID, commandID string, kind int, status string, expiresAt time.Time, forwardState string, requestBody, resultBody []byte) {
+func insertRequest(t *testing.T, db *sql.DB, hostID, deviceID, requestID, commandID string, kind int, status string, expiresAt time.Time, forwardState string, requestBody, resultBody []byte) {
 	t.Helper()
-	_, err := db.Exec(context.Background(), `
+	published := 0
+	if forwardState != "pending" {
+		published = 1
+	}
+	_, err := db.ExecContext(context.Background(), `
 		INSERT INTO requests (
 			request_id, host_id, device_id, command_id, kind, status,
-			request_body, result_body, expires_at, forward_state, forward_after, published_once
-		) VALUES ($1,$2,$3,$4,$5,$6,COALESCE($7,''::bytea),COALESCE($8,''::bytea),$9,$10,now(),$10 <> 'pending')`,
-		requestID, hostID, deviceID, commandID, kind, status, requestBody, resultBody, expiresAt, forwardState)
+			request_body, result_body, expires_at, forward_state, forward_after, published_once,
+			result_limit_bytes,
+			grant_generation, revocation_generation, device_revocation_generation
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,0,0,0)`,
+		requestID, hostID, deviceID, commandID, kind, status,
+		nullBytes(requestBody), nullBytes(resultBody), unixMilli(expiresAt),
+		forwardState, currentMilli(), published, resultLimitBytes)
 	if err != nil {
 		t.Fatalf("insert request %s: %v", requestID, err)
+	}
+}
+
+// resultLimitBytes is the packaged default result bound. The request read path
+// only returns a retained result body when the row records a positive bound, so
+// a fixture row without it reads as an empty result.
+const resultLimitBytes = 16 << 20
+
+// nullBytes keeps an empty body an empty BLOB instead of SQL NULL.
+func nullBytes(body []byte) []byte {
+	if body == nil {
+		return []byte{}
+	}
+	return body
+}
+
+// applyRestoreInvalidation is the documented post-restore invalidation from
+// deploy/README.md, in the node-local SQLite dialect. It runs only against a
+// restored scratch copy.
+const restoreInvalidationSQL = `
+BEGIN;
+UPDATE grants SET revoked_at = COALESCE(revoked_at, unixepoch()*1000),
+                  replayed_at = NULL, updated_at = unixepoch()*1000;
+DELETE FROM device_credentials;
+DELETE FROM pairing_operations;
+UPDATE pairing_tokens SET used_at = COALESCE(used_at, unixepoch()*1000), updated_at = unixepoch()*1000;
+UPDATE requests SET forward_state = 'none',
+    status = CASE WHEN status IN ('received', 'host_accepted') THEN 'unknown' ELSE status END,
+    updated_at = unixepoch()*1000;
+COMMIT;`
+
+// snapshotDatabase writes one consistent copy of the live database. VACUUM
+// INTO takes a read snapshot, so it is safe while Access is serving the same
+// WAL database.
+func snapshotDatabase(t *testing.T, source *sql.DB, destination string) {
+	t.Helper()
+	if err := os.Remove(destination); err != nil && !os.IsNotExist(err) {
+		t.Fatalf("clear previous snapshot: %v", err)
+	}
+	if _, err := source.ExecContext(context.Background(), `VACUUM INTO $1`, destination); err != nil {
+		t.Fatalf("snapshot database: %v", err)
 	}
 }
 
@@ -70,17 +193,6 @@ func waitFor(t *testing.T, timeout time.Duration, description string, condition 
 func dockerOutput(t *testing.T, args ...string) string {
 	t.Helper()
 	output, err := exec.Command("docker", args...).CombinedOutput()
-	if err != nil {
-		t.Fatalf("docker %s: %v (%s)", strings.Join(args, " "), err, output)
-	}
-	return strings.TrimSpace(string(output))
-}
-
-func dockerInput(t *testing.T, input []byte, args ...string) string {
-	t.Helper()
-	command := exec.Command("docker", args...)
-	command.Stdin = strings.NewReader(string(input))
-	output, err := command.CombinedOutput()
 	if err != nil {
 		t.Fatalf("docker %s: %v (%s)", strings.Join(args, " "), err, output)
 	}
@@ -119,37 +231,6 @@ func requireConfig(t *testing.T, key, value string) string {
 	return value
 }
 
-func waitDatabase(t *testing.T, db *pgxpool.Pool) {
-	t.Helper()
-	waitFor(t, 60*time.Second, "database connection recovery", func() bool {
-		return db.Ping(context.Background()) == nil
-	})
-}
-
-func terminateDatabaseSessions(t *testing.T, db *pgxpool.Pool) {
-	t.Helper()
-	_, err := db.Exec(context.Background(), `
-		SELECT pg_terminate_backend(pid)
-		FROM pg_stat_activity
-		WHERE datname = current_database() AND pid <> pg_backend_pid()`)
-	if err != nil {
-		t.Fatalf("terminate database sessions: %v", err)
-	}
-}
-
-func databaseURLFor(database string) string {
-	base := os.Getenv("WHALEREIN_ACCEPTANCE_DATABASE_URL")
-	if base == "" {
-		base = "postgres://postgres@127.0.0.1:55432/whalerein_dev?sslmode=disable"
-	}
-	parsed, err := url.Parse(base)
-	if err != nil {
-		return base
-	}
-	parsed.Path = "/" + database
-	return parsed.String()
-}
-
 func repositoryRoot() string {
 	working, err := os.Getwd()
 	if err != nil {
@@ -166,10 +247,6 @@ func runCommandBestEffort(command string) {
 	child := exec.Command(parts[0], parts[1:]...)
 	child.Dir = repositoryRoot()
 	_ = child.Run()
-}
-
-func execBestEffort(db *pgxpool.Pool, statement string) {
-	_, _ = db.Exec(context.Background(), statement)
 }
 
 // tryDeviceConnect attempts an MQTT CONNECT without failing the test, so a
