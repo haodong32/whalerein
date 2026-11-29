@@ -68,6 +68,25 @@ class WhaleReinUITestCase: XCTestCase {
         )
     }
 
+    /// Waits for a realised element to become hittable. A drag or an animated
+    /// layout can leave a row temporarily unreachable while its frame settles.
+    @discardableResult
+    func waitForHittable(
+        _ element: XCUIElement,
+        timeout: TimeInterval = 5,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if element.isHittable { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+        let hittable = element.isHittable
+        XCTAssertTrue(hittable, "Element stayed unreachable", file: file, line: line)
+        return hittable
+    }
+
     func tap(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertTrue(element.waitForExistence(timeout: 15), "Element does not exist", file: file, line: line)
         var attempts = 0

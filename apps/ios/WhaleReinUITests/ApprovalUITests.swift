@@ -74,7 +74,7 @@ final class ApprovalUITests: WhaleReinUITestCase {
 
         let review = waitFor("approval.review.\(Self.approvalId)")
         XCTAssertTrue(review.label.contains("Run the release verification script"))
-        XCTAssertTrue(review.label.contains("tools/release/verify.sh"))
+        XCTAssertTrue(review.label.contains("tools/release/verify.sh"), "review=[\(review.label)]")
         XCTAssertTrue(review.label.contains("Executes the local verification checks"))
         XCTAssertFalse(element("approval.limit.\(Self.approvalId)").exists)
         XCTAssertTrue(app.buttons["approval.allowOnce"].isEnabled)

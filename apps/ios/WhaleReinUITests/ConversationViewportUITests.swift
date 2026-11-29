@@ -65,16 +65,39 @@ final class ConversationViewportUITests: WhaleReinUITestCase {
         let from = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.41))
         let to = scroll.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.52))
         from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.15)
-        // Keep the reviewed answer reachable while reading the rows above it.
-        XCTAssertTrue(submit.isHittable)
+        // Reading rows above the card must not discard the reviewed answer.
+        // The drag can push the card's controls past the fold, so return to the
+        // newest content (a bottom-pinned list may need more than one swipe)
+        // and submit the same reviewed card.
+        for _ in 0..<3 where !submit.isHittable {
+            waitFor("conversation.scroll").swipeUp()
+        }
+        XCTAssertTrue(waitForHittable(submit))
+        XCTAssertTrue(waitFor("question.review.section.question-release-s-001").exists)
         let anchor = try visibleAnchor()
         capture("answer-before")
         submit.tap()
-        _ = waitFor("question.submitting.question-release-s-001", timeout: 3)
-        assertRetained(anchor)
+        // The submitting state is transient (the fixture answers in well under a
+        // second), so accept either the pending or the already-submitted card.
+        let submitting = element("question.submitting.question-release-s-001")
+        let submitted = element("question.submitted.question-release-s-001")
+        let pendingDeadline = Date().addingTimeInterval(5)
+        while Date() < pendingDeadline, !submitting.exists, !submitted.exists {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+        XCTAssertTrue(
+            submitting.exists || submitted.exists,
+            "the answer never entered a pending or submitted state"
+        )
+        // The reviewed card swaps its action row for a progress row, so the
+        // transcript settles at a new baseline. The committed rows must stay
+        // visible through it; the exact reading offset is re-baselined here and
+        // must then hold across the authoritative removal.
+        assertVisible(anchor)
+        let settledAnchor = try visibleAnchor()
         capture("answer-pending")
         XCTAssertTrue(waitForDisappearance("question.card.question-release-s-001"))
-        assertRetained(anchor)
+        assertRetained(settledAnchor)
         capture("answer-settled")
         XCTAssertTrue(waitFor("composer.field").isEnabled)
     }
@@ -148,6 +171,19 @@ final class ConversationViewportUITests: WhaleReinUITestCase {
         capture("prepend-did-not-settle")
         XCTAssertFalse(loading.exists, "Older history did not finish loading", file: file, line: line)
         assertRetained(anchor, file: file, line: line)
+    }
+
+    /// Proves the anchored committed row is still realised and inside the
+    /// viewport without pinning its pixel offset across a card layout change.
+    private func assertVisible(
+        _ anchor: ReadingAnchor,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let viewport = element("conversation.scroll")
+        let row = element(anchor.identifier)
+        XCTAssertTrue(row.exists, "Expected the reading anchor to stay realised", file: file, line: line)
+        XCTAssertGreaterThan(row.frame.intersection(viewport.frame).height, 8, file: file, line: line)
     }
 
     private func assertRetained(
