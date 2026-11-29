@@ -907,7 +907,7 @@ final class FixtureSessionService: SessionService {
                 guard let self else { return }
                 // Long enough for a UI test to observe the read-only submitted
                 // card before the Host observation removes the batch.
-                await self.clock.sleep(for: .milliseconds(5_000))
+                await self.clock.sleep(for: .milliseconds(10_000))
                 guard !Task.isCancelled else { return }
                 self.questionBatchesBySession[sessionId] = []
                 self.questionRevisionBySession[sessionId] =
