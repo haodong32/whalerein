@@ -628,6 +628,10 @@
       {
         "name": "RELAY_EPOCH_V5",
         "number": 5
+      },
+      {
+        "name": "RELAY_EPOCH_V6",
+        "number": 6
       }
     ],
     "RequestKind": [
@@ -5537,6 +5541,53 @@
         }
       ]
     },
+    "RelayObjectDownloadPlan": {
+      "fields": [
+        {
+          "json_name": "url",
+          "name": "url",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "headers",
+          "name": "headers",
+          "number": 2,
+          "repeated": true,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.RelayObjectHeader"
+        },
+        {
+          "json_name": "expiresAtUnixMs",
+          "name": "expires_at_unix_ms",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_INT64"
+        },
+        {
+          "json_name": "ciphertextBytes",
+          "name": "ciphertext_bytes",
+          "number": 4,
+          "repeated": false,
+          "type": "TYPE_UINT64"
+        },
+        {
+          "json_name": "sha256",
+          "name": "sha256",
+          "number": 5,
+          "repeated": false,
+          "type": "TYPE_BYTES"
+        },
+        {
+          "json_name": "ownerNodeId",
+          "name": "owner_node_id",
+          "number": 6,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        }
+      ]
+    },
     "RelayObjectFinishRequest": {
       "fields": [
         {
@@ -5573,6 +5624,129 @@
           "number": 5,
           "repeated": false,
           "type": "TYPE_BYTES"
+        },
+        {
+          "json_name": "completedParts",
+          "name": "completed_parts",
+          "number": 6,
+          "repeated": true,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.RelayObjectPartResult"
+        }
+      ]
+    },
+    "RelayObjectHeader": {
+      "fields": [
+        {
+          "json_name": "name",
+          "name": "name",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "value",
+          "name": "value",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        }
+      ]
+    },
+    "RelayObjectPartGrant": {
+      "fields": [
+        {
+          "json_name": "partNumber",
+          "name": "part_number",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "partBytes",
+          "name": "part_bytes",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_UINT64"
+        },
+        {
+          "json_name": "md5",
+          "name": "md5",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_BYTES"
+        },
+        {
+          "json_name": "url",
+          "name": "url",
+          "number": 4,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "headers",
+          "name": "headers",
+          "number": 5,
+          "repeated": true,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.RelayObjectHeader"
+        },
+        {
+          "json_name": "expiresAtUnixMs",
+          "name": "expires_at_unix_ms",
+          "number": 6,
+          "repeated": false,
+          "type": "TYPE_INT64"
+        }
+      ]
+    },
+    "RelayObjectPartIntent": {
+      "fields": [
+        {
+          "json_name": "partNumber",
+          "name": "part_number",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "partBytes",
+          "name": "part_bytes",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_UINT64"
+        },
+        {
+          "json_name": "md5",
+          "name": "md5",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_BYTES"
+        }
+      ]
+    },
+    "RelayObjectPartResult": {
+      "fields": [
+        {
+          "json_name": "partNumber",
+          "name": "part_number",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "etag",
+          "name": "etag",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "partBytes",
+          "name": "part_bytes",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_UINT64"
         }
       ]
     },
@@ -5619,6 +5793,28 @@
           "number": 6,
           "repeated": false,
           "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "uploadParts",
+          "name": "upload_parts",
+          "number": 7,
+          "repeated": true,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.RelayObjectPartGrant"
+        },
+        {
+          "json_name": "uploadId",
+          "name": "upload_id",
+          "number": 8,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "partExpiresAtUnixMs",
+          "name": "part_expires_at_unix_ms",
+          "number": 9,
+          "repeated": false,
+          "type": "TYPE_INT64"
         }
       ]
     },
@@ -5729,6 +5925,14 @@
           "number": 15,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "partIntents",
+          "name": "part_intents",
+          "number": 16,
+          "repeated": true,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.RelayObjectPartIntent"
         }
       ]
     },
