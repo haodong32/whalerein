@@ -58,7 +58,7 @@ final class ScenarioBuilderTests: XCTestCase {
         await waitUntil { conversation.attachments.state(for: attachment.attachmentRef).isVerified }
         let download = try XCTUnwrap(conversation.attachments.state(for: attachment.attachmentRef).download)
         await runtime.legacy.diagnostics.load()
-        await runtime.legacy.diagnostics.confirmShare()
+        await runtime.legacy.diagnostics.share()
         let diagnostics = try XCTUnwrap(runtime.legacy.diagnostics.shareFile?.url)
         runtime.legacy.appLog.log(.info, .runtime, "fixture.isolation.test")
         let exportedLog = try runtime.legacy.appLog.store.exportSnapshot()
