@@ -239,6 +239,7 @@ struct RootView: View {
             ConversationView(
                 model: conversation,
                 reasoningVisible: app.reasoningVisible,
+                management: app.sessionManagement,
                 isCached: app.isOfflineCached,
                 isCurrent: { app.conversation === conversation }
             )

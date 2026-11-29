@@ -4,47 +4,77 @@
 import SwiftUI
 
 struct ComposerView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Bindable var model: ConversationModel
     var isCached: Bool = false
+    var management: SessionManagementModel? = nil
+    @State private var showsOptions = false
+    @State private var showsAttachments = false
     @FocusState.Binding var focused: Bool
 
     var body: some View {
         VStack(spacing: 6) {
-            QueueSurfaceView(model: model)
-            WaitControlView(model: model)
             sessionStatusLine
             statusLines
-
-            HStack(alignment: .bottom, spacing: 8) {
-                TextField(
-                    L10n.conversationDraftPlaceholder.key,
-                    text: Binding(
-                        get: { model.draft },
-                        set: { newValue in
-                            model.draft = newValue
-                            model.draftChanged()
-                        }
-                    ),
-                    axis: .vertical
-                )
-                .lineLimit(1...6)
-                .focused($focused)
-                .padding(.horizontal, 4)
-                .padding(.vertical, 7)
-                .background(.clear)
-                .accessibilityIdentifier("composer.field")
-                .accessibilityLabel(L10n.conversationDraftPlaceholder.key)
-
-                if model.isRunning {
-                    deliveryMenu
-                    stopButton
+            if let management {
+                ComposerOptionsBar(management: management) {
+                    showsOptions = true
+                }
+            }
+            HStack(alignment: .center, spacing: 12) {
+                Button {
+                    showsAttachments = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 19, weight: .medium))
+                        .foregroundStyle(Color(.label))
+                        .frame(width: 38, height: 36)
+                        .liquidGlass(in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("composer.attachments"))
+                .confirmationDialog(Text("composer.attachments"), isPresented: $showsAttachments) {
+                    Button("composer.file") {}.disabled(true)
+                    Button("composer.photo") {}.disabled(true)
+                    Button("composer.camera") {}.disabled(true)
+                } message: {
+                    Text("composer.attachmentsUnavailable")
                 }
 
-                sendButton
+                HStack(spacing: 8) {
+                    TextField(
+                        L10n.conversationDraftPlaceholder.key,
+                        text: Binding(
+                            get: { model.draft },
+                            set: { newValue in
+                                model.draft = newValue
+                                model.draftChanged()
+                            }
+                        ),
+                        axis: .vertical
+                    )
+                    .lineLimit(1...6)
+                    .focused($focused)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(minHeight: 24)
+                    .accessibilityIdentifier("composer.field")
+                    .accessibilityLabel(L10n.conversationDraftPlaceholder.key)
+                    sendButton
+                }
+                .padding(.leading, 12)
+                .padding(.trailing, 6)
+                .padding(.vertical, 6)
+                .liquidGlass(in: RoundedRectangle(cornerRadius: 18))
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .liquidGlass(in: Capsule())
+            .font(.subheadline)
+        }
+        .sheet(isPresented: $showsOptions) {
+            if let management {
+                ComposerOptionsView(management: management, hostId: model.hostId, sessionId: model.sessionId)
+            }
+        }
+        .task(id: "\(model.hostId)/\(model.sessionId)") {
+            await management?.loadModel(hostId: model.hostId, sessionId: model.sessionId)
         }
         .padding(.horizontal, 12)
         .padding(.top, 4)
@@ -169,51 +199,19 @@ struct ComposerView: View {
         .accessibilityElement(children: .combine)
     }
 
-    private var deliveryMenu: some View {
-        Menu {
-            ForEach(model.deliveryChoices, id: \.self) { choice in
-                Button {
-                    model.selectDelivery(choice)
-                } label: {
-                    if choice == model.delivery {
-                        Label(L10nKey.deliveryKey(for: choice).key, systemImage: "checkmark")
-                    } else {
-                        Text(L10nKey.deliveryKey(for: choice).key)
-                    }
-                }
-                .accessibilityIdentifier("composer.delivery.\(choice.rawValue)")
-            }
-        } label: {
-            Label(
-                L10nKey.deliveryKey(for: model.delivery).string,
-                systemImage: "arrow.up.arrow.down.circle"
-            )
-            .font(.caption)
-        }
-        .accessibilityIdentifier("composer.delivery")
-        .accessibilityLabel(L10n.conversationDelivery.key)
-        .accessibilityValue(Text(L10nKey.deliveryKey(for: model.delivery).key))
-    }
-
-    private var stopButton: some View {
-        Button(role: .destructive) {
-            Task { await model.stopRun() }
-        } label: {
-            Image(systemName: "stop.circle.fill")
-                .font(.title2)
-        }
-        .disabled(!model.canStop)
-        .accessibilityIdentifier("composer.stop")
-        .accessibilityLabel(L10n.conversationStop.key)
-    }
-
     private var sendButton: some View {
         Button {
             Task { await model.send() }
         } label: {
-            Image(systemName: "arrow.up.circle.fill")
-                .font(.title2)
+            Image(systemName: "arrow.up")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(model.canSend
+                    ? (colorScheme == .dark ? Color.black : Color.white)
+                    : Color(uiColor: .secondaryLabel))
+                .frame(width: 32, height: 26)
+                .background(model.canSend ? Color.accentColor : Color.secondary.opacity(0.35), in: Capsule())
         }
+        .buttonStyle(.plain)
         .disabled(!model.canSend)
         .accessibilityIdentifier("composer.send")
         .accessibilityLabel(L10n.conversationSend.key)

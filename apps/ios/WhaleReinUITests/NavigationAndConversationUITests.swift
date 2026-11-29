@@ -4,6 +4,25 @@
 import XCTest
 
 final class NavigationAndConversationUITests: WhaleReinUITestCase {
+    func testComposerModelAndReasoningSelection() {
+        launchAndOpenConversation(scenario: "conversation.baseline")
+        let model = waitFor("composer.model")
+        XCTAssertTrue(model.label.contains("Sonnet"))
+        tap(model)
+        XCTAssertTrue(waitFor("composer.model.anthropic.sonnet").isSelected)
+        tap(waitFor("composer.model.anthropic.opus"))
+        let low = waitFor("composer.effort.low")
+        if !low.isHittable {
+            app.swipeUp()
+        }
+        tap(low)
+        let selected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isSelected == true"), object: low)
+        XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 10), .completed)
+        tap(app.buttons["Done"])
+        XCTAssertTrue(waitFor("composer.model").label.contains("Opus"))
+        XCTAssertTrue(waitFor("composer.reasoning").label.contains("Low"))
+    }
+
     func testPairingToConversation() {
         launchApp()
         waitForLabel("Pair your iPhone")
@@ -35,10 +54,12 @@ final class NavigationAndConversationUITests: WhaleReinUITestCase {
         XCTAssertTrue(app.staticTexts["UI test message one"].waitForExistence(timeout: 10))
         let running = waitFor("conversation.running")
         XCTAssertTrue(running.exists)
+        tap(waitFor("conversation.controls"))
         let delivery = waitFor("composer.delivery")
         // Ordinary Send defaults to the native queue, matching the CLI. Steer
         // stays an explicit choice when the Source advertises it.
         XCTAssertEqual(delivery.value as? String, "Queue", "Running work should default to Queue")
+        tap(waitFor("conversation.controls.done"))
         _ = waitFor("conversation.sendStatus")
 
         field.tap()

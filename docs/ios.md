@@ -326,6 +326,27 @@ The app supports English and Simplified Chinese through a String Catalog,
 VoiceOver labels and values, Dynamic Type including accessibility sizes, and
 system light and dark appearance. Status is never conveyed by color alone.
 
+### Color conventions
+
+Follow Apple's [Color guidelines](https://developer.apple.com/design/human-interface-guidelines/color)
+when choosing colors and materials:
+
+- Choose dynamic system colors by their semantic roles for primary content,
+  secondary explanations, and placeholder text. Check readability in light,
+  dark, and increased-contrast appearances.
+- Use the app accent color selectively for interactions or states that benefit
+  from emphasis, and keep its meaning consistent across similar contexts.
+- Convey selections, errors, warnings, and success with text or symbols as well
+  as color. Use status colors consistently and preserve sufficient contrast.
+- Prefer neutral labels and symbols on Liquid Glass. When a primary action
+  needs emphasis, color its glass background and keep the label legible.
+
+WhaleRein uses the primary label color for selection-list option text and a
+checkmark for the current selection. Standalone actions such as Reload use the
+app accent color. In the composer, ordinary controls use system semantic colors
+and Send uses the accent color as the primary action. These are project
+conventions that apply Apple's general guidance to these interfaces.
+
 ## Session questions
 
 `MobileCore.startWatch` opens one Core observation selecting Conversation and
