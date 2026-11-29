@@ -20,6 +20,25 @@ import (
 	"github.com/whalerein/whalerein/access/internal/store"
 )
 
+// syncBuffer is a log sink that a test may read while the server goroutine
+// under test is still writing to it.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 type cleanupRecorder struct {
 	calls []string
 	times []time.Time
@@ -530,9 +549,9 @@ func TestRunServerWithStoreStartsServersAndStopsOnCancellation(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	result := make(chan error, 1)
-	var logs bytes.Buffer
+	logs := &syncBuffer{}
 	go func() {
-		result <- runServerWithStore(ctx, cfg, slog.New(slog.NewTextHandler(&logs, nil)), ops)
+		result <- runServerWithStore(ctx, cfg, slog.New(slog.NewTextHandler(logs, nil)), ops)
 	}()
 	deadline := time.Now().Add(5 * time.Second)
 	for !strings.Contains(logs.String(), "access listening") && time.Now().Before(deadline) {
@@ -558,15 +577,25 @@ func TestRunServerWithStoreStartsServersAndStopsOnCancellation(t *testing.T) {
 // catchUpRecorder reports a full batch once per operation, then a short batch.
 // It models a backlog created by a long pause.
 type catchUpRecorder struct {
+	mu    sync.Mutex
 	calls map[string]int
 }
 
 func (r *catchUpRecorder) record(name string) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.calls[name]++
 	if r.calls[name] == 1 {
 		return store.CleanupBatchSize, nil
 	}
 	return 1, nil
+}
+
+// count reads one operation's call count while the worker may still run.
+func (r *catchUpRecorder) count(name string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls[name]
 }
 
 func (r *catchUpRecorder) ClearExpiredBodies(context.Context, time.Time) (int64, error) {
@@ -587,8 +616,8 @@ func TestCleanupDrainsABacklogImmediatelyWithAlertEvidence(t *testing.T) {
 	defer cancel()
 	recorder := &catchUpRecorder{calls: map[string]int{}}
 	metrics := diagnostics.NewMetrics()
-	var logs bytes.Buffer
-	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	logs := &syncBuffer{}
+	logger := slog.New(slog.NewTextHandler(logs, nil))
 	done := make(chan struct{})
 	go func() {
 		runCleanup(ctx, recorder, time.Hour, 2*time.Hour, logger, metrics)
@@ -596,7 +625,7 @@ func TestCleanupDrainsABacklogImmediatelyWithAlertEvidence(t *testing.T) {
 	}()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if recorder.calls["bodies"] >= 2 && recorder.calls["tokens"] >= 2 && recorder.calls["queries"] >= 2 {
+		if recorder.count("bodies") >= 2 && recorder.count("tokens") >= 2 && recorder.count("queries") >= 2 {
 			break
 		}
 		time.Sleep(time.Millisecond)

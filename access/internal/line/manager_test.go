@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 )
 
 type fakeStore struct {
+	mu           sync.Mutex
 	grants       []store.AdmissionGrant
 	deviceGrants map[string][]store.AdmissionGrant
 	grantFor     map[string]store.AdmissionGrant
@@ -24,7 +26,24 @@ type fakeStore struct {
 	grantErr     error
 }
 
+// setListErr and setDeviceErr change the failure the store reports. The
+// manager projects device policy on its own goroutine, so a test may not
+// assign the fields directly.
+func (f *fakeStore) setListErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listErr = err
+}
+
+func (f *fakeStore) setDeviceErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deviceErr = err
+}
+
 func (f *fakeStore) ListAdmissionGrants(context.Context) ([]store.AdmissionGrant, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
@@ -32,6 +51,8 @@ func (f *fakeStore) ListAdmissionGrants(context.Context) ([]store.AdmissionGrant
 }
 
 func (f *fakeStore) ListDeviceGrants(_ context.Context, deviceID string) ([]store.AdmissionGrant, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.deviceErr != nil {
 		return nil, f.deviceErr
 	}
@@ -39,6 +60,8 @@ func (f *fakeStore) ListDeviceGrants(_ context.Context, deviceID string) ([]stor
 }
 
 func (f *fakeStore) AdmissionGrantFor(_ context.Context, hostID, deviceID string) (store.AdmissionGrant, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.grantErr != nil {
 		return store.AdmissionGrant{}, f.grantErr
 	}
@@ -50,13 +73,24 @@ func (f *fakeStore) AdmissionGrantFor(_ context.Context, hostID, deviceID string
 }
 
 type fakeApplier struct {
+	mu    sync.Mutex
 	err   error
 	calls []string
 }
 
 func (f *fakeApplier) Allow(_ context.Context, hostID, deviceID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls = append(f.calls, hostID+"|"+deviceID)
 	return f.err
+}
+
+// recorded returns the admission calls observed so far. Projection can run on
+// its own goroutine, so the caller never reads the slice directly.
+func (f *fakeApplier) recorded() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.calls...)
 }
 
 type recordedRequest struct {
@@ -90,18 +124,45 @@ func parseRequest(t *testing.T, payload []byte) recordedRequest {
 	return request
 }
 
+// requestRecorder collects the control requests a test observed. The manager
+// projects policy from its own goroutines, so every access is guarded.
+type requestRecorder struct {
+	mu       sync.Mutex
+	requests []recordedRequest
+}
+
+func (r *requestRecorder) add(request recordedRequest) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.requests = append(r.requests, request)
+}
+
+func (r *requestRecorder) snapshot() []recordedRequest {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]recordedRequest(nil), r.requests...)
+}
+
+func (r *requestRecorder) from(index int) []recordedRequest {
+	all := r.snapshot()
+	if index < 0 || index > len(all) {
+		return nil
+	}
+	return all[index:]
+}
+
 // newTestControl builds a real broker.Control whose publish function records
 // each request and synthesizes the reply through the public reply topic.
-func newTestControl(t *testing.T, respond func(request recordedRequest) (extra string, err error)) (*broker.Control, *[]recordedRequest) {
+func newTestControl(t *testing.T, respond func(request recordedRequest) (extra string, err error)) (*broker.Control, *requestRecorder) {
 	t.Helper()
 	var control *broker.Control
-	requests := &[]recordedRequest{}
+	requests := &requestRecorder{}
 	publish := func(_ context.Context, topic string, payload []byte) error {
 		if topic != broker.ControlRequestTopic {
 			t.Fatalf("control topic = %q", topic)
 		}
 		request := parseRequest(t, payload)
-		*requests = append(*requests, request)
+		requests.add(request)
 		extra, err := respond(request)
 		if err != nil {
 			return err
@@ -177,13 +238,13 @@ func TestReconcileAppliesSnapshotAndProjectsActiveDevicePolicy(t *testing.T) {
 	if !presence.Available() || !presence.IsHostOnline(context.Background(), "h1") {
 		t.Fatal("snapshot was not applied to presence")
 	}
-	if len(*requests) != 3 {
-		t.Fatalf("requests = %+v", *requests)
+	if len(requests.snapshot()) != 3 {
+		t.Fatalf("requests = %+v", requests.snapshot())
 	}
-	if (*requests)[0].op != "snapshot" {
-		t.Fatalf("first request = %+v", (*requests)[0])
+	if requests.snapshot()[0].op != "snapshot" {
+		t.Fatalf("first request = %+v", requests.snapshot()[0])
 	}
-	set := (*requests)[1]
+	set := requests.snapshot()[1]
 	if set.op != "set" {
 		t.Fatalf("set request = %+v", set)
 	}
@@ -196,7 +257,7 @@ func TestReconcileAppliesSnapshotAndProjectsActiveDevicePolicy(t *testing.T) {
 			t.Fatalf("set request missing %q: %s", want, joined)
 		}
 	}
-	ping := (*requests)[2]
+	ping := requests.snapshot()[2]
 	if ping.op != "ping" || !strings.Contains(strings.Join(ping.fields, "\n"), "revision 1") {
 		t.Fatalf("ping = %+v", ping)
 	}
@@ -217,7 +278,7 @@ func TestReconcileProjectsOnlyConnectedDevicesAndFailsClosedElsewhere(t *testing
 	if err := manager.Reconcile(context.Background()); err != nil {
 		t.Fatalf("idle reconcile: %v", err)
 	}
-	for _, request := range *requests {
+	for _, request := range requests.snapshot() {
 		if request.op == "set" {
 			t.Fatalf("projected policy without a connection: %+v", request)
 		}
@@ -234,14 +295,14 @@ func TestReconcileProjectsOnlyConnectedDevicesAndFailsClosedElsewhere(t *testing
 		t.Fatal(err)
 	}
 	removed := false
-	for _, request := range *staleRequests {
+	for _, request := range staleRequests.snapshot() {
 		if request.op == "remove" && strings.Contains(strings.Join(request.fields, " "), "whalerein-device-d2") &&
 			strings.Contains(strings.Join(request.fields, " "), "kick 1") {
 			removed = true
 		}
 	}
 	if !removed {
-		t.Fatalf("stale connected device was not removed: %+v", *staleRequests)
+		t.Fatalf("stale connected device was not removed: %+v", staleRequests.snapshot())
 	}
 
 	// A device that disappears between snapshot and set is tolerated.
@@ -264,12 +325,12 @@ func TestReconcileProjectsOnlyConnectedDevicesAndFailsClosedElsewhere(t *testing
 	if err := cached.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	before := len(*cachedRequests)
+	before := len(cachedRequests.snapshot())
 	if err := cached.Reconcile(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	sets := 0
-	for _, request := range (*cachedRequests)[before:] {
+	for _, request := range cachedRequests.from(before) {
 		if request.op == "set" {
 			sets++
 		}
@@ -285,12 +346,12 @@ func TestReconcileProjectsOnlyConnectedDevicesAndFailsClosedElsewhere(t *testing
 		t.Fatal("snapshot failure ignored")
 	}
 
-	fs.listErr = errors.New("db down")
+	fs.setListErr(errors.New("db down"))
 	okControl, _ := newTestControl(t, snapshotWithDevice)
 	if err := newTestManager(t, fs, okControl, &fakeApplier{}, testPresence(t)).Reconcile(context.Background()); err == nil {
 		t.Fatal("grant listing failure ignored")
 	}
-	fs.listErr = nil
+	fs.setListErr(nil)
 
 	setFailure, _ := newTestControl(t, func(request recordedRequest) (string, error) {
 		if request.op == "snapshot" {
@@ -326,17 +387,17 @@ func TestApplyPairingAllowsAdmissionAndProjectsPolicy(t *testing.T) {
 	if err := manager.ApplyPairing(context.Background(), "h1", "d1"); err != nil {
 		t.Fatal(err)
 	}
-	if len(applier.calls) != 1 || applier.calls[0] != "h1|d1" {
-		t.Fatalf("admission calls = %v", applier.calls)
+	if len(applier.recorded()) != 1 || applier.recorded()[0] != "h1|d1" {
+		t.Fatalf("admission calls = %v", applier.recorded())
 	}
 	deadline := time.Now().Add(2 * time.Second)
-	for len(*requests) == 0 && time.Now().Before(deadline) {
+	for len(requests.snapshot()) == 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
-	if len(*requests) != 1 || (*requests)[0].op != "set" {
-		t.Fatalf("requests = %+v", *requests)
+	if len(requests.snapshot()) != 1 || requests.snapshot()[0].op != "set" {
+		t.Fatalf("requests = %+v", requests.snapshot())
 	}
-	joined := strings.Join((*requests)[0].fields, "\n")
+	joined := strings.Join(requests.snapshot()[0].fields, "\n")
 	if !strings.Contains(joined, "revision 3") || !strings.Contains(joined, "acl read 3 h1 whalerein/v1/h/h1/d/d1/event") {
 		t.Fatalf("pairing policy = %s", joined)
 	}
@@ -361,17 +422,17 @@ func TestApplyPairingToleratesNotConnectedAndSurfacesFailures(t *testing.T) {
 	if err := newTestManager(t, fs, okControl, allowFailure, testPresence(t)).ApplyPairing(context.Background(), "h1", "d1"); err == nil {
 		t.Fatal("admission failure ignored")
 	}
-	if len(*requests) != 0 {
+	if len(requests.snapshot()) != 0 {
 		t.Fatal("policy was projected after admission failure")
 	}
 
 	// Broker projection failures are best effort: the device receives the
 	// committed policy when it authenticates, and reconcile retries later.
-	fs.deviceErr = errors.New("db down")
+	fs.setDeviceErr(errors.New("db down"))
 	if err := newTestManager(t, fs, okControl, &fakeApplier{}, testPresence(t)).ApplyPairing(context.Background(), "h1", "d1"); err != nil {
 		t.Fatalf("background projection failure must not fail pairing: %v", err)
 	}
-	fs.deviceErr = nil
+	fs.setDeviceErr(nil)
 
 	setFailure, _ := newTestControl(t, func(request recordedRequest) (string, error) {
 		if request.op == "set" {
@@ -424,19 +485,19 @@ func TestRevokeGrantFencesFrozenGenerationAndClosesOnlyItsConnection(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(*requests) != 2 {
-		t.Fatalf("requests = %+v", *requests)
+	if len(requests.snapshot()) != 2 {
+		t.Fatalf("requests = %+v", requests.snapshot())
 	}
-	base := strings.Join((*requests)[0].fields, " ")
-	if (*requests)[0].op != "deny" || !strings.Contains(base, "generation 4194306") ||
+	base := strings.Join(requests.snapshot()[0].fields, " ")
+	if requests.snapshot()[0].op != "deny" || !strings.Contains(base, "generation 4194306") ||
 		!strings.Contains(base, "kick 0") || strings.Contains(base, "conn ") {
-		t.Fatalf("base deny = %+v", (*requests)[0])
+		t.Fatalf("base deny = %+v", requests.snapshot()[0])
 	}
-	scoped := strings.Join((*requests)[1].fields, " ")
-	if (*requests)[1].op != "deny" || !strings.Contains(scoped, "conn 7") || !strings.Contains(scoped, "kick 1") {
-		t.Fatalf("scoped deny = %+v", (*requests)[1])
+	scoped := strings.Join(requests.snapshot()[1].fields, " ")
+	if requests.snapshot()[1].op != "deny" || !strings.Contains(scoped, "conn 7") || !strings.Contains(scoped, "kick 1") {
+		t.Fatalf("scoped deny = %+v", requests.snapshot()[1])
 	}
-	for _, request := range *requests {
+	for _, request := range requests.snapshot() {
 		if request.op == "kick" || strings.Contains(strings.Join(request.fields, " "), "username ") {
 			t.Fatalf("authorization revocation used an unfenced username kick: %+v", request)
 		}
@@ -469,8 +530,8 @@ func TestRevokeGrantTreatsAnAbsentOrReplacedConnectionAsEnforced(t *testing.T) {
 		t.Fatalf("absent scope receipt = %+v", receipt)
 	}
 	// The generation fence is still installed even when the target vanished.
-	if len(*requests) == 0 || (*requests)[0].op != "deny" {
-		t.Fatalf("requests = %+v", *requests)
+	if len(requests.snapshot()) == 0 || requests.snapshot()[0].op != "deny" {
+		t.Fatalf("requests = %+v", requests.snapshot())
 	}
 }
 
@@ -493,7 +554,7 @@ func TestScopedRevocationSkipsConnectionsFromAnotherBrokerEpoch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, request := range *requests {
+	for _, request := range requests.snapshot() {
 		if strings.Contains(strings.Join(request.fields, " "), "conn 7") {
 			t.Fatalf("an old-epoch connection id was targeted: %+v", request)
 		}
@@ -518,12 +579,12 @@ func TestQueuedDeliveryFenceIsInstalledForAnAbsentConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(*requests) != 1 || (*requests)[0].op != "deny" {
-		t.Fatalf("requests = %+v", *requests)
+	if len(requests.snapshot()) != 1 || requests.snapshot()[0].op != "deny" {
+		t.Fatalf("requests = %+v", requests.snapshot())
 	}
-	fields := strings.Join((*requests)[0].fields, " ")
+	fields := strings.Join(requests.snapshot()[0].fields, " ")
 	if !strings.Contains(fields, "generation ") || !strings.Contains(fields, "kick 0") {
-		t.Fatalf("queued delivery fence was not installed: %+v", (*requests)[0])
+		t.Fatalf("queued delivery fence was not installed: %+v", requests.snapshot()[0])
 	}
 	if !receipt.Absent {
 		t.Fatalf("an absent connection must count as enforced: %+v", receipt)
@@ -552,7 +613,7 @@ func TestSameIDReplacementWithNewerAuthorityIsNotClosed(t *testing.T) {
 	if !receipt.Absent {
 		t.Fatalf("the replacement was reported as closed: %+v", receipt)
 	}
-	for _, request := range *requests {
+	for _, request := range requests.snapshot() {
 		if request.op == "kick" || strings.Contains(strings.Join(request.fields, " "), "username ") {
 			t.Fatalf("the replacement was closed by an unfenced kick: %+v", request)
 		}
@@ -573,7 +634,7 @@ func TestScopedRevocationIsIsolatedToTheFrozenHostAndDevice(t *testing.T) {
 	if _, err := manager.RevokeGrant(context.Background(), scope); err != nil {
 		t.Fatal(err)
 	}
-	for _, request := range *requests {
+	for _, request := range requests.snapshot() {
 		fields := strings.Join(request.fields, " ")
 		if !strings.Contains(fields, "device d1") || !strings.Contains(fields, "host h1") {
 			t.Fatalf("scope leaked outside host/device: %+v", request)
@@ -605,7 +666,7 @@ func TestRevokeDeviceFencesEveryHostScopeThenClosesOnlyFrozenConnections(t *test
 	}
 	deniedHosts := map[string]bool{}
 	scopedKicks := 0
-	for _, request := range *requests {
+	for _, request := range requests.snapshot() {
 		joined := strings.Join(request.fields, " ")
 		if request.op != "deny" {
 			t.Fatalf("unexpected operation = %+v", request)
@@ -665,8 +726,8 @@ func TestScopedEnforcementFailureKeepsTheOperationRetryable(t *testing.T) {
 	if _, err := manager.RevokeGrant(context.Background(), scope); err == nil {
 		t.Fatal("an unconfirmed Broker fence must keep the durable operation pending")
 	}
-	if len(*requests) != 1 {
-		t.Fatalf("requests = %+v", *requests)
+	if len(requests.snapshot()) != 1 {
+		t.Fatalf("requests = %+v", requests.snapshot())
 	}
 
 	// The retry re-issues exactly the frozen generation and connection.
@@ -680,8 +741,8 @@ func TestScopedEnforcementFailureKeepsTheOperationRetryable(t *testing.T) {
 	if _, err := manager.RevokeGrant(context.Background(), scope); err != nil {
 		t.Fatal(err)
 	}
-	if len(*retried) != 2 || strings.Join((*retried)[0].fields, " ") != strings.Join((*requests)[0].fields, " ") {
-		t.Fatalf("retry did not replay the frozen scope: %+v vs %+v", *retried, *requests)
+	if len(retried.snapshot()) != 2 || strings.Join(retried.snapshot()[0].fields, " ") != strings.Join(requests.snapshot()[0].fields, " ") {
+		t.Fatalf("retry did not replay the frozen scope: %+v vs %+v", retried.snapshot(), requests.snapshot())
 	}
 }
 
@@ -703,7 +764,7 @@ func TestReconnectNewGenerationTargetsOnlyTheFrozenConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, request := range *requests {
+	for _, request := range requests.snapshot() {
 		fields := strings.Join(request.fields, " ")
 		if strings.Contains(fields, "conn 8") {
 			t.Fatalf("the replacement connection was targeted: %+v", request)
@@ -738,16 +799,16 @@ func TestScopedRevocationHandlesIncompleteGrantsAndConnectionFailures(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(*requests) != 5 {
-		t.Fatalf("requests = %+v", *requests)
+	if len(requests.snapshot()) != 5 {
+		t.Fatalf("requests = %+v", requests.snapshot())
 	}
-	for _, request := range *requests {
+	for _, request := range requests.snapshot() {
 		if strings.Contains(strings.Join(request.fields, " "), "generation 2") {
 			t.Fatalf("a grant without a Host was enforced: %+v", request)
 		}
 	}
 	// The final grant has no device id and falls back to the scope device id.
-	last := strings.Join((*requests)[4].fields, " ")
+	last := strings.Join((requests.snapshot())[4].fields, " ")
 	if !strings.Contains(last, "generation 3") || !strings.Contains(last, "device d1") {
 		t.Fatalf("scope device fallback = %s", last)
 	}
@@ -803,13 +864,13 @@ func TestScopedConnectionsAreDeduplicatedAndRequireATargetClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	connDenies := 0
-	for _, request := range *requests {
+	for _, request := range requests.snapshot() {
 		if strings.Contains(strings.Join(request.fields, " "), "conn ") {
 			connDenies++
 		}
 	}
 	if connDenies != 1 {
-		t.Fatalf("connection denies = %d, want 1: %+v", connDenies, *requests)
+		t.Fatalf("connection denies = %d, want 1: %+v", connDenies, requests.snapshot())
 	}
 	if len(receipt.Applied) != 1 || receipt.Applied[0] != valid {
 		t.Fatalf("applied = %+v", receipt.Applied)
@@ -837,18 +898,18 @@ func TestRevokeHostDeniesFrozenIncarnationsThenRemovesTheFrozenHostConnection(t 
 		t.Fatal(err)
 	}
 	// Device iteration is sorted so a retry issues the same operations.
-	if len(*requests) != 3 {
-		t.Fatalf("requests = %+v", *requests)
+	if len(requests.snapshot()) != 3 {
+		t.Fatalf("requests = %+v", requests.snapshot())
 	}
-	if (*requests)[0].op != "deny" || !strings.Contains(strings.Join((*requests)[0].fields, " "), "device d1") ||
-		!strings.Contains(strings.Join((*requests)[0].fields, " "), "generation 4") {
-		t.Fatalf("first deny = %+v", (*requests)[0])
+	if requests.snapshot()[0].op != "deny" || !strings.Contains(strings.Join(requests.snapshot()[0].fields, " "), "device d1") ||
+		!strings.Contains(strings.Join(requests.snapshot()[0].fields, " "), "generation 4") {
+		t.Fatalf("first deny = %+v", requests.snapshot()[0])
 	}
-	if (*requests)[1].op != "deny" || !strings.Contains(strings.Join((*requests)[1].fields, " "), "device d2") ||
-		!strings.Contains(strings.Join((*requests)[1].fields, " "), "generation 9") {
-		t.Fatalf("second deny = %+v", (*requests)[1])
+	if requests.snapshot()[1].op != "deny" || !strings.Contains(strings.Join(requests.snapshot()[1].fields, " "), "device d2") ||
+		!strings.Contains(strings.Join(requests.snapshot()[1].fields, " "), "generation 9") {
+		t.Fatalf("second deny = %+v", requests.snapshot()[1])
 	}
-	remove := (*requests)[2]
+	remove := requests.snapshot()[2]
 	if remove.op != "remove" || !strings.Contains(strings.Join(remove.fields, " "), "client whalerein-host-h1") ||
 		!strings.Contains(strings.Join(remove.fields, " "), "conn 11") ||
 		strings.Contains(strings.Join(remove.fields, " "), "username ") {
@@ -921,19 +982,19 @@ func TestManagedHeartbeatRefreshesOnlyCurrentSessionPolicies(t *testing.T) {
 			SessionID: id, SessionRevision: 3, SessionExpiresAt: 2000, Revision: 2}, nil
 	})
 	ctx := context.Background()
-	if err := manager.Heartbeat(ctx); err == nil || len(*recorded) != 1 {
-		t.Fatalf("missing capability should be fail-closed: %+v %v", *recorded, err)
+	if err := manager.Heartbeat(ctx); err == nil || len(recorded.snapshot()) != 1 {
+		t.Fatalf("missing capability should be fail-closed: %+v %v", recorded.snapshot(), err)
 	}
 	capability = true
 	projectionError = errors.New("no current regional state")
-	if err := manager.Heartbeat(ctx); !errors.Is(err, projectionError) || len(*recorded) != 2 {
-		t.Fatalf("failed projection must not refresh the policy: %+v %v", *recorded, err)
+	if err := manager.Heartbeat(ctx); !errors.Is(err, projectionError) || len(recorded.snapshot()) != 2 {
+		t.Fatalf("failed projection must not refresh the policy: %+v %v", recorded.snapshot(), err)
 	}
 	projectionError = nil
 	if err := manager.Heartbeat(ctx); err != nil {
 		t.Fatal(err)
 	}
-	got := (*recorded)[2:]
+	got := recorded.from(2)
 	want := []string{"snapshot", "session_absent", "renew_session", "set", "ping"}
 	if len(got) != len(want) {
 		t.Fatalf("operations = %+v", got)
