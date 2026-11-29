@@ -99,8 +99,8 @@ checkmarks and actions. Tapping a Host loads its sessions in place, and tapping
 a session replaces the root conversation (and dismisses the sheet when open).
 The sidebar uses a native sidebar list over `.regularMaterial` and has no Close
 control; the sheet keeps its Close control. Settings
-(`conversation.settings`) and diagnostics (`conversation.diagnostics`) remain
-one-tap toolbar sheets and the unpaired invitation/onboarding flow is unchanged.
+(`conversation.settings`) is available from the toolbar, and diagnostics is
+available in Settings.
 Forget and revoke return to the invitation flow and clear the conversation and
 switcher state.
 
@@ -122,9 +122,8 @@ single available device or a single booted iPhone by default. Use `--only TEXT`
 to select a literal substring of a native test ID. Each invocation builds from
 its captured source, leases the device, and saves scoped verification facts
 under `.data/runs/`. It builds before starting the integration fixture and
-removes the private XCTest configuration during cleanup. The app chooses its fixture with a scenario
-(`-ui-scenario <id>` from `Debug/Scenario/ScenarioCatalog.swift`) or, until the
-legacy flags are removed, with `-ui-fixtures` and `-ui-test-reset`.
+removes the private XCTest configuration during cleanup. Debug builds choose a
+fixture with `-ui-scenario <id>` from `Debug/Scenario/ScenarioCatalog.swift`.
 
 Focused entry points while the rewrite is in progress:
 
@@ -137,9 +136,29 @@ python3 apps/ios/scripts/architecture_gate.py
 apps/ios/scripts/release-surface-scan.sh
 ```
 
-The Debug state gallery (`conversation.gallery`) lists the same catalog and
-rebuilds the runtime group when a scenario is applied, so a state is inspectable
-on device without a UI test.
+The Debug Developer Tools entry is available before pairing and in Settings.
+Its State Gallery lists the same catalog and creates a fresh temporary data
+root for each fixture activation. Exiting a fixture returns to the live runtime.
+Developer status appears in a translucent, draggable overlay that does not
+change the app's layout. Developer Tools can hide the overlay for the current
+run; return to Developer Tools to show it again. Restarting the app restores
+the indicator.
+
+### VoiceOver verification
+
+The UI plan runs an automated accessibility audit for Developer Tools and
+State Gallery on Simulator. That audit checks descriptions, hit regions and
+text clipping; it does not establish how VoiceOver speaks or navigates them.
+
+For spoken navigation, connect an iPhone or iPad and use Xcode's `UI` test
+plan with development signing configured. On iOS 27 or later, run
+`StateGalleryUITests/testVoiceOverReadsCurrentScenarioAndGalleryItems` on the
+device. The test uses an isolated fixture and restores the device's previous
+VoiceOver enabled state. It skips on Simulator and on older iOS versions.
+On earlier supported iOS versions, enable VoiceOver on the device and manually
+check the Developer Tools entry, current scenario, and selectable Gallery rows.
+Apple's [accessibility testing guide](https://developer.apple.com/documentation/accessibility/performing-accessibility-testing-for-your-app)
+describes testing with VoiceOver on a physical device.
 
 GitHub-hosted Unit and UI jobs use Xcode 27.2 and an iOS 27 simulator. Full
 verification also runs the Unit plan on iOS 18 with Xcode 16.4 to check the
@@ -199,9 +218,9 @@ writes and validates the materialized instance before committing
 Cloud instances without an imported CA use the iOS platform verifier for both
 HTTPS and MQTT; an imported CA replaces that trust for the instance.
 
-The welcome screen and Settings offer the service selector. Production builds
-show Cloud production and Standalone; Debug/test builds also show Staging.
-Local stays hidden until iOS trust for the desktop mkcert root is verified.
+The welcome screen and Settings offer Cloud production and Standalone service
+selection. Debug Developer Tools also offers Staging and Local. Local requires
+the desktop mkcert root and iOS trust for that root.
 Switching requires explicit confirmation, prepares the destination, rebuilds
 `AppModel` and the service for the new instance, and fences callbacks and
 events from the previous activation with a generation counter. Each instance
@@ -210,9 +229,8 @@ has its own data directory, draft/cache state and Keychain service
 `com.whalerein.ios.staging.secrets.<instanceId>`). A failed switch returns an
 error and keeps the old runtime.
 
-`-ui-fixtures` keeps the deterministic `FixtureSessionService` with an
-in-memory app configuration containing the same two instances.
-`-integration-fixtures` and a normal launch compose `LiveSessionService` from
+Debug fixture scenarios use the deterministic `FixtureSessionService` with an
+in-memory app configuration. `-integration-fixtures` and a normal launch compose `LiveSessionService` from
 the active instance's materialized `config_path`. If Core cannot initialize,
 the app shows the localized unavailable state instead of crashing.
 

@@ -57,12 +57,13 @@ final class AccessibilityUITests: WhaleReinUITestCase {
 
     func testSettingsExposesVersionsAndLanguageNote() {
         launchAndOpenConversation()
+        XCTAssertTrue(waitFor("developer.fixture").exists)
         tap(waitFor("conversation.settings"))
 
-        let revision = waitFor("settings.coreRevision")
+        XCTAssertTrue(scrollTo("settings.languageNote").label.contains("system"))
+        tap(scrollTo("settings.developer"))
+        let revision = scrollTo("settings.coreRevision")
         XCTAssertTrue(revision.label.contains("fixture-add-ios-client"))
-        XCTAssertTrue(waitFor("settings.languageNote").label.contains("system"))
-        XCTAssertTrue(element("settings.fixtureData").exists)
-        XCTAssertTrue(waitFor("settings.dataPath").label.contains("WhaleRein"))
+        XCTAssertTrue(scrollTo("settings.dataPath").label.contains("WhaleRein"))
     }
 }

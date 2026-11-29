@@ -2,7 +2,6 @@
   "sourceLanguage": "en",
   "strings": {
     "%@": {},
-    "%@%%": {},
     "%@, %@": {
       "localizations": {
         "en": {
@@ -23,6 +22,7 @@
         }
       }
     },
+    "%@%%": {},
     "app.name": {
       "extractionState": "manual",
       "localizations": {
@@ -40,23 +40,6 @@
         }
       }
     },
-    "approval.allowOnce": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Allow Once"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "允许一次"
-          }
-        }
-      }
-    },
     "approval.allowed": {
       "extractionState": "manual",
       "localizations": {
@@ -70,6 +53,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "已允许一次"
+          }
+        }
+      }
+    },
+    "approval.allowOnce": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow Once"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许一次"
           }
         }
       }
@@ -890,6 +890,40 @@
         }
       }
     },
+    "cloud.signedInAs": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Signed in as %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已登录为 %@"
+          }
+        }
+      }
+    },
+    "cloud.signedOut": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not signed in"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未登录"
+          }
+        }
+      }
+    },
     "cloud.signIn": {
       "extractionState": "manual",
       "localizations": {
@@ -903,6 +937,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "登录 WhaleRein 云服务"
+          }
+        }
+      }
+    },
+    "cloud.signingIn": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Signing in…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在登录…"
           }
         }
       }
@@ -954,57 +1005,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "已在本地退出登录。远程退出仍在等待，将自动重试。"
-          }
-        }
-      }
-    },
-    "cloud.signedInAs": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Signed in as %@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已登录为 %@"
-          }
-        }
-      }
-    },
-    "cloud.signedOut": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Not signed in"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "未登录"
-          }
-        }
-      }
-    },
-    "cloud.signingIn": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Signing in…"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在登录…"
           }
         }
       }
@@ -1485,23 +1485,6 @@
         }
       }
     },
-    "conversation.attachment.exportFailed": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Export failed."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "导出失败。"
-          }
-        }
-      }
-    },
     "conversation.attachment.exported": {
       "extractionState": "manual",
       "localizations": {
@@ -1515,6 +1498,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "已导出"
+          }
+        }
+      }
+    },
+    "conversation.attachment.exportFailed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Export failed."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导出失败。"
           }
         }
       }
@@ -4086,6 +4086,7 @@
         }
       }
     },
+    "Local": {},
     "model.defaultEffectDisclosure": {
       "extractionState": "manual",
       "localizations": {
@@ -5905,6 +5906,23 @@
         }
       }
     },
+    "service.switching": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switching…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在切换…"
+          }
+        }
+      }
+    },
     "service.switchMessage": {
       "extractionState": "manual",
       "localizations": {
@@ -5935,23 +5953,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "切换客户端服务？"
-          }
-        }
-      }
-    },
-    "service.switching": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Switching…"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在切换…"
           }
         }
       }
@@ -7469,23 +7470,6 @@
         }
       }
     },
-    "settings.fixtureData": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Fixture data"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "示例数据"
-          }
-        }
-      }
-    },
     "settings.forget": {
       "extractionState": "manual",
       "localizations": {
@@ -7594,13 +7578,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Retained operations"
+            "value": "Operation recovery"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "保留的操作"
+            "value": "操作恢复"
           }
         }
       }
@@ -7843,23 +7827,6 @@
         }
       }
     },
-    "settings.staging": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Staging build"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "预发布构建"
-          }
-        }
-      }
-    },
     "settings.status": {
       "extractionState": "manual",
       "localizations": {
@@ -8047,6 +8014,7 @@
         }
       }
     },
+    "Staging": {},
     "switcher.open": {
       "extractionState": "manual",
       "localizations": {

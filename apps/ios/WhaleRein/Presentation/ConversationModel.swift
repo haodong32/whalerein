@@ -38,6 +38,7 @@ final class ConversationModel {
     let hostId: String
     let sessionId: String
     let sessionTitle: String
+    let appLog: AppLog
 
     var messages: [ConversationMessage] { state.messages }
     var approvals: [Approval] { state.approvals }
@@ -326,11 +327,13 @@ final class ConversationModel {
         onReconnected: (() -> Void)? = nil,
         now: @escaping () -> Date = Date.init,
         drafts: DraftService? = nil,
-        outgoingStore: ConversationOutgoingStore? = nil
+        outgoingStore: ConversationOutgoingStore? = nil,
+        appLog: AppLog = AppLog.shared
     ) {
         self.hostId = hostId
         self.sessionId = sessionId
         self.sessionTitle = sessionTitle
+        self.appLog = appLog
         self.service = service
         self.historyService = service as? any ConversationHistoryService
         self.connectivity = connectivity

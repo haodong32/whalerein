@@ -49,6 +49,30 @@ enum ScenarioCatalog {
     private static var onboarding: [Scenario] {
         [
             Scenario(
+                id: "onboarding.slow-start",
+                category: .onboarding,
+                title: "Slow startup",
+                notes: "Delays a direct launch to inspect developer access during startup.",
+                launch: LaunchOverrides(serviceMode: .fixtures, resetState: true, bootstrapDelay: 30),
+                entry: .invitation
+            ),
+            Scenario(
+                id: "onboarding.fixture-storage-unavailable",
+                category: .onboarding,
+                title: "Fixture storage unavailable",
+                notes: "Shows recovery when fixture storage cannot be created.",
+                launch: LaunchOverrides(serviceMode: .fixtures, resetState: true, fixtureStorageUnavailable: true),
+                entry: .invitation
+            ),
+            Scenario(
+                id: "onboarding.configuration-unavailable",
+                category: .onboarding,
+                title: "Configuration unavailable",
+                notes: "Shows configuration recovery before pairing.",
+                launch: LaunchOverrides(serviceMode: .fixtures, resetState: true, configurationUnavailable: true),
+                entry: .invitation
+            ),
+            Scenario(
                 id: "onboarding.unpaired",
                 category: .onboarding,
                 title: "Unpaired invitation",
@@ -69,7 +93,7 @@ enum ScenarioCatalog {
                 id: "onboarding.service-selection",
                 category: .onboarding,
                 title: "Service selection",
-                notes: "Debug-only Local/Staging service picker before onboarding.",
+                notes: "Service selection and developer access before onboarding.",
                 launch: LaunchOverrides(serviceMode: .fixtures, resetState: true),
                 entry: .serviceSelection
             ),
@@ -269,6 +293,24 @@ enum ScenarioCatalog {
                 entry: .conversation
             ),
             Scenario(
+                id: "conversation.fixture-staging",
+                category: .conversation,
+                title: "Staging fixture conversation",
+                notes: "Fixture data with a Staging service identity.",
+                launch: LaunchOverrides(serviceMode: .fixtures, fixtureInstance: .cloudStaging, resetState: true),
+                fixture: FixtureScenario(initiallyPaired: true),
+                entry: .conversation
+            ),
+            Scenario(
+                id: "conversation.fixture-local",
+                category: .conversation,
+                title: "Local fixture conversation",
+                notes: "Fixture data with a Local service identity.",
+                launch: LaunchOverrides(serviceMode: .fixtures, fixtureInstance: .cloudLocal, resetState: true),
+                fixture: FixtureScenario(initiallyPaired: true),
+                entry: .conversation
+            ),
+            Scenario(
                 id: "conversation.diagnostics-failure",
                 category: .conversation,
                 title: "Conversation with a failing diagnostics preview",
@@ -281,7 +323,7 @@ enum ScenarioCatalog {
                 id: "conversation.compact-diagnostics",
                 category: .conversation,
                 title: "Conversation diagnostics entry",
-                notes: "Debug diagnostics toolbar entry from the conversation.",
+                notes: "Opens diagnostics over the paired conversation.",
                 launch: LaunchOverrides(serviceMode: .fixtures, resetState: true),
                 fixture: FixtureScenario(initiallyPaired: true),
                 entry: .diagnostics

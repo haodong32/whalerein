@@ -256,7 +256,8 @@ final class LifecycleAndRecoveryUITests: WhaleReinUITestCase {
 
     func testDiagnosticsFailureShowsRetryBranch() {
         launchAndOpenConversation(scenario: "conversation.diagnostics-failure")
-        tap(waitFor("conversation.diagnostics"))
+        tap(waitFor("conversation.settings"))
+        tap(scrollTo("settings.diagnostics.open"))
 
         XCTAssertTrue(waitFor("diagnostics.error", timeout: 15).exists)
         XCTAssertTrue(waitFor("diagnostics.retry").exists)

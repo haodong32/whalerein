@@ -70,6 +70,7 @@ struct SessionSwitcherContent: View {
     let actions: SessionSwitcherActions
     var style: SessionSwitcherStyle = .sheet
 
+    @Environment(\.runtimeDisplayContext) private var runtimeDisplayContext
     @State private var managementSheet: SessionManagementSheet?
 
     private var showsWorkspaceHeaders: Bool {
@@ -116,6 +117,11 @@ struct SessionSwitcherContent: View {
                         )
                     }
                 }
+                .modifier(RuntimeContextMarker(
+                    environment: runtimeDisplayContext.environment,
+                    isFixture: runtimeDisplayContext.isFixture,
+                    hidesDeveloperStatus: runtimeDisplayContext.hidesDeveloperStatus
+                ))
                 .privacyShieldFromEnvironment()
             }
     }

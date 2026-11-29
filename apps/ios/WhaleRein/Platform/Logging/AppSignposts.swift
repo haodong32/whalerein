@@ -22,9 +22,9 @@ enum AppSignposts {
     }
 
     /// Marks the first rendered conversation content as a point event.
-    static func markFirstConversation() {
+    static func markFirstConversation(appLog: AppLog) {
         signposter.emitEvent("conversation.first_render")
-        AppLog.shared.log(.info, .conversation, "conversation.first_render")
+        appLog.log(.info, .conversation, "conversation.first_render")
     }
 
 }

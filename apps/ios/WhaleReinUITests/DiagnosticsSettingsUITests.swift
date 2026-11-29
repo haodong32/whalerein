@@ -5,7 +5,8 @@ import XCTest
 final class DiagnosticsSettingsUITests: WhaleReinUITestCase {
     func testDiagnosticsShowsAnonymousHostsAndExpandsTheSameReport() {
         launchAndOpenConversation()
-        tap(waitFor("conversation.diagnostics"))
+        tap(waitFor("conversation.settings"))
+        tap(scrollTo("settings.diagnostics.open"))
 
         let firstHost = waitFor("diagnostics.host.host-1")
         XCTAssertTrue(firstHost.label.contains("host-1"))
@@ -47,9 +48,7 @@ final class DiagnosticsSettingsUITests: WhaleReinUITestCase {
     func testForgetDeviceReturnsToInvitation() {
         launchAndOpenConversation()
         tap(waitFor("conversation.settings"))
-        XCTAssertTrue(waitFor("settings.coreRevision").exists)
-
-        tap(waitFor("settings.forget"))
+        tap(scrollTo("settings.forget"))
         let alert = app.alerts.firstMatch
         XCTAssertTrue(alert.waitForExistence(timeout: 10))
         let forgetButton = alert.buttons
@@ -64,7 +63,6 @@ final class DiagnosticsSettingsUITests: WhaleReinUITestCase {
 
     func testSettingsShowsStagingOnlyWhenRequested() {
         launchAndOpenConversation(scenario: "conversation.staging")
-        tap(waitFor("conversation.settings"))
-        XCTAssertTrue(waitFor("settings.staging").exists)
+        XCTAssertTrue(waitFor("developer.stagingBuild").exists)
     }
 }

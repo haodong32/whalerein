@@ -22,15 +22,13 @@ final class AccountSettingsUITests: WhaleReinUITestCase {
     private func openSettings() {
         launchAndOpenConversation(scenario: "conversation.cloud-account")
         tap(waitFor("conversation.settings"))
-        XCTAssertTrue(waitFor("settings.coreRevision").exists)
+        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10))
     }
 
-    func testLocalEnvironmentIsVisibleInDebugSettings() {
+    func testFixtureEnvironmentIsIdentifiedInDeveloperTools() {
         openSettings()
-        XCTAssertTrue(
-            revealInSettings("service.option.cloud-local").waitForExistence(timeout: 10)
-        )
-        XCTAssertTrue(element("service.option.cloud-staging").exists)
+        tap(revealInSettings("settings.developer"))
+        XCTAssertTrue(waitFor("developer.tools.exitFixture").exists)
     }
 
     func testSettingsShowsTypedStatusAndScopedAppSessions() {
@@ -81,7 +79,10 @@ final class AccountSettingsUITests: WhaleReinUITestCase {
 
         // The local app sign-in ends and Core's pending remote sign-out is
         // presented as typed state rather than a confirmed sign-out.
-        let pending = revealInSettings("settings.status.pendingSignOut")
+        let pending = element("settings.status.pendingSignOut")
+        for _ in 0..<10 where !pending.exists {
+            app.swipeDown()
+        }
         XCTAssertTrue(pending.waitForExistence(timeout: 15))
     }
 

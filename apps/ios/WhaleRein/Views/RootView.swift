@@ -16,6 +16,9 @@ struct RootView: View {
     let runtime: AppRuntime
     @Environment(\.scenePhase) private var scenePhase
     @State private var availableWidth: CGFloat = 0
+    #if DEBUG
+    @State var opensDeveloperToolsAfterSettings = false
+    #endif
 
     var body: some View {
         ZStack {
@@ -29,6 +32,13 @@ struct RootView: View {
         // Presented sheets live in their own window, so they receive the same
         // flag through the environment and each sheet content shields itself.
         .environment(\.privacyShieldVisible, app.isPrivacyShieldVisible)
+        .environment(\.runtimeDisplayContext, RuntimeDisplayContext(
+            environment: app.activeInstance?.environment, isFixture: runtime.environment.usesFixtures,
+            hidesDeveloperStatus: developerStatusHidden
+        ))
+        .modifier(FloatingDeveloperOverlay(bottomInset: 96) {
+            if !app.isPrivacyShieldVisible { runtimeBanner }
+        })
         .task {
             await runtime.start()
         }
@@ -38,28 +48,40 @@ struct RootView: View {
         .onChange(of: scenePhase, initial: true) { _, phase in
             runtime.scenePhaseDidChange(AppScenePhase(phase))
         }
-        .sheet(isPresented: sheet(.settings)) {
+        #if DEBUG
+        .onChange(of: app.rootState) { _, _ in
+            runtime.reconcileRestorationSelection(for: app)
+        }
+        #endif
+        .sheet(isPresented: sheet(.settings), onDismiss: handleModalDismissal) {
             SettingsView(
                 settings: app.settings,
                 diagnostics: app.diagnostics,
                 account: app.accountSettings,
                 operations: app.operationRecovery,
                 cloud: app.cloudSignIn,
-                dataPath: app.dataDirectory.path,
                 serviceSelection: serviceSelection,
                 hostConnectivity: app.connectivity,
                 reasoningVisible: app.reasoningVisible,
                 setReasoningVisible: { app.setReasoningVisible($0) },
                 onSignOutCloud: { Task { await app.signOutCloud() } },
-                onAddHost: { app.openManualPairing() }
+                onAddHost: { app.openManualPairing() },
+                onDeveloperTools: {
+                    #if DEBUG
+                    opensDeveloperToolsAfterSettings = true
+                    app.dismissSheet()
+                    #endif
+                }
             )
+            .modifier(runtimeContextMarker)
             .privacyShield(app.isPrivacyShieldVisible)
         }
-        .sheet(isPresented: sheet(.diagnostics)) {
+        .sheet(isPresented: sheet(.diagnostics), onDismiss: handleModalDismissal) {
             DiagnosticsView(model: app.diagnostics)
+                .modifier(runtimeContextMarker)
                 .privacyShield(app.isPrivacyShieldVisible)
         }
-        .sheet(isPresented: sheet(.invitation)) {
+        .sheet(isPresented: sheet(.invitation), onDismiss: handleModalDismissal) {
             NavigationStack {
                 InvitationView(
                     pairing: app.pairing,
@@ -68,35 +90,42 @@ struct RootView: View {
                     onDismiss: { app.dismissInvitationSheet() }
                 )
             }
+            .modifier(runtimeContextMarker)
             .privacyShield(app.isPrivacyShieldVisible)
         }
-        .sheet(isPresented: sheet(.sessionSwitcher)) {
+        .sheet(isPresented: sheet(.sessionSwitcher), onDismiss: handleModalDismissal) {
             SessionSwitcherView(
                 models: switcherModels,
                 actions: switcherActions
             )
+            .modifier(runtimeContextMarker)
             .privacyShield(app.isPrivacyShieldVisible)
         }
         #if DEBUG
-        .sheet(isPresented: Bindable(runtime.router).showsStateGallery) {
-            StateGalleryView()
+        .sheet(isPresented: Bindable(runtime.router).showsDeveloperTools, onDismiss: handleModalDismissal) {
+            DeveloperToolsView(runtime: runtime, serviceSelection: serviceSelection)
+                .modifier(runtimeContextMarker)
                 .privacyShield(app.isPrivacyShieldVisible)
         }
+        .alert(Text(DeveloperText.fixtureError), isPresented: Bindable(runtime).scenarioTransitionFailed) {
+            Button(L10n.commonDone.key, role: .cancel) { }
+        }
+        .alert(Text(DeveloperText.cleanupError), isPresented: Bindable(runtime).fixtureCleanupFailed) {
+            Button(L10n.commonDone.key, role: .cancel) { }
+        }
+        .modifier(FixtureRestorationNotice(runtime: runtime))
         #endif
     }
 
-    private var serviceSelection: ServiceSelectionContext {
-        ServiceSelectionContext(
-            configuration: app.configuration,
-            activeInstance: app.activeInstance,
-            actions: ServiceSelectionActions(
-                switchToService: { await app.switchToService($0) },
-                enableLocal: { await app.enableLocal(pem: $0) },
-                removeLocalCA: { await app.removeLocalCA() },
-                importStandaloneCA: { await app.importStandaloneCA($0) },
-                removeStandaloneCA: { await app.removeStandaloneCA() }
-            )
+    private var runtimeContextMarker: RuntimeContextMarker {
+        RuntimeContextMarker(
+            environment: app.activeInstance?.environment, isFixture: runtime.environment.usesFixtures,
+            hidesDeveloperStatus: developerStatusHidden
         )
+    }
+
+    private var serviceSelection: ServiceSelectionContext {
+        runtime.serviceSelectionContext
     }
 
     private var switcherModels: SessionSwitcherModels {
@@ -126,12 +155,8 @@ struct RootView: View {
     /// route that is currently presented.
     private func sheet(_ route: AppRoute) -> Binding<Bool> {
         Binding(
-            get: { runtime.router.presented == route },
-            set: { presented in
-                if !presented, runtime.router.presented == route {
-                    runtime.router.dismiss()
-                }
-            }
+            get: { canPresentRootSheet(route) },
+            set: { updateRootSheet(route, presented: $0) }
         )
     }
 
@@ -195,27 +220,6 @@ struct RootView: View {
                         }
                     }
                     ToolbarItemGroup(placement: .topBarTrailing) {
-                        // Diagnostics are a release-engineering surface. Keep the
-                        // entry point out of shipped builds while the underlying
-                        // redacted report stays available in Debug/Test.
-                        #if DEBUG
-                        Button {
-                            runtime.router.present(.diagnostics)
-                        } label: {
-                            Image(systemName: "stethoscope")
-                        }
-                        .accessibilityLabel(L10n.hostsDiagnostics.key)
-                        .accessibilityIdentifier("conversation.diagnostics")
-
-                        Button {
-                            runtime.router.showsStateGallery = true
-                        } label: {
-                            Image(systemName: "square.grid.2x2")
-                        }
-                        .accessibilityLabel("State gallery")
-                        .accessibilityIdentifier("conversation.gallery")
-                        #endif
-
                         Button {
                             runtime.router.present(.settings)
                         } label: {

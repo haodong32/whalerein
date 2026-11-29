@@ -9,14 +9,10 @@ import SwiftUI
 struct SettingsAccountView: View {
     let account: AccountSettingsModel?
     let hostConnectivity: HostConnectivityModel
-    @Binding var showDiagnostics: Bool
     @State private var pendingScope: AccountSessionScope?
 
     @ViewBuilder
     var body: some View {
-        // Diagnostics are a production support surface; keep them reachable
-        // without scrolling past the account and sign-in sections.
-        diagnosticsSection
         statusSection
         defaultComputerSection
         if let model = account, model.canManageSessions {
@@ -169,19 +165,4 @@ struct SettingsAccountView: View {
         }
     }
 
-        private var diagnosticsSection: some View {
-            Section(L10n.settingsDiagnosticsTitle.key) {
-                Text(L10n.settingsDiagnosticsBody.key)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                Button {
-                    // SettingsView owns the diagnostics sheet so it stays inside
-                    // the current Settings presentation.
-                    showDiagnostics = true
-                } label: {
-                    Label(L10n.settingsDiagnosticsOpen.key, systemImage: "stethoscope")
-                }
-                .accessibilityIdentifier("settings.diagnostics.open")
-            }
-        }
     }
