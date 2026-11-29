@@ -9,9 +9,7 @@ import (
 )
 
 func storageYAML(root string) string {
-	return minimalYAML + `
-storage:
-  enabled: true
+	return minimalYAML + `  enabled: true
   root_dir: "` + root + `"
   node_id: "node-1"
   owner_id: "owner-1"
@@ -45,6 +43,9 @@ func TestStorageDefaultsAreDisabledButBounded(t *testing.T) {
 	}
 	if cfg.Storage.NodeID == "" || cfg.Storage.RootDir == "" || cfg.Storage.FreeSpaceReserveBytes <= 0 {
 		t.Fatalf("storage identity defaults missing: %+v", cfg.Storage)
+	}
+	if cfg.Storage.Backend != StorageBackendAccessHTTP {
+		t.Fatalf("default storage backend = %q", cfg.Storage.Backend)
 	}
 }
 
@@ -91,6 +92,7 @@ func TestStorageValidationRejectsUnsafeSettings(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := Default()
 			cfg.Storage = Default().Storage
+			cfg.Storage.Backend = StorageBackendAccessHTTP
 			cfg.Storage.Enabled = true
 			cfg.Storage.RootDir = root
 			tc.mutate(&cfg)
@@ -109,6 +111,7 @@ func TestStorageValidationRejectsUnwritableRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := Default()
+	cfg.Storage.Backend = StorageBackendAccessHTTP
 	cfg.Storage.Enabled = true
 	cfg.Storage.RootDir = blocked
 	err := cfg.Validate()
@@ -118,7 +121,7 @@ func TestStorageValidationRejectsUnwritableRoot(t *testing.T) {
 }
 
 func TestStorageRejectsUnknownKeys(t *testing.T) {
-	yaml := minimalYAML + "\nstorage:\n  enabled: false\n  unexpected: true\n"
+	yaml := minimalYAML + "  unexpected: true\n"
 	if _, err := Parse([]byte(yaml), env(validEnv())); err == nil {
 		t.Fatal("an unknown storage key was accepted")
 	}

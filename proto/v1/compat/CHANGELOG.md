@@ -1,5 +1,18 @@
 # Protocol compatibility baseline changes
 
+## Compatible additions (relay epoch 6)
+
+Rationale: One deployment-fixed object backend for references. Relay epoch 6
+adds direct S3 multipart grants and download plans while keeping one reference
+and one authorized object-read entry point. Application protocol version stays
+1; epoch-5 envelopes and object requests are rejected.
+
+- added enum value `RelayEpoch.RELAY_EPOCH_V6` (6)
+- added field `RelayObjectReserveRequest.part_intents` (tag 16)
+- added field `RelayObjectReservation.upload_parts` (tag 7), `.upload_id` (tag 8), `.part_expires_at_unix_ms` (tag 9)
+- added field `RelayObjectFinishRequest.completed_parts` (tag 6)
+- added messages `RelayObjectPartIntent`, `RelayObjectPartGrant`, `RelayObjectHeader`, `RelayObjectPartResult`, `RelayObjectDownloadPlan`
+
 ## Breaking change accepted
 
 Rationale: Hard cut within application protocol v1 (OpenSpec complete-conversation-content D-05): replace the text-only notice/tool/live and flattened send-reply shapes with the single revised contract. No old-contract reader or compatibility bridge is shipped, so the prior baseline cannot describe a supported peer. Pairing, grants, source sessions, cursors and command recovery identities are retained; projection-versioned history is rebuilt by Core, and installed iOS builds on the prior contract are fenced.

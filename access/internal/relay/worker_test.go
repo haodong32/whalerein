@@ -57,7 +57,7 @@ func (payloadWorkerStore) PayloadStats(context.Context, string, time.Time) (stor
 	return store.PayloadStats{}, nil
 }
 
-func TestRunPayloadStorageCleansReconcilesAndStops(t *testing.T) {
+func TestRunObjectStorageCleansReconcilesAndStops(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	dir := t.TempDir()
@@ -73,14 +73,14 @@ func TestRunPayloadStorageCleansReconcilesAndStops(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stager, err := NewStager(nil, nil, StagerConfig{})
+	stager, err := NewStagerWithBackend(nil, nil, StagerConfig{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		RunPayloadStorage(ctx, service, stager, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		RunObjectStorage(ctx, NewPayloadStorageWorker(service), stager, time.Millisecond, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	}()
 	select {
 	case <-done:

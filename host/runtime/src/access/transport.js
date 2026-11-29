@@ -321,6 +321,7 @@ export class RelayTransport {
       throw new PluginError('payload_too_large', 'no relay object route is configured for an oversized message')
     }
     const scope = this.#scopeFor(options, envelope)
+    const signal = options.signal ?? null
     const digest = sha256Bytes(body)
     const reservation = await this.relay.reserve({
       deviceId: scope.deviceId,
@@ -333,6 +334,7 @@ export class RelayTransport {
       requestId: scope.requestId,
       connectionRef: scope.connectionRef,
       enrollmentGeneration: scope.enrollmentGeneration,
+      signal,
     })
     let finished = false
     try {
@@ -354,8 +356,17 @@ export class RelayTransport {
         throw new PluginError('payload_too_large', 'reference packet exceeds the hop packet budget')
       }
       if (generation !== this.#generation) throw new PluginError('unavailable', 'relay interrupted')
-      await this.relay.upload({ reservation, ciphertext: body })
-      await this.relay.finish({ objectId: reservation.object_id, ciphertext: body })
+      // The upload returns the ascending direct-part results for an S3
+      // reservation and an empty list for access-http; finish carries them to
+      // Access so it can complete the frozen provider manifest.
+      const uploaded = await this.relay.upload({ reservation, ciphertext: body, signal })
+      if (signal?.aborted) throw new PluginError('unavailable', 'relay interrupted')
+      await this.relay.finish({
+        objectId: reservation.object_id,
+        ciphertext: body,
+        completedParts: uploaded?.completed_parts ?? [],
+        signal,
+      })
       finished = true
       if (generation !== this.#generation) throw new PluginError('unavailable', 'relay interrupted')
       // Verification is complete before any reference is published.
@@ -403,9 +414,11 @@ export class RelayTransport {
    * Resolve one complete HostRequest. An inline body is
    * returned unchanged; a reference is fetched over Host-authority HTTPS and
    * verified by exact length and SHA-256 before it reaches business handling.
-   * A partial, truncated or mismatched fetch is a terminal failure.
+   * A partial, truncated or mismatched fetch is a terminal failure. The
+   * optional signal lets a cancelled scope abandon the bulk read; a late body
+   * is discarded.
    */
-  async receiveRequest(bytes) {
+  async receiveRequest(bytes, { signal = null } = {}) {
     if (!(bytes instanceof Uint8Array) || bytes.length === 0) {
       throw new PluginError('invalid_argument', 'empty relay envelope')
     }
@@ -431,6 +444,7 @@ export class RelayTransport {
       reference,
       envelopeBytes: this.budget.envelope_bytes,
       purpose: 'PAYLOAD_PURPOSE_REQUEST',
+      signal,
     })
     delete envelope.body_reference
     return assertRequestRepresentation(envelope)

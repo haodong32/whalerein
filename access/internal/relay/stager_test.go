@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -41,7 +42,6 @@ type stagerPayloads struct {
 	writeErr   error
 	finishErr  error
 	cancelErr  error
-	checkErr   error
 	inputs     []payload.ReserveInput
 	written    []byte
 	cancelled  []payload.Ref
@@ -83,8 +83,10 @@ func (p *stagerPayloads) Cancel(_ context.Context, ref payload.Ref) error {
 	return p.cancelErr
 }
 
-func (p *stagerPayloads) Check(context.Context, payload.Ref) (payload.Object, error) {
-	return payload.Object{}, p.checkErr
+// Open satisfies the local Payloads seam used by the shared backend adapter;
+// staging never reads an object.
+func (p *stagerPayloads) Open(context.Context, payload.Ref) (io.ReadCloser, payload.Object, error) {
+	return io.NopCloser(strings.NewReader("body")), payload.Object{}, nil
 }
 
 func stagerFixture(t *testing.T) (*Stager, *stagerStore, *stagerPayloads) {
@@ -99,7 +101,7 @@ func stagerFixture(t *testing.T) (*Stager, *stagerStore, *stagerPayloads) {
 		GrantGeneration: 7, RevocationGeneration: 3, DeviceRevocationGeneration: 2,
 	}}
 	payloads := &stagerPayloads{}
-	service, err := NewStager(state, payloads, StagerConfig{
+	service, err := NewStagerWithBackend(state, NewAccessHTTPBackend(payloads), StagerConfig{
 		Enabled: true, NodeID: "node-1", Retention: time.Hour,
 	})
 	if err != nil {
@@ -142,7 +144,7 @@ func TestStagerStagesRequestWithDurableScope(t *testing.T) {
 func storeRequestDeadline() time.Time { return time.UnixMilli(1_700_000_200_000) }
 
 func TestStagerFailsExplicitlyWhenDisabledOrRefused(t *testing.T) {
-	disabled, _ := NewStager(nil, nil, StagerConfig{})
+	disabled, _ := NewStagerWithBackend(nil, nil, StagerConfig{})
 	if _, err := disabled.Stage(context.Background(), broker.StageRequest{Ciphertext: []byte("x")}); !errors.Is(err, broker.ErrStagingUnavailable) {
 		t.Fatalf("disabled = %v", err)
 	}
@@ -346,18 +348,18 @@ func TestStagerCheckRejectsInvalidReferencesAndExpiredObjects(t *testing.T) {
 }
 
 func TestNewStagerValidatesEnabledConfiguration(t *testing.T) {
-	if _, err := NewStager(nil, nil, StagerConfig{Enabled: true}); err == nil {
+	if _, err := NewStagerWithBackend(nil, nil, StagerConfig{Enabled: true}); err == nil {
 		t.Fatal("missing seams accepted")
 	}
 	state := &stagerStore{}
 	payloads := &stagerPayloads{}
-	if _, err := NewStager(state, payloads, StagerConfig{Enabled: true}); err == nil {
+	if _, err := NewStagerWithBackend(state, NewAccessHTTPBackend(payloads), StagerConfig{Enabled: true}); err == nil {
 		t.Fatal("missing node accepted")
 	}
-	if _, err := NewStager(state, payloads, StagerConfig{Enabled: true, NodeID: "n"}); err == nil {
+	if _, err := NewStagerWithBackend(state, NewAccessHTTPBackend(payloads), StagerConfig{Enabled: true, NodeID: "n"}); err == nil {
 		t.Fatal("missing retention accepted")
 	}
-	if _, err := NewStager(state, payloads, StagerConfig{Enabled: true, NodeID: "n", Retention: time.Hour, OwnerID: "owner"}); err != nil {
+	if _, err := NewStagerWithBackend(state, NewAccessHTTPBackend(payloads), StagerConfig{Enabled: true, NodeID: "n", Retention: time.Hour, OwnerID: "owner"}); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -165,6 +165,8 @@ test('representation validation rejects both, neither and the wrong epoch', () =
     (error) => error.code === 'invalid_argument',
   )
   assert.throws(() => assertRelayEpoch({ relay_version: 2 }), (error) => error.code === 'protocol_version_incompatible')
+  // The retired epoch is rejected exactly like any other mismatch.
+  assert.throws(() => assertRelayEpoch({ relay_version: 5 }), (error) => error.code === 'protocol_version_incompatible')
   assert.throws(() => assertRelayEpoch({}), (error) => error.code === 'protocol_version_incompatible')
   assert.throws(
     () => assertEventRepresentation({ nonce: new Uint8Array(12) }),
@@ -473,6 +475,82 @@ test('relay-object scope is validated before reservation and an expired scope is
     (error) => error.code === 'expired',
   )
   assert.equal(relay.calls.length, 0)
+})
+
+test('a direct-part reservation uploads outside MQTT and finishes with its completed parts', async () => {
+  const objectId = 'f'.repeat(32)
+  const reserved = []
+  const uploaded = []
+  const finished = []
+  const relay = new FakeRelay()
+  relay.reserve = async ({ ciphertext, expiresAt, purpose, signal }) => {
+    reserved.push({ purpose, signal })
+    const reservation = {
+      object_id: objectId,
+      owner_node_id: 'node-1',
+      upload_path: '',
+      upload_parts: [{
+        part_number: 1, part_bytes: ciphertext.length, md5: new Uint8Array(16),
+        url: 'https://provider.example/part/1',
+        headers: [{ name: 'Content-MD5', value: 'AAAAAAAAAAAAAAAAAAAAAA==' }],
+        expires_at_unix_ms: expiresAt,
+      }],
+      max_bytes: ciphertext.length,
+      expires_at_unix_ms: expiresAt,
+      upload_timeout_ms: 1000,
+      part_expires_at_unix_ms: expiresAt,
+    }
+    return reservation
+  }
+  relay.upload = async ({ ciphertext, signal }) => {
+    uploaded.push({ bytes: ciphertext.length, signal })
+    return { completed_parts: [{ part_number: 1, etag: '"etag-1"', part_bytes: ciphertext.length }] }
+  }
+  relay.finish = async ({ objectId: finishedId, completedParts, signal }) => {
+    finished.push({ objectId: finishedId, completedParts, signal })
+    return { object_id: finishedId, purpose: 'PAYLOAD_PURPOSE_RESULT', ciphertext_bytes: 1024 }
+  }
+  const published = []
+  const sender = transport({ relay, publish: async (topic, bytes) => published.push(bytes) })
+  const controller = new AbortController()
+  const outcome = await sender.sendComplete(RESULT_TOPIC, hostResult({ body: new Uint8Array(1024) }), {
+    kind: 'result', receiverLimit: 400, signal: controller.signal,
+  })
+  assert.equal(outcome.representation, 'reference')
+  assert.equal(published.length, 1)
+  assert.equal(uploaded.length, 1)
+  assert.equal(uploaded[0].bytes, 1024)
+  assert.equal(uploaded[0].signal, controller.signal)
+  assert.equal(finished.length, 1)
+  assert.deepEqual(finished[0].completedParts, [{ part_number: 1, etag: '"etag-1"', part_bytes: 1024 }])
+  assert.equal(finished[0].signal, controller.signal)
+  assert.equal(relay.calls.includes('delete'), false)
+})
+
+test('cancelling a stalled relay upload aborts the scope and never publishes a reference', async () => {
+  const relay = new FakeRelay()
+  let uploadSignal
+  let markStarted
+  const began = new Promise((resolve) => { markStarted = resolve })
+  relay.upload = async ({ signal }) => {
+    uploadSignal = signal
+    markStarted()
+    await new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(Object.assign(new Error('cancelled'), { code: 'unavailable' })), { once: true })
+    })
+  }
+  const published = []
+  const sender = transport({ relay, publish: async () => { published.push(1) } })
+  const controller = new AbortController()
+  const pending = sender.sendComplete(RESULT_TOPIC, hostResult({ body: new Uint8Array(1024) }), {
+    kind: 'result', receiverLimit: 400, signal: controller.signal,
+  })
+  await began
+  controller.abort()
+  await assert.rejects(pending, (error) => error.code === 'unavailable')
+  assert.equal(uploadSignal, controller.signal)
+  assert.equal(published.length, 0)
+  assert.ok(relay.calls.includes('delete'), 'an abandoned scope is cancelled')
 })
 
 test('a reservation with no owner and an interrupted relay both cancel before publication', async () => {

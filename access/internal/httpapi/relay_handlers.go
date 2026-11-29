@@ -5,7 +5,9 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -87,18 +89,22 @@ func (s *Server) handleRelayReserve(w http.ResponseWriter, r *http.Request, _ ma
 		RequestID:            message.GetRequestId(),
 		ConnectionRef:        message.GetConnectionRef(),
 		EnrollmentGeneration: message.GetEnrollmentGeneration(),
+		PartIntents:          relayPartIntents(message.GetPartIntents()),
 	})
 	if err != nil {
 		s.writeRelayError(w, r, err)
 		return
 	}
 	s.writeProto(w, http.StatusOK, &whalereinv1.RelayObjectReservation{
-		ObjectId:        reservation.ObjectID,
-		OwnerNodeId:     reservation.OwnerNodeID,
-		UploadPath:      reservation.UploadPath,
-		MaxBytes:        reservation.MaxBytes,
-		ExpiresAtUnixMs: reservation.ExpiresAtUnixMs,
-		UploadTimeoutMs: reservation.UploadTimeoutMS,
+		ObjectId:            reservation.ObjectID,
+		OwnerNodeId:         reservation.OwnerNodeID,
+		UploadPath:          reservation.UploadPath,
+		MaxBytes:            reservation.MaxBytes,
+		ExpiresAtUnixMs:     reservation.ExpiresAtUnixMs,
+		UploadTimeoutMs:     reservation.UploadTimeoutMS,
+		UploadParts:         relayPartGrants(reservation.Parts),
+		UploadId:            reservation.UploadID,
+		PartExpiresAtUnixMs: reservation.PartExpiresAtUnixMs,
 	})
 }
 
@@ -159,6 +165,7 @@ func (s *Server) handleRelayFinish(w http.ResponseWriter, r *http.Request, param
 		},
 		CiphertextBytes: message.GetCiphertextBytes(),
 		SHA256:          message.GetSha256(),
+		CompletedParts:  relayPartResults(message.GetCompletedParts()),
 	})
 	if err != nil {
 		s.writeRelayError(w, r, err)
@@ -191,6 +198,26 @@ func (s *Server) handleRelayFetch(w http.ResponseWriter, r *http.Request, params
 	})
 	if err != nil {
 		s.writeRelayError(w, r, err)
+		return
+	}
+	if result.Plan != nil {
+		// s3 mode returns a signed direct-read plan instead of proxying the
+		// ciphertext. The caller reads the provider URL and verifies the same
+		// length and digest carried by the reference.
+		w.Header().Set(ObjectExpiresHeader, strconv.FormatInt(result.ExpiresAtUnixMs, 10))
+		w.Header().Set("Cache-Control", "no-store")
+		s.writeProto(w, http.StatusOK, &whalereinv1.RelayObjectDownloadPlan{
+			Url:             result.Plan.URL,
+			Headers:         relayPlanHeaders(result.Plan.Headers),
+			ExpiresAtUnixMs: result.ExpiresAtUnixMs,
+			CiphertextBytes: uint64(result.Length),
+			Sha256:          result.Digest,
+			OwnerNodeId:     result.OwnerNodeID,
+		})
+		return
+	}
+	if result.Body == nil {
+		s.writeError(w, r, relay.ErrUnavailable)
 		return
 	}
 	defer func() { _ = result.Body.Close() }()
@@ -227,6 +254,92 @@ func (s *Server) handleRelayDelete(w http.ResponseWriter, r *http.Request, param
 		return
 	}
 	s.writeProto(w, http.StatusOK, &whalereinv1.RelayObjectDeleteResult{Cancelled: result.Cancelled})
+}
+
+// relayPartIntents converts the wire manifest into the relay validation type.
+// It preserves the caller's order; relay rejects any non-contiguous sequence.
+func relayPartIntents(parts []*whalereinv1.RelayObjectPartIntent) []relay.PartIntent {
+	if len(parts) == 0 {
+		return nil
+	}
+	out := make([]relay.PartIntent, 0, len(parts))
+	for _, part := range parts {
+		if part == nil {
+			continue
+		}
+		bytes := part.GetPartBytes()
+		if bytes > math.MaxInt64 {
+			// An out-of-range length cannot be a valid intent; keep a value
+			// that the relay validator rejects rather than wrapping negative.
+			bytes = math.MaxInt64
+		}
+		out = append(out, relay.PartIntent{
+			Number: part.GetPartNumber(),
+			Bytes:  int64(bytes),
+			MD5:    part.GetMd5(),
+		})
+	}
+	return out
+}
+
+// relayPartGrants converts an s3 reservation's part grants to the wire shape.
+func relayPartGrants(grants []relay.PartGrant) []*whalereinv1.RelayObjectPartGrant {
+	if len(grants) == 0 {
+		return nil
+	}
+	out := make([]*whalereinv1.RelayObjectPartGrant, 0, len(grants))
+	for _, grant := range grants {
+		out = append(out, &whalereinv1.RelayObjectPartGrant{
+			PartNumber:      grant.Number,
+			PartBytes:       uint64(max(grant.Bytes, 0)),
+			Md5:             grant.MD5,
+			Url:             grant.URL,
+			Headers:         relayPlanHeaders(grant.Headers),
+			ExpiresAtUnixMs: grant.ExpiresAt.UnixMilli(),
+		})
+	}
+	return out
+}
+
+// relayPartResults converts the caller's completion report to the relay type.
+func relayPartResults(parts []*whalereinv1.RelayObjectPartResult) []relay.PartResult {
+	if len(parts) == 0 {
+		return nil
+	}
+	out := make([]relay.PartResult, 0, len(parts))
+	for _, part := range parts {
+		if part == nil {
+			continue
+		}
+		bytes := part.GetPartBytes()
+		if bytes > math.MaxInt64 {
+			bytes = math.MaxInt64
+		}
+		out = append(out, relay.PartResult{
+			Number: part.GetPartNumber(),
+			ETag:   part.GetEtag(),
+			Bytes:  int64(bytes),
+		})
+	}
+	return out
+}
+
+// relayPlanHeaders renders headers in a stable order so the proto3 JSON plan is
+// deterministic for the same grant.
+func relayPlanHeaders(headers map[string]string) []*whalereinv1.RelayObjectHeader {
+	if len(headers) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(headers))
+	for name := range headers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	out := make([]*whalereinv1.RelayObjectHeader, 0, len(names))
+	for _, name := range names {
+		out = append(out, &whalereinv1.RelayObjectHeader{Name: name, Value: headers[name]})
+	}
+	return out
 }
 
 // relayEpochHeader reads the required epoch header for PUT/GET/DELETE. Any
@@ -279,7 +392,52 @@ func (s *Server) writeRelayError(w http.ResponseWriter, r *http.Request, err err
 	if errors.As(err, &wrongOwner) && wrongOwner.Requested != "" {
 		w.Header().Set(RelayOwnerNodeHeader, wrongOwner.Requested)
 	}
+	// Backend-specific outcomes live here rather than in the global classifier
+	// so the relay wire contract stays in its own file. Existing mappings are
+	// unchanged.
+	if info, ok := relayBackendErrorInfo(err); ok {
+		s.writeRelayErrorInfo(w, r, info)
+		return
+	}
 	s.writeError(w, r, err)
+}
+
+// relayBackendErrorInfo maps the object-backend outcomes introduced with relay
+// epoch 6.
+func relayBackendErrorInfo(err error) (errorInfo, bool) {
+	switch {
+	case errors.Is(err, relay.ErrBackendMismatch):
+		return errorInfo{http.StatusConflict, whalereinv1.ErrorCode_conflict, "relay object backend mismatch", "backend_mismatch"}, true
+	case errors.Is(err, relay.ErrContractMismatch):
+		return errorInfo{http.StatusConflict, whalereinv1.ErrorCode_conflict, "relay object contract mismatch", "contract_mismatch"}, true
+	case errors.Is(err, relay.ErrProviderUnavailable):
+		return errorInfo{http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, "object provider unavailable", "provider_unavailable"}, true
+	case errors.Is(err, relay.ErrPendingVerification):
+		return errorInfo{http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, "object completion is pending verification", "verification_pending"}, true
+	default:
+		return errorInfo{}, false
+	}
+}
+
+// writeRelayErrorInfo mirrors writeError's non-logging path for relay backend
+// outcomes. These responses intentionally carry no provider detail.
+func (s *Server) writeRelayErrorInfo(w http.ResponseWriter, r *http.Request, info errorInfo) {
+	if meta := requestMetaFrom(r.Context()); meta != nil && meta.errorCode == "" {
+		meta.errorCode = codeName(info.code)
+	}
+	trace := ""
+	requestID := ""
+	if meta := requestMetaFrom(r.Context()); meta != nil {
+		trace = meta.traceID
+		requestID = meta.requestID
+	}
+	s.writeProto(w, info.status, &whalereinv1.ErrorResponse{
+		Code:      info.code,
+		Message:   info.message,
+		TraceId:   trace,
+		RequestId: requestID,
+		Reason:    info.reason,
+	})
 }
 
 func relayTraceID(r *http.Request) string {

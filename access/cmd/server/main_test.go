@@ -116,6 +116,9 @@ presence:
 cleanup:
   interval: %s
   pairing_token_retention: 1h
+storage:
+  backend: "access-http"
+  enabled: false
 protocol:
   version: 1
 log:

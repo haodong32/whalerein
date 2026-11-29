@@ -197,13 +197,13 @@ test('latency/AC-01.inline records local MQTT publish attempts and results', asy
   await access.waitForConnected(3000)
   const payload = proto.encode('whalerein.v1.HostResult', {
     request_id: 'raw-request', host_id: 'host-1', device_id: 'd1', status: 'succeeded',
-    result_body: new Uint8Array([1]), protocol_version: 1, relay_version: 5,
+    result_body: new Uint8Array([1]), protocol_version: 1, relay_version: 6,
   })
   await access.publishResult(payload, { requestId: 'raw-request', expiresAt: Date.now() + 30_000 })
   const preview = proto.encode('whalerein.v1.EventEnvelope', {
     host_id: 'host-1', device_id: 'd1', channel_id: 'c1',
     nonce: randomBytes(12), ciphertext: new Uint8Array([4, 5, 6]),
-    created_at_unix_ms: 1, relay_version: 5,
+    created_at_unix_ms: 1, relay_version: 6,
   })
   assert.equal(await access.publishLive(preview, { deviceId: 'd1' }), true)
   await access.stop()
@@ -225,7 +225,7 @@ test('a disconnected MQTT publish reports failure without touching product deliv
   })
   const payload = proto.encode('whalerein.v1.HostResult', {
     request_id: 'raw-request', host_id: 'host-1', device_id: 'd1', status: 'succeeded',
-    result_body: new Uint8Array([1]), protocol_version: 1, relay_version: 5,
+    result_body: new Uint8Array([1]), protocol_version: 1, relay_version: 6,
   })
   await assert.rejects(access.publishResult(payload, { requestId: 'raw-request' }))
   const failed = eventsOf(observation.facts, 'host_publish', fact => fact.data.outcome === 'failed')

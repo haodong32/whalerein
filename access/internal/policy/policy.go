@@ -151,7 +151,7 @@ func Build(kind, hostID, deviceID string, grants []store.AdmissionGrant) Connect
 
 // WillAllowed reports whether a CONNECT Will topic is inside the policy.
 func (c Connection) WillAllowed(topic string) bool {
-	// The epoch-5 cohort has no Device Will. A CONNECT without one is allowed;
+	// The epoch-6 cohort has no Device Will. A CONNECT without one is allowed;
 	// a CONNECT that asks for one is rejected rather than accepted as a hidden
 	// presence fallback.
 	return topic == ""

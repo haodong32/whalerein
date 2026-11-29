@@ -1,7 +1,7 @@
 """AC-05/AC-12 hard-cut evidence against a real Access process.
 
 The transport probe covers raw packet behavior. These cases prove the HTTP
-admission boundary in epoch 5: only the durable command lane remains on HTTP,
+admission boundary in epoch 6: only the durable command lane remains on HTTP,
 the retired query/handshake kinds are rejected without creating a row, and a
 retired relay epoch is named explicitly instead of falling back.
 """
@@ -30,7 +30,7 @@ def query_body(scenario, device, **overrides):
         "expiresAtUnixMs": str(int((time.time() + 60) * 1000)),
         "protocolVersion": 1,
         "channelId": "channel-cutover",
-        "relayVersion": 5,
+        "relayVersion": 6,
         "body": base64.b64encode(b"opaque ciphertext").decode(),
     }
     payload.update(overrides)
@@ -48,7 +48,7 @@ def command_body(scenario, device, **overrides):
         "expiresAtUnixMs": str(int((time.time() + 60) * 1000)),
         "protocolVersion": 1,
         "channelId": "channel-cutover",
-        "relayVersion": 5,
+        "relayVersion": 6,
         "body": base64.b64encode(b"opaque ciphertext").decode(),
     }
     payload.update(overrides)
@@ -63,7 +63,7 @@ def request_row(scenario, request_id):
     """
     raw = sql(
         scenario.schema,
-        "SELECT coalesce((SELECT kind::text || '|' || status || '|' || relay_version::text "
+        "SELECT coalesce((SELECT cast(kind as text) || '|' || status || '|' || cast(relay_version as text) "
         f"FROM requests WHERE request_id = '{request_id}'), 'absent')",
     )
     if not raw or raw == "absent":
@@ -110,13 +110,20 @@ def post_request(scenario, device, token, payload):
             4,
             id="AC-05.legacy-v4",
             marks=pytest.mark.description(
-                "When a command names the retired relay epoch 4, Access rejects it with protocol_version_incompatible instead of falling back; only epoch 5 is accepted."
+                "When a command names the retired relay epoch 4, Access rejects it with protocol_version_incompatible instead of falling back; only epoch 6 is accepted."
+            ),
+        ),
+        pytest.param(
+            5,
+            id="AC-05.legacy-v5",
+            marks=pytest.mark.description(
+                "When a command names the retired relay epoch 5, Access rejects it with protocol_version_incompatible instead of falling back; only epoch 6 is accepted."
             ),
         ),
     ],
 )
 def test_legacy_epoch_is_rejected(scenario, paired_device, epoch):
-    """A durable request that does not name epoch 5 is rejected with protocol_version_incompatible and is not admitted."""
+    """A durable request that does not name epoch 6 is rejected with protocol_version_incompatible and is not admitted."""
     with scenario.fixture_bearer(paired_device) as bearer:
         status, _, body = post_request(
             scenario,
@@ -127,8 +134,8 @@ def test_legacy_epoch_is_rejected(scenario, paired_device, epoch):
     assert status == 400
     payload = json.loads(body)
     assert payload["code"] == "protocol_version_incompatible"
-    # The same command shape at epoch 5 is admitted, so the failure is the
-    # cutover, not a broken fixture. There is no fallback for epoch 4.
+    # The same command shape at epoch 6 is admitted, so the failure is the
+    # cutover, not a broken fixture. There is no fallback for a retired epoch.
     with scenario.fixture_bearer(paired_device) as bearer:
         accepted, _, accepted_body = post_request(
             scenario, paired_device, bearer, command_body(scenario, paired_device)
@@ -137,7 +144,7 @@ def test_legacy_epoch_is_rejected(scenario, paired_device, epoch):
 
 
 def test_retired_http_query_and_handshake_are_rejected(scenario, paired_device):
-    """Epoch-5 QUERY and HANDSHAKE requests over HTTP fail explicitly and create no durable row."""
+    """Epoch-6 QUERY and HANDSHAKE requests over HTTP fail explicitly and create no durable row."""
     query = query_body(scenario, paired_device)
     handshake = query_body(
         scenario,
@@ -158,7 +165,7 @@ def test_retired_http_query_and_handshake_are_rejected(scenario, paired_device):
 
 
 def test_command_submission_stays_on_http(scenario, paired_device):
-    """An epoch-5 COMMAND is admitted on the durable HTTPS route and creates the request row."""
+    """An epoch-6 COMMAND is admitted on the durable HTTPS route and creates the request row."""
     payload = command_body(scenario, paired_device)
     with scenario.fixture_bearer(paired_device) as bearer:
         status, _, body = post_request(scenario, paired_device, bearer, payload)

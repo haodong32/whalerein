@@ -1,17 +1,18 @@
 package relay
 
-// Production adapter between the complete-message broker and the node-local
-// temporary ciphertext service. The broker only asks for an opaque reference;
-// this file owns scope, grant revisions, exact length/digest, expiry and
-// staging through access/internal/payload. It never inspects ciphertext.
+// Production adapter between the complete-message broker and the
+// deployment-selected object backend. The broker only asks for an opaque
+// reference; this file owns scope, grant revisions, exact length/digest,
+// expiry and staging through the relay Backend seam (local payload or S3). It
+// never inspects ciphertext.
 
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 	"time"
 
@@ -32,18 +33,12 @@ type StagerStore interface {
 	StalePayloadScopes(ctx context.Context, limit int) ([]store.PayloadObject, error)
 }
 
-// StagerPayloads is the node-local ciphertext seam.
-type StagerPayloads interface {
-	Reserve(ctx context.Context, input payload.ReserveInput) (payload.Object, error)
-	Write(ctx context.Context, ref payload.Ref, body io.Reader) error
-	Finish(ctx context.Context, ref payload.Ref) (payload.Object, error)
-	Cancel(ctx context.Context, ref payload.Ref) error
-	Check(ctx context.Context, ref payload.Ref) (payload.Object, error)
-}
-
 // StagerConfig identifies this node and bounds staged lifetimes.
 type StagerConfig struct {
-	Enabled       bool
+	Enabled bool
+	// Backend is the deployment-fixed object transport. Empty keeps
+	// access-http for existing wiring. Relay and Stager must always agree.
+	Backend       string
 	NodeID        string
 	OwnerID       string
 	Retention     time.Duration
@@ -55,19 +50,30 @@ type StagerConfig struct {
 
 // Stager implements broker.PayloadStager and the requests PayloadChecker.
 type Stager struct {
-	store    StagerStore
-	payloads StagerPayloads
-	config   StagerConfig
-	now      func() time.Time
+	store   StagerStore
+	backend Backend
+	mode    BackendMode
+	config  StagerConfig
+	now     func() time.Time
 }
 
-// NewStager validates the seam. A disabled stager still returns an object so
-// the broker fails explicitly with ErrStagingUnavailable instead of a nil
-// pointer.
-func NewStager(store StagerStore, payloads StagerPayloads, config StagerConfig) (*Stager, error) {
+// NewStagerWithBackend wires the deployment-selected physical backend. s3
+// staging has no local payload service, so startup must call this constructor
+// with the same Backend relay.New received.
+func NewStagerWithBackend(store StagerStore, backend Backend, config StagerConfig) (*Stager, error) {
+	mode, err := parseBackendMode(config.Backend)
+	if err != nil {
+		return nil, err
+	}
+	if backend != nil {
+		if config.Backend != "" && backend.Mode() != mode {
+			return nil, fmt.Errorf("relay stager: configured backend %q does not match adapter %q", mode, backend.Mode())
+		}
+		mode = backend.Mode()
+	}
 	if config.Enabled {
-		if store == nil || payloads == nil {
-			return nil, errors.New("relay stager: store and payloads are required")
+		if store == nil || backend == nil {
+			return nil, errors.New("relay stager: store and a backend are required")
 		}
 		if strings.TrimSpace(config.NodeID) == "" {
 			return nil, errors.New("relay stager: a node id is required")
@@ -85,7 +91,7 @@ func NewStager(store StagerStore, payloads StagerPayloads, config StagerConfig) 
 	if config.Metrics == nil {
 		config.Metrics = diagnostics.NewMetrics()
 	}
-	return &Stager{store: store, payloads: payloads, config: config, now: func() time.Time { return time.Now().UTC() }}, nil
+	return &Stager{store: store, backend: backend, mode: mode, config: config, now: func() time.Time { return time.Now().UTC() }}, nil
 }
 
 // Enabled reports whether staging can succeed.
@@ -101,7 +107,7 @@ func (s *Stager) owner() string {
 // Stage reserves the exact ciphertext, writes it, publishes it and returns the
 // opaque reference only after the object is readable.
 func (s *Stager) Stage(ctx context.Context, request broker.StageRequest) (*whalereinv1.PayloadReference, error) {
-	if !s.Enabled() || s.payloads == nil || s.store == nil {
+	if !s.Enabled() || s.backend == nil || s.store == nil {
 		return nil, broker.ErrStagingUnavailable
 	}
 	if len(request.Ciphertext) == 0 {
@@ -170,8 +176,12 @@ func (s *Stager) Stage(ctx context.Context, request broker.StageRequest) (*whale
 	default:
 		return nil, fmt.Errorf("%w: unsupported staging purpose", broker.ErrStagingFailed)
 	}
+	parts, chunks, err := s.stageParts(request.Ciphertext)
+	if err != nil {
+		return nil, err
+	}
 	reserveStarted := time.Now()
-	object, err := s.payloads.Reserve(ctx, input)
+	object, grants, err := s.backend.Reserve(ctx, input, parts)
 	if err != nil {
 		return nil, stagingUnavailable(err)
 	}
@@ -194,10 +204,16 @@ func (s *Stager) Stage(ctx context.Context, request broker.StageRequest) (*whale
 		Purpose:    object.Purpose,
 	}
 	uploadStarted := time.Now()
-	if err := s.payloads.Write(ctx, ref, bytes.NewReader(request.Ciphertext)); err != nil {
+	var completed []PartResult
+	if s.mode == BackendS3 {
+		completed, err = s.uploadParts(ctx, grants, chunks)
+	} else {
+		err = s.backend.Write(ctx, ref, bytes.NewReader(request.Ciphertext))
+	}
+	if err != nil {
 		s.observeStaged(relayScope(request.HostID, request.DeviceID), observationRequest, object.ObjectID, observation.RelayUpload, observation.OutcomeError, 0)
 		s.config.Metrics.ObserveAccessStage("relay_upload", time.Since(uploadStarted), string(observation.OutcomeError))
-		_ = s.payloads.Cancel(ctx, ref)
+		_ = s.backend.Cancel(ctx, ref)
 		return nil, stagingUnavailable(err)
 	}
 	s.observeStaged(relayScope(request.HostID, request.DeviceID), observationRequest, object.ObjectID, observation.RelayUpload, observation.OutcomeOK, len(request.Ciphertext))
@@ -209,11 +225,16 @@ func (s *Stager) Stage(ctx context.Context, request broker.StageRequest) (*whale
 	s.observeStaged(relayScope(request.HostID, request.DeviceID), observationRequest, object.ObjectID, observation.RelayFinish, observation.OutcomeOK, int(object.Length))
 	s.config.Metrics.ObserveAccessStage("relay_finish", time.Since(uploadStarted), string(observation.OutcomeOK))
 	verifyStarted := time.Now()
-	finished, err := s.payloads.Finish(ctx, ref)
+	finished, err := s.backend.Finish(ctx, ref, completed)
 	if err != nil {
 		s.observeStaged(relayScope(request.HostID, request.DeviceID), observationRequest, object.ObjectID, observation.RelayVerify, observation.OutcomeError, 0)
 		s.config.Metrics.ObserveAccessStage("relay_verify", time.Since(verifyStarted), string(observation.OutcomeError))
-		_ = s.payloads.Cancel(ctx, ref)
+		// A pending completion may already exist at the provider. Aborting it
+		// would destroy a possibly-confirmed object; leave it reserved and
+		// charged for Recover to reconcile.
+		if !errors.Is(err, ErrPendingVerification) {
+			_ = s.backend.Cancel(ctx, ref)
+		}
 		return nil, stagingUnavailable(err)
 	}
 	s.observeStaged(relayScope(request.HostID, request.DeviceID), observationRequest, object.ObjectID, observation.RelayVerify, observation.OutcomeOK, int(finished.Length))
@@ -227,6 +248,64 @@ func (s *Stager) Stage(ctx context.Context, request broker.StageRequest) (*whale
 		ExpiresAtUnixMs: finished.ExpiresAt.UnixMilli(),
 		Purpose:         request.Purpose,
 	}, nil
+}
+
+// stagerS3PartBytes is the fixed direct-upload part size for Access-owned
+// staging. The last part may be smaller; every other part is exactly this
+// size, above the S3 multipart minimum.
+const stagerS3PartBytes = 8 << 20
+
+// stageParts splits Access-owned ciphertext into the declared ordered parts.
+// access-http mode returns no partitions: the whole body is one staged file.
+func (s *Stager) stageParts(ciphertext []byte) ([]PartIntent, [][]byte, error) {
+	if s.mode != BackendS3 {
+		return nil, nil, nil
+	}
+	count := (len(ciphertext) + stagerS3PartBytes - 1) / stagerS3PartBytes
+	if count > maxObjectParts {
+		return nil, nil, fmt.Errorf("%w: ciphertext needs %d direct parts", broker.ErrMessageBudget, count)
+	}
+	parts := make([]PartIntent, 0, count)
+	chunks := make([][]byte, 0, count)
+	for start := 0; start < len(ciphertext); start += stagerS3PartBytes {
+		end := start + stagerS3PartBytes
+		if end > len(ciphertext) {
+			end = len(ciphertext)
+		}
+		chunk := ciphertext[start:end]
+		sum := md5.Sum(chunk)
+		parts = append(parts, PartIntent{
+			Number: uint32(len(parts) + 1),
+			Bytes:  int64(len(chunk)),
+			MD5:    append([]byte(nil), sum[:]...),
+		})
+		chunks = append(chunks, chunk)
+	}
+	return parts, chunks, nil
+}
+
+// uploadParts sends each Access-owned part to its signed grant and collects the
+// provider receipts. A grant that does not describe the declared part is a
+// staging contract failure; neither path publishes a reference.
+func (s *Stager) uploadParts(ctx context.Context, grants []PartGrant, chunks [][]byte) ([]PartResult, error) {
+	if len(grants) != len(chunks) {
+		return nil, fmt.Errorf("%w: part grant count does not match the declaration", broker.ErrStagingFailed)
+	}
+	results := make([]PartResult, 0, len(chunks))
+	for index, grant := range grants {
+		if grant.Number != uint32(index+1) || grant.Bytes != int64(len(chunks[index])) {
+			return nil, fmt.Errorf("%w: part grant does not match the declared part", broker.ErrStagingFailed)
+		}
+		result, err := s.backend.UploadPart(ctx, grant, bytes.NewReader(chunks[index]))
+		if err != nil {
+			return nil, err
+		}
+		if result.Number != grant.Number || result.Bytes != grant.Bytes {
+			return nil, fmt.Errorf("%w: part receipt does not match the declared part", broker.ErrStagingFailed)
+		}
+		results = append(results, result)
+	}
+	return results, nil
 }
 
 // CheckPayload proves a reference is readable under the exact authorized scope
@@ -245,6 +324,9 @@ func (s *Stager) CheckPayload(ctx context.Context, reference *whalereinv1.Payloa
 	object, err := s.store.GetPayload(ctx, reference.GetObjectId())
 	if err != nil {
 		return err
+	}
+	if objectMode(object.Backend) != s.mode {
+		return payload.ErrForbidden
 	}
 	if object.State != store.PayloadReady || !object.ExpiresAt.After(s.now()) {
 		return payload.ErrExpired
@@ -287,7 +369,7 @@ func (s *Stager) CheckPayload(ctx context.Context, reference *whalereinv1.Payloa
 // managed session no longer authorizes release. Cancellation is best effort: a
 // failure stays charged and is retried from the same durable scope.
 func (s *Stager) SweepRevoked(ctx context.Context) (int, error) {
-	if !s.Enabled() || s.store == nil || s.payloads == nil {
+	if !s.Enabled() || s.store == nil || s.backend == nil {
 		return 0, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, s.config.OperationTime)
@@ -298,7 +380,7 @@ func (s *Stager) SweepRevoked(ctx context.Context) (int, error) {
 	}
 	cancelled := 0
 	for _, object := range objects {
-		if err := s.payloads.Cancel(ctx, payload.Ref{
+		if err := s.backend.Cancel(ctx, payload.Ref{
 			ObjectID:   object.ObjectID,
 			HostID:     object.HostID,
 			DeviceID:   object.DeviceID,

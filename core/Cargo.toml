@@ -24,6 +24,7 @@ fs4 = { workspace = true }
 getrandom = { workspace = true }
 hex = { workspace = true }
 hmac = "0.12"
+md-5 = { workspace = true }
 prost = { workspace = true }
 rand = { workspace = true }
 ring = "0.17"

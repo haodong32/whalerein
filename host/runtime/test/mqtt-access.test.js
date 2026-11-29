@@ -23,7 +23,7 @@ const DEVICE_LIVE_TOPIC = 'whalerein/v1/h/host-1/d/d1/live'
 function resultEnvelope({ body = new Uint8Array([1]), status = 'succeeded' } = {}) {
   return proto.encode('whalerein.v1.HostResult', {
     request_id: 'ready', host_id: 'host-1', device_id: 'd1', status,
-    result_body: body, protocol_version: 1, relay_version: 5,
+    result_body: body, protocol_version: 1, relay_version: 6,
   })
 }
 
@@ -31,7 +31,7 @@ function eventEnvelope({ ciphertext = new Uint8Array([1]) } = {}) {
   return proto.encode('whalerein.v1.EventEnvelope', {
     host_id: 'host-1', device_id: 'd1', channel_id: 'c1',
     nonce: randomBytes(12), ciphertext,
-    created_at_unix_ms: 1, relay_version: 5,
+    created_at_unix_ms: 1, relay_version: 6,
   })
 }
 
@@ -40,7 +40,7 @@ function advertisement(overrides = {}) {
     profile: 'TRANSPORT_PROFILE_DEFAULT',
     budget: transportProfileBudget('default'),
     connection_generation: 1,
-    relay_version: 5,
+    relay_version: 6,
     ...overrides,
   })
 }
@@ -81,7 +81,7 @@ function request(overrides = {}) {
     device_id: 'd1',
     kind: 'REQUEST_KIND_QUERY',
     protocol_version: 1,
-    relay_version: 5,
+    relay_version: 6,
     body: new Uint8Array([1]),
     expires_at_unix_ms: Date.now() + 60_000,
     ...overrides,
@@ -146,7 +146,7 @@ test('a blocked MQTT port or ALPN negotiation fails closed without a plaintext f
   }
 })
 
-test('when MQTT connects, Access uses MQTT 5 identity, subscribes to its request topic, and sends an epoch-5 HostReady', async () => {
+test('when MQTT connects, Access uses MQTT 5 identity, subscribes to its request topic, and sends an epoch-6 HostReady', async () => {
   const { broker, access, options } = makeAccess()
   const calls = { connected: 0, ready: 0, requests: [] }
   access.start({
@@ -168,18 +168,18 @@ test('when MQTT connects, Access uses MQTT 5 identity, subscribes to its request
   const ready = broker.messages.find((message) => message.topic === RESULT_TOPIC)
   const readyResult = proto.decode('whalerein.v1.HostResult', ready.payload)
   assert.equal(readyResult.status, 'succeeded')
-  assert.equal(readyResult.relay_version, 5)
+  assert.equal(readyResult.relay_version, 6)
   const readyBody = proto.decode('whalerein.v1.HostReady', readyResult.result_body)
   assert.equal(readyBody.host_id, 'host-1')
-  assert.equal(readyBody.relay_version, 5)
-  assert.equal(readyBody.receive.relay_version, 5)
+  assert.equal(readyBody.relay_version, 6)
+  assert.equal(readyBody.receive.relay_version, 6)
   assert.equal(readyBody.receive.budget.packet_bytes, 65536)
   assert.equal(readyBody.receive.budget.envelope_bytes, 16 * 1024 * 1024)
 
   await publishRequest(broker, request())
   await waitFor(() => calls.requests.length === 1)
   assert.equal(calls.requests[0].request_id, 'r1')
-  assert.equal(calls.requests[0].relay_version, 5)
+  assert.equal(calls.requests[0].relay_version, 6)
   assert.ok(calls.requests[0].replyDeadline <= Date.now() + 2000)
 
   await access.stop()
@@ -252,9 +252,11 @@ test('a request with another relay epoch is rejected before business dispatch, n
   access.start({ onRequest: (request) => seen.push(request) })
   await access.waitForConnected(2000)
   await publishRequest(broker, request({ relay_version: 2 }))
+  // The retired epoch is rejected before business dispatch as well.
   await publishRequest(broker, request({ relay_version: 5 }))
+  await publishRequest(broker, request({ relay_version: 6 }))
   await waitFor(() => seen.length === 1)
-  assert.equal(seen[0].relay_version, 5)
+  assert.equal(seen[0].relay_version, 6)
   const ready = broker.messages.filter((message) => message.topic === RESULT_TOPIC).at(-1)
   assert.doesNotThrow(() => proto.decode('whalerein.v1.HostResult', ready.payload), 'a complete packet is never text-framed')
   await access.stop()
@@ -364,7 +366,7 @@ test('an event above the Access packet advertisement is published as a ready ref
   const envelope = proto.decode('whalerein.v1.EventEnvelope', seen[0])
   assert.equal((envelope.ciphertext ?? new Uint8Array(0)).length, 0)
   assert.equal(envelope.payload_reference.ciphertext_bytes, 1024)
-  assert.equal(envelope.relay_version, 5)
+  assert.equal(envelope.relay_version, 6)
   assert.deepEqual(calls, ['reserve', 'upload', 'finish'])
   await access.stop()
 })
@@ -777,7 +779,7 @@ test('a live preview that cannot fit is dropped instead of becoming a reference 
   }
   const referenced = proto.encode('whalerein.v1.EventEnvelope', {
     host_id: 'host-1', device_id: 'd1', channel_id: 'c1', nonce: new Uint8Array(12),
-    payload_reference: reference, created_at_unix_ms: 1, relay_version: 5,
+    payload_reference: reference, created_at_unix_ms: 1, relay_version: 6,
   })
   assert.equal(await access.publishLive(referenced, { deviceId: 'd1' }), false, 'live never uses the reference carrier')
   const old = proto.encode('whalerein.v1.EventEnvelope', {

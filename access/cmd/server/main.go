@@ -41,6 +41,7 @@ import (
 	"github.com/whalerein/whalerein/access/internal/relay"
 	"github.com/whalerein/whalerein/access/internal/requests"
 	"github.com/whalerein/whalerein/access/internal/route"
+	"github.com/whalerein/whalerein/access/internal/s3payload"
 	"github.com/whalerein/whalerein/access/internal/selfstatus"
 	"github.com/whalerein/whalerein/access/internal/serverready"
 	"github.com/whalerein/whalerein/access/internal/store"
@@ -115,8 +116,10 @@ func runWith(ctx context.Context, args []string, stdout, stderr io.Writer, ops s
 		}
 		fmt.Fprintf(stdout, "config ok: mode=%s listen=%s internal_listen=%s protocol=%d mqtt_public_url=%s (%s)\n",
 			cfg.Mode, cfg.Listen, cfg.InternalListen, cfg.Protocol.Version, mqttURL, source)
-		fmt.Fprintf(stdout, "storage: enabled=%t root=%s node=%s max_object_bytes=%d max_host_bytes=%d max_node_bytes=%d max_objects=%d max_active_uploads=%d free_space_reserve_bytes=%d retention=%s cleanup_interval=%s\n",
-			cfg.Storage.Enabled, cfg.Storage.RootDir, cfg.Storage.NodeID,
+		fmt.Fprintf(stdout, "storage: backend=%s enabled=%t root=%s node=%s s3_bucket=%s s3_region=%s s3_endpoint=%s s3_prefix=%s s3_presign_ttl=%s max_object_bytes=%d max_host_bytes=%d max_node_bytes=%d max_objects=%d max_active_uploads=%d free_space_reserve_bytes=%d retention=%s cleanup_interval=%s\n",
+			cfg.Storage.Backend, cfg.Storage.Enabled, cfg.Storage.RootDir, cfg.Storage.NodeID,
+			cfg.Storage.S3.Bucket, cfg.Storage.S3.Region, cfg.Storage.S3.Endpoint,
+			cfg.Storage.S3.Prefix, cfg.Storage.S3.PresignTTL.D(),
 			cfg.Storage.MaxObjectBytes, cfg.Storage.MaxHostBytes, cfg.Storage.MaxNodeBytes,
 			cfg.Storage.MaxObjects, cfg.Storage.MaxActiveUploads,
 			cfg.Storage.FreeSpaceReserveBytes, cfg.Storage.Retention.D(), cfg.Storage.CleanupInterval.D())
@@ -293,21 +296,59 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		}
 	}
 
-	storageService, err := payload.New(payload.Dependencies{
-		Store:   db,
-		Config:  payloadConfig(cfg),
-		Metrics: metrics,
-		Logger:  logger,
-	})
-	if err != nil {
-		return fmt.Errorf("payload storage: %w", err)
-	}
-	if storageService.Enabled() {
-		// A bounded reconciliation pass repairs a crash before the node
-		// advertises readiness. Failures are retryable and stay charged.
-		if err := storageService.Recover(ctx); err != nil {
-			logger.Warn("payload storage reconciliation failed", "error", err.Error())
+	// One deployment-fixed object backend. The configured mode is persisted in
+	// node-local SQLite before any reservation exists; a change with retained
+	// objects is refused instead of silently reinterpreting their bytes.
+	var (
+		storageService *payload.Service
+		objectBackend  relay.Backend
+		storageChecks  serverready.Storage
+		storageEnabled bool
+	)
+	switch cfg.Storage.Backend {
+	case config.StorageBackendS3:
+		s3Config := s3payloadConfig(cfg)
+		if err := db.BindObjectTransport(ctx, store.ObjectBackendS3, relay.S3Destination(s3Config)); err != nil {
+			return fmt.Errorf("object transport binding: %w", err)
 		}
+		s3Backend, err := relay.NewS3Backend(ctx, s3Config, db, payloadLimits(cfg),
+			cfg.Storage.NodeID, ownerNodeID(cfg), logger)
+		if err != nil {
+			return fmt.Errorf("s3 payload storage: %w", err)
+		}
+		objectBackend = s3Backend
+		storageChecks = s3Backend
+		storageEnabled = true
+		// A bounded reconciliation pass settles a lost Complete or a crash
+		// before the node advertises readiness. Uncertain work stays charged.
+		if err := s3Backend.Recover(ctx); err != nil {
+			logger.Warn("s3 payload reconciliation failed", "error", err.Error())
+		}
+	case "", config.StorageBackendAccessHTTP:
+		storageService, err = payload.New(payload.Dependencies{
+			Store:   db,
+			Config:  payloadConfig(cfg),
+			Metrics: metrics,
+			Logger:  logger,
+		})
+		if err != nil {
+			return fmt.Errorf("payload storage: %w", err)
+		}
+		storageEnabled = storageService.Enabled()
+		if storageEnabled {
+			storageChecks = storageService
+			objectBackend = relay.NewAccessHTTPBackend(storageService)
+			if err := db.BindObjectTransport(ctx, store.ObjectBackendHTTP, cfg.Storage.RootDir); err != nil {
+				return fmt.Errorf("object transport binding: %w", err)
+			}
+			// A bounded reconciliation pass repairs a crash before the node
+			// advertises readiness. Failures are retryable and stay charged.
+			if err := storageService.Recover(ctx); err != nil {
+				logger.Warn("payload storage reconciliation failed", "error", err.Error())
+			}
+		}
+	default:
+		return fmt.Errorf("unsupported storage backend %q", cfg.Storage.Backend)
 	}
 
 	mqttPublicURL, derived := cfg.ResolveMQTTPublicURL()
@@ -407,10 +448,12 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		Auth:        authService,
 		Store:       db,
 		Payloads:    storageService,
+		Backend:     objectBackend,
 		Metrics:     metrics,
 		Observation: sink,
 		Config: relay.Config{
-			Enabled:          cfg.Storage.Enabled,
+			Enabled:          storageEnabled,
+			Backend:          cfg.Storage.Backend,
 			NodeID:           cfg.Storage.NodeID,
 			OwnerID:          cfg.Storage.OwnerID,
 			UploadPathPrefix: "/v1/relay/objects",
@@ -423,11 +466,12 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		return fmt.Errorf("relay directory: %w", err)
 	}
 
-	// Production staging adapter: exact ciphertext reservation, write and
-	// finish through the node-local payload service. The broker blocks a
-	// reference publish until Stage returns a readable object.
-	stager, err := relay.NewStager(db, storageService, relay.StagerConfig{
-		Enabled:     cfg.Storage.Enabled,
+	// Production staging adapter: exact ciphertext reservation and transfer
+	// through the deployment-selected backend. The broker blocks a reference
+	// publish until Stage returns a readable object.
+	stager, err := relay.NewStagerWithBackend(db, objectBackend, relay.StagerConfig{
+		Enabled:     storageEnabled,
+		Backend:     cfg.Storage.Backend,
 		NodeID:      cfg.Storage.NodeID,
 		OwnerID:     cfg.Storage.OwnerID,
 		Retention:   cfg.Storage.Retention.D(),
@@ -539,7 +583,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	// A ping-only check would keep a read-only replica or an exhausted pool in
 	// rotation. The write probe is a no-op transaction that proves writability.
 	readiness.Add("database", diagnostics.DatabaseReadiness(db))
-	serverready.AddChecks(readiness, service, presence, storageService)
+	serverready.AddChecks(readiness, service, presence, storageChecks)
 
 	if cfg.Mode == "external" && cfg.External.SessionAuthorityRevision != "" {
 		lineManager.SetSessionPolicy(authService.ManagedBrokerPolicy)
@@ -631,7 +675,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	// payload transfer timeout plus a small grace, without changing the
 	// behavior of any other route.
 	readTimeout, writeTimeout := serverready.HTTPTimeouts(
-		cfg.HTTP.ReadTimeout.D(), cfg.HTTP.WriteTimeout.D(), storageService.Enabled(),
+		cfg.HTTP.ReadTimeout.D(), cfg.HTTP.WriteTimeout.D(), storageEnabled,
 		cfg.Storage.UploadTimeout.D(), cfg.Storage.ReadTimeout.D())
 
 	publicServer := &http.Server{
@@ -665,8 +709,8 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 				publisher = externalService
 			}
 			startAuthorityWorker(runCtx, controlClient, db, routeService, publisher, cfg, logger)
-			if storageService.Enabled() {
-				go relay.RunPayloadStorage(runCtx, storageService, stager, cfg.Storage.CleanupInterval.D(), logger)
+			if storageEnabled {
+				go relay.RunObjectStorage(runCtx, storageWorker(storageService, relayService), stager, cfg.Storage.CleanupInterval.D(), logger)
 			}
 			// Transient query waiters are bounded by their own deadline even
 			// when no result and no disconnect ever arrives.
@@ -971,6 +1015,45 @@ func payloadConfig(cfg config.Config) payload.Config {
 		CleanupBatch:          cfg.Storage.CleanupBatch,
 		UploadTimeout:         cfg.Storage.UploadTimeout.D(),
 		ReadTimeout:           cfg.Storage.ReadTimeout.D(),
+	}
+}
+
+// storageWorker selects the cleanup/reconciliation owner for the configured
+// backend. Only one service is non-nil at startup.
+func storageWorker(payloadService *payload.Service, relayService *relay.Service) relay.StorageWorker {
+	if payloadService != nil {
+		return relay.NewPayloadStorageWorker(payloadService)
+	}
+	return relay.NewObjectBackendWorker(relayService)
+}
+
+// payloadLimits converts validated operator settings into the shared
+// admission bounds used by both object backends.
+func payloadLimits(cfg config.Config) store.PayloadLimits {
+	return store.PayloadLimits{
+		MaxObjectBytes:   cfg.Storage.MaxObjectBytes,
+		MaxHostBytes:     cfg.Storage.MaxHostBytes,
+		MaxNodeBytes:     cfg.Storage.MaxNodeBytes,
+		MaxObjects:       cfg.Storage.MaxObjects,
+		MaxActiveUploads: cfg.Storage.MaxActiveUploads,
+	}
+}
+
+// s3payloadConfig converts the validated s3 section into the provider adapter
+// seam. Credentials stay in memory and are never logged.
+func s3payloadConfig(cfg config.Config) s3payload.Config {
+	return s3payload.Config{
+		Bucket:          cfg.Storage.S3.Bucket,
+		Region:          cfg.Storage.S3.Region,
+		Endpoint:        cfg.Storage.S3.Endpoint,
+		Prefix:          cfg.Storage.S3.Prefix,
+		ForcePathStyle:  cfg.Storage.S3.ForcePathStyle,
+		PresignTTL:      cfg.Storage.S3.PresignTTL.D(),
+		AccessKeyID:     cfg.Storage.S3.AccessKeyID,
+		SecretAccessKey: cfg.Storage.S3.SecretAccessKey,
+		SessionToken:    cfg.Storage.S3.SessionToken,
+		UploadTimeout:   cfg.Storage.UploadTimeout.D(),
+		ReadTimeout:     cfg.Storage.ReadTimeout.D(),
 	}
 }
 

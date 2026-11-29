@@ -173,7 +173,7 @@ def _durable_requests(scenario, request_id):
 
 
 class QueryLaneObserver:
-    """Record the four epoch-5 query-lane hops through the real broker."""
+    """Record the four epoch-6 query-lane hops through the real broker."""
 
     def __init__(self, scenario):
         self.process = subprocess.Popen(
@@ -348,7 +348,7 @@ def test_command_submission_and_heartbeat_stay_on_https(scenario, paired_client,
             wait(lambda: row() is not None, timeout=20)
             admitted = row()
             assert admitted["kind"] == 3, admitted
-            assert admitted["relay_version"] == 5, admitted
+            assert admitted["relay_version"] == 6, admitted
             first_lease = admitted["lease"]
             assert first_lease is not None
             # The fixture normally holds the send turn so the lease must move.

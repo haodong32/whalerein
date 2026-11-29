@@ -458,7 +458,7 @@ func (s *Service) resultLimitFor(request *whalereinv1.HostRequest) int64 {
 }
 
 // RelayEpoch is the only relay contract this build admits.
-const RelayEpoch uint32 = 5
+const RelayEpoch uint32 = 6
 
 func (s *Service) validate(input SubmitInput) (store.Request, error) {
 	req := input.Request
@@ -492,7 +492,7 @@ func (s *Service) validate(input SubmitInput) (store.Request, error) {
 	case whalereinv1.RequestKind_REQUEST_KIND_HANDSHAKE,
 		whalereinv1.RequestKind_REQUEST_KIND_QUERY:
 		// Post-pairing Noise establishment and session queries were retired
-		// from the durable HTTP request route in epoch 5. They must arrive on
+		// from the durable HTTP request route since epoch 5. They must arrive on
 		// the MQTT query lane; this route fails before creating a row or
 		// forwarding anything.
 		return store.Request{}, fmt.Errorf("%w: query and handshake use the MQTT query lane", ErrProtocolVersion)

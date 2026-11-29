@@ -19,16 +19,17 @@ fails a build that removes a field, reuses a tag number, changes a type or
 JSON name, changes oneof membership, or reuses an enum number.
 
 The MQTT relay carries a separate, required `relay_version` whose only
-supported value is **5** (`RELAY_EPOCH_V5`). It is independent of the
+supported value is **6** (`RELAY_EPOCH_V6`). It is independent of the
 application protocol version, which stays 1. `relay_version` appears on
 `HostRequest`, `HostResult`, `EventEnvelope`, `HostReady`,
 `ReceiveAdvertisement`, `RelayObjectReserveRequest`,
 `RelayObjectFinishRequest`, `RequestStateNotice` and the relay
-`application/json` error surface. A peer that does not advertise epoch 5 is
+`application/json` error surface. A peer that does not advertise epoch 6 is
 rejected explicitly with `protocol_version_incompatible`; there is no
 unframed v2 acceptance, no fragment fallback and no mixed-epoch route.
-Epochs 3 and 4 are retired: their numbers are reserved, they are never
-accepted and no compatibility value or fallback exists for either.
+Epochs 3, 4 and 5 are retired: their values stay named for historical rows,
+they are never accepted and no compatibility value or fallback exists for any
+of them.
 
 This revision is the single revised conversation and transport contract inside
 version 1. It intentionally replaces the earlier text-only live frame, flattened
@@ -50,7 +51,9 @@ The immutable protobuf baseline records this hard cut through the repository
 compatibility path (`--update-baseline --rationale`) because fields and message
 shapes are replaced, not added. The same cut removes `TransportFrame`, the
 `WRMQTT2` prefix, fragment geometry and every receipt/acknowledgement topic and
-replaces them with one inline-or-reference relay epoch. Epoch 5 hard-cuts epoch
+replaces them with one inline-or-reference relay epoch. Epoch 6 keeps the epoch-5
+MQTT 5 query lane and replaces its single HTTP-only object directory with one
+deployment-selected backend (`access-http` or `s3`). Epoch 5 hard-cut epoch
 4 and keeps the inline-or-reference control relay. It moves post-pairing Noise
 establishment and session queries onto the MQTT 5 request/reply query lane,
 routes previews directly from the Host as QoS 0, retires the Host `.../live`
@@ -388,7 +391,7 @@ Broker connection:
 
 Noise payloads are `ChannelHello` / `ChannelReady`; they carry the negotiated
 application protocol version, capabilities and the endpoint's
-`ReceiveAdvertisement` (including its own `relay_version`, which must be 5).
+`ReceiveAdvertisement` (including its own `relay_version`, which must be 6).
 `ChannelHello.receive` is the Device receive budget the Host uses for preview
 splitting; `ChannelReady.receive` is the Host budget the Device uses. A
 version or relay-epoch mismatch rejects the handshake with
@@ -479,7 +482,7 @@ accepted on this epoch.
 
 `POST /v1/hosts/{host_id}/requests` accepts a `HostRequest` from an authorized
 device for the durable command lane. Every request validates the application
-`protocol_version` (1) and `relay_version` (5). A non-matching relay epoch is
+`protocol_version` (1) and `relay_version` (6). A non-matching relay epoch is
 rejected with `protocol_version_incompatible` before admission; Access never
 accepts a v2 frame in place of a `HostRequest`. The retired post-pairing HTTPS
 handshake and session-query path is not an alternative ingress: `HANDSHAKE` and
@@ -515,7 +518,7 @@ admitted query has no durable row to read. When the complete result body
 was stored rather than inlined, `RequestState.result_reference` locates it.
 
 `HostResult` from the host conditionally updates the same command row. It
-carries the same required `relay_version=5`. Allowed transitions:
+carries the same required `relay_version=6`. Allowed transitions:
 
 ```text
 received      -> host_offline, rejected, host_accepted, succeeded, failed, unknown
@@ -558,7 +561,7 @@ terminal payload over the new channel.
 ### Access receive advertisement
 
 `HostReady` (Host to Access) carries the Host receive budget for the
-Access-to-Host `request` hop. After Access registers a valid epoch-5
+Access-to-Host `request` hop. After Access registers a valid epoch-6
 `HostReady`, it publishes one `HostRequest{kind=REQUEST_KIND_ACCESS_READY}` on
 `.../request` whose inline `body` is Access's own `ReceiveAdvertisement`. The
 Host records it as the Access receive budget for the Host-to-Access
@@ -688,7 +691,7 @@ independently, including packets already in flight and the subsecond rounding
 window. A shorter Broker expiry never extends the application deadline.
 
 `HostRequest.transport.enrollment_generation` records the managed enrollment
-generation captured at submission. The epoch-5 top-level `HostRequest` fields
+generation captured at submission. The epoch-6 top-level `HostRequest` fields
 `connection_ref = 17`, `grant_generation = 18` and `enrollment_generation = 19`
 carry the admitted query scope to the Host. They are Access-filled; a Device
 cannot set them because a Device never publishes on the Access-to-Host lane.
@@ -864,15 +867,16 @@ the sealed ciphertext.
 
 | Route | Request | Success | Purpose |
 |---|---|---|---|
-| `POST /v1/relay/objects` | `RelayObjectReserveRequest` | `RelayObjectReservation` | Reserve exact bytes, scope and expiry; return object id, owner and upload path |
-| `PUT /v1/relay/objects/{object_id}` | raw ciphertext, exact `Content-Length` | `204` | Upload exactly the reserved length |
-| `POST /v1/relay/objects/{object_id}/finish` | `RelayObjectFinishRequest` | `RelayObject` | Publish the object only after complete validated upload |
-| `GET /v1/relay/objects/{object_id}` | no body | raw ciphertext stream | Fetch the complete object |
+| `POST /v1/relay/objects` | `RelayObjectReserveRequest` | `RelayObjectReservation` | Reserve exact bytes, scope and expiry; return the mode-specific upload instruction |
+| `PUT /v1/relay/objects/{object_id}` | raw ciphertext, exact `Content-Length` | `204` | `access-http` only: upload exactly the reserved length |
+| `POST /v1/relay/objects/{object_id}/finish` | `RelayObjectFinishRequest` | `RelayObject` | Publish the object only after complete validated upload; in `s3` mode Access completes the provider manifest |
+| `GET /v1/relay/objects/{object_id}` | no body | ciphertext stream (`access-http`) or `RelayObjectDownloadPlan` (`s3`) | Fetch the complete object |
 | `DELETE /v1/relay/objects/{object_id}` | no body | `RelayObjectDeleteResult` | Bounded cancel and release |
 
 Every request carries the relay epoch. `POST`/`finish` carry it in the JSON
-body; `PUT`/`GET`/`DELETE` require `WhaleRein-Relay-Epoch: 5`. A missing or
-different value is `protocol_version_incompatible`.
+body; `PUT`/`GET`/`DELETE` require `WhaleRein-Relay-Epoch: 6`. A missing or
+different value is `protocol_version_incompatible`; epoch-5 and older requests
+are rejected before any dispatch.
 
 Authentication is one of:
 
@@ -903,6 +907,39 @@ The checked purposes are `REQUEST` (complete query/command body), `RESULT`
 `ATTACHMENT_PART` (one bounded attachment part) and `HISTORY_PAGE` (one
 complete history page). A fetch for a different purpose is denied.
 
+### Deployment backend
+
+The Access deployment selects exactly one backend at startup:
+`access-http` or `s3`. The choice is not carried on the wire and cannot be
+selected per request. A reservation is bound to the selected backend and keeps
+that binding across retry and restart. A transfer failure never retries through
+the other backend.
+
+- **`access-http`.** `RelayObjectReservation.upload_path` is set and
+  `upload_parts` is empty. The caller PUTs the whole ciphertext to the owning
+  Access node and finishes with `completed_parts` empty. `GET` returns the
+  ciphertext stream in that one authorized request; there is no separate grant
+  or redirect hop.
+- **`s3`.** `upload_path` is empty. `RelayObjectReservation.upload_parts`
+  carries one signed URL per declared part with the headers that must be sent
+  verbatim, including `Content-MD5`, and `upload_id` names the provider attempt.
+  `part_intents` in the reserve request must be ordered `1..N`, sum exactly to
+  `ciphertext_bytes`, and each declared `md5` is the 16-byte part digest. The
+  caller uploads parts directly to the provider with no WhaleRein credential,
+  collects each `ETag`, and calls `finish` with ascending `completed_parts`.
+  Access alone validates the frozen manifest and calls Complete; the caller
+  cannot complete, abort or sign another object. `GET` returns a proto3 JSON
+  `RelayObjectDownloadPlan` with `Content-Type: application/json`; the caller
+  reads the signed URL directly and verifies the whole ciphertext. Access body
+  streams and Nginx are bypassed for ordinary S3 transfers.
+
+A non-empty `part_intents` in an `access-http` deployment, `completed_parts` in
+`access-http`, or a `PUT`/plan shape that does not match the configured
+deployment fails with `409 conflict` and `reason=backend_mismatch`. A part
+manifest that does not match the frozen declaration fails with
+`reason=contract_mismatch`. Both are transport errors; business callers see a
+typed failure and never a backend selector.
+
 The reservation binds the object to `host_id`, `device_id`, `session_id`,
 `channel_id`, `purpose`, `part_id`, `ciphertext_bytes`, `sha256`, the fixed
 `expires_at_unix_ms`, `owner_node_id`, the original `grant_generation` and
@@ -911,8 +948,9 @@ reservation additionally carries `request_id = 13`, `enrollment_generation =
 14` and `connection_ref = 15`; these bind a referenced query result to the
 original admitted waiter and Broker connection. They are empty for durable
 command objects and attachment parts. `sha256` and `ciphertext_bytes` describe
-the ciphertext, never plaintext. `finish` requires
-the uploaded bytes to equal the reserved length and digest. On every ciphertext
+the ciphertext, never plaintext. `finish` requires the uploaded bytes (or the
+provider manifest) to equal the reserved length and digest; in `s3` mode Access
+re-HEADs the completed object and requires its exact length. On every ciphertext
 release Access rechecks the active grant, both stored revisions and the exact
 scope. A re-grant or revocation leaves an old reference fenced; an independently
 authorized new read can create a new object. No release decision is cached.
@@ -930,16 +968,23 @@ Terminal relay errors use existing codes only:
 | Foreign scope, revoked grant or revision mismatch | `403` | `forbidden` |
 | Object absent for this authorized scope | `404` | `not_found` |
 | Wrong owner path, incomplete upload or digest mismatch | `409` | `conflict` / `payload_digest_mismatch` |
+| Backend-specific instruction used in the other deployment | `409` | `conflict` (`reason=backend_mismatch`) |
+| Part manifest does not match the frozen declaration | `409` | `conflict` (`reason=contract_mismatch`) |
 | Fixed expiry reached | `410` | `expired` |
 | Object above the per-body or part bound | `413` | `payload_too_large` |
 | Node, Host or active-upload quota refused this attempt | `429` | `rate_limited` (`reason=quota_exceeded`) |
 | Filesystem headroom reserve refused | `503` | `unavailable` (`reason=storage_pressure`) |
+| Selected storage backend unavailable | `503` | `unavailable` (`reason=provider_unavailable`) |
+| Provider completion outcome is pending verification | `503` | `unavailable` (`reason=verification_pending`) |
 
 `PUT` requires `Content-Length`; a missing, shorter or longer body is rejected
-without reading past the reserved bound. `GET` returns the exact ciphertext
-with `Content-Length`, `Digest: sha-256=...` and
+without reading past the reserved bound. In `access-http`, `GET` returns the
+exact ciphertext with `Content-Length`, `Digest: sha-256=...` and
 `WhaleRein-Object-Expires-At-Unix-Ms`; a partial or truncated stream is never a
-complete object. `DELETE` is bounded and idempotent for the same authorized
+complete object. In `s3`, `GET` returns the download plan with the same expiry
+header; the plan's URL lifetime is capped by the object deadline, and an issued
+URL may remain usable for encrypted bytes until it expires. Receivers still
+reject revoked or late results after verifying the seal. `DELETE` is bounded and idempotent for the same authorized
 scope. Body budgets stay aligned with `TransportBudget`:
 
 ```text
@@ -1325,7 +1370,7 @@ exactly once. Any mismatch or late resolve returns `approval_expired`,
 
 ## Logical MQTT transport
 
-One coordinated relay epoch (`relay_version=5`) replaces the retired epoch-4 relay and transport v2. On the
+One coordinated relay epoch (`relay_version=6`) replaces the retired epoch-4 relay and transport v2. On the
 control class a complete application message travels in exactly one MQTT
 PUBLISH. Each hop picks the representation for its own outgoing packet:
 
@@ -1515,7 +1560,7 @@ artifact.
 
 `ReceiveAdvertisement` is the only exchange of receive limits. It carries a
 named `profile`, the validated `budget`, an authenticated
-`connection_generation` and the required `relay_version=5`. A generation is
+`connection_generation` and the required `relay_version=6`. A generation is
 scoped to the leg that carries the advertisement; generations from different
 legs are never compared. A delayed or replayed advertisement cannot update a
 newer connection, and a peer cannot raise another peer's limit.
@@ -1595,15 +1640,15 @@ has been verified.
 
 ## Relay cutover
 
-The cutover is one coordinated hard cut to epoch 5:
+The cutover is one coordinated hard cut to epoch 6:
 
-- **One required epoch.** `relay_version=5` is the only accepted MQTT relay.
+- **One required epoch.** `relay_version=6` is the only accepted MQTT relay.
   Epochs 3 and 4 are retired, their enum numbers and names are reserved, and
   they are rejected with `protocol_version_incompatible`. There is no v2
   acceptance, no unframed fallback, no `WRMQTT2` prefix, no dual epoch and no
   compatibility bridge. `TransportFrame`, fragment fields, transfer receipts
   and every acknowledgement topic are removed from the contract.
-- **One delivery contract.** Epoch 5 keeps the QoS 1 control topics, adds the
+- **One delivery contract.** Epoch 6 keeps the QoS 1 control topics, adds the
   `query`/`reply` request-reply pair for post-pairing Noise and session queries,
   and moves previews to direct QoS 0 Host-to-Device publication. The Host
   `.../live` relay topic is retired. A preview is never published on the
@@ -1612,7 +1657,7 @@ The cutover is one coordinated hard cut to epoch 5:
   frame. There is no old-contract reader, no feature flag and no dual publish
   path.
 - **Readiness gate.** Access marks a Host ready only after a valid
-  `HostReady` with `relay_version=5` and a valid advertisement. Access rejects
+  `HostReady` with `relay_version=6` and a valid advertisement. Access rejects
   a Device or Host advertisement with any other epoch, including epochs 3 and
   4. Admission of a `HostRequest`, `HostResult`, `EventEnvelope`,
   `RequestStateNotice`, query-lane message or relay object request requires the

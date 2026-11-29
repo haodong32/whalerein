@@ -1,4 +1,4 @@
-// Observe the epoch-5 MQTT query lane on the real broker.
+// Observe the epoch-6 MQTT query lane on the real broker.
 //
 // The observer authenticates as the shared Access test account and records the
 // four hops of the request/reply lane:

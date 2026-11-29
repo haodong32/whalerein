@@ -255,12 +255,12 @@ artifact and validated before any connection use: the complete MQTT packet
 budget, logical envelope, aggregate reservations, timeout ordering and the
 minimum control message must all fit. Invalid relations fail `Core::open`.
 Changes take effect on restart. The relay uses one coordinated epoch
-(`relay_version = 5`): every received `EventEnvelope`, direct live preview,
+(`relay_version = 6`): every received `EventEnvelope`, direct live preview,
 query reply and `RequestStateNotice` must advertise it, and a peer with any
 other epoch is rejected with `protocol_version_incompatible`. Core subscribes to
 its control event and notice topics at QoS 1 and to its own Device live topic
 `.../d/{device_id}/live` at QoS 0. A live preview must carry inline ciphertext
-at epoch 5; a reference, missing nonce or foreign epoch is rejected. Live
+at epoch 6; a reference, missing nonce or foreign epoch is rejected. Live
 frames feed the same observation pipeline and sequence/duplicate path as control
 events, with no acknowledgement, retransmission or control blocking: a gap or
 loss marks only the preview incomplete, and the committed message or an

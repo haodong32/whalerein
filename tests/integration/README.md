@@ -122,15 +122,15 @@ production TLS, external model quality and other DSH versions remain release wor
 
 ## Inline/reference relay
 
-The `transport` leaf includes the epoch-5 relay, query-lane and live-class
+The `transport` leaf includes the epoch-6 relay, query-lane and live-class
 evidence. `test_relay_transport.py` runs the real Host
 `RelayTransport`/`MqttAccess` against the real broker and asserts the encoded
 PUBLISH boundary, one complete packet per message, a reference only after its
 object is readable, asymmetric hop budgets, retired-epoch rejection (epochs
-0/2/3/4), the QoS 0 Device live topic without a preview on the control event
+0/2/3/4/5), the QoS 0 Device live topic without a preview on the control event
 topic, and the absence of fragment, receipt or device-ACK traffic.
 `test_relay_cutover.py` proves Access rejects retired epochs with
-`protocol_version_incompatible`, admits only epoch 5 on the durable command
+`protocol_version_incompatible`, admits only epoch 6 on the durable command
 route, rejects HTTP QUERY/HANDSHAKE with no durable row, and rejects mixed
 representations with no fallback. `test_relay_authorization.py` adds the
 Broker-level reserved-property rule (a Device-supplied `whalerein-connection`

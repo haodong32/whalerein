@@ -10,12 +10,14 @@ option go_package = "github.com/whalerein/whalerein/proto/v1/bindings/go;whalere
 // binary protobuf encoding. There is no second OpenAPI or JSON Schema.
 //
 // The application protocol version stays 1. The MQTT relay uses one
-// coordinated epoch, RELAY_EPOCH_V5 (5): control messages travel inline in one
+// coordinated epoch, RELAY_EPOCH_V6 (6): control messages travel inline in one
 // MQTT PUBLISH when the full encoded packet fits, or as a packet-sized
 // PayloadReference to complete HTTPS ciphertext. Queries and post-pairing Noise
 // use the MQTT 5 request/reply lane with Broker-stamped connection identity and
 // deadline-derived Message Expiry Interval, while previews travel fire-and-
-// forget from the Host on dedicated QoS 0 device topics. There is no fragment,
+// forget from the Host on dedicated QoS 0 device topics. Epoch 6 adds one
+// deployment-fixed object backend: a deployment serves references through its
+// own Access HTTP streams or through direct S3 multipart. There is no fragment,
 // reassembly or application receipt protocol and no legacy relay fallback.
 
 // ---------------------------------------------------------------------------
@@ -175,7 +177,7 @@ enum QuestionAvailability {
 
 // One coordinated relay contract. This value is carried as `relay_version` on
 // every relay envelope and advertisement and is independent of application
-// protocol version 1. A peer that does not advertise RELAY_EPOCH_V5 is
+// protocol version 1. A peer that does not advertise RELAY_EPOCH_V6 is
 // rejected with protocol_version_incompatible; there is no unframed or
 // fragment-based fallback.
 //
@@ -184,16 +186,24 @@ enum QuestionAvailability {
 // Broker-stamped connection identity and Message Expiry Interval. Device
 // previews travel directly from the Host as QoS 0; Access no longer republishes
 // them. The command lane keeps its durable HTTPS admission, heartbeat and
-// result read. Epoch 4 and earlier are reserved and never accepted; there is no
-// dual epoch and no fallback.
+// result read. Epoch 6 keeps that transport and replaces the single HTTP-only
+// object directory with one deployment-selected backend (`access-http` or
+// `s3`). Epoch 5 and earlier are retired and never accepted; there is no dual
+// epoch, per-transfer backend selector and no fallback.
 enum RelayEpoch {
   RELAY_EPOCH_UNSPECIFIED = 0;
   reserved 3, 4;
   reserved "RELAY_EPOCH_V3", "RELAY_EPOCH_V4";
-  // MQTT 5 request/reply query lane, Broker-stamped connection identity,
-  // deadline-derived Message Expiry Interval, direct device previews and
-  // inline-or-reference history transfer over MQTT QoS 1 and HTTPS objects.
+  // Retired. Epoch 5 stays named so historical rows and bindings remain
+  // readable, but no epoch-6 peer accepts an epoch-5 envelope or object
+  // request.
   RELAY_EPOCH_V5 = 5;
+  // Current coordinated contract. The deployment selects one object backend at
+  // startup. `access-http` authorizes and streams ciphertext in the owning
+  // Access node's object-read request. `s3` returns a short-lived direct
+  // download plan and accepts direct signed multipart part uploads, while
+  // Access alone validates the manifest and completes or aborts the upload.
+  RELAY_EPOCH_V6 = 6;
 }
 
 // Shared packaged transport profile vocabulary. The executable defaults and
@@ -242,7 +252,7 @@ message ReceiveAdvertisement {
   TransportProfile profile = 1;
   TransportBudget budget = 2;
   uint64 connection_generation = 3;
-  // Required relay epoch; must equal RELAY_EPOCH_V5 (5).
+  // Required relay epoch; must equal RELAY_EPOCH_V6 (6).
   uint32 relay_version = 4;
 }
 
@@ -300,16 +310,67 @@ message RelayObjectReserveRequest {
   string request_id = 13;
   uint64 enrollment_generation = 14;
   string connection_ref = 15;
+  // Direct part intents for an `s3` deployment, in strictly increasing
+  // part-number order starting at one. Their part lengths must sum exactly to
+  // `ciphertext_bytes`. Empty for `access-http`; non-empty parts in HTTP mode
+  // or a manifest mismatch fail with `contract_mismatch`. The manifest is not
+  // part of the Host signature: Access binds it to the signed whole-object
+  // length and digest, and each part is separately pinned by the provider's
+  // signed length and Content-MD5.
+  repeated RelayObjectPartIntent part_intents = 16;
+}
+
+// One direct-upload part declaration. `part_bytes` is the exact ciphertext
+// length of the part and `md5` is its 16-byte Content-MD5. The checksum binds
+// the bytes the provider accepts to the manifest Access completes.
+message RelayObjectPartIntent {
+  uint32 part_number = 1;
+  uint64 part_bytes = 2;
+  bytes md5 = 3;
+}
+
+message RelayObjectPartGrant {
+  uint32 part_number = 1;
+  uint64 part_bytes = 2;
+  bytes md5 = 3;
+  // Short-lived provider URL. It carries only ciphertext; no WhaleRein
+  // credential is ever sent to the provider.
+  string url = 4;
+  // Headers that must accompany the request verbatim, including Content-MD5.
+  repeated RelayObjectHeader headers = 5;
+  int64 expires_at_unix_ms = 6;
+}
+
+message RelayObjectHeader {
+  string name = 1;
+  string value = 2;
 }
 
 message RelayObjectReservation {
   string object_id = 1;
   string owner_node_id = 2;
-  // Node-scoped upload path under the configured Access origin.
+  // Node-scoped upload path under the configured Access origin. Empty for an
+  // `s3` deployment, which uploads directly to signed part URLs.
   string upload_path = 3;
   uint64 max_bytes = 4;
   int64 expires_at_unix_ms = 5;
   uint32 upload_timeout_ms = 6;
+  // Direct part grants for an `s3` deployment; empty for `access-http`.
+  repeated RelayObjectPartGrant upload_parts = 7;
+  // Opaque provider upload identity for reconciliation. Empty for
+  // `access-http`.
+  string upload_id = 8;
+  // Earliest part-grant expiry, so the caller can bound its upload loop.
+  int64 part_expires_at_unix_ms = 9;
+}
+
+message RelayObjectPartResult {
+  uint32 part_number = 1;
+  // Provider ETag returned by the direct part upload. Access validates it
+  // against the frozen manifest and never accepts a part the caller did not
+  // declare.
+  string etag = 2;
+  uint64 part_bytes = 3;
 }
 
 message RelayObjectFinishRequest {
@@ -318,6 +379,26 @@ message RelayObjectFinishRequest {
   bytes sha256 = 3;
   int64 signed_at_unix_ms = 4;
   bytes signature = 5;
+  // Completed direct parts in ascending part-number order for an `s3`
+  // deployment. Empty for `access-http`, which validates the staged file.
+  repeated RelayObjectPartResult completed_parts = 6;
+}
+
+// Short-lived direct download plan returned by the owning Access node's
+// single authorized object-read request in an `s3` deployment. The response
+// Content-Type is `application/json` (proto3 JSON); `access-http` returns
+// `application/octet-stream` ciphertext instead. The transport sends the
+// listed headers verbatim to the provider and never forwards its bearer
+// credential there.
+message RelayObjectDownloadPlan {
+  string url = 1;
+  repeated RelayObjectHeader headers = 2;
+  int64 expires_at_unix_ms = 3;
+  uint64 ciphertext_bytes = 4;
+  bytes sha256 = 5;
+  // A stable opaque destination tag, so a caller can detect a plan issued by
+  // a different deployment than the reference's owner.
+  string owner_node_id = 6;
 }
 
 // Metadata returned after finish or by a HEAD-style lookup. The ciphertext
@@ -390,7 +471,7 @@ message HostRequest {
   reserved "client_transport_version", "relay_transport_version";
   // Device result bound and grant generation bound by Access at admission.
   RequestTransportMetadata transport = 14;
-  // Required relay epoch; must equal RELAY_EPOCH_V5 (5). Access rejects a
+  // Required relay epoch; must equal RELAY_EPOCH_V6 (6). Access rejects a
   // Device request and Host rejects an Access-forwarded request otherwise with
   // protocol_version_incompatible.
   uint32 relay_version = 15;
@@ -439,7 +520,7 @@ message HostResult {
   int64 completed_at_unix_ms = 11;
   uint32 protocol_version = 12;
   string channel_id = 13;
-  // Required relay epoch; must equal RELAY_EPOCH_V5 (5).
+  // Required relay epoch; must equal RELAY_EPOCH_V6 (6).
   uint32 relay_version = 14;
   // Exactly one of `result_body` and `result_reference` is set when a result
   // body exists. HostReady, pairing results and internal control results are
@@ -500,7 +581,7 @@ message RequestStateNotice {
   string command_id = 5;
   int64 updated_at_unix_ms = 6;
   PayloadReference result_reference = 7;
-  // Required relay epoch; must equal RELAY_EPOCH_V5 (5).
+  // Required relay epoch; must equal RELAY_EPOCH_V6 (6).
   uint32 relay_version = 8;
 }
 
@@ -647,7 +728,7 @@ message HostReady {
   reserved "transport_version";
   // Host receive limits for the authenticated broker connection generation.
   ReceiveAdvertisement receive = 5;
-  // Required relay epoch; must equal RELAY_EPOCH_V5 (5). Access refuses to
+  // Required relay epoch; must equal RELAY_EPOCH_V6 (6). Access refuses to
   // mark an older or unknown epoch Host ready.
   uint32 relay_version = 6;
   // Host route proof. Access forwards this tuple to Central after verifying it
@@ -1124,7 +1205,7 @@ message EventEnvelope {
   bytes ciphertext = 5;
   int64 created_at_unix_ms = 6;
   string trace_id = 7;
-  // Required relay epoch; must equal RELAY_EPOCH_V5 (5).
+  // Required relay epoch; must equal RELAY_EPOCH_V6 (6).
   uint32 relay_version = 8;
   // Complete ciphertext locator. Exactly one of `ciphertext` and
   // `payload_reference` is set; the reference resolves to the same ciphertext

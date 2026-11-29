@@ -349,8 +349,8 @@ impl From<AccessError> for CoreError {
         // Access already decided that the grant/session/enrollment ended, so a
         // retry cannot recover it. Keep the generic code path only for
         // responses that do not carry a reason.
-        if !error.reason.is_empty() {
-            return Self::AuthorityClosed(error.reason);
+        if let Some(reason) = error.terminal_authority_reason() {
+            return Self::AuthorityClosed(reason.to_owned());
         }
         if let Some(code) = error.code {
             return Self::Api {

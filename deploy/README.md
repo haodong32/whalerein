@@ -26,6 +26,7 @@ Mosquitto 2.1.4 + WhaleRein plugin ── DSH host (whalerein-dsh plugin + DSH)
 
 ```text
 deploy/
+├─ .env.example                     # Tracked example Compose environment (no secrets)
 ├─ compose/stack.yaml               # Mosquitto + Access
 ├─ compose/access.yaml              # Access config mounted into the stack
 ├─ mosquitto/mosquitto.conf         # Broker and plugin options
@@ -37,9 +38,11 @@ deploy/
 ```
 
 The Compose stack mounts `whalerein-access-data` at
-`/var/lib/whalerein/data` for SQLite and `whalerein-access-payloads` at
-`/var/lib/whalerein/payloads` for temporary ciphertext. Both are node-local and
-are never synchronized to an account service.
+`/var/lib/whalerein/data` for SQLite in both object-transport modes. The
+optional `whalerein-access-payloads` volume at `/var/lib/whalerein/payloads` is
+used only by the `access-http` backend. An `s3` deployment does not use a local
+payload volume and may remove that mount and volume declaration. All mounts are
+node-local and are never synchronized to an account service.
 
 ## One-command stack
 
@@ -55,6 +58,7 @@ every 5 s; a lost control path therefore fails closed instead of serving stale
 authority.
 
 ```bash
+cp deploy/.env.example deploy/.env   # edit the placeholders first; .env is untracked
 docker compose -f deploy/compose/stack.yaml up -d --build
 docker compose -f deploy/compose/stack.yaml ps
 curl -sS http://127.0.0.1:8080/readyz
@@ -81,8 +85,9 @@ docker compose -f deploy/compose/stack.yaml down
 ```
 
 `down` keeps the named data and payload volumes. The payload volume is
-disposable; the data volume is the only local durable authority. Remove either
-volume explicitly only when decommissioning the node.
+disposable and exists only for `access-http`; the data volume is the only local
+durable authority in both modes. Remove either volume explicitly only when
+decommissioning the node.
 
 ## Local SQLite
 
@@ -137,9 +142,16 @@ The image is built from `deploy/docker/access.Dockerfile`. Its config is
 | `WHALEREIN_INTERNAL_TOKEN` | Fixed header shared with the broker plugin |
 | `WHALEREIN_TRANSPORT_PROFILE` | Packaged transport profile (`default`, `compact` or `roomy`); must match the Host and clients |
 | `WHALEREIN_MQTT_MAX_PACKET_SIZE` | Rendered Mosquitto PUBLISH ceiling (default 1 MiB) |
+| `WHALEREIN_STORAGE_BACKEND` | Required object transport for this deployment: `access-http` (default) or `s3`, fixed until drained |
+| `WHALEREIN_S3_BUCKET` / `WHALEREIN_S3_REGION` | S3 bucket and region; required only for `s3` |
+| `WHALEREIN_S3_ENDPOINT` | Optional S3-compatible endpoint; empty selects the provider default |
+| `WHALEREIN_S3_ACCESS_KEY_ID` / `WHALEREIN_S3_SECRET_ACCESS_KEY` | S3 credentials; required only for `s3` and never logged |
+| `WHALEREIN_S3_SESSION_TOKEN` | Optional temporary-credential session token |
 
-Development defaults are in `deploy/compose/stack.yaml`. Replace them before
-sharing the stack.
+The tracked [`deploy/.env.example`](.env.example) lists these inputs without
+secrets. Copy it to an untracked `deploy/.env` and edit the placeholders before
+sharing the stack. Development defaults remain in
+`deploy/compose/stack.yaml`.
 
 ## Smoke tests
 
@@ -151,11 +163,14 @@ pg_isready -h 127.0.0.1 -p 55432
 
 `/healthz` reports process liveness. `/readyz` additionally requires the SQLite
 (including a write probe), an established subscribed MQTT session, a reconciled
-broker presence snapshot, a confirmed policy reconciliation, and — when
-`storage.enabled` is true — a writable payload directory with at least
-`storage.free_space_reserve_bytes` free. It does not prove the relay epoch of a
-connected Host or client, ingress TLS, or broker ACL correctness; those need the
-epoch and policy checks in [the cutover procedure](#coordinated-relay-cutover-epoch-5).
+broker presence snapshot, a confirmed policy reconciliation, and — in
+`access-http` mode when `storage.enabled` is true — a writable payload directory
+with at least `storage.free_space_reserve_bytes` free. The `s3` backend has no
+payload-directory check. `/readyz` does not prove the relay epoch of a
+connected Host or client, provider credentials or reachability, ingress TLS, or
+broker ACL correctness; those need the epoch and policy checks in
+[the cutover procedure](#coordinated-relay-cutover-epoch-6) and the provider
+gate below.
 
 ## Transport operations
 
@@ -232,16 +247,28 @@ The limits are independent and must stay aligned:
    Access refuses a stored result that cannot be returned without changing its
    durable outcome.
 
-### Temporary ciphertext directory
+### Object transport backends
 
-Oversized relay payloads and attachment parts use the Access node's payload
-volume. The Compose config enables it with development values that match the
-packaged default profile:
+One deployment uses exactly one object backend for every relayed payload and
+attachment part: `access-http` or `s3`. `storage.backend` is required, is
+recorded in SQLite at startup, and is not a per-request selector. There is no
+runtime fallback, mixed-mode object, or automatic retry through the other
+backend. SQLite remains authoritative for authorization, reservation, quota,
+publication, completion, abort and cleanup in both modes.
+
+| Mode | Transfer | Local payload volume |
+|---|---|---|
+| `access-http` | Access accepts one authorized `PUT`, streams ciphertext in one authorized `GET`, and owns `POST .../finish` and `DELETE`. | Required when `storage.enabled` is true. |
+| `s3` | Access returns signed per-part upload URLs, validates the ordered part manifest, owns Complete/Abort, and returns a short-lived `RelayObjectDownloadPlan` JSON from the same object `GET`; the caller then reads the signed URL directly. | Not used and not required. |
+
+In `access-http` mode the Compose config enables the payload directory with
+development values that match the packaged default profile:
 
 | Key | Compose development value | Meaning |
 |---|---|---|
-| `storage.enabled` | `true` | Admission is refused when the directory is unavailable. |
-| `storage.root_dir` | `/var/lib/whalerein/payloads` | Dedicated quota directory; Access creates `objects/` and `tmp/`. |
+| `storage.backend` | `access-http` | One fixed transport for the deployment. |
+| `storage.enabled` | `true` | Admission is refused when the directory is unavailable. Ignored for `s3`. |
+| `storage.root_dir` | `/var/lib/whalerein/payloads` | Dedicated quota directory; Access creates `objects/` and `tmp/`. Not required for `s3`. |
 | `storage.node_id` / `owner_id` | `access-1` / `access-1` | Stable node identity and opaque reference owner. Keep `node_id` unique per node. |
 | `storage.max_object_bytes` | 16777216 (16 MiB) | One ciphertext object; keep it at or below the profile envelope (16 MiB). |
 | `storage.max_host_bytes` | 268435456 (256 MiB) | Charged bytes for one Host. |
@@ -255,14 +282,37 @@ packaged default profile:
 
 The profile envelope remains the upload bound; keep `max_object_bytes` at or
 below it. Access does not currently cross-check that relation at startup. If
-storage is disabled, `/readyz` has no storage check and any message that needs a
-reference fails at admission; keep it enabled whenever the profile envelope can
-exceed the packet budget. These are development values, not a capacity plan. Size `max_node_bytes` plus
-`free_space_reserve_bytes` inside the provisioned volume, and keep the directory
-on one dedicated filesystem. Do not place the payload directory on a bind mount
-that the unprivileged Access user cannot write; the Compose image creates the
-path with matching ownership for a new named volume. A pre-existing volume or
-bind mount must be chowned to the Access container user before startup.
+storage is disabled in `access-http` mode, `/readyz` has no storage check and
+any message that needs a reference fails at admission; keep it enabled whenever
+the profile envelope can exceed the packet budget. These are development values,
+not a capacity plan. Size `max_node_bytes` plus `free_space_reserve_bytes`
+inside the provisioned volume, and keep the directory on one dedicated
+filesystem. Do not place the payload directory on a bind mount that the
+unprivileged Access user cannot write; the Compose image creates the path with
+matching ownership for a new named volume. A pre-existing volume or bind mount
+must be chowned to the Access container user before startup.
+
+In `s3` mode the provider settings replace the payload directory:
+
+| Key | Compose development value | Meaning |
+|---|---|---|
+| `storage.s3.bucket` / `region` | env placeholders | Required bucket and region. |
+| `storage.s3.endpoint` | empty | Provider default; set an absolute URL for an S3-compatible provider. |
+| `storage.s3.force_path_style` | `false` | Enable when the provider requires path-style addressing. |
+| `storage.s3.prefix` | `whalerein-relay` | Printable object-key prefix; no leading `/` and no `..`. |
+| `storage.s3.presign_ttl` | `10m` | Signed part/read URL lifetime; positive and at most 7 days. |
+| `storage.s3.access_key_id` / `secret_access_key` | env placeholders | Required provider credentials; never logged. |
+| `storage.s3.session_token` | env placeholder | Optional temporary-credential token. |
+
+Access validates the bucket, region, credentials and prefix before any listener
+opens and never touches `storage.root_dir` in `s3` mode. An `s3` deployment
+does not need the Compose `access-payloads` volume; remove that mount and the
+named-volume declaration, and leave `storage.enabled` alone because it is
+ignored. Real COS/provider interoperability, bucket policy, CORS, credential
+scope and clock skew are **operator gates**: local fake-provider tests do not
+verify a real provider. Run the provider acceptance described by the change
+before serving production traffic, and keep the provider credentials out of
+tracked files and logs.
 
 The five routes are:
 
@@ -274,12 +324,26 @@ GET    /v1/relay/objects/{object_id}
 DELETE /v1/relay/objects/{object_id}
 ```
 
-Every request carries relay epoch 5; `PUT`, `GET` and `DELETE` use the
-`WhaleRein-Relay-Epoch: 4` header. Host authority uses the existing Ed25519 Host
-key; a Device uses its bearer token and bound grant/session/channel/purpose
-scope. A reference is published only after the exact ciphertext is readable. A
-wrong-node request returns `409 conflict` with `reason=wrong_owner_path` and the
-authoritative `WhaleRein-Owner-Node` header.
+Every request carries relay epoch 6; `PUT`, `GET` and `DELETE` use the
+`WhaleRein-Relay-Epoch: 6` header. Epoch-5 requests are rejected before
+dispatch. Host authority uses the existing Ed25519 Host key; a Device uses its
+bearer token and bound grant/session/channel/purpose scope. On `access-http`,
+`GET` streams `application/octet-stream` with `Content-Length` and `Digest` in
+one authorized request. On `s3`, the same `GET` returns `application/json`
+`RelayObjectDownloadPlan` (`url`, `headers`, `expires_at_unix_ms`,
+`ciphertext_bytes`, `sha256`, `owner_node_id`); the caller reads the signed URL
+directly. The wrong response shape for the deployment, an expired plan or a
+part-manifest mismatch is a typed transport error with no cross-backend retry.
+Access owns Complete/Abort against the provider. A reference or download plan is
+published only after the exact ciphertext is readable. A wrong-node request
+returns `409 conflict` with `reason=wrong_owner_path` and the authoritative
+`WhaleRein-Owner-Node` header.
+
+Revocation fences new authorization and future plan issuance, but an S3 URL
+already issued before revocation can remain usable until its `presign_ttl`
+expires. It can read ciphertext only; it grants no plaintext, key, grant or
+business result. Supported receivers discard a late result whose authorization
+was revoked, and neither mode retries through the other backend.
 
 ### Public ingress requirements (operator inputs)
 
@@ -346,12 +410,12 @@ PostgreSQL data import, dual backend or adjacent-version schema migration. A
 node always starts from its own empty SQLite file, or from a verified Standalone
 backup as described above.
 
-## Coordinated relay cutover (epoch 5)
+## Coordinated relay cutover (epoch 6)
 
 This release replaces the MQTT relay contract in one hard cut. Application
-protocol stays v1, but `relay_version=5` is the only accepted relay epoch. Every
+protocol stays v1, but `relay_version=6` is the only accepted relay epoch. Every
 Access, broker ACL/plugin, Host, Core, CLI, mobile binding and client artifact
-must come from the same release revision. An epoch-3 or epoch-4 peer is rejected
+must come from the same release revision. An epoch-5 or earlier peer is rejected
 with `protocol_version_incompatible`; there is no mixed rollout.
 
 ### Supported artifact set
@@ -360,7 +424,7 @@ Build every artifact below from one release revision:
 
 - Access binary or `whalerein-access` image (`deploy/docker/access.Dockerfile`);
 - Mosquitto image and WhaleRein plugin (`deploy/docker/mosquitto.Dockerfile`,
-  `deploy/mosquitto/`), including the epoch-5 control, query and direct-preview
+  `deploy/mosquitto/`), including the epoch-6 control, query and direct-preview
   topic policy;
 - shared Host runtime and DSH adapter (`host/runtime`, `host/dsh`);
 - Core library and CLI (`core`, `apps/cli`);
@@ -371,20 +435,23 @@ Build every artifact below from one release revision:
 
 These paths are the supported client/runtime set in this repository. Other
 builds are not covered by this contract. Pairing credentials, Noise identities,
-pins, grants and command-recovery identities survive the cut; relay epoch 5
+pins, grants and command-recovery identities survive the cut; relay epoch 6
 changes the transport representation and adds the transient query lane and
 direct previews, not those application identities.
 
 ### 1. Prepare inputs
 
-1. Provision the payload volume/filesystem, permissions and capacity from the
-   table above. Confirm free space exceeds `max_node_bytes` plus the reserve.
-   The query and preview classes add no volume, filesystem or capacity
-   requirement.
+1. Choose one object transport. For `access-http`, provision the payload
+   volume/filesystem, permissions and capacity from the table above and confirm
+   free space exceeds `max_node_bytes` plus the reserve. For `s3`, provision the
+   bucket, region, credentials, prefix and provider policy instead; no local
+   payload volume is needed. The query and preview classes add no volume,
+   filesystem or capacity requirement.
 2. Configure production TLS, the public HTTPS origin, the five relay routes,
-   body limits and upload/read timeouts. Configure broker TLS and hostnames.
-   The query and preview classes add no TLS route, listener or service; they use
-   the existing broker connection.
+   body limits and upload/read timeouts. For `s3`, the ingress does not proxy
+   ciphertext bodies, but `POST` reserve/finish JSON still needs the JSON body
+   bound. Configure broker TLS and hostnames. The query and preview classes add
+   no TLS route, listener or service; they use the existing broker connection.
 3. Set the same transport profile (or the same explicit overrides) on Access,
    Host and clients. Keep every packet budget at or below the broker ceiling.
 4. Deploy the matching broker configuration/plugin and confirm the nine relay
@@ -411,7 +478,31 @@ rewrite grants, keys, pins, pairing records, command identities or
 proved/unknown outcomes. The new Access never replays an acknowledgement or a
 delivery admitted under another epoch.
 
-### 3. Deploy the epoch-5 set
+### Switching object transport
+
+`storage.backend` is deployment-fixed. Switching between `access-http` and `s3`
+is a drain operation, not a live toggle:
+
+1. Stop new relay admissions at the ingress or by stopping clients. Keep Access
+   and the Host running until in-flight reservations, uploads, reads and
+   cleanup retries reach a terminal state.
+2. Confirm no object row is live or pending cleanup. A configured backend that
+   differs from the persisted binding is rejected while any such row exists.
+3. Take a coordinated SQLite backup and record any unresolved operation
+   identities.
+4. Stop Access, change `storage.backend` and its backend-specific settings, and
+   restart. For `s3`, add the provider inputs and remove the payload volume for
+   the next run; for `access-http`, provision and mount the payload volume before
+   startup. Do not run both modes against one deployment and do not expect an
+   automatic fallback.
+5. Reopen traffic only after `/readyz` is green and, for `s3`, the provider
+   credential/reachability gate below has passed.
+
+Existing SQLite object rows retain their backend identity. An object reserved
+under the previous mode is not silently re-read through the new backend; a
+mismatched operation returns `409 conflict` with `reason=backend_mismatch`.
+
+### 3. Deploy the epoch-6 set
 
 Start the broker, then Access with the prepared config. Wait for
 `/readyz` to report SQLite, broker and storage readiness. Start the Host
@@ -424,12 +515,12 @@ All of these must hold before reopening traffic:
 
 - `/readyz` is green (database write probe, MQTT session, presence, policy and
   storage headroom);
-- Access accepted the Host's `HostReady` with `relay_version=5` and a valid
+- Access accepted the Host's `HostReady` with `relay_version=6` and a valid
   `ReceiveAdvertisement`;
-- each client connected with epoch 5, subscribed its own `event`, `notice`,
+- each client connected with epoch 6, subscribed its own `event`, `notice`,
   `reply` and `live` topics, and published `ready`; Access registered the new
   connection generation and Broker connection reference;
-- an epoch-3/epoch-4 client or other old artifact is rejected at admission with
+- an epoch-5 or earlier client or other old artifact is rejected at admission with
   `protocol_version_incompatible` and no business delivery;
 - the broker policy shows the nine topics, the deployed peers use QoS 1
   control/query and direct QoS 0 previews, and no acknowledgement or Host live
@@ -467,7 +558,7 @@ following, in order:
 3. Matching old artifacts and broker policy for the entire set.
 4. A verified recovery path for commands admitted under the new release.
 
-Because epoch 5 applies the new migrations, an old binary refuses the newer
+Because epoch 6 applies the new migrations, an old binary refuses the newer
 migration ledger. Rollback therefore means restoring the coordinated pre-cut
 backup with the matching older artifacts and running the documented restore
 invalidation/re-enrollment, or deploying an operator-built binary that supports
@@ -478,18 +569,21 @@ claiming it did not run.
 
 ### Verified versus operator procedure
 
-Verified in this repository: configuration parsing and validation for the
-storage and transport keys, storage readiness/headroom behavior, broker topic and
-ACL policy tests, relay epoch rejection, the static deployment preflight, and the
-migration-adjacency gate. The Docker matrix additionally proves an old binary
-rejects a newer ledger.
+Verified in this repository: configuration parsing and validation for both
+object-transport backends, storage readiness/headroom behavior for `access-http`,
+signed-part and download-plan behavior against an in-process S3-compatible fake,
+broker topic and ACL policy tests, relay epoch rejection, the static deployment
+preflight, and the migration-adjacency gate. The Docker matrix additionally
+proves an old binary rejects a newer ledger.
 
-Operator procedure, not proven here: production TLS termination, DNS and
-multi-node owner paths, ingress body/timeout configuration, volume provisioning
-and real disk-pressure drills, coordinated backup/restore of a live installation,
-broker HA, Cloud adoption inputs, and the AC-19 netem measurement. Treat the
-procedure as a rehearsal checklist until it has been executed on the target
-environment.
+Operator procedure, not proven here: real COS/S3 provider verification (bucket
+policy, CORS, credential scope, clock skew, Complete/Abort and presign expiry),
+production TLS termination, DNS and multi-node owner paths, ingress
+body/timeout configuration, volume provisioning and real disk-pressure drills,
+coordinated backup/restore of a live installation, broker HA, Cloud adoption
+inputs, and the AC-19 netem measurement. Real-COS verification is an operator
+gate, not a claimed local result. Treat the procedure as a rehearsal checklist
+until it has been executed on the target environment.
 
 ### Dependent Cloud adoption inputs
 
@@ -497,8 +591,9 @@ Cloud adoption is a separate deployment change. It depends on these inputs,
 which are not defined in this repository:
 
 - public HTTPS and MQTT(S) endpoints, certificates and DNS for each Access node;
-- a node storage contract (volume class, size, node identity, free-space
-  reserve, snapshot/backup and disposal policy);
+- a node storage contract (an `access-http` payload volume class/size or an
+  `s3` bucket/provider contract, node identity, free-space or provider quota,
+  snapshot/backup and disposal policy);
 - per-node owner base paths and routing for the five relay routes;
 - quota, TLS and body/timeout ingress policy mapped to the settings above;
 - the artifact registry/release digests and supported client distribution set;

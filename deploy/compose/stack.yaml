@@ -5,6 +5,12 @@
 # The DSH plugin runs on the DSH host (not in this compose) and connects to the
 # published MQTT port. MQTT is plaintext on loopback and Access is HTTP.
 # Published ports are loopback-only.
+#
+# Object transport is fixed per deployment by WHALEREIN_STORAGE_BACKEND:
+# "access-http" (default) streams ciphertext through Access and uses the
+# access-payloads volume; "s3" uses signed part uploads and download plans and
+# does not use the payload volume. See deploy/.env.example and deploy/README.md
+# for the drain-before-switch procedure.
 
 name: whalerein
 
@@ -55,6 +61,18 @@ services:
       # Must match the Host/client transport profile. Access fails startup on
       # an unknown or invalid profile, and derives HTTP result bounds from it.
       WHALEREIN_TRANSPORT_PROFILE: "${WHALEREIN_TRANSPORT_PROFILE:-default}"
+      # Required object transport for this deployment: access-http or s3. The
+      # value is persisted in SQLite at startup and is not a per-request
+      # selector. Change it only after drain and verified cleanup.
+      WHALEREIN_STORAGE_BACKEND: "${WHALEREIN_STORAGE_BACKEND:-access-http}"
+      # Read only when WHALEREIN_STORAGE_BACKEND=s3. The defaults below keep an
+      # access-http deployment working without any S3 credentials configured.
+      WHALEREIN_S3_BUCKET: "${WHALEREIN_S3_BUCKET:-}"
+      WHALEREIN_S3_REGION: "${WHALEREIN_S3_REGION:-}"
+      WHALEREIN_S3_ENDPOINT: "${WHALEREIN_S3_ENDPOINT:-}"
+      WHALEREIN_S3_ACCESS_KEY_ID: "${WHALEREIN_S3_ACCESS_KEY_ID:-}"
+      WHALEREIN_S3_SECRET_ACCESS_KEY: "${WHALEREIN_S3_SECRET_ACCESS_KEY:-}"
+      WHALEREIN_S3_SESSION_TOKEN: "${WHALEREIN_S3_SESSION_TOKEN:-}"
     ports:
       - "127.0.0.1:8080:8080"
       - "127.0.0.1:8081:8081"
@@ -64,6 +82,10 @@ services:
       # queue state and result metadata; the payloads directory holds
       # temporary ciphertext. Nothing here is synchronized to Central.
       - access-data:/var/lib/whalerein/data
+      # access-http only. s3 deployments do not need this volume: remove this
+      # mount and the access-payloads declaration below (Compose has no
+      # per-mount profile). The volume holds disposable ciphertext; SQLite in
+      # access-data remains authoritative in both modes.
       - access-payloads:/var/lib/whalerein/payloads
     # Access stops its HTTP servers and workers within a 10 s budget. Give
     # Docker a longer grace period so SIGKILL never races that budget.
@@ -87,5 +109,6 @@ networks:
 volumes:
   access-data:
     name: whalerein-access-data
+  # access-http only. Delete this block for an s3-only deployment.
   access-payloads:
     name: whalerein-access-payloads

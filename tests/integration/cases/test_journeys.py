@@ -256,7 +256,7 @@ def test_journey_stale_approval_card_after_a_second_operator(scenario, paired_de
 
 
 @pytest.mark.description(
-    "Across a simulated day boundary the 24 hour sweep removes expired invitations and clears aged request bodies while the uncertain command identity, its recovery and last night's cached history survive; epoch-5 queries leave no durable row to sweep."
+    "Across a simulated day boundary the 24 hour sweep removes expired invitations and clears aged request bodies while the uncertain command identity, its recovery and last night's cached history survive; epoch-6 queries leave no durable row to sweep."
 )
 def test_journey_cross_day_cleanup_and_recovery(scenario, paired_device):
     """Retention cleans expired records but never the recovery identity."""
@@ -285,7 +285,7 @@ def test_journey_cross_day_cleanup_and_recovery(scenario, paired_device):
     # session read must not create a durable request row for the sweep.
     assert int(
         sql(scenario.schema, "SELECT count(*) FROM requests WHERE kind=2")
-    ) == 0, "epoch-5 queries must not leave a durable row"
+    ) == 0, "epoch-6 queries must not leave a durable row"
 
     # The next day: every retained timestamp is more than a day old.
     rewind_for_next_day(scenario.schema)

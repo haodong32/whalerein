@@ -27,7 +27,7 @@ use crate::diagnostics::journal::{DiagnosticKind, Diagnostics};
 pub const EVENT_TOPIC_PREFIX: &str = "whalerein/v1/h";
 pub const DEFAULT_MQTT_PORT: u16 = 8883;
 /// A hard-disconnected device must be observable promptly through the Broker
-/// lifecycle notifications; epoch 5 has no Device Will fallback.
+/// lifecycle notifications; epoch 6 has no Device Will fallback.
 pub const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(10);
 pub const BACKOFF_BASE: Duration = Duration::from_millis(500);
 pub const BACKOFF_CAP: Duration = Duration::from_secs(30);
@@ -543,7 +543,7 @@ impl DeviceMqttClient {
                                 == Some(whalerein_proto::ErrorCode::ProtocolVersionIncompatible)
                             {
                                 transport::protocol_incompatible(
-                                    "incoming event does not advertise relay epoch 5",
+                                    "incoming event does not advertise relay epoch 6",
                                 )
                             } else {
                                 AccessError::protocol("invalid MQTT event envelope")
@@ -566,7 +566,7 @@ impl DeviceMqttClient {
                                     == Some(whalerein_proto::ErrorCode::ProtocolVersionIncompatible)
                                 {
                                     transport::protocol_incompatible(
-                                        "incoming live event does not advertise relay epoch 5",
+                                        "incoming live event does not advertise relay epoch 6",
                                     )
                                 } else {
                                     AccessError::protocol("invalid MQTT live envelope")
@@ -582,7 +582,7 @@ impl DeviceMqttClient {
                             .map_err(|_| AccessError::protocol("invalid MQTT result notice"))?;
                         transport::require_relay_epoch(notice.relay_version).map_err(|_| {
                             transport::protocol_incompatible(
-                                "incoming result notice does not advertise relay epoch 5",
+                                "incoming result notice does not advertise relay epoch 6",
                             )
                         })?;
                         if notice.request_id.is_empty() {
@@ -887,7 +887,7 @@ mod tests {
         assert_eq!(DEFAULT_KEEP_ALIVE, Duration::from_secs(10));
         let options = settings.options("d-1", "secret-token").unwrap();
         assert_eq!(options.keep_alive(), Duration::from_secs(10));
-        assert!(options.last_will().is_none(), "epoch 5 has no Device Will");
+        assert!(options.last_will().is_none(), "epoch 6 has no Device Will");
     }
 
     #[test]

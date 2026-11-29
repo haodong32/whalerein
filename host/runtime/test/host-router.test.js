@@ -96,7 +96,7 @@ function baseRequest(overrides = {}) {
     device_id: 'd1',
     kind: 'REQUEST_KIND_QUERY',
     protocol_version: 1,
-    relay_version: 5,
+    relay_version: 6,
     connection_ref: DEFAULT_CONNECTION_REF,
     grant_generation: 1,
     enrollment_generation: 1,
@@ -135,7 +135,7 @@ function encryptedQuery({ security, store, channel, payload, plaintext: rawPaylo
     payload_digest: commandId === '' ? new Uint8Array(0) : sha256Bytes(frame),
     expires_at_unix_ms: expiresAt,
     protocol_version: 1,
-    relay_version: 5,
+    relay_version: 6,
     channel_id: channelId,
     body: frame,
     connection_ref: channel.connectionRef,
@@ -238,6 +238,7 @@ test('the Host reports observation, not a cached channel, for an internal client
   assert.equal((await read({ device_id: 'd1' })).error_code, 'forbidden')
   assert.equal((await read({ host_id: '' })).error_code, 'forbidden')
   assert.equal((await read({ relay_version: 2 })).error_code, 'protocol_version_incompatible')
+  assert.equal((await read({ relay_version: 5 })).error_code, 'protocol_version_incompatible')
   assert.equal((await read()).error_code, 'unavailable')
   ctx.host.security.setRevocationsPending(false)
   const channel = establishChannel({ hostId: 'host-1', deviceId: 'd1', security: ctx.host.security, store: ctx.store })
@@ -1310,7 +1311,7 @@ test('typed send replies are scoped to the request and attachment transfers fail
   }
 })
 
-test('pairing requests require relay epoch 5 and safe expiry metadata', async () => {
+test('pairing requests require relay epoch 6 and safe expiry metadata', async () => {
   const ctx = setup()
   try {
     await ctx.host.start()

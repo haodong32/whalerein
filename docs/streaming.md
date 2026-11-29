@@ -25,7 +25,7 @@ visible text; reset replaces a provisional block. The first delta after an idle 
 20 ms or an 8 KiB UTF-8 target without crossing identity/block/order boundaries.
 Provider internal chunks do not create gaps in this normalized sequence.
 
-On relay epoch 5 the Host publishes each live preview as one complete
+On relay epoch 6 the Host publishes each live preview as one complete
 packet-sized message at QoS 0 directly on the granted Device's
 `.../d/{device_id}/live` topic, not as a fragment, acknowledged transfer frame
 or HTTPS reference. Access neither subscribes to nor republishes previews. It

@@ -143,9 +143,19 @@ async fn serve_mock(
             return;
         }
         let reason = if response.status < 300 { "OK" } else { "Error" };
-        let header = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            response.status, reason, response.body.len()
+        // The relay-object read route is representation-selected by media
+        // type. Tests script raw JSON fixtures and raw ciphertext through the
+        // same mock, so expose JSON bodies as JSON and every other body as the
+        // ciphertext stream.
+        let content_type = if serde_json::from_slice::<serde_json::Value>(&response.body).is_ok() {
+            "application/json"
+        } else {
+            "application/octet-stream"
+        };
+        let header =
+            format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            response.status, reason, content_type, response.body.len()
         );
         let _ = stream.write_all(header.as_bytes()).await;
         let _ = stream.write_all(&response.body).await;
@@ -153,7 +163,9 @@ async fn serve_mock(
     }
 }
 
-async fn read_request(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<MockRequest> {
+pub(crate) async fn read_request(
+    stream: &mut (impl tokio::io::AsyncRead + Unpin),
+) -> Option<MockRequest> {
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -464,6 +476,11 @@ pub struct FakeHost {
     device_id: Option<String>,
     requests: HashMap<String, RequestState>,
     command_results: HashMap<String, ResponsePayload>,
+    /// Ciphertext served by the one authorized relay-object read, keyed by
+    /// object id, with an optional response delay that simulates a stalled
+    /// bulk transfer.
+    pub relay_objects: HashMap<String, (Vec<u8>, u64)>,
+    pub relay_object_reads: usize,
 }
 
 impl FakeHost {
@@ -874,6 +891,8 @@ impl FakeHost {
             device_id: None,
             requests: HashMap::new(),
             command_results: HashMap::new(),
+            relay_objects: HashMap::new(),
+            relay_object_reads: 0,
         }
     }
 
@@ -881,6 +900,24 @@ impl FakeHost {
         let path = request.path.clone();
         let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
         match (request.method.as_str(), segments.as_slice()) {
+            ("GET", ["v1", "relay", "objects", object_id]) => {
+                if !request
+                    .headers
+                    .get("authorization")
+                    .is_some_and(|value| value.starts_with("Bearer "))
+                {
+                    return error_response(401, ErrorCode::Unauthorized, "unauthorized");
+                }
+                self.relay_object_reads += 1;
+                match self.relay_objects.get(*object_id) {
+                    Some((body, delay_ms)) => MockResponse {
+                        status: 200,
+                        body: body.clone(),
+                        delay_ms: *delay_ms,
+                    },
+                    None => error_response(404, ErrorCode::NotFound, "not found"),
+                }
+            }
             ("POST", ["v1", "pairing", "claims"]) => self.pairing_claim(&request.body),
             ("GET", ["v1", "hosts"]) => {
                 if self.revoked {
@@ -2316,7 +2353,7 @@ fn error_response(status: u16, code: ErrorCode, message: &str) -> MockResponse {
 
 /// An in-process MQTT 5 broker for the fake Access/Host pair.
 ///
-/// The HTTP fixture cannot serve the epoch-5 query lane. This broker accepts
+/// The HTTP fixture cannot serve the epoch-6 query lane. This broker accepts
 /// the device connection, acknowledges its subscriptions, routes each `query`
 /// PUBLISH to the same `FakeHost` used by the HTTP fixture, and publishes the
 /// correlated `HostResult` on the device reply topic with MQTT 5 Correlation
@@ -2679,7 +2716,7 @@ fn broker_answer(host: &mut FakeHost, request: &HostRequest) -> (whalerein_proto
             completed_at_unix_ms: crate::util::now_unix_ms(),
             protocol_version: PROTOCOL_VERSION,
             channel_id,
-            relay_version: crate::access::transport::RELAY_EPOCH_V5,
+            relay_version: crate::access::transport::RELAY_EPOCH_V6,
             result_reference: None,
         },
         delay_ms,
@@ -2697,7 +2734,7 @@ fn broker_error_result(request: &HostRequest, code: ErrorCode) -> whalerein_prot
         error_code: code as i32,
         trace_id: request.trace_id.clone(),
         channel_id: request.channel_id.clone(),
-        relay_version: crate::access::transport::RELAY_EPOCH_V5,
+        relay_version: crate::access::transport::RELAY_EPOCH_V6,
         ..Default::default()
     }
 }
