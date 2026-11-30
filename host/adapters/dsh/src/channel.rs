@@ -305,6 +305,10 @@ impl LocalChannel {
         self.request(ChannelOp::SubscribeApprovals).await?;
         Ok(ApprovalSubscription {
             reader: self.reader,
+            // Keep the write half alive for the lifetime of the subscription.
+            // Dropping it half-closes the socket and lets a bridge that watches
+            // for client disconnects drop the long-lived approval stream.
+            _writer: self.writer,
             hello: self.hello,
         })
     }
@@ -312,6 +316,7 @@ impl LocalChannel {
 
 pub struct ApprovalSubscription {
     reader: BufReader<OwnedReadHalf>,
+    _writer: OwnedWriteHalf,
     hello: HelloOk,
 }
 
@@ -434,5 +439,522 @@ mod tests {
         assert!(constant_time_eq(b"abc", b"abc"));
         assert!(!constant_time_eq(b"abc", b"abd"));
         assert!(!constant_time_eq(b"abc", b"ab"));
+    }
+
+    const SECRET_HEX: &str = "abababababababababababababababababababababababababababababababab";
+
+    fn secret_bytes() -> Vec<u8> {
+        hex::decode(SECRET_HEX).unwrap()
+    }
+
+    fn announcement(addr: std::net::SocketAddr, protocol: u32) -> Announcement {
+        Announcement {
+            protocol,
+            bridge_version: "1.0.0".into(),
+            dsh_version: "0.2.2-rc.1".into(),
+            profile: "web".into(),
+            registration_id: "reg".into(),
+            instance_id: "inst".into(),
+            pid: 7,
+            started_at_unix_ms: 1,
+            addr: addr.to_string(),
+            features: vec![],
+        }
+    }
+
+    fn write_state(home: &Path, announcement: &Announcement) {
+        crate::paths::write_private_file(
+            announcement.announce_path(home).unwrap().as_path(),
+            &serde_json::to_vec(announcement).unwrap(),
+        )
+        .unwrap();
+        crate::paths::write_private_file(
+            announcement.secret_path(home).unwrap().as_path(),
+            SECRET_HEX.as_bytes(),
+        )
+        .unwrap();
+    }
+
+    enum Mode {
+        Ok(Vec<String>),
+        ErrorReply,
+        BadMac,
+        WrongProtocol,
+        WrongIdentity,
+        Close,
+        Garbage,
+        Huge,
+    }
+
+    async fn fake_bridge(mode: Mode) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                return;
+            }
+            let hello: serde_json::Value = serde_json::from_str(&line).unwrap_or_default();
+            let hub = hello
+                .get("hub_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let nonce = hello
+                .get("nonce")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let secret = secret_bytes();
+            let hello_ok = |protocol: u32, mac: String, profile: &str| {
+                format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "type": "hello_ok",
+                        "protocol": protocol,
+                        "server_mac": mac,
+                        "registration_id": "reg",
+                        "instance_id": "inst",
+                        "profile": profile,
+                        "bridge_version": "1.0.0",
+                        "dsh_version": "0.2.2-rc.1",
+                        "pid": 7,
+                        "started_at_unix_ms": 1,
+                        "features": [],
+                        "enrolled": true,
+                    })
+                )
+            };
+            match mode {
+                Mode::Close => {}
+                Mode::Garbage => {
+                    let _ = write_half.write_all(b"not json\n").await;
+                }
+                Mode::Huge => {
+                    let _ = write_half
+                        .write_all(format!("{}\n", "x".repeat(MAX_CHANNEL_FRAME + 1)).as_bytes())
+                        .await;
+                }
+                Mode::ErrorReply => {
+                    let _ = write_half
+                        .write_all(b"{\"type\":\"error\",\"code\":\"denied\",\"message\":\"no\"}\n")
+                        .await;
+                }
+                Mode::BadMac => {
+                    let text = hello_ok(1, "00".repeat(32), "web");
+                    let _ = write_half.write_all(text.as_bytes()).await;
+                }
+                Mode::WrongProtocol => {
+                    let mac = hello_ok_mac(&secret, 0, hub, nonce, "reg", "inst");
+                    let text = hello_ok(0, mac, "web");
+                    let _ = write_half.write_all(text.as_bytes()).await;
+                }
+                Mode::WrongIdentity => {
+                    let mac = hello_ok_mac(&secret, 1, hub, nonce, "reg", "inst");
+                    let text = hello_ok(1, mac, "other");
+                    let _ = write_half.write_all(text.as_bytes()).await;
+                }
+                Mode::Ok(lines) => {
+                    let mac = hello_ok_mac(&secret, 1, hub, nonce, "reg", "inst");
+                    let text = hello_ok(1, mac, "web");
+                    let _ = write_half.write_all(text.as_bytes()).await;
+                    for line in lines {
+                        let _ = write_half.write_all(line.as_bytes()).await;
+                    }
+                }
+            }
+        });
+        addr
+    }
+
+    async fn connect_error(mode: Mode) -> ChannelError {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let addr = fake_bridge(mode).await;
+        let announcement = announcement(addr, crate::protocol::BRIDGE_PROTOCOL);
+        write_state(home, &announcement);
+        LocalChannel::connect(home, &announcement, "hub")
+            .await
+            .err()
+            .unwrap()
+    }
+
+    async fn channel_with(lines: Vec<String>) -> (tempfile::TempDir, LocalChannel) {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let addr = fake_bridge(Mode::Ok(lines)).await;
+        let announcement = announcement(addr, crate::protocol::BRIDGE_PROTOCOL);
+        write_state(home, &announcement);
+        let channel = LocalChannel::connect(home, &announcement, "hub")
+            .await
+            .unwrap();
+        (temp, channel)
+    }
+
+    fn response(id: u64, result: serde_json::Value) -> String {
+        format!(
+            "{}\n",
+            serde_json::json!({"type": "response", "id": id, "ok": true, "result": result})
+        )
+    }
+
+    fn web_peer(profile: &str, registration: &str, instance: &str) -> serde_json::Value {
+        serde_json::json!({
+            "url": "http://127.0.0.1:9/?token=t",
+            "origin": "http://127.0.0.1:9",
+            "profile": profile,
+            "instance_id": instance,
+            "registration_id": registration,
+            "bridge_version": "1.0.0",
+            "dsh_version": "0.2.2-rc.1",
+        })
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_protocol_secret_address_and_transport_failures() {
+        let temp = tempfile::tempdir().unwrap();
+        let incompatible = announcement("127.0.0.1:9".parse().unwrap(), 0);
+        assert!(matches!(
+            LocalChannel::connect(temp.path(), &incompatible, "hub")
+                .await
+                .err()
+                .unwrap(),
+            ChannelError::ProtocolMismatch
+        ));
+
+        let mut announcement = announcement("127.0.0.1:9".parse().unwrap(), 1);
+        assert!(matches!(
+            LocalChannel::connect(temp.path(), &announcement, "hub")
+                .await
+                .err()
+                .unwrap(),
+            ChannelError::Unauthorized
+        ));
+
+        announcement.addr = "not-an-address".into();
+        crate::paths::write_private_file(
+            announcement.secret_path(temp.path()).unwrap().as_path(),
+            SECRET_HEX.as_bytes(),
+        )
+        .unwrap();
+        assert!(matches!(
+            LocalChannel::connect(temp.path(), &announcement, "hub")
+                .await
+                .err()
+                .unwrap(),
+            ChannelError::InvalidFrame
+        ));
+
+        announcement.addr = "0.0.0.0:9".into();
+        assert!(matches!(
+            LocalChannel::connect(temp.path(), &announcement, "hub")
+                .await
+                .err()
+                .unwrap(),
+            ChannelError::Unauthorized
+        ));
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        announcement.addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        assert!(matches!(
+            LocalChannel::connect(temp.path(), &announcement, "hub")
+                .await
+                .err()
+                .unwrap(),
+            ChannelError::Unavailable
+        ));
+    }
+
+    #[tokio::test]
+    async fn connect_maps_bad_replies_to_stable_errors() {
+        assert!(matches!(
+            connect_error(Mode::Close).await,
+            ChannelError::Transport
+        ));
+        assert!(matches!(
+            connect_error(Mode::Garbage).await,
+            ChannelError::InvalidFrame
+        ));
+        assert!(matches!(
+            connect_error(Mode::Huge).await,
+            ChannelError::InvalidFrame
+        ));
+        match connect_error(Mode::ErrorReply).await {
+            ChannelError::Rejected(detail) => assert!(detail.contains("denied")),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(
+            connect_error(Mode::BadMac).await,
+            ChannelError::Unauthorized
+        ));
+        assert!(matches!(
+            connect_error(Mode::WrongProtocol).await,
+            ChannelError::ProtocolMismatch
+        ));
+        assert!(matches!(
+            connect_error(Mode::WrongIdentity).await,
+            ChannelError::Rejected(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn connect_returns_the_verified_identity() {
+        let (_temp, channel) = channel_with(vec![]).await;
+        assert_eq!(channel.hello().registration_id, "reg");
+        assert_eq!(channel.hello().instance_id, "inst");
+        assert_eq!(channel.hello().profile, "web");
+        assert_eq!(channel.hello().pid, 7);
+        assert_eq!(channel.hello().bridge_version, "1.0.0");
+    }
+
+    #[tokio::test]
+    async fn requests_ignore_interleaved_events_and_map_errors() {
+        let event = format!(
+            "{}\n",
+            serde_json::json!({"type": "event", "event": {"event": "approval_resolved", "native_id": "n"}})
+        );
+        let mut channel = {
+            let (_temp, channel) =
+                channel_with(vec![event, response(1, serde_json::json!({"x": 1}))]).await;
+            channel
+        };
+        let value = channel.request(ChannelOp::Ping).await.unwrap();
+        assert_eq!(value["x"], 1);
+
+        let error = format!(
+            "{}\n",
+            serde_json::json!({"type": "error", "code": "denied", "message": "no"})
+        );
+        let (_temp, mut channel) = channel_with(vec![error]).await;
+        match channel.request(ChannelOp::Ping).await.unwrap_err() {
+            ChannelError::Rejected(detail) => assert!(detail.contains("denied")),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let failed = format!(
+            "{}\n",
+            serde_json::json!({"type": "response", "id": 1, "ok": false, "error": {"code": "x", "message": "y"}})
+        );
+        let (_temp, mut channel) = channel_with(vec![failed]).await;
+        assert!(matches!(
+            channel.request(ChannelOp::Ping).await.unwrap_err(),
+            ChannelError::Rejected(_)
+        ));
+
+        let missing_error = format!(
+            "{}\n",
+            serde_json::json!({"type": "response", "id": 1, "ok": false})
+        );
+        let (_temp, mut channel) = channel_with(vec![missing_error]).await;
+        assert!(matches!(
+            channel.request(ChannelOp::Ping).await.unwrap_err(),
+            ChannelError::InvalidFrame
+        ));
+
+        let (_temp, mut channel) = channel_with(vec![response(9, serde_json::json!(null))]).await;
+        assert!(matches!(
+            channel.request(ChannelOp::Ping).await.unwrap_err(),
+            ChannelError::InvalidFrame
+        ));
+
+        let (_temp, mut channel) = channel_with(vec!["not json\n".into()]).await;
+        assert!(matches!(
+            channel.request(ChannelOp::Ping).await.unwrap_err(),
+            ChannelError::InvalidFrame
+        ));
+    }
+
+    #[tokio::test]
+    async fn web_peer_accepts_only_the_live_incarnation() {
+        let good = web_peer("web", "reg", "inst");
+        let (_temp, mut channel) = channel_with(vec![response(1, good.clone())]).await;
+        let peer = channel.web_peer().await.unwrap();
+        assert_eq!(peer.instance_id, "inst");
+
+        for bad in [
+            web_peer("other", "reg", "inst"),
+            web_peer("web", "other", "inst"),
+            web_peer("web", "reg", "other"),
+        ] {
+            let (_temp, mut channel) = channel_with(vec![response(1, bad)]).await;
+            assert!(matches!(
+                channel.web_peer().await.unwrap_err(),
+                ChannelError::Rejected(_)
+            ));
+        }
+
+        let mut too_long = good.clone();
+        too_long["url"] = serde_json::Value::String(format!("http://x/{}", "a".repeat(4096)));
+        let (_temp, mut channel) = channel_with(vec![response(1, too_long)]).await;
+        assert!(matches!(
+            channel.web_peer().await.unwrap_err(),
+            ChannelError::InvalidFrame
+        ));
+
+        let mut long_origin = good.clone();
+        long_origin["origin"] = serde_json::Value::String("o".repeat(2049));
+        let (_temp, mut channel) = channel_with(vec![response(1, long_origin)]).await;
+        assert!(matches!(
+            channel.web_peer().await.unwrap_err(),
+            ChannelError::InvalidFrame
+        ));
+
+        let mut wrong_scheme = good;
+        wrong_scheme["url"] = serde_json::Value::String("ftp://127.0.0.1/".into());
+        let (_temp, mut channel) = channel_with(vec![response(1, wrong_scheme)]).await;
+        assert!(matches!(
+            channel.web_peer().await.unwrap_err(),
+            ChannelError::InvalidFrame
+        ));
+    }
+
+    #[tokio::test]
+    async fn approvals_decide_and_revoke_parse_their_results() {
+        let notice = serde_json::json!({
+            "native_id": "n", "session_id": "s", "tool_name": "bash",
+            "call_id": "c", "reason": "r", "version": 1,
+            "expires_at_unix_ms": 1, "native_guard": "g",
+        });
+        let (_temp, mut channel) =
+            channel_with(vec![response(1, serde_json::json!([notice]))]).await;
+        let approvals = channel.approvals().await.unwrap();
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].native_id, "n");
+
+        let (_temp, mut channel) = channel_with(vec![response(1, serde_json::json!(5))]).await;
+        assert!(matches!(
+            channel.approvals().await.unwrap_err(),
+            ChannelError::InvalidFrame
+        ));
+
+        let receipt = serde_json::json!({
+            "native_id": "n", "decision": "approve", "winner": "phone",
+            "settled_at_unix_ms": 1, "request_version": 1, "request_guard": "g",
+            "plugin_instance": "inst", "audit_id": "a1", "receipt_id": "r1",
+        });
+        let (_temp, mut channel) = channel_with(vec![response(
+            1,
+            serde_json::json!({"outcome": "confirmed", "receipt": receipt}),
+        )])
+        .await;
+        let result = channel
+            .decide("n", "g", 1, DecisionWire::Approve)
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            crate::protocol::DecisionResult::Confirmed { .. }
+        ));
+
+        let (_temp, mut channel) = channel_with(vec![response(1, serde_json::json!("bad"))]).await;
+        assert!(matches!(
+            channel
+                .decide("n", "g", 1, DecisionWire::Approve)
+                .await
+                .unwrap_err(),
+            ChannelError::InvalidFrame
+        ));
+
+        let (_temp, mut channel) = channel_with(vec![response(1, serde_json::json!({}))]).await;
+        channel.revoke().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn subscriptions_surface_events_and_close_cleanly() {
+        let subscribe = response(1, serde_json::json!({"subscribed": true}));
+        let event = format!(
+            "{}\n",
+            serde_json::json!({"type": "event", "event": {"event": "approval_resolved", "native_id": "n"}})
+        );
+        let (_temp, channel) = channel_with(vec![subscribe.clone(), event]).await;
+        let mut subscription = channel.subscribe().await.unwrap();
+        assert_eq!(subscription.hello().instance_id, "inst");
+        assert!(matches!(
+            subscription.next_event().await.unwrap(),
+            Some(ChannelEvent::ApprovalResolved { native_id }) if native_id == "n"
+        ));
+        assert!(subscription.next_event().await.unwrap().is_none());
+
+        let error = format!(
+            "{}\n",
+            serde_json::json!({"type": "error", "code": "x", "message": "y"})
+        );
+        let (_temp, channel) = channel_with(vec![subscribe.clone(), error]).await;
+        let mut subscription = channel.subscribe().await.unwrap();
+        assert!(matches!(
+            subscription.next_event().await.unwrap_err(),
+            ChannelError::Rejected(_)
+        ));
+
+        let (_temp, channel) = channel_with(vec![
+            subscribe.clone(),
+            response(2, serde_json::json!(null)),
+        ])
+        .await;
+        let mut subscription = channel.subscribe().await.unwrap();
+        assert!(subscription.next_event().await.unwrap().is_none());
+
+        let (_temp, channel) = channel_with(vec![subscribe, "not json\n".into()]).await;
+        let mut subscription = channel.subscribe().await.unwrap();
+        assert!(matches!(
+            subscription.next_event().await.unwrap_err(),
+            ChannelError::InvalidFrame
+        ));
+    }
+
+    #[tokio::test]
+    async fn oversized_frames_and_empty_input_are_rejected() {
+        let mut sink = Vec::new();
+        assert!(matches!(
+            write_frame(&mut sink, &"x".repeat(MAX_CHANNEL_FRAME + 1))
+                .await
+                .unwrap_err(),
+            ChannelError::InvalidFrame
+        ));
+
+        let empty = b"";
+        let mut reader = BufReader::new(&empty[..]);
+        assert!(matches!(
+            read_frame(&mut reader).await.unwrap_err(),
+            ChannelError::Transport
+        ));
+
+        let huge = format!("{}\n", "x".repeat(MAX_CHANNEL_FRAME + 1));
+        let bytes = huge.as_bytes();
+        let mut reader = BufReader::new(bytes);
+        assert!(matches!(
+            read_frame(&mut reader).await.unwrap_err(),
+            ChannelError::InvalidFrame
+        ));
+    }
+
+    #[test]
+    fn channel_error_codes_are_stable() {
+        assert_eq!(ChannelError::Unavailable.code(), "unavailable");
+        assert_eq!(ChannelError::Rejected("x".into()).code(), "rejected");
+        assert_eq!(ChannelError::ProtocolMismatch.code(), "protocol_mismatch");
+        assert_eq!(ChannelError::Transport.code(), "transport");
+        assert_eq!(ChannelError::InvalidFrame.code(), "invalid_frame");
+        assert_eq!(ChannelError::Unauthorized.code(), "unauthorized");
+    }
+
+    #[test]
+    fn sanitize_truncates_and_redacts_credential_shapes() {
+        let long = std::iter::repeat_n("token=xxxxxxxxxx", 100)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let clean = sanitize(&long);
+        assert!(clean.len() <= 250);
+        assert!(!clean.contains('x'));
+        assert!(sanitize("Authorization: y").contains("[redacted]"));
+        assert!(!sanitize("cookie: a=1").contains("a=1"));
     }
 }

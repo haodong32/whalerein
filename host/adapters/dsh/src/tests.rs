@@ -6,9 +6,9 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use whalerein_hub::{
-    AgentAdapter, AgentConnection, ApprovalRequest, Decision, Decision::Approve, ExecutionOutcome,
-    HistoryCursor, NativeCommand, NativeSessionId, NativeTurnId, OperationKind, QuestionAnswer,
-    RejectCode, TurnInput,
+    AgentAdapter, AgentConnection, ApprovalRequest, CreateRequest, Decision, Decision::Approve,
+    ExecutionOutcome, HistoryCursor, Interests, NativeCommand, NativeSessionId, NativeTurnId,
+    OperationKind, QuestionAnswer, RejectCode, SourceEvent, TurnInput,
 };
 
 use crate::adapter::{DshAdapter, DshConfig};
@@ -859,4 +859,936 @@ async fn expired_wait_and_invalid_history_cursor_are_rejected() {
     );
     let _ = Duration::from_millis(1);
     let _ = Decision::Reject;
+}
+
+#[tokio::test]
+async fn watch_delivers_committed_history_and_a_scoped_gap() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    let (_attached, connection) = attach(&fixture).await;
+    let mut watch = connection
+        .watch(
+            &NativeSessionId("s1".into()),
+            Interests {
+                conversation: true,
+                questions: true,
+                approvals: true,
+            },
+        )
+        .await
+        .unwrap();
+    let mut batches = Vec::new();
+    let mut gap = None;
+    loop {
+        let Some(event) = tokio::time::timeout(Duration::from_secs(2), watch.events.recv())
+            .await
+            .unwrap()
+        else {
+            break;
+        };
+        match event {
+            SourceEvent::HistoryBatch {
+                messages, cursor, ..
+            } => {
+                assert_eq!(cursor.0, "seq:7");
+                batches.extend(messages);
+            }
+            SourceEvent::Gap { reason, .. } => {
+                gap = Some(reason);
+                break;
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].message_id, "m3");
+    assert!(gap.unwrap().contains("follow stream ended"));
+}
+
+#[tokio::test]
+async fn commands_reject_invalid_inputs_before_dispatch() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    let (_attached, connection) = attach(&fixture).await;
+    let session = NativeSessionId("s1".into());
+
+    let rejected = |outcome: ExecutionOutcome, code: RejectCode| match outcome {
+        ExecutionOutcome::Rejected { code: actual, .. } => assert_eq!(actual, code),
+        other => panic!("unexpected {other:?}"),
+    };
+
+    rejected(
+        connection
+            .execute(NativeCommand::Send {
+                request_id: "r".into(),
+                session: session.clone(),
+                input: TurnInput::Text("   ".into()),
+            })
+            .await
+            .unwrap(),
+        RejectCode::InvalidRequest,
+    );
+    rejected(
+        connection
+            .execute(NativeCommand::Send {
+                request_id: "r".into(),
+                session: session.clone(),
+                input: TurnInput::Steer {
+                    turn: NativeTurnId("nope".into()),
+                    text: "x".into(),
+                },
+            })
+            .await
+            .unwrap(),
+        RejectCode::InvalidRequest,
+    );
+    rejected(
+        connection
+            .execute(NativeCommand::Send {
+                request_id: "r".into(),
+                session: session.clone(),
+                input: TurnInput::Steer {
+                    turn: NativeTurnId("9".into()),
+                    text: "x".into(),
+                },
+            })
+            .await
+            .unwrap(),
+        RejectCode::StaleTarget,
+    );
+    rejected(
+        connection
+            .execute(NativeCommand::Interrupt {
+                session: session.clone(),
+                turn: Some(NativeTurnId("9".into())),
+            })
+            .await
+            .unwrap(),
+        RejectCode::StaleTarget,
+    );
+    assert!(matches!(
+        connection
+            .execute(NativeCommand::Fork {
+                session: session.clone(),
+                from_turn: Some(NativeTurnId("abc".into())),
+            })
+            .await
+            .unwrap_err(),
+        whalerein_hub::AdapterError::Internal(_)
+    ));
+    rejected(
+        connection
+            .execute(NativeCommand::SetModel {
+                session: session.clone(),
+                model: "chat".into(),
+                effort: None,
+            })
+            .await
+            .unwrap(),
+        RejectCode::InvalidRequest,
+    );
+    rejected(
+        connection
+            .execute(NativeCommand::QueueEdit {
+                session: session.clone(),
+                item: "q1".into(),
+                text: " ".into(),
+            })
+            .await
+            .unwrap(),
+        RejectCode::InvalidRequest,
+    );
+    for command in [
+        NativeCommand::QueueEdit {
+            session: session.clone(),
+            item: "gone".into(),
+            text: "x".into(),
+        },
+        NativeCommand::QueueRemove {
+            session: session.clone(),
+            item: "gone".into(),
+        },
+        NativeCommand::QueuePromote {
+            session: session.clone(),
+            item: "gone".into(),
+        },
+    ] {
+        rejected(
+            connection.execute(command).await.unwrap(),
+            RejectCode::NotFound,
+        );
+    }
+    assert!(matches!(
+        connection
+            .execute(NativeCommand::QueueList {
+                session: session.clone(),
+            })
+            .await,
+        Err(whalerein_hub::AdapterError::Unsupported)
+    ));
+    assert!(matches!(
+        connection
+            .execute(NativeCommand::AttachmentOpen {
+                session: session.clone(),
+                attachment: "a".into(),
+            })
+            .await,
+        Err(whalerein_hub::AdapterError::Unsupported)
+    ));
+}
+
+#[tokio::test]
+async fn explicit_source_rejections_are_typed() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    let (_attached, connection) = attach(&fixture).await;
+    let session = NativeSessionId("s1".into());
+
+    fixture
+        .dsh
+        .set_result("session/prompt", json!({"accepted": false}));
+    match connection
+        .execute(NativeCommand::Send {
+            request_id: "r".into(),
+            session: session.clone(),
+            input: TurnInput::Text("hi".into()),
+        })
+        .await
+        .unwrap()
+    {
+        ExecutionOutcome::Rejected { code, .. } => assert_eq!(code, RejectCode::Conflict),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    fixture
+        .dsh
+        .set_result("session/cancel", json!({"accepted": false}));
+    match connection
+        .execute(NativeCommand::Interrupt {
+            session: session.clone(),
+            turn: None,
+        })
+        .await
+        .unwrap()
+    {
+        ExecutionOutcome::Rejected { code, .. } => assert_eq!(code, RejectCode::Conflict),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    fixture
+        .dsh
+        .set_result("session/updateQueue", json!({"accepted": false}));
+    match connection
+        .execute(NativeCommand::QueueRemove {
+            session: session.clone(),
+            item: "q1".into(),
+        })
+        .await
+        .unwrap()
+    {
+        ExecutionOutcome::Rejected { code, .. } => assert_eq!(code, RejectCode::Conflict),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn source_rpc_errors_map_to_host_rejections() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    let (_attached, connection) = attach(&fixture).await;
+    let session = NativeSessionId("s1".into());
+    for (code, expected) in [
+        ("session/not-found", RejectCode::NotFound),
+        ("session/steer-unavailable", RejectCode::Conflict),
+        ("session/agent-busy", RejectCode::Busy),
+        ("session/model-unavailable", RejectCode::InvalidRequest),
+        ("session/migration-required", RejectCode::Unsupported),
+        ("remote-access/denied", RejectCode::ScopeDenied),
+        ("gateway/peer-disposed", RejectCode::Expired),
+        ("something/else", RejectCode::Internal),
+    ] {
+        fixture.dsh.fail_rpc("session/prompt", code, "boom");
+        match connection
+            .execute(NativeCommand::Send {
+                request_id: "r".into(),
+                session: session.clone(),
+                input: TurnInput::Text("hi".into()),
+            })
+            .await
+            .unwrap()
+        {
+            ExecutionOutcome::Rejected { code: actual, .. } => {
+                assert_eq!(actual, expected, "{code}")
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn question_answers_check_identity_expiry_and_options() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    let (_attached, connection) = attach(&fixture).await;
+    let session = NativeSessionId("s1".into());
+    let reset = |fixture: &Fixture| {
+        fixture.dsh.state.projections.lock().unwrap()["values"]["userQuestions"] = json!({
+            "active": [{
+                "callId": "c1",
+                "state": "open",
+                "questions": [
+                    {"id": "q1", "question": "one", "options": [{"label": "A"}, {"label": "B"}]},
+                    {"id": "q2", "question": "two", "options": [{"label": "A"}, {"label": "B"}]},
+                ],
+            }],
+            "settled": [],
+        });
+    };
+
+    reset(&fixture);
+    let request = connection
+        .questions(Some(&session))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|request| request.native_id.ends_with("q2"))
+        .unwrap();
+
+    let mut malformed = request.clone();
+    malformed.native_id = "no-separator".into();
+    match connection
+        .answer_question(
+            &malformed,
+            QuestionAnswer {
+                selected: vec!["A".into()],
+                free_text: None,
+            },
+        )
+        .await
+        .unwrap()
+    {
+        ExecutionOutcome::Rejected { code, .. } => assert_eq!(code, RejectCode::StaleTarget),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let mut expired = request.clone();
+    expired.expires_at_unix_ms = crate::connection::now_unix_ms() - 1;
+    match connection
+        .answer_question(
+            &expired,
+            QuestionAnswer {
+                selected: vec!["A".into()],
+                free_text: None,
+            },
+        )
+        .await
+        .unwrap()
+    {
+        ExecutionOutcome::Rejected { code, .. } => assert_eq!(code, RejectCode::Expired),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    match connection
+        .answer_question(
+            &request,
+            QuestionAnswer {
+                selected: vec!["Z".into()],
+                free_text: None,
+            },
+        )
+        .await
+        .unwrap()
+    {
+        ExecutionOutcome::Rejected { code, .. } => assert_eq!(code, RejectCode::InvalidRequest),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Answering the second item of a batch keeps the first item as a skip.
+    let confirmed = connection
+        .answer_question(
+            &request,
+            QuestionAnswer {
+                selected: vec!["A".into()],
+                free_text: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(confirmed.is_confirmed(), "{confirmed:?}");
+    let committed = fixture
+        .dsh
+        .requests()
+        .into_iter()
+        .rev()
+        .find(|request| request.method == "userQuestions/answer")
+        .unwrap();
+    let answers = committed.payload["answer"]["answers"].as_array().unwrap();
+    assert_eq!(answers.len(), 2);
+    assert_eq!(answers[0]["id"], "q1");
+    assert_eq!(answers[0]["selected"], json!([]));
+    assert_eq!(answers[1]["id"], "q2");
+
+    reset(&fixture);
+    fixture.plugin.state.approvals.lock().unwrap().clear();
+    fixture.dsh.state.projections.lock().unwrap()["values"]["userQuestions"] =
+        json!({"active": [], "settled": []});
+    match connection
+        .answer_question(
+            &request,
+            QuestionAnswer {
+                selected: vec!["A".into()],
+                free_text: None,
+            },
+        )
+        .await
+        .unwrap()
+    {
+        ExecutionOutcome::Rejected { code, .. } => assert_eq!(code, RejectCode::NotFound),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn questions_scan_every_session_when_none_is_named() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    let (_attached, connection) = attach(&fixture).await;
+    fixture.dsh.state.projections.lock().unwrap()["values"]["userQuestions"] = json!({
+        "active": [{"callId": "c1", "state": "open", "questions": [{"id": "q1", "question": "pick"}]}],
+        "settled": [],
+    });
+    let all = connection.questions(None).await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].native_id, "c1\u{1f}q1");
+    let filtered = connection
+        .questions(Some(&NativeSessionId("missing".into())))
+        .await
+        .unwrap();
+    assert_eq!(filtered.len(), 1);
+
+    fixture.dsh.state.projections.lock().unwrap()["values"]
+        .as_object_mut()
+        .unwrap()
+        .remove("userQuestions");
+    assert!(connection.questions(None).await.unwrap().is_empty());
+
+    fixture.dsh.set_result(
+        "session/projections",
+        json!({"kind": "sequenced", "values": {"userQuestions": 5}}),
+    );
+    assert!(matches!(
+        connection
+            .questions(Some(&NativeSessionId("s1".into())))
+            .await
+            .unwrap_err(),
+        whalerein_hub::AdapterError::Protocol(_)
+    ));
+}
+
+#[tokio::test]
+async fn a_question_that_never_commits_is_unknown() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    let (_attached, connection) = attach(&fixture).await;
+    let session = NativeSessionId("s1".into());
+    fixture.dsh.state.projections.lock().unwrap()["values"]["userQuestions"] = json!({
+        "active": [{"callId": "c1", "state": "open", "questions": [{"id": "q1", "question": "pick", "options": [{"label": "A"}]}]}],
+        "settled": [],
+    });
+    fixture.dsh.question_behavior("no-commit");
+    let request = connection
+        .questions(Some(&session))
+        .await
+        .unwrap()
+        .remove(0);
+    let outcome = connection
+        .answer_question(
+            &request,
+            QuestionAnswer {
+                selected: vec!["A".into()],
+                free_text: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(outcome.is_unknown(), "{outcome:?}");
+}
+
+#[tokio::test]
+async fn runtime_state_reports_each_phase_and_model_selection() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    let (_attached, connection) = attach(&fixture).await;
+    let session = NativeSessionId("s1".into());
+    {
+        let mut state = fixture.dsh.state.runtime_state.lock().unwrap();
+        state["active"] = json!(false);
+        state["running"] = json!(false);
+    }
+    let state = connection.read_state(&session).await.unwrap();
+    assert_eq!(state.phase, "inactive");
+
+    {
+        let mut state = fixture.dsh.state.runtime_state.lock().unwrap();
+        state["active"] = json!(true);
+        state["running"] = json!(false);
+    }
+    assert_eq!(connection.read_state(&session).await.unwrap().phase, "idle");
+
+    fixture.dsh.state.projections.lock().unwrap()["values"]["modelSelection"] = json!({
+        "lastUsed": {"model": "chat"}
+    });
+    let state = connection.read_state(&session).await.unwrap();
+    assert_eq!(state.selected_model.as_deref(), Some("chat"));
+    assert_eq!(state.selected_effort, None);
+
+    fixture.dsh.state.projections.lock().unwrap()["values"]
+        .as_object_mut()
+        .unwrap()
+        .remove("modelSelection");
+    let state = connection.read_state(&session).await.unwrap();
+    assert_eq!(state.selected_model, None);
+    assert_eq!(state.selected_effort, None);
+}
+
+#[tokio::test]
+async fn model_catalogs_tolerate_sparse_metadata() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    let (_attached, connection) = attach(&fixture).await;
+    *fixture.dsh.state.catalog.lock().unwrap() = json!({
+        "groups": [
+            {"id": "a", "models": [{"id": "m"}]},
+            {"id": "b", "name": "B", "models": [
+                {"id": "n", "name": "N", "reasoning": {"efforts": [{"id": "low"}], "defaultEffort": "low"}}
+            ]},
+        ],
+    });
+    let catalog = connection
+        .models(&NativeSessionId("s1".into()))
+        .await
+        .unwrap();
+    assert_eq!(catalog.models[0].id, "a/m");
+    assert_eq!(catalog.models[0].label, "m");
+    assert!(catalog.models[0].efforts.is_empty());
+    assert_eq!(catalog.models[0].default_effort, None);
+    assert_eq!(catalog.models[1].label, "N");
+    assert_eq!(catalog.models[1].efforts, vec!["low"]);
+    assert_eq!(catalog.models[1].default_effort.as_deref(), Some("low"));
+
+    fixture
+        .dsh
+        .set_result("session/modelCatalog", json!({"groups": 5}));
+    assert!(matches!(
+        connection
+            .models(&NativeSessionId("s1".into()))
+            .await
+            .unwrap_err(),
+        whalerein_hub::AdapterError::Protocol(_)
+    ));
+}
+
+#[tokio::test]
+async fn queue_and_event_payloads_are_validated() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    let (_attached, connection) = attach(&fixture).await;
+    let session = NativeSessionId("s1".into());
+
+    fixture.dsh.set_result("session/state", json!({"queue": 5}));
+    assert!(matches!(
+        connection.queue(&session).await.unwrap_err(),
+        whalerein_hub::AdapterError::Protocol(_)
+    ));
+
+    fixture
+        .dsh
+        .set_result("session/events", json!({"records": "bad"}));
+    assert!(matches!(
+        connection
+            .read_history(&session, None, 10)
+            .await
+            .unwrap_err(),
+        whalerein_hub::AdapterError::Protocol(_)
+    ));
+    assert!(matches!(
+        connection
+            .execute(NativeCommand::Send {
+                request_id: "r".into(),
+                session: session.clone(),
+                input: TurnInput::Steer {
+                    turn: NativeTurnId("1".into()),
+                    text: "x".into(),
+                },
+            })
+            .await
+            .unwrap_err(),
+        whalerein_hub::AdapterError::Protocol(_)
+    ));
+}
+
+#[tokio::test]
+async fn history_limits_are_clamped_and_cursors_are_short_circuited() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    let (_attached, connection) = attach(&fixture).await;
+    let session = NativeSessionId("s1".into());
+    let page = connection
+        .list_sessions(Some("cursor".into()))
+        .await
+        .unwrap();
+    assert!(page.sessions.is_empty());
+    assert_eq!(page.completeness, whalerein_hub::Completeness::Complete);
+
+    connection.read_history(&session, None, 0).await.unwrap();
+    connection
+        .read_history(&session, None, 10_000)
+        .await
+        .unwrap();
+    let limits: Vec<u64> = fixture
+        .dsh
+        .requests()
+        .into_iter()
+        .filter(|request| request.method == "session/events")
+        .map(|request| request.payload["request"]["maxMessages"].as_u64().unwrap())
+        .collect();
+    assert_eq!(limits, vec![1, 500]);
+}
+
+#[tokio::test]
+async fn sessions_can_be_created_with_optional_fields() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    let (_attached, connection) = attach(&fixture).await;
+    let created = connection
+        .create_session(Some("/workspace"), Some("fast"))
+        .await
+        .unwrap();
+    assert_eq!(created.0, "new-session");
+    let request = fixture
+        .dsh
+        .requests()
+        .into_iter()
+        .find(|request| request.method == "session/create")
+        .unwrap();
+    assert_eq!(request.payload["request"]["cwd"], "/workspace");
+    assert_eq!(request.payload["request"]["agentPreset"], "fast");
+
+    let created = AgentConnection::create_session(
+        connection.as_ref(),
+        CreateRequest {
+            request_id: "req".into(),
+            cwd: Some("/other".into()),
+            workspace: None,
+            preset: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(created.native_id.0, "new-session");
+    assert!(created.title.is_empty());
+
+    fixture.dsh.set_result("session/create", json!({}));
+    assert!(matches!(
+        connection.create_session(None, None).await.unwrap_err(),
+        whalerein_hub::AdapterError::Protocol(_)
+    ));
+}
+
+#[tokio::test]
+async fn command_calls_reauthenticate_once_after_a_cookie_rotation() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    let (_attached, connection) = attach(&fixture).await;
+    fixture.dsh.rotate_cookie("whalerein_session=rotated");
+    let outcome = connection
+        .execute(NativeCommand::Send {
+            request_id: "r".into(),
+            session: NativeSessionId("s1".into()),
+            input: TurnInput::Text("hi".into()),
+        })
+        .await
+        .unwrap();
+    assert!(outcome.is_confirmed());
+    assert_eq!(fixture.dsh.state.connect_tokens.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn command_calls_report_unknown_when_the_bridge_is_gone() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    let (_attached, connection) = attach(&fixture).await;
+    fixture.plugin.remove_announcement();
+    fixture.dsh.rotate_cookie("whalerein_session=rotated");
+    let outcome = connection
+        .execute(NativeCommand::Send {
+            request_id: "r".into(),
+            session: NativeSessionId("s1".into()),
+            input: TurnInput::Text("hi".into()),
+        })
+        .await
+        .unwrap();
+    match outcome {
+        ExecutionOutcome::Unknown { detail } => {
+            assert!(detail.contains("Web peer call failed"))
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn approvals_validate_versions_expiry_and_guard_length() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    let (_attached, connection) = attach(&fixture).await;
+    let session = NativeSessionId("s1".into());
+    fixture.plugin.add_approval(approval_notice(
+        "s1",
+        "appr-invalid",
+        crate::connection::now_unix_ms() + 60_000,
+    ));
+    let request = connection
+        .approvals(Some(&session))
+        .await
+        .unwrap()
+        .remove(0);
+
+    let mut no_version = request.clone();
+    no_version.version = 0;
+    match connection
+        .resolve_approval(&no_version, Approve)
+        .await
+        .unwrap()
+    {
+        ExecutionOutcome::Rejected { code, .. } => assert_eq!(code, RejectCode::InvalidRequest),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let mut no_expiry = request.clone();
+    no_expiry.expires_at_unix_ms = 0;
+    match connection
+        .resolve_approval(&no_expiry, Approve)
+        .await
+        .unwrap()
+    {
+        ExecutionOutcome::Rejected { code, .. } => assert_eq!(code, RejectCode::InvalidRequest),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    let mut long_guard = request.clone();
+    long_guard.native_guard = "a".repeat(257);
+    match connection
+        .resolve_approval(&long_guard, Approve)
+        .await
+        .unwrap()
+    {
+        ExecutionOutcome::Rejected { code, .. } => assert_eq!(code, RejectCode::StaleTarget),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    assert_eq!(connection.approvals(None).await.unwrap().len(), 1);
+    let other_session = NativeSessionId("other".into());
+    assert!(connection
+        .approvals(Some(&other_session))
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn approval_receipts_must_carry_an_audit_and_plausible_time() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    let (_attached, connection) = attach(&fixture).await;
+    let session = NativeSessionId("s1".into());
+    fixture.plugin.add_approval(approval_notice(
+        "s1",
+        "appr-edge",
+        crate::connection::now_unix_ms() + 60_000,
+    ));
+    let request = connection
+        .approvals(Some(&session))
+        .await
+        .unwrap()
+        .remove(0);
+
+    let mut receipt = receipt_for(&request, "phone");
+    receipt.audit_id = None;
+    fixture
+        .plugin
+        .set_decision(DecisionResult::Confirmed { receipt });
+    assert!(connection
+        .resolve_approval(&request, Approve)
+        .await
+        .unwrap()
+        .is_unknown());
+
+    let mut receipt = receipt_for(&request, "phone");
+    receipt.settled_at_unix_ms = crate::connection::now_unix_ms() + 120_000;
+    fixture
+        .plugin
+        .set_decision(DecisionResult::Confirmed { receipt });
+    assert!(connection
+        .resolve_approval(&request, Approve)
+        .await
+        .unwrap()
+        .is_unknown());
+}
+
+#[tokio::test]
+async fn a_reject_decision_reconciles_with_the_rejected_audit() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    let (_attached, connection) = attach(&fixture).await;
+    fixture.dsh.set_events(vec![json!({
+        "type": "event",
+        "event": {
+            "type": "approval/decided",
+            "seq": 1,
+            "time": 1,
+            "data": {"id": "audit-1", "outcome": "rejected"},
+        },
+    })]);
+    fixture.plugin.add_approval(approval_notice(
+        "s1",
+        "appr-reject",
+        crate::connection::now_unix_ms() + 60_000,
+    ));
+    let request = connection
+        .approvals(Some(&NativeSessionId("s1".into())))
+        .await
+        .unwrap()
+        .remove(0);
+    let outcome = connection
+        .resolve_approval(&request, Decision::Reject)
+        .await
+        .unwrap();
+    assert!(outcome.is_confirmed(), "{outcome:?}");
+    assert_eq!(fixture.plugin.decided()[0].3, DecisionWire::Reject);
+}
+
+#[tokio::test]
+async fn an_unreachable_approval_bridge_is_unknown() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    let (_attached, connection) = attach(&fixture).await;
+    fixture.plugin.add_approval(approval_notice(
+        "s1",
+        "appr-gone",
+        crate::connection::now_unix_ms() + 60_000,
+    ));
+    let request = connection
+        .approvals(Some(&NativeSessionId("s1".into())))
+        .await
+        .unwrap()
+        .remove(0);
+    fixture.plugin.remove_announcement();
+    let outcome = connection
+        .resolve_approval(&request, Approve)
+        .await
+        .unwrap();
+    assert!(outcome.is_unknown(), "{outcome:?}");
+}
+
+#[tokio::test]
+async fn unsupported_operations_are_rejected_before_any_source_call() {
+    let options = FakePluginOptions {
+        features: vec![
+            crate::protocol::BridgeFeature::SessionList,
+            crate::protocol::BridgeFeature::SessionEvents,
+            crate::protocol::BridgeFeature::SessionState,
+        ],
+        ..FakePluginOptions::default()
+    };
+    let fixture = fixture_with(options).await;
+    let (_attached, connection) = attach(&fixture).await;
+    let session = NativeSessionId("s1".into());
+    assert!(matches!(
+        connection.previews(&session).await,
+        Err(whalerein_hub::AdapterError::Unsupported)
+    ));
+    assert!(matches!(
+        connection
+            .watch(
+                &session,
+                Interests {
+                    conversation: true,
+                    questions: false,
+                    approvals: false,
+                },
+            )
+            .await,
+        Err(whalerein_hub::AdapterError::Unsupported)
+    ));
+    assert!(matches!(
+        connection.models(&session).await,
+        Err(whalerein_hub::AdapterError::Unsupported)
+    ));
+    assert!(matches!(
+        connection.queue(&session).await,
+        Err(whalerein_hub::AdapterError::Unsupported)
+    ));
+    assert!(matches!(
+        connection.approvals(None).await,
+        Err(whalerein_hub::AdapterError::Unsupported)
+    ));
+    assert!(matches!(
+        connection.questions(Some(&session)).await,
+        Err(whalerein_hub::AdapterError::Unsupported)
+    ));
+    let request = ApprovalRequest {
+        native_id: "n".into(),
+        session: session.clone(),
+        turn: None,
+        tool_name: "bash".into(),
+        call_id: "c".into(),
+        reason: "r".into(),
+        version: 1,
+        expires_at_unix_ms: crate::connection::now_unix_ms() + 1_000,
+        native_guard: "g".into(),
+    };
+    assert!(matches!(
+        connection.resolve_approval(&request, Approve).await,
+        Err(whalerein_hub::AdapterError::Unsupported)
+    ));
+    let question = whalerein_hub::QuestionRequest {
+        native_id: "c\u{1f}q".into(),
+        session: session.clone(),
+        turn: None,
+        prompt: "?".into(),
+        options: vec![],
+        allows_free_text: true,
+        answers: Some(1),
+        version: 1,
+        expires_at_unix_ms: 0,
+        native_guard: "g".into(),
+    };
+    assert!(matches!(
+        connection
+            .answer_question(
+                &question,
+                QuestionAnswer {
+                    selected: vec![],
+                    free_text: None,
+                }
+            )
+            .await,
+        Err(whalerein_hub::AdapterError::Unsupported)
+    ));
+    assert!(matches!(
+        connection
+            .execute(NativeCommand::Interrupt {
+                session: session.clone(),
+                turn: None,
+            })
+            .await,
+        Err(whalerein_hub::AdapterError::Unsupported)
+    ));
+    assert!(matches!(
+        connection.create_session(None, None).await,
+        Err(whalerein_hub::AdapterError::Unsupported)
+    ));
+}
+
+#[tokio::test]
+async fn previews_require_a_live_announcement() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    let (_attached, connection) = attach(&fixture).await;
+    let session = NativeSessionId("s1".into());
+    fixture.plugin.remove_announcement();
+    assert!(matches!(
+        connection.previews(&session).await,
+        Err(whalerein_hub::AdapterError::Transport(_))
+    ));
+}
+
+#[tokio::test]
+async fn connection_accessors_expose_only_stable_versions() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    let (_attached, connection) = attach(&fixture).await;
+    assert_eq!(connection.profile(), "web");
+    assert_eq!(connection.bridge_version(), BRIDGE_VERSION);
+    assert_eq!(connection.dsh_version(), "0.2.2-rc.1");
 }

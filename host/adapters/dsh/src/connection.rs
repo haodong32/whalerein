@@ -1632,4 +1632,455 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].text, "ab");
     }
+
+    #[test]
+    fn rpc_codes_map_to_the_host_vocabulary() {
+        for (code, expected) in [
+            ("session/not-found", RejectCode::NotFound),
+            ("subagent/not-found", RejectCode::NotFound),
+            ("session/queue-item-not-found", RejectCode::NotFound),
+            ("session/steer-unavailable", RejectCode::Conflict),
+            ("session/conflict", RejectCode::Conflict),
+            ("agent-preset/conflict", RejectCode::Conflict),
+            ("session/agent-busy", RejectCode::Busy),
+            ("session/writer-held", RejectCode::Busy),
+            ("session/wait-timeout", RejectCode::Expired),
+            ("session/model-unavailable", RejectCode::InvalidRequest),
+            (
+                "session/provider-models-unavailable",
+                RejectCode::InvalidRequest,
+            ),
+            ("session/migration-required", RejectCode::Unsupported),
+            ("gateway/method-unavailable", RejectCode::Unsupported),
+            ("gateway/definition-unavailable", RejectCode::Unsupported),
+            ("gateway/input-invalid", RejectCode::InvalidRequest),
+            ("gateway/arguments-invalid", RejectCode::InvalidRequest),
+            ("remote-access/denied", RejectCode::ScopeDenied),
+            ("gateway/peer-disposed", RejectCode::Expired),
+            ("userQuestions/reply-queued", RejectCode::Conflict),
+            ("something/else", RejectCode::Internal),
+        ] {
+            assert_eq!(rpc_reject_code(code), expected, "{code}");
+        }
+    }
+
+    #[test]
+    fn channel_and_web_errors_keep_their_categories() {
+        assert!(matches!(
+            channel_error(ChannelError::ProtocolMismatch),
+            AdapterError::Protocol(_)
+        ));
+        assert!(matches!(
+            channel_error(ChannelError::Rejected("x".into())),
+            AdapterError::AttachmentRejected(_)
+        ));
+        assert!(matches!(
+            channel_error(ChannelError::Unauthorized),
+            AdapterError::AttachmentRejected(_)
+        ));
+        assert!(matches!(
+            channel_error(ChannelError::Unavailable),
+            AdapterError::Transport(_)
+        ));
+        assert!(matches!(
+            channel_error(ChannelError::Transport),
+            AdapterError::Transport(_)
+        ));
+        assert!(matches!(
+            channel_error(ChannelError::InvalidFrame),
+            AdapterError::Protocol(_)
+        ));
+
+        assert!(matches!(
+            web_error(WebError::Unauthorized),
+            AdapterError::Transport(_)
+        ));
+        assert!(matches!(
+            web_error(WebError::Transport),
+            AdapterError::Transport(_)
+        ));
+        assert!(matches!(
+            web_error(WebError::Handshake("x".into())),
+            AdapterError::AttachmentRejected(_)
+        ));
+        assert!(matches!(
+            web_error(WebError::Protocol("x".into())),
+            AdapterError::Protocol(_)
+        ));
+        match web_error(WebError::Rpc {
+            code: "c".into(),
+            message: "m".into(),
+            endpoint: "e".into(),
+        }) {
+            AdapterError::Protocol(detail) => {
+                assert!(detail.contains("e failed: c: m"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(
+            web_error(WebError::Stream("x".into())),
+            AdapterError::Transport(_)
+        ));
+    }
+
+    #[test]
+    fn session_rows_fall_back_to_the_native_id_for_a_title() {
+        let identity = InstanceIdentity {
+            product_key: "dsh".into(),
+            registration: "reg".into(),
+            incarnation: "inst".into(),
+            label: "DSH".into(),
+            store: whalerein_hub::StoreKind::Isolated,
+        };
+        let titled = summary_from_row(
+            &identity,
+            crate::protocol::WireSessionSummary {
+                session_id: "s1".into(),
+                updated_at: 7,
+                cwd: Some("/w".into()),
+                blank: false,
+                running: false,
+                parent_session_id: None,
+                origin: None,
+                projections: Some(crate::protocol::WireProjectionHints {
+                    values: json!({"title": "Title"}),
+                }),
+            },
+        );
+        assert_eq!(titled.title, "Title");
+        assert_eq!(titled.updated_at_unix_ms, 7);
+        assert_eq!(titled.scope.store_id.as_deref(), Some("reg"));
+
+        for projections in [
+            Some(crate::protocol::WireProjectionHints {
+                values: json!({"title": ""}),
+            }),
+            Some(crate::protocol::WireProjectionHints { values: json!({}) }),
+            None,
+        ] {
+            let row = summary_from_row(
+                &identity,
+                crate::protocol::WireSessionSummary {
+                    session_id: "s1".into(),
+                    updated_at: 0,
+                    cwd: None,
+                    blank: false,
+                    running: false,
+                    parent_session_id: None,
+                    origin: None,
+                    projections,
+                },
+            );
+            assert_eq!(row.title, "s1");
+        }
+    }
+
+    #[test]
+    fn approval_notices_keep_the_native_turn() {
+        let request = approval_from_notice(ApprovalNotice {
+            native_id: "n".into(),
+            session_id: "s".into(),
+            turn: Some("3".into()),
+            tool_name: "bash".into(),
+            call_id: "c".into(),
+            reason: "r".into(),
+            version: 2,
+            expires_at_unix_ms: 9,
+            native_guard: "g".into(),
+        });
+        assert_eq!(request.turn, Some(NativeTurnId("3".into())));
+        assert_eq!(request.session, NativeSessionId("s".into()));
+    }
+
+    #[test]
+    fn history_cursor_requires_exactly_three_numeric_parts() {
+        assert!(parse_history_cursor("v1:x:5").is_err());
+        assert!(parse_history_cursor("v1:10:y").is_err());
+        assert!(parse_history_cursor("v1:10:5:9").is_err());
+    }
+
+    fn receipt_for(request: &ApprovalRequest) -> crate::protocol::ApprovalReceipt {
+        crate::protocol::ApprovalReceipt {
+            native_id: request.native_id.clone(),
+            decision: DecisionWire::Approve,
+            winner: "phone".into(),
+            settled_at_unix_ms: now_unix_ms(),
+            request_version: request.version,
+            request_guard: request.native_guard.clone(),
+            plugin_instance: "i".into(),
+            audit_id: Some("a1".into()),
+            receipt_id: "r1".into(),
+        }
+    }
+
+    #[test]
+    fn receipt_validation_rejects_every_mismatched_binding() {
+        let request = approval();
+        let base = receipt_for(&request);
+        let cases: Vec<crate::protocol::ApprovalReceipt> = vec![
+            {
+                let mut receipt = base.clone();
+                receipt.native_id = "other".into();
+                receipt
+            },
+            {
+                let mut receipt = base.clone();
+                receipt.request_version = 2;
+                receipt
+            },
+            {
+                let mut receipt = base.clone();
+                receipt.request_guard = "other".into();
+                receipt
+            },
+            {
+                let mut receipt = base.clone();
+                receipt.decision = DecisionWire::Reject;
+                receipt
+            },
+            {
+                let mut receipt = base.clone();
+                receipt.plugin_instance = "other".into();
+                receipt
+            },
+            {
+                let mut receipt = base.clone();
+                receipt.receipt_id.clear();
+                receipt
+            },
+            {
+                let mut receipt = base.clone();
+                receipt.audit_id = None;
+                receipt
+            },
+            {
+                let mut receipt = base.clone();
+                receipt.audit_id = Some(String::new());
+                receipt
+            },
+            {
+                let mut receipt = base.clone();
+                receipt.settled_at_unix_ms = 0;
+                receipt
+            },
+            {
+                let mut receipt = base.clone();
+                receipt.settled_at_unix_ms = now_unix_ms() + 120_000;
+                receipt
+            },
+        ];
+        for receipt in cases {
+            let outcome = verify_receipt(
+                "i",
+                &request,
+                Decision::Approve,
+                crate::protocol::DecisionResult::Confirmed { receipt },
+            )
+            .unwrap();
+            assert!(outcome.is_unknown());
+        }
+
+        let unknown = verify_receipt(
+            "i",
+            &request,
+            Decision::Approve,
+            crate::protocol::DecisionResult::Unknown {
+                detail: "lost".into(),
+            },
+        )
+        .unwrap();
+        assert!(unknown.is_unknown());
+
+        let expired = verify_receipt(
+            "i",
+            &request,
+            Decision::Approve,
+            crate::protocol::DecisionResult::AlreadyResolved {
+                receipt: crate::protocol::ApprovalReceipt {
+                    winner: "expired".into(),
+                    ..base.clone()
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            expired,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::Expired,
+                detail: "approval was already settled by expired".into()
+            }
+        );
+
+        for result in [
+            crate::protocol::DecisionResult::Expired {
+                receipt: base.clone(),
+            },
+            crate::protocol::DecisionResult::GuardChanged {
+                receipt: base.clone(),
+            },
+        ] {
+            let outcome = verify_receipt("i", &request, Decision::Approve, result).unwrap();
+            assert!(matches!(outcome, ExecutionOutcome::Rejected { .. }));
+        }
+    }
+
+    #[test]
+    fn public_approval_digests_are_stable_and_bound() {
+        let request = approval();
+        let one = public_approval_digest(&request, "approval", "session");
+        assert_eq!(one.len(), 64);
+        assert_eq!(one, public_approval_digest(&request, "approval", "session"));
+        assert_ne!(one, public_approval_digest(&request, "approval", "other"));
+    }
+
+    #[test]
+    fn text_emptiness_ignores_whitespace() {
+        assert!(text_is_empty(" \n\t"));
+        assert!(!text_is_empty("x"));
+    }
+
+    fn watch_fixture() -> (LiveWatch, mpsc::Receiver<SourceEvent>) {
+        let (tx, rx) = mpsc::channel(8);
+        (
+            LiveWatch {
+                tx,
+                session: "s".into(),
+                home: PathBuf::from("/home/.dsh"),
+                registration: "reg".into(),
+                instance: "inst".into(),
+            },
+            rx,
+        )
+    }
+
+    #[tokio::test]
+    async fn live_watch_projects_snapshots_and_events() {
+        let (mut watch, mut rx) = watch_fixture();
+        watch
+            .handle_follow(json!({
+                "type": "snapshot",
+                "cursor": 6,
+                "records": [{"event": {
+                    "type": "user/message",
+                    "seq": 1,
+                    "time": 1,
+                    "data": {"id": "m1", "source": {"kind": "user"}, "content": [{"type": "text", "text": "hi"}]},
+                }}],
+            }))
+            .await;
+        match rx.recv().await.unwrap() {
+            SourceEvent::HistoryBatch {
+                messages, cursor, ..
+            } => {
+                assert_eq!(messages.len(), 1);
+                assert_eq!(cursor.0, "seq:6");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        watch
+            .handle_follow(json!({
+                "type": "event",
+                "event": {
+                    "type": "assistant/message",
+                    "seq": 7,
+                    "time": 7,
+                    "data": {"message": {"id": "m2", "content": [{"type": "text", "text": "reply"}]}},
+                },
+            }))
+            .await;
+        match rx.recv().await.unwrap() {
+            SourceEvent::HistoryBatch {
+                messages, cursor, ..
+            } => {
+                assert_eq!(messages[0].message_id, "m2");
+                assert_eq!(cursor.0, "seq:7");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        watch.handle_follow(json!({"type": "unknown"})).await;
+        watch
+            .handle_follow(json!({"type": "snapshot", "records": []}))
+            .await;
+        watch
+            .handle_follow(json!({"type": "event", "event": {"type": "noise"}}))
+            .await;
+        watch
+            .handle_follow(json!({"type": "event", "event": {"type": "user/message"}}))
+            .await;
+        assert!(tokio::time::timeout(Duration::from_millis(50), rx.recv())
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn live_watch_ignores_malformed_record_collections() {
+        let (watch, _rx) = watch_fixture();
+        assert!(watch.messages_from_records(None).is_empty());
+        assert!(watch.messages_from_records(Some(&json!("nope"))).is_empty());
+        assert!(watch
+            .messages_from_records(Some(&json!([{"no_event": true}])))
+            .is_empty());
+        assert!(watch
+            .messages_from_records(Some(&json!([{"event": {"type": "noise"}}])))
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn live_watch_projects_matching_approvals_and_gaps() {
+        let (mut watch, mut rx) = watch_fixture();
+        let notice = ApprovalNotice {
+            native_id: "n".into(),
+            session_id: "s".into(),
+            turn: None,
+            tool_name: "bash".into(),
+            call_id: "c".into(),
+            reason: "r".into(),
+            version: 1,
+            expires_at_unix_ms: 1,
+            native_guard: "g".into(),
+        };
+        watch
+            .handle_approval(crate::protocol::ChannelEvent::ApprovalRequested {
+                request: notice.clone(),
+            })
+            .await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            SourceEvent::ApprovalRequested(request) if request.native_id == "n"
+        ));
+
+        watch
+            .handle_approval(crate::protocol::ChannelEvent::ApprovalRequested {
+                request: ApprovalNotice {
+                    session_id: "other".into(),
+                    ..notice
+                },
+            })
+            .await;
+        assert!(tokio::time::timeout(Duration::from_millis(50), rx.recv())
+            .await
+            .is_err());
+
+        watch
+            .handle_approval(crate::protocol::ChannelEvent::ApprovalResolved {
+                native_id: "n".into(),
+            })
+            .await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            SourceEvent::ApprovalResolved { native_id } if native_id == "n"
+        ));
+
+        watch.gap("closed".into()).await;
+        match rx.recv().await.unwrap() {
+            SourceEvent::Gap { scope, reason } => {
+                assert!(scope.contains("reg:inst"));
+                assert!(scope.contains("$DSH_HOME"));
+                assert_eq!(reason, "closed");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
 }

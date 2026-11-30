@@ -625,6 +625,9 @@ fn uuid_like() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
     fn endpoints_are_restricted_to_gateway_segments() {
@@ -633,6 +636,11 @@ mod tests {
         assert!(!valid_endpoint("../secret"));
         assert!(!valid_endpoint("session//list"));
         assert!(!valid_endpoint(""));
+        assert!(!valid_endpoint("session/./list"));
+        assert!(!valid_endpoint("session/list/"));
+        assert!(!valid_endpoint("session/list?x=1"));
+        assert!(!valid_endpoint(&"a".repeat(129)));
+        assert!(!valid_endpoint("session/li st"));
     }
 
     #[test]
@@ -646,8 +654,551 @@ mod tests {
     #[test]
     fn loopback_classification_is_strict() {
         assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("127.9.9.9"));
         assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("[::1]"));
         assert!(!is_loopback_host("10.0.0.1"));
         assert!(!is_loopback_host("evil.example"));
+    }
+
+    fn web_peer(addr: SocketAddr, instance: &str) -> WebPeer {
+        WebPeer {
+            url: format!("http://{addr}/?token=t"),
+            origin: format!("http://{addr}"),
+            profile: "web".into(),
+            instance_id: instance.into(),
+            registration_id: "reg".into(),
+            bridge_version: "1.0.0".into(),
+            dsh_version: "0.2.2-rc.1".into(),
+        }
+    }
+
+    fn fake_session(origin: &str) -> WebPeerSession {
+        WebPeerSession {
+            client: reqwest::Client::new(),
+            origin: Url::parse(origin).unwrap(),
+            base: "/".into(),
+            cookie: "whalerein_session=secret".into(),
+            instance_id: "inst".into(),
+            bridge_version: "1.0.0".into(),
+            dsh_version: "0.2.2-rc.1".into(),
+            mux: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    fn found(location: &str, cookies: &[&str]) -> String {
+        let mut response = format!(
+            "HTTP/1.1 302 Found\r\nlocation: {location}\r\ncontent-length: 0\r\nconnection: close\r\n"
+        );
+        for cookie in cookies {
+            response.push_str(&format!("set-cookie: {cookie}; Path=/\r\n"));
+        }
+        response.push_str("\r\n");
+        response
+    }
+
+    fn status(code: u16) -> String {
+        format!("HTTP/1.1 {code} X\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+    }
+
+    #[derive(Clone)]
+    enum PostMode {
+        Status(u16),
+        Ok(Value),
+        Err { code: String, message: String },
+        WrongKind,
+        MismatchRpc,
+        NotJson,
+    }
+
+    fn rpc_response(request: &str, mode: &PostMode) -> String {
+        let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
+        let envelope: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        let rpc_id = envelope
+            .get("rpcId")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let payload = match mode {
+            PostMode::Status(code) => return status(*code),
+            PostMode::Ok(value) => serde_json::json!({
+                "type": "server-response",
+                "rpcId": rpc_id,
+                "result": {"ok": true, "value": value},
+            }),
+            PostMode::Err { code, message } => serde_json::json!({
+                "type": "server-response",
+                "rpcId": rpc_id,
+                "result": {"ok": false, "error": {"code": code, "message": message, "details": {}}},
+            }),
+            PostMode::WrongKind => serde_json::json!({
+                "type": "not-a-response",
+                "rpcId": rpc_id,
+                "result": {"ok": true, "value": null},
+            }),
+            PostMode::MismatchRpc => serde_json::json!({
+                "type": "server-response",
+                "rpcId": "wrong",
+                "result": {"ok": true, "value": null},
+            }),
+            PostMode::NotJson => {
+                return "HTTP/1.1 200 OK\r\ncontent-length: 7\r\nconnection: close\r\n\r\nnot-jsn"
+                    .into()
+            }
+        };
+        let text = serde_json::to_string(&payload).unwrap();
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            text.len(),
+            text
+        )
+    }
+
+    async fn server(connect_response: String, post: PostMode) -> SocketAddr {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let connect_response = connect_response.clone();
+                let post = post.clone();
+                tokio::spawn(async move {
+                    let mut data = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    loop {
+                        let read = stream.read(&mut buffer).await.unwrap_or(0);
+                        if read == 0 {
+                            break;
+                        }
+                        data.extend_from_slice(&buffer[..read]);
+                        let text = String::from_utf8_lossy(&data);
+                        if let Some(head_end) = text.find("\r\n\r\n") {
+                            let length = text[..head_end]
+                                .lines()
+                                .find_map(|line| {
+                                    line.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .and_then(|value| value.trim().parse::<usize>().ok())
+                                })
+                                .unwrap_or(0);
+                            if data.len() >= head_end + 4 + length {
+                                break;
+                            }
+                        }
+                        if data.len() > 64 * 1024 {
+                            break;
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&data).into_owned();
+                    let response = if request.starts_with("GET ") {
+                        connect_response
+                    } else {
+                        rpc_response(&request, &post)
+                    };
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        addr
+    }
+
+    async fn connect_with(connect_response: String) -> Result<WebPeerSession, WebError> {
+        let addr = server(connect_response, PostMode::Ok(Value::Null)).await;
+        WebPeerSession::connect(&web_peer(addr, "inst"), "inst").await
+    }
+
+    async fn connected(connect_response: String, post: PostMode) -> WebPeerSession {
+        let addr = server(connect_response, post).await;
+        WebPeerSession::connect(&web_peer(addr, "inst"), "inst")
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn error_codes_are_stable() {
+        assert_eq!(WebError::Transport.code(), "transport");
+        assert_eq!(WebError::Unauthorized.code(), "unauthorized");
+        assert_eq!(WebError::Handshake("x".into()).code(), "handshake");
+        assert_eq!(WebError::Protocol("x".into()).code(), "protocol");
+        assert_eq!(WebError::Stream("x".into()).code(), "stream");
+        assert_eq!(
+            WebError::Rpc {
+                endpoint: "e".into(),
+                code: "c".into(),
+                message: "m".into()
+            }
+            .code(),
+            "c"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_untrusted_peers_before_any_request() {
+        let peer = web_peer("127.0.0.1:1".parse().unwrap(), "inst");
+        assert!(matches!(
+            WebPeerSession::connect(&peer, "other").await.unwrap_err(),
+            WebError::Handshake(_)
+        ));
+
+        for url in [
+            "not-a-url",
+            "ftp://127.0.0.1/?token=t",
+            "http://10.0.0.1/?token=t",
+            "http://evil.example/?token=t",
+            "http://127.0.0.1/",
+            "http://127.0.0.1/?token=a&token=b",
+            "http://127.0.0.1/?token=",
+        ] {
+            let mut peer = peer.clone();
+            peer.url = url.into();
+            assert!(
+                matches!(
+                    WebPeerSession::connect(&peer, "inst").await.unwrap_err(),
+                    WebError::Handshake(_)
+                ),
+                "{url}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_maps_every_http_failure() {
+        assert!(matches!(
+            connect_with(status(401)).await.unwrap_err(),
+            WebError::Unauthorized
+        ));
+        assert!(matches!(
+            connect_with(status(403)).await.unwrap_err(),
+            WebError::Unauthorized
+        ));
+        match connect_with(status(500)).await.unwrap_err() {
+            WebError::Handshake(detail) => assert!(detail.contains("500")),
+            other => panic!("unexpected {other:?}"),
+        }
+        match connect_with(
+            "HTTP/1.1 302 Found\r\nset-cookie: a=b; Path=/\r\ncontent-length: 0\r\n\r\n".into(),
+        )
+        .await
+        .unwrap_err()
+        {
+            WebError::Handshake(detail) => assert!(detail.contains("mux destination")),
+            other => panic!("unexpected {other:?}"),
+        }
+        match connect_with(found("/elsewhere", &["a=b"]))
+            .await
+            .unwrap_err()
+        {
+            WebError::Handshake(detail) => assert!(detail.contains("Remote mux")),
+            other => panic!("unexpected {other:?}"),
+        }
+        match connect_with(found("./api/remote.mux", &[]))
+            .await
+            .unwrap_err()
+        {
+            WebError::Handshake(detail) => assert!(detail.contains("session cookie")),
+            other => panic!("unexpected {other:?}"),
+        }
+        match connect_with(found("./api/remote.mux", &["a=b", "c=d"]))
+            .await
+            .unwrap_err()
+        {
+            WebError::Handshake(detail) => assert!(detail.contains("session cookie")),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let mut peer = web_peer("127.0.0.1:1".parse().unwrap(), "inst");
+        peer.url = "http://127.0.0.1:1/?token=t".into();
+        assert!(matches!(
+            WebPeerSession::connect(&peer, "inst").await.unwrap_err(),
+            WebError::Transport
+        ));
+    }
+
+    #[tokio::test]
+    async fn connect_accepts_a_loopback_peer_and_hides_its_cookie() {
+        let session = connect_with(found("./api/remote.mux", &["whalerein_session=x"]))
+            .await
+            .unwrap();
+        assert_eq!(session.instance_id(), "inst");
+        assert_eq!(session.bridge_version(), "1.0.0");
+        assert_eq!(session.dsh_version(), "0.2.2-rc.1");
+        let debug = format!("{session:?}");
+        assert!(!debug.contains("whalerein_session=x"));
+        assert!(debug.contains("127.0.0.1"));
+        assert!(session.ws_url().unwrap().starts_with("ws://"));
+        assert!(session.ws_url().unwrap().ends_with("/api/remote.mux"));
+
+        let mut secure = fake_session("https://127.0.0.1:8443/dsh/");
+        secure.base = "/dsh/".into();
+        assert!(secure.ws_url().unwrap().starts_with("wss://"));
+        assert!(secure.ws_url().unwrap().contains("/dsh/api/remote.mux"));
+        assert!(!format!("{secure:?}").contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn calls_validate_endpoints_and_map_wire_failures() {
+        let session = fake_session("http://127.0.0.1:1");
+        assert!(matches!(
+            session.call("../bad", Value::Null).await.unwrap_err(),
+            WebError::Protocol(_)
+        ));
+        assert!(matches!(
+            session.call("session/list", Value::Null).await.unwrap_err(),
+            WebError::Transport
+        ));
+
+        let session = connected(found("./api/remote.mux", &["a=b"]), PostMode::Status(401)).await;
+        assert!(matches!(
+            session.call("session/list", Value::Null).await.unwrap_err(),
+            WebError::Unauthorized
+        ));
+
+        let session = connected(found("./api/remote.mux", &["a=b"]), PostMode::Status(500)).await;
+        assert!(matches!(
+            session.call("session/list", Value::Null).await.unwrap_err(),
+            WebError::Transport
+        ));
+
+        let session = connected(found("./api/remote.mux", &["a=b"]), PostMode::NotJson).await;
+        assert!(matches!(
+            session.call("session/list", Value::Null).await.unwrap_err(),
+            WebError::Protocol(_)
+        ));
+
+        let session = connected(found("./api/remote.mux", &["a=b"]), PostMode::WrongKind).await;
+        assert!(matches!(
+            session.call("session/list", Value::Null).await.unwrap_err(),
+            WebError::Protocol(_)
+        ));
+
+        let session = connected(found("./api/remote.mux", &["a=b"]), PostMode::MismatchRpc).await;
+        assert!(matches!(
+            session.call("session/list", Value::Null).await.unwrap_err(),
+            WebError::Protocol(_)
+        ));
+
+        let session = connected(
+            found("./api/remote.mux", &["a=b"]),
+            PostMode::Ok(serde_json::json!({"x": 1})),
+        )
+        .await;
+        assert_eq!(
+            session.call("session/list", Value::Null).await.unwrap()["x"],
+            1
+        );
+
+        let session = connected(
+            found("./api/remote.mux", &["a=b"]),
+            PostMode::Err {
+                code: "gateway/input-invalid".into(),
+                message: "bad input".into(),
+            },
+        )
+        .await;
+        match session.call("session/list", Value::Null).await.unwrap_err() {
+            WebError::Rpc { endpoint, code, .. } => {
+                assert_eq!(endpoint, "session/list");
+                assert_eq!(code, "gateway/input-invalid");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mux_is_cached_reset_and_streams_frames() {
+        let dsh = crate::fake::FakeDsh::start().await;
+        let peer = WebPeer {
+            url: dsh.url_with_token(),
+            origin: dsh.origin(),
+            profile: "web".into(),
+            instance_id: "inst".into(),
+            registration_id: "reg".into(),
+            bridge_version: "1.0.0".into(),
+            dsh_version: "0.2.2-rc.1".into(),
+        };
+        let session = WebPeerSession::connect(&peer, "inst").await.unwrap();
+        let first = session.mux().await.unwrap();
+        let second = session.mux().await.unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        session.reset_mux().await;
+        let third = session.mux().await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &third));
+
+        assert!(matches!(
+            third.open("../bad", Value::Null, 1).await.err().unwrap(),
+            WebError::Protocol(_)
+        ));
+
+        let mut stream = third
+            .open("session/follow", serde_json::json!({"request": {}}), 0)
+            .await
+            .unwrap();
+        let mut frames = 0;
+        while let Some(item) = stream.next().await {
+            item.unwrap();
+            frames += 1;
+        }
+        assert_eq!(frames, 4);
+        stream.close().await;
+
+        let mut failed = third.open("session/unknown", Value::Null, 1).await.unwrap();
+        assert!(matches!(
+            failed.next().await.unwrap().unwrap_err(),
+            WebError::Rpc { .. }
+        ));
+        assert!(failed.next().await.is_none());
+
+        let dropped = third
+            .open("session/follow", serde_json::json!({"request": {}}), 1)
+            .await
+            .unwrap();
+        drop(dropped);
+    }
+
+    #[tokio::test]
+    async fn mux_streams_cancel_and_track_their_table_entry() {
+        let (cancel, mut frames) = mpsc::channel(4);
+        let streams: StreamTable = Arc::new(Mutex::new(HashMap::new()));
+        let (data, rx) = mpsc::channel(1);
+        streams
+            .lock()
+            .unwrap()
+            .insert("stream-1".into(), data.clone());
+        let stream = MuxStream {
+            rx,
+            cancel,
+            stream_id: "stream-1".into(),
+            streams: streams.clone(),
+            finished: false,
+        };
+        stream.close().await;
+        assert!(streams.lock().unwrap().is_empty());
+        assert_eq!(frames.recv().await.unwrap().kind, "cancel");
+
+        let (cancel, mut frames) = mpsc::channel(4);
+        let streams: StreamTable = Arc::new(Mutex::new(HashMap::new()));
+        let (data, rx) = mpsc::channel(1);
+        streams
+            .lock()
+            .unwrap()
+            .insert("stream-2".into(), data.clone());
+        let stream = MuxStream {
+            rx,
+            cancel,
+            stream_id: "stream-2".into(),
+            streams: streams.clone(),
+            finished: false,
+        };
+        drop(stream);
+        assert!(streams.lock().unwrap().is_empty());
+        assert_eq!(frames.recv().await.unwrap().kind, "cancel");
+
+        let (cancel, _frames) = mpsc::channel(4);
+        let streams: StreamTable = Arc::new(Mutex::new(HashMap::new()));
+        let (_data, rx) = mpsc::channel(1);
+        let stream = MuxStream {
+            rx,
+            cancel,
+            stream_id: "stream-3".into(),
+            streams: streams.clone(),
+            finished: true,
+        };
+        drop(stream);
+        assert!(streams.lock().unwrap().is_empty());
+
+        let (tx, rx) = mpsc::channel(2);
+        let (cancel, _frames) = mpsc::channel(1);
+        let streams: StreamTable = Arc::new(Mutex::new(HashMap::new()));
+        let mut stream = MuxStream {
+            rx,
+            cancel,
+            stream_id: "stream-4".into(),
+            streams,
+            finished: false,
+        };
+        tx.send(Err(WebError::Stream("closed".into())))
+            .await
+            .unwrap();
+        drop(tx);
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap_err(),
+            WebError::Stream(_)
+        ));
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn dead_or_closed_mux_clients_refuse_streams() {
+        let dead = Arc::new(MuxClient {
+            tx: mpsc::channel(1).0,
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            alive: Arc::new(AtomicBool::new(false)),
+            next_stream: AtomicU64::new(1),
+        });
+        assert!(!dead.is_alive());
+        assert!(matches!(
+            dead.open("session/list", Value::Null, 1)
+                .await
+                .err()
+                .unwrap(),
+            WebError::Transport
+        ));
+
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let closed = MuxClient {
+            tx,
+            streams: Arc::new(Mutex::new(HashMap::new())),
+            alive: Arc::new(AtomicBool::new(true)),
+            next_stream: AtomicU64::new(1),
+        };
+        assert!(closed.is_alive());
+        assert!(matches!(
+            closed
+                .open("session/list", Value::Null, 1)
+                .await
+                .err()
+                .unwrap(),
+            WebError::Transport
+        ));
+    }
+
+    #[test]
+    fn client_frames_serialize_by_kind() {
+        let open = ClientFrame {
+            kind: "open",
+            stream_id: "s".into(),
+            endpoint: Some("session/list".into()),
+            payload: Some(serde_json::json!({"a": 1})),
+        };
+        assert_eq!(open.to_json()["type"], "open");
+        assert_eq!(open.to_json()["endpoint"], "session/list");
+        let cancel = ClientFrame {
+            kind: "cancel",
+            stream_id: "s".into(),
+            endpoint: None,
+            payload: None,
+        };
+        assert_eq!(cancel.to_json()["type"], "cancel");
+        let end = ClientFrame {
+            kind: "end",
+            stream_id: "s".into(),
+            endpoint: None,
+            payload: None,
+        };
+        assert_eq!(end.to_json()["type"], "end");
+    }
+
+    #[test]
+    fn generated_identifiers_look_like_uuids() {
+        let one = uuid_like();
+        let two = uuid_like();
+        assert_ne!(one, two);
+        assert_eq!(one.len(), 36);
+        assert_eq!(one.as_bytes()[14], b'4');
+        assert!(matches!(one.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
     }
 }

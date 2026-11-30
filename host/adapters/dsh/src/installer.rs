@@ -515,4 +515,433 @@ mod tests {
         assert!(matches!(outcome, InstallOutcome::Unsupported { .. }));
         assert!(!profile_dir(temp.path(), "missing").exists());
     }
+
+    enum Activity {
+        WriteVersion,
+        Succeed,
+        Fail,
+        SpawnError,
+    }
+
+    struct ScriptedRunner {
+        calls: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+        activity: Activity,
+        home: Option<PathBuf>,
+    }
+
+    #[async_trait]
+    impl CommandRunner for ScriptedRunner {
+        async fn run(&self, program: &str, args: &[String]) -> Result<CommandOutput, String> {
+            self.calls.lock().unwrap().push(
+                std::iter::once(program.to_string())
+                    .chain(args.iter().cloned())
+                    .collect(),
+            );
+            match self.activity {
+                Activity::WriteVersion => {
+                    if let (Some(home), Some(profile)) = (&self.home, args.get(2)) {
+                        write_installed(home, profile, crate::paths::BUNDLE_VERSION);
+                    }
+                    Ok(CommandOutput {
+                        success: true,
+                        stdout: "installed".into(),
+                        stderr: String::new(),
+                    })
+                }
+                Activity::Succeed => Ok(CommandOutput {
+                    success: true,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }),
+                Activity::Fail => Ok(CommandOutput {
+                    success: false,
+                    stdout: String::new(),
+                    stderr: "plugin manager failed".into(),
+                }),
+                Activity::SpawnError => Err("could not start dsh".into()),
+            }
+        }
+    }
+
+    fn write_installed(home: &Path, profile: &str, version: &str) {
+        let module = profile_dir(home, profile)
+            .join("node_modules")
+            .join(PLUGIN_PACKAGE);
+        std::fs::create_dir_all(&module).unwrap();
+        std::fs::write(
+            module.join("package.json"),
+            serde_json::to_vec(&serde_json::json!({"version": version})).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn announce(home: &Path, profile: &str, instance: &str, protocol: u32, version: &str) {
+        let announcement = crate::announce::Announcement {
+            protocol,
+            bridge_version: version.into(),
+            dsh_version: "0.2.2-rc.1".into(),
+            profile: profile.into(),
+            registration_id: format!("reg-{instance}"),
+            instance_id: instance.into(),
+            pid: 7,
+            started_at_unix_ms: 1,
+            addr: "127.0.0.1:9".into(),
+            features: vec![],
+        };
+        crate::paths::write_private_file(
+            &crate::paths::instances_dir(home).join(format!("{profile}-{instance}.json")),
+            &serde_json::to_vec(&announcement).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn scripted(
+        home: &Path,
+        activity: Activity,
+    ) -> (PluginInstaller, Arc<std::sync::Mutex<Vec<Vec<String>>>>) {
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let installer = PluginInstaller::new(
+            home.to_path_buf(),
+            PathBuf::from("/bundle"),
+            "dsh",
+            Arc::new(ScriptedRunner {
+                calls: calls.clone(),
+                activity,
+                home: Some(home.to_path_buf()),
+            }),
+        );
+        (installer, calls)
+    }
+
+    #[test]
+    fn profiles_are_sorted_and_skip_non_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        for name in ["web-b", "web-a", "node_modules"] {
+            std::fs::create_dir_all(profile_dir(home, name)).unwrap();
+        }
+        std::fs::write(profiles_dir(home).join("plain-file"), b"x").unwrap();
+        let installer =
+            PluginInstaller::default_runner(home.to_path_buf(), PathBuf::from("/bundle"), "dsh");
+        assert_eq!(installer.profiles(), vec!["web-a", "web-b"]);
+        let empty = tempfile::tempdir().unwrap();
+        let installer =
+            PluginInstaller::default_runner(empty.path().to_path_buf(), PathBuf::from("/b"), "dsh");
+        assert!(installer.profiles().is_empty());
+    }
+
+    #[test]
+    fn inspect_reports_installed_version_and_live_compatibility() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        profile(home, "web");
+        write_installed(home, "web", crate::paths::BUNDLE_VERSION);
+        announce(
+            home,
+            "web",
+            "inst-1",
+            crate::protocol::BRIDGE_PROTOCOL,
+            crate::paths::BUNDLE_VERSION,
+        );
+        let installer =
+            PluginInstaller::default_runner(home.to_path_buf(), PathBuf::from("/bundle"), "dsh");
+        let installation = installer.inspect("web");
+        assert!(installation.installed());
+        assert!(!installation.offline());
+        assert!(!installation.restart_required);
+        assert_eq!(installation.live.len(), 1);
+        assert_eq!(installation.live[0].pid, 7);
+        assert_eq!(installation.expected_version, crate::paths::BUNDLE_VERSION);
+
+        announce(home, "web", "inst-2", 0, "0.9.0");
+        let installation = installer.inspect("web");
+        assert!(installation.restart_required);
+        assert!(installation.live.iter().any(|state| !state.compatible));
+    }
+
+    #[tokio::test]
+    async fn install_refuses_invalid_or_missing_profiles() {
+        let temp = tempfile::tempdir().unwrap();
+        let (installer, calls) = scripted(temp.path(), Activity::Succeed);
+        let outcome = installer.install("../web").await;
+        assert!(matches!(outcome, InstallOutcome::Unsupported { .. }));
+        let outcome = installer.install("missing").await;
+        assert!(matches!(outcome, InstallOutcome::Unsupported { .. }));
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn install_upgrades_an_old_bundle_and_flags_a_live_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let dir = profile_dir(home, "web");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "dependencies": {"@whalerein/hub-dsh-bridge": "0.9.0"},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        announce(
+            home,
+            "web",
+            "inst-1",
+            crate::protocol::BRIDGE_PROTOCOL,
+            crate::paths::BUNDLE_VERSION,
+        );
+        let (installer, calls) = scripted(home, Activity::WriteVersion);
+        let outcome = installer.install("web").await;
+        assert_eq!(
+            outcome,
+            InstallOutcome::Installed {
+                restart_required: true
+            }
+        );
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls[0],
+            vec![
+                "dsh".to_string(),
+                "plugin".to_string(),
+                "--profile".to_string(),
+                "web".to_string(),
+                "add".to_string(),
+                "/bundle".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn install_maps_every_manager_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let dir = profile_dir(home, "web");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "dependencies": {"@whalerein/hub-dsh-bridge": "0.9.0"},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (installer, _) = scripted(home, Activity::Fail);
+        match installer.install("web").await {
+            InstallOutcome::Failed { detail } => assert!(detail.contains("plugin manager failed")),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let (installer, _) = scripted(home, Activity::SpawnError);
+        match installer.install("web").await {
+            InstallOutcome::Failed { detail } => assert!(detail.contains("could not start dsh")),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let (installer, _) = scripted(home, Activity::Succeed);
+        match installer.install("web").await {
+            InstallOutcome::Failed { detail } => {
+                assert!(detail.contains("did not record the bundled version"))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn preview_lists_live_and_offline_registrations_only_for_one_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        profile(home, "web");
+        write_installed(home, "web", "1.2.3");
+        announce(
+            home,
+            "web",
+            "inst-live",
+            crate::protocol::BRIDGE_PROTOCOL,
+            crate::paths::BUNDLE_VERSION,
+        );
+        announce(
+            home,
+            "other",
+            "inst-other",
+            crate::protocol::BRIDGE_PROTOCOL,
+            crate::paths::BUNDLE_VERSION,
+        );
+        std::fs::create_dir_all(instances_dir(home).join("web-offline")).unwrap();
+        std::fs::create_dir_all(instances_dir(home).join("web")).unwrap();
+        let installer =
+            PluginInstaller::default_runner(home.to_path_buf(), PathBuf::from("/bundle"), "dsh");
+        let preview = installer.preview_uninstall("web");
+        assert_eq!(preview.installed_version.as_deref(), Some("1.2.3"));
+        assert_eq!(preview.registrations.len(), 3);
+        assert!(preview
+            .registrations
+            .iter()
+            .any(|registration| registration.live && registration.instance_id == "inst-live"));
+        assert!(preview
+            .registrations
+            .iter()
+            .any(|registration| !registration.live && registration.registration_id == "web"));
+        assert!(preview
+            .registrations
+            .iter()
+            .all(|registration| registration.profile == "web"));
+        assert!(preview
+            .registrations
+            .windows(2)
+            .all(|pair| pair[0].registration_id <= pair[1].registration_id));
+    }
+
+    #[tokio::test]
+    async fn uninstall_requires_an_installation_and_valid_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let (installer, calls) = scripted(temp.path(), Activity::Succeed);
+        assert_eq!(
+            installer.uninstall("missing").await,
+            UninstallOutcome::NotInstalled
+        );
+        assert_eq!(
+            installer.uninstall("../web").await,
+            UninstallOutcome::CleanupPending {
+                detail: "invalid DSH profile name".into()
+            }
+        );
+        assert!(calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn uninstall_withdraws_access_before_removing_the_package() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        profile(home, "web");
+        write_installed(home, "web", crate::paths::BUNDLE_VERSION);
+        announce(
+            home,
+            "web",
+            "inst-1",
+            crate::protocol::BRIDGE_PROTOCOL,
+            crate::paths::BUNDLE_VERSION,
+        );
+        let (installer, calls) = scripted(home, Activity::Succeed);
+        assert_eq!(installer.uninstall("web").await, UninstallOutcome::Removed);
+        assert!(!instances_dir(home).join("web-inst-1.json").exists());
+        let calls = calls.lock().unwrap();
+        assert_eq!(
+            calls[0],
+            vec![
+                "dsh".to_string(),
+                "plugin".to_string(),
+                "--profile".to_string(),
+                "web".to_string(),
+                "remove".to_string(),
+                PLUGIN_PACKAGE.to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn uninstall_reports_cleanup_pending_when_the_manager_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        profile(home, "fail");
+        write_installed(home, "fail", "1.0.0");
+        profile(home, "spawn");
+        write_installed(home, "spawn", "1.0.0");
+
+        let (installer, _) = scripted(home, Activity::Fail);
+        match installer.uninstall("fail").await {
+            UninstallOutcome::CleanupPending { detail } => {
+                assert!(detail.contains("plugin manager failed"))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let (installer, _) = scripted(home, Activity::SpawnError);
+        match installer.uninstall("spawn").await {
+            UninstallOutcome::CleanupPending { detail } => {
+                assert!(detail.contains("could not start dsh"))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn withdraw_access_removes_only_names_owned_by_one_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let root = instances_dir(home);
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        std::fs::create_dir_all(root.join("web-child")).unwrap();
+        std::fs::create_dir_all(root.join("webby")).unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        std::fs::write(root.join("web-file.json"), b"x").unwrap();
+        std::fs::write(root.join("other-file.json"), b"x").unwrap();
+        let installer =
+            PluginInstaller::default_runner(home.to_path_buf(), PathBuf::from("/bundle"), "dsh");
+        installer.withdraw_access("web");
+        assert!(!root.join("web").exists());
+        assert!(!root.join("web-child").exists());
+        assert!(root.join("webby").exists());
+        assert!(root.join("other").exists());
+        assert!(root.join("other-file.json").exists());
+        assert!(!root.join("web-file.json").exists());
+    }
+
+    #[test]
+    fn installed_version_accepts_declared_ranges_and_node_modules() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let dir = profile_dir(home, "web");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "dependencies": {"@whalerein/hub-dsh-bridge": "^1.2.3"},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(installed_version(&dir).as_deref(), Some("1.2.3"));
+
+        std::fs::write(
+            dir.join("package.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "dependencies": {"@whalerein/hub-dsh-bridge": "1.4.0"},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(installed_version(&dir).as_deref(), Some("1.4.0"));
+
+        std::fs::write(
+            dir.join("package.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "dependencies": {"@whalerein/hub-dsh-bridge": "workspace:*"},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(installed_version(&dir).is_none());
+
+        write_installed(home, "web", "2.0.0");
+        assert_eq!(installed_version(&dir).as_deref(), Some("2.0.0"));
+    }
+
+    #[test]
+    fn read_live_reuses_the_announcement_reader() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        profile(home, "web");
+        announce(
+            home,
+            "web",
+            "inst-1",
+            crate::protocol::BRIDGE_PROTOCOL,
+            crate::paths::BUNDLE_VERSION,
+        );
+        let path = instances_dir(home).join("web-inst-1.json");
+        assert!(read_live(home, &path).is_some());
+        assert!(read_live(home, &home.join("outside.json")).is_none());
+    }
 }

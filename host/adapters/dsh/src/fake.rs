@@ -63,6 +63,10 @@ pub struct FakeDshState {
     pub connect_tokens: Mutex<Vec<String>>,
     pub interactions: Mutex<Vec<String>>,
     pub open_streams: AtomicUsize,
+    /// Endpoint overrides and failures let tests drive every Host branch
+    /// without teaching the fake product-specific behavior.
+    results: Mutex<HashMap<String, Value>>,
+    failures: Mutex<HashMap<String, (String, String)>>,
     question: Mutex<QuestionBehavior>,
     seen_answer: Mutex<Option<Value>>,
 }
@@ -122,6 +126,8 @@ impl FakeDsh {
             connect_tokens: Mutex::new(Vec::new()),
             interactions: Mutex::new(Vec::new()),
             open_streams: AtomicUsize::new(0),
+            results: Mutex::new(HashMap::new()),
+            failures: Mutex::new(HashMap::new()),
             question: Mutex::new(QuestionBehavior::AcceptCommitSame),
             seen_answer: Mutex::new(None),
         });
@@ -174,6 +180,23 @@ impl FakeDsh {
 
     pub fn ws_frames(&self) -> Vec<Value> {
         self.state.ws_frames.lock().unwrap().clone()
+    }
+
+    /// Return a fixed result for one endpoint instead of its scripted behavior.
+    pub fn set_result(&self, endpoint: &str, value: Value) {
+        self.state
+            .results
+            .lock()
+            .unwrap()
+            .insert(endpoint.to_string(), value);
+    }
+
+    /// Make one endpoint fail with an RPC error envelope.
+    pub fn fail_rpc(&self, endpoint: &str, code: &str, message: &str) {
+        self.state.failures.lock().unwrap().insert(
+            endpoint.to_string(),
+            (code.to_string(), message.to_string()),
+        );
     }
 }
 
@@ -310,6 +333,12 @@ fn dispatch(
     endpoint: &str,
     payload: Value,
 ) -> Result<Value, (String, String)> {
+    if let Some((code, message)) = state.failures.lock().unwrap().get(endpoint).cloned() {
+        return Err((code, message));
+    }
+    if let Some(value) = state.results.lock().unwrap().get(endpoint).cloned() {
+        return Ok(value);
+    }
     match endpoint {
         "session/list" => {
             let sessions = state.sessions.lock().unwrap().clone();
