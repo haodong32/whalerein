@@ -68,7 +68,8 @@ processes keep running; Hub never stops or restarts them on exit.
   selected model state, typed history pages, pending approvals and question
   batches, and the command family including question answers with settled
   receipts; ListModels returns source groups and CreateSession a ready
-  lifecycle receipt; GetCommandResult recovers a durable command outcome
+  lifecycle receipt; a confirmed fork registers the child alias and returns a
+  fork lifecycle receipt; GetCommandResult recovers a durable command outcome
   without re-dispatch.
 - watch baselines, sealed history/reset events on the Host event topic,
   version checks and unwatch; question readiness with a complete empty
