@@ -1,5 +1,4 @@
 use base64::engine::general_purpose::STANDARD;
-use base64::Engine as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 

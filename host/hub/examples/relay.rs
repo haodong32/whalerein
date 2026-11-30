@@ -33,6 +33,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_send()
     .with_create()
     .with_models()
+    .with_history(vec![whalerein_hub::HistoryMessage {
+        message_id: "m1".into(),
+        role: "user".into(),
+        text: "hello from history".into(),
+    }])
     .with_session(whalerein_hub::synthetic::session(
         "native-1",
         "Example session",

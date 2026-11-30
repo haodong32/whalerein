@@ -1077,6 +1077,73 @@ impl HostRouter {
         })
     }
 
+    fn history_response(
+        &self,
+        receipt: &crate::OperationReceipt,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        let value = receipt
+            .result
+            .clone()
+            .ok_or((ErrorCode::Internal, "history result missing".into()))?;
+        let page: crate::HistoryPage = serde_json::from_value(value)
+            .map_err(|_| (ErrorCode::Internal, "history result invalid".into()))?;
+        let session_id = receipt
+            .session
+            .as_ref()
+            .map(|session| session.as_str().to_string())
+            .unwrap_or_default();
+        let session = whalerein_proto::SessionKey {
+            host_id: self.host_id.clone(),
+            session_id,
+        };
+        let changes = page
+            .messages
+            .into_iter()
+            .map(|message| whalerein_proto::MessageUpsert {
+                message: Some(whalerein_proto::ConversationMessage {
+                    message_id: message.message_id,
+                    role: role_code(&message.role),
+                    blocks: vec![whalerein_proto::ContentBlock {
+                        block_id: "text".into(),
+                        content: Some(whalerein_proto::content_block::Content::Text(
+                            whalerein_proto::TextContent { text: message.text },
+                        )),
+                    }],
+                    authored_at_unix_ms: 0,
+                    delivery_id: String::new(),
+                }),
+                origin: None,
+            })
+            .collect();
+        let from = page
+            .next_cursor
+            .as_ref()
+            .map(|cursor| cursor.0.clone())
+            .unwrap_or_else(|| "history-end".to_string());
+        let start = "history-start".to_string();
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::HistoryPage(
+                whalerein_proto::HistoryPage {
+                    session: Some(session),
+                    batch: Some(whalerein_proto::HistoryBatch {
+                        from_cursor: start,
+                        to_cursor: from.clone(),
+                        batch_id: receipt.operation_id.clone(),
+                        changes,
+                        projection_id: "whalerein/synthetic/v1".into(),
+                    }),
+                    cut_cursor: from.clone(),
+                    complete: page.complete,
+                    snapshot: false,
+                    continuation: from,
+                    projection_id: "whalerein/synthetic/v1".into(),
+                    source: whalerein_proto::HistorySource::Online as i32,
+                },
+            )),
+            ..Default::default()
+        })
+    }
+
     fn list_sources(&self, device: &DeviceId) -> Result<ResponsePayload, (ErrorCode, String)> {
         let catalog = self.hub.catalog(device).map_err(hub_error)?;
         let generation = catalog
@@ -1170,6 +1237,7 @@ impl HostRouter {
         payload: request_payload::Payload,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let (kind, target, payload) = map_operation(payload)?;
+        let is_history = kind == OperationKind::ReadHistory;
         let operation = RoutedOperation {
             operation_id: if request.command_id.is_empty() {
                 request.request_id.clone()
@@ -1188,15 +1256,20 @@ impl HostRouter {
             .await
             .map_err(hub_error)?;
         match receipt.state {
-            ReceiptState::Confirmed => Ok(ResponsePayload {
-                payload: Some(response_payload::Payload::CommandAccepted(
-                    whalerein_proto::CommandAccepted {
-                        message_id: receipt.operation_id.clone(),
-                        delivery_id: receipt.operation_id.clone(),
-                    },
-                )),
-                ..Default::default()
-            }),
+            ReceiptState::Confirmed => {
+                if is_history {
+                    return self.history_response(&receipt);
+                }
+                Ok(ResponsePayload {
+                    payload: Some(response_payload::Payload::CommandAccepted(
+                        whalerein_proto::CommandAccepted {
+                            message_id: receipt.operation_id.clone(),
+                            delivery_id: receipt.operation_id.clone(),
+                        },
+                    )),
+                    ..Default::default()
+                })
+            }
             ReceiptState::Rejected | ReceiptState::Denied | ReceiptState::FailedBeforeDispatch => {
                 Err((
                     error_code_for(receipt.detail.as_deref()),
@@ -1295,6 +1368,17 @@ impl HostRouter {
     }
 }
 
+fn role_code(role: &str) -> i32 {
+    use whalerein_proto::MessageRole;
+    match role {
+        "user" => MessageRole::User as i32,
+        "assistant" => MessageRole::Assistant as i32,
+        "tool" => MessageRole::Tool as i32,
+        "notice" => MessageRole::Notice as i32,
+        _ => MessageRole::Unspecified as i32,
+    }
+}
+
 fn map_operation(
     payload: request_payload::Payload,
 ) -> Result<(OperationKind, OperationTarget, OperationPayload), (ErrorCode, String)> {
@@ -1336,6 +1420,28 @@ fn map_operation(
                     decision,
                     digest_hex: hex::encode(resolve.expected_digest),
                     version: resolve.expected_version,
+                },
+            ))
+        }
+        P::ReadHistory(read) => {
+            let target = session(&read.session_id)?;
+            let cursor = if !read.after_cursor.is_empty() {
+                Some(crate::HistoryCursor(read.after_cursor))
+            } else if !read.continuation.is_empty() {
+                Some(crate::HistoryCursor(read.continuation))
+            } else {
+                None
+            };
+            Ok((
+                OperationKind::ReadHistory,
+                target,
+                OperationPayload::ReadHistory {
+                    cursor,
+                    limit: if read.max_messages == 0 {
+                        100
+                    } else {
+                        read.max_messages as usize
+                    },
                 },
             ))
         }

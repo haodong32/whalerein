@@ -2175,3 +2175,87 @@ async fn pairing_finish_must_name_the_host() {
         whalerein_proto::ErrorCode::Forbidden as i32
     );
 }
+
+#[tokio::test]
+async fn history_reads_return_typed_text_changes() {
+    let (hub, router, mut device) = fixture().await;
+    let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
+        crate::synthetic::SyntheticInstanceSpec::new(
+            "reg-a",
+            "reg-a",
+            "reg-a",
+            crate::StoreKind::Isolated,
+        )
+        .with_send()
+        .with_history(vec![
+            crate::HistoryMessage {
+                message_id: "m1".into(),
+                role: "user".into(),
+                text: "hello".into(),
+            },
+            crate::HistoryMessage {
+                message_id: "m2".into(),
+                role: "system".into(),
+                text: "notice".into(),
+            },
+        ])
+        .with_session(crate::synthetic::session(
+            "native-1", "One", true, true, None,
+        )),
+    ]));
+    let _ = hub.register_adapter(adapter.clone());
+    let candidate = adapter.candidate("reg-a").unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    establish(&router, &mut device).await;
+    let sessions = query(
+        &router,
+        &mut device,
+        "q-h-list",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: Some(instance.public_id.clone()),
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(sessions) = sessions.payload.unwrap() else {
+        panic!("sessions");
+    };
+    let session = sessions.sessions[0].session_id.clone();
+    let page = query(
+        &router,
+        &mut device,
+        "q-history",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ReadHistory(
+                whalerein_proto::HistoryRead {
+                    session_id: session.clone(),
+                    max_messages: 10,
+                    ..Default::default()
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::HistoryPage(page) = page.payload.unwrap() else {
+        panic!("history page");
+    };
+    assert_eq!(page.session.as_ref().unwrap().session_id, session);
+    assert!(page.complete);
+    let batch = page.batch.unwrap();
+    assert_eq!(batch.changes.len(), 2);
+    assert_eq!(
+        batch.changes[1].message.as_ref().unwrap().role,
+        whalerein_proto::MessageRole::Unspecified as i32
+    );
+    let change = &batch.changes[0];
+    let message = change.message.as_ref().unwrap();
+    assert_eq!(message.message_id, "m1");
+    assert_eq!(message.role, whalerein_proto::MessageRole::User as i32);
+    assert!(matches!(
+        message.blocks[0].content,
+        Some(whalerein_proto::content_block::Content::Text(_))
+    ));
+}
