@@ -1145,10 +1145,7 @@ impl HostRouter {
             request_payload::Payload::ReadMessageReply(reply) => {
                 self.read_message_reply(device, reply).await
             }
-            request_payload::Payload::GetCommandResult(_) => Err((
-                ErrorCode::UnsupportedCapability,
-                "command result lookups are not served by this Host".into(),
-            )),
+            request_payload::Payload::GetCommandResult(get) => self.get_command_result(device, get),
             request_payload::Payload::ReadSessionModel(read) => {
                 self.read_session_model(device, read).await
             }
@@ -1199,6 +1196,76 @@ impl HostRouter {
                     next_cursor: String::new(),
                     stamp: Some(stamp),
                     complete: true,
+                },
+            )),
+            ..Default::default()
+        })
+    }
+
+    fn get_command_result(
+        &self,
+        device: &DeviceId,
+        request: whalerein_proto::GetCommandResult,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        let row = self
+            .hub
+            .command_result(device, &request.command_id)
+            .map_err(hub_error)?;
+        let Some(row) = row else {
+            return Ok(ResponsePayload {
+                payload: Some(response_payload::Payload::CommandResult(
+                    whalerein_proto::CommandResult {
+                        found: false,
+                        status: whalerein_proto::OnlineStatus::Unknown as i32,
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            });
+        };
+        let (status, error_code) = match row.state {
+            crate::store::JournalState::Confirmed => (
+                whalerein_proto::OnlineStatus::Succeeded,
+                ErrorCode::Unspecified,
+            ),
+            crate::store::JournalState::Rejected => (
+                whalerein_proto::OnlineStatus::Rejected,
+                error_code_for(row.code.as_deref()),
+            ),
+            crate::store::JournalState::Denied => (
+                whalerein_proto::OnlineStatus::Rejected,
+                error_code_for(row.detail.as_deref()),
+            ),
+            crate::store::JournalState::FailedBeforeDispatch => (
+                whalerein_proto::OnlineStatus::Failed,
+                error_code_for(row.code.as_deref()),
+            ),
+            crate::store::JournalState::Admitted | crate::store::JournalState::Unknown => (
+                whalerein_proto::OnlineStatus::Unknown,
+                ErrorCode::Unspecified,
+            ),
+        };
+        let result_payload = if status == whalerein_proto::OnlineStatus::Succeeded {
+            ResponsePayload {
+                payload: Some(response_payload::Payload::CommandAccepted(
+                    whalerein_proto::CommandAccepted {
+                        message_id: row.operation_id.clone(),
+                        delivery_id: row.operation_id,
+                    },
+                )),
+                ..Default::default()
+            }
+            .encode_to_vec()
+        } else {
+            Vec::new()
+        };
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::CommandResult(
+                whalerein_proto::CommandResult {
+                    found: true,
+                    status: status as i32,
+                    result_payload,
+                    error_code: error_code as i32,
                 },
             )),
             ..Default::default()

@@ -960,6 +960,23 @@ impl Hub {
         Ok(routed_approval(row, instance))
     }
 
+    /// Durable journal row for one command issued by this device grant.
+    pub fn command_result(
+        &self,
+        device: &DeviceId,
+        command_id: &str,
+    ) -> HubResult<Option<crate::store::JournalRow>> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Read) {
+            return Err(HubError::RightDenied);
+        }
+        Ok(self
+            .store
+            .journal_entry(binding.authority.as_str(), &grant.grant_id, command_id)?)
+    }
+
     /// Pending question facts for one device, optionally scoped to a session.
     pub fn questions(
         &self,

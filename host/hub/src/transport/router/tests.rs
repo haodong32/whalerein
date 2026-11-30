@@ -1875,31 +1875,27 @@ async fn authorize_and_commit_require_a_staged_candidate() {
 }
 
 #[tokio::test]
-async fn unimplemented_query_families_fail_typed() {
+async fn a_missing_command_result_is_reported_as_not_found() {
     let (_hub, router, mut device) = fixture().await;
     establish(&router, &mut device).await;
-    let _session = "0123456789abcdef0123456789abcdef".to_string();
-    let payloads = vec![request_payload::Payload::GetCommandResult(
-        whalerein_proto::GetCommandResult {
-            command_id: "c".into(),
+    let result = query(
+        &router,
+        &mut device,
+        "q-missing-command",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetCommandResult(
+                whalerein_proto::GetCommandResult {
+                    command_id: "missing-command".into(),
+                },
+            )),
         },
-    )];
-    for (index, payload) in payloads.into_iter().enumerate() {
-        let result = query_host(
-            &router,
-            &mut device,
-            &format!("q-unsupported-{index}"),
-            RequestPayload {
-                payload: Some(payload),
-            },
-        )
-        .await;
-        assert_eq!(
-            result.error_code,
-            whalerein_proto::ErrorCode::UnsupportedCapability as i32,
-            "{index}: {result:?}"
-        );
-    }
+    )
+    .await;
+    let response_payload::Payload::CommandResult(result) = result.payload.unwrap() else {
+        panic!("command result");
+    };
+    assert!(!result.found);
+    assert_eq!(result.status, whalerein_proto::OnlineStatus::Unknown as i32);
 }
 
 #[tokio::test]
@@ -3275,4 +3271,86 @@ async fn a_failed_result_upload_falls_back_to_inline() {
     };
     assert_eq!(page.batch.unwrap().changes.len(), 300);
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_confirmed_command_is_recoverable_by_id() {
+    let (hub, router, mut device) = fixture().await;
+    let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
+        crate::synthetic::SyntheticInstanceSpec::new(
+            "reg-a",
+            "reg-a",
+            "reg-a",
+            crate::StoreKind::Isolated,
+        )
+        .with_send()
+        .with_session(crate::synthetic::session(
+            "native-1", "One", true, true, None,
+        )),
+    ]));
+    let _ = hub.register_adapter(adapter.clone());
+    let candidate = adapter.candidate("reg-a").unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    establish(&router, &mut device).await;
+    let sessions = query(
+        &router,
+        &mut device,
+        "q-rc-list",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: None,
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(sessions) = sessions.payload.unwrap() else {
+        panic!("sessions");
+    };
+    let accepted = query(
+        &router,
+        &mut device,
+        "q-rc-send",
+        RequestPayload {
+            payload: Some(request_payload::Payload::SendMessage(
+                whalerein_proto::SendMessage {
+                    session_id: sessions.sessions[0].session_id.clone(),
+                    text: "hello".into(),
+                    delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
+                },
+            )),
+        },
+    )
+    .await;
+    assert!(matches!(
+        accepted.payload,
+        Some(response_payload::Payload::CommandAccepted(_))
+    ));
+    let recovered = query(
+        &router,
+        &mut device,
+        "q-rc-result",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetCommandResult(
+                whalerein_proto::GetCommandResult {
+                    command_id: "q-rc-send".into(),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::CommandResult(result) = recovered.payload.unwrap() else {
+        panic!("command result");
+    };
+    assert!(result.found);
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32
+    );
+    let payload = ResponsePayload::decode(result.result_payload.as_slice()).unwrap();
+    let response_payload::Payload::CommandAccepted(accepted) = payload.payload.unwrap() else {
+        panic!("accepted payload");
+    };
+    assert_eq!(accepted.message_id, "q-rc-send");
 }
