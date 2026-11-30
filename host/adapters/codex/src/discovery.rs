@@ -247,4 +247,252 @@ mod tests {
         let kind = EndpointKind::ExternalUnix(PathBuf::from("/tmp/whalerein-absent.sock"));
         assert!(!endpoint_reachable(&kind).await);
     }
+
+    #[test]
+    fn endpoint_kinds_render_descriptors_and_paths() {
+        let unix = EndpointKind::ManagedUnix(PathBuf::from("/tmp/managed.sock"));
+        assert_eq!(unix.descriptor(), "unix:/tmp/managed.sock");
+        assert_eq!(unix.path(), Some(Path::new("/tmp/managed.sock")));
+        let external = EndpointKind::ExternalUnix(PathBuf::from("/tmp/external.sock"));
+        assert_eq!(external.descriptor(), "unix:/tmp/external.sock");
+        assert_eq!(external.path(), Some(Path::new("/tmp/external.sock")));
+        let ws = EndpointKind::ExternalWs("ws://127.0.0.1:9".into());
+        assert_eq!(ws.descriptor(), "ws://127.0.0.1:9");
+        assert_eq!(ws.path(), None);
+        let stdio = EndpointKind::Stdio(PathBuf::from("/tmp/codex"));
+        assert_eq!(stdio.descriptor(), "stdio:/tmp/codex");
+        assert_eq!(stdio.path(), Some(Path::new("/tmp/codex")));
+    }
+
+    #[test]
+    fn version_parsing_skips_lines_without_a_release_token() {
+        // Only the first line is inspected; a token without a digit is not a
+        // release, so a multi-line banner yields no version.
+        assert_eq!(parse_version("codex-cli\n0.130.0\n"), None);
+        assert_eq!(parse_version(""), None);
+        assert_eq!(parse_version("   \n"), None);
+        assert_eq!(
+            parse_version("codex-cli v0.130.0-beta"),
+            Some("v0.130.0-beta".into())
+        );
+    }
+
+    fn write_script(path: &Path, body: &str) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(path, body).unwrap();
+        }
+    }
+
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    /// Environment-mutating tests must not interleave when libtest runs with
+    /// more than one thread.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+
+        fn unset(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_root_honors_platform_and_xdg_roots() {
+        let _serial = ENV_LOCK.lock().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        {
+            let _home = EnvGuard::set("HOME", directory.path());
+            let root = default_data_root();
+            #[cfg(target_os = "macos")]
+            assert_eq!(
+                root,
+                directory
+                    .path()
+                    .join("Library/Application Support/WhaleRein Hub/codex")
+            );
+            #[cfg(not(target_os = "macos"))]
+            assert_eq!(
+                root,
+                directory.path().join(".local/share/whalerein-hub/codex")
+            );
+        }
+        {
+            let _home = EnvGuard::unset("HOME");
+            let _xdg = EnvGuard::set("XDG_DATA_HOME", directory.path());
+            assert_eq!(
+                default_data_root(),
+                directory.path().join("whalerein-hub").join("codex")
+            );
+        }
+        {
+            let _home = EnvGuard::set("HOME", directory.path());
+            let _xdg = EnvGuard::unset("XDG_DATA_HOME");
+            #[cfg(target_os = "macos")]
+            assert_eq!(
+                default_data_root(),
+                directory
+                    .path()
+                    .join("Library/Application Support/WhaleRein Hub/codex")
+            );
+            #[cfg(not(target_os = "macos"))]
+            assert_eq!(
+                default_data_root(),
+                directory.path().join(".local/share/whalerein-hub/codex")
+            );
+        }
+        {
+            let _home = EnvGuard::unset("HOME");
+            let _xdg = EnvGuard::unset("XDG_DATA_HOME");
+            assert_eq!(
+                default_data_root(),
+                std::env::temp_dir().join("whalerein-hub-codex")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn binary_lookup_prefers_config_then_env_then_path_then_common_roots() {
+        let _serial = ENV_LOCK.lock().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let configured = directory.path().join("configured-codex");
+        write_script(&configured, "#!/bin/sh\nexit 0\n");
+        let config = CodexAdapterConfig {
+            binary: Some(configured.clone()),
+            ..CodexAdapterConfig::default()
+        };
+        assert_eq!(find_binary(&config), Some(configured.clone()));
+
+        let missing = directory.path().join("missing-codex");
+        let empty = directory.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        let config = CodexAdapterConfig {
+            binary: Some(missing.clone()),
+            ..CodexAdapterConfig::default()
+        };
+        {
+            let _binary = EnvGuard::unset("WHALEREIN_CODEX_BINARY");
+            let _path = EnvGuard::set("PATH", &empty);
+            let _home = EnvGuard::set("HOME", &empty);
+            assert!(find_binary(&config).is_none());
+        }
+
+        let from_env = directory.path().join("env-codex");
+        write_script(&from_env, "#!/bin/sh\nexit 0\n");
+        {
+            let _binary = EnvGuard::set("WHALEREIN_CODEX_BINARY", &from_env);
+            let _path = EnvGuard::set("PATH", &empty);
+            let _home = EnvGuard::set("HOME", &empty);
+            let config = CodexAdapterConfig::default();
+            assert_eq!(find_binary(&config), Some(from_env.clone()));
+        }
+
+        // A missing override falls through to PATH discovery.
+        let path_dir = directory.path().join("path-bin");
+        std::fs::create_dir(&path_dir).unwrap();
+        let on_path = path_dir.join("codex");
+        write_script(&on_path, "#!/bin/sh\nexit 0\n");
+        {
+            let _binary = EnvGuard::set("WHALEREIN_CODEX_BINARY", &missing);
+            let _path = EnvGuard::set("PATH", &path_dir);
+            let _home = EnvGuard::set("HOME", &empty);
+            let config = CodexAdapterConfig::default();
+            assert_eq!(find_binary(&config), Some(on_path));
+        }
+
+        // With no PATH match the well-known install locations are probed.
+        let home = directory.path().join("home");
+        let local_bin = home.join(".local/bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        let common = local_bin.join("codex");
+        write_script(&common, "#!/bin/sh\nexit 0\n");
+        {
+            let _binary = EnvGuard::unset("WHALEREIN_CODEX_BINARY");
+            let _path = EnvGuard::set("PATH", &empty);
+            let _home = EnvGuard::set("HOME", &home);
+            let config = CodexAdapterConfig::default();
+            assert_eq!(find_binary(&config), Some(common));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn version_probe_reports_only_successful_releases() {
+        let directory = tempfile::tempdir().unwrap();
+        let good = directory.path().join("good-codex");
+        write_script(&good, "#!/bin/sh\necho 'codex-cli 0.130.0'\n");
+        assert_eq!(probe_version(&good).await, Some("0.130.0".into()));
+
+        let failing = directory.path().join("failing-codex");
+        write_script(&failing, "#!/bin/sh\nexit 3\n");
+        assert_eq!(probe_version(&failing).await, None);
+
+        let wordless = directory.path().join("wordless-codex");
+        write_script(&wordless, "#!/bin/sh\necho 'no release here'\n");
+        assert_eq!(probe_version(&wordless).await, None);
+
+        assert_eq!(probe_version(&directory.path().join("absent")).await, None);
+    }
+
+    #[tokio::test]
+    async fn reachability_covers_each_endpoint_kind() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing.sock");
+        assert!(!endpoint_reachable(&EndpointKind::ManagedUnix(missing.clone())).await);
+
+        #[cfg(unix)]
+        {
+            let socket = directory.path().join("live.sock");
+            let _listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            assert!(endpoint_reachable(&EndpointKind::ExternalUnix(socket)).await);
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        assert!(endpoint_reachable(&EndpointKind::ExternalWs(format!("ws://{address}"))).await);
+        assert!(!endpoint_reachable(&EndpointKind::ExternalWs("http://x".into())).await);
+        assert!(!endpoint_reachable(&EndpointKind::ExternalWs("ws://127.0.0.1:1".into())).await);
+
+        let binary = directory.path().join("codex");
+        write_script(&binary, "#!/bin/sh\nexit 0\n");
+        assert!(endpoint_reachable(&EndpointKind::Stdio(binary)).await);
+        assert!(!endpoint_reachable(&EndpointKind::Stdio(directory.path().join("absent"))).await);
+    }
+
+    #[test]
+    fn store_id_hashes_an_existing_root_canonically() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("home");
+        std::fs::create_dir(&root).unwrap();
+        let indirect = root.join("..").join("home");
+        assert_eq!(store_id_for(&root), store_id_for(&indirect));
+        assert_eq!(store_id_for(&root).len(), 64);
+    }
 }

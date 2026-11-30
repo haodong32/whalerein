@@ -19,7 +19,7 @@ fn endpoint(label: &str, socket: &str, home: &Path) -> ExternalEndpoint {
     ExternalEndpoint {
         label: label.into(),
         descriptor: format!("unix:{socket}"),
-        data_root: home.clone(),
+        data_root: home.to_path_buf(),
         store_id: None,
         opt_in: false,
         expected_account: None,

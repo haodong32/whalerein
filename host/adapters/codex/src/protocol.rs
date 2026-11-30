@@ -696,4 +696,143 @@ mod tests {
         let idle: ThreadStatus = serde_json::from_value(json!({"type":"idle"})).unwrap();
         assert!(!idle.is_active());
     }
+
+    #[test]
+    fn json_id_formats_and_round_trips_every_wire_shape() {
+        assert_eq!(JsonId::Number(-12).to_string(), "-12");
+        assert_eq!(JsonId::Text("request-a".into()).to_string(), "request-a");
+        let number: JsonId = serde_json::from_value(json!(44)).unwrap();
+        assert_eq!(number, JsonId::Number(44));
+        let text: JsonId = serde_json::from_value(json!("abc")).unwrap();
+        assert_eq!(text, JsonId::Text("abc".into()));
+        assert!(serde_json::from_value::<JsonId>(json!(true)).is_err());
+    }
+
+    #[test]
+    fn malformed_frames_are_rejected_with_a_reason() {
+        assert_eq!(
+            parse_incoming(json!(7)).unwrap_err(),
+            "frame is not a JSON object"
+        );
+        assert_eq!(
+            parse_incoming(json!({})).unwrap_err(),
+            "frame carries neither method nor id"
+        );
+        assert_eq!(
+            parse_incoming(json!({"id": true, "method": "x"})).unwrap_err(),
+            "unsupported request id"
+        );
+        assert_eq!(
+            parse_incoming(json!({"id": true})).unwrap_err(),
+            "unsupported response id"
+        );
+    }
+
+    #[test]
+    fn responses_without_result_or_error_use_defaults() {
+        match parse_incoming(json!({"id": 3})).unwrap() {
+            Incoming::Response { id, result } => {
+                assert_eq!(id, JsonId::Number(3));
+                assert_eq!(result.unwrap(), Value::Null);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_incoming(json!({"id": "s", "error": {}})).unwrap() {
+            Incoming::Response {
+                result: Err(error), ..
+            } => {
+                assert_eq!(error.code, -1);
+                assert_eq!(error.message, "unknown error");
+                assert!(error.data.is_none());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_incoming(
+            json!({"id": 4, "error": {"code": 1, "message": "m", "data": {"x": 1}}}),
+        )
+        .unwrap()
+        {
+            Incoming::Response {
+                result: Err(error), ..
+            } => assert_eq!(error.data, Some(json!({"x": 1}))),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn request_without_params_defaults_to_null() {
+        match parse_incoming(json!({"id": 1, "method": "initialize"})).unwrap() {
+            Incoming::Request { params, .. } => assert_eq!(params, Value::Null),
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_incoming(json!({"method": "error"})).unwrap() {
+            Incoming::Notification { params, .. } => assert_eq!(params, Value::Null),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_reject_wording_maps_to_the_host_vocabulary() {
+        let cases = [
+            ("approval expired", crate::RejectCode::Expired),
+            ("requires experimentalApi", crate::RejectCode::Unsupported),
+            ("no active turn to steer", crate::RejectCode::StaleTarget),
+            ("expected turn not found", crate::RejectCode::StaleTarget),
+            ("not the active turn", crate::RejectCode::StaleTarget),
+            ("expectedTurnId mismatch", crate::RejectCode::StaleTarget),
+            ("request already resolved", crate::RejectCode::Conflict),
+            ("no rollout found", crate::RejectCode::NotFound),
+            ("thread not found", crate::RejectCode::NotFound),
+            ("invalid thread id", crate::RejectCode::NotFound),
+            ("no such thread", crate::RejectCode::NotFound),
+            ("not materialized", crate::RejectCode::NotFound),
+            ("unauthorized", crate::RejectCode::ScopeDenied),
+            ("authentication required", crate::RejectCode::ScopeDenied),
+            ("not logged in", crate::RejectCode::ScopeDenied),
+            ("invalid request", crate::RejectCode::InvalidRequest),
+            ("unsupported model", crate::RejectCode::InvalidRequest),
+            ("unknown model", crate::RejectCode::InvalidRequest),
+            ("server busy", crate::RejectCode::Busy),
+            ("write conflict", crate::RejectCode::Conflict),
+            ("something else", crate::RejectCode::Internal),
+        ];
+        for (message, expected) in cases {
+            assert_eq!(reject_code_for(message), expected, "{message}");
+        }
+    }
+
+    #[test]
+    fn thread_status_wire_names_cover_every_variant() {
+        assert_eq!(ThreadStatus::NotLoaded.wire_name(), "notLoaded");
+        assert_eq!(ThreadStatus::Idle.wire_name(), "idle");
+        assert_eq!(ThreadStatus::SystemError.wire_name(), "systemError");
+        assert!(!ThreadStatus::NotLoaded.is_active());
+        assert!(!ThreadStatus::SystemError.is_active());
+        assert!(matches!(ThreadStatus::default(), ThreadStatus::NotLoaded));
+    }
+
+    #[test]
+    fn native_items_expose_ids_and_unknown_items_do_not() {
+        let item: NativeItem =
+            serde_json::from_value(json!({"type": "agentMessage", "id": "i1"})).unwrap();
+        assert_eq!(item.id(), Some("i1"));
+        let unknown: NativeItem =
+            serde_json::from_value(json!({"type": "somethingNew", "id": "i2"})).unwrap();
+        assert!(matches!(unknown, NativeItem::Other));
+        assert_eq!(unknown.id(), None);
+        let plan: NativeItem =
+            serde_json::from_value(json!({"type": "plan", "id": "p", "text": "t"})).unwrap();
+        assert_eq!(plan.id(), Some("p"));
+        let command: NativeItem =
+            serde_json::from_value(json!({"type": "commandExecution", "id": "c", "command": "ls"}))
+                .unwrap();
+        assert_eq!(command.id(), Some("c"));
+        let reasoning: NativeItem =
+            serde_json::from_value(json!({"type": "reasoning", "id": "r"})).unwrap();
+        assert_eq!(reasoning.id(), Some("r"));
+        let user: NativeItem =
+            serde_json::from_value(json!({"type": "userMessage", "id": "u", "content": []}))
+                .unwrap();
+        assert_eq!(user.id(), Some("u"));
+    }
 }

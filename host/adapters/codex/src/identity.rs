@@ -291,4 +291,110 @@ mod tests {
     fn nonce_is_fresh() {
         assert_ne!(new_nonce(), new_nonce());
     }
+
+    #[test]
+    fn clock_and_socket_identity_are_runtime_facts() {
+        assert!(now_unix_ms() > 1_600_000_000_000);
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("socket");
+        assert!(socket_identity(&file).is_none());
+        std::fs::write(&file, b"x").unwrap();
+        let identity = socket_identity(&file).unwrap();
+        assert_eq!(identity.split(':').count(), 4);
+    }
+
+    #[test]
+    fn process_liveness_uses_the_signal_zero_probe() {
+        assert!(!process_alive(0));
+        assert!(process_alive(std::process::id()));
+        assert!(!process_alive(4_000_000));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_private_checks_reject_missing_and_shared_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        assert!(!is_user_private(&directory.path().join("missing")));
+        let shared = directory.path().join("shared");
+        std::fs::write(&shared, b"x").unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!is_user_private(&shared));
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(is_user_private(&shared));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_directory_creation_rejects_regular_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("not-a-directory");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(ensure_private_dir(&file).is_err());
+    }
+
+    #[test]
+    fn provenance_helpers_tolerate_missing_and_corrupt_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing").join("instance.json");
+        assert!(read_provenance(&missing).is_none());
+        let provenance = ManagedProvenance {
+            registration: "r".into(),
+            incarnation_nonce: "n".into(),
+            pid: 1,
+            socket: "s".into(),
+            codex_home: "h".into(),
+            created_at_unix_ms: 1,
+        };
+        assert!(write_provenance(&missing, &provenance).is_err());
+        let corrupt = directory.path().join("instance.json");
+        std::fs::write(&corrupt, b"{not json").unwrap();
+        assert!(read_provenance(&corrupt).is_none());
+    }
+
+    #[test]
+    fn managed_paths_are_scoped_to_the_data_root() {
+        let root = Path::new("/tmp/whalerein-managed-root");
+        assert_eq!(managed_run_dir(root), root.join("run"));
+        assert_eq!(
+            managed_socket_path(root),
+            root.join("run").join("app-server.sock")
+        );
+        assert_eq!(
+            managed_provenance_path(root),
+            root.join("run").join("instance.json")
+        );
+        assert_eq!(
+            managed_log_path(root),
+            root.join("run").join("app-server.log")
+        );
+    }
+
+    #[test]
+    fn external_incarnation_handles_missing_socket_identity() {
+        let with_socket = external_incarnation("r", "unix:/a", Some("1:2:3:4"), "ua", "/home");
+        let without_socket = external_incarnation("r", "unix:/a", None, "ua", "/home");
+        assert_ne!(with_socket, without_socket);
+        assert_eq!(
+            without_socket,
+            external_incarnation("r", "unix:/a", None, "ua", "/home")
+        );
+    }
+
+    #[test]
+    fn registration_uses_the_canonical_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let canonical = directory.path().join("home");
+        std::fs::create_dir(&canonical).unwrap();
+        let indirect = directory.path().join("home").join("..").join("home");
+        assert_eq!(
+            registration_key("unix:/tmp/a", &canonical),
+            registration_key("unix:/tmp/a", &indirect)
+        );
+        assert_eq!(endpoint_fingerprint("unix:/tmp/a").len(), 64);
+        assert_ne!(
+            endpoint_fingerprint("unix:/tmp/a"),
+            endpoint_fingerprint("unix:/tmp/b")
+        );
+    }
 }

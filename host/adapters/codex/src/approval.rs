@@ -722,4 +722,449 @@ mod tests {
             }
         ));
     }
+
+    #[test]
+    fn native_references_and_guards_bind_every_identity_field() {
+        let with_extra = newcomer_approval_id(
+            "commandExecution",
+            "s",
+            "t",
+            "i",
+            &JsonId::Number(1),
+            Some("approval"),
+        );
+        let without_extra =
+            newcomer_approval_id("commandExecution", "s", "t", "i", &JsonId::Number(1), None);
+        assert!(with_extra.ends_with(":approval"));
+        assert!(!without_extra.ends_with(":approval"));
+        assert_eq!(
+            newcomer_question_id("s", "t", "i", &JsonId::Text("q".into()), "question"),
+            "codex:question:s:t:i:q:question"
+        );
+
+        let base = approval("a", 1);
+        let mut changed = base.clone();
+        changed.call_id = "other".into();
+        assert_ne!(approval_guard(&base), approval_guard(&changed));
+        let mut changed = base.clone();
+        changed.expires_at_unix_ms += 1;
+        assert_ne!(approval_guard(&base), approval_guard(&changed));
+        let mut no_turn = base.clone();
+        no_turn.turn = None;
+        assert_ne!(approval_guard(&base), approval_guard(&no_turn));
+
+        let question = question("q");
+        let mut changed = question.clone();
+        changed.prompt = "different".into();
+        assert_ne!(question_guard(&question), question_guard(&changed));
+    }
+
+    #[tokio::test]
+    async fn approval_snapshot_filters_sessions_and_sorts_by_native_id() {
+        let registry = ApprovalRegistry::default();
+        let mut second = approval("b", 1);
+        second.session = NativeSessionId("s2".into());
+        registry.insert(approval("a", 1), JsonId::Number(1)).await;
+        registry.insert(second, JsonId::Number(2)).await;
+        let all = registry.snapshot(None).await;
+        assert_eq!(
+            all.iter()
+                .map(|entry| entry.native_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        let scoped = registry.snapshot(Some(&NativeSessionId("s1".into()))).await;
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].native_id, "a");
+        assert!(registry
+            .snapshot(Some(&NativeSessionId("absent".into())))
+            .await
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn recycled_approval_ids_retire_the_previous_request() {
+        let registry = ApprovalRegistry::default();
+        let first = approval("a", 1);
+        registry.insert(first.clone(), JsonId::Number(1)).await;
+        let mut second = first.clone();
+        second.version = 2;
+        second.native_guard = approval_guard(&second);
+        registry.insert(second.clone(), JsonId::Number(2)).await;
+        assert_eq!(registry.snapshot(None).await.len(), 1);
+        let stale = registry
+            .resolve(&first, Decision::Approve, 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            stale,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::StaleTarget,
+                ..
+            }
+        ));
+        // A recycled native id is a permanent tombstone on this registry.
+        assert!(matches!(
+            registry.resolve(&second, Decision::Approve, 10).await,
+            Err(ExecutionOutcome::Rejected {
+                code: RejectCode::StaleTarget,
+                ..
+            })
+        ));
+        let mut fresh = second.clone();
+        fresh.native_id = "fresh".into();
+        fresh.native_guard = approval_guard(&fresh);
+        registry.insert(fresh.clone(), JsonId::Number(3)).await;
+        assert!(matches!(
+            registry.resolve(&fresh, Decision::Approve, 10).await,
+            Ok(ResolveAction::Write { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_in_flight_approval_resolution_conflicts_with_a_second_attempt() {
+        let registry = ApprovalRegistry::default();
+        let request = approval("a", 1);
+        registry.insert(request.clone(), JsonId::Number(1)).await;
+        assert!(registry
+            .resolve(&request, Decision::Approve, 10)
+            .await
+            .is_ok());
+        let conflict = registry
+            .resolve(&request, Decision::Approve, 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            conflict,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::Conflict,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn unknown_and_retired_approvals_are_stale_targets() {
+        let registry = ApprovalRegistry::default();
+        let unknown = registry
+            .resolve(&approval("absent", 1), Decision::Approve, 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            unknown,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::StaleTarget,
+                ..
+            }
+        ));
+        registry.insert(approval("a", 1), JsonId::Number(1)).await;
+        registry.retire_all().await;
+        assert!(registry.snapshot(None).await.is_empty());
+        let retired = registry
+            .resolve(&approval("a", 1), Decision::Approve, 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            retired,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::StaleTarget,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn reject_decisions_are_written_as_decline() {
+        let registry = ApprovalRegistry::default();
+        let request = approval("a", 1);
+        registry.insert(request.clone(), JsonId::Number(1)).await;
+        match registry
+            .resolve(&request, Decision::Reject, 10)
+            .await
+            .unwrap()
+        {
+            ResolveAction::Write {
+                result, receipt, ..
+            } => {
+                assert_eq!(result["decision"], "decline");
+                assert_eq!(receipt, "approval:a");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_resolution_honors_the_thread_filter() {
+        let registry = ApprovalRegistry::default();
+        registry.insert(approval("a", 1), JsonId::Number(1)).await;
+        assert!(
+            !registry
+                .native_resolved(&JsonId::Number(1), Some("other"))
+                .await
+        );
+        assert_eq!(registry.snapshot(None).await.len(), 1);
+        assert!(
+            registry
+                .native_resolved(&JsonId::Number(1), Some("s1"))
+                .await
+        );
+        assert!(
+            !registry
+                .native_resolved(&JsonId::Number(1), Some("s1"))
+                .await
+        );
+        assert!(registry.snapshot(None).await.is_empty());
+    }
+
+    #[test]
+    fn rejected_helper_builds_a_typed_outcome() {
+        match rejected(RejectCode::Busy, "later") {
+            ExecutionOutcome::Rejected { code, detail } => {
+                assert_eq!(code, RejectCode::Busy);
+                assert_eq!(detail, "later");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn question_snapshot_filters_and_sorts() {
+        let registry = QuestionRegistry::default();
+        let mut other = question("b");
+        other.session = NativeSessionId("s2".into());
+        registry
+            .insert(question("a"), JsonId::Number(1), vec![], "q".into())
+            .await;
+        registry
+            .insert(other, JsonId::Number(2), vec![], "q".into())
+            .await;
+        let all = registry.snapshot(None).await;
+        assert_eq!(
+            all.iter()
+                .map(|entry| entry.native_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        assert_eq!(
+            registry
+                .snapshot(Some(&NativeSessionId("s2".into())))
+                .await
+                .len(),
+            1
+        );
+        assert!(registry
+            .snapshot(Some(&NativeSessionId("absent".into())))
+            .await
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn recycled_question_ids_and_retirement_are_enforced() {
+        let registry = QuestionRegistry::default();
+        let first = question("a");
+        registry
+            .insert(first.clone(), JsonId::Number(1), vec![], "q".into())
+            .await;
+        registry
+            .insert(first.clone(), JsonId::Number(2), vec![], "q".into())
+            .await;
+        assert_eq!(registry.snapshot(None).await.len(), 1);
+        let stale = registry
+            .answer(
+                &first,
+                &QuestionAnswer {
+                    selected: vec!["yes".into()],
+                    free_text: None,
+                },
+                10,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            stale,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::StaleTarget,
+                ..
+            }
+        ));
+        registry.retire_all().await;
+        assert!(registry.snapshot(None).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn question_resolution_states_are_distinguished() {
+        let registry = QuestionRegistry::default();
+        let unknown = registry
+            .answer(
+                &question("absent"),
+                &QuestionAnswer {
+                    selected: vec!["yes".into()],
+                    free_text: None,
+                },
+                10,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            unknown,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::StaleTarget,
+                ..
+            }
+        ));
+
+        let settling = question("settling");
+        registry
+            .insert(
+                settling.clone(),
+                JsonId::Number(3),
+                vec!["yes".into()],
+                "q".into(),
+            )
+            .await;
+        let answer = QuestionAnswer {
+            selected: vec!["yes".into()],
+            free_text: None,
+        };
+        assert!(registry.answer(&settling, &answer, 10).await.is_ok());
+        let conflict = registry.answer(&settling, &answer, 10).await.unwrap_err();
+        assert!(matches!(
+            conflict,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::Conflict,
+                ..
+            }
+        ));
+        registry.finish(&settling.native_id, false).await;
+        let uncertain = registry.answer(&settling, &answer, 10).await.unwrap_err();
+        assert!(matches!(uncertain, ExecutionOutcome::Unknown { .. }));
+
+        let resolved = question("resolved");
+        registry
+            .insert(
+                resolved.clone(),
+                JsonId::Number(4),
+                vec!["yes".into()],
+                "q".into(),
+            )
+            .await;
+        assert!(registry.answer(&resolved, &answer, 10).await.is_ok());
+        registry.finish(&resolved.native_id, true).await;
+        let conflict = registry.answer(&resolved, &answer, 10).await.unwrap_err();
+        assert!(matches!(
+            conflict,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::Conflict,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn question_guards_versions_and_expiry_are_checked() {
+        let registry = QuestionRegistry::default();
+        let request = question("a");
+        registry
+            .insert(
+                request.clone(),
+                JsonId::Number(1),
+                vec!["yes".into()],
+                "q".into(),
+            )
+            .await;
+        let answer = QuestionAnswer {
+            selected: vec!["yes".into()],
+            free_text: None,
+        };
+        let mut tampered = request.clone();
+        tampered.native_guard = "different".into();
+        let invalid = registry.answer(&tampered, &answer, 10).await.unwrap_err();
+        assert!(matches!(
+            invalid,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::InvalidRequest,
+                ..
+            }
+        ));
+
+        let mut stale = request.clone();
+        stale.version = 0;
+        let stale = registry.answer(&stale, &answer, 10).await.unwrap_err();
+        assert!(matches!(
+            stale,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::StaleTarget,
+                ..
+            }
+        ));
+
+        let expired = registry.answer(&request, &answer, 2_000).await.unwrap_err();
+        assert!(matches!(
+            expired,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::Expired,
+                ..
+            }
+        ));
+        assert!(registry.snapshot(None).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn question_answers_validate_options_and_free_text() {
+        let registry = QuestionRegistry::default();
+        let request = question("a");
+        registry
+            .insert(
+                request.clone(),
+                JsonId::Number(1),
+                vec!["yes".into()],
+                "q".into(),
+            )
+            .await;
+        let invalid = registry
+            .answer(
+                &request,
+                &QuestionAnswer {
+                    selected: vec!["nope".into()],
+                    free_text: None,
+                },
+                10,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            invalid,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::InvalidRequest,
+                ..
+            }
+        ));
+        // The request is still pending after an invalid answer.
+        match registry
+            .answer(
+                &request,
+                &QuestionAnswer {
+                    selected: vec!["yes".into()],
+                    free_text: Some("more detail".into()),
+                },
+                10,
+            )
+            .await
+            .unwrap()
+        {
+            ResolveAction::Write { result, .. } => {
+                assert_eq!(result["answers"]["q"]["answers"][0], "yes");
+                assert_eq!(result["answers"]["q"]["answers"][1], "more detail");
+            }
+        }
+    }
+
+    #[test]
+    fn empty_answers_are_invalid() {
+        let answer = QuestionAnswer {
+            selected: vec![],
+            free_text: None,
+        };
+        assert!(validate_answer(&answer, &[], false).is_err());
+        assert!(validate_answer(&answer, &[], true).is_err());
+    }
 }

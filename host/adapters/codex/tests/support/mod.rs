@@ -9,7 +9,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -103,13 +103,26 @@ pub struct ModelDef {
     pub efforts: Vec<&'static str>,
 }
 
+/// A per-method scripted deviation from the fake's normal behavior.
+#[derive(Clone)]
+pub enum Override {
+    /// Return this successful result payload.
+    Result(Value),
+    /// Return this JSON-RPC error.
+    Error(i64, String),
+    /// Accept the request but never answer it.
+    Silence,
+}
+
 pub struct FakeStore {
     pub home: PathBuf,
     pub threads: Mutex<Vec<FakeThread>>,
     pub models: Mutex<Vec<ModelDef>>,
+    pub overrides: Mutex<HashMap<String, VecDeque<Override>>>,
     pub auto_complete: AtomicBool,
     pub reject_second_turn: AtomicBool,
     pub server_version: String,
+    pub account_kind: String,
     pub account_email: Option<String>,
     pub next_thread: AtomicU64,
     pub next_turn: AtomicU64,
@@ -143,9 +156,11 @@ impl FakeStore {
             home: home.into(),
             threads: Mutex::new(Vec::new()),
             models: Mutex::new(models),
+            overrides: Mutex::new(HashMap::new()),
             auto_complete: AtomicBool::new(true),
             reject_second_turn: AtomicBool::new(false),
             server_version: "0.130.0".into(),
+            account_kind: "chatgpt".into(),
             account_email: Some("fixture@example.com".into()),
             next_thread: AtomicU64::new(1),
             next_turn: AtomicU64::new(1),
@@ -156,6 +171,26 @@ impl FakeStore {
 
     async fn log(&self, entry: impl Into<String>) {
         self.log.lock().await.push(entry.into());
+    }
+
+    /// Queue a scripted response for the next call of `method`.
+    pub async fn override_method(&self, method: &str, value: Override) {
+        self.overrides
+            .lock()
+            .await
+            .entry(method.to_string())
+            .or_default()
+            .push_back(value);
+    }
+
+    async fn next_override(&self, method: &str) -> Option<Override> {
+        let mut overrides = self.overrides.lock().await;
+        let queue = overrides.get_mut(method)?;
+        let value = queue.pop_front();
+        if queue.is_empty() {
+            overrides.remove(method);
+        }
+        value
     }
 
     pub async fn thread_ids(&self) -> Vec<String> {
@@ -420,11 +455,45 @@ impl FakeServer {
         self.clients.lock().await.clear();
     }
 
+    /// Send a close frame to every client and forget them. Unlike
+    /// `disconnect_all` this makes the peer observe a clean close.
+    pub async fn force_disconnect(&self) {
+        {
+            let clients = self.clients.lock().await;
+            for client in clients.iter() {
+                let _ = client.tx.send(json!({"__test": "close"}));
+            }
+        }
+        self.clients.lock().await.clear();
+    }
+
     async fn broadcast(&self, value: Value) {
         let clients = self.clients.lock().await;
         for client in clients.iter() {
             let _ = client.tx.send(value.clone());
         }
+    }
+
+    /// Broadcast an arbitrary notification frame to every connected client.
+    pub async fn notify(&self, value: Value) {
+        self.broadcast(value).await;
+    }
+
+    /// Send a server-initiated request with caller supplied params and capture
+    /// whatever response the client writes.
+    pub async fn request_raw(&self, method: &str, params: Value) -> ServerCall {
+        let id = self.next_server_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(
+            id,
+            PendingServerRequest {
+                sender: tx,
+                thread: String::new(),
+            },
+        );
+        self.broadcast(json!({"id": id, "method": method, "params": params}))
+            .await;
+        ServerCall { id, receiver: rx }
     }
 
     async fn broadcast_except(&self, skip: u64, value: Value) {
@@ -632,6 +701,9 @@ async fn spawn_client(
                 _ = writer_shutdown.notified() => break,
                 message = rx.recv() => {
                     let Some(value) = message else { break };
+                    if value.get("__test").and_then(Value::as_str) == Some("close") {
+                        break;
+                    }
                     if sink
                         .send(Message::Text(value.to_string().into()))
                         .await
@@ -719,7 +791,7 @@ impl FakeHandler {
         let method = method.unwrap().to_string();
         let params = value.get("params").cloned().unwrap_or(Value::Null);
         eprintln!("FAKE <- {method} id={id:?}");
-        let result = self.call(&method, params).await;
+        let result = self.call(&method, params).await?;
         let id = id?;
         eprintln!("FAKE -> {method} id={id:?} ok={}", result.is_ok());
         Some(match result {
@@ -728,8 +800,19 @@ impl FakeHandler {
         })
     }
 
-    async fn call(&self, method: &str, params: Value) -> Result<Value, (i64, String)> {
+    async fn call(&self, method: &str, params: Value) -> Option<Result<Value, (i64, String)>> {
         self.store.log(method).await;
+        if let Some(overridden) = self.store.next_override(method).await {
+            return Some(match overridden {
+                Override::Result(value) => Ok(value),
+                Override::Error(code, message) => Err((code, message)),
+                Override::Silence => return None,
+            });
+        }
+        Some(self.dispatch(method, params).await)
+    }
+
+    async fn dispatch(&self, method: &str, params: Value) -> Result<Value, (i64, String)> {
         match method {
             "initialize" => {
                 if params
@@ -753,7 +836,7 @@ impl FakeHandler {
             "initialized" => Ok(Value::Null),
             "account/read" => Ok(json!({
                 "account": self.store.account_email.as_ref().map(|email| json!({
-                    "type": "chatgpt",
+                    "type": self.store.account_kind,
                     "email": email,
                     "planType": "plus",
                 })),
@@ -1149,6 +1232,28 @@ impl FakeHandler {
             let _ = client.tx.send(value.clone());
         }
     }
+
+    /// Broadcast an arbitrary notification frame to every connected client.
+    pub async fn notify(&self, value: Value) {
+        self.broadcast(value).await;
+    }
+
+    /// Send a server-initiated request with caller supplied params and capture
+    /// whatever response the client writes.
+    pub async fn request_raw(&self, method: &str, params: Value) -> ServerCall {
+        let id = self.next_server_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(
+            id,
+            PendingServerRequest {
+                sender: tx,
+                thread: String::new(),
+            },
+        );
+        self.broadcast(json!({"id": id, "method": method, "params": params}))
+            .await;
+        ServerCall { id, receiver: rx }
+    }
 }
 
 async fn complete_turn_inner(
@@ -1401,4 +1506,128 @@ where
         }
     }
     panic!("expected history did not arrive: {texts:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Managed and stdio fixture binaries.
+// ---------------------------------------------------------------------------
+
+/// Knobs baked into a fake managed App Server wrapper script.
+#[derive(Clone)]
+pub struct FakeManagedOptions {
+    /// Version printed for `app-server --version`.
+    pub probe_version: String,
+    /// Home reported at initialize; defaults to `CODEX_HOME`.
+    pub reported_home: Option<PathBuf>,
+    /// Version embedded in the reported user agent.
+    pub server_version: String,
+    /// Account email reported by `account/read`; `None` reports no account.
+    pub account_email: Option<String>,
+}
+
+impl Default for FakeManagedOptions {
+    fn default() -> Self {
+        Self {
+            probe_version: "0.130.0".into(),
+            reported_home: None,
+            server_version: "0.130.0".into(),
+            account_email: Some("fixture@example.com".into()),
+        }
+    }
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn write_executable(path: &Path, body: &str) {
+    std::fs::write(path, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+/// A fake `codex` binary that reports the optioned version and, when launched as
+/// an App Server, re-executes this test binary's `fake_managed_server_entry`
+/// test as an in-process fake server on the requested Unix socket.
+pub fn fake_managed_binary(
+    directory: &Path,
+    socket: &Path,
+    options: &FakeManagedOptions,
+) -> PathBuf {
+    let path = directory.join("fake-codex-managed");
+    let test_binary = std::env::current_exe().unwrap();
+    let mut body = String::new();
+    body.push_str("#!/bin/sh\n");
+    body.push_str("if [ \"$1\" = \"--version\" ]; then\n");
+    body.push_str(&format!(
+        "  printf '%s\\n' {}\n  exit 0\nfi\n",
+        shell_quote(&options.probe_version)
+    ));
+    body.push_str("if [ \"$1\" = \"app-server\" ]; then\n");
+    body.push_str("  export WHALEREIN_FAKE_MODE=unix\n");
+    body.push_str(&format!(
+        "  export WHALEREIN_FAKE_SOCKET={}\n",
+        shell_quote(&socket.to_string_lossy())
+    ));
+    body.push_str(&format!(
+        "  export WHALEREIN_FAKE_VERSION={}\n",
+        shell_quote(&options.server_version)
+    ));
+    if let Some(home) = &options.reported_home {
+        body.push_str(&format!(
+            "  export WHALEREIN_FAKE_HOME={}\n",
+            shell_quote(&home.to_string_lossy())
+        ));
+    }
+    match &options.account_email {
+        Some(email) => body.push_str(&format!(
+            "  export WHALEREIN_FAKE_ACCOUNT_EMAIL={}\n",
+            shell_quote(email)
+        )),
+        None => body.push_str("  export WHALEREIN_FAKE_ACCOUNT_EMAIL=\n"),
+    }
+    body.push_str(&format!(
+        "  exec {} --ignored --exact fake_managed_server_entry\n",
+        shell_quote(&test_binary.to_string_lossy())
+    ));
+    body.push_str("fi\nexit 1\n");
+    write_executable(&path, &body);
+    path
+}
+
+/// A fake stdio App Server that answers initialize and account/read. Request
+/// ids are fixed because attach issues exactly those two requests.
+pub fn fake_stdio_binary(
+    directory: &Path,
+    server_version: &str,
+    account: Option<(&str, &str)>,
+) -> PathBuf {
+    let path = directory.join("fake-codex-stdio");
+    let account_body = match account {
+        Some((kind, email)) => format!(
+            "\"account\":{{\"type\":\"{kind}\",\"email\":\"{email}\",\"planType\":\"plus\"}},\"requiresOpenaiAuth\":true"
+        ),
+        None => "\"account\":null,\"requiresOpenaiAuth\":false".into(),
+    };
+    let body = format!(
+        "#!/bin/sh\n\
+         while IFS= read -r line; do\n\
+         case \"$line\" in\n\
+         *'\"method\":\"initialize\"'*)\n\
+         printf '{{\"id\":1,\"result\":{{\"codexHome\":\"%s\",\"userAgent\":\"whalerein-hub/{version} (FakeOS; arm64) fake\",\"platformFamily\":\"unix\",\"platformOs\":\"macos\"}}}}\\n' \"$CODEX_HOME\"\n\
+         ;;\n\
+         *'\"method\":\"account/read\"'*)\n\
+         printf '{{\"id\":2,\"result\":{{{account}}}}}\n'\n\
+         exit 0\n\
+         ;;\n\
+         esac\n\
+         done\n",
+        version = server_version,
+        account = account_body
+    );
+    write_executable(&path, &body);
+    path
 }

@@ -265,10 +265,19 @@ impl CodexAdapter {
         candidate: &DiscoveryCandidate,
     ) -> Result<(AttachedInstance, LaunchGuard), AdapterError> {
         if let Some(kind) = parse_descriptor(&candidate.endpoint.descriptor) {
-            return match kind {
-                EndpointKind::ManagedUnix(_) => self.attach_managed(candidate).await,
-                other => self.attach_external(candidate, other).await,
-            };
+            // `unix:` descriptors are shared by managed and external endpoints,
+            // so routing must use the descriptor the adapter itself generated
+            // for its managed socket. Registration and store checks still run
+            // inside both attach paths.
+            let managed = EndpointKind::ManagedUnix(managed_socket_path(&self.data_root));
+            let managed_registration = registration_key(&managed.descriptor(), &self.data_root);
+            if candidate.endpoint.descriptor == managed.descriptor()
+                && (candidate.store == StoreKind::Isolated
+                    || candidate.registration_key == managed_registration)
+            {
+                return self.attach_managed(candidate).await;
+            }
+            return self.attach_external(candidate, kind).await;
         }
         Err(AdapterError::AttachmentRejected(
             "endpoint descriptor is not supported".into(),
@@ -734,5 +743,162 @@ mod tests {
     fn default_root_is_product_scoped() {
         let adapter = CodexAdapter::new(CodexAdapterConfig::default());
         assert!(adapter.data_root().ends_with("codex"));
+    }
+
+    #[test]
+    fn public_accessors_pin_the_protocol_surface() {
+        assert_eq!(pinned_app_server_version(), PINNED_VERSION);
+        assert!(verified_capabilities().contains(&"send"));
+        assert!(absent_capabilities().contains(&"queue_list"));
+        assert!(!verified_capabilities().contains(&"queue_list"));
+        assert_eq!(json_request_id(9), JsonId::Number(9));
+        assert_eq!(PRODUCT_KEY, "codex");
+    }
+
+    #[test]
+    fn user_agent_versions_are_extracted_defensively() {
+        assert_eq!(user_agent_version(""), None);
+        assert_eq!(user_agent_version("no-slash"), None);
+        assert_eq!(user_agent_version("name/"), None);
+        assert_eq!(user_agent_version("name/abc"), None);
+        assert_eq!(user_agent_version("name/1.2.3 rest"), Some("1.2.3".into()));
+        assert_eq!(
+            user_agent_version("whalerein-hub/0.130.0 (Mac; arm64)"),
+            Some("0.130.0".into())
+        );
+    }
+
+    fn init(user_agent: &str) -> InitializeResult {
+        InitializeResult {
+            codex_home: "/tmp".into(),
+            user_agent: user_agent.into(),
+            platform_family: "unix".into(),
+            platform_os: "macos".into(),
+        }
+    }
+
+    #[test]
+    fn server_version_gate_uses_the_reported_or_probed_release() {
+        let adapter = CodexAdapter::new(CodexAdapterConfig::default());
+        assert!(adapter
+            .verify_server_version(&init("codex/0.130.0 (test)"), None)
+            .is_ok());
+        let error = adapter
+            .verify_server_version(&init("codex/0.129.0 (test)"), None)
+            .unwrap_err();
+        assert!(format!("{error}").contains("0.129.0"));
+        assert!(adapter
+            .verify_server_version(&init("garbage"), Some(PINNED_VERSION))
+            .is_ok());
+        let error = adapter
+            .verify_server_version(&init("garbage"), Some("0.129.0"))
+            .unwrap_err();
+        assert!(format!("{error}").contains("0.129.0"));
+        assert!(adapter
+            .verify_server_version(&init("garbage"), None)
+            .is_ok());
+
+        let relaxed = CodexAdapter::new(CodexAdapterConfig {
+            allow_unverified_version: true,
+            ..CodexAdapterConfig::default()
+        });
+        assert!(relaxed
+            .verify_server_version(&init("codex/0.129.0 (test)"), None)
+            .is_ok());
+    }
+
+    #[test]
+    fn canonical_path_tolerates_missing_paths() {
+        let missing = Path::new("/nonexistent/whalerein/codex");
+        assert_eq!(canonical_path(missing), missing.to_path_buf());
+        let directory = tempfile::tempdir().unwrap();
+        let actual = directory.path().join("home");
+        std::fs::create_dir(&actual).unwrap();
+        let indirect = directory.path().join("home").join(".");
+        assert_eq!(canonical_path(&indirect), canonical_path(&actual));
+    }
+
+    #[test]
+    fn external_lookup_requires_an_exact_descriptor() {
+        let adapter = CodexAdapter::new(CodexAdapterConfig {
+            externals: vec![ExternalEndpoint {
+                label: "external".into(),
+                descriptor: "unix:/tmp/a.sock".into(),
+                data_root: PathBuf::from("/tmp"),
+                store_id: None,
+                opt_in: false,
+                expected_account: None,
+            }],
+            ..CodexAdapterConfig::default()
+        });
+        assert!(adapter.external("unix:/tmp/a.sock").is_some());
+        assert!(adapter.external("unix:/tmp/b.sock").is_none());
+    }
+
+    fn version_script(directory: &Path, output: &str) -> PathBuf {
+        let path = directory.join("codex-version");
+        std::fs::write(&path, format!("#!/bin/sh\nprintf '%s\\n' '{output}'\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        path
+    }
+
+    #[tokio::test]
+    async fn install_state_distinguishes_missing_unsupported_and_installed() {
+        let directory = tempfile::tempdir().unwrap();
+
+        let installed = CodexAdapter::new(CodexAdapterConfig {
+            binary: Some(version_script(directory.path(), "codex-cli 0.130.0")),
+            ..CodexAdapterConfig::default()
+        });
+        let (state, version) = installed.install_state().await;
+        assert_eq!(state, InstallState::Installed);
+        assert_eq!(version.as_deref(), Some("0.130.0"));
+
+        let unsupported = CodexAdapter::new(CodexAdapterConfig {
+            binary: Some(version_script(directory.path(), "codex-cli 0.129.0")),
+            ..CodexAdapterConfig::default()
+        });
+        let (state, version) = unsupported.install_state().await;
+        assert_eq!(state, InstallState::Unsupported);
+        assert_eq!(version.as_deref(), Some("0.129.0"));
+
+        let not_installed = CodexAdapter::new(CodexAdapterConfig {
+            binary: Some(directory.path().join("missing-codex")),
+            ..CodexAdapterConfig::default()
+        });
+        assert_eq!(
+            not_installed.install_state().await,
+            (InstallState::NotInstalled, None)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn launch_guard_kills_both_child_kinds() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("sleep");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut guard = LaunchGuard::new();
+        guard.child = Some(Launched::Standard(
+            std::process::Command::new(&script).spawn().unwrap(),
+        ));
+        drop(guard);
+
+        let mut command = tokio::process::Command::new(&script);
+        command.kill_on_drop(true);
+        let child = command.spawn().unwrap();
+        let mut guard = LaunchGuard::new();
+        guard.child = Some(Launched::Tokio(child));
+        drop(guard);
+
+        let empty = LaunchGuard::new();
+        empty.disarm();
     }
 }

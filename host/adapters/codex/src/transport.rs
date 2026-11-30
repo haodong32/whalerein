@@ -387,4 +387,218 @@ mod tests {
             Err(TransportError::Protocol(_))
         ));
     }
+
+    #[test]
+    fn io_errors_become_transport_io_errors() {
+        let error: TransportError = std::io::Error::other("boom").into();
+        assert!(matches!(error, TransportError::Io(detail) if detail.contains("boom")));
+        assert_eq!(TransportError::Closed.to_string(), "transport closed");
+        assert_eq!(TransportError::Timeout.to_string(), "transport timed out");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_transport_round_trips_through_a_child_process() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let binary = directory.path().join("echo");
+        std::fs::write(&binary, b"#!/bin/sh\nexec cat\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let transport = spawn_stdio(&binary, directory.path()).unwrap();
+        let mut parts = transport.parts;
+        parts
+            .writer
+            .write(serde_json::json!({"id": 1}))
+            .await
+            .unwrap();
+        let read = parts.reader.read().await.unwrap().unwrap();
+        assert_eq!(read["id"], 1);
+        parts.writer.close().await;
+        drop(parts.writer);
+        assert!(parts.reader.read().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn stdio_transport_reports_a_missing_binary() {
+        let directory = tempfile::tempdir().unwrap();
+        let result = spawn_stdio(Path::new("/nonexistent/codex"), directory.path());
+        assert!(matches!(result, Err(TransportError::Io(_))));
+    }
+
+    /// Start a WebSocket echo endpoint over an arbitrary byte stream.
+    async fn ws_server<T>(stream: T)
+    where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        tokio::spawn(async move {
+            let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(message)) = websocket.next().await {
+                match message {
+                    Message::Text(text) => {
+                        let parsed: Value = serde_json::from_str(&text).unwrap();
+                        websocket
+                            .send(Message::Text(
+                                serde_json::json!({"echo": parsed}).to_string().into(),
+                            ))
+                            .await
+                            .unwrap();
+                    }
+                    Message::Close(frame) => {
+                        let _ = websocket.send(Message::Close(frame)).await;
+                        // Give the peer a moment to read the close frame before
+                        // the duplex endpoint is dropped.
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn websocket_transport_writes_and_reads_text_frames() {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        ws_server(server).await;
+        let mut parts = connect_websocket(Box::new(client)).await.unwrap();
+        parts
+            .writer
+            .write(serde_json::json!({"n": 1}))
+            .await
+            .unwrap();
+        let read = parts.reader.read().await.unwrap().unwrap();
+        assert_eq!(read["echo"]["n"], 1);
+        parts.writer.close().await;
+    }
+
+    #[tokio::test]
+    async fn websocket_reader_skips_pings_and_accepts_binary_frames() {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            let mut websocket = tokio_tungstenite::accept_async(server).await.unwrap();
+            websocket
+                .send(Message::Ping(vec![1, 2, 3].into()))
+                .await
+                .unwrap();
+            websocket
+                .send(Message::Binary(b"{\"binary\":true}".to_vec().into()))
+                .await
+                .unwrap();
+            websocket.send(Message::Close(None)).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        });
+        let mut parts = connect_websocket(Box::new(client)).await.unwrap();
+        let read = parts.reader.read().await.unwrap().unwrap();
+        assert_eq!(read["binary"], true);
+        assert!(parts.reader.read().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn websocket_reader_rejects_malformed_json_frames() {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            let mut websocket = tokio_tungstenite::accept_async(server).await.unwrap();
+            websocket
+                .send(Message::Text("not json".into()))
+                .await
+                .unwrap();
+        });
+        let mut parts = connect_websocket(Box::new(client)).await.unwrap();
+        assert!(matches!(
+            parts.reader.read().await,
+            Err(TransportError::Protocol(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn websocket_handshake_failure_is_reported() {
+        let (client, server) = tokio::io::duplex(64);
+        drop(server);
+        assert!(matches!(
+            connect_websocket(Box::new(client)).await,
+            Err(TransportError::Io(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_connect_reports_missing_endpoint_and_reaches_a_listener() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing.sock");
+        assert!(matches!(
+            connect_unix_socket(&missing).await,
+            Err(TransportError::Io(_))
+        ));
+
+        let listener = tokio::net::UnixListener::bind(&missing).unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            ws_server(stream).await;
+        });
+        let mut parts = connect_unix_socket(&missing).await.unwrap();
+        parts
+            .writer
+            .write(serde_json::json!({"ok": true}))
+            .await
+            .unwrap();
+        assert_eq!(
+            parts.reader.read().await.unwrap().unwrap()["echo"]["ok"],
+            true
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_connect_rejects_non_ws_schemes_and_refused_ports() {
+        assert!(matches!(
+            connect_tcp("http://127.0.0.1:1").await,
+            Err(TransportError::Protocol(_))
+        ));
+        assert!(matches!(
+            connect_tcp("ws://127.0.0.1:1").await,
+            Err(TransportError::Io(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn tcp_connect_reaches_a_local_websocket_listener() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            ws_server(stream).await;
+        });
+        let mut parts = connect_tcp(&format!("ws://{address}")).await.unwrap();
+        parts
+            .writer
+            .write(serde_json::json!({"tcp": 1}))
+            .await
+            .unwrap();
+        assert_eq!(
+            parts.reader.read().await.unwrap().unwrap()["echo"]["tcp"],
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_app_server_spawn_uses_the_log_file_when_available() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let binary = directory.path().join("fake-codex");
+        std::fs::write(&binary, b"#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = directory.path().join("server.sock");
+        let log = directory.path().join("server.log");
+
+        let mut child = spawn_unix_app_server(&binary, &socket, directory.path(), &log).unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+
+        // A log path whose parent cannot be created falls back to a null sink.
+        let unavailable = directory.path().join("missing").join("server.log");
+        let mut child =
+            spawn_unix_app_server(&binary, &socket, directory.path(), &unavailable).unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }

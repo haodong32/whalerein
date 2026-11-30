@@ -460,4 +460,206 @@ mod tests {
             .await
             .is_err());
     }
+
+    #[tokio::test]
+    async fn respond_error_writes_an_error_frame() {
+        let (writer, mut outbound, reader, inbound) = channels();
+        let (client, mut requests) =
+            RpcClient::start(Box::new(writer), Box::new(reader), Duration::from_secs(2));
+        inbound
+            .send(json!({"id": "r1", "method": "unknown/method", "params": {}}))
+            .unwrap();
+        let request = requests.recv().await.unwrap();
+        let fail = tokio::spawn({
+            let client = Arc::clone(&client);
+            let id = request.id.clone();
+            async move { client.respond_error(&id, -32601, "unsupported").await }
+        });
+        let frame = outbound.recv().await.unwrap();
+        assert_eq!(frame["id"], json!("r1"));
+        assert_eq!(frame["error"]["code"], json!(-32601));
+        assert_eq!(frame["error"]["message"], json!("unsupported"));
+        fail.await.unwrap().unwrap();
+    }
+
+    struct ErrorReader;
+
+    #[async_trait]
+    impl JsonReader for ErrorReader {
+        async fn read(&mut self) -> Result<Option<Value>, TransportError> {
+            Err(TransportError::Io("socket failed".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn reader_errors_mark_the_connection_dead() {
+        let (writer, _outbound, _reader, _inbound) = channels();
+        let (client, _requests) = RpcClient::start(
+            Box::new(writer),
+            Box::new(ErrorReader),
+            Duration::from_secs(2),
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!client.is_alive());
+        let failure = client.request("thread/list", json!({})).await.unwrap_err();
+        assert_eq!(failure.kind, FailureKind::Transport);
+        assert!(client.notify("initialized", json!({})).await.is_err());
+        assert!(client.respond(&JsonId::Number(1), json!({})).await.is_err());
+        assert!(client
+            .respond_error(&JsonId::Number(1), -1, "no")
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn protocol_errors_are_published_and_close_the_connection() {
+        let (writer, _outbound, reader, inbound) = channels();
+        let (client, _requests) =
+            RpcClient::start(Box::new(writer), Box::new(reader), Duration::from_secs(2));
+        let mut notifications = client.subscribe();
+        inbound.send(json!(5)).unwrap();
+        let notification = tokio::time::timeout(Duration::from_secs(2), notifications.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(notification.method, "__protocol/error");
+        assert!(notification.params["detail"]
+            .as_str()
+            .unwrap()
+            .contains("JSON object"));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!client.is_alive());
+    }
+
+    struct FailingWriter {
+        closed: Arc<std::sync::atomic::AtomicBool>,
+        writes: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl JsonWriter for FailingWriter {
+        async fn write(&mut self, _value: Value) -> Result<(), TransportError> {
+            if self
+                .writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                Ok(())
+            } else {
+                Err(TransportError::Closed)
+            }
+        }
+
+        async fn close(&mut self) {
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn writer_failures_are_reported_to_responses_and_close_the_writer() {
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (writer, _outbound, reader, _inbound) = channels();
+        drop(writer);
+        let (client, _requests) = RpcClient::start(
+            Box::new(FailingWriter {
+                closed: Arc::clone(&closed),
+                writes: std::sync::atomic::AtomicUsize::new(0),
+            }),
+            Box::new(reader),
+            Duration::from_secs(2),
+        );
+        client
+            .respond(&JsonId::Number(3), json!({"ok": true}))
+            .await
+            .unwrap();
+        let failure = client
+            .respond_error(&JsonId::Number(4), -1, "no")
+            .await
+            .unwrap_err();
+        assert_eq!(failure.kind, FailureKind::Transport);
+        assert!(failure.detail.contains("closed"));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(closed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!client.is_alive());
+    }
+
+    struct SlowWriter;
+
+    #[async_trait]
+    impl JsonWriter for SlowWriter {
+        async fn write(&mut self, _value: Value) -> Result<(), TransportError> {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok(())
+        }
+
+        async fn close(&mut self) {}
+    }
+
+    #[tokio::test]
+    async fn response_write_timeouts_are_reported_as_timeouts() {
+        let (writer, _outbound, reader, _inbound) = channels();
+        drop(writer);
+        let (client, _requests) = RpcClient::start(
+            Box::new(SlowWriter),
+            Box::new(reader),
+            Duration::from_millis(20),
+        );
+        let failure = client
+            .respond(&JsonId::Number(5), json!({}))
+            .await
+            .unwrap_err();
+        assert_eq!(failure.kind, FailureKind::Timeout);
+        let failure = client
+            .respond_error(&JsonId::Number(6), -1, "no")
+            .await
+            .unwrap_err();
+        assert_eq!(failure.kind, FailureKind::Timeout);
+    }
+
+    #[tokio::test]
+    async fn wait_closed_returns_immediately_when_already_dead() {
+        let (writer, _outbound, _reader, inbound) = channels();
+        let (client, _requests) = RpcClient::start(
+            Box::new(writer),
+            Box::new(ErrorReader),
+            Duration::from_secs(2),
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!client.is_alive());
+        tokio::time::timeout(Duration::from_secs(1), client.wait_closed())
+            .await
+            .expect("already dead");
+        drop(inbound);
+    }
+
+    #[tokio::test]
+    async fn wait_closed_wakes_when_the_transport_dies() {
+        let (writer, _outbound, reader, inbound) = channels();
+        let (client, _requests) =
+            RpcClient::start(Box::new(writer), Box::new(reader), Duration::from_secs(2));
+        let waiter = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.wait_closed().await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(inbound);
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter finished")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_the_request_receiver_stops_server_request_forwarding() {
+        let (writer, _outbound, reader, inbound) = channels();
+        let (client, requests) =
+            RpcClient::start(Box::new(writer), Box::new(reader), Duration::from_secs(2));
+        drop(requests);
+        inbound
+            .send(json!({"id": 1, "method": "unknown/method", "params": {}}))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        drop(inbound);
+        drop(client);
+    }
 }

@@ -1330,3 +1330,440 @@ fn rpc_reject_to_error(error: crate::protocol::RpcError) -> AdapterError {
 pub(crate) fn store_id(codex_home: &Path) -> String {
     store_id_for(codex_home)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{
+        ApprovalRequest, HistoryCursor, HistoryMessage, NativeSessionId, NativeTurnId,
+        QuestionOption, QuestionRequest, ScopeProof, SessionSummary, SourceEvent,
+    };
+    use crate::AgentConnection;
+
+    fn item_id(id: &str) -> NativeItem {
+        NativeItem::AgentMessage {
+            id: id.into(),
+            text: String::new(),
+        }
+    }
+
+    #[test]
+    fn item_mapping_covers_each_native_shape() {
+        let user = NativeItem::UserMessage {
+            id: "u".into(),
+            content: vec![
+                crate::protocol::UserInput::Text { text: "one".into() },
+                crate::protocol::UserInput::Text { text: "two".into() },
+                crate::protocol::UserInput::Image {
+                    url: "https://example.invalid".into(),
+                },
+            ],
+        };
+        let message = item_to_message(&user).unwrap();
+        assert_eq!(message.role, "user");
+        assert_eq!(message.text, "one\ntwo");
+
+        let empty_user = NativeItem::UserMessage {
+            id: "u2".into(),
+            content: vec![crate::protocol::UserInput::Image {
+                url: "https://example.invalid".into(),
+            }],
+        };
+        assert_eq!(item_to_message(&empty_user).unwrap().text, "");
+
+        let agent = NativeItem::AgentMessage {
+            id: "a".into(),
+            text: "hi".into(),
+        };
+        let message = item_to_message(&agent).unwrap();
+        assert_eq!(message.role, "assistant");
+        assert_eq!(message.text, "hi");
+
+        let command = NativeItem::CommandExecution {
+            id: "c".into(),
+            command: "ls".into(),
+            aggregated_output: Some("files".into()),
+        };
+        assert_eq!(item_to_message(&command).unwrap().text, "files");
+        let empty_output = NativeItem::CommandExecution {
+            id: "c2".into(),
+            command: "pwd".into(),
+            aggregated_output: Some(String::new()),
+        };
+        assert_eq!(item_to_message(&empty_output).unwrap().text, "pwd");
+        let no_output = NativeItem::CommandExecution {
+            id: "c3".into(),
+            command: "whoami".into(),
+            aggregated_output: None,
+        };
+        let message = item_to_message(&no_output).unwrap();
+        assert_eq!(message.role, "tool");
+        assert_eq!(message.text, "whoami");
+
+        let plan = NativeItem::Plan {
+            id: "p".into(),
+            text: "step".into(),
+        };
+        assert_eq!(item_to_message(&plan).unwrap().text, "step");
+
+        let reasoning = NativeItem::Reasoning {
+            id: "r".into(),
+            summary: vec![],
+        };
+        assert!(item_to_message(&reasoning).is_none());
+        assert!(item_to_message(&NativeItem::Other).is_none());
+        assert_eq!(item_id("x").id(), Some("x"));
+    }
+
+    #[test]
+    fn titles_prefer_the_native_name_and_truncate_to_one_line() {
+        let thread = crate::protocol::NativeThread {
+            id: "t".into(),
+            name: Some("  named thread\nsecond line".into()),
+            preview: "preview".into(),
+            ..Default::default()
+        };
+        assert_eq!(thread_title(&thread), "named thread");
+        let unnamed = crate::protocol::NativeThread {
+            id: "t".into(),
+            name: Some(String::new()),
+            preview: "first preview line\nmore".into(),
+            ..Default::default()
+        };
+        assert_eq!(thread_title(&unnamed), "first preview line");
+        let blank = crate::protocol::NativeThread {
+            id: "t".into(),
+            name: None,
+            preview: "\n   \n".into(),
+            ..Default::default()
+        };
+        assert_eq!(thread_title(&blank), "Untitled");
+        let long = "x".repeat(200);
+        assert_eq!(truncate_title(&long).len(), 160);
+    }
+
+    #[test]
+    fn history_pages_report_the_native_cursor_and_message_roles() {
+        let page = TurnsListResult {
+            data: vec![crate::protocol::NativeTurn {
+                id: "t".into(),
+                items: vec![
+                    NativeItem::UserMessage {
+                        id: "u".into(),
+                        content: vec![crate::protocol::UserInput::Text { text: "q".into() }],
+                    },
+                    NativeItem::Reasoning {
+                        id: "r".into(),
+                        summary: vec![],
+                    },
+                ],
+                ..Default::default()
+            }],
+            next_cursor: Some("next".into()),
+        };
+        let history = history_page(page);
+        assert!(!history.complete);
+        assert_eq!(history.next_cursor, Some(HistoryCursor("next".into())));
+        assert_eq!(history.messages.len(), 1);
+        assert_eq!(history.messages[0].role, "user");
+
+        let empty = history_page(TurnsListResult::default());
+        assert!(empty.complete);
+        assert!(empty.next_cursor.is_none());
+    }
+
+    fn summary(id: &str) -> SessionSummary {
+        SessionSummary {
+            native_id: NativeSessionId(id.into()),
+            title: "title".into(),
+            cwd: None,
+            updated_at_unix_ms: 0,
+            scope: ScopeProof {
+                store_id: None,
+                proved_membership: false,
+                evidence: String::new(),
+            },
+            verified_target: false,
+        }
+    }
+
+    fn approval(session: &str) -> ApprovalRequest {
+        ApprovalRequest {
+            native_id: "a".into(),
+            session: NativeSessionId(session.into()),
+            turn: None,
+            tool_name: "commandExecution".into(),
+            call_id: "item".into(),
+            reason: "run".into(),
+            version: 1,
+            expires_at_unix_ms: 1,
+            native_guard: String::new(),
+        }
+    }
+
+    fn question(session: &str) -> QuestionRequest {
+        QuestionRequest {
+            native_id: "q".into(),
+            session: NativeSessionId(session.into()),
+            turn: None,
+            prompt: "pick".into(),
+            options: vec![QuestionOption {
+                id: "yes".into(),
+                label: "Yes".into(),
+            }],
+            allows_free_text: false,
+            answers: Some(1),
+            version: 1,
+            expires_at_unix_ms: 1,
+            native_guard: String::new(),
+        }
+    }
+
+    #[test]
+    fn event_matching_routes_session_scoped_and_global_events() {
+        let target = NativeSessionId("s1".into());
+        let other = NativeSessionId("s2".into());
+
+        assert!(event_matches(
+            &SourceEvent::SessionUpserted(summary("s1")),
+            &target
+        ));
+        assert!(!event_matches(
+            &SourceEvent::SessionUpserted(summary("s2")),
+            &target
+        ));
+        assert!(event_matches(
+            &SourceEvent::SessionWithdrawn {
+                native_id: target.clone()
+            },
+            &target
+        ));
+        assert!(event_matches(
+            &SourceEvent::HistoryBatch {
+                session: target.clone(),
+                from: None,
+                messages: vec![HistoryMessage {
+                    message_id: "m".into(),
+                    role: "user".into(),
+                    text: "t".into(),
+                }],
+                cursor: HistoryCursor("c".into()),
+            },
+            &target
+        ));
+        assert!(!event_matches(
+            &SourceEvent::HistoryReset {
+                session: other.clone(),
+                reason: "x".into()
+            },
+            &target
+        ));
+        assert!(event_matches(
+            &SourceEvent::ApprovalRequested(approval("s1")),
+            &target
+        ));
+        assert!(!event_matches(
+            &SourceEvent::QuestionRequested(question("s2")),
+            &target
+        ));
+        assert!(event_matches(
+            &SourceEvent::ApprovalResolved {
+                native_id: "request:1".into()
+            },
+            &other
+        ));
+        assert!(event_matches(
+            &SourceEvent::QuestionResolved {
+                native_id: "request:2".into()
+            },
+            &other
+        ));
+        assert!(event_matches(
+            &SourceEvent::QueueChanged {
+                session: target.clone(),
+                entries: vec![]
+            },
+            &target
+        ));
+        assert!(event_matches(
+            &SourceEvent::Gap {
+                scope: "s1".into(),
+                reason: "x".into()
+            },
+            &target
+        ));
+        assert!(event_matches(
+            &SourceEvent::Gap {
+                scope: "codex".into(),
+                reason: "x".into()
+            },
+            &target
+        ));
+        assert!(!event_matches(
+            &SourceEvent::Gap {
+                scope: "other".into(),
+                reason: "x".into()
+            },
+            &target
+        ));
+        assert!(HistoryCursor("c".into()) == HistoryCursor("c".into()));
+        assert_ne!(NativeTurnId("a".into()), NativeTurnId("b".into()));
+    }
+
+    struct PendingReader;
+
+    #[async_trait]
+    impl crate::transport::JsonReader for PendingReader {
+        async fn read(
+            &mut self,
+        ) -> Result<Option<serde_json::Value>, crate::transport::TransportError> {
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+    }
+
+    struct CollectingWriter {
+        sender: mpsc::UnboundedSender<serde_json::Value>,
+    }
+
+    #[async_trait]
+    impl crate::transport::JsonWriter for CollectingWriter {
+        async fn write(
+            &mut self,
+            value: serde_json::Value,
+        ) -> Result<(), crate::transport::TransportError> {
+            let _ = self.sender.send(value);
+            Ok(())
+        }
+
+        async fn close(&mut self) {}
+    }
+
+    struct FailingWriter;
+
+    #[async_trait]
+    impl crate::transport::JsonWriter for FailingWriter {
+        async fn write(
+            &mut self,
+            _value: serde_json::Value,
+        ) -> Result<(), crate::transport::TransportError> {
+            Err(crate::transport::TransportError::Closed)
+        }
+
+        async fn close(&mut self) {}
+    }
+
+    fn test_connection(
+        writer: Box<dyn crate::transport::JsonWriter>,
+        reader: Box<dyn crate::transport::JsonReader>,
+    ) -> Arc<CodexConnection> {
+        let (rpc, requests) =
+            crate::rpc::RpcClient::start(writer, reader, Duration::from_millis(200));
+        CodexConnection::start(
+            InstanceIdentity {
+                product_key: "codex".into(),
+                registration: "registration".into(),
+                incarnation: "incarnation".into(),
+                label: "test".into(),
+                store: StoreKind::Isolated,
+            },
+            CapabilitySet::new(),
+            rpc,
+            requests,
+            ScopeEvidence {
+                store: StoreKind::Isolated,
+                store_id: "store".into(),
+                codex_home: PathBuf::from("/tmp"),
+            },
+            ConnectionConfig {
+                approval_ttl: Duration::from_secs(60),
+            },
+            InitializeResult {
+                codex_home: "/tmp".into(),
+                user_agent: "test".into(),
+                platform_family: "unix".into(),
+                platform_os: "macos".into(),
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn write_resolution_maps_a_lost_write_to_an_unknown_outcome() {
+        let connection = test_connection(Box::new(FailingWriter), Box::new(PendingReader));
+        assert_eq!(connection.identity().registration, "registration");
+        assert!(connection.capabilities().is_empty());
+        let outcome = connection
+            .write_resolution(ResolveAction::Write {
+                json_id: JsonId::Number(1),
+                result: serde_json::json!({"decision": "accept"}),
+                receipt: "approval:a".into(),
+            })
+            .await;
+        assert!(matches!(
+            outcome,
+            ExecutionOutcome::Unknown { detail } if detail.contains("not written")
+        ));
+    }
+
+    #[tokio::test]
+    async fn write_resolution_confirms_after_the_native_write() {
+        let (sender, mut frames) = mpsc::unbounded_channel();
+        let connection = test_connection(
+            Box::new(CollectingWriter { sender }),
+            Box::new(PendingReader),
+        );
+        let outcome = connection
+            .write_resolution(ResolveAction::Write {
+                json_id: JsonId::Text("r".into()),
+                result: serde_json::json!({"decision": "decline"}),
+                receipt: "approval:b".into(),
+            })
+            .await;
+        assert!(matches!(
+            outcome,
+            ExecutionOutcome::Confirmed(receipt) if receipt.native_receipt == "approval:b"
+        ));
+        let frame = frames.recv().await.unwrap();
+        assert_eq!(frame["id"], serde_json::json!("r"));
+        assert_eq!(frame["result"]["decision"], serde_json::json!("decline"));
+    }
+
+    #[test]
+    fn failures_map_to_transport_errors_and_native_rejects() {
+        let timeout = failure_to_error(crate::rpc::RpcFailure {
+            kind: crate::rpc::FailureKind::Timeout,
+            detail: "late".into(),
+        });
+        assert!(matches!(timeout, AdapterError::Transport(detail) if detail == "timeout: late"));
+        let transport = failure_to_error(crate::rpc::RpcFailure {
+            kind: crate::rpc::FailureKind::Transport,
+            detail: "lost".into(),
+        });
+        assert!(
+            matches!(transport, AdapterError::Transport(detail) if detail == "transport: lost")
+        );
+
+        let unsupported = rpc_reject_to_error(crate::protocol::RpcError {
+            code: -1,
+            message: "requires experimentalApi".into(),
+            data: None,
+        });
+        assert!(matches!(unsupported, AdapterError::Unsupported));
+        let not_found = rpc_reject_to_error(crate::protocol::RpcError {
+            code: -1,
+            message: "thread not found".into(),
+            data: None,
+        });
+        assert!(
+            matches!(not_found, AdapterError::Protocol(detail) if detail == "thread not found")
+        );
+        let internal = rpc_reject_to_error(crate::protocol::RpcError {
+            code: -1,
+            message: "unsupported model".into(),
+            data: None,
+        });
+        assert!(
+            matches!(internal, AdapterError::Protocol(detail) if detail.contains("unsupported model"))
+        );
+    }
+}
