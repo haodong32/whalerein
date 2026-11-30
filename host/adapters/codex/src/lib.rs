@@ -113,6 +113,10 @@ pub struct CodexAdapter {
 impl CodexAdapter {
     pub fn new(config: CodexAdapterConfig) -> Self {
         let data_root = config.data_root.clone().unwrap_or_else(default_data_root);
+        // Managed descriptors are derived from this path; keep them identical
+        // to the canonical path recorded in the provenance file so a later
+        // process can re-attach to the same managed App Server.
+        let data_root = data_root.canonicalize().unwrap_or(data_root);
         Self { config, data_root }
     }
 
@@ -873,6 +877,22 @@ mod tests {
         assert_eq!(
             not_installed.install_state().await,
             (InstallState::NotInstalled, None)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_data_root_is_canonicalized() {
+        let directory = tempfile::tempdir().unwrap();
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(directory.path(), &link).unwrap();
+        let adapter = CodexAdapter::new(CodexAdapterConfig {
+            data_root: Some(link),
+            ..Default::default()
+        });
+        assert_eq!(
+            adapter.data_root(),
+            directory.path().canonicalize().unwrap()
         );
     }
 

@@ -1503,6 +1503,7 @@ fn managed_adapter(
     // Prepare the private root before discovery so its canonical registration
     // is stable (the production adapter creates it lazily on first attach).
     std::fs::create_dir_all(&root).unwrap();
+    let root = root.canonicalize().unwrap();
     let socket = root.join("run").join("app-server.sock");
     let binary = fake_managed_binary(directory, &socket, options);
     let adapter = CodexAdapter::new(CodexAdapterConfig {
