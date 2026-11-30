@@ -200,6 +200,8 @@ pub struct RoutedApproval {
     pub version: i64,
     pub expires_at_unix_ms: i64,
     pub digest_hex: String,
+    /// Public instance that owns the native approval.
+    pub instance: String,
 }
 
 /// Public question facts, never the native guard.
@@ -911,7 +913,18 @@ impl Hub {
             binding.authority.as_str(),
             session.map(PublicSessionId::as_str),
         )?;
-        Ok(rows.into_iter().map(routed_approval).collect())
+        let instances = self.store.instances(binding.authority.as_str())?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let instance = instances
+                    .iter()
+                    .find(|instance| instance.registration == row.registration)
+                    .map(|instance| instance.public_id.clone())
+                    .unwrap_or_default();
+                routed_approval(row, instance)
+            })
+            .collect())
     }
 
     /// One pending approval by public id.
@@ -932,7 +945,14 @@ impl Hub {
             .store
             .approval_by_public(binding.authority.as_str(), approval_id.as_str())?
             .ok_or(HubError::ApprovalNotFound)?;
-        Ok(routed_approval(row))
+        let instance = self
+            .store
+            .instances(binding.authority.as_str())?
+            .into_iter()
+            .find(|instance| instance.registration == row.registration)
+            .map(|instance| instance.public_id)
+            .unwrap_or_default();
+        Ok(routed_approval(row, instance))
     }
 
     /// Create a Standalone invitation for one explicit pairing.
@@ -2588,6 +2608,7 @@ fn map_event(context: &WatchContext, event: SourceEvent) -> Option<RoutedEvent> 
                     version: alias.version,
                     expires_at_unix_ms: alias.expires_at_unix_ms,
                     digest_hex: digest,
+                    instance: context.instance.clone(),
                 },
             })
         }
@@ -3100,7 +3121,7 @@ fn error_kind(error: &AdapterError) -> &'static str {
     }
 }
 
-fn routed_approval(row: crate::store::ApprovalRow) -> RoutedApproval {
+fn routed_approval(row: crate::store::ApprovalRow, instance: String) -> RoutedApproval {
     let digest = crate::types::approval_digest_v2(
         &row.public_id,
         &row.public_session,
@@ -3125,6 +3146,7 @@ fn routed_approval(row: crate::store::ApprovalRow) -> RoutedApproval {
         version: row.version,
         expires_at_unix_ms: row.expires_at_unix_ms,
         digest_hex: hex::encode(digest),
+        instance,
     }
 }
 
@@ -3189,7 +3211,7 @@ mod tests {
             decision: None,
             outcome: None,
         };
-        let approval = routed_approval(row);
+        let approval = routed_approval(row, "instance-1".into());
         assert_eq!(
             approval.approval_id.as_str(),
             "0123456789abcdef0123456789abcdef"

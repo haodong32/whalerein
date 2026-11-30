@@ -2665,6 +2665,7 @@ async fn approvals_are_listed_and_typed() {
         version: 1,
         expires_at_unix_ms: 2,
         digest_hex: "00".repeat(32),
+        instance: "instance-1".into(),
     });
     assert_eq!(approval.digest.len(), 32);
     assert_eq!(
@@ -2941,4 +2942,106 @@ async fn referenced_bodies_are_fetched_and_verified() {
         whalerein_proto::ErrorCode::Unauthorized as i32
     );
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_watched_approval_is_listed_with_its_instance() {
+    let (hub, router, mut device) = fixture().await;
+    let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
+        crate::synthetic::SyntheticInstanceSpec::new(
+            "reg-a",
+            "reg-a",
+            "reg-a",
+            crate::StoreKind::Isolated,
+        )
+        .with_approval(crate::ApprovalRequest {
+            native_id: "approval-1".into(),
+            session: crate::NativeSessionId("native-1".into()),
+            turn: None,
+            tool_name: "shell".into(),
+            call_id: "call-1".into(),
+            reason: "run".into(),
+            version: 1,
+            expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+            native_guard: "guard".into(),
+        })
+        .with_session(crate::synthetic::session(
+            "native-1", "One", true, true, None,
+        )),
+    ]));
+    let _ = hub.register_adapter(adapter.clone());
+    let candidate = adapter.candidate("reg-a").unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    establish(&router, &mut device).await;
+    let sessions = query(
+        &router,
+        &mut device,
+        "q-wa-list",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: None,
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(sessions) = sessions.payload.unwrap() else {
+        panic!("sessions");
+    };
+    let session = sessions.sessions[0].session_id.clone();
+    query(
+        &router,
+        &mut device,
+        "q-wa-watch",
+        RequestPayload {
+            payload: Some(request_payload::Payload::WatchSession(
+                whalerein_proto::WatchSession {
+                    session_id: session,
+                    interests: Some(whalerein_proto::ObservationInterests {
+                        conversation: true,
+                        questions: false,
+                    }),
+                },
+            )),
+        },
+    )
+    .await;
+    adapter.emit(
+        "reg-a",
+        crate::SourceEvent::ApprovalRequested(crate::ApprovalRequest {
+            native_id: "approval-1".into(),
+            session: crate::NativeSessionId("native-1".into()),
+            turn: None,
+            tool_name: "shell".into(),
+            call_id: "call-1".into(),
+            reason: "run".into(),
+            version: 1,
+            expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+            native_guard: "guard".into(),
+        }),
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let list = query(
+        &router,
+        &mut device,
+        "q-wa-approvals",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListApprovals(
+                whalerein_proto::ListApprovals {
+                    session_id: String::new(),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::ApprovalList(list) = list.payload.unwrap() else {
+        panic!("approvals");
+    };
+    assert_eq!(list.approvals.len(), 1);
+    assert_eq!(list.approvals[0].instance_id, instance.public_id);
+    assert_eq!(
+        list.approvals[0].review_availability,
+        whalerein_proto::ApprovalReviewAvailability::ApprovalReviewUnavailable as i32
+    );
 }

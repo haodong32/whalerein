@@ -1998,6 +1998,9 @@ fn proto_approval(approval: crate::RoutedApproval) -> whalerein_proto::Approval 
         expires_at_unix_ms: approval.expires_at_unix_ms,
         state: whalerein_proto::ApprovalState::Pending as i32,
         decision: whalerein_proto::ApprovalDecision::Unspecified as i32,
+        instance_id: approval.instance,
+        review_availability: whalerein_proto::ApprovalReviewAvailability::ApprovalReviewUnavailable
+            as i32,
         ..Default::default()
     }
 }
