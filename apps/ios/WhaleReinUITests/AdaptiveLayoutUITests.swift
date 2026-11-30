@@ -69,14 +69,25 @@ final class AdaptiveLayoutUITests: WhaleReinUITestCase {
     /// retry until the wide layout is actually on screen.
     private func rotateToLandscape() -> XCUIElement {
         let sidebar = element("session.sidebar")
-        for attempt in 0..<4 {
-            XCUIDevice.shared.orientation = .landscapeLeft
-            if sidebar.waitForExistence(timeout: 8) {
-                return sidebar
+        let window = app.windows.firstMatch
+        for attempt in 0..<6 {
+            XCUIDevice.shared.orientation = attempt.isMultiple(of: 2)
+                ? .landscapeLeft
+                : .landscapeRight
+            // Simulator rotation is asynchronous and XCUIDevice can report the
+            // requested orientation before the window has resized. Wait for
+            // the actual wide geometry, not just a fixed sleep.
+            let deadline = Date().addingTimeInterval(10)
+            while Date() < deadline {
+                if window.exists, window.frame.width > window.frame.height {
+                    if sidebar.waitForExistence(timeout: 4) {
+                        return sidebar
+                    }
+                }
+                Thread.sleep(forTimeInterval: 0.25)
             }
             XCUIDevice.shared.orientation = .portrait
             Thread.sleep(forTimeInterval: 1)
-            if attempt == 3 { break }
         }
         XCTFail("The wide layout never appeared after rotating")
         return sidebar
