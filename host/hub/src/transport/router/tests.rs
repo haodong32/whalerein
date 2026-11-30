@@ -946,12 +946,6 @@ async fn interrupt_fork_model_and_create_map_into_operations() {
             }),
         ),
         (
-            "q-fork",
-            request_payload::Payload::ForkSession(whalerein_proto::ForkSession {
-                session_id: session.clone(),
-            }),
-        ),
-        (
             "q-model",
             request_payload::Payload::SelectSessionModel(whalerein_proto::SelectSessionModel {
                 session_id: session.clone(),
@@ -979,6 +973,27 @@ async fn interrupt_fork_model_and_create_map_into_operations() {
             "{id}: {response:?}"
         );
     }
+    let forked = query(
+        &router,
+        &mut device,
+        "q-fork",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ForkSession(
+                whalerein_proto::ForkSession {
+                    session_id: session.clone(),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::LifecycleReceipt(fork) = forked.payload.unwrap() else {
+        panic!("fork receipt");
+    };
+    assert_eq!(fork.operation, "fork");
+    assert_eq!(fork.parent_session_id, session);
+    assert!(!fork.session_id.is_empty());
+    assert_ne!(fork.session_id, session);
+
     let created = query_host(
         &router,
         &mut device,

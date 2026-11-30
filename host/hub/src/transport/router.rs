@@ -1773,6 +1773,7 @@ impl HostRouter {
         let is_answer = kind == OperationKind::AnswerQuestion;
         let is_models = kind == OperationKind::ListModels;
         let is_create = kind == OperationKind::CreateSession;
+        let is_fork = kind == OperationKind::Fork;
         let answer_batch = match &payload {
             OperationPayload::Question { public_id, .. } => Some(public_id.as_str().to_string()),
             _ => None,
@@ -1812,7 +1813,7 @@ impl HostRouter {
                         });
                     }
                 }
-                if is_create {
+                if is_create || is_fork {
                     let session_id = receipt
                         .result
                         .as_ref()
@@ -1820,13 +1821,21 @@ impl HostRouter {
                         .and_then(|value| value.as_str())
                         .unwrap_or_default()
                         .to_string();
+                    let parent_session_id = receipt
+                        .result
+                        .as_ref()
+                        .and_then(|value| value.get("parent_session_id"))
+                        .and_then(|value| value.as_str())
+                        .unwrap_or_default()
+                        .to_string();
                     return Ok(ResponsePayload {
                         payload: Some(response_payload::Payload::LifecycleReceipt(
                             whalerein_proto::LifecycleReceipt {
                                 session_id,
-                                operation: "create".into(),
+                                operation: if is_fork { "fork" } else { "create" }.into(),
                                 disposition: whalerein_proto::LifecycleDisposition::Ready as i32,
                                 phase: "COMPLETE".into(),
+                                parent_session_id,
                                 operation_id: receipt.operation_id.clone(),
                                 ..Default::default()
                             },

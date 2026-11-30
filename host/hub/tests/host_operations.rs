@@ -169,7 +169,7 @@ async fn every_routed_operation_reaches_the_adapter_and_returns_typed_results() 
             .and_then(|value| value.get("sessions"))
             .and_then(|value| value.as_array())
             .map(Vec::len),
-        Some(1)
+        Some(2)
     );
     let instances = fixture
         .hub

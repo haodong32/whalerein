@@ -2370,6 +2370,86 @@ impl Hub {
                 }),
             );
         }
+        if matches!(&operation.kind, OperationKind::Fork) {
+            let parent = match &resolved.session {
+                Some(session) => session,
+                None => {
+                    return NativeCallOutcome::Rejected(
+                        RejectCode::InvalidRequest,
+                        "fork requires a parent session".into(),
+                    )
+                }
+            };
+            let command = match native_command(operation, parent) {
+                Ok(command) => command,
+                Err(error) => return NativeCallOutcome::from_hub_error(&error),
+            };
+            let call = attached.connection.execute(command);
+            let outcome = match tokio::time::timeout(deadline, call).await {
+                Err(_) => return NativeCallOutcome::Unknown("deadline exceeded".into()),
+                Ok(Err(error)) => return NativeCallOutcome::from_error(error),
+                Ok(Ok(outcome)) => outcome,
+            };
+            let child = match outcome {
+                crate::types::ExecutionOutcome::Confirmed(receipt) => receipt.native_receipt,
+                crate::types::ExecutionOutcome::Rejected { code, detail } => {
+                    return NativeCallOutcome::Rejected(code, detail)
+                }
+                crate::types::ExecutionOutcome::Unknown { detail } => {
+                    return NativeCallOutcome::Unknown(detail)
+                }
+            };
+            let summary = SessionSummary {
+                native_id: NativeSessionId(child),
+                title: format!("{} (fork)", parent.title),
+                cwd: parent.cwd.clone(),
+                updated_at_unix_ms: now_unix_ms(),
+                scope: ScopeProof {
+                    store_id: parent.scope_store_id.clone(),
+                    proved_membership: true,
+                    evidence: "forked from the selected instance".into(),
+                },
+                verified_target: true,
+            };
+            let generation = resolved.instance.visibility_generation;
+            match self.store.upsert_created_session(
+                authority,
+                &resolved.instance.registration,
+                generation,
+                &resolved.instance.incarnation,
+                &summary,
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return NativeCallOutcome::Rejected(
+                        RejectCode::StaleTarget,
+                        "the instance changed before the fork completed".into(),
+                    )
+                }
+                Err(error) => return NativeCallOutcome::from_hub_error(&error.into()),
+            }
+            let public = match self.store.session_by_native(
+                authority,
+                &resolved.instance.registration,
+                &summary.native_id.0,
+            ) {
+                Ok(Some(row)) => row.public_id,
+                _ => {
+                    return NativeCallOutcome::Rejected(
+                        RejectCode::Internal,
+                        "forked session was not registered".into(),
+                    )
+                }
+            };
+            return NativeCallOutcome::Value(
+                ReceiptState::Confirmed,
+                serde_json::json!({
+                    "session_id": public,
+                    "parent_session_id": parent.public_id,
+                    "instance_id": resolved.instance.public_id,
+                }),
+            );
+        }
         if matches!(&operation.kind, OperationKind::ListModels) {
             let native = resolved
                 .session
@@ -3358,5 +3438,47 @@ mod tests {
         assert_eq!(approval.version, 3);
         assert_eq!(approval.expires_at_unix_ms, 42);
         assert_eq!(approval.digest_hex.len(), 64);
+    }
+}
+
+#[cfg(test)]
+mod answer_validation_tests {
+    use super::*;
+
+    fn options() -> Vec<crate::types::QuestionOption> {
+        vec![crate::types::QuestionOption {
+            id: "a".into(),
+            label: "Alpha".into(),
+        }]
+    }
+
+    #[test]
+    fn free_text_requires_source_permission() {
+        let answer = QuestionAnswer {
+            selected: Vec::new(),
+            free_text: Some("custom".into()),
+        };
+        assert!(!valid_answer(&options(), false, None, &answer));
+        assert!(valid_answer(&options(), true, None, &answer));
+    }
+
+    #[test]
+    fn selected_answers_must_match_known_options_and_counts() {
+        let unknown = QuestionAnswer {
+            selected: vec!["missing".into()],
+            free_text: None,
+        };
+        assert!(!valid_answer(&options(), false, None, &unknown));
+        let empty = QuestionAnswer {
+            selected: Vec::new(),
+            free_text: None,
+        };
+        assert!(!valid_answer(&options(), false, None, &empty));
+        let wrong_count = QuestionAnswer {
+            selected: vec!["a".into()],
+            free_text: None,
+        };
+        assert!(!valid_answer(&options(), false, Some(2), &wrong_count));
+        assert!(valid_answer(&options(), false, Some(1), &wrong_count));
     }
 }
