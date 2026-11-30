@@ -118,6 +118,19 @@ pub async fn run(
                 }
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
+                        let closing = HostResult {
+                            request_id: String::new(),
+                            host_id: router.host_id().to_string(),
+                            status: OnlineStatus::Succeeded as i32,
+                            result_body: host_ready(&router, true).encode_to_vec(),
+                            protocol_version: super::router::APPLICATION_PROTOCOL,
+                            relay_version: RELAY_VERSION,
+                            completed_at_unix_ms: crate::util::now_unix_ms(),
+                            ..Default::default()
+                        };
+                        let _ = client
+                            .publish(&topics.result, QoS::AtLeastOnce, false, closing.encode_to_vec())
+                            .await;
                         let _ = client.disconnect().await;
                         return Ok(());
                     }
@@ -130,7 +143,7 @@ pub async fn run(
                             }
                             let _ = client.subscribe(&topics.self_status_request, QoS::AtLeastOnce).await;
                             ready = true;
-                            let ready_body = host_ready(&router);
+                            let ready_body = host_ready(&router, false);
                             let result = HostResult {
                                 request_id: String::new(),
                                 host_id: router.host_id().to_string(),
@@ -171,7 +184,7 @@ pub async fn run(
     }
 }
 
-fn host_ready(router: &HostRouter) -> HostReady {
+fn host_ready(router: &HostRouter, closing: bool) -> HostReady {
     HostReady {
         host_id: router.host_id().to_string(),
         connected_at_unix_ms: crate::util::now_unix_ms(),
@@ -189,6 +202,7 @@ fn host_ready(router: &HostRouter) -> HostReady {
             relay_version: RELAY_VERSION,
         }),
         relay_version: RELAY_VERSION,
+        route_closing: closing,
         display_name: std::env::var("WHALEREIN_HUB_DISPLAY_NAME").unwrap_or_default(),
         os_family: std::env::var("WHALEREIN_HUB_OS").unwrap_or_default(),
         ..Default::default()
@@ -242,6 +256,8 @@ mod retry_tests {
             "host-1",
             crate::transport::crypto::HostIdentity::generate(),
         );
+        assert!(host_ready(&router, true).route_closing);
+        assert!(!host_ready(&router, false).route_closing);
         let (sender, receiver) = watch::channel(false);
         let config = MqttConfig {
             host: "127.0.0.1".into(),
