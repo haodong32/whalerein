@@ -2755,7 +2755,7 @@ async fn question_interest_gets_a_descriptor_and_a_complete_empty_page() {
             payload: Some(request_payload::Payload::GetQuestion(
                 whalerein_proto::GetQuestion {
                     session_id: session,
-                    batch_id: "missing".into(),
+                    batch_id: "ffffffffffffffffffffffffffffffff".into(),
                 },
             )),
         },
@@ -3049,4 +3049,144 @@ async fn a_watched_approval_is_listed_with_its_instance() {
         list.approvals[0].review_availability,
         whalerein_proto::ApprovalReviewAvailability::ApprovalReviewUnavailable as i32
     );
+}
+
+#[tokio::test]
+async fn a_watched_question_is_listed_and_answered() {
+    let (hub, router, mut device) = fixture().await;
+    let request = crate::QuestionRequest {
+        native_id: "question-1".into(),
+        session: crate::NativeSessionId("native-1".into()),
+        turn: None,
+        prompt: "Pick one".into(),
+        options: vec![crate::QuestionOption {
+            id: "a".into(),
+            label: "Alpha".into(),
+        }],
+        allows_free_text: false,
+        answers: Some(1),
+        version: 1,
+        expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+        native_guard: "guard".into(),
+    };
+    let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
+        crate::synthetic::SyntheticInstanceSpec::new(
+            "reg-a",
+            "reg-a",
+            "reg-a",
+            crate::StoreKind::Isolated,
+        )
+        .with_question(request.clone())
+        .with_send()
+        .with_session(crate::synthetic::session(
+            "native-1", "One", true, true, None,
+        )),
+    ]));
+    let _ = hub.register_adapter(adapter.clone());
+    let candidate = adapter.candidate("reg-a").unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    establish(&router, &mut device).await;
+    let sessions = query(
+        &router,
+        &mut device,
+        "q-wq-list",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: None,
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(sessions) = sessions.payload.unwrap() else {
+        panic!("sessions");
+    };
+    let session = sessions.sessions[0].session_id.clone();
+    query(
+        &router,
+        &mut device,
+        "q-wq-watch",
+        RequestPayload {
+            payload: Some(request_payload::Payload::WatchSession(
+                whalerein_proto::WatchSession {
+                    session_id: session.clone(),
+                    interests: Some(whalerein_proto::ObservationInterests {
+                        conversation: true,
+                        questions: true,
+                    }),
+                },
+            )),
+        },
+    )
+    .await;
+    adapter.emit("reg-a", crate::SourceEvent::QuestionRequested(request));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let page = query(
+        &router,
+        &mut device,
+        "q-wq-page",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListQuestions(
+                whalerein_proto::ListQuestions {
+                    session_id: session.clone(),
+                    cursor: String::new(),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::QuestionPage(page) = page.payload.unwrap() else {
+        panic!("question page");
+    };
+    assert_eq!(page.batches.len(), 1);
+    let batch = &page.batches[0];
+    assert_eq!(batch.questions[0].question, "Pick one");
+    assert!(batch.answerable);
+    let one = query(
+        &router,
+        &mut device,
+        "q-wq-get",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetQuestion(
+                whalerein_proto::GetQuestion {
+                    session_id: batch.session_id.clone(),
+                    batch_id: batch.batch_id.clone(),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::QuestionBatch(one) = one.payload.unwrap() else {
+        panic!("question batch");
+    };
+    assert_eq!(one.batch_id, batch.batch_id);
+
+    let answer = query(
+        &router,
+        &mut device,
+        "q-wq-answer",
+        RequestPayload {
+            payload: Some(request_payload::Payload::AnswerQuestion(
+                whalerein_proto::AnswerQuestion {
+                    session_id: session,
+                    batch_id: batch.batch_id.clone(),
+                    source_epoch: batch.source_epoch.clone(),
+                    expected_version: batch.version,
+                    expected_digest: batch.digest.clone(),
+                    expected_phase: batch.phase,
+                    answers: vec![whalerein_proto::QuestionAnswerItem {
+                        id: batch.batch_id.clone(),
+                        selected: vec!["Alpha".into()],
+                        custom: None,
+                    }],
+                },
+            )),
+        },
+    )
+    .await;
+    assert!(matches!(
+        answer.payload,
+        Some(response_payload::Payload::CommandAccepted(_))
+    ));
 }

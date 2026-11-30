@@ -1715,6 +1715,37 @@ impl Store {
         Ok(row)
     }
 
+    pub fn questions_for_session(
+        &self,
+        authority: &str,
+        session: Option<&str>,
+    ) -> StoreResult<Vec<QuestionRow>> {
+        let conn = self.lock();
+        let mut rows = Vec::new();
+        match session {
+            Some(session) => {
+                let mut statement = conn.prepare(&format!(
+                    "{QUESTION_SELECT} WHERE authority = ?1 AND public_session = ?2 AND active = 1"
+                ))?;
+                let iterator =
+                    statement.query_map(params![authority, session], question_from_row)?;
+                for row in iterator {
+                    rows.push(row?);
+                }
+            }
+            None => {
+                let mut statement = conn.prepare(&format!(
+                    "{QUESTION_SELECT} WHERE authority = ?1 AND active = 1"
+                ))?;
+                let iterator = statement.query_map(params![authority], question_from_row)?;
+                for row in iterator {
+                    rows.push(row?);
+                }
+            }
+        }
+        Ok(rows)
+    }
+
     pub fn question_by_public(
         &self,
         authority: &str,

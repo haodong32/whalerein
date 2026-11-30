@@ -23,7 +23,8 @@ use super::crypto::{
 };
 use crate::{
     Availability, DeviceId, Hub, HubError, OperationKind, OperationPayload, OperationTarget,
-    PublicApprovalId, PublicSessionId, ReceiptState, RoutedOperation, CURRENT_PROTOCOL_VERSION,
+    PublicApprovalId, PublicQuestionId, PublicSessionId, ReceiptState, RoutedOperation,
+    CURRENT_PROTOCOL_VERSION,
 };
 
 /// Relay epoch this Host implements.
@@ -1148,36 +1149,21 @@ impl HostRouter {
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let session = PublicSessionId::from_hex(&request.session_id)
             .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))?;
-        let operation = RoutedOperation {
-            operation_id: hex::encode(crate::util::random_bytes(16)),
-            protocol_version: CURRENT_PROTOCOL_VERSION,
-            target: OperationTarget::Session(session.clone()),
-            kind: OperationKind::ReadHistory,
-            payload: OperationPayload::ReadHistory {
-                cursor: None,
-                limit: 1,
-            },
-            deadline_ms: 30_000,
-        };
-        let receipt = self
+        let questions = self
             .hub
-            .dispatch(device, operation)
-            .await
+            .questions(device, Some(&session))
             .map_err(hub_error)?;
-        if receipt.state != ReceiptState::Confirmed {
-            return Err((
-                error_code_for(receipt.detail.as_deref()),
-                receipt
-                    .detail
-                    .unwrap_or_else(|| "session is not readable".into()),
-            ));
-        }
+        let stamp = question_stamp(session.as_str());
+        let batches = questions
+            .into_iter()
+            .map(|question| question_batch(question, &stamp))
+            .collect();
         Ok(ResponsePayload {
             payload: Some(response_payload::Payload::QuestionPage(
                 whalerein_proto::QuestionPage {
-                    batches: Vec::new(),
+                    batches,
                     next_cursor: String::new(),
-                    stamp: Some(question_stamp(session.as_str())),
+                    stamp: Some(stamp),
                     complete: true,
                 },
             )),
@@ -1187,12 +1173,19 @@ impl HostRouter {
 
     fn get_question(
         &self,
-        _device: &DeviceId,
+        device: &DeviceId,
         request: whalerein_proto::GetQuestion,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
-        PublicSessionId::from_hex(&request.session_id)
-            .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))?;
-        Err((ErrorCode::NotFound, "question batch not found".into()))
+        let id = PublicQuestionId::from_hex(&request.batch_id)
+            .map_err(|_| (ErrorCode::InvalidArgument, "invalid question id".into()))?;
+        let question = self.hub.question(device, &id).map_err(hub_error)?;
+        let stamp = question_stamp(&request.session_id);
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::QuestionBatch(question_batch(
+                question, &stamp,
+            ))),
+            ..Default::default()
+        })
     }
 
     fn list_approvals(
@@ -1979,6 +1972,43 @@ async fn run_watch(
     }
 }
 
+fn question_batch(
+    question: crate::RoutedQuestion,
+    stamp: &whalerein_proto::QuestionStamp,
+) -> whalerein_proto::QuestionBatch {
+    let options = question
+        .options
+        .into_iter()
+        .map(|option| whalerein_proto::QuestionOption {
+            label: option.label,
+            description: None,
+        })
+        .collect();
+    whalerein_proto::QuestionBatch {
+        session_id: question.session.as_str().to_string(),
+        batch_id: question.question_id.as_str().to_string(),
+        source_epoch: stamp.observation_epoch.clone(),
+        version: question.version as u64,
+        digest: hex::decode(&question.digest_hex).unwrap_or_default(),
+        phase: if question.answered {
+            whalerein_proto::QuestionPhase::QuestionSettled as i32
+        } else {
+            whalerein_proto::QuestionPhase::QuestionOpen as i32
+        },
+        questions: vec![whalerein_proto::QuestionItem {
+            id: question.question_id.as_str().to_string(),
+            question: question.prompt,
+            detail: None,
+            header: None,
+            options,
+            multi_select: question.answers.is_some_and(|answers| answers > 1),
+            intent: None,
+        }],
+        answerable: !question.answered,
+        content_unavailable: false,
+    }
+}
+
 fn question_stamp(session: &str) -> whalerein_proto::QuestionStamp {
     whalerein_proto::QuestionStamp {
         observation_epoch: format!("questions:{session}"),
@@ -2092,6 +2122,27 @@ fn map_operation(
                 },
             ))
         }
+        P::AnswerQuestion(answer) => {
+            let id = PublicQuestionId::from_hex(&answer.batch_id)
+                .map_err(|_| (ErrorCode::InvalidArgument, "invalid question id".into()))?;
+            let selected = answer
+                .answers
+                .first()
+                .map(|item| item.selected.clone())
+                .unwrap_or_default();
+            let free_text = answer.answers.first().and_then(|item| item.custom.clone());
+            Ok((
+                OperationKind::AnswerQuestion,
+                session(&answer.session_id)?,
+                OperationPayload::Question {
+                    public_id: id,
+                    answer: crate::QuestionAnswer {
+                        selected,
+                        free_text,
+                    },
+                },
+            ))
+        }
         P::ListModels(_) => Ok((
             OperationKind::ListModels,
             OperationTarget::Auto,
@@ -2152,6 +2203,7 @@ fn hub_error(error: HubError) -> (ErrorCode, String) {
         HubError::InstanceNotFound => (ErrorCode::NotFound, "instance not found".into()),
         HubError::SessionNotFound => (ErrorCode::NotFound, "session not found".into()),
         HubError::ApprovalNotFound => (ErrorCode::NotFound, "approval not found".into()),
+        HubError::QuestionNotFound => (ErrorCode::NotFound, "question not found".into()),
         HubError::ApprovalGuardMismatch => (ErrorCode::Conflict, "approval guard mismatch".into()),
         HubError::StaleTarget => (ErrorCode::Conflict, "stale target".into()),
         HubError::Expired => (ErrorCode::Expired, "expired".into()),

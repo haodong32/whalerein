@@ -217,6 +217,9 @@ pub struct RoutedQuestion {
     pub answers: Option<usize>,
     pub version: i64,
     pub expires_at_unix_ms: i64,
+    pub instance: String,
+    pub answered: bool,
+    pub digest_hex: String,
 }
 
 /// Committed source events mapped to public identifiers.
@@ -955,6 +958,66 @@ impl Hub {
             .map(|instance| instance.public_id)
             .unwrap_or_default();
         Ok(routed_approval(row, instance))
+    }
+
+    /// Pending question facts for one device, optionally scoped to a session.
+    pub fn questions(
+        &self,
+        device: &DeviceId,
+        session: Option<&PublicSessionId>,
+    ) -> HubResult<Vec<RoutedQuestion>> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Approve)
+            && !grant.rights.allows(crate::types::Right::Read)
+        {
+            return Err(HubError::RightDenied);
+        }
+        let instances = self.store.instances(binding.authority.as_str())?;
+        let rows = self.store.questions_for_session(
+            binding.authority.as_str(),
+            session.map(PublicSessionId::as_str),
+        )?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                let instance = instances
+                    .iter()
+                    .find(|instance| instance.registration == row.registration)
+                    .map(|instance| instance.public_id.clone())
+                    .unwrap_or_default();
+                routed_question(row, instance)
+            })
+            .collect())
+    }
+
+    /// One pending question by public id.
+    pub fn question(
+        &self,
+        device: &DeviceId,
+        question_id: &PublicQuestionId,
+    ) -> HubResult<RoutedQuestion> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Approve)
+            && !grant.rights.allows(crate::types::Right::Read)
+        {
+            return Err(HubError::RightDenied);
+        }
+        let row = self
+            .store
+            .question_by_public(binding.authority.as_str(), question_id.as_str())?
+            .ok_or(HubError::QuestionNotFound)?;
+        let instance = self
+            .store
+            .instances(binding.authority.as_str())?
+            .into_iter()
+            .find(|instance| instance.registration == row.registration)
+            .map(|instance| instance.public_id)
+            .unwrap_or_default();
+        Ok(routed_question(row, instance))
     }
 
     /// Create a Standalone invitation for one explicit pairing.
@@ -2038,11 +2101,12 @@ impl Hub {
                 Some(&resolved.instance.incarnation),
             );
         }
+        let answer = normalize_answer(&alias.options, answer);
         if !valid_answer(
             &alias.options,
             alias.allows_free_text,
             alias.answers,
-            answer,
+            &answer,
         ) {
             return Err(HubError::InvalidRequest(
                 "answer does not fit the question options".into(),
@@ -2649,6 +2713,7 @@ fn map_event(context: &WatchContext, event: SourceEvent) -> Option<RoutedEvent> 
             if alias.retired || !alias.active {
                 return None;
             }
+            let digest = question_digest(&alias.public_id, alias.version);
             Some(RoutedEvent::QuestionRequested {
                 instance: context.instance.clone(),
                 question: RoutedQuestion {
@@ -2660,6 +2725,9 @@ fn map_event(context: &WatchContext, event: SourceEvent) -> Option<RoutedEvent> 
                     answers: alias.answers,
                     version: alias.version,
                     expires_at_unix_ms: alias.expires_at_unix_ms,
+                    instance: context.instance.clone(),
+                    answered: alias.answered,
+                    digest_hex: digest,
                 },
             })
         }
@@ -3082,6 +3150,27 @@ fn denial_for(error: &HubError) -> (JournalState, Option<RejectCode>, &'static s
     }
 }
 
+fn normalize_answer(
+    options: &[crate::types::QuestionOption],
+    answer: &QuestionAnswer,
+) -> QuestionAnswer {
+    let selected = answer
+        .selected
+        .iter()
+        .map(|selected| {
+            options
+                .iter()
+                .find(|option| option.id == *selected || option.label == *selected)
+                .map(|option| option.id.clone())
+                .unwrap_or_else(|| selected.clone())
+        })
+        .collect();
+    QuestionAnswer {
+        selected,
+        free_text: answer.free_text.clone(),
+    }
+}
+
 fn valid_answer(
     options: &[crate::types::QuestionOption],
     allows_free_text: bool,
@@ -3121,6 +3210,31 @@ fn error_kind(error: &AdapterError) -> &'static str {
         AdapterError::Unsupported => "unsupported",
         AdapterError::AttachmentRejected(_) => "attachment",
         AdapterError::Internal(_) => "internal",
+    }
+}
+
+fn question_digest(public_id: &str, version: i64) -> String {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(format!("whalerein/v2/question|{public_id}|{version}").as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn routed_question(row: crate::store::QuestionRow, instance: String) -> RoutedQuestion {
+    RoutedQuestion {
+        question_id: PublicQuestionId::from_hex(&row.public_id)
+            .unwrap_or_else(|_| PublicQuestionId::from_hex("0".repeat(32)).expect("zero")),
+        session: PublicSessionId::from_hex(&row.public_session)
+            .unwrap_or_else(|_| PublicSessionId::from_hex("0".repeat(32)).expect("zero")),
+        prompt: row.prompt,
+        options: row.options,
+        allows_free_text: row.allows_free_text,
+        answers: row.answers,
+        version: row.version,
+        expires_at_unix_ms: row.expires_at_unix_ms,
+        digest_hex: question_digest(&row.public_id, row.version),
+        instance,
+        answered: row.answered,
     }
 }
 
