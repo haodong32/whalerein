@@ -116,6 +116,8 @@ pub async fn run(
         }
         let (client, mut eventloop) = AsyncClient::new(options, 64);
         let mut ready = false;
+        let mut presence = tokio::time::interval(Duration::from_secs(10));
+        presence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 Some(outbound) = outbound_rx.recv() => {
@@ -143,6 +145,24 @@ pub async fn run(
                             .await;
                         let _ = client.disconnect().await;
                         return Ok(());
+                    }
+                }
+                _ = presence.tick() => {
+                    if ready {
+                        let ready_body = host_ready(&router, false);
+                        let result = HostResult {
+                            request_id: String::new(),
+                            host_id: router.host_id().to_string(),
+                            status: OnlineStatus::Succeeded as i32,
+                            result_body: ready_body.encode_to_vec(),
+                            protocol_version: super::router::APPLICATION_PROTOCOL,
+                            relay_version: outgoing_epoch(),
+                            completed_at_unix_ms: crate::util::now_unix_ms(),
+                            ..Default::default()
+                        };
+                        let _ = client
+                            .publish(&topics.result, QoS::AtLeastOnce, false, result.encode_to_vec())
+                            .await;
                     }
                 }
                 event = eventloop.poll() => {
