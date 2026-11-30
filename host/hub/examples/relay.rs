@@ -56,34 +56,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         expires_at_unix_ms: whalerein_hub::util::now_unix_ms() + 600_000,
         native_guard: "guard".into(),
     };
-    let adapter = Arc::new(SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
-        "example",
-        "Example source",
-        "example",
-        StoreKind::Isolated,
-    )
-    .with_send()
-    .with_create()
-    .with_models()
-    .with_approval(approval.clone())
-    .with_question(question.clone())
-    .with_send()
-    .with_history(
-        (0..120)
-            .map(|index| whalerein_hub::HistoryMessage {
-                message_id: format!("m{index}"),
-                role: if index % 2 == 0 { "user" } else { "assistant" }.into(),
-                text: format!("history line {index} {}", "x".repeat(400)),
-            })
-            .collect(),
-    )
-    .with_session(whalerein_hub::synthetic::session(
-        "native-1",
-        "Example session",
-        true,
-        true,
-        None,
-    ))]));
+    let mut spec =
+        SyntheticInstanceSpec::new("example", "Example source", "example", StoreKind::Isolated)
+            .with_send()
+            .with_create()
+            .with_models()
+            .with_approval(approval.clone())
+            .with_question(question.clone())
+            .with_send()
+            .with_history(
+                (0..120)
+                    .map(|index| whalerein_hub::HistoryMessage {
+                        message_id: format!("m{index}"),
+                        role: if index % 2 == 0 { "user" } else { "assistant" }.into(),
+                        text: format!("history line {index} {}", "x".repeat(400)),
+                    })
+                    .collect(),
+            )
+            .with_session(whalerein_hub::synthetic::session(
+                "native-1",
+                "Example session",
+                true,
+                true,
+                None,
+            ));
+    if std::env::var("WHALEREIN_HUB_DISCONNECT_AFTER_ADMIT").is_ok() {
+        spec = spec.disconnect_after_admit();
+    }
+    let adapter = Arc::new(SyntheticAdapter::new(vec![spec]));
     hub.register_adapter(adapter.clone())?;
     let emitter = adapter.clone();
     tokio::spawn(async move {
