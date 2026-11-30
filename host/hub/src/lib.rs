@@ -11,6 +11,7 @@
 
 pub mod adapter;
 pub mod authority;
+pub mod cloud;
 pub mod error;
 pub mod grants;
 pub mod inventory;
