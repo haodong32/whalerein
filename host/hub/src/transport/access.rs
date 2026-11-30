@@ -87,6 +87,149 @@ impl AccessClient {
 }
 
 impl AccessClient {
+    /// Upload one result body and return its payload reference.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_result_object(
+        &self,
+        bytes: &[u8],
+        host_id: &str,
+        device_id: &str,
+        session_id: &str,
+        channel_id: &str,
+        request_id: &str,
+        enrollment_generation: u64,
+        connection_ref: &str,
+        identity: &HostIdentity,
+    ) -> Result<whalerein_proto::PayloadReference, AccessError> {
+        use sha2::Digest as _;
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(bytes);
+        let sha256 = hasher.finalize().to_vec();
+        let signed_at = crate::util::now_unix_ms();
+        let expires_at = signed_at + 300_000;
+        let message = format!(
+            "whalerein/v1/relay|reserve|6|{host_id}|{device_id}|{session_id}|{channel_id}|PAYLOAD_PURPOSE_RESULT||{}|{}|{expires_at}|{signed_at}",
+            bytes.len(),
+            hex::encode(&sha256)
+        );
+        let signature = URL_SAFE_NO_PAD.encode(identity.sign_authorization(message.as_bytes()));
+        let body = serde_json::json!({
+            "relayVersion": 6,
+            "hostId": host_id,
+            "deviceId": device_id,
+            "sessionId": session_id,
+            "channelId": channel_id,
+            "purpose": "PAYLOAD_PURPOSE_RESULT",
+            "ciphertextBytes": bytes.len(),
+            "sha256": STANDARD.encode(&sha256),
+            "expiresAtUnixMs": expires_at,
+            "signedAtUnixMs": signed_at,
+            "signature": signature,
+            "requestId": request_id,
+            "enrollmentGeneration": enrollment_generation,
+            "connectionRef": connection_ref,
+        });
+        let response = self
+            .http
+            .post(format!("{}/v1/relay/objects", self.base_url))
+            .header("content-type", "application/json")
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| AccessError::Transport(error.to_string()))?;
+        if !response.status().is_success() {
+            return Err(AccessError::Rejected {
+                status: response.status().as_u16(),
+            });
+        }
+        let reservation: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|error| AccessError::Transport(error.to_string()))?;
+        let object_id = reservation
+            .get("objectId")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(AccessError::InvalidBody)?;
+        let upload_path = reservation
+            .get("uploadPath")
+            .and_then(serde_json::Value::as_str)
+            .filter(|path| !path.is_empty())
+            .ok_or(AccessError::InvalidBody)?;
+        let owner_node_id = reservation
+            .get("ownerNodeId")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let upload_url = if upload_path.starts_with("http") {
+            upload_path.to_string()
+        } else {
+            format!("{}{}", self.base_url, upload_path)
+        };
+        let upload_signed_at = crate::util::now_unix_ms();
+        let upload_message = format!(
+            "whalerein/v1/relay|upload|6|{object_id}|{}|{}|{upload_signed_at}",
+            bytes.len(),
+            hex::encode(&sha256)
+        );
+        let upload_signature =
+            URL_SAFE_NO_PAD.encode(identity.sign_authorization(upload_message.as_bytes()));
+        let response = self
+            .http
+            .put(upload_url)
+            .header("WhaleRein-Relay-Epoch", "6")
+            .header(
+                "WhaleRein-Host-Signed-At-Unix-Ms",
+                upload_signed_at.to_string(),
+            )
+            .header("WhaleRein-Host-Signature", upload_signature)
+            .body(bytes.to_vec())
+            .send()
+            .await
+            .map_err(|error| AccessError::Transport(error.to_string()))?;
+        if !response.status().is_success() {
+            return Err(AccessError::Rejected {
+                status: response.status().as_u16(),
+            });
+        }
+        let finish_signed_at = crate::util::now_unix_ms();
+        let finish_message = format!(
+            "whalerein/v1/relay|finish|6|{object_id}|{}|{}|{finish_signed_at}",
+            bytes.len(),
+            hex::encode(&sha256)
+        );
+        let finish_signature =
+            URL_SAFE_NO_PAD.encode(identity.sign_authorization(finish_message.as_bytes()));
+        let response = self
+            .http
+            .post(format!(
+                "{}/v1/relay/objects/{object_id}/finish",
+                self.base_url
+            ))
+            .header("content-type", "application/json")
+            .json(&serde_json::json!({
+                "relayVersion": 6,
+                "completedParts": [],
+                "signedAtUnixMs": finish_signed_at,
+                "signature": finish_signature,
+            }))
+            .send()
+            .await
+            .map_err(|error| AccessError::Transport(error.to_string()))?;
+        if !response.status().is_success() {
+            return Err(AccessError::Rejected {
+                status: response.status().as_u16(),
+            });
+        }
+        Ok(whalerein_proto::PayloadReference {
+            object_id: object_id.to_string(),
+            owner_node_id,
+            ciphertext_bytes: bytes.len() as u64,
+            sha256,
+            expires_at_unix_ms: expires_at,
+            purpose: whalerein_proto::PayloadPurpose::Result as i32,
+        })
+    }
+
     /// Fetch one reserved ciphertext object as the Host authority.
     pub async fn fetch_relay_object(
         &self,

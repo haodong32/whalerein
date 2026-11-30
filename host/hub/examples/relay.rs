@@ -68,11 +68,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_approval(approval.clone())
     .with_question(question.clone())
     .with_send()
-    .with_history(vec![whalerein_hub::HistoryMessage {
-        message_id: "m1".into(),
-        role: "user".into(),
-        text: "hello from history".into(),
-    }])
+    .with_history(
+        (0..120)
+            .map(|index| whalerein_hub::HistoryMessage {
+                message_id: format!("m{index}"),
+                role: if index % 2 == 0 { "user" } else { "assistant" }.into(),
+                text: format!("history line {index} {}", "x".repeat(96)),
+            })
+            .collect(),
+    )
     .with_session(whalerein_hub::synthetic::session(
         "native-1",
         "Example session",

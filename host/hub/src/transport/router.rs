@@ -36,6 +36,8 @@ pub const ROUTING_VERSION: u32 = 1;
 
 const MAX_PENDING_HANDSHAKES: usize = 32;
 const WATCH_PROJECTION: &str = "whalerein/synthetic/v1";
+/// Sealed results above this size are uploaded and referenced.
+const RESULT_INLINE_LIMIT: usize = 32 * 1024;
 
 /// A message the transport must publish outside the request/result exchange.
 pub enum Outbound {
@@ -1054,6 +1056,11 @@ impl HostRouter {
                 )
             }
         };
+        let session_hint = match &payload.payload {
+            Some(request_payload::Payload::ReadHistory(read)) => Some(read.session_id.clone()),
+            Some(request_payload::Payload::WatchSession(watch)) => Some(watch.session_id.clone()),
+            _ => None,
+        };
         let response = match self.dispatch(&request, &device, payload).await {
             Ok(response) => response,
             Err((code, detail)) => {
@@ -1075,7 +1082,30 @@ impl HostRouter {
             }
         };
         let mut result = self.reply_empty(&request, OnlineStatus::Succeeded);
-        result.result_body = sealed.encode_to_vec();
+        let sealed_bytes = sealed.encode_to_vec();
+        if sealed_bytes.len() > RESULT_INLINE_LIMIT {
+            if let Some(access) = self.access() {
+                let session = session_hint.unwrap_or_default();
+                if let Ok(reference) = access
+                    .upload_result_object(
+                        &sealed_bytes,
+                        &self.host_id,
+                        &request.device_id,
+                        &session,
+                        &request.channel_id,
+                        &request.request_id,
+                        request.enrollment_generation,
+                        &request.connection_ref,
+                        &self.identity,
+                    )
+                    .await
+                {
+                    result.result_reference = Some(reference);
+                    return result;
+                }
+            }
+        }
+        result.result_body = sealed_bytes;
         result
     }
 
@@ -1133,11 +1163,19 @@ impl HostRouter {
             request_payload::Payload::GetQuestion(get) => self.get_question(device, get),
             request_payload::Payload::GetApproval(get) => self.get_approval(device, get),
             other => {
-                let snapshot = matches!(
-                    &other,
-                    request_payload::Payload::ReadHistory(read) if read.snapshot
-                );
-                self.operation(request, device, other, snapshot).await
+                let (snapshot, limit) = match &other {
+                    request_payload::Payload::ReadHistory(read) => (
+                        read.snapshot,
+                        if read.max_messages == 0 {
+                            100
+                        } else {
+                            read.max_messages as usize
+                        },
+                    ),
+                    _ => (false, 100),
+                };
+                self.operation(request, device, other, snapshot, limit)
+                    .await
             }
         }
     }
@@ -1377,13 +1415,15 @@ impl HostRouter {
         &self,
         receipt: &crate::OperationReceipt,
         snapshot: bool,
+        history_limit: usize,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let value = receipt
             .result
             .clone()
             .ok_or((ErrorCode::Internal, "history result missing".into()))?;
-        let page: crate::HistoryPage = serde_json::from_value(value)
+        let mut page: crate::HistoryPage = serde_json::from_value(value)
             .map_err(|_| (ErrorCode::Internal, "history result invalid".into()))?;
+        page.messages.truncate(history_limit.max(1));
         let session_id = receipt
             .session
             .as_ref()
@@ -1663,6 +1703,7 @@ impl HostRouter {
         device: &DeviceId,
         payload: request_payload::Payload,
         snapshot: bool,
+        history_limit: usize,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let (kind, target, payload) = map_operation(payload)?;
         let is_history = kind == OperationKind::ReadHistory;
@@ -1693,7 +1734,7 @@ impl HostRouter {
         match receipt.state {
             ReceiptState::Confirmed => {
                 if is_history {
-                    return self.history_response(&receipt, snapshot);
+                    return self.history_response(&receipt, snapshot, history_limit);
                 }
                 if is_answer {
                     if let Some(batch_id) = answer_batch {

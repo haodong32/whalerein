@@ -3193,3 +3193,86 @@ async fn a_watched_question_is_listed_and_answered() {
         whalerein_proto::QuestionPhase::QuestionSettled as i32
     );
 }
+
+#[tokio::test]
+async fn a_failed_result_upload_falls_back_to_inline() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (hub, router, mut device) = fixture().await;
+    let history = (0..300)
+        .map(|index| crate::HistoryMessage {
+            message_id: format!("m{index}"),
+            role: "user".into(),
+            text: "x".repeat(120),
+        })
+        .collect();
+    let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
+        crate::synthetic::SyntheticInstanceSpec::new(
+            "reg-a",
+            "reg-a",
+            "reg-a",
+            crate::StoreKind::Isolated,
+        )
+        .with_history(history)
+        .with_session(crate::synthetic::session(
+            "native-1", "One", true, true, None,
+        )),
+    ]));
+    let _ = hub.register_adapter(adapter.clone());
+    let candidate = adapter.candidate("reg-a").unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    establish(&router, &mut device).await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buffer = vec![0u8; 65536];
+        let _ = stream.read(&mut buffer).await;
+        stream
+            .write_all(
+                b"HTTP/1.1 501 Not Implemented\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+    });
+    router.set_access(crate::transport::access::AccessClient::new(format!(
+        "http://{address}"
+    )));
+
+    let sessions = query(
+        &router,
+        &mut device,
+        "q-fb-list",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: None,
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(sessions) = sessions.payload.unwrap() else {
+        panic!("sessions");
+    };
+    let page = query(
+        &router,
+        &mut device,
+        "q-fb-history",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ReadHistory(
+                whalerein_proto::HistoryRead {
+                    session_id: sessions.sessions[0].session_id.clone(),
+                    max_messages: 400,
+                    ..Default::default()
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::HistoryPage(page) = page.payload.unwrap() else {
+        panic!("history page");
+    };
+    assert_eq!(page.batch.unwrap().changes.len(), 300);
+    server.await.unwrap();
+}
