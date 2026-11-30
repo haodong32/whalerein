@@ -64,7 +64,10 @@ processes keep running; Hub never stops or restarts them on exit.
 - Noise XX handshakes with a pinned device key, Split-key channels, request
   and event AAD, and the authenticated replay window;
 - encrypted query/command dispatch into the Hub for ping, capabilities, the
-  source catalog, scoped session lists, model catalogs and the command family;
+  source catalog, scoped session lists, model catalogs, typed history pages
+  and the command family;
+- watch baselines, sealed history/reset events on the Host event topic,
+  version checks and unwatch;
 - pairing claims: Noise hello, fingerprint confirmation, device-key proof and
   the Host-owned grant at finish;
 - HostReady with the Ed25519 authorization key Access registers for
