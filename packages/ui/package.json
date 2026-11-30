@@ -32,7 +32,7 @@
     "fmt": "prettier --write .",
     "fmt:check": "prettier --check .",
     "lint": "svelte-check --tsconfig ./tsconfig.json --threshold error",
-    "test": "node --test --test-concurrency=1 --test-reporter=spec test/gallery.test.mjs",
+    "test": "node --test --test-concurrency=1 --test-reporter=spec --test-skip-pattern \"visual-baselines\" test/gallery.test.mjs",
     "test:visual": "node --test --test-concurrency=1 --test-reporter=spec --test-name-pattern \"visual-baselines\" test/gallery.test.mjs",
     "install-browser": "playwright install chromium",
     "test:acceptance": "node --test --test-concurrency=1 --test-reporter=spec --test-name-pattern \"AC-01\\\\.(exports|light-dark|keyboard-focus|narrow-and-accessible|assets-licenses)\" test/gallery.test.mjs"

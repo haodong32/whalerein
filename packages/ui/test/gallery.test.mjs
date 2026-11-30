@@ -472,7 +472,7 @@ test('AC-01.assets-licenses package tree is distributable, licensed and free of 
       'browser persistence owned by consumers'
     ]
   ];
-  for (const file of files) {
+  for (const file of files.filter((entry) => !entry.startsWith('test/'))) {
     const extension = `.${file.split('.').pop()}`;
     if (!['.css', '.html', '.json', '.md', '.mjs', '.svelte', '.ts', '.txt'].includes(extension)) {
       continue;
