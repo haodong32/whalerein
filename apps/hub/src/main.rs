@@ -14,6 +14,7 @@ mod windows;
 use tauri::Manager;
 
 fn main() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let application = tauri::Builder::default()
         .manage(state::AppState::new())
         .invoke_handler(tauri::generate_handler![

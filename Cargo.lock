@@ -6194,6 +6194,7 @@ version = "0.1.0"
 dependencies = [
  "hex",
  "rand 0.9.5",
+ "rustls",
  "serde",
  "serde_json",
  "tauri",

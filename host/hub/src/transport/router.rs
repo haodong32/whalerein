@@ -614,7 +614,13 @@ impl HostRouter {
                 )
             }
         };
-        let grant = match self.hub.admit_paired_device(&device, &key) {
+        let cloud = self.hub.service_status().mode == Some(crate::ServiceMode::Cloud);
+        let admitted = if cloud {
+            self.hub.admit_cloud_paired(&device, &key)
+        } else {
+            self.hub.admit_paired_device(&device, &key)
+        };
+        let grant = match admitted {
             Ok(grant) => grant,
             Err(error) => {
                 let (code, detail) = hub_error(error);

@@ -26,6 +26,8 @@ pub struct CloudEnrollmentConfig {
     pub service: String,
     pub environment: String,
     pub allow_loopback: bool,
+    /// Optional PEM root for a private/local Access deployment.
+    pub ca_pem: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -57,6 +59,7 @@ pub struct BrokerCredential {
     pub incarnation: String,
     pub authority_public_key: String,
     pub access_origin: String,
+    pub workspace_id: String,
     pub region: String,
     pub enrollment_revision: String,
     pub operation_id: String,
@@ -125,9 +128,16 @@ impl CloudEnrollment {
         {
             return Err(CloudError::Invalid("Host id is invalid".into()));
         }
-        let http = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .user_agent(USER_AGENT)
-            .timeout(std::time::Duration::from_secs(30))
+            .timeout(std::time::Duration::from_secs(30));
+        if let Some(ca) = &config.ca_pem {
+            builder = builder.add_root_certificate(
+                reqwest::Certificate::from_pem(ca)
+                    .map_err(|error| CloudError::Invalid(error.to_string()))?,
+            );
+        }
+        let http = builder
             .build()
             .map_err(|error| CloudError::Invalid(error.to_string()))?;
         Ok(Self {
@@ -360,10 +370,7 @@ impl CloudEnrollment {
             .filter(|value| !value.is_empty())
             .ok_or_else(|| CloudError::Rejected("operation id is missing".into()))?
             .to_string();
-        let expires = authorization
-            .get("expiresAtUnixMs")
-            .and_then(Value::as_i64)
-            .unwrap_or_default();
+        let expires = parse_time(authorization.get("expiresAtUnixMs")).unwrap_or_default();
         if expires <= now_unix_ms() {
             return Err(CloudError::Rejected("authorization expired".into()));
         }
@@ -414,8 +421,9 @@ impl CloudEnrollment {
             .get("nonce")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let nonce = URL_SAFE_NO_PAD
+        let nonce = STANDARD
             .decode(nonce)
+            .or_else(|_| URL_SAFE_NO_PAD.decode(nonce))
             .map(|raw| URL_SAFE_NO_PAD.encode(raw))
             .unwrap_or_default();
         let host_signing = URL_SAFE_NO_PAD.encode(self.identity.authorization_public_key());
@@ -451,11 +459,17 @@ impl CloudEnrollment {
         if !status.is_success() {
             return Err(CloudError::Http(
                 status.as_u16(),
-                payload
-                    .get("code")
-                    .and_then(Value::as_str)
-                    .unwrap_or("enrollment failed")
-                    .to_string(),
+                format!(
+                    "{} {}",
+                    payload
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .unwrap_or("enrollment failed"),
+                    payload
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                ),
             ));
         }
         let status_payload = payload.get("status").cloned().unwrap_or(Value::Null);
@@ -482,6 +496,12 @@ impl CloudEnrollment {
             authority_public_key: string_field(&credential, "authorityPublicKey")
                 .unwrap_or_default(),
             access_origin: access_origin.to_string(),
+            workspace_id: approved
+                .authorization
+                .get("workspaceId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
             region: approved
                 .route
                 .get("region")
@@ -561,7 +581,15 @@ fn string_field(value: &Value, key: &str) -> Result<String, CloudError> {
 }
 
 fn http_error(error: reqwest::Error) -> CloudError {
-    CloudError::Protocol(format!("enrollment transport failed: {error}"))
+    use std::error::Error as _;
+    let mut detail = error.to_string();
+    let mut source = error.source();
+    while let Some(error) = source {
+        detail.push_str(": ");
+        detail.push_str(&error.to_string());
+        source = error.source();
+    }
+    CloudError::Protocol(format!("enrollment transport failed: {detail}"))
 }
 
 fn random_bytes() -> [u8; 16] {
@@ -771,6 +799,7 @@ mod tests {
                 service: "service.example".into(),
                 environment: "production".into(),
                 allow_loopback: true,
+                ca_pem: None,
             },
             identity,
         )
@@ -797,6 +826,7 @@ mod tests {
             service: "service".into(),
             environment: "production".into(),
             allow_loopback: false,
+            ca_pem: None,
         };
         assert!(matches!(
             CloudEnrollment::new(
@@ -823,6 +853,7 @@ mod tests {
                 service: "service".into(),
                 environment: "production".into(),
                 allow_loopback: true,
+                ca_pem: None,
             },
             identity,
         )
@@ -901,6 +932,7 @@ mod tests {
                 service: "service".into(),
                 environment: "production".into(),
                 allow_loopback: true,
+                ca_pem: None,
             },
             HostIdentity::generate(),
         )
@@ -962,6 +994,7 @@ mod tests {
                 service: "service".into(),
                 environment: "production".into(),
                 allow_loopback: true,
+                ca_pem: None,
             },
             HostIdentity::generate(),
         )
@@ -994,6 +1027,70 @@ mod tests {
         assert!(matches!(
             client.enroll(&approval).await,
             Err(CloudError::Protocol(_))
+        ));
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn credential_authority_and_bad_times_are_explicit() {
+        assert_eq!(parse_time(Some(&json!("not-a-time"))), None);
+        assert_eq!(parse_time(Some(&json!(0))), None);
+        assert_eq!(parse_time(Some(&json!("0"))), None);
+        assert!(CloudError::Http(503, "x".into())
+            .to_string()
+            .contains("503"));
+        assert!(CloudError::Rejected("no".into()).to_string().contains("no"));
+    }
+
+    #[tokio::test]
+    async fn incomplete_or_wrong_environment_intents_are_refused() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let origin = format!("http://{address}");
+        let server = tokio::spawn(async move {
+            for body in [
+                json!({}).to_string(),
+                json!({
+                    "id": "req-1",
+                    "pollToken": "token",
+                    "service": "other",
+                    "environment": "production",
+                    "expiresAt": now_unix_ms() + 60_000,
+                })
+                .to_string(),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buffer = vec![0u8; 16384];
+                let _ = stream.read(&mut buffer).await;
+                let response = format!(
+                    "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let client = CloudEnrollment::new(
+            CloudEnrollmentConfig {
+                api_origin: origin,
+                host_id: "host-cloud-1".into(),
+                display_name: "Mac".into(),
+                locale: "en".into(),
+                service: "service".into(),
+                environment: "production".into(),
+                allow_loopback: true,
+                ca_pem: None,
+            },
+            HostIdentity::generate(),
+        )
+        .unwrap();
+        assert!(matches!(
+            client.create_intent().await,
+            Err(CloudError::Protocol(_))
+        ));
+        assert!(matches!(
+            client.create_intent().await,
+            Err(CloudError::Rejected(_))
         ));
         server.await.unwrap();
     }

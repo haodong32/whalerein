@@ -42,9 +42,15 @@ impl std::fmt::Debug for MqttConfig {
 
 /// TLS using a deployment-provided CA bundle and system trust.
 pub fn tls_with_ca(ca: Vec<u8>) -> Transport {
+    tls_with_ca_alpn(ca, None)
+}
+
+/// TLS transport with an explicit ALPN protocol (the Cloud ingress routes
+/// `mqtt` ALPN to the regional broker).
+pub fn tls_with_ca_alpn(ca: Vec<u8>, alpn: Option<Vec<Vec<u8>>>) -> Transport {
     Transport::Tls(rumqttc::TlsConfiguration::Simple {
         ca,
-        alpn: None,
+        alpn,
         client_auth: None,
     })
 }
@@ -174,7 +180,10 @@ pub async fn run(
                             }
                         }
                         Ok(_) => {}
-                        Err(_) => break,
+                        Err(error) => {
+                            eprintln!("Host MQTT connection failed: {error}");
+                            break;
+                        }
                     }
                 }
             }

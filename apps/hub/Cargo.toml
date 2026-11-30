@@ -11,6 +11,7 @@ publish = false
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 whalerein-hub = { path = "../../host/hub" }
 whalerein-hub-codex = { path = "../../host/adapters/codex" }
 whalerein-hub-dsh = { path = "../../host/adapters/dsh" }

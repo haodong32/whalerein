@@ -875,6 +875,26 @@ impl Hub {
         self.grants.admit_cloud(&binding, device, key, rights)
     }
 
+    /// Admit a Cloud device proved by an Access-authorized pairing claim.
+    pub fn admit_cloud_paired(&self, device: &DeviceId, public_key: &[u8; 32]) -> HubResult<Grant> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.admit_cloud(
+            &binding,
+            device,
+            PublicKeyRef::from_public_key(public_key),
+            Rights::FULL,
+        )?;
+        self.store.upsert_transport_peer(
+            binding.authority.as_str(),
+            device.as_str(),
+            public_key,
+            &grant.grant_id,
+            now_unix_ms(),
+        )?;
+        Ok(grant)
+    }
+
     /// Admit a device proved by a pairing claim. Access has already consumed
     /// the invitation; this Host owns the resulting grant.
     pub fn admit_paired_device(
@@ -3403,6 +3423,28 @@ mod tests {
         // A device path without a grant discloses nothing.
         let device = DeviceId::parse("phone").expect("device");
         assert!(matches!(hub.catalog(&device), Err(HubError::Unauthorized)));
+    }
+
+    #[test]
+    fn cloud_pairing_admits_and_registers_the_transport_peer() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let hub = Hub::open(HubConfig::new(dir.path())).expect("open hub");
+        hub.set_authority(
+            crate::types::AuthorityId::parse("cloud:acct:ws").expect("authority"),
+            ServiceMode::Cloud,
+        )
+        .expect("authority");
+        let device = DeviceId::parse("phone").expect("device");
+        let key = [7u8; 32];
+        let grant = hub.admit_cloud_paired(&device, &key).expect("admit");
+        let peer = hub
+            .transport_peer(&device)
+            .expect("peer lookup")
+            .expect("registered peer");
+        assert_eq!(peer.0, key);
+        assert_eq!(peer.1, grant.grant_id);
+        let again = hub.admit_cloud_paired(&device, &key).expect("idempotent");
+        assert_eq!(again.grant_id, grant.grant_id);
     }
 
     #[test]

@@ -138,11 +138,40 @@ pub fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Erro
         }
     };
 
+    let cloud = match std::env::var_os("WHALEREIN_CLOUD_CREDENTIAL") {
+        Some(path) => match std::fs::read(std::path::PathBuf::from(path))
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| {
+                serde_json::from_slice::<whalerein_hub::cloud::BrokerCredential>(&bytes)
+                    .map_err(|error| error.to_string())
+            }) {
+            Ok(credential) => Some(credential),
+            Err(error) => {
+                state.set_startup_error(format!("Cloud credential could not be read: {error}"));
+                return Ok(());
+            }
+        },
+        None => None,
+    };
     if hub.authority().is_none() {
-        let installation = installation_id(&data_dir)?;
-        let authority = AuthorityId::standalone(&installation)
-            .map_err(|error| format!("invalid installation identity: {error}"))?;
-        hub.set_authority(authority, ServiceMode::Standalone)?;
+        let authority = match &cloud {
+            Some(credential) => AuthorityId::parse(format!(
+                "cloud:{}:{}",
+                credential.workspace_id, credential.region
+            ))
+            .map_err(|error| format!("invalid Cloud authority: {error}"))?,
+            None => {
+                let installation = installation_id(&data_dir)?;
+                AuthorityId::standalone(&installation)
+                    .map_err(|error| format!("invalid installation identity: {error}"))?
+            }
+        };
+        let mode = if cloud.is_some() {
+            ServiceMode::Cloud
+        } else {
+            ServiceMode::Standalone
+        };
+        hub.set_authority(authority, mode)?;
     }
 
     let identity = match load_host_identity(&data_dir) {
@@ -157,7 +186,7 @@ pub fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Erro
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&identity));
     register_builtin_adapters(&hub, app);
-    start_transport(&hub, &state, identity);
+    start_transport(&hub, &state, identity, cloud);
     state.set_hub(hub);
     Ok(())
 }
@@ -235,44 +264,99 @@ fn dsh_bundle_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
 ///
 /// The tray never prompts for these values: Cloud enrollment or Standalone
 /// setup writes them first. Until then the Host serves local windows only.
-fn start_transport(hub: &Arc<Hub>, state: &AppState, identity: Arc<HostIdentity>) {
+fn start_transport(
+    hub: &Arc<Hub>,
+    state: &AppState,
+    identity: Arc<HostIdentity>,
+    cloud: Option<whalerein_hub::cloud::BrokerCredential>,
+) {
     let Ok(host_id) = std::env::var("WHALEREIN_HUB_HOST_ID") else {
         return;
     };
-    let Ok(broker) = std::env::var("WHALEREIN_HUB_MQTT") else {
-        return;
-    };
-    let Some((host, port)) = broker.rsplit_once(':') else {
-        state.set_startup_error("WHALEREIN_HUB_MQTT must be host:port");
-        return;
-    };
-    let Ok(port) = port.parse::<u16>() else {
-        state.set_startup_error("WHALEREIN_HUB_MQTT port is invalid");
-        return;
+    let (host, port, username, password, access, secure) = match &cloud {
+        Some(credential) => {
+            let (secure, rest) = if let Some(rest) = credential.mqtt_url.strip_prefix("mqtts://") {
+                (true, rest)
+            } else if let Some(rest) = credential.mqtt_url.strip_prefix("mqtt://") {
+                (false, rest)
+            } else {
+                state.set_startup_error("Cloud MQTT URL must be mqtt:// or mqtts://");
+                return;
+            };
+            let authority = rest.trim_end_matches('/');
+            let (host, port) = match authority.rsplit_once(':') {
+                Some((host, port)) => match port.parse::<u16>() {
+                    Ok(port) => (host.to_string(), port),
+                    Err(_) => {
+                        state.set_startup_error("Cloud MQTT port is invalid");
+                        return;
+                    }
+                },
+                None => (authority.to_string(), if secure { 8883 } else { 1883 }),
+            };
+            (
+                host,
+                port,
+                credential.username.clone(),
+                credential.password.clone(),
+                Some(credential.access_origin.clone()),
+                secure,
+            )
+        }
+        None => {
+            let Ok(broker) = std::env::var("WHALEREIN_HUB_MQTT") else {
+                return;
+            };
+            let Some((host, port)) = broker.rsplit_once(':') else {
+                state.set_startup_error("WHALEREIN_HUB_MQTT must be host:port");
+                return;
+            };
+            let Ok(port) = port.parse::<u16>() else {
+                state.set_startup_error("WHALEREIN_HUB_MQTT port is invalid");
+                return;
+            };
+            (
+                host.to_string(),
+                port,
+                std::env::var("WHALEREIN_HUB_MQTT_USER")
+                    .unwrap_or_else(|_| format!("host:{host_id}")),
+                std::env::var("WHALEREIN_HUB_MQTT_PASSWORD").unwrap_or_default(),
+                std::env::var("WHALEREIN_HUB_ACCESS").ok(),
+                false,
+            )
+        }
     };
     let router = HostRouter::new(Arc::clone(hub), &host_id, (*identity).clone());
-    if let Ok(url) = std::env::var("WHALEREIN_HUB_ACCESS") {
+    if let Some(url) = access {
         router.set_access(whalerein_hub::transport::access::AccessClient::new(url));
     }
     let config = MqttConfig {
-        host: host.to_string(),
+        host,
         port,
         client_id: format!("whalerein-host-{host_id}"),
-        username: std::env::var("WHALEREIN_HUB_MQTT_USER")
-            .unwrap_or_else(|_| format!("host:{host_id}")),
-        password: std::env::var("WHALEREIN_HUB_MQTT_PASSWORD").unwrap_or_default(),
+        username,
+        password,
         keep_alive: std::time::Duration::from_secs(30),
         tls: std::env::var("WHALEREIN_HUB_MQTT_CA")
             .ok()
             .and_then(|path| {
-                std::fs::read(path)
-                    .ok()
-                    .map(whalerein_hub::transport::mqtt::tls_with_ca)
+                std::fs::read(path).ok().map(|ca| {
+                    if secure {
+                        whalerein_hub::transport::mqtt::tls_with_ca_alpn(
+                            ca,
+                            Some(vec![b"mqtt".to_vec()]),
+                        )
+                    } else {
+                        whalerein_hub::transport::mqtt::tls_with_ca(ca)
+                    }
+                })
             }),
     };
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
     tauri::async_runtime::spawn(async move {
-        let _ = mqtt::run(router, config, receiver).await;
+        if let Err(error) = mqtt::run(router, config, receiver).await {
+            eprintln!("Host transport stopped: {error}");
+        }
     });
     *state
         .transport_shutdown
