@@ -90,5 +90,9 @@ instead of minting a local Standalone one.
   configuration, no reference-object transfer, and no watch/event
   publication yet. Command replies currently carry an accepted receipt rather
   than the full typed result.
-- Codex App Server 0.130.0 has no authoritative pending-queue verbs.
+- Codex App Server 0.130.0 has no authoritative pending-queue verbs. The
+  0.172.0 schema was also checked: it stores queued items and emits a
+  `ThreadQueueChangedNotification` but exposes no queue request methods, so an
+  upgrade alone does not unblock AC-32. Its approval auto-review payloads are
+  explicitly unstable and are not a review contract.
 - Windows packaging and process-lifetime behavior are not verified.
