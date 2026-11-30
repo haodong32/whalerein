@@ -29,5 +29,4 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
 tempfile = { workspace = true }
