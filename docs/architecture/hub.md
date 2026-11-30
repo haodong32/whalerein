@@ -66,7 +66,8 @@ processes keep running; Hub never stops or restarts them on exit.
 - encrypted query/command dispatch into the Hub for ping, capabilities, the
   source catalog, scoped session lists, session info, model catalogs and
   selected model state, typed history pages, pending approvals and question
-  batches, and the command family including question answers;
+  batches, and the command family including question answers with settled
+  receipts;
 - watch baselines, sealed history/reset events on the Host event topic,
   version checks and unwatch; question readiness with a complete empty
   inventory; revocation closes channels and watches;
