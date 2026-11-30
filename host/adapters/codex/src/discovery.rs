@@ -1,0 +1,250 @@
+//! Read-only discovery of installed Codex builds and configured endpoints.
+//!
+//! Discovery never installs, upgrades or starts a product. It reports the
+//! binary/version it actually found, the managed data root, explicitly
+//! configured external endpoints and whether each endpoint is reachable now.
+
+use std::path::{Path, PathBuf};
+
+use crate::identity::sha256_hex;
+use crate::CodexAdapterConfig;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EndpointKind {
+    /// Managed App Server on a user-private Unix socket.
+    ManagedUnix(PathBuf),
+    /// Explicitly configured external Unix socket (WebSocket framing).
+    ExternalUnix(PathBuf),
+    /// Explicitly configured external TCP WebSocket endpoint.
+    ExternalWs(String),
+    /// Explicitly configured stdio child (documented equivalent transport).
+    Stdio(PathBuf),
+}
+
+impl EndpointKind {
+    pub(crate) fn descriptor(&self) -> String {
+        match self {
+            Self::ManagedUnix(path) | Self::ExternalUnix(path) => {
+                format!("unix:{}", path.display())
+            }
+            Self::ExternalWs(url) => url.clone(),
+            Self::Stdio(binary) => format!("stdio:{}", binary.display()),
+        }
+    }
+
+    pub(crate) fn path(&self) -> Option<&Path> {
+        match self {
+            Self::ManagedUnix(path) | Self::ExternalUnix(path) => Some(path),
+            Self::Stdio(path) => Some(path),
+            Self::ExternalWs(_) => None,
+        }
+    }
+}
+
+pub(crate) fn parse_descriptor(descriptor: &str) -> Option<EndpointKind> {
+    if let Some(path) = descriptor.strip_prefix("unix:") {
+        return Some(EndpointKind::ExternalUnix(PathBuf::from(path)));
+    }
+    if descriptor.starts_with("ws://") {
+        return Some(EndpointKind::ExternalWs(descriptor.to_string()));
+    }
+    if let Some(path) = descriptor.strip_prefix("stdio:") {
+        return Some(EndpointKind::Stdio(PathBuf::from(path)));
+    }
+    None
+}
+
+/// Resolve the Codex binary without executing anything that mutates state.
+pub(crate) fn find_binary(config: &CodexAdapterConfig) -> Option<PathBuf> {
+    if let Some(path) = config.binary.clone() {
+        return path.is_file().then_some(path);
+    }
+    if let Ok(path) = std::env::var("WHALEREIN_CODEX_BINARY") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    if let Some(path) = search_path() {
+        return Some(path);
+    }
+    let mut common: Vec<PathBuf> = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        common.push(PathBuf::from(&home).join(".local/bin/codex"));
+        common.push(PathBuf::from(&home).join(".npm-global/bin/codex"));
+        common.push(PathBuf::from(&home).join(".cargo/bin/codex"));
+    }
+    common.push(PathBuf::from("/opt/homebrew/bin/codex"));
+    common.push(PathBuf::from("/usr/local/bin/codex"));
+    common.push(PathBuf::from("/usr/bin/codex"));
+    common.into_iter().find(|path| path.is_file())
+}
+
+fn search_path() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let names: &[&str] = if cfg!(windows) {
+        &["codex.exe", "codex.cmd", "codex.bat", "codex"]
+    } else {
+        &["codex"]
+    };
+    for directory in std::env::split_paths(&path) {
+        for name in names {
+            let candidate = directory.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Run `<binary> --version` with a bounded deadline. Returns the parsed release
+/// string (`codex-cli 0.130.0` -> `0.130.0`). A hung or broken launcher yields
+/// `None` rather than blocking discovery.
+pub(crate) async fn probe_version(binary: &Path) -> Option<String> {
+    let mut command = tokio::process::Command::new(binary);
+    command
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(5), command.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_version(&stdout)
+}
+
+pub(crate) fn parse_version(output: &str) -> Option<String> {
+    output
+        .lines()
+        .find_map(|line| line.split_whitespace().last())
+        .filter(|token| token.chars().any(|character| character.is_ascii_digit()))
+        .map(|token| token.trim().to_string())
+}
+
+pub(crate) fn default_data_root() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join("Library/Application Support/WhaleRein Hub/codex");
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(local).join("WhaleRein Hub").join("codex");
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        return PathBuf::from(xdg).join("whalerein-hub").join("codex");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home)
+            .join(".local/share/whalerein-hub")
+            .join("codex");
+    }
+    std::env::temp_dir().join("whalerein-hub-codex")
+}
+
+/// Explicit shared-store identifier. Never a raw path.
+pub(crate) fn store_id_for(codex_home: &Path) -> String {
+    let canonical = codex_home
+        .canonicalize()
+        .unwrap_or_else(|_| codex_home.to_path_buf());
+    sha256_hex(&["whalerein/codex/store/v1", &canonical.to_string_lossy()])
+}
+
+/// Fast reachability probe. It opens the transport but does not handshake, so
+/// it cannot prove identity; `attach` does that.
+pub(crate) async fn endpoint_reachable(kind: &EndpointKind) -> bool {
+    match kind {
+        EndpointKind::ManagedUnix(path) | EndpointKind::ExternalUnix(path) => {
+            #[cfg(unix)]
+            {
+                matches!(
+                    tokio::time::timeout(
+                        std::time::Duration::from_millis(300),
+                        tokio::net::UnixStream::connect(path)
+                    )
+                    .await,
+                    Ok(Ok(_))
+                )
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = path;
+                false
+            }
+        }
+        EndpointKind::ExternalWs(url) => {
+            let Some(address) = url.strip_prefix("ws://") else {
+                return false;
+            };
+            matches!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(300),
+                    tokio::net::TcpStream::connect(address)
+                )
+                .await,
+                Ok(Ok(_))
+            )
+        }
+        EndpointKind::Stdio(binary) => binary.is_file(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn descriptors_parse_to_endpoint_kinds() {
+        assert_eq!(
+            parse_descriptor("unix:/tmp/a.sock"),
+            Some(EndpointKind::ExternalUnix(PathBuf::from("/tmp/a.sock")))
+        );
+        assert_eq!(
+            parse_descriptor("ws://127.0.0.1:9000"),
+            Some(EndpointKind::ExternalWs("ws://127.0.0.1:9000".into()))
+        );
+        assert_eq!(
+            parse_descriptor("stdio:/usr/local/bin/codex"),
+            Some(EndpointKind::Stdio(PathBuf::from("/usr/local/bin/codex")))
+        );
+        assert_eq!(parse_descriptor("tcp://x"), None);
+    }
+
+    #[test]
+    fn version_output_is_parsed() {
+        assert_eq!(parse_version("codex-cli 0.130.0\n"), Some("0.130.0".into()));
+        assert_eq!(parse_version("nonsense"), None);
+    }
+
+    #[test]
+    fn store_id_is_not_a_raw_path() {
+        let id = store_id_for(Path::new("/tmp/example-codex-home"));
+        assert_eq!(id.len(), 64);
+        assert!(!id.contains("example-codex-home"));
+    }
+
+    #[tokio::test]
+    async fn missing_binary_does_not_probe() {
+        let config = CodexAdapterConfig {
+            binary: Some(PathBuf::from("/nonexistent/codex")),
+            ..CodexAdapterConfig::default()
+        };
+        assert!(find_binary(&config).is_none());
+    }
+
+    #[tokio::test]
+    async fn reachability_fails_for_absent_socket() {
+        let kind = EndpointKind::ExternalUnix(PathBuf::from("/tmp/whalerein-absent.sock"));
+        assert!(!endpoint_reachable(&kind).await);
+    }
+}

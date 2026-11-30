@@ -1,0 +1,737 @@
+//! Codex App Server connector.
+//!
+//! This crate implements the source-neutral [`whalerein_hub::AgentAdapter`]
+//! contract against a managed or explicitly attached Codex App Server. Shared
+//! routing, authorization and journal behavior stay in `whalerein-hub`.
+//!
+//! Verified against `codex-cli 0.130.0`. See `docs/codex-app-server.md`.
+
+pub mod approval;
+pub mod connection;
+pub mod discovery;
+pub mod identity;
+pub mod protocol;
+pub mod rpc;
+pub mod transport;
+
+pub use whalerein_hub::adapter::*;
+pub use whalerein_hub::types::*;
+pub use whalerein_hub::{adapter, types};
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+
+use crate::connection::{CodexConnection, ConnectionConfig, ScopeEvidence};
+use crate::discovery::{
+    default_data_root, endpoint_reachable, find_binary, parse_descriptor, probe_version,
+    EndpointKind,
+};
+use crate::identity::{
+    endpoint_fingerprint, ensure_private_dir, external_incarnation, is_user_private,
+    managed_incarnation, managed_log_path, managed_provenance_path, managed_run_dir,
+    managed_socket_path, new_nonce, process_alive, read_provenance, registration_key,
+    socket_identity, write_provenance, ManagedProvenance,
+};
+use crate::protocol::{InitializeResult, JsonId, PINNED_VERSION, PRODUCT_KEY};
+
+/// An explicitly configured external App Server endpoint. The owner supplies
+/// the data root so the adapter can prove which store the endpoint exposes.
+#[derive(Clone, Debug)]
+pub struct ExternalEndpoint {
+    pub label: String,
+    /// `unix:/absolute/path`, `ws://host:port` or `stdio:/absolute/binary`.
+    pub descriptor: String,
+    /// Codex home the endpoint is expected to serve. Required: without it the
+    /// adapter cannot prove session scope.
+    pub data_root: PathBuf,
+    /// Explicit store identity for shared endpoints; defaults to a hash of the
+    /// data root.
+    pub store_id: Option<String>,
+    /// Owner opt-in for a wider read scope over a shared store.
+    pub opt_in: bool,
+    /// Optional account pin: a Chatgpt email or an account type (`apiKey`,
+    /// `chatgpt`, `amazonBedrock`).
+    pub expected_account: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CodexAdapterConfig {
+    /// Explicit Codex binary. When absent the adapter searches `PATH`, the
+    /// `WHALEREIN_CODEX_BINARY` override and common install locations.
+    pub binary: Option<PathBuf>,
+    /// Persistent managed Codex home. Defaults to a per-user application data
+    /// directory.
+    pub data_root: Option<PathBuf>,
+    pub label: String,
+    pub externals: Vec<ExternalEndpoint>,
+    /// Accept an App Server release other than the pinned one. Capability
+    /// advertisement never widens; this only relaxes the attach gate.
+    pub allow_unverified_version: bool,
+    pub request_timeout: Duration,
+    pub approval_ttl: Duration,
+    pub launch_timeout: Duration,
+}
+
+impl Default for CodexAdapterConfig {
+    fn default() -> Self {
+        Self {
+            binary: None,
+            data_root: None,
+            label: "Codex".into(),
+            externals: Vec::new(),
+            allow_unverified_version: false,
+            request_timeout: Duration::from_secs(30),
+            approval_ttl: Duration::from_secs(300),
+            launch_timeout: Duration::from_secs(15),
+        }
+    }
+}
+
+pub fn pinned_app_server_version() -> &'static str {
+    PINNED_VERSION
+}
+
+pub fn verified_capabilities() -> &'static [&'static str] {
+    protocol::VERIFIED_CAPABILITIES
+}
+
+/// Verbs absent from the pinned schema. The connector must never advertise or
+/// emulate them.
+pub fn absent_capabilities() -> &'static [&'static str] {
+    protocol::ABSENT_CAPABILITIES
+}
+
+pub struct CodexAdapter {
+    config: CodexAdapterConfig,
+    data_root: PathBuf,
+}
+
+impl CodexAdapter {
+    pub fn new(config: CodexAdapterConfig) -> Self {
+        let data_root = config.data_root.clone().unwrap_or_else(default_data_root);
+        Self { config, data_root }
+    }
+
+    pub fn data_root(&self) -> &Path {
+        &self.data_root
+    }
+
+    fn capabilities() -> BTreeSet<crate::types::OperationKind> {
+        [
+            crate::types::OperationKind::ListSessions,
+            crate::types::OperationKind::ReadHistory,
+            crate::types::OperationKind::ReadState,
+            crate::types::OperationKind::Watch,
+            crate::types::OperationKind::Send,
+            crate::types::OperationKind::Interrupt,
+            crate::types::OperationKind::Fork,
+            crate::types::OperationKind::ListModels,
+            crate::types::OperationKind::SetModel,
+            crate::types::OperationKind::Approve,
+            crate::types::OperationKind::AnswerQuestion,
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    fn external(&self, descriptor: &str) -> Option<&ExternalEndpoint> {
+        self.config
+            .externals
+            .iter()
+            .find(|endpoint| endpoint.descriptor == descriptor)
+    }
+
+    async fn install_state(&self) -> (InstallState, Option<String>) {
+        let Some(binary) = find_binary(&self.config) else {
+            return (InstallState::NotInstalled, None);
+        };
+        match probe_version(&binary).await {
+            Some(version) if self.supports_version(&version) => {
+                (InstallState::Installed, Some(version))
+            }
+            Some(version) => (InstallState::Unsupported, Some(version)),
+            None => (InstallState::Unsupported, None),
+        }
+    }
+
+    fn supports_version(&self, version: &str) -> bool {
+        version == PINNED_VERSION || self.config.allow_unverified_version
+    }
+}
+
+#[async_trait]
+impl AgentAdapter for CodexAdapter {
+    fn product_key(&self) -> &'static str {
+        PRODUCT_KEY
+    }
+
+    async fn discover(&self) -> Result<Vec<DiscoveryCandidate>, AdapterError> {
+        let mut candidates = Vec::new();
+        let (install, _version) = self.install_state().await;
+        let managed = EndpointKind::ManagedUnix(managed_socket_path(&self.data_root));
+        let descriptor = managed.descriptor();
+        candidates.push(DiscoveryCandidate {
+            registration_key: registration_key(&descriptor, &self.data_root),
+            label: self.config.label.clone(),
+            endpoint: EndpointRef {
+                fingerprint: endpoint_fingerprint(&descriptor),
+                descriptor: descriptor.clone(),
+            },
+            store: StoreKind::Isolated,
+            install,
+            live: endpoint_reachable(&managed).await,
+        });
+
+        for endpoint in &self.config.externals {
+            let Some(kind) = parse_descriptor(&endpoint.descriptor) else {
+                continue;
+            };
+            let store_id = endpoint
+                .store_id
+                .clone()
+                .unwrap_or_else(|| crate::connection::store_id(&endpoint.data_root));
+            candidates.push(DiscoveryCandidate {
+                registration_key: registration_key(&endpoint.descriptor, &endpoint.data_root),
+                label: endpoint.label.clone(),
+                endpoint: EndpointRef {
+                    fingerprint: endpoint_fingerprint(&endpoint.descriptor),
+                    descriptor: endpoint.descriptor.clone(),
+                },
+                store: StoreKind::Shared {
+                    store_id,
+                    opt_in: endpoint.opt_in,
+                },
+                install: InstallState::Installed,
+                live: endpoint_reachable(&kind).await,
+            });
+        }
+        Ok(candidates)
+    }
+
+    async fn attach(
+        &self,
+        candidate: &DiscoveryCandidate,
+    ) -> Result<AttachedInstance, AdapterError> {
+        let (attached, guard) = self.attach_inner(candidate).await?;
+        guard.disarm();
+        Ok(attached)
+    }
+}
+
+/// Kills a process this attach launched when the attach fails. A successful
+/// attach disarms it; dropping a `std::process::Child` never kills.
+enum Launched {
+    Standard(std::process::Child),
+    Tokio(tokio::process::Child),
+}
+
+struct LaunchGuard {
+    child: Option<Launched>,
+}
+
+impl LaunchGuard {
+    fn new() -> Self {
+        Self { child: None }
+    }
+
+    fn disarm(mut self) {
+        self.child.take();
+    }
+}
+
+impl Drop for LaunchGuard {
+    fn drop(&mut self) {
+        match self.child.take() {
+            Some(Launched::Standard(mut child)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            Some(Launched::Tokio(mut child)) => {
+                let _ = child.start_kill();
+            }
+            None => {}
+        }
+    }
+}
+
+impl CodexAdapter {
+    async fn attach_inner(
+        &self,
+        candidate: &DiscoveryCandidate,
+    ) -> Result<(AttachedInstance, LaunchGuard), AdapterError> {
+        if let Some(kind) = parse_descriptor(&candidate.endpoint.descriptor) {
+            return match kind {
+                EndpointKind::ManagedUnix(_) => self.attach_managed(candidate).await,
+                other => self.attach_external(candidate, other).await,
+            };
+        }
+        Err(AdapterError::AttachmentRejected(
+            "endpoint descriptor is not supported".into(),
+        ))
+    }
+
+    async fn attach_managed(
+        &self,
+        candidate: &DiscoveryCandidate,
+    ) -> Result<(AttachedInstance, LaunchGuard), AdapterError> {
+        let socket = managed_socket_path(&self.data_root);
+        let descriptor = EndpointKind::ManagedUnix(socket.clone()).descriptor();
+        let registration = registration_key(&descriptor, &self.data_root);
+        if candidate.registration_key != registration {
+            return Err(AdapterError::AttachmentRejected(
+                "candidate registration does not match the managed data root".into(),
+            ));
+        }
+        if candidate.store != StoreKind::Isolated {
+            return Err(AdapterError::AttachmentRejected(
+                "managed endpoint must use an isolated store".into(),
+            ));
+        }
+        let (install, version) = self.install_state().await;
+        if install != InstallState::Installed {
+            return Err(AdapterError::AttachmentRejected(format!(
+                "Codex is not installed with a verified release (state {install:?}, version {version:?})"
+            )));
+        }
+        let binary = find_binary(&self.config)
+            .ok_or_else(|| AdapterError::AttachmentRejected("Codex binary disappeared".into()))?;
+
+        ensure_private_dir(&self.data_root).map_err(|error| {
+            AdapterError::AttachmentRejected(format!("managed data root is not usable: {error}"))
+        })?;
+        ensure_private_dir(&managed_run_dir(&self.data_root)).map_err(|error| {
+            AdapterError::AttachmentRejected(format!(
+                "managed run directory is not usable: {error}"
+            ))
+        })?;
+
+        let provenance_path = managed_provenance_path(&self.data_root);
+        let mut guard = LaunchGuard::new();
+        let provenance = if socket.exists() {
+            if !is_user_private(&socket) {
+                return Err(AdapterError::AttachmentRejected(
+                    "managed endpoint is not user-private; refusing ambiguous ownership".into(),
+                ));
+            }
+            let Some(provenance) = read_provenance(&provenance_path) else {
+                return Err(AdapterError::AttachmentRejected(
+                    "managed endpoint exists without ownership provenance".into(),
+                ));
+            };
+            if provenance.registration != registration
+                || provenance.socket != socket.to_string_lossy()
+            {
+                return Err(AdapterError::AttachmentRejected(
+                    "managed endpoint belongs to a different registration".into(),
+                ));
+            }
+            if !process_alive(provenance.pid) {
+                // The owner died without cleaning up: a replacement may start
+                // from the same persistent store.
+                let _ = std::fs::remove_file(&socket);
+                self.launch_managed(&binary, &socket, &registration, &mut guard)
+                    .await?
+            } else {
+                provenance
+            }
+        } else if let Some(provenance) = read_provenance(&provenance_path) {
+            if process_alive(provenance.pid) {
+                return Err(AdapterError::AttachmentRejected(
+                    "provenance names a live App Server whose endpoint is missing".into(),
+                ));
+            }
+            self.launch_managed(&binary, &socket, &registration, &mut guard)
+                .await?
+        } else {
+            self.launch_managed(&binary, &socket, &registration, &mut guard)
+                .await?
+        };
+
+        let parts = wait_for_unix(&socket, self.config.launch_timeout).await?;
+        let (rpc, requests) =
+            crate::rpc::RpcClient::start(parts.writer, parts.reader, self.config.request_timeout);
+        let init = initialize(&rpc, &self.config).await?;
+        let reported_home = canonical_path(Path::new(&init.codex_home));
+        let expected_home = canonical_path(&self.data_root);
+        if reported_home != expected_home {
+            return Err(AdapterError::AttachmentRejected(format!(
+                "server reports Codex home {} but the managed root is {}",
+                init.codex_home,
+                self.data_root.display()
+            )));
+        }
+        self.verify_server_version(&init, version.as_deref())?;
+
+        let incarnation = managed_incarnation(&registration, &provenance.incarnation_nonce);
+        let identity = InstanceIdentity {
+            product_key: PRODUCT_KEY.into(),
+            registration,
+            incarnation,
+            label: self.config.label.clone(),
+            store: StoreKind::Isolated,
+        };
+        let scope = ScopeEvidence {
+            store: StoreKind::Isolated,
+            store_id: crate::connection::store_id(&self.data_root),
+            codex_home: expected_home,
+        };
+        let connection = CodexConnection::start(
+            identity.clone(),
+            Self::capabilities(),
+            rpc,
+            requests,
+            scope,
+            ConnectionConfig {
+                approval_ttl: self.config.approval_ttl,
+            },
+            init,
+        );
+        Ok((
+            AttachedInstance {
+                identity,
+                capabilities: connection.capabilities().clone(),
+                connection,
+            },
+            guard,
+        ))
+    }
+
+    async fn launch_managed(
+        &self,
+        binary: &Path,
+        socket: &Path,
+        registration: &str,
+        guard: &mut LaunchGuard,
+    ) -> Result<ManagedProvenance, AdapterError> {
+        let _ = std::fs::remove_file(socket);
+        let provenance_path = managed_provenance_path(&self.data_root);
+        let nonce = new_nonce();
+        let child = crate::transport::spawn_unix_app_server(
+            binary,
+            socket,
+            &self.data_root,
+            &managed_log_path(&self.data_root),
+        )
+        .map_err(|error| {
+            AdapterError::AttachmentRejected(format!("could not launch Codex: {error}"))
+        })?;
+        let pid = child.id();
+        let provenance = ManagedProvenance {
+            registration: registration.to_string(),
+            incarnation_nonce: nonce,
+            pid,
+            socket: socket.to_string_lossy().to_string(),
+            codex_home: canonical_path(&self.data_root)
+                .to_string_lossy()
+                .to_string(),
+            created_at_unix_ms: crate::identity::now_unix_ms(),
+        };
+        write_provenance(&provenance_path, &provenance).map_err(|error| {
+            AdapterError::AttachmentRejected(format!("could not record provenance: {error}"))
+        })?;
+        guard.child = Some(Launched::Standard(child));
+        Ok(provenance)
+    }
+
+    async fn attach_external(
+        &self,
+        candidate: &DiscoveryCandidate,
+        kind: EndpointKind,
+    ) -> Result<(AttachedInstance, LaunchGuard), AdapterError> {
+        let descriptor = kind.descriptor();
+        let endpoint = self
+            .external(&candidate.endpoint.descriptor)
+            .ok_or_else(|| {
+                AdapterError::AttachmentRejected(
+                    "external endpoint is not explicitly configured".into(),
+                )
+            })?
+            .clone();
+        let registration = registration_key(&descriptor, &endpoint.data_root);
+        if candidate.registration_key != registration {
+            return Err(AdapterError::AttachmentRejected(
+                "candidate registration does not match the configured endpoint".into(),
+            ));
+        }
+        let expected_store = StoreKind::Shared {
+            store_id: endpoint
+                .store_id
+                .clone()
+                .unwrap_or_else(|| crate::connection::store_id(&endpoint.data_root)),
+            opt_in: endpoint.opt_in,
+        };
+        if candidate.store != expected_store {
+            return Err(AdapterError::AttachmentRejected(
+                "candidate store does not match the configured endpoint".into(),
+            ));
+        }
+
+        let mut guard = LaunchGuard::new();
+        let parts = match &kind {
+            EndpointKind::ExternalUnix(path) => {
+                if !is_user_private(path) {
+                    return Err(AdapterError::AttachmentRejected(
+                        "external socket is not user-private".into(),
+                    ));
+                }
+                crate::transport::connect_unix_socket(path)
+                    .await
+                    .map_err(|error| AdapterError::Transport(error.to_string()))?
+            }
+            EndpointKind::ExternalWs(url) => crate::transport::connect_tcp(url)
+                .await
+                .map_err(|error| AdapterError::Transport(error.to_string()))?,
+            EndpointKind::Stdio(binary) => {
+                if !binary.is_file() {
+                    return Err(AdapterError::AttachmentRejected(
+                        "external stdio binary does not exist".into(),
+                    ));
+                }
+                let transport = crate::transport::spawn_stdio(binary, &endpoint.data_root)
+                    .map_err(|error| AdapterError::Transport(error.to_string()))?;
+                guard.child = Some(Launched::Tokio(transport.child));
+                transport.parts
+            }
+            EndpointKind::ManagedUnix(_) => {
+                return Err(AdapterError::AttachmentRejected(
+                    "managed endpoint misrouted".into(),
+                ))
+            }
+        };
+        let (rpc, requests) =
+            crate::rpc::RpcClient::start(parts.writer, parts.reader, self.config.request_timeout);
+        let init = initialize(&rpc, &self.config).await?;
+        let reported_home = canonical_path(Path::new(&init.codex_home));
+        let expected_home = canonical_path(&endpoint.data_root);
+        if reported_home != expected_home {
+            return Err(AdapterError::AttachmentRejected(format!(
+                "server reports Codex home {} but the endpoint is configured for {}",
+                init.codex_home,
+                endpoint.data_root.display()
+            )));
+        }
+        self.verify_server_version(&init, None)?;
+        let account = read_account(&rpc).await?;
+        if let Some(expected) = &endpoint.expected_account {
+            let matched = account
+                .as_ref()
+                .map(|account| {
+                    account.email.as_deref() == Some(expected.as_str()) || account.kind == *expected
+                })
+                .unwrap_or(false);
+            if !matched {
+                return Err(AdapterError::AttachmentRejected(
+                    "external endpoint account does not match the owner's pin".into(),
+                ));
+            }
+        }
+        let store_id = endpoint
+            .store_id
+            .clone()
+            .unwrap_or_else(|| crate::connection::store_id(&endpoint.data_root));
+        let incarnation = external_incarnation(
+            &registration,
+            &descriptor,
+            kind.path().and_then(socket_identity).as_deref(),
+            &init.user_agent,
+            &init.codex_home,
+        );
+        let identity = InstanceIdentity {
+            product_key: PRODUCT_KEY.into(),
+            registration,
+            incarnation,
+            label: endpoint.label.clone(),
+            store: expected_store.clone(),
+        };
+        let scope = ScopeEvidence {
+            store: expected_store,
+            store_id,
+            codex_home: expected_home,
+        };
+        let connection = CodexConnection::start(
+            identity.clone(),
+            Self::capabilities(),
+            rpc,
+            requests,
+            scope,
+            ConnectionConfig {
+                approval_ttl: self.config.approval_ttl,
+            },
+            init,
+        );
+        Ok((
+            AttachedInstance {
+                identity,
+                capabilities: connection.capabilities().clone(),
+                connection,
+            },
+            guard,
+        ))
+    }
+
+    fn verify_server_version(
+        &self,
+        init: &InitializeResult,
+        probed: Option<&str>,
+    ) -> Result<(), AdapterError> {
+        if self.config.allow_unverified_version {
+            return Ok(());
+        }
+        if let Some(version) = user_agent_version(&init.user_agent) {
+            if version != PINNED_VERSION {
+                return Err(AdapterError::AttachmentRejected(format!(
+                    "App Server release {version} is not the pinned {PINNED_VERSION}"
+                )));
+            }
+        } else if let Some(version) = probed {
+            if version != PINNED_VERSION {
+                return Err(AdapterError::AttachmentRejected(format!(
+                    "Codex release {version} is not the pinned {PINNED_VERSION}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn canonical_path(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+async fn initialize(
+    rpc: &Arc<crate::rpc::RpcClient>,
+    config: &CodexAdapterConfig,
+) -> Result<InitializeResult, AdapterError> {
+    let params = serde_json::json!({
+        "clientInfo": {
+            "name": "whalerein-hub",
+            "title": "WhaleRein Hub",
+            "version": env!("CARGO_PKG_VERSION"),
+        },
+        "capabilities": { "experimentalApi": true },
+    });
+    let result = rpc
+        .request(protocol::method::INITIALIZE, params)
+        .await
+        .map_err(|failure| AdapterError::Transport(failure.detail))?;
+    let value = result.map_err(|error| AdapterError::Protocol(error.message))?;
+    let init: InitializeResult =
+        serde_json::from_value(value).map_err(|error| AdapterError::Protocol(error.to_string()))?;
+    rpc.notify(protocol::method::INITIALIZED, serde_json::json!({}))
+        .await
+        .map_err(|failure| AdapterError::Transport(failure.detail))?;
+    let _ = config;
+    Ok(init)
+}
+
+async fn read_account(
+    rpc: &Arc<crate::rpc::RpcClient>,
+) -> Result<Option<protocol::AccountInfo>, AdapterError> {
+    let result = rpc
+        .request(protocol::method::ACCOUNT_READ, serde_json::json!({}))
+        .await
+        .map_err(|failure| AdapterError::Transport(failure.detail))?;
+    let value = result.map_err(|error| AdapterError::Protocol(error.message))?;
+    let account: protocol::AccountResult =
+        serde_json::from_value(value).map_err(|error| AdapterError::Protocol(error.to_string()))?;
+    Ok(account.account)
+}
+
+fn user_agent_version(user_agent: &str) -> Option<String> {
+    let first = user_agent.split_whitespace().next()?;
+    let (_, version) = first.split_once('/')?;
+    let digits = version
+        .chars()
+        .take_while(|character| character.is_ascii_digit() || *character == '.')
+        .collect::<String>();
+    (!digits.is_empty()).then_some(digits)
+}
+
+#[cfg(unix)]
+async fn wait_for_unix(
+    socket: &Path,
+    timeout: Duration,
+) -> Result<crate::transport::TransportParts, AdapterError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last = String::new();
+    loop {
+        match crate::transport::connect_unix_socket(socket).await {
+            Ok(parts) => return Ok(parts),
+            Err(error) => {
+                last.clear();
+                last.push_str(&error.to_string());
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(AdapterError::Transport(format!(
+                "managed App Server did not accept connections: {last}"
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_unix(
+    _socket: &Path,
+    _timeout: Duration,
+) -> Result<crate::transport::TransportParts, AdapterError> {
+    Err(AdapterError::AttachmentRejected(
+        "managed Unix sockets are supported on macOS and Linux only; Windows transport is not qualified"
+            .into(),
+    ))
+}
+
+/// Exposed for tests that need to synthesize a native request id shape.
+pub fn json_request_id(value: i64) -> JsonId {
+    JsonId::Number(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::OperationKind::{
+        AnswerQuestion, Approve, Fork, Interrupt, QueueEdit, QueueList, QueuePromote, QueueRemove,
+        Send, SetModel,
+    };
+
+    #[test]
+    fn user_agent_version_is_parsed() {
+        let agent = "whalerein-hub/0.130.0 (Mac OS 27.0.1; arm64) unknown (whalerein-hub; 0.1.0)";
+        assert_eq!(user_agent_version(agent), Some("0.130.0".into()));
+        assert_eq!(user_agent_version("no-version-here"), None);
+    }
+
+    #[test]
+    fn absent_queue_verbs_are_not_capabilities() {
+        let capabilities = CodexAdapter::capabilities();
+        for absent in [QueueList, QueueEdit, QueueRemove, QueuePromote] {
+            assert!(!capabilities.contains(&absent));
+        }
+        for present in [Send, Interrupt, Fork, SetModel, Approve, AnswerQuestion] {
+            assert!(capabilities.contains(&present));
+        }
+    }
+
+    #[test]
+    fn version_gate_accepts_only_the_pin_by_default() {
+        let adapter = CodexAdapter::new(CodexAdapterConfig::default());
+        assert!(adapter.supports_version(PINNED_VERSION));
+        assert!(!adapter.supports_version("0.171.0-alpha.13.2"));
+        let relaxed = CodexAdapter::new(CodexAdapterConfig {
+            allow_unverified_version: true,
+            ..CodexAdapterConfig::default()
+        });
+        assert!(relaxed.supports_version("0.171.0-alpha.13.2"));
+    }
+
+    #[test]
+    fn default_root_is_product_scoped() {
+        let adapter = CodexAdapter::new(CodexAdapterConfig::default());
+        assert!(adapter.data_root().ends_with("codex"));
+    }
+}

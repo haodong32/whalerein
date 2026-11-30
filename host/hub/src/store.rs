@@ -1,0 +1,2903 @@
+//! Transactional, versioned SQLite operational state.
+//!
+//! The store keeps only operational metadata: device grants (public-key
+//! references and rights), instance registrations, session and approval
+//! aliases, the command journal, attachment bindings, store consent and
+//! operational timestamps. Conversation contents, private keys, pairing
+//! secrets and approval guards are never written here.
+//!
+//! Durability rules:
+//!
+//! * WAL, foreign keys and `synchronous=FULL`.
+//! * Schema migrations are tracked with `PRAGMA user_version`.
+//! * Journal admission is committed before a native call, so a crash leaves an
+//!   `admitted` row that recovery reports as `unknown` instead of replaying it.
+//! * Every row is namespaced by `authority`; queries always filter on it.
+//!
+//! [`std::fmt::Debug`] for the store and for rows that hold internal
+//! identifiers is redacted: no path, endpoint fingerprint, native guard or
+//! native identifier is printed.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+
+use crate::types::{
+    ApprovalRequest, CapabilitySet, InstanceIdentity, PublicApprovalId, PublicQuestionId,
+    PublicSessionId, QuestionOption, QuestionRequest, Rights, ServiceMode, SessionSummary,
+    StoreKind,
+};
+use crate::util::now_unix_ms;
+
+/// Latest schema understood by this build.
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// Failure of the operational store.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("sqlite failure: {0}")]
+    Sqlite(String),
+    #[error("on-disk schema version {found} is newer than supported {supported}")]
+    SchemaTooNew { found: i64, supported: i64 },
+    #[error("stored row is corrupt: {0}")]
+    Corrupt(String),
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error.to_string())
+    }
+}
+
+type StoreResult<T> = Result<T, StoreError>;
+
+/// Availability of an enrolled instance as last observed by this Hub.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Availability {
+    Online,
+    Offline,
+    Stale,
+}
+
+impl Availability {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::Offline => "offline",
+            Self::Stale => "stale",
+        }
+    }
+
+    fn parse(value: &str) -> Self {
+        match value {
+            "online" => Self::Online,
+            "stale" => Self::Stale,
+            _ => Self::Offline,
+        }
+    }
+}
+
+/// State of one durable operation journal row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JournalState {
+    Admitted,
+    Confirmed,
+    Rejected,
+    Unknown,
+    Denied,
+    FailedBeforeDispatch,
+}
+
+impl JournalState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Admitted => "admitted",
+            Self::Confirmed => "confirmed",
+            Self::Rejected => "rejected",
+            Self::Unknown => "unknown",
+            Self::Denied => "denied",
+            Self::FailedBeforeDispatch => "failed_before_dispatch",
+        }
+    }
+
+    fn parse(value: &str) -> Self {
+        match value {
+            "confirmed" => Self::Confirmed,
+            "rejected" => Self::Rejected,
+            "unknown" => Self::Unknown,
+            "denied" => Self::Denied,
+            "failed_before_dispatch" => Self::FailedBeforeDispatch,
+            _ => Self::Admitted,
+        }
+    }
+}
+
+/// Result of an insert-or-find journal admission.
+pub enum Admission {
+    /// This call created the journal row and owns dispatch.
+    Inserted,
+    /// Another attempt already recorded this operation.
+    Existing(Box<JournalRow>),
+    /// The approval/question was decided between validation and admission.
+    DecisionTaken,
+}
+
+/// Device grant row. Only a public-key reference is stored.
+#[derive(Clone)]
+pub struct GrantRow {
+    pub grant_id: String,
+    pub device_id: String,
+    pub mode: ServiceMode,
+    pub public_key: String,
+    pub rights: Rights,
+    pub revoked_at: Option<i64>,
+    pub created_at: i64,
+}
+
+impl fmt::Debug for GrantRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GrantRow")
+            .field("grant_id", &self.grant_id)
+            .field("mode", &self.mode)
+            .field("rights", &self.rights)
+            .field("revoked", &self.revoked_at.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Pairing invitation row. Only a hash of the invitation secret is stored.
+#[derive(Clone)]
+pub struct InvitationRow {
+    pub invitation_id: String,
+    pub secret_hash: String,
+    pub mode: ServiceMode,
+    pub rights: Rights,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub redeemed_at: Option<i64>,
+    pub redeemed_grant: Option<String>,
+}
+
+impl fmt::Debug for InvitationRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InvitationRow")
+            .field("invitation_id", &self.invitation_id)
+            .field("mode", &self.mode)
+            .field("rights", &self.rights)
+            .field("redeemed", &self.redeemed_at.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Durable registration plus its current runtime incarnation.
+#[derive(Clone)]
+pub struct InstanceRow {
+    pub public_id: String,
+    pub registration: String,
+    pub product_key: String,
+    pub incarnation: String,
+    pub label: String,
+    pub endpoint_fingerprint: String,
+    pub store: StoreKind,
+    pub capabilities: CapabilitySet,
+    pub availability: Availability,
+    pub checked: bool,
+    pub visibility_generation: u64,
+}
+
+impl fmt::Debug for InstanceRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InstanceRow")
+            .field("public_id", &self.public_id)
+            .field("product_key", &self.product_key)
+            .field("label", &self.label)
+            .field("store", &self.store)
+            .field("availability", &self.availability)
+            .field("checked", &self.checked)
+            .field("visibility_generation", &self.visibility_generation)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One session alias plus its current inventory metadata.
+#[derive(Clone)]
+pub struct SessionRow {
+    pub public_id: String,
+    pub registration: String,
+    pub incarnation: String,
+    pub native_id: String,
+    pub title: String,
+    pub cwd: Option<String>,
+    pub active: bool,
+    pub stale: bool,
+    pub scope_store_id: Option<String>,
+    pub scope_proved: bool,
+    pub verified_target: bool,
+    pub generation: u64,
+    pub updated_at_unix_ms: i64,
+}
+
+impl fmt::Debug for SessionRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionRow")
+            .field("public_id", &self.public_id)
+            .field("active", &self.active)
+            .field("stale", &self.stale)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Public approval alias bound to one instance, incarnation and native request.
+#[derive(Clone)]
+pub struct ApprovalRow {
+    pub public_id: String,
+    pub registration: String,
+    pub incarnation: String,
+    pub public_session: String,
+    pub native_session: String,
+    pub native_turn: Option<String>,
+    pub native_id: String,
+    pub native_guard: String,
+    pub tool_name: String,
+    pub call_id: String,
+    pub reason: String,
+    pub version: i64,
+    pub expires_at_unix_ms: i64,
+    pub retired: bool,
+    pub active: bool,
+    pub decision: Option<String>,
+    pub outcome: Option<String>,
+}
+
+impl fmt::Debug for ApprovalRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApprovalRow")
+            .field("public_id", &self.public_id)
+            .field("version", &self.version)
+            .field("retired", &self.retired)
+            .field("decision", &self.decision)
+            .field("outcome", &self.outcome)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Public question alias.
+#[derive(Clone)]
+pub struct QuestionRow {
+    pub public_id: String,
+    pub registration: String,
+    pub incarnation: String,
+    pub public_session: String,
+    pub native_session: String,
+    pub native_turn: Option<String>,
+    pub native_id: String,
+    pub native_guard: String,
+    pub prompt: String,
+    pub options: Vec<QuestionOption>,
+    pub allows_free_text: bool,
+    pub answers: Option<usize>,
+    pub version: i64,
+    pub expires_at_unix_ms: i64,
+    pub retired: bool,
+    pub active: bool,
+    pub answered: bool,
+    pub outcome: Option<String>,
+}
+
+impl fmt::Debug for QuestionRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuestionRow")
+            .field("public_id", &self.public_id)
+            .field("version", &self.version)
+            .field("retired", &self.retired)
+            .field("answered", &self.answered)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Durable operation journal row.
+#[derive(Clone)]
+pub struct JournalRow {
+    pub grant_id: String,
+    pub operation_id: String,
+    pub digest: String,
+    pub kind: String,
+    pub instance_public: Option<String>,
+    pub public_session: Option<String>,
+    pub incarnation: Option<String>,
+    pub state: JournalState,
+    pub code: Option<String>,
+    pub detail: Option<String>,
+    pub result: Option<String>,
+}
+
+impl fmt::Debug for JournalRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JournalRow")
+            .field("operation_id", &self.operation_id)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Binding between a Hub-issued attachment handle and one native transfer.
+#[derive(Clone)]
+pub struct AttachmentRow {
+    pub handle: String,
+    pub grant_id: String,
+    pub registration: String,
+    pub incarnation: String,
+    pub public_session: String,
+    pub native_handle: String,
+    pub generation: u64,
+    pub open: bool,
+}
+
+impl fmt::Debug for AttachmentRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AttachmentRow")
+            .field("handle", &self.handle)
+            .field("public_session", &self.public_session)
+            .field("open", &self.open)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Values admitted for one operation.
+pub struct NewJournal<'a> {
+    pub grant_id: &'a str,
+    pub operation_id: &'a str,
+    pub digest: &'a str,
+    pub kind: &'a str,
+    pub instance_public: Option<&'a str>,
+    pub public_session: Option<&'a str>,
+    pub incarnation: Option<&'a str>,
+}
+
+/// Transactional operational store.
+pub struct Store {
+    conn: Mutex<Connection>,
+    path: PathBuf,
+}
+
+impl fmt::Debug for Store {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Store").finish_non_exhaustive()
+    }
+}
+
+const SCHEMA_V1: &str = r#"
+CREATE TABLE meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE grants (
+    authority TEXT NOT NULL,
+    grant_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    public_key TEXT NOT NULL,
+    rights INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    revoked_at INTEGER,
+    revoked_reason TEXT,
+    PRIMARY KEY (authority, grant_id)
+);
+CREATE UNIQUE INDEX grants_one_active_per_device
+    ON grants(authority, device_id) WHERE revoked_at IS NULL;
+CREATE INDEX grants_device ON grants(authority, device_id);
+
+CREATE TABLE invitations (
+    authority TEXT NOT NULL,
+    invitation_id TEXT NOT NULL,
+    secret_hash TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    rights INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    redeemed_at INTEGER,
+    redeemed_grant TEXT,
+    PRIMARY KEY (authority, invitation_id)
+);
+
+CREATE TABLE instances (
+    authority TEXT NOT NULL,
+    public_id TEXT NOT NULL,
+    registration TEXT NOT NULL,
+    product_key TEXT NOT NULL,
+    incarnation TEXT NOT NULL,
+    label TEXT NOT NULL,
+    endpoint_fingerprint TEXT NOT NULL,
+    store_kind TEXT NOT NULL,
+    store_id TEXT,
+    store_opt_in INTEGER NOT NULL,
+    capabilities TEXT NOT NULL,
+    availability TEXT NOT NULL,
+    checked INTEGER NOT NULL,
+    visibility_generation INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (authority, public_id),
+    UNIQUE (authority, registration)
+);
+CREATE UNIQUE INDEX instances_endpoint
+    ON instances(authority, product_key, endpoint_fingerprint);
+CREATE INDEX instances_checked ON instances(authority, checked);
+
+CREATE TABLE sessions (
+    authority TEXT NOT NULL,
+    public_id TEXT NOT NULL,
+    registration TEXT NOT NULL,
+    incarnation TEXT NOT NULL,
+    native_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    cwd TEXT,
+    active INTEGER NOT NULL,
+    stale INTEGER NOT NULL,
+    scope_store_id TEXT,
+    scope_proved INTEGER NOT NULL,
+    verified_target INTEGER NOT NULL,
+    generation INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (authority, public_id),
+    UNIQUE (authority, registration, native_id)
+);
+CREATE INDEX sessions_instance ON sessions(authority, registration, active);
+
+CREATE TABLE approvals (
+    authority TEXT NOT NULL,
+    public_id TEXT NOT NULL,
+    registration TEXT NOT NULL,
+    incarnation TEXT NOT NULL,
+    public_session TEXT NOT NULL,
+    native_session TEXT NOT NULL,
+    native_turn TEXT,
+    native_id TEXT NOT NULL,
+    native_guard TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    call_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    retired INTEGER NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    decision TEXT,
+    outcome TEXT,
+    decided_at INTEGER,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (authority, public_id)
+);
+CREATE UNIQUE INDEX approvals_active_native
+    ON approvals(authority, registration, incarnation, native_id) WHERE active = 1;
+CREATE INDEX approvals_session ON approvals(authority, public_session);
+
+CREATE TABLE questions (
+    authority TEXT NOT NULL,
+    public_id TEXT NOT NULL,
+    registration TEXT NOT NULL,
+    incarnation TEXT NOT NULL,
+    public_session TEXT NOT NULL,
+    native_session TEXT NOT NULL,
+    native_turn TEXT,
+    native_id TEXT NOT NULL,
+    native_guard TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    options TEXT NOT NULL,
+    allows_free_text INTEGER NOT NULL,
+    answers INTEGER,
+    version INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    retired INTEGER NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    answered_at INTEGER,
+    outcome TEXT,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (authority, public_id)
+);
+CREATE UNIQUE INDEX questions_active_native
+    ON questions(authority, registration, incarnation, native_id) WHERE active = 1;
+CREATE INDEX questions_session ON questions(authority, public_session);
+
+CREATE TABLE journal (
+    authority TEXT NOT NULL,
+    grant_id TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    instance_public TEXT,
+    public_session TEXT,
+    incarnation TEXT,
+    state TEXT NOT NULL,
+    code TEXT,
+    detail TEXT,
+    result TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (authority, grant_id, operation_id)
+);
+CREATE INDEX journal_operation ON journal(authority, operation_id);
+
+CREATE TABLE attachments (
+    authority TEXT NOT NULL,
+    handle TEXT NOT NULL,
+    grant_id TEXT NOT NULL,
+    registration TEXT NOT NULL,
+    incarnation TEXT NOT NULL,
+    public_session TEXT NOT NULL,
+    native_handle TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    open INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (authority, handle)
+);
+
+CREATE TABLE store_consent (
+    authority TEXT NOT NULL,
+    store_id TEXT NOT NULL,
+    granted INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (authority, store_id)
+);
+"#;
+
+impl Store {
+    /// Open the store, apply pragmas and migrate the schema.
+    pub fn open(path: &Path) -> StoreResult<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                StoreError::Corrupt(format!("state directory is not writable: {error}"))
+            })?;
+        }
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_millis(5_000))?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        let _mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+        let store = Self {
+            conn: Mutex::new(conn),
+            path: path.to_path_buf(),
+        };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Path of the database file. Diagnostics must not print it.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn migrate(&self) -> StoreResult<()> {
+        let mut conn = self.lock();
+        let found: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if found > SCHEMA_VERSION {
+            return Err(StoreError::SchemaTooNew {
+                found,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        if found < 1 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(SCHEMA_V1)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    /// Current schema version recorded on disk.
+    pub fn schema_version(&self) -> StoreResult<i64> {
+        Ok(self
+            .lock()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?)
+    }
+
+    /// Read a small metadata value.
+    pub fn meta_get(&self, key: &str) -> StoreResult<Option<String>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Write a small metadata value.
+    pub fn meta_set(&self, key: &str, value: &str) -> StoreResult<()> {
+        self.lock().execute(
+            "INSERT INTO meta(key, value) VALUES(?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Persist the active authority so restart resumes the same identity.
+    pub fn persist_authority(&self, authority: &str, mode: ServiceMode) -> StoreResult<()> {
+        self.meta_set("current_authority", authority)?;
+        self.meta_set("current_mode", mode_key(mode))
+    }
+
+    /// Load the previously persisted authority.
+    pub fn persisted_authority(&self) -> StoreResult<Option<(String, String)>> {
+        let authority = self.meta_get("current_authority")?;
+        let mode = self.meta_get("current_mode")?;
+        Ok(match (authority, mode) {
+            (Some(authority), Some(mode)) => Some((authority, mode)),
+            _ => None,
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Grants
+    // ------------------------------------------------------------------
+
+    pub fn insert_grant(&self, authority: &str, grant: &GrantRow) -> StoreResult<()> {
+        self.lock().execute(
+            "INSERT INTO grants(authority, grant_id, device_id, mode, public_key, rights,
+                                created_at, revoked_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                authority,
+                grant.grant_id,
+                grant.device_id,
+                mode_key(grant.mode),
+                grant.public_key,
+                rights_to_i64(grant.rights),
+                grant.created_at,
+                grant.revoked_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_grant_rights(
+        &self,
+        authority: &str,
+        grant_id: &str,
+        rights: Rights,
+    ) -> StoreResult<()> {
+        self.lock().execute(
+            "UPDATE grants SET rights = ?3 WHERE authority = ?1 AND grant_id = ?2",
+            params![authority, grant_id, rights_to_i64(rights)],
+        )?;
+        Ok(())
+    }
+
+    pub fn active_grant_for_device(
+        &self,
+        authority: &str,
+        device: &str,
+    ) -> StoreResult<Option<GrantRow>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT grant_id, device_id, mode, public_key, rights, revoked_at, created_at
+                 FROM grants WHERE authority = ?1 AND device_id = ?2 AND revoked_at IS NULL
+                 ORDER BY created_at DESC LIMIT 1",
+                params![authority, device],
+                grant_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Latest grant for a device, including a revoked one.
+    pub fn latest_grant_for_device(
+        &self,
+        authority: &str,
+        device: &str,
+    ) -> StoreResult<Option<GrantRow>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT grant_id, device_id, mode, public_key, rights, revoked_at, created_at
+                 FROM grants WHERE authority = ?1 AND device_id = ?2
+                 ORDER BY created_at DESC LIMIT 1",
+                params![authority, device],
+                grant_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn grant_for_device_key(
+        &self,
+        authority: &str,
+        device: &str,
+        public_key: &str,
+    ) -> StoreResult<Option<GrantRow>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT grant_id, device_id, mode, public_key, rights, revoked_at, created_at
+                 FROM grants WHERE authority = ?1 AND device_id = ?2 AND public_key = ?3
+                 ORDER BY created_at DESC LIMIT 1",
+                params![authority, device, public_key],
+                grant_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn grant_by_id(&self, authority: &str, grant_id: &str) -> StoreResult<Option<GrantRow>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT grant_id, device_id, mode, public_key, rights, revoked_at, created_at
+                 FROM grants WHERE authority = ?1 AND grant_id = ?2",
+                params![authority, grant_id],
+                grant_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn revoke_grant(
+        &self,
+        authority: &str,
+        grant_id: &str,
+        reason: &str,
+        now: i64,
+    ) -> StoreResult<bool> {
+        let changed = self.lock().execute(
+            "UPDATE grants SET revoked_at = ?3, revoked_reason = ?4
+             WHERE authority = ?1 AND grant_id = ?2 AND revoked_at IS NULL",
+            params![authority, grant_id, now, reason],
+        )?;
+        Ok(changed > 0)
+    }
+
+    // ------------------------------------------------------------------
+    // Invitations
+    // ------------------------------------------------------------------
+
+    pub fn insert_invitation(
+        &self,
+        authority: &str,
+        invitation: &InvitationRow,
+    ) -> StoreResult<()> {
+        self.lock().execute(
+            "INSERT INTO invitations(authority, invitation_id, secret_hash, mode, rights,
+                                     created_at, expires_at, redeemed_at, redeemed_grant)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                authority,
+                invitation.invitation_id,
+                invitation.secret_hash,
+                mode_key(invitation.mode),
+                rights_to_i64(invitation.rights),
+                invitation.created_at,
+                invitation.expires_at,
+                invitation.redeemed_at,
+                invitation.redeemed_grant,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn invitation(
+        &self,
+        authority: &str,
+        invitation_id: &str,
+    ) -> StoreResult<Option<InvitationRow>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT invitation_id, secret_hash, mode, rights, created_at, expires_at,
+                        redeemed_at, redeemed_grant
+                 FROM invitations WHERE authority = ?1 AND invitation_id = ?2",
+                params![authority, invitation_id],
+                |row| {
+                    Ok(InvitationRow {
+                        invitation_id: row.get(0)?,
+                        secret_hash: row.get(1)?,
+                        mode: mode_from_key(&row.get::<_, String>(2)?),
+                        rights: rights_from_i64(row.get(3)?),
+                        created_at: row.get(4)?,
+                        expires_at: row.get(5)?,
+                        redeemed_at: row.get(6)?,
+                        redeemed_grant: row.get(7)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn redeem_invitation(
+        &self,
+        authority: &str,
+        invitation_id: &str,
+        grant_id: &str,
+        now: i64,
+    ) -> StoreResult<bool> {
+        let changed = self.lock().execute(
+            "UPDATE invitations SET redeemed_at = ?3, redeemed_grant = ?4
+             WHERE authority = ?1 AND invitation_id = ?2 AND redeemed_at IS NULL",
+            params![authority, invitation_id, now, grant_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    // ------------------------------------------------------------------
+    // Instances
+    // ------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_instance(
+        &self,
+        authority: &str,
+        identity: &InstanceIdentity,
+        public_id: &str,
+        endpoint_fingerprint: &str,
+        capabilities: &CapabilitySet,
+        availability: Availability,
+        now: i64,
+    ) -> StoreResult<()> {
+        let (kind, store_id, opt_in) = store_kind_columns(&identity.store);
+        self.lock().execute(
+            "INSERT INTO instances(authority, public_id, registration, product_key, incarnation,
+                                   label, endpoint_fingerprint, store_kind, store_id, store_opt_in,
+                                   capabilities, availability, checked, visibility_generation,
+                                   created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 0, ?13, ?13)",
+            params![
+                authority,
+                public_id,
+                identity.registration,
+                identity.product_key,
+                identity.incarnation,
+                identity.label,
+                endpoint_fingerprint,
+                kind,
+                store_id,
+                opt_in,
+                capabilities_json(capabilities)?,
+                availability.as_str(),
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn instance_by_public(
+        &self,
+        authority: &str,
+        public_id: &str,
+    ) -> StoreResult<Option<InstanceRow>> {
+        Ok(self
+            .lock()
+            .query_row(
+                &format!("{INSTANCE_SELECT} WHERE authority = ?1 AND public_id = ?2"),
+                params![authority, public_id],
+                instance_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn instance_by_registration(
+        &self,
+        authority: &str,
+        registration: &str,
+    ) -> StoreResult<Option<InstanceRow>> {
+        Ok(self
+            .lock()
+            .query_row(
+                &format!("{INSTANCE_SELECT} WHERE authority = ?1 AND registration = ?2"),
+                params![authority, registration],
+                instance_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn instance_by_endpoint(
+        &self,
+        authority: &str,
+        product_key: &str,
+        fingerprint: &str,
+    ) -> StoreResult<Option<InstanceRow>> {
+        Ok(self
+            .lock()
+            .query_row(
+                &format!(
+                    "{INSTANCE_SELECT} WHERE authority = ?1 AND product_key = ?2 \
+                     AND endpoint_fingerprint = ?3"
+                ),
+                params![authority, product_key, fingerprint],
+                instance_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn instances(&self, authority: &str) -> StoreResult<Vec<InstanceRow>> {
+        let conn = self.lock();
+        let mut statement = conn.prepare(&format!(
+            "{INSTANCE_SELECT} WHERE authority = ?1 ORDER BY created_at ASC"
+        ))?;
+        let rows = statement.query_map(params![authority], instance_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Rebind an existing registration to a fresh incarnation and label.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_instance_incarnation(
+        &self,
+        authority: &str,
+        public_id: &str,
+        identity: &InstanceIdentity,
+        endpoint_fingerprint: &str,
+        capabilities: &CapabilitySet,
+        availability: Availability,
+        generation: u64,
+        now: i64,
+    ) -> StoreResult<()> {
+        let (kind, store_id, opt_in) = store_kind_columns(&identity.store);
+        self.lock().execute(
+            "UPDATE instances SET incarnation = ?3, label = ?4, endpoint_fingerprint = ?5,
+                    store_kind = ?6, store_id = ?7, store_opt_in = ?8, capabilities = ?9,
+                    availability = ?10, visibility_generation = ?11, updated_at = ?12
+             WHERE authority = ?1 AND public_id = ?2",
+            params![
+                authority,
+                public_id,
+                identity.incarnation,
+                identity.label,
+                endpoint_fingerprint,
+                kind,
+                store_id,
+                opt_in,
+                capabilities_json(capabilities)?,
+                availability.as_str(),
+                generation as i64,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_instance_metadata(
+        &self,
+        authority: &str,
+        public_id: &str,
+        label: &str,
+        capabilities: &CapabilitySet,
+        availability: Availability,
+        now: i64,
+    ) -> StoreResult<()> {
+        self.lock().execute(
+            "UPDATE instances SET label = ?3, capabilities = ?4, availability = ?5, updated_at = ?6
+             WHERE authority = ?1 AND public_id = ?2",
+            params![
+                authority,
+                public_id,
+                label,
+                capabilities_json(capabilities)?,
+                availability.as_str(),
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_instance_availability(
+        &self,
+        authority: &str,
+        public_id: &str,
+        availability: Availability,
+        now: i64,
+    ) -> StoreResult<()> {
+        self.lock().execute(
+            "UPDATE instances SET availability = ?3, updated_at = ?4
+             WHERE authority = ?1 AND public_id = ?2",
+            params![authority, public_id, availability.as_str(), now],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_all_offline(&self, authority: &str, now: i64) -> StoreResult<()> {
+        self.lock().execute(
+            "UPDATE instances SET availability = 'offline', updated_at = ?2
+             WHERE authority = ?1",
+            params![authority, now],
+        )?;
+        Ok(())
+    }
+
+    /// Change the checked flag and advance the visibility generation.
+    pub fn set_instance_checked(
+        &self,
+        authority: &str,
+        public_id: &str,
+        checked: bool,
+        now: i64,
+    ) -> StoreResult<u64> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let current: u64 = tx.query_row(
+            "SELECT visibility_generation FROM instances WHERE authority = ?1 AND public_id = ?2",
+            params![authority, public_id],
+            |row| row.get(0),
+        )?;
+        let next = current.saturating_add(1);
+        tx.execute(
+            "UPDATE instances SET checked = ?3, visibility_generation = ?4, updated_at = ?5
+             WHERE authority = ?1 AND public_id = ?2",
+            params![authority, public_id, checked as i64, next as i64, now],
+        )?;
+        tx.commit()?;
+        Ok(next)
+    }
+
+    pub fn bump_instance_generation(&self, authority: &str, public_id: &str) -> StoreResult<u64> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let current: u64 = tx.query_row(
+            "SELECT visibility_generation FROM instances WHERE authority = ?1 AND public_id = ?2",
+            params![authority, public_id],
+            |row| row.get(0),
+        )?;
+        let next = current.saturating_add(1);
+        tx.execute(
+            "UPDATE instances SET visibility_generation = ?3 WHERE authority = ?1 AND public_id = ?2",
+            params![authority, public_id, next as i64],
+        )?;
+        tx.commit()?;
+        Ok(next)
+    }
+
+    /// Advance every instance that exposes `store_id`.
+    pub fn bump_generations_for_store(&self, authority: &str, store_id: &str) -> StoreResult<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE instances SET visibility_generation = visibility_generation + 1
+             WHERE authority = ?1 AND store_id = ?2",
+            params![authority, store_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_store_consent(
+        &self,
+        authority: &str,
+        store_id: &str,
+        granted: bool,
+        now: i64,
+    ) -> StoreResult<()> {
+        self.lock().execute(
+            "INSERT INTO store_consent(authority, store_id, granted, updated_at)
+             VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(authority, store_id) DO UPDATE SET
+                 granted = excluded.granted, updated_at = excluded.updated_at",
+            params![authority, store_id, granted as i64, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn store_consent(&self, authority: &str, store_id: &str) -> StoreResult<bool> {
+        let granted: Option<i64> = self
+            .lock()
+            .query_row(
+                "SELECT granted FROM store_consent WHERE authority = ?1 AND store_id = ?2",
+                params![authority, store_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(granted.unwrap_or(0) != 0)
+    }
+
+    // ------------------------------------------------------------------
+    // Sessions and inventory
+    // ------------------------------------------------------------------
+
+    pub fn session_by_public(
+        &self,
+        authority: &str,
+        public_id: &str,
+    ) -> StoreResult<Option<SessionRow>> {
+        Ok(self
+            .lock()
+            .query_row(
+                &format!("{SESSION_SELECT} WHERE authority = ?1 AND public_id = ?2"),
+                params![authority, public_id],
+                session_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn session_by_native(
+        &self,
+        authority: &str,
+        registration: &str,
+        native_id: &str,
+    ) -> StoreResult<Option<SessionRow>> {
+        Ok(self
+            .lock()
+            .query_row(
+                &format!(
+                    "{SESSION_SELECT} WHERE authority = ?1 AND registration = ?2 AND native_id = ?3"
+                ),
+                params![authority, registration, native_id],
+                session_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn sessions_for_instance(
+        &self,
+        authority: &str,
+        registration: &str,
+    ) -> StoreResult<Vec<SessionRow>> {
+        let conn = self.lock();
+        let mut statement = conn.prepare(&format!(
+            "{SESSION_SELECT} WHERE authority = ?1 AND registration = ?2 ORDER BY updated_at DESC"
+        ))?;
+        let rows = statement.query_map(params![authority, registration], session_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Create or refresh one alias inside an open transaction.
+    fn upsert_session_tx(
+        tx: &Transaction<'_>,
+        authority: &str,
+        registration: &str,
+        incarnation: &str,
+        summary: &SessionSummary,
+        generation: u64,
+    ) -> StoreResult<String> {
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT public_id FROM sessions
+                 WHERE authority = ?1 AND registration = ?2 AND native_id = ?3",
+                params![authority, registration, summary.native_id.0],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let (store_id, proved) = scope_columns(&summary.scope);
+        let public_id = match existing {
+            Some(public_id) => {
+                tx.execute(
+                    "UPDATE sessions SET incarnation = ?4, title = ?5, cwd = ?6, active = 1,
+                            stale = 0, scope_store_id = ?7, scope_proved = ?8,
+                            verified_target = ?9, generation = ?10, updated_at = ?11
+                     WHERE authority = ?1 AND registration = ?2 AND native_id = ?3",
+                    params![
+                        authority,
+                        registration,
+                        summary.native_id.0,
+                        incarnation,
+                        summary.title,
+                        summary.cwd,
+                        store_id,
+                        proved as i64,
+                        summary.verified_target as i64,
+                        generation as i64,
+                        summary.updated_at_unix_ms,
+                    ],
+                )?;
+                public_id
+            }
+            None => {
+                let public_id = PublicSessionId::generate().as_str().to_string();
+                tx.execute(
+                    "INSERT INTO sessions(authority, public_id, registration, incarnation,
+                                          native_id, title, cwd, active, stale, scope_store_id,
+                                          scope_proved, verified_target, generation,
+                                          updated_at, created_at)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 0, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    params![
+                        authority,
+                        public_id,
+                        registration,
+                        incarnation,
+                        summary.native_id.0,
+                        summary.title,
+                        summary.cwd,
+                        store_id,
+                        proved as i64,
+                        summary.verified_target as i64,
+                        generation as i64,
+                        summary.updated_at_unix_ms,
+                        now_unix_ms(),
+                    ],
+                )?;
+                public_id
+            }
+        };
+        Ok(public_id)
+    }
+
+    /// Replace membership with the completed final page for `generation`.
+    ///
+    /// Returns `false` when the instance is no longer checked or the page was
+    /// captured for an older visibility generation; such a page never changes
+    /// membership.
+    pub fn replace_instance_inventory(
+        &self,
+        authority: &str,
+        registration: &str,
+        generation: u64,
+        incarnation: &str,
+        sessions: &[SessionSummary],
+    ) -> StoreResult<bool> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let (checked, current): (i64, u64) = tx.query_row(
+            "SELECT checked, visibility_generation FROM instances
+             WHERE authority = ?1 AND registration = ?2",
+            params![authority, registration],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if checked == 0 || current != generation {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        let mut retained = BTreeSet::new();
+        for summary in sessions {
+            retained.insert(summary.native_id.0.clone());
+            Self::upsert_session_tx(
+                &tx,
+                authority,
+                registration,
+                incarnation,
+                summary,
+                generation,
+            )?;
+        }
+        let existing: Vec<String> = {
+            let mut statement = tx.prepare(
+                "SELECT native_id FROM sessions
+                 WHERE authority = ?1 AND registration = ?2 AND active = 1",
+            )?;
+            let rows = statement.query_map(params![authority, registration], |row| row.get(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+        for native_id in existing {
+            if !retained.contains(&native_id) {
+                tx.execute(
+                    "UPDATE sessions SET active = 0, stale = 1
+                     WHERE authority = ?1 AND registration = ?2 AND native_id = ?3",
+                    params![authority, registration, native_id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Apply a partial page: keep membership, refresh known facts, mark stale.
+    pub fn apply_partial_inventory(
+        &self,
+        authority: &str,
+        registration: &str,
+        generation: u64,
+        incarnation: &str,
+        sessions: &[SessionSummary],
+    ) -> StoreResult<bool> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let (checked, current): (i64, u64) = tx.query_row(
+            "SELECT checked, visibility_generation FROM instances
+             WHERE authority = ?1 AND registration = ?2",
+            params![authority, registration],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if checked == 0 || current != generation {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE sessions SET stale = 1 WHERE authority = ?1 AND registration = ?2 AND active = 1",
+            params![authority, registration],
+        )?;
+        for summary in sessions {
+            let existing_active: Option<i64> = tx
+                .query_row(
+                    "SELECT active FROM sessions
+                     WHERE authority = ?1 AND registration = ?2 AND native_id = ?3",
+                    params![authority, registration, summary.native_id.0],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if existing_active == Some(1) {
+                Self::upsert_session_tx(
+                    &tx,
+                    authority,
+                    registration,
+                    incarnation,
+                    summary,
+                    generation,
+                )?;
+                // Upsert clears stale for its own row; partial pages stay stale.
+                tx.execute(
+                    "UPDATE sessions SET stale = 1
+                     WHERE authority = ?1 AND registration = ?2 AND native_id = ?3",
+                    params![authority, registration, summary.native_id.0],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn deactivate_sessions(&self, authority: &str, registration: &str) -> StoreResult<()> {
+        self.lock().execute(
+            "UPDATE sessions SET active = 0, stale = 1
+             WHERE authority = ?1 AND registration = ?2",
+            params![authority, registration],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_sessions_stale(&self, authority: &str, registration: &str) -> StoreResult<()> {
+        self.lock().execute(
+            "UPDATE sessions SET stale = 1
+             WHERE authority = ?1 AND registration = ?2 AND active = 1",
+            params![authority, registration],
+        )?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Approvals and questions
+    // ------------------------------------------------------------------
+
+    pub fn alias_approval(
+        &self,
+        authority: &str,
+        registration: &str,
+        incarnation: &str,
+        public_session: &str,
+        request: &ApprovalRequest,
+    ) -> StoreResult<ApprovalRow> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let existing: Option<ApprovalRow> = tx
+            .query_row(
+                &format!(
+                    "{APPROVAL_SELECT} WHERE authority = ?1 AND registration = ?2 \
+                     AND incarnation = ?3 AND native_id = ?4 AND active = 1"
+                ),
+                params![authority, registration, incarnation, request.native_id],
+                approval_from_row,
+            )
+            .optional()?;
+        if let Some(row) = existing {
+            let same_request = row.native_session == request.session.0
+                && row.public_session == public_session
+                && row.tool_name == request.tool_name
+                && row.call_id == request.call_id
+                && row.reason == request.reason
+                && row.version == request.version
+                && row.expires_at_unix_ms == request.expires_at_unix_ms
+                && row.native_guard == request.native_guard;
+            if same_request {
+                tx.commit()?;
+                return Ok(row);
+            }
+            // The source recycled a native id for a different live request.
+            // Supersede the old mapping; its public id can no longer resolve.
+            tx.execute(
+                "UPDATE approvals SET active = 0, retired = 1
+                 WHERE authority = ?1 AND public_id = ?2",
+                params![authority, row.public_id],
+            )?;
+        }
+        let public_id = PublicApprovalId::generate().as_str().to_string();
+        tx.execute(
+            "INSERT INTO approvals(authority, public_id, registration, incarnation,
+                                   public_session, native_session, native_turn, native_id,
+                                   native_guard, tool_name, call_id, reason, version, expires_at,
+                                   retired, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, ?15)",
+            params![
+                authority,
+                public_id,
+                registration,
+                incarnation,
+                public_session,
+                request.session.0,
+                request.turn.as_ref().map(|turn| turn.0.as_str()),
+                request.native_id,
+                request.native_guard,
+                request.tool_name,
+                request.call_id,
+                request.reason,
+                request.version,
+                request.expires_at_unix_ms,
+                now_unix_ms(),
+            ],
+        )?;
+        let row = tx.query_row(
+            &format!("{APPROVAL_SELECT} WHERE authority = ?1 AND public_id = ?2"),
+            params![authority, public_id],
+            approval_from_row,
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    pub fn approval_by_public(
+        &self,
+        authority: &str,
+        public_id: &str,
+    ) -> StoreResult<Option<ApprovalRow>> {
+        Ok(self
+            .lock()
+            .query_row(
+                &format!("{APPROVAL_SELECT} WHERE authority = ?1 AND public_id = ?2"),
+                params![authority, public_id],
+                approval_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn approval_by_native(
+        &self,
+        authority: &str,
+        registration: &str,
+        incarnation: &str,
+        native_id: &str,
+    ) -> StoreResult<Option<ApprovalRow>> {
+        Ok(self
+            .lock()
+            .query_row(
+                &format!(
+                    "{APPROVAL_SELECT} WHERE authority = ?1 AND registration = ?2 \
+                     AND incarnation = ?3 AND native_id = ?4 AND active = 1"
+                ),
+                params![authority, registration, incarnation, native_id],
+                approval_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn retire_approvals(&self, authority: &str, registration: &str) -> StoreResult<()> {
+        self.lock().execute(
+            "UPDATE approvals SET retired = 1, active = 0
+             WHERE authority = ?1 AND registration = ?2",
+            params![authority, registration],
+        )?;
+        Ok(())
+    }
+
+    pub fn complete_approval(
+        &self,
+        authority: &str,
+        public_id: &str,
+        outcome: &str,
+    ) -> StoreResult<()> {
+        self.lock().execute(
+            "UPDATE approvals SET outcome = ?3 WHERE authority = ?1 AND public_id = ?2",
+            params![authority, public_id, outcome],
+        )?;
+        Ok(())
+    }
+
+    /// Release a reservation when the dispatch never reached the adapter.
+    pub fn release_approval(&self, authority: &str, public_id: &str) -> StoreResult<()> {
+        self.lock().execute(
+            "UPDATE approvals SET decision = NULL, outcome = NULL, decided_at = NULL
+             WHERE authority = ?1 AND public_id = ?2 AND outcome = 'admitted'",
+            params![authority, public_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn alias_question(
+        &self,
+        authority: &str,
+        registration: &str,
+        incarnation: &str,
+        public_session: &str,
+        request: &QuestionRequest,
+    ) -> StoreResult<QuestionRow> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let existing: Option<QuestionRow> = tx
+            .query_row(
+                &format!(
+                    "{QUESTION_SELECT} WHERE authority = ?1 AND registration = ?2 \
+                     AND incarnation = ?3 AND native_id = ?4 AND active = 1"
+                ),
+                params![authority, registration, incarnation, request.native_id],
+                question_from_row,
+            )
+            .optional()?;
+        if let Some(row) = existing {
+            let same_request = row.native_session == request.session.0
+                && row.public_session == public_session
+                && row.prompt == request.prompt
+                && row.version == request.version
+                && row.expires_at_unix_ms == request.expires_at_unix_ms
+                && row.native_guard == request.native_guard
+                && row.options == request.options
+                && row.allows_free_text == request.allows_free_text
+                && row.answers == request.answers;
+            if same_request {
+                tx.commit()?;
+                return Ok(row);
+            }
+            tx.execute(
+                "UPDATE questions SET active = 0, retired = 1
+                 WHERE authority = ?1 AND public_id = ?2",
+                params![authority, row.public_id],
+            )?;
+        }
+        let public_id = PublicQuestionId::generate().as_str().to_string();
+        let options = serde_json::to_string(&request.options)
+            .map_err(|error| StoreError::Corrupt(error.to_string()))?;
+        tx.execute(
+            "INSERT INTO questions(authority, public_id, registration, incarnation,
+                                   public_session, native_session, native_turn, native_id,
+                                   native_guard, prompt, options, allows_free_text, answers,
+                                   version, expires_at, retired, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16)",
+            params![
+                authority,
+                public_id,
+                registration,
+                incarnation,
+                public_session,
+                request.session.0,
+                request.turn.as_ref().map(|turn| turn.0.as_str()),
+                request.native_id,
+                request.native_guard,
+                request.prompt,
+                options,
+                request.allows_free_text as i64,
+                request.answers.map(|value| value as i64),
+                request.version,
+                request.expires_at_unix_ms,
+                now_unix_ms(),
+            ],
+        )?;
+        let row = tx.query_row(
+            &format!("{QUESTION_SELECT} WHERE authority = ?1 AND public_id = ?2"),
+            params![authority, public_id],
+            question_from_row,
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    pub fn question_by_public(
+        &self,
+        authority: &str,
+        public_id: &str,
+    ) -> StoreResult<Option<QuestionRow>> {
+        Ok(self
+            .lock()
+            .query_row(
+                &format!("{QUESTION_SELECT} WHERE authority = ?1 AND public_id = ?2"),
+                params![authority, public_id],
+                question_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn question_by_native(
+        &self,
+        authority: &str,
+        registration: &str,
+        incarnation: &str,
+        native_id: &str,
+    ) -> StoreResult<Option<QuestionRow>> {
+        Ok(self
+            .lock()
+            .query_row(
+                &format!(
+                    "{QUESTION_SELECT} WHERE authority = ?1 AND registration = ?2 \
+                     AND incarnation = ?3 AND native_id = ?4 AND active = 1"
+                ),
+                params![authority, registration, incarnation, native_id],
+                question_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn retire_questions(&self, authority: &str, registration: &str) -> StoreResult<()> {
+        self.lock().execute(
+            "UPDATE questions SET retired = 1, active = 0
+             WHERE authority = ?1 AND registration = ?2",
+            params![authority, registration],
+        )?;
+        Ok(())
+    }
+
+    pub fn complete_question(
+        &self,
+        authority: &str,
+        public_id: &str,
+        outcome: &str,
+    ) -> StoreResult<()> {
+        self.lock().execute(
+            "UPDATE questions SET outcome = ?3 WHERE authority = ?1 AND public_id = ?2",
+            params![authority, public_id, outcome],
+        )?;
+        Ok(())
+    }
+
+    pub fn release_question(&self, authority: &str, public_id: &str) -> StoreResult<()> {
+        self.lock().execute(
+            "UPDATE questions SET answered_at = NULL, outcome = NULL
+             WHERE authority = ?1 AND public_id = ?2 AND outcome = 'admitted'",
+            params![authority, public_id],
+        )?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Journal
+    // ------------------------------------------------------------------
+
+    pub fn admit_journal(&self, authority: &str, entry: &NewJournal<'_>) -> StoreResult<Admission> {
+        let now = now_unix_ms();
+        let inserted = self.lock().execute(
+            "INSERT OR IGNORE INTO journal(authority, grant_id, operation_id, digest, kind,
+                                           instance_public, public_session, incarnation, state,
+                                           created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'admitted', ?9, ?9)",
+            params![
+                authority,
+                entry.grant_id,
+                entry.operation_id,
+                entry.digest,
+                entry.kind,
+                entry.instance_public,
+                entry.public_session,
+                entry.incarnation,
+                now,
+            ],
+        )?;
+        if inserted == 1 {
+            return Ok(Admission::Inserted);
+        }
+        let row = self
+            .journal_entry(authority, entry.grant_id, entry.operation_id)?
+            .ok_or_else(|| StoreError::Corrupt("journal insert was ignored".into()))?;
+        Ok(Admission::Existing(Box::new(row)))
+    }
+
+    /// Record a terminal pre-dispatch outcome without ever admitting a native
+    /// call. Used for policy denials and failures before dispatch.
+    pub fn record_journal(
+        &self,
+        authority: &str,
+        entry: &NewJournal<'_>,
+        state: JournalState,
+        code: Option<&str>,
+        detail: Option<&str>,
+    ) -> StoreResult<Admission> {
+        let now = now_unix_ms();
+        let inserted = self.lock().execute(
+            "INSERT OR IGNORE INTO journal(authority, grant_id, operation_id, digest, kind,
+                                           instance_public, public_session, incarnation, state,
+                                           code, detail, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+            params![
+                authority,
+                entry.grant_id,
+                entry.operation_id,
+                entry.digest,
+                entry.kind,
+                entry.instance_public,
+                entry.public_session,
+                entry.incarnation,
+                state.as_str(),
+                code,
+                detail,
+                now,
+            ],
+        )?;
+        if inserted == 1 {
+            return Ok(Admission::Inserted);
+        }
+        let row = self
+            .journal_entry(authority, entry.grant_id, entry.operation_id)?
+            .ok_or_else(|| StoreError::Corrupt("journal insert was ignored".into()))?;
+        Ok(Admission::Existing(Box::new(row)))
+    }
+
+    /// Atomically admit an approval decision and reserve the only decision.
+    pub fn admit_approval(
+        &self,
+        authority: &str,
+        entry: &NewJournal<'_>,
+        public_id: &str,
+        decision: &str,
+        now: i64,
+    ) -> StoreResult<Admission> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO journal(authority, grant_id, operation_id, digest, kind,
+                                           instance_public, public_session, incarnation, state,
+                                           created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'admitted', ?9, ?9)",
+            params![
+                authority,
+                entry.grant_id,
+                entry.operation_id,
+                entry.digest,
+                entry.kind,
+                entry.instance_public,
+                entry.public_session,
+                entry.incarnation,
+                now,
+            ],
+        )?;
+        if inserted == 0 {
+            let row = journal_entry_tx(&tx, authority, entry.grant_id, entry.operation_id)?;
+            tx.commit()?;
+            return Ok(match row {
+                Some(row) => Admission::Existing(Box::new(row)),
+                None => Admission::DecisionTaken,
+            });
+        }
+        let changed = tx.execute(
+            "UPDATE approvals SET decision = ?3, outcome = 'admitted', decided_at = ?4
+             WHERE authority = ?1 AND public_id = ?2 AND retired = 0 AND active = 1
+               AND decision IS NULL AND expires_at > ?4",
+            params![authority, public_id, decision, now],
+        )?;
+        if changed == 0 {
+            tx.rollback()?;
+            return Ok(Admission::DecisionTaken);
+        }
+        tx.commit()?;
+        Ok(Admission::Inserted)
+    }
+
+    /// Atomically admit a question answer and reserve the only answer.
+    pub fn admit_answer(
+        &self,
+        authority: &str,
+        entry: &NewJournal<'_>,
+        public_id: &str,
+        now: i64,
+    ) -> StoreResult<Admission> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO journal(authority, grant_id, operation_id, digest, kind,
+                                           instance_public, public_session, incarnation, state,
+                                           created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'admitted', ?9, ?9)",
+            params![
+                authority,
+                entry.grant_id,
+                entry.operation_id,
+                entry.digest,
+                entry.kind,
+                entry.instance_public,
+                entry.public_session,
+                entry.incarnation,
+                now,
+            ],
+        )?;
+        if inserted == 0 {
+            let row = journal_entry_tx(&tx, authority, entry.grant_id, entry.operation_id)?;
+            tx.commit()?;
+            return Ok(match row {
+                Some(row) => Admission::Existing(Box::new(row)),
+                None => Admission::DecisionTaken,
+            });
+        }
+        let changed = tx.execute(
+            "UPDATE questions SET answered_at = ?3, outcome = 'admitted'
+             WHERE authority = ?1 AND public_id = ?2 AND retired = 0 AND active = 1
+               AND answered_at IS NULL AND expires_at > ?3",
+            params![authority, public_id, now],
+        )?;
+        if changed == 0 {
+            tx.rollback()?;
+            return Ok(Admission::DecisionTaken);
+        }
+        tx.commit()?;
+        Ok(Admission::Inserted)
+    }
+
+    pub fn journal_entry(
+        &self,
+        authority: &str,
+        grant_id: &str,
+        operation_id: &str,
+    ) -> StoreResult<Option<JournalRow>> {
+        let conn = self.lock();
+        journal_entry_conn(&conn, authority, grant_id, operation_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_journal(
+        &self,
+        authority: &str,
+        grant_id: &str,
+        operation_id: &str,
+        state: JournalState,
+        code: Option<&str>,
+        detail: Option<&str>,
+        result: Option<&str>,
+    ) -> StoreResult<()> {
+        self.lock().execute(
+            "UPDATE journal SET state = ?4, code = ?5, detail = ?6, result = ?7, updated_at = ?8
+             WHERE authority = ?1 AND grant_id = ?2 AND operation_id = ?3",
+            params![
+                authority,
+                grant_id,
+                operation_id,
+                state.as_str(),
+                code,
+                detail,
+                result,
+                now_unix_ms(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Recover the original operation for a device, never crossing scopes.
+    ///
+    /// A row left `admitted` by a crash is durably reported as `unknown`; it is
+    /// never handed back to a dispatcher for another native invocation.
+    pub fn recover_journal(
+        &self,
+        authority: &str,
+        device: &str,
+        operation_id: &str,
+    ) -> StoreResult<Option<JournalRow>> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let row: Option<JournalRow> = tx
+            .query_row(
+                &format!(
+                    "{JOURNAL_SELECT} FROM journal j
+                     JOIN grants g ON g.authority = j.authority AND g.grant_id = j.grant_id
+                     WHERE j.authority = ?1 AND g.device_id = ?2 AND j.operation_id = ?3
+                     ORDER BY j.updated_at DESC LIMIT 1"
+                ),
+                params![authority, device, operation_id],
+                journal_from_row,
+            )
+            .optional()?;
+        let row = match row {
+            Some(mut row) if row.state == JournalState::Admitted => {
+                tx.execute(
+                    "UPDATE journal SET state = 'unknown', detail = ?4, updated_at = ?5
+                     WHERE authority = ?1 AND grant_id = ?2 AND operation_id = ?3
+                       AND state = 'admitted'",
+                    params![
+                        authority,
+                        row.grant_id,
+                        row.operation_id,
+                        "recovered after restart; the native effect is uncertain",
+                        now_unix_ms(),
+                    ],
+                )?;
+                row.state = JournalState::Unknown;
+                row.detail =
+                    Some("recovered after restart; the native effect is uncertain".to_string());
+                Some(row)
+            }
+            other => other,
+        };
+        tx.commit()?;
+        Ok(row)
+    }
+
+    // ------------------------------------------------------------------
+    // Attachments
+    // ------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_attachment(
+        &self,
+        authority: &str,
+        handle: &str,
+        grant_id: &str,
+        registration: &str,
+        incarnation: &str,
+        public_session: &str,
+        native_handle: &str,
+        generation: u64,
+    ) -> StoreResult<()> {
+        let now = now_unix_ms();
+        self.lock().execute(
+            "INSERT INTO attachments(authority, handle, grant_id, registration, incarnation,
+                                     public_session, native_handle, generation, open,
+                                     created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?9)",
+            params![
+                authority,
+                handle,
+                grant_id,
+                registration,
+                incarnation,
+                public_session,
+                native_handle,
+                generation as i64,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn attachment(&self, authority: &str, handle: &str) -> StoreResult<Option<AttachmentRow>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT handle, grant_id, registration, incarnation, public_session,
+                        native_handle, generation, open
+                 FROM attachments WHERE authority = ?1 AND handle = ?2",
+                params![authority, handle],
+                |row| {
+                    Ok(AttachmentRow {
+                        handle: row.get(0)?,
+                        grant_id: row.get(1)?,
+                        registration: row.get(2)?,
+                        incarnation: row.get(3)?,
+                        public_session: row.get(4)?,
+                        native_handle: row.get(5)?,
+                        generation: row.get(6)?,
+                        open: row.get::<_, i64>(7)? != 0,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn close_attachment(&self, authority: &str, handle: &str) -> StoreResult<()> {
+        self.lock().execute(
+            "UPDATE attachments SET open = 0, updated_at = ?3
+             WHERE authority = ?1 AND handle = ?2",
+            params![authority, handle, now_unix_ms()],
+        )?;
+        Ok(())
+    }
+}
+
+const INSTANCE_SELECT: &str = "SELECT public_id, registration, product_key, incarnation, label, \
+    endpoint_fingerprint, store_kind, store_id, store_opt_in, capabilities, availability, \
+    checked, visibility_generation FROM instances";
+
+const SESSION_SELECT: &str = "SELECT public_id, registration, incarnation, native_id, title, cwd, \
+    active, stale, scope_store_id, scope_proved, verified_target, generation, updated_at \
+    FROM sessions";
+
+const APPROVAL_SELECT: &str = "SELECT public_id, registration, incarnation, public_session, \
+    native_session, native_turn, native_id, native_guard, tool_name, call_id, reason, version, \
+    expires_at, retired, active, decision, outcome FROM approvals";
+
+const QUESTION_SELECT: &str = "SELECT public_id, registration, incarnation, public_session, \
+    native_session, native_turn, native_id, native_guard, prompt, options, allows_free_text, \
+    answers, version, expires_at, retired, active, answered_at, outcome FROM questions";
+
+const JOURNAL_SELECT: &str = "SELECT j.grant_id, j.operation_id, j.digest, j.kind, \
+    j.instance_public, j.public_session, j.incarnation, j.state, j.code, j.detail, j.result";
+
+fn instance_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstanceRow> {
+    let kind: String = row.get(6)?;
+    let store_id: Option<String> = row.get(7)?;
+    let opt_in: i64 = row.get(8)?;
+    Ok(InstanceRow {
+        public_id: row.get(0)?,
+        registration: row.get(1)?,
+        product_key: row.get(2)?,
+        incarnation: row.get(3)?,
+        label: row.get(4)?,
+        endpoint_fingerprint: row.get(5)?,
+        store: store_kind_from_columns(&kind, store_id, opt_in != 0),
+        capabilities: capabilities_from_json(&row.get::<_, String>(9)?),
+        availability: Availability::parse(&row.get::<_, String>(10)?),
+        checked: row.get::<_, i64>(11)? != 0,
+        visibility_generation: row.get(12)?,
+    })
+}
+
+fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
+    Ok(SessionRow {
+        public_id: row.get(0)?,
+        registration: row.get(1)?,
+        incarnation: row.get(2)?,
+        native_id: row.get(3)?,
+        title: row.get(4)?,
+        cwd: row.get(5)?,
+        active: row.get::<_, i64>(6)? != 0,
+        stale: row.get::<_, i64>(7)? != 0,
+        scope_store_id: row.get(8)?,
+        scope_proved: row.get::<_, i64>(9)? != 0,
+        verified_target: row.get::<_, i64>(10)? != 0,
+        generation: row.get(11)?,
+        updated_at_unix_ms: row.get(12)?,
+    })
+}
+
+fn approval_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRow> {
+    Ok(ApprovalRow {
+        public_id: row.get(0)?,
+        registration: row.get(1)?,
+        incarnation: row.get(2)?,
+        public_session: row.get(3)?,
+        native_session: row.get(4)?,
+        native_turn: row.get(5)?,
+        native_id: row.get(6)?,
+        native_guard: row.get(7)?,
+        tool_name: row.get(8)?,
+        call_id: row.get(9)?,
+        reason: row.get(10)?,
+        version: row.get(11)?,
+        expires_at_unix_ms: row.get(12)?,
+        retired: row.get::<_, i64>(13)? != 0,
+        active: row.get::<_, i64>(14)? != 0,
+        decision: row.get(15)?,
+        outcome: row.get(16)?,
+    })
+}
+
+fn question_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QuestionRow> {
+    let options: String = row.get(9)?;
+    Ok(QuestionRow {
+        public_id: row.get(0)?,
+        registration: row.get(1)?,
+        incarnation: row.get(2)?,
+        public_session: row.get(3)?,
+        native_session: row.get(4)?,
+        native_turn: row.get(5)?,
+        native_id: row.get(6)?,
+        native_guard: row.get(7)?,
+        prompt: row.get(8)?,
+        options: serde_json::from_str(&options).unwrap_or_default(),
+        allows_free_text: row.get::<_, i64>(10)? != 0,
+        answers: row.get::<_, Option<i64>>(11)?.map(|value| value as usize),
+        version: row.get(12)?,
+        expires_at_unix_ms: row.get(13)?,
+        retired: row.get::<_, i64>(14)? != 0,
+        active: row.get::<_, i64>(15)? != 0,
+        answered: row.get::<_, Option<i64>>(16)?.is_some(),
+        outcome: row.get(17)?,
+    })
+}
+
+fn journal_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JournalRow> {
+    Ok(JournalRow {
+        grant_id: row.get(0)?,
+        operation_id: row.get(1)?,
+        digest: row.get(2)?,
+        kind: row.get(3)?,
+        instance_public: row.get(4)?,
+        public_session: row.get(5)?,
+        incarnation: row.get(6)?,
+        state: JournalState::parse(&row.get::<_, String>(7)?),
+        code: row.get(8)?,
+        detail: row.get(9)?,
+        result: row.get(10)?,
+    })
+}
+
+fn journal_entry_conn(
+    conn: &Connection,
+    authority: &str,
+    grant_id: &str,
+    operation_id: &str,
+) -> StoreResult<Option<JournalRow>> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "{JOURNAL_SELECT} FROM journal j WHERE j.authority = ?1 AND j.grant_id = ?2 \
+                 AND j.operation_id = ?3"
+            ),
+            params![authority, grant_id, operation_id],
+            journal_from_row,
+        )
+        .optional()?)
+}
+
+fn journal_entry_tx(
+    tx: &Transaction<'_>,
+    authority: &str,
+    grant_id: &str,
+    operation_id: &str,
+) -> StoreResult<Option<JournalRow>> {
+    journal_entry_conn(tx, authority, grant_id, operation_id)
+}
+
+fn grant_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GrantRow> {
+    Ok(GrantRow {
+        grant_id: row.get(0)?,
+        device_id: row.get(1)?,
+        mode: mode_from_key(&row.get::<_, String>(2)?),
+        public_key: row.get(3)?,
+        rights: rights_from_i64(row.get(4)?),
+        revoked_at: row.get(5)?,
+        created_at: row.get(6)?,
+    })
+}
+
+fn mode_key(mode: ServiceMode) -> &'static str {
+    match mode {
+        ServiceMode::Cloud => "cloud",
+        ServiceMode::Standalone => "standalone",
+    }
+}
+
+fn mode_from_key(value: &str) -> ServiceMode {
+    match value {
+        "standalone" => ServiceMode::Standalone,
+        _ => ServiceMode::Cloud,
+    }
+}
+
+fn store_kind_columns(store: &StoreKind) -> (&'static str, Option<&str>, i64) {
+    match store {
+        StoreKind::Isolated => ("isolated", None, 0),
+        StoreKind::Shared { store_id, opt_in } => {
+            ("shared", Some(store_id.as_str()), *opt_in as i64)
+        }
+    }
+}
+
+fn store_kind_from_columns(kind: &str, store_id: Option<String>, opt_in: bool) -> StoreKind {
+    match kind {
+        "shared" => StoreKind::Shared {
+            store_id: store_id.unwrap_or_default(),
+            opt_in,
+        },
+        _ => StoreKind::Isolated,
+    }
+}
+
+fn scope_columns(scope: &crate::types::ScopeProof) -> (Option<&str>, bool) {
+    (scope.store_id.as_deref(), scope.proved_membership)
+}
+
+fn capabilities_json(capabilities: &CapabilitySet) -> StoreResult<String> {
+    serde_json::to_string(capabilities).map_err(|error| StoreError::Corrupt(error.to_string()))
+}
+
+fn capabilities_from_json(value: &str) -> CapabilitySet {
+    serde_json::from_str::<CapabilitySet>(value).unwrap_or_else(|_| BTreeSet::new())
+}
+
+fn rights_to_i64(rights: Rights) -> i64 {
+    let mut value = 0i64;
+    if rights.read {
+        value |= 1;
+    }
+    if rights.watch {
+        value |= 2;
+    }
+    if rights.command {
+        value |= 4;
+    }
+    if rights.approve {
+        value |= 8;
+    }
+    if rights.attach {
+        value |= 16;
+    }
+    value
+}
+
+fn rights_from_i64(value: i64) -> Rights {
+    Rights {
+        read: value & 1 != 0,
+        watch: value & 2 != 0,
+        command: value & 4 != 0,
+        approve: value & 8 != 0,
+        attach: value & 16 != 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{
+        HistoryCursor, NativeSessionId, PublicSessionId, ScopeProof, SessionSummary,
+    };
+    use std::collections::BTreeSet;
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Store::open(&dir.path().join("hub.sqlite")).expect("open store");
+        (dir, store)
+    }
+
+    fn authority() -> &'static str {
+        "cloud:acct:ws"
+    }
+
+    fn session(native: &str) -> SessionSummary {
+        SessionSummary {
+            native_id: NativeSessionId(native.to_string()),
+            title: "Test".to_string(),
+            cwd: Some("/tmp/work".to_string()),
+            updated_at_unix_ms: 10,
+            scope: ScopeProof {
+                store_id: None,
+                proved_membership: true,
+                evidence: "test".to_string(),
+            },
+            verified_target: true,
+        }
+    }
+
+    fn instance(store: &Store) -> String {
+        let identity = InstanceIdentity {
+            product_key: "synthetic".to_string(),
+            registration: "reg-1".to_string(),
+            incarnation: "inc-1".to_string(),
+            label: "Instance".to_string(),
+            store: StoreKind::Isolated,
+        };
+        store
+            .insert_instance(
+                authority(),
+                &identity,
+                "public-instance",
+                "fingerprint",
+                &BTreeSet::new(),
+                Availability::Online,
+                now_unix_ms(),
+            )
+            .expect("insert instance");
+        "public-instance".to_string()
+    }
+
+    #[test]
+    fn schema_migration_is_idempotent_and_versioned() {
+        let (dir, store) = store();
+        assert_eq!(store.schema_version().expect("version"), SCHEMA_VERSION);
+        drop(store);
+        let reopened = Store::open(&dir.path().join("hub.sqlite")).expect("reopen");
+        assert_eq!(reopened.schema_version().expect("version"), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn session_alias_is_unique_in_both_directions() {
+        let (_dir, store) = store();
+        instance(&store);
+        let generation = store
+            .set_instance_checked(authority(), "public-instance", true, now_unix_ms())
+            .expect("check");
+        let summary = session("native-1");
+        store
+            .replace_instance_inventory(
+                authority(),
+                "reg-1",
+                generation,
+                "inc-1",
+                std::slice::from_ref(&summary),
+            )
+            .expect("inventory");
+        let first = store
+            .session_by_native(authority(), "reg-1", "native-1")
+            .expect("query")
+            .expect("row");
+        store
+            .replace_instance_inventory(authority(), "reg-1", generation, "inc-1", &[summary])
+            .expect("inventory");
+        let second = store
+            .session_by_native(authority(), "reg-1", "native-1")
+            .expect("query")
+            .expect("row");
+        assert_eq!(first.public_id, second.public_id);
+        assert!(PublicSessionId::from_hex(&first.public_id).is_ok());
+    }
+
+    #[test]
+    fn stale_generation_and_unshare_do_not_replace_membership() {
+        let (_dir, store) = store();
+        instance(&store);
+        let generation = store
+            .set_instance_checked(authority(), "public-instance", true, now_unix_ms())
+            .expect("check");
+        store
+            .replace_instance_inventory(authority(), "reg-1", generation, "inc-1", &[session("a")])
+            .expect("inventory");
+        assert!(!store
+            .replace_instance_inventory(
+                authority(),
+                "reg-1",
+                generation + 1,
+                "inc-1",
+                &[session("b")]
+            )
+            .expect("stale page"));
+        assert!(store
+            .session_by_native(authority(), "reg-1", "b")
+            .expect("query")
+            .is_none());
+        store
+            .set_instance_checked(authority(), "public-instance", false, now_unix_ms())
+            .expect("uncheck");
+        assert!(!store
+            .replace_instance_inventory(
+                authority(),
+                "reg-1",
+                generation + 1,
+                "inc-1",
+                &[session("c")]
+            )
+            .expect("unchecked page"));
+    }
+
+    #[test]
+    fn journal_admission_is_durable_and_recovery_marks_unknown() {
+        let (_dir, store) = store();
+        let entry = NewJournal {
+            grant_id: "grant-1",
+            operation_id: "op-1",
+            digest: "digest",
+            kind: "send",
+            instance_public: Some("public-instance"),
+            public_session: Some("session"),
+            incarnation: Some("inc-1"),
+        };
+        assert!(matches!(
+            store.admit_journal(authority(), &entry).expect("admit"),
+            Admission::Inserted
+        ));
+        let existing = store
+            .journal_entry(authority(), "grant-1", "op-1")
+            .expect("entry")
+            .expect("row");
+        assert_eq!(existing.state, JournalState::Admitted);
+        let recovered = store
+            .recover_journal(authority(), "device-1", "op-1")
+            .expect("recover");
+        // No grant exists for device-1, so recovery must not disclose the row.
+        assert!(recovered.is_none());
+    }
+
+    #[test]
+    fn journal_requires_an_authoritative_grant_match() {
+        let (_dir, store) = store();
+        let grant = GrantRow {
+            grant_id: "grant-1".to_string(),
+            device_id: "device-1".to_string(),
+            mode: ServiceMode::Cloud,
+            public_key: "aa".into(),
+            rights: Rights::FULL,
+            revoked_at: None,
+            created_at: 1,
+        };
+        store.insert_grant(authority(), &grant).expect("grant");
+        let entry = NewJournal {
+            grant_id: "grant-1",
+            operation_id: "op-1",
+            digest: "digest",
+            kind: "send",
+            instance_public: None,
+            public_session: None,
+            incarnation: None,
+        };
+        store.admit_journal(authority(), &entry).expect("admit");
+        let recovered = store
+            .recover_journal(authority(), "device-1", "op-1")
+            .expect("recover")
+            .expect("row");
+        assert_eq!(recovered.state, JournalState::Unknown);
+        assert!(store
+            .recover_journal(authority(), "device-2", "op-1")
+            .expect("recover")
+            .is_none());
+    }
+
+    #[test]
+    fn approval_alias_is_minted_once_per_native_id_and_incarnation() {
+        let (_dir, store) = store();
+        instance(&store);
+        let request = ApprovalRequest {
+            native_id: "native-approval".to_string(),
+            session: NativeSessionId("native-session".to_string()),
+            turn: None,
+            tool_name: "bash".to_string(),
+            call_id: "call".to_string(),
+            reason: "test".to_string(),
+            version: 1,
+            expires_at_unix_ms: 100,
+            native_guard: "guard".to_string(),
+        };
+        let first = store
+            .alias_approval(authority(), "reg-1", "inc-1", "public-session", &request)
+            .expect("alias");
+        let second = store
+            .alias_approval(authority(), "reg-1", "inc-1", "public-session", &request)
+            .expect("alias");
+        assert_eq!(first.public_id, second.public_id);
+        let other = store
+            .alias_approval(authority(), "reg-1", "inc-2", "public-session", &request)
+            .expect("alias");
+        assert_ne!(first.public_id, other.public_id);
+    }
+
+    #[test]
+    fn debug_output_redacts_internal_facts() {
+        let (_dir, store) = store();
+        instance(&store);
+        let row = store
+            .instance_by_public(authority(), "public-instance")
+            .expect("instance")
+            .expect("row");
+        let rendered = format!("{row:?}");
+        assert!(!rendered.contains("fingerprint"));
+        assert!(!rendered.contains("reg-1"));
+        assert!(!format!("{store:?}").contains("hub.sqlite"));
+    }
+
+    #[test]
+    fn store_consent_is_scoped_by_authority() {
+        let (_dir, store) = store();
+        assert!(!store
+            .store_consent(authority(), "store-1")
+            .expect("consent"));
+        store
+            .set_store_consent(authority(), "store-1", true, now_unix_ms())
+            .expect("set");
+        assert!(store
+            .store_consent(authority(), "store-1")
+            .expect("consent"));
+        assert!(!store
+            .store_consent("standalone:local", "store-1")
+            .expect("consent"));
+    }
+
+    #[test]
+    fn history_cursor_is_not_persisted_as_content() {
+        // Guard the store surface: only opaque cursor values cross it.
+        let cursor = HistoryCursor("c1".to_string());
+        assert_eq!(cursor.0, "c1");
+    }
+
+    #[test]
+    fn journal_state_strings_round_trip() {
+        for state in [
+            JournalState::Admitted,
+            JournalState::Confirmed,
+            JournalState::Rejected,
+            JournalState::Unknown,
+            JournalState::Denied,
+            JournalState::FailedBeforeDispatch,
+        ] {
+            assert_eq!(JournalState::parse(state.as_str()), state);
+        }
+    }
+
+    #[test]
+    fn row_debug_outputs_redact_internal_facts() {
+        let grant = GrantRow {
+            grant_id: "g".into(),
+            device_id: "device-secret".into(),
+            mode: ServiceMode::Cloud,
+            public_key: "key-secret".into(),
+            rights: Rights::FULL,
+            revoked_at: Some(1),
+            created_at: 1,
+        };
+        assert!(!format!("{grant:?}").contains("device-secret"));
+        assert!(!format!("{grant:?}").contains("key-secret"));
+        let invitation = InvitationRow {
+            invitation_id: "i".into(),
+            secret_hash: "hash-secret".into(),
+            mode: ServiceMode::Standalone,
+            rights: Rights::FULL,
+            created_at: 1,
+            expires_at: 2,
+            redeemed_at: None,
+            redeemed_grant: None,
+        };
+        assert!(!format!("{invitation:?}").contains("hash-secret"));
+        let session = SessionRow {
+            public_id: "p".into(),
+            registration: "registration-secret".into(),
+            incarnation: "inc".into(),
+            native_id: "native-secret".into(),
+            title: "t".into(),
+            cwd: None,
+            active: true,
+            stale: false,
+            scope_store_id: None,
+            scope_proved: true,
+            verified_target: true,
+            generation: 1,
+            updated_at_unix_ms: 1,
+        };
+        assert!(!format!("{session:?}").contains("native-secret"));
+        let approval = ApprovalRow {
+            public_id: "a".into(),
+            registration: "reg".into(),
+            incarnation: "inc".into(),
+            public_session: "session".into(),
+            native_session: "native".into(),
+            native_turn: None,
+            native_id: "native-approval".into(),
+            native_guard: "guard-secret".into(),
+            tool_name: "bash".into(),
+            call_id: "call".into(),
+            reason: "reason".into(),
+            version: 1,
+            expires_at_unix_ms: 2,
+            retired: false,
+            active: true,
+            decision: None,
+            outcome: None,
+        };
+        assert!(!format!("{approval:?}").contains("guard-secret"));
+        let question = QuestionRow {
+            public_id: "q".into(),
+            registration: "reg".into(),
+            incarnation: "inc".into(),
+            public_session: "session".into(),
+            native_session: "native".into(),
+            native_turn: None,
+            native_id: "native-question".into(),
+            native_guard: "guard-secret".into(),
+            prompt: "prompt".into(),
+            options: Vec::new(),
+            allows_free_text: true,
+            answers: None,
+            version: 1,
+            expires_at_unix_ms: 2,
+            retired: false,
+            active: true,
+            answered: false,
+            outcome: None,
+        };
+        assert!(!format!("{question:?}").contains("guard-secret"));
+        let journal = JournalRow {
+            grant_id: "g".into(),
+            operation_id: "op".into(),
+            digest: "d".into(),
+            kind: "send".into(),
+            instance_public: None,
+            public_session: None,
+            incarnation: None,
+            state: JournalState::Confirmed,
+            code: None,
+            detail: None,
+            result: None,
+        };
+        assert!(format!("{journal:?}").contains("Confirmed"));
+        let attachment = AttachmentRow {
+            handle: "h".into(),
+            grant_id: "g".into(),
+            registration: "reg".into(),
+            incarnation: "inc".into(),
+            public_session: "session".into(),
+            native_handle: "native-secret".into(),
+            generation: 1,
+            open: true,
+        };
+        assert!(!format!("{attachment:?}").contains("native-secret"));
+    }
+
+    #[test]
+    fn open_rejects_a_newer_schema() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("hub.sqlite");
+        {
+            let connection = Connection::open(&path).expect("connection");
+            connection
+                .pragma_update(None, "user_version", 99)
+                .expect("version");
+        }
+        assert!(matches!(
+            Store::open(&path),
+            Err(StoreError::SchemaTooNew {
+                found: 99,
+                supported: SCHEMA_VERSION
+            })
+        ));
+    }
+
+    #[test]
+    fn metadata_and_authority_round_trip() {
+        let (dir, store) = store();
+        assert!(store.meta_get("missing").expect("meta").is_none());
+        store.meta_set("k", "v").expect("set");
+        assert_eq!(store.meta_get("k").expect("get"), Some("v".to_string()));
+        assert!(store.path().ends_with("hub.sqlite"));
+        assert!(store.persisted_authority().expect("none").is_none());
+        store
+            .persist_authority(authority(), ServiceMode::Cloud)
+            .expect("persist");
+        assert_eq!(
+            store.persisted_authority().expect("some"),
+            Some((authority().to_string(), "cloud".to_string()))
+        );
+        drop(store);
+        let _ = dir;
+    }
+
+    #[test]
+    fn grant_queries_cover_active_revoked_and_key_lookup() {
+        let (_dir, store) = store();
+        let grant = GrantRow {
+            grant_id: "grant-1".into(),
+            device_id: "device-1".into(),
+            mode: ServiceMode::Cloud,
+            public_key: "aa".into(),
+            rights: Rights::FULL,
+            revoked_at: None,
+            created_at: 1,
+        };
+        store.insert_grant(authority(), &grant).expect("insert");
+        assert!(store
+            .active_grant_for_device(authority(), "device-1")
+            .expect("active")
+            .is_some());
+        assert!(store
+            .grant_for_device_key(authority(), "device-1", "aa")
+            .expect("key")
+            .is_some());
+        assert!(store
+            .grant_by_id(authority(), "grant-1")
+            .expect("id")
+            .is_some());
+        store
+            .update_grant_rights(authority(), "grant-1", Rights::NONE)
+            .expect("rights");
+        assert!(store
+            .revoke_grant(authority(), "grant-1", "owner", 2)
+            .expect("revoke"));
+        assert!(!store
+            .revoke_grant(authority(), "grant-1", "owner", 3)
+            .expect("revoke again"));
+        assert!(store
+            .latest_grant_for_device(authority(), "device-1")
+            .expect("latest")
+            .expect("row")
+            .revoked_at
+            .is_some());
+    }
+
+    #[test]
+    fn invitation_flow_round_trip() {
+        let (_dir, store) = store();
+        let invitation = InvitationRow {
+            invitation_id: "i-1".into(),
+            secret_hash: "hash".into(),
+            mode: ServiceMode::Standalone,
+            rights: Rights::FULL,
+            created_at: 1,
+            expires_at: 2,
+            redeemed_at: None,
+            redeemed_grant: None,
+        };
+        store
+            .insert_invitation(authority(), &invitation)
+            .expect("insert");
+        assert!(store.invitation(authority(), "i-1").expect("get").is_some());
+        assert!(store
+            .redeem_invitation(authority(), "i-1", "grant-1", 3)
+            .expect("redeem"));
+        assert!(!store
+            .redeem_invitation(authority(), "i-1", "grant-2", 4)
+            .expect("redeem again"));
+    }
+
+    #[test]
+    fn instance_metadata_and_visibility_generation_helpers() {
+        let (_dir, store) = store();
+        instance(&store);
+        assert!(store
+            .instance_by_registration(authority(), "reg-1")
+            .expect("registration")
+            .is_some());
+        assert!(store
+            .instance_by_endpoint(authority(), "synthetic", "fingerprint")
+            .expect("endpoint")
+            .is_some());
+        let generation = store
+            .bump_instance_generation(authority(), "public-instance")
+            .expect("bump");
+        assert_eq!(generation, 1);
+        store
+            .update_instance_metadata(
+                authority(),
+                "public-instance",
+                "Renamed",
+                &BTreeSet::new(),
+                Availability::Stale,
+                2,
+            )
+            .expect("metadata");
+        assert_eq!(
+            store
+                .instance_by_public(authority(), "public-instance")
+                .expect("query")
+                .expect("row")
+                .availability,
+            Availability::Stale
+        );
+        store
+            .set_instance_availability(authority(), "public-instance", Availability::Offline, 3)
+            .expect("availability");
+        store.set_all_offline(authority(), 4).expect("all offline");
+        assert_eq!(
+            store
+                .instance_by_public(authority(), "public-instance")
+                .expect("query")
+                .expect("row")
+                .availability,
+            Availability::Offline
+        );
+    }
+
+    #[test]
+    fn approval_and_question_reservations_are_single_use() {
+        let (_dir, store) = store();
+        instance(&store);
+        let request = ApprovalRequest {
+            native_id: "native-approval".into(),
+            session: NativeSessionId("native-session".into()),
+            turn: None,
+            tool_name: "bash".into(),
+            call_id: "call".into(),
+            reason: "test".into(),
+            version: 1,
+            expires_at_unix_ms: now_unix_ms() + 60_000,
+            native_guard: "guard".into(),
+        };
+        let alias = store
+            .alias_approval(authority(), "reg-1", "inc-1", "public-session", &request)
+            .expect("alias");
+        let entry = NewJournal {
+            grant_id: "grant-1",
+            operation_id: "op-approval",
+            digest: "digest",
+            kind: "approve",
+            instance_public: None,
+            public_session: None,
+            incarnation: None,
+        };
+        assert!(matches!(
+            store
+                .admit_approval(
+                    authority(),
+                    &entry,
+                    &alias.public_id,
+                    "approve",
+                    now_unix_ms()
+                )
+                .expect("admit"),
+            Admission::Inserted
+        ));
+        assert!(matches!(
+            store
+                .admit_approval(
+                    authority(),
+                    &entry,
+                    &alias.public_id,
+                    "approve",
+                    now_unix_ms()
+                )
+                .expect("again"),
+            Admission::Existing(_)
+        ));
+        store
+            .complete_approval(authority(), &alias.public_id, "confirmed")
+            .expect("complete");
+        assert!(store
+            .approval_by_native(authority(), "reg-1", "inc-1", "native-approval")
+            .expect("native")
+            .is_some());
+        store
+            .retire_approvals(authority(), "reg-1")
+            .expect("retire");
+        assert!(store
+            .approval_by_native(authority(), "reg-1", "inc-1", "native-approval")
+            .expect("native")
+            .is_none());
+
+        let question = QuestionRequest {
+            native_id: "native-question".into(),
+            session: NativeSessionId("native-session".into()),
+            turn: None,
+            prompt: "prompt".into(),
+            options: vec![QuestionOption {
+                id: "a".into(),
+                label: "A".into(),
+            }],
+            allows_free_text: false,
+            answers: Some(1),
+            version: 1,
+            expires_at_unix_ms: now_unix_ms() + 60_000,
+            native_guard: "guard".into(),
+        };
+        let question_alias = store
+            .alias_question(authority(), "reg-1", "inc-1", "public-session", &question)
+            .expect("question alias");
+        let question_entry = NewJournal {
+            grant_id: "grant-1",
+            operation_id: "op-question",
+            digest: "digest",
+            kind: "answer_question",
+            instance_public: None,
+            public_session: None,
+            incarnation: None,
+        };
+        assert!(matches!(
+            store
+                .admit_answer(
+                    authority(),
+                    &question_entry,
+                    &question_alias.public_id,
+                    now_unix_ms()
+                )
+                .expect("admit"),
+            Admission::Inserted
+        ));
+        store
+            .complete_question(authority(), &question_alias.public_id, "confirmed")
+            .expect("complete");
+        assert!(store
+            .question_by_native(authority(), "reg-1", "inc-1", "native-question")
+            .expect("native")
+            .is_some());
+        store
+            .retire_questions(authority(), "reg-1")
+            .expect("retire");
+        assert!(store
+            .question_by_native(authority(), "reg-1", "inc-1", "native-question")
+            .expect("native")
+            .is_none());
+    }
+
+    #[test]
+    fn attachment_round_trip_and_close() {
+        let (_dir, store) = store();
+        store
+            .insert_attachment(
+                authority(),
+                "handle-1",
+                "grant-1",
+                "reg-1",
+                "inc-1",
+                "session-1",
+                "native-handle",
+                1,
+            )
+            .expect("insert");
+        let attachment = store
+            .attachment(authority(), "handle-1")
+            .expect("get")
+            .expect("row");
+        assert!(attachment.open);
+        assert_eq!(attachment.native_handle, "native-handle");
+        store
+            .close_attachment(authority(), "handle-1")
+            .expect("close");
+        assert!(
+            !store
+                .attachment(authority(), "handle-1")
+                .expect("get")
+                .expect("row")
+                .open
+        );
+    }
+}

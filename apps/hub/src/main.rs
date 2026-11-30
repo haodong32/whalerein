@@ -1,0 +1,50 @@
+//! WhaleRein Hub native tray application.
+//!
+//! The tray owns the Rust Host service and small on-demand utility windows.
+//! Closing a window releases its WebView; the Host and independently owned
+//! agent processes keep running.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod commands;
+mod state;
+mod tray;
+mod windows;
+
+use tauri::Manager;
+
+fn main() {
+    let application = tauri::Builder::default()
+        .manage(state::AppState::new())
+        .invoke_handler(tauri::generate_handler![
+            commands::hub_status,
+            commands::list_sources,
+            commands::refresh_sources,
+            commands::set_checked,
+            commands::attach_source,
+            commands::begin_standalone_pairing,
+            commands::cancel_standalone_pairing,
+            commands::pairing_status,
+            commands::open_settings_window,
+            commands::open_pairing_window,
+            commands::close_window,
+            commands::quit_hub,
+        ])
+        .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            state::initialize(app.handle())?;
+            tray::install(app.handle())?;
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("WhaleRein Hub failed to start");
+
+    application.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            if let Some(state) = app_handle.try_state::<state::AppState>() {
+                state.shutdown();
+            }
+        }
+    });
+}

@@ -1,0 +1,9 @@
+# WhaleRein Hub thin bridge for one DSH Web profile.
+#
+# It registers a same-user local channel, hands out a fresh authenticated Web
+# peer after DSH is ready, and arbitrates tool approvals with DSH's own answerer
+# chain. Ordinary conversation stays in the Hub Rust adapter over DSH's Web API;
+# this plugin forwards none of it.
+- insert:
+    - id: whalerein-hub-dsh-bridge
+      name: '@whalerein/hub-dsh-bridge'

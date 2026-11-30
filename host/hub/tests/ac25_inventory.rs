@@ -1,0 +1,260 @@
+mod common;
+
+use std::time::Duration;
+
+use whalerein_hub::{HubError, IsolationConfig, SyntheticInstanceSpec};
+
+use common::*;
+
+fn one(registration: &str, fingerprint: &str, native: &str) -> SyntheticInstanceSpec {
+    SyntheticInstanceSpec::new(registration, registration, fingerprint, isolated_store())
+        .with_send()
+        .with_session(session(native, "Session", true, true, None))
+}
+
+#[tokio::test]
+async fn ac25_complete_pages_replace_membership_including_complete_empty() {
+    let fixture = fixture(vec![SyntheticInstanceSpec::new(
+        "reg-a",
+        "Instance A",
+        "fp-a",
+        isolated_store(),
+    )
+    .with_send()
+    .with_session(session("one", "One", true, true, None))
+    .with_session(session("two", "Two", true, true, None))])
+    .await;
+    let instance = attach_shared(&fixture, "reg-a").await;
+    assert_eq!(
+        fixture
+            .hub
+            .sessions(&device(PHONE), &instance.public_id)
+            .expect("sessions")
+            .sessions
+            .len(),
+        2
+    );
+    fixture.adapter.set_inventory("reg-a", Vec::new());
+    let empty = fixture
+        .hub
+        .refresh_inventory(&instance.public_id)
+        .await
+        .expect("refresh");
+    assert!(empty.replaced_membership);
+    assert!(empty.complete);
+    assert!(fixture
+        .hub
+        .sessions(&device(PHONE), &instance.public_id)
+        .expect("sessions")
+        .sessions
+        .is_empty());
+
+    fixture
+        .adapter
+        .set_inventory("reg-a", vec![session("three", "Three", true, true, None)]);
+    fixture
+        .hub
+        .refresh_inventory(&instance.public_id)
+        .await
+        .expect("refresh");
+    assert_eq!(
+        fixture
+            .hub
+            .sessions(&device(PHONE), &instance.public_id)
+            .expect("sessions")
+            .sessions
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn ac25_partial_pages_keep_previous_rows_marked_stale() {
+    let fixture = fixture(vec![one("reg-a", "fp-a", "native-a")]).await;
+    let instance = attach_shared(&fixture, "reg-a").await;
+    fixture
+        .adapter
+        .set_inventory_mode("reg-a", InventoryMode::Partial);
+    fixture
+        .adapter
+        .set_inventory("reg-a", vec![session("other", "Other", true, true, None)]);
+    let apply = fixture
+        .hub
+        .refresh_inventory(&instance.public_id)
+        .await
+        .expect("refresh");
+    assert!(!apply.replaced_membership);
+    assert_eq!(apply.reason, "partial");
+    let sessions = fixture
+        .hub
+        .sessions(&device(PHONE), &instance.public_id)
+        .expect("sessions");
+    assert_eq!(sessions.sessions.len(), 1);
+    assert!(sessions.sessions[0].stale);
+    assert_eq!(sessions.sessions[0].title, "Session");
+}
+
+#[tokio::test]
+async fn ac25_inventory_timeout_keeps_stale_rows_without_removing_membership() {
+    let limits = IsolationConfig {
+        inventory_timeout_ms: 100,
+        ..IsolationConfig::default()
+    };
+    let fixture = fixture_with(vec![one("reg-a", "fp-a", "native-a")], limits).await;
+    let instance = attach_shared(&fixture, "reg-a").await;
+    let gate = Gate::new();
+    fixture.adapter.set_list_gate("reg-a", Some(gate.clone()));
+    let apply = fixture
+        .hub
+        .refresh_inventory(&instance.public_id)
+        .await
+        .expect("refresh");
+    assert!(!apply.replaced_membership);
+    assert_eq!(apply.reason, "partial");
+    let sessions = fixture
+        .hub
+        .sessions(&device(PHONE), &instance.public_id)
+        .expect("sessions");
+    assert_eq!(sessions.sessions.len(), 1);
+    assert!(sessions.sessions[0].stale);
+}
+
+#[tokio::test]
+async fn ac25_offline_instance_keeps_stale_rows_and_leaves_other_instance_complete() {
+    let fixture = fixture(vec![
+        one("reg-a", "fp-a", "native-a"),
+        one("reg-b", "fp-b", "native-b"),
+    ])
+    .await;
+    let a = attach_shared(&fixture, "reg-a").await;
+    let b = attach_shared(&fixture, "reg-b").await;
+    fixture.hub.mark_offline(&b.public_id).expect("offline");
+    let sessions_a = fixture
+        .hub
+        .sessions(&device(PHONE), &a.public_id)
+        .expect("a");
+    assert_eq!(sessions_a.sessions.len(), 1);
+    assert!(!sessions_a.sessions[0].stale);
+    let sessions_b = fixture
+        .hub
+        .sessions(&device(PHONE), &b.public_id)
+        .expect("b");
+    assert_eq!(sessions_b.sessions.len(), 1);
+    assert!(sessions_b.sessions[0].stale);
+    assert_eq!(
+        sessions_b.availability,
+        whalerein_hub::Availability::Offline
+    );
+
+    let catalog = fixture.hub.catalog(&device(PHONE)).expect("catalog");
+    let row_a = catalog
+        .instances
+        .iter()
+        .find(|row| row.public_id == a.public_id)
+        .expect("a row");
+    let row_b = catalog
+        .instances
+        .iter()
+        .find(|row| row.public_id == b.public_id)
+        .expect("b row");
+    assert!(row_a.connected);
+    assert!(!row_b.connected);
+    assert_eq!(row_b.availability, whalerein_hub::Availability::Offline);
+}
+
+#[tokio::test]
+async fn ac25_unshare_during_refresh_cannot_be_undone_by_a_late_page() {
+    let fixture = fixture(vec![one("reg-a", "fp-a", "native-a")]).await;
+    let instance = attach(&fixture, "reg-a").await;
+    fixture
+        .hub
+        .set_checked(&instance.public_id, true)
+        .expect("check");
+    let gate = Gate::new();
+    fixture.adapter.set_list_gate("reg-a", Some(gate.clone()));
+
+    let hub = fixture.hub.clone();
+    let public_id = instance.public_id.clone();
+    let refresh = tokio::spawn(async move { hub.refresh_inventory(&public_id).await });
+    gate.wait_entered().await;
+    fixture
+        .hub
+        .set_checked(&instance.public_id, false)
+        .expect("uncheck");
+    fixture
+        .hub
+        .set_checked(&instance.public_id, true)
+        .expect("recheck");
+    gate.release();
+    let apply = tokio::time::timeout(Duration::from_secs(2), refresh)
+        .await
+        .expect("refresh deadline")
+        .expect("join")
+        .expect("refresh");
+    assert!(!apply.replaced_membership);
+    assert!(apply.reason == "stale-generation" || apply.reason == "unshared");
+    assert!(fixture
+        .hub
+        .sessions(&device(PHONE), &instance.public_id)
+        .expect("sessions")
+        .sessions
+        .is_empty());
+}
+
+#[tokio::test]
+async fn ac25_unsharing_removes_the_scope_immediately() {
+    let fixture = fixture(vec![one("reg-a", "fp-a", "native-a")]).await;
+    let instance = attach_shared(&fixture, "reg-a").await;
+    fixture
+        .hub
+        .set_checked(&instance.public_id, false)
+        .expect("uncheck");
+    assert!(matches!(
+        fixture.hub.sessions(&device(PHONE), &instance.public_id),
+        Err(HubError::NotChecked)
+    ));
+    assert!(fixture
+        .hub
+        .catalog(&device(PHONE))
+        .expect("catalog")
+        .instances
+        .is_empty());
+}
+
+#[tokio::test]
+async fn ac25_scoped_result_never_falls_back_to_the_whole_host_cache() {
+    let fixture = fixture(vec![
+        one("reg-a", "fp-a", "native-a"),
+        one("reg-b", "fp-b", "native-b"),
+    ])
+    .await;
+    let a = attach_shared(&fixture, "reg-a").await;
+    let b = attach_shared(&fixture, "reg-b").await;
+    fixture.hub.mark_offline(&b.public_id).expect("offline");
+    assert_eq!(
+        fixture
+            .hub
+            .sessions(&device(PHONE), &a.public_id)
+            .expect("a")
+            .sessions
+            .len(),
+        1
+    );
+    assert!(fixture
+        .hub
+        .sessions(&device(PHONE), &b.public_id)
+        .expect("b")
+        .sessions
+        .iter()
+        .all(|session| session.title != "Session" || session.stale));
+    // The offline instance contributes only its own stale rows, never rows
+    // copied from another instance.
+    let b_rows = fixture
+        .hub
+        .sessions(&device(PHONE), &b.public_id)
+        .expect("b");
+    for row in b_rows.sessions {
+        assert_eq!(row.title, "Session");
+        assert!(row.stale);
+    }
+}

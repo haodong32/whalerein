@@ -1,0 +1,27 @@
+[package]
+name = "whalerein-hub-codex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "WhaleRein Hub connector for the Codex App Server"
+publish = false
+
+[dependencies]
+whalerein-hub = { path = "../../hub" }
+async-trait = "0.1"
+futures-util = "0.3"
+hex = { workspace = true }
+rand = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = "0.28"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = { workspace = true }

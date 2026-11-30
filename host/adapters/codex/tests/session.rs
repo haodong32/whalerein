@@ -1,0 +1,493 @@
+//! AC-14/AC-15 session, history and turn behavior against a fake App Server.
+
+mod support;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use support::*;
+use whalerein_hub::types::{
+    Completeness, ExecutionOutcome, Interests, NativeCommand, NativeSessionId, NativeTurnId,
+    RejectCode, TurnInput,
+};
+use whalerein_hub_codex::AgentAdapter;
+
+fn session(id: &str) -> NativeSessionId {
+    NativeSessionId(id.into())
+}
+
+#[tokio::test]
+async fn two_clients_share_one_server_and_observe_the_same_turn() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = FakeStore::new(directory.path().join("codex-home"));
+    let thread = store.seed_thread("/tmp/project", "existing question").await;
+    let server = FakeServer::start(Arc::clone(&store)).await;
+    let binary = fake_binary(directory.path());
+
+    let adapter = external_adapter(&store, &server.socket, &binary);
+    let first = attach_connection(&adapter, &server.socket).await;
+    let second = attach_connection(&adapter, &server.socket).await;
+    wait_until_clients(&server, 2).await;
+
+    let page = first.list_sessions(None).await.unwrap();
+    assert_eq!(page.completeness, Completeness::Complete);
+    let summary = page
+        .sessions
+        .iter()
+        .find(|summary| summary.native_id == session(&thread))
+        .expect("thread listed");
+    assert!(summary.scope.proved_membership);
+    assert!(summary.verified_target);
+    assert_eq!(summary.title, "existing question");
+
+    let mut watch = second
+        .watch(
+            &session(&thread),
+            Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    // A terminal starts a turn; both clients are connected to the same server.
+    let turn = server.terminal_turn(&thread, "from the terminal").await;
+    server
+        .complete_turn(&thread, &turn, "terminal answer")
+        .await;
+
+    let texts = collect_until(&mut watch, |texts| {
+        texts.iter().any(|text| text == "from the terminal")
+            && texts.iter().any(|text| text == "terminal answer")
+    })
+    .await;
+    assert!(texts.iter().any(|text| text == "from the terminal"));
+    assert!(texts.iter().any(|text| text == "terminal answer"));
+    // Provisional deltas are not published as committed history.
+    assert!(!texts.iter().any(|text| text.contains("streaming")));
+
+    let history = first
+        .read_history(&session(&thread), None, 50)
+        .await
+        .unwrap();
+    assert!(history.complete);
+    assert!(history
+        .messages
+        .iter()
+        .any(|message| message.text == "terminal answer"));
+}
+
+#[tokio::test]
+async fn send_is_accepted_then_committed_and_receipt_names_the_turn() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = FakeStore::new(directory.path().join("codex-home"));
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    let server = FakeServer::start(Arc::clone(&store)).await;
+    let binary = fake_binary(directory.path());
+    let adapter = external_adapter(&store, &server.socket, &binary);
+    let connection = attach_connection(&adapter, &server.socket).await;
+
+    let outcome = connection
+        .execute(NativeCommand::Send {
+            request_id: "req-1".into(),
+            session: session(&thread),
+            input: TurnInput::Text("hello from the hub".into()),
+        })
+        .await
+        .unwrap();
+    let ExecutionOutcome::Confirmed(receipt) = outcome else {
+        panic!("expected acceptance, got {outcome:?}");
+    };
+    assert!(!receipt.native_receipt.is_empty());
+
+    // Wait for the fake's auto-completion, then read committed history.
+    let mut history = None;
+    for _ in 0..100 {
+        let page = connection
+            .read_history(&session(&thread), None, 50)
+            .await
+            .unwrap();
+        if page
+            .messages
+            .iter()
+            .any(|message| message.text.contains("reply"))
+        {
+            history = Some(page);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let history = history.expect("committed assistant reply");
+    assert!(history
+        .messages
+        .iter()
+        .any(|message| message.role == "user" && message.text == "hello from the hub"));
+    assert!(history
+        .messages
+        .iter()
+        .any(|message| message.role == "assistant" && message.text.contains("reply")));
+}
+
+#[tokio::test]
+async fn steer_and_interrupt_require_the_exact_active_turn() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = FakeStore::new(directory.path().join("codex-home"));
+    store
+        .auto_complete
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    let server = FakeServer::start(Arc::clone(&store)).await;
+    let binary = fake_binary(directory.path());
+    let adapter = external_adapter(&store, &server.socket, &binary);
+    let connection = attach_connection(&adapter, &server.socket).await;
+
+    let ExecutionOutcome::Confirmed(receipt) = connection
+        .execute(NativeCommand::Send {
+            request_id: "req-1".into(),
+            session: session(&thread),
+            input: TurnInput::Text("keep this turn open".into()),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("send should be accepted");
+    };
+    let turn = receipt.native_receipt;
+
+    let wrong = connection
+        .execute(NativeCommand::Send {
+            request_id: "req-2".into(),
+            session: session(&thread),
+            input: TurnInput::Steer {
+                turn: NativeTurnId("turn-does-not-exist".into()),
+                text: "wrong".into(),
+            },
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        wrong,
+        ExecutionOutcome::Rejected {
+            code: RejectCode::StaleTarget,
+            ..
+        }
+    ));
+
+    let correct = connection
+        .execute(NativeCommand::Send {
+            request_id: "req-3".into(),
+            session: session(&thread),
+            input: TurnInput::Steer {
+                turn: NativeTurnId(turn.clone()),
+                text: "steer this turn".into(),
+            },
+        })
+        .await
+        .unwrap();
+    assert!(matches!(correct, ExecutionOutcome::Confirmed(_)));
+
+    let stale_interrupt = connection
+        .execute(NativeCommand::Interrupt {
+            session: session(&thread),
+            turn: Some(NativeTurnId("turn-does-not-exist".into())),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        stale_interrupt,
+        ExecutionOutcome::Rejected {
+            code: RejectCode::StaleTarget,
+            ..
+        }
+    ));
+
+    let interrupted = connection
+        .execute(NativeCommand::Interrupt {
+            session: session(&thread),
+            turn: Some(NativeTurnId(turn)),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(interrupted, ExecutionOutcome::Confirmed(_)));
+
+    let state = connection.read_state(&session(&thread)).await.unwrap();
+    assert_eq!(state.phase, "idle");
+}
+
+#[tokio::test]
+async fn send_without_a_turn_id_cannot_interrupt_and_does_not_dispatch() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = FakeStore::new(directory.path().join("codex-home"));
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    let server = FakeServer::start(Arc::clone(&store)).await;
+    let binary = fake_binary(directory.path());
+    let adapter = external_adapter(&store, &server.socket, &binary);
+    let connection = attach_connection(&adapter, &server.socket).await;
+
+    let outcome = connection
+        .execute(NativeCommand::Interrupt {
+            session: session(&thread),
+            turn: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        ExecutionOutcome::Rejected {
+            code: RejectCode::InvalidRequest,
+            ..
+        }
+    ));
+    assert!(!store
+        .log_entries()
+        .await
+        .iter()
+        .any(|entry| entry == "turn/interrupt"));
+}
+
+#[tokio::test]
+async fn unknown_thread_is_rejected_without_creating_state() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = FakeStore::new(directory.path().join("codex-home"));
+    let server = FakeServer::start(Arc::clone(&store)).await;
+    let binary = fake_binary(directory.path());
+    let adapter = external_adapter(&store, &server.socket, &binary);
+    let connection = attach_connection(&adapter, &server.socket).await;
+
+    let outcome = connection
+        .execute(NativeCommand::Send {
+            request_id: "req".into(),
+            session: session("thr-missing"),
+            input: TurnInput::Text("hello".into()),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        ExecutionOutcome::Rejected {
+            code: RejectCode::NotFound,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn transport_loss_after_send_is_unknown_and_never_resent() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = FakeStore::new(directory.path().join("codex-home"));
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    let server = FakeServer::start(Arc::clone(&store)).await;
+    let binary = fake_binary(directory.path());
+    let adapter = external_adapter(&store, &server.socket, &binary);
+    let connection = attach_connection(&adapter, &server.socket).await;
+
+    server.disconnect_all().await;
+    // Let the reader observe the closed socket.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let outcome = connection
+        .execute(NativeCommand::Send {
+            request_id: "req-unknown".into(),
+            session: session(&thread),
+            input: TurnInput::Text("must not be resent".into()),
+        })
+        .await
+        .unwrap();
+    assert!(outcome.is_unknown());
+    let turn_starts = store
+        .log_entries()
+        .await
+        .iter()
+        .filter(|entry| *entry == "turn/start")
+        .count();
+    assert_eq!(turn_starts, 0, "a lost send must not be replayed");
+}
+
+#[tokio::test]
+async fn inventory_is_paginated_at_a_fixed_cut() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = FakeStore::new(directory.path().join("codex-home"));
+    for index in 0..30 {
+        store
+            .seed_thread("/tmp/project", &format!("thread {index}"))
+            .await;
+    }
+    let server = FakeServer::start(Arc::clone(&store)).await;
+    let binary = fake_binary(directory.path());
+    let adapter = external_adapter(&store, &server.socket, &binary);
+    let connection = attach_connection(&adapter, &server.socket).await;
+
+    let first = connection.list_sessions(None).await.unwrap();
+    assert_eq!(first.sessions.len(), 25);
+    assert_eq!(first.completeness, Completeness::Partial);
+    let cursor = first.next_cursor.clone().expect("next cursor");
+
+    let second = connection.list_sessions(Some(cursor)).await.unwrap();
+    assert_eq!(second.sessions.len(), 5);
+    assert_eq!(second.completeness, Completeness::Complete);
+    assert!(second.next_cursor.is_none());
+}
+
+#[tokio::test]
+async fn history_pages_use_the_native_cursor_and_report_completeness() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = FakeStore::new(directory.path().join("codex-home"));
+    let thread = store.seed_turns("/tmp/project", 3).await;
+    let server = FakeServer::start(Arc::clone(&store)).await;
+    let binary = fake_binary(directory.path());
+    let adapter = external_adapter(&store, &server.socket, &binary);
+    let connection = attach_connection(&adapter, &server.socket).await;
+
+    let first = connection
+        .read_history(&session(&thread), None, 2)
+        .await
+        .unwrap();
+    assert!(!first.complete);
+    assert_eq!(first.messages.len(), 4, "two turns of user/assistant text");
+    let cursor = first.next_cursor.expect("next history cursor");
+    let second = connection
+        .read_history(&session(&thread), Some(cursor), 2)
+        .await
+        .unwrap();
+    assert!(second.complete);
+    assert!(second.next_cursor.is_none());
+    assert_eq!(second.messages.len(), 2);
+}
+
+#[tokio::test]
+async fn deferred_thread_has_empty_complete_history_and_idle_state() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = FakeStore::new(directory.path().join("codex-home"));
+    let thread = store.seed_empty_thread("/tmp/project").await;
+    let server = FakeServer::start(Arc::clone(&store)).await;
+    let binary = fake_binary(directory.path());
+    let adapter = external_adapter(&store, &server.socket, &binary);
+    let connection = attach_connection(&adapter, &server.socket).await;
+
+    let history = connection
+        .read_history(&session(&thread), None, 50)
+        .await
+        .unwrap();
+    assert!(history.complete);
+    assert!(history.messages.is_empty());
+    let state = connection.read_state(&session(&thread)).await.unwrap();
+    assert_eq!(state.phase, "idle");
+    assert!(state.selected_model.is_none());
+}
+
+#[tokio::test]
+async fn reconnect_rejoins_the_same_store_with_a_new_incarnation() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = FakeStore::new(directory.path().join("codex-home"));
+    let thread = store.seed_thread("/tmp/project", "persisted").await;
+    let server = FakeServer::start(Arc::clone(&store)).await;
+    let binary = fake_binary(directory.path());
+    let adapter = external_adapter(&store, &server.socket, &binary);
+
+    let first = attach_external(&adapter, &server.socket).await;
+    let first_identity = first.identity.clone();
+    let history = first
+        .connection
+        .read_history(&session(&thread), None, 50)
+        .await
+        .unwrap();
+    assert!(history.complete);
+
+    // Server restart on the same path and store.
+    let socket = server.socket.clone();
+    server.shutdown().await;
+    let restarted = FakeServer::start_at(Arc::clone(&store), socket).await;
+    let second = attach_external(&adapter, &restarted.socket).await;
+
+    assert_eq!(second.identity.registration, first_identity.registration);
+    assert_ne!(second.identity.incarnation, first_identity.incarnation);
+    let history = second
+        .connection
+        .read_history(&session(&thread), None, 50)
+        .await
+        .unwrap();
+    assert!(history
+        .messages
+        .iter()
+        .any(|message| message.text == "persisted"));
+
+    // A new turn can continue the persisted thread after restart.
+    let outcome = second
+        .connection
+        .execute(NativeCommand::Send {
+            request_id: "after-restart".into(),
+            session: session(&thread),
+            input: TurnInput::Text("continue".into()),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(outcome, ExecutionOutcome::Confirmed(_)));
+}
+
+#[tokio::test]
+async fn shared_store_reports_only_path_derived_membership_evidence() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = FakeStore::new(directory.path().join("codex-home"));
+    let local = store.seed_thread("/tmp/project", "local").await;
+    let foreign = store.seed_foreign_thread("/tmp/other", "foreign").await;
+    let server = FakeServer::start(Arc::clone(&store)).await;
+    let binary = fake_binary(directory.path());
+    let adapter = external_adapter(&store, &server.socket, &binary);
+    let connection = attach_connection(&adapter, &server.socket).await;
+
+    let page = connection.list_sessions(None).await.unwrap();
+    let local_summary = page
+        .sessions
+        .iter()
+        .find(|summary| summary.native_id == session(&local))
+        .unwrap();
+    let foreign_summary = page
+        .sessions
+        .iter()
+        .find(|summary| summary.native_id == session(&foreign))
+        .unwrap();
+
+    assert!(local_summary.scope.proved_membership);
+    assert!(local_summary.verified_target);
+    assert!(local_summary
+        .scope
+        .evidence
+        .contains("inside the configured Codex home"));
+
+    assert!(!foreign_summary.scope.proved_membership);
+    assert!(!foreign_summary.verified_target);
+    assert!(foreign_summary
+        .scope
+        .evidence
+        .contains("outside the configured Codex home"));
+}
+
+#[tokio::test]
+async fn identity_mismatch_is_refused_not_adopted() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = FakeStore::new(directory.path().join("codex-home"));
+    let server = FakeServer::start(Arc::clone(&store)).await;
+    let binary = fake_binary(directory.path());
+    // Configure the endpoint for a different store than the server reports.
+    let adapter = external_adapter_with_home(
+        &store,
+        &server.socket,
+        &binary,
+        directory.path().join("other-home"),
+    );
+    let descriptor = format!("unix:{}", server.socket.display());
+    let candidate = adapter
+        .discover()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|candidate| candidate.endpoint.descriptor == descriptor)
+        .unwrap();
+    let error = match adapter.attach(&candidate).await {
+        Ok(_) => panic!("a mismatched data root must not attach"),
+        Err(error) => error,
+    };
+    assert!(format!("{error}").contains("Codex home"), "{error}");
+}

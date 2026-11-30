@@ -1,0 +1,725 @@
+//! Native approval and interactive-question guards.
+//!
+//! Each public-facing request keeps an adapter-private native guard. Resolution
+//! re-checks the exact request, session, turn, version and expiry before writing
+//! the native response. Duplicate native JSON-RPC ids in different sessions
+//! produce different native references, so one request can never settle another.
+
+use std::collections::{HashMap, HashSet};
+
+use serde_json::{json, Value};
+use tokio::sync::Mutex;
+
+use crate::identity::sha256_hex;
+use crate::protocol::JsonId;
+use crate::types::{
+    ApprovalRequest, Decision, ExecutionOutcome, NativeSessionId, QuestionAnswer, QuestionRequest,
+    RejectCode,
+};
+
+const APPROVAL_GUARD_DOMAIN: &str = "whalerein/codex/approval-guard/v1";
+const QUESTION_GUARD_DOMAIN: &str = "whalerein/codex/question-guard/v1";
+
+pub(crate) fn newcomer_approval_id(
+    method: &str,
+    session: &str,
+    turn: &str,
+    item: &str,
+    json_id: &JsonId,
+    extra: Option<&str>,
+) -> String {
+    let mut id = format!("codex:{method}:{session}:{turn}:{item}:{json_id}");
+    if let Some(extra) = extra {
+        id.push(':');
+        id.push_str(extra);
+    }
+    id
+}
+
+pub(crate) fn newcomer_question_id(
+    session: &str,
+    turn: &str,
+    item: &str,
+    json_id: &JsonId,
+    question: &str,
+) -> String {
+    format!("codex:question:{session}:{turn}:{item}:{json_id}:{question}")
+}
+
+/// Deterministic private guard. The Host never forwards this value.
+pub(crate) fn approval_guard(request: &ApprovalRequest) -> String {
+    sha256_hex(&[
+        APPROVAL_GUARD_DOMAIN,
+        &request.native_id,
+        request.session.0.as_str(),
+        request
+            .turn
+            .as_ref()
+            .map(|turn| turn.0.as_str())
+            .unwrap_or(""),
+        request.call_id.as_str(),
+        &request.version.to_string(),
+        &request.expires_at_unix_ms.to_string(),
+    ])
+}
+
+pub(crate) fn question_guard(request: &QuestionRequest) -> String {
+    sha256_hex(&[
+        QUESTION_GUARD_DOMAIN,
+        &request.native_id,
+        request.session.0.as_str(),
+        request
+            .turn
+            .as_ref()
+            .map(|turn| turn.0.as_str())
+            .unwrap_or(""),
+        &request.version.to_string(),
+        &request.expires_at_unix_ms.to_string(),
+        &request.prompt,
+    ])
+}
+
+struct PendingApproval {
+    request: ApprovalRequest,
+    json_id: JsonId,
+}
+
+#[derive(Default)]
+struct ApprovalState {
+    pending: HashMap<String, PendingApproval>,
+    settling: HashSet<String>,
+    resolved: HashSet<String>,
+    retired: HashSet<String>,
+    uncertain: HashSet<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct ApprovalRegistry {
+    state: Mutex<ApprovalState>,
+}
+
+#[derive(Debug)]
+pub(crate) enum ResolveAction {
+    /// The caller must write this native response. `finish` records the result.
+    Write {
+        json_id: JsonId,
+        result: Value,
+        receipt: String,
+    },
+}
+
+impl ApprovalRegistry {
+    pub(crate) async fn insert(&self, request: ApprovalRequest, json_id: JsonId) {
+        let mut state = self.state.lock().await;
+        let id = request.native_id.clone();
+        if let Some(previous) = state.pending.remove(&id) {
+            let _ = previous;
+            state.retired.insert(id.clone());
+        }
+        state.settling.remove(&id);
+        state.resolved.remove(&id);
+        state.uncertain.remove(&id);
+        state
+            .pending
+            .insert(id, PendingApproval { request, json_id });
+    }
+
+    pub(crate) async fn snapshot(&self, session: Option<&NativeSessionId>) -> Vec<ApprovalRequest> {
+        let state = self.state.lock().await;
+        let mut requests: Vec<ApprovalRequest> = state
+            .pending
+            .values()
+            .filter(|entry| match session {
+                Some(session) => &entry.request.session == session,
+                None => true,
+            })
+            .map(|entry| entry.request.clone())
+            .collect();
+        requests.sort_by(|left, right| left.native_id.cmp(&right.native_id));
+        requests
+    }
+
+    /// Mark a request resolved through native evidence
+    /// (`serverRequest/resolved`). Any pending copy becomes unusable.
+    /// Returns true when at least one pending approval matched the native
+    /// resolution notification.
+    pub(crate) async fn native_resolved(&self, json_id: &JsonId, thread: Option<&str>) -> bool {
+        let mut state = self.state.lock().await;
+        let matches: Vec<String> = state
+            .pending
+            .iter()
+            .filter(|(_, entry)| {
+                &entry.json_id == json_id
+                    && thread
+                        .map(|thread| entry.request.session.0 == thread)
+                        .unwrap_or(true)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let found = !matches.is_empty();
+        for id in matches {
+            state.pending.remove(&id);
+            state.settling.remove(&id);
+            state.resolved.insert(id);
+        }
+        found
+    }
+
+    pub(crate) async fn resolve(
+        &self,
+        request: &ApprovalRequest,
+        decision: Decision,
+        now_unix_ms: i64,
+    ) -> Result<ResolveAction, ExecutionOutcome> {
+        let mut state = self.state.lock().await;
+        let id = &request.native_id;
+
+        if state.retired.contains(id) {
+            return Err(ExecutionOutcome::Rejected {
+                code: RejectCode::StaleTarget,
+                detail: "native approval was retired by a recycled request id".into(),
+            });
+        }
+        if state.settling.contains(id) {
+            return Err(ExecutionOutcome::Rejected {
+                code: RejectCode::Conflict,
+                detail: "another resolution is in flight for this approval".into(),
+            });
+        }
+        if state.uncertain.contains(id) {
+            return Err(ExecutionOutcome::Unknown {
+                detail: "the earlier response was lost; the outcome is not proved".into(),
+            });
+        }
+        if state.resolved.contains(id) {
+            return Err(ExecutionOutcome::Rejected {
+                code: RejectCode::Conflict,
+                detail: "the approval was already resolved".into(),
+            });
+        }
+        let Some(entry) = state.pending.get(id) else {
+            return Err(ExecutionOutcome::Rejected {
+                code: RejectCode::StaleTarget,
+                detail: "unknown approval reference".into(),
+            });
+        };
+        if entry.request.native_guard != request.native_guard
+            || entry.request.native_guard != approval_guard(&entry.request)
+            || entry.request.session != request.session
+            || entry.request.turn != request.turn
+            || entry.request.call_id != request.call_id
+        {
+            return Err(ExecutionOutcome::Rejected {
+                code: RejectCode::InvalidRequest,
+                detail: "native guard does not match the stored request".into(),
+            });
+        }
+        if entry.request.version != request.version {
+            return Err(ExecutionOutcome::Rejected {
+                code: RejectCode::StaleTarget,
+                detail: "stale approval version".into(),
+            });
+        }
+        if now_unix_ms >= entry.request.expires_at_unix_ms {
+            state.pending.remove(id);
+            state.retired.insert(id.clone());
+            return Err(ExecutionOutcome::Rejected {
+                code: RejectCode::Expired,
+                detail: "approval expired before resolution".into(),
+            });
+        }
+        let json_id = entry.json_id.clone();
+        let decision_wire = match decision {
+            Decision::Approve => "accept",
+            Decision::Reject => "decline",
+        };
+        state.pending.remove(id);
+        state.settling.insert(id.clone());
+        Ok(ResolveAction::Write {
+            json_id,
+            result: json!({ "decision": decision_wire }),
+            receipt: format!("approval:{id}"),
+        })
+    }
+
+    pub(crate) async fn finish(&self, native_id: &str, written: bool) {
+        let mut state = self.state.lock().await;
+        state.settling.remove(native_id);
+        if written {
+            state.resolved.insert(native_id.to_string());
+        } else {
+            state.uncertain.insert(native_id.to_string());
+        }
+    }
+
+    /// Drop everything when the transport dies: nothing may be replayed onto a
+    /// replacement connection.
+    pub(crate) async fn retire_all(&self) {
+        let mut state = self.state.lock().await;
+        let ids: Vec<String> = state.pending.keys().cloned().collect();
+        for id in ids {
+            state.pending.remove(&id);
+            state.retired.insert(id);
+        }
+        state.settling.clear();
+    }
+}
+
+struct PendingQuestion {
+    request: QuestionRequest,
+    json_id: JsonId,
+    option_ids: Vec<String>,
+    question_key: String,
+}
+
+#[derive(Default)]
+struct QuestionState {
+    pending: HashMap<String, PendingQuestion>,
+    settling: HashSet<String>,
+    resolved: HashSet<String>,
+    retired: HashSet<String>,
+    uncertain: HashSet<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct QuestionRegistry {
+    state: Mutex<QuestionState>,
+}
+
+impl QuestionRegistry {
+    pub(crate) async fn insert(
+        &self,
+        request: QuestionRequest,
+        json_id: JsonId,
+        option_ids: Vec<String>,
+        question_key: String,
+    ) {
+        let mut state = self.state.lock().await;
+        let id = request.native_id.clone();
+        if state.pending.remove(&id).is_some() {
+            state.retired.insert(id.clone());
+        }
+        state.settling.remove(&id);
+        state.resolved.remove(&id);
+        state.uncertain.remove(&id);
+        state.pending.insert(
+            id,
+            PendingQuestion {
+                request,
+                json_id,
+                option_ids,
+                question_key,
+            },
+        );
+    }
+
+    pub(crate) async fn snapshot(&self, session: Option<&NativeSessionId>) -> Vec<QuestionRequest> {
+        let state = self.state.lock().await;
+        let mut requests: Vec<QuestionRequest> = state
+            .pending
+            .values()
+            .filter(|entry| match session {
+                Some(session) => &entry.request.session == session,
+                None => true,
+            })
+            .map(|entry| entry.request.clone())
+            .collect();
+        requests.sort_by(|left, right| left.native_id.cmp(&right.native_id));
+        requests
+    }
+
+    /// Returns true when at least one pending approval matched the native
+    /// resolution notification.
+    pub(crate) async fn native_resolved(&self, json_id: &JsonId, thread: Option<&str>) -> bool {
+        let mut state = self.state.lock().await;
+        let matches: Vec<String> = state
+            .pending
+            .iter()
+            .filter(|(_, entry)| {
+                &entry.json_id == json_id
+                    && thread
+                        .map(|thread| entry.request.session.0 == thread)
+                        .unwrap_or(true)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let found = !matches.is_empty();
+        for id in matches {
+            state.pending.remove(&id);
+            state.settling.remove(&id);
+            state.resolved.insert(id);
+        }
+        found
+    }
+
+    pub(crate) async fn answer(
+        &self,
+        request: &QuestionRequest,
+        answer: &QuestionAnswer,
+        now_unix_ms: i64,
+    ) -> Result<ResolveAction, ExecutionOutcome> {
+        let mut state = self.state.lock().await;
+        let id = &request.native_id;
+        if state.retired.contains(id) {
+            return Err(ExecutionOutcome::Rejected {
+                code: RejectCode::StaleTarget,
+                detail: "native question was retired by a recycled request id".into(),
+            });
+        }
+        if state.settling.contains(id) {
+            return Err(ExecutionOutcome::Rejected {
+                code: RejectCode::Conflict,
+                detail: "another answer is in flight for this question".into(),
+            });
+        }
+        if state.uncertain.contains(id) {
+            return Err(ExecutionOutcome::Unknown {
+                detail: "the earlier answer acknowledgement was lost".into(),
+            });
+        }
+        if state.resolved.contains(id) {
+            return Err(ExecutionOutcome::Rejected {
+                code: RejectCode::Conflict,
+                detail: "the question was already answered".into(),
+            });
+        }
+        let Some(entry) = state.pending.get(id) else {
+            return Err(ExecutionOutcome::Rejected {
+                code: RejectCode::StaleTarget,
+                detail: "unknown question reference".into(),
+            });
+        };
+        if entry.request.native_guard != request.native_guard
+            || entry.request.native_guard != question_guard(&entry.request)
+            || entry.request.session != request.session
+            || entry.request.turn != request.turn
+        {
+            return Err(ExecutionOutcome::Rejected {
+                code: RejectCode::InvalidRequest,
+                detail: "native guard does not match the stored question".into(),
+            });
+        }
+        if entry.request.version != request.version {
+            return Err(ExecutionOutcome::Rejected {
+                code: RejectCode::StaleTarget,
+                detail: "stale question version".into(),
+            });
+        }
+        if now_unix_ms >= entry.request.expires_at_unix_ms {
+            state.pending.remove(id);
+            state.retired.insert(id.clone());
+            return Err(ExecutionOutcome::Rejected {
+                code: RejectCode::Expired,
+                detail: "question expired before answer".into(),
+            });
+        }
+        let option_ids = entry.option_ids.clone();
+        if let Err(detail) = validate_answer(answer, &option_ids, entry.request.allows_free_text) {
+            return Err(ExecutionOutcome::Rejected {
+                code: RejectCode::InvalidRequest,
+                detail,
+            });
+        }
+        let mut values = answer.selected.clone();
+        if let Some(text) = &answer.free_text {
+            values.push(text.clone());
+        }
+        let json_id = entry.json_id.clone();
+        let question_key = entry.question_key.clone();
+        state.pending.remove(id);
+        state.settling.insert(id.clone());
+        Ok(ResolveAction::Write {
+            json_id,
+            result: json!({
+                "answers": {
+                    question_key: { "answers": values }
+                }
+            }),
+            receipt: format!("question:{id}"),
+        })
+    }
+
+    pub(crate) async fn finish(&self, native_id: &str, written: bool) {
+        let mut state = self.state.lock().await;
+        state.settling.remove(native_id);
+        if written {
+            state.resolved.insert(native_id.to_string());
+        } else {
+            state.uncertain.insert(native_id.to_string());
+        }
+    }
+
+    pub(crate) async fn retire_all(&self) {
+        let mut state = self.state.lock().await;
+        let ids: Vec<String> = state.pending.keys().cloned().collect();
+        for id in ids {
+            state.pending.remove(&id);
+            state.retired.insert(id);
+        }
+        state.settling.clear();
+    }
+}
+
+pub(crate) fn validate_answer(
+    answer: &QuestionAnswer,
+    option_ids: &[String],
+    allows_free_text: bool,
+) -> Result<(), String> {
+    if answer.selected.is_empty() && answer.free_text.is_none() {
+        return Err("an answer must select an option or provide free text".into());
+    }
+    if answer.free_text.is_some() && !allows_free_text {
+        return Err("this question does not accept free text".into());
+    }
+    for selected in &answer.selected {
+        if !option_ids.iter().any(|option| option == selected) {
+            return Err(format!("unknown question option {selected}"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn rejected(code: RejectCode, detail: impl Into<String>) -> ExecutionOutcome {
+    ExecutionOutcome::Rejected {
+        code,
+        detail: detail.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::JsonId;
+    use crate::types::NativeTurnId;
+
+    fn approval(native_id: &str, version: i64) -> ApprovalRequest {
+        let mut request = ApprovalRequest {
+            native_id: native_id.into(),
+            session: NativeSessionId("s1".into()),
+            turn: Some(NativeTurnId("t1".into())),
+            tool_name: "commandExecution".into(),
+            call_id: "item-1".into(),
+            reason: "run".into(),
+            version,
+            expires_at_unix_ms: 1_000,
+            native_guard: String::new(),
+        };
+        request.native_guard = approval_guard(&request);
+        request
+    }
+
+    #[tokio::test]
+    async fn resolve_writes_once_and_rejects_duplicate_settlement() {
+        let registry = ApprovalRegistry::default();
+        let request = approval("a", 1);
+        registry.insert(request.clone(), JsonId::Number(1)).await;
+        let action = registry
+            .resolve(&request, Decision::Approve, 10)
+            .await
+            .unwrap();
+        match action {
+            ResolveAction::Write { result, .. } => {
+                assert_eq!(result["decision"], "accept");
+            }
+        }
+        registry.finish("a", true).await;
+        let duplicate = registry
+            .resolve(&request, Decision::Reject, 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            duplicate,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::Conflict,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn expired_request_is_rejected_without_writing() {
+        let registry = ApprovalRegistry::default();
+        let request = approval("a", 1);
+        registry.insert(request.clone(), JsonId::Number(1)).await;
+        let expired = registry
+            .resolve(&request, Decision::Approve, 2_000)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            expired,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::Expired,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn tampered_guard_is_rejected() {
+        let registry = ApprovalRegistry::default();
+        let request = approval("a", 1);
+        registry.insert(request.clone(), JsonId::Number(1)).await;
+        let mut tampered = request.clone();
+        tampered.native_guard = "different".into();
+        let result = registry
+            .resolve(&tampered, Decision::Approve, 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            result,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::InvalidRequest,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn stale_version_is_rejected() {
+        let registry = ApprovalRegistry::default();
+        let request = approval("a", 1);
+        registry.insert(request.clone(), JsonId::Number(1)).await;
+        let mut stale = request.clone();
+        stale.version = 0;
+        let result = registry
+            .resolve(&stale, Decision::Approve, 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            result,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::StaleTarget,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn native_resolution_makes_the_request_unusable() {
+        let registry = ApprovalRegistry::default();
+        let request = approval("a", 1);
+        registry.insert(request.clone(), JsonId::Number(1)).await;
+        registry.native_resolved(&JsonId::Number(1), None).await;
+        let result = registry
+            .resolve(&request, Decision::Approve, 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            result,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::Conflict,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn lost_write_leaves_the_outcome_uncertain() {
+        let registry = ApprovalRegistry::default();
+        let request = approval("a", 1);
+        registry.insert(request.clone(), JsonId::Number(1)).await;
+        let _ = registry
+            .resolve(&request, Decision::Approve, 10)
+            .await
+            .unwrap();
+        registry.finish("a", false).await;
+        let retry = registry
+            .resolve(&request, Decision::Approve, 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(retry, ExecutionOutcome::Unknown { .. }));
+    }
+
+    fn question(native_id: &str) -> QuestionRequest {
+        let mut request = QuestionRequest {
+            native_id: native_id.into(),
+            session: NativeSessionId("s1".into()),
+            turn: Some(NativeTurnId("t1".into())),
+            prompt: "pick".into(),
+            options: vec![crate::types::QuestionOption {
+                id: "yes".into(),
+                label: "Yes".into(),
+            }],
+            allows_free_text: true,
+            answers: Some(1),
+            version: 1,
+            expires_at_unix_ms: 1_000,
+            native_guard: String::new(),
+        };
+        request.native_guard = question_guard(&request);
+        request
+    }
+
+    #[test]
+    fn answer_validation_rejects_unknown_option() {
+        let answer = QuestionAnswer {
+            selected: vec!["nope".into()],
+            free_text: None,
+        };
+        assert!(validate_answer(&answer, &["yes".to_string()], true).is_err());
+        let valid = QuestionAnswer {
+            selected: vec!["yes".into()],
+            free_text: None,
+        };
+        assert!(validate_answer(&valid, &["yes".to_string()], true).is_ok());
+    }
+
+    #[test]
+    fn free_text_is_only_allowed_when_declared() {
+        let answer = QuestionAnswer {
+            selected: vec![],
+            free_text: Some("custom".into()),
+        };
+        assert!(validate_answer(&answer, &["yes".to_string()], false).is_err());
+        assert!(validate_answer(&answer, &["yes".to_string()], true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn question_answer_is_written_exactly_once() {
+        let registry = QuestionRegistry::default();
+        let request = question("codex:question:s1:t1:item-1:7:q1");
+        registry
+            .insert(
+                request.clone(),
+                JsonId::Number(7),
+                vec!["yes".into()],
+                "q1".into(),
+            )
+            .await;
+        let action = registry
+            .answer(
+                &request,
+                &QuestionAnswer {
+                    selected: vec!["yes".into()],
+                    free_text: None,
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        match action {
+            ResolveAction::Write { result, .. } => {
+                assert_eq!(result["answers"]["q1"]["answers"][0], "yes");
+            }
+        }
+        registry.finish(&request.native_id, true).await;
+        let second = registry
+            .answer(
+                &request,
+                &QuestionAnswer {
+                    selected: vec!["yes".into()],
+                    free_text: None,
+                },
+                10,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            second,
+            ExecutionOutcome::Rejected {
+                code: RejectCode::Conflict,
+                ..
+            }
+        ));
+    }
+}

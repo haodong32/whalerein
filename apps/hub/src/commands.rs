@@ -1,0 +1,296 @@
+//! Typed command interface between the tray WebViews and the Host service.
+
+use serde::Serialize;
+use tauri::State;
+use whalerein_hub::{Availability, InstallState, Rights};
+
+use crate::state::AppState;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubStatus {
+    pub mode: Option<String>,
+    pub authority_label: Option<String>,
+    pub enrolled: bool,
+    pub protocol_version: u32,
+    pub version: String,
+    pub available: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceRow {
+    pub registration: String,
+    pub product: String,
+    pub label: String,
+    pub install: String,
+    pub live: bool,
+    pub checked: bool,
+    pub availability: String,
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingView {
+    pub invitation: String,
+    pub fingerprint: String,
+    pub expires_at_unix_ms: Option<i64>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingStatus {
+    pub state: String,
+    pub detail: Option<String>,
+}
+
+fn availability(value: Availability) -> &'static str {
+    match value {
+        Availability::Online => "online",
+        Availability::Offline => "offline",
+        Availability::Stale => "stale",
+    }
+}
+
+fn install_state(value: &InstallState) -> &'static str {
+    match value {
+        InstallState::Installed => "installed",
+        InstallState::InstalledWithoutPlugin => "installedWithoutPlugin",
+        InstallState::NotInstalled => "notInstalled",
+        InstallState::Unsupported => "unsupported",
+    }
+}
+
+fn mode_label(mode: whalerein_hub::ServiceMode) -> &'static str {
+    match mode {
+        whalerein_hub::ServiceMode::Cloud => "cloud",
+        whalerein_hub::ServiceMode::Standalone => "standalone",
+    }
+}
+
+#[tauri::command]
+pub fn hub_status(state: State<'_, AppState>) -> HubStatus {
+    let status = state.service_status();
+    HubStatus {
+        mode: status.mode.map(mode_label).map(str::to_string),
+        authority_label: status.authority.clone(),
+        enrolled: status.enrolled,
+        protocol_version: status.protocol_version,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        available: state.hub().is_ok(),
+        error: state.startup_error(),
+    }
+}
+
+#[tauri::command]
+pub async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceRow>, String> {
+    let hub = state.hub()?;
+    let discovered = hub.discover().await.map_err(|error| error.to_string())?;
+
+    // Attaching verifies a live candidate and registers its durable identity.
+    // Discovery alone never creates a grant or starts an agent process.
+    for source in &discovered {
+        if source.candidate.live {
+            let _ = hub.attach(source).await;
+        }
+    }
+
+    let catalog = hub.owner_catalog().map_err(|error| error.to_string())?;
+    let mut rows: Vec<SourceRow> = Vec::new();
+    for instance in &catalog {
+        let install = discovered
+            .iter()
+            .find(|source| {
+                source.product_key == instance.product_key
+                    && source.candidate.label == instance.label
+            })
+            .map(|source| install_state(&source.candidate.install))
+            .unwrap_or("installed");
+        rows.push(SourceRow {
+            registration: instance.public_id.clone(),
+            product: instance.product_key.clone(),
+            label: instance.label.clone(),
+            install: install.to_string(),
+            live: instance.connected,
+            checked: instance.checked,
+            availability: availability(instance.availability).to_string(),
+            capabilities: instance.capabilities.clone(),
+        });
+    }
+
+    // Installed sources that are not registered yet stay visible so the owner
+    // can attach them explicitly. They are never silently checked.
+    for source in &discovered {
+        let already = rows
+            .iter()
+            .any(|row| row.product == source.product_key && row.label == source.candidate.label);
+        if !already {
+            rows.push(SourceRow {
+                registration: source.candidate.registration_key.clone(),
+                product: source.product_key.clone(),
+                label: source.candidate.label.clone(),
+                install: install_state(&source.candidate.install).to_string(),
+                live: source.candidate.live,
+                checked: false,
+                availability: if source.candidate.live {
+                    "online".to_string()
+                } else {
+                    "offline".to_string()
+                },
+                capabilities: Vec::new(),
+            });
+        }
+    }
+
+    {
+        let mut cache = state
+            .discovery
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *cache = discovered
+            .into_iter()
+            .map(|source| crate::state::Discovered { source })
+            .collect();
+    }
+
+    rows.sort_by(|left, right| {
+        left.product
+            .cmp(&right.product)
+            .then_with(|| left.label.cmp(&right.label))
+    });
+    Ok(rows)
+}
+
+#[tauri::command]
+pub async fn refresh_sources(state: State<'_, AppState>) -> Result<Vec<SourceRow>, String> {
+    list_sources(state).await
+}
+
+#[tauri::command]
+pub fn set_checked(
+    state: State<'_, AppState>,
+    registration: String,
+    checked: bool,
+) -> Result<(), String> {
+    let hub = state.hub()?;
+    hub.set_checked(&registration, checked)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub async fn attach_source(state: State<'_, AppState>, registration: String) -> Result<(), String> {
+    let hub = state.hub()?;
+    let candidate = {
+        let cache = state
+            .discovery
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache
+            .iter()
+            .find(|entry| entry.source.candidate.registration_key == registration)
+            .map(|entry| entry.source.clone())
+    };
+    let Some(source) = candidate else {
+        // Already registered under a public id.
+        return Ok(());
+    };
+    hub.attach(&source)
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub fn begin_standalone_pairing(state: State<'_, AppState>) -> Result<PairingView, String> {
+    let hub = state.hub()?;
+    let status = hub.service_status();
+    if status.mode != Some(whalerein_hub::ServiceMode::Standalone) {
+        return Err("Standalone pairing requires Standalone mode".to_string());
+    }
+    let invitation = hub
+        .create_pairing_invitation(Rights::FULL, std::time::Duration::from_secs(600))
+        .map_err(|error| error.to_string())?;
+    let value = format!(
+        "whalerein://pair?invitation={}&secret={}",
+        invitation.invitation_id,
+        invitation.secret()
+    );
+    let fingerprint = status
+        .authority
+        .clone()
+        .unwrap_or_else(|| "WhaleRein Hub".to_string());
+    let view = PairingView {
+        invitation: value,
+        fingerprint,
+        expires_at_unix_ms: Some(invitation.expires_at_unix_ms),
+    };
+    {
+        let mut pending = state
+            .pairing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *pending = Some(crate::state::PendingPairing { invitation });
+    }
+    Ok(view)
+}
+
+#[tauri::command]
+pub fn cancel_standalone_pairing(state: State<'_, AppState>) -> Result<(), String> {
+    let mut pending = state
+        .pairing
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *pending = None;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn pairing_status(state: State<'_, AppState>) -> PairingStatus {
+    let pending = state
+        .pairing
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match pending.as_ref() {
+        None => PairingStatus {
+            state: "idle".to_string(),
+            detail: None,
+        },
+        Some(pending) => {
+            if pending.invitation.expires_at_unix_ms <= whalerein_hub::util::now_unix_ms() {
+                PairingStatus {
+                    state: "expired".to_string(),
+                    detail: Some("The invitation expired; create a new one.".to_string()),
+                }
+            } else {
+                PairingStatus {
+                    state: "waiting".to_string(),
+                    detail: None,
+                }
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub fn open_settings_window(app: tauri::AppHandle) -> Result<(), String> {
+    crate::windows::open(&app, crate::windows::WindowKind::Settings)
+}
+
+#[tauri::command]
+pub fn open_pairing_window(app: tauri::AppHandle) -> Result<(), String> {
+    crate::windows::open(&app, crate::windows::WindowKind::Pairing)
+}
+
+#[tauri::command]
+pub fn close_window(app: tauri::AppHandle, label: String) -> Result<(), String> {
+    crate::windows::close(&app, &label)
+}
+
+#[tauri::command]
+pub fn quit_hub(app: tauri::AppHandle, state: State<'_, AppState>) {
+    state.shutdown();
+    app.exit(0);
+}

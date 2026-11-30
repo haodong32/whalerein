@@ -1,0 +1,390 @@
+//! Transports for the Codex App Server.
+//!
+//! Verified framing on `codex-cli 0.130.0`:
+//! - `--listen stdio://` speaks newline-delimited JSON (one JSON object per
+//!   line) over stdin/stdout.
+//! - `--listen unix://PATH` exposes a WebSocket endpoint on a Unix socket; each
+//!   WebSocket text frame carries exactly one JSON object. The server creates
+//!   the socket with owner-only permissions (`srw-------`).
+//! - `--listen ws://IP:PORT` is the same WebSocket framing over TCP.
+
+use std::path::Path;
+use std::process::Stdio;
+
+use async_trait::async_trait;
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::process::{ChildStderr, ChildStdin};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{client_async, WebSocketStream};
+
+/// Refuse frames larger than this instead of growing without bound.
+const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum TransportError {
+    #[error("transport closed")]
+    Closed,
+    #[error("transport io error: {0}")]
+    Io(String),
+    #[error("transport protocol error: {0}")]
+    Protocol(String),
+    #[error("transport timed out")]
+    Timeout,
+}
+
+impl From<std::io::Error> for TransportError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error.to_string())
+    }
+}
+
+#[async_trait]
+pub(crate) trait JsonWriter: Send {
+    async fn write(&mut self, value: Value) -> Result<(), TransportError>;
+    async fn close(&mut self);
+}
+
+#[async_trait]
+pub(crate) trait JsonReader: Send {
+    async fn read(&mut self) -> Result<Option<Value>, TransportError>;
+}
+
+pub(crate) struct TransportParts {
+    pub writer: Box<dyn JsonWriter>,
+    pub reader: Box<dyn JsonReader>,
+}
+
+/// Byte-stream trait object used for the WebSocket handshake over either a Unix
+/// socket or a TCP stream.
+pub(crate) trait AsyncReadWrite: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncReadWrite for T {}
+
+pub(crate) type BoxedIo = Box<dyn AsyncReadWrite>;
+
+// ---------------------------------------------------------------------------
+// Newline-delimited JSON over a spawned child's stdio.
+// ---------------------------------------------------------------------------
+
+pub(crate) struct StdioWriter {
+    stdin: ChildStdin,
+}
+
+#[async_trait]
+impl JsonWriter for StdioWriter {
+    async fn write(&mut self, value: Value) -> Result<(), TransportError> {
+        let mut line = serde_json::to_vec(&value)
+            .map_err(|error| TransportError::Protocol(error.to_string()))?;
+        if line.len() > MAX_FRAME_BYTES {
+            return Err(TransportError::Protocol("frame exceeds limit".into()));
+        }
+        line.push(b'\n');
+        self.stdin.write_all(&line).await?;
+        self.stdin.flush().await?;
+        Ok(())
+    }
+
+    async fn close(&mut self) {
+        let _ = self.stdin.shutdown().await;
+    }
+}
+
+pub(crate) struct LineReader<R> {
+    lines: BufReader<R>,
+}
+
+impl<R: AsyncRead + Unpin + Send> LineReader<R> {
+    pub(crate) fn new(reader: R) -> Self {
+        Self {
+            lines: BufReader::new(reader),
+        }
+    }
+}
+
+#[async_trait]
+impl<R: AsyncRead + Unpin + Send> JsonReader for LineReader<R> {
+    async fn read(&mut self) -> Result<Option<Value>, TransportError> {
+        let mut line = String::new();
+        let read = self.lines.read_line(&mut line).await?;
+        if read == 0 {
+            return Ok(None);
+        }
+        if line.len() > MAX_FRAME_BYTES {
+            return Err(TransportError::Protocol("frame exceeds limit".into()));
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        serde_json::from_str(trimmed)
+            .map(Some)
+            .map_err(|error| TransportError::Protocol(error.to_string()))
+    }
+}
+
+pub(crate) struct StdioTransport {
+    pub parts: TransportParts,
+    pub child: tokio::process::Child,
+}
+
+/// Spawn `codex app-server --listen stdio://` and expose its stdio as a
+/// transport. `data_root` becomes `CODEX_HOME`, keeping the store private.
+pub(crate) fn spawn_stdio(
+    binary: &Path,
+    data_root: &Path,
+) -> Result<StdioTransport, TransportError> {
+    let mut command = tokio::process::Command::new(binary);
+    command
+        .arg("app-server")
+        .arg("--listen")
+        .arg("stdio://")
+        .env("CODEX_HOME", data_root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    detach_tokio(&mut command);
+    let mut child = command
+        .spawn()
+        .map_err(|error| TransportError::Io(error.to_string()))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| TransportError::Protocol("missing child stdin".into()))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| TransportError::Protocol("missing child stdout".into()))?;
+    if let Some(stderr) = child.stderr.take() {
+        spawn_stderr_drain(stderr);
+    }
+    Ok(StdioTransport {
+        parts: TransportParts {
+            writer: Box::new(StdioWriter { stdin }),
+            reader: Box::new(LineReader::new(stdout)),
+        },
+        child,
+    })
+}
+
+fn spawn_stderr_drain(mut stderr: ChildStderr) {
+    tokio::spawn(async move {
+        let mut buffer = [0u8; 4096];
+        loop {
+            match tokio::io::AsyncReadExt::read(&mut stderr, &mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket over Unix socket or TCP.
+// ---------------------------------------------------------------------------
+
+type WsSink = SplitSink<WebSocketStream<BoxedIo>, Message>;
+type WsStream = SplitStream<WebSocketStream<BoxedIo>>;
+
+struct WsWriter {
+    sink: WsSink,
+}
+
+#[async_trait]
+impl JsonWriter for WsWriter {
+    async fn write(&mut self, value: Value) -> Result<(), TransportError> {
+        let text = serde_json::to_string(&value)
+            .map_err(|error| TransportError::Protocol(error.to_string()))?;
+        if text.len() > MAX_FRAME_BYTES {
+            return Err(TransportError::Protocol("frame exceeds limit".into()));
+        }
+        self.sink
+            .send(Message::Text(text.into()))
+            .await
+            .map_err(|error| TransportError::Io(error.to_string()))
+    }
+
+    async fn close(&mut self) {
+        let _ = self.sink.close().await;
+    }
+}
+
+struct WsReader {
+    stream: WsStream,
+}
+
+#[async_trait]
+impl JsonReader for WsReader {
+    async fn read(&mut self) -> Result<Option<Value>, TransportError> {
+        loop {
+            let message = match self.stream.next().await {
+                Some(Ok(message)) => message,
+                Some(Err(error)) => return Err(TransportError::Io(error.to_string())),
+                None => return Ok(None),
+            };
+            match message {
+                Message::Text(text) => {
+                    if text.len() > MAX_FRAME_BYTES {
+                        return Err(TransportError::Protocol("frame exceeds limit".into()));
+                    }
+                    return serde_json::from_str(&text)
+                        .map(Some)
+                        .map_err(|error| TransportError::Protocol(error.to_string()));
+                }
+                Message::Binary(bytes) => {
+                    if bytes.len() > MAX_FRAME_BYTES {
+                        return Err(TransportError::Protocol("frame exceeds limit".into()));
+                    }
+                    return serde_json::from_slice(&bytes)
+                        .map(Some)
+                        .map_err(|error| TransportError::Protocol(error.to_string()));
+                }
+                Message::Close(_) => return Ok(None),
+                _ => continue,
+            }
+        }
+    }
+}
+
+pub(crate) async fn connect_websocket(io: BoxedIo) -> Result<TransportParts, TransportError> {
+    let request = "ws://localhost/"
+        .into_client_request()
+        .map_err(|error| TransportError::Protocol(error.to_string()))?;
+    let (websocket, _response) = client_async(request, io)
+        .await
+        .map_err(|error| TransportError::Io(error.to_string()))?;
+    let (sink, stream) = websocket.split();
+    Ok(TransportParts {
+        writer: Box::new(WsWriter { sink }),
+        reader: Box::new(WsReader { stream }),
+    })
+}
+
+#[cfg(unix)]
+pub(crate) async fn connect_unix_socket(path: &Path) -> Result<TransportParts, TransportError> {
+    let stream = tokio::net::UnixStream::connect(path)
+        .await
+        .map_err(|error| TransportError::Io(error.to_string()))?;
+    connect_websocket(Box::new(stream)).await
+}
+
+pub(crate) async fn connect_tcp(url: &str) -> Result<TransportParts, TransportError> {
+    let address = url
+        .strip_prefix("ws://")
+        .ok_or_else(|| TransportError::Protocol("only ws:// endpoints are supported".into()))?;
+    let stream = TcpStream::connect(address)
+        .await
+        .map_err(|error| TransportError::Io(error.to_string()))?;
+    connect_websocket(Box::new(stream)).await
+}
+
+// ---------------------------------------------------------------------------
+// Managed process launch.
+// ---------------------------------------------------------------------------
+
+/// Create a detached `codex app-server --listen unix://PATH` process whose
+/// lifetime is independent of the Hub. The caller keeps the handle until the
+/// handshake proves the endpoint belongs to this data root, then disarms it.
+pub(crate) fn spawn_unix_app_server(
+    binary: &Path,
+    socket: &Path,
+    data_root: &Path,
+    log_file: &Path,
+) -> Result<std::process::Child, TransportError> {
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_file)
+        .ok()
+        .map(Stdio::from)
+        .unwrap_or_else(Stdio::null);
+    let mut command = std::process::Command::new(binary);
+    command
+        .arg("app-server")
+        .arg("--listen")
+        .arg(format!("unix://{}", socket.display()))
+        .env("CODEX_HOME", data_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log);
+    detach(&mut command);
+    command
+        .spawn()
+        .map_err(|error| TransportError::Io(error.to_string()))
+}
+
+#[cfg(unix)]
+fn detach(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // Put the managed server in its own session so it survives Hub exit and
+    // updater replacement. `pre_exec` runs after fork and before exec.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+fn detach(_command: &mut std::process::Command) {}
+
+#[cfg(unix)]
+fn detach_tokio(command: &mut tokio::process::Command) {
+    use std::os::unix::process::CommandExt;
+    let standard = command.as_std_mut();
+    unsafe {
+        standard.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+fn detach_tokio(_command: &mut tokio::process::Command) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn line_reader_reads_one_json_object_per_line() {
+        let (client, server) = tokio::io::duplex(1024);
+        tokio::spawn(async move {
+            let mut server = server;
+            server
+                .write_all(b"{\"id\":1,\"result\":{}}\n\n{\"method\":\"x\"}\n")
+                .await
+                .unwrap();
+        });
+        let mut reader = LineReader::new(client);
+        let first = reader.read().await.unwrap().unwrap();
+        assert_eq!(first["id"], 1);
+        assert!(reader.read().await.unwrap().is_none());
+        let third = reader.read().await.unwrap().unwrap();
+        assert_eq!(third["method"], "x");
+        assert!(reader.read().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn line_reader_rejects_malformed_json() {
+        let (client, server) = tokio::io::duplex(64);
+        tokio::spawn(async move {
+            let mut server = server;
+            server.write_all(b"not json\n").await.unwrap();
+        });
+        let mut reader = LineReader::new(client);
+        assert!(matches!(
+            reader.read().await,
+            Err(TransportError::Protocol(_))
+        ));
+    }
+}

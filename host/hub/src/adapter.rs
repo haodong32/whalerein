@@ -1,0 +1,187 @@
+//! Product adapter and live-instance contract.
+//!
+//! The Host owns this interface. A product adapter registers one implementation,
+//! discovers candidates, verifies a candidate and returns a live connection.
+//! Authorization, routing, journaling and presentation never dispatch on the
+//! product key.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use tokio::sync::mpsc;
+
+use crate::types::{
+    ApprovalRequest, CapabilitySet, Completeness, Decision, HistoryCursor, HistoryPage,
+    InstanceIdentity, Interests, NativeCommand, NativeSessionId, QuestionAnswer, QuestionRequest,
+    QueueEntry, RuntimeState, SessionPage, SessionSummary, SourceEvent, StoreKind,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallState {
+    Installed,
+    /// Discoverable but not yet integrated (e.g. DSH before its plugin exists).
+    InstalledWithoutPlugin,
+    NotInstalled,
+    Unsupported,
+}
+
+/// A read-only discovery result. It carries no authority; attaching is a
+/// separate verified step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveryCandidate {
+    /// Stable, product-local registration key (for example a profile path hash).
+    /// It is never exposed to clients directly.
+    pub registration_key: String,
+    pub label: String,
+    pub endpoint: EndpointRef,
+    pub store: StoreKind,
+    pub install: InstallState,
+    /// True when the candidate's runtime is active right now.
+    pub live: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndpointRef {
+    /// Internal fingerprint used to deduplicate and to prove continuity. Never
+    /// placed in a public identifier or diagnostic payload.
+    pub fingerprint: String,
+    /// Opaque adapter-private descriptor (path, socket or URL).
+    pub descriptor: String,
+}
+
+#[derive(Clone)]
+pub struct AttachedInstance {
+    pub identity: InstanceIdentity,
+    pub capabilities: CapabilitySet,
+    pub connection: Arc<dyn AgentConnection>,
+}
+
+#[async_trait]
+pub trait AgentAdapter: Send + Sync {
+    /// Stable product lookup key used for presentation and registration only.
+    fn product_key(&self) -> &'static str;
+
+    /// Read-only discovery of installed/supported products and running sources.
+    async fn discover(&self) -> Result<Vec<DiscoveryCandidate>, AdapterError>;
+
+    /// Verify a candidate and return one live incarnation. The adapter must not
+    /// attach to a runtime it cannot prove.
+    async fn attach(
+        &self,
+        candidate: &DiscoveryCandidate,
+    ) -> Result<AttachedInstance, AdapterError>;
+}
+
+/// A live source connection. Dropping it detaches; it never stops native work.
+#[async_trait]
+pub trait AgentConnection: Send + Sync {
+    fn identity(&self) -> &InstanceIdentity;
+
+    fn capabilities(&self) -> &CapabilitySet;
+
+    fn supports(&self, capability: &crate::types::OperationKind) -> bool {
+        self.capabilities().contains(capability)
+    }
+
+    /// One page of the session inventory. The final complete page for a scope
+    /// carries `Completeness::Complete`.
+    async fn list_sessions(&self, cursor: Option<String>) -> Result<SessionPage, AdapterError>;
+
+    async fn read_history(
+        &self,
+        session: &NativeSessionId,
+        cursor: Option<HistoryCursor>,
+        limit: usize,
+    ) -> Result<HistoryPage, AdapterError>;
+
+    async fn read_state(&self, session: &NativeSessionId) -> Result<RuntimeState, AdapterError>;
+
+    async fn watch(
+        &self,
+        session: &NativeSessionId,
+        interests: Interests,
+    ) -> Result<WatchStream, AdapterError>;
+
+    async fn models(&self, session: &NativeSessionId) -> Result<ModelCatalog, AdapterError>;
+
+    async fn queue(&self, session: &NativeSessionId) -> Result<Vec<QueueEntry>, AdapterError>;
+
+    async fn approvals(
+        &self,
+        session: Option<&NativeSessionId>,
+    ) -> Result<Vec<ApprovalRequest>, AdapterError>;
+
+    async fn questions(
+        &self,
+        session: Option<&NativeSessionId>,
+    ) -> Result<Vec<QuestionRequest>, AdapterError>;
+
+    /// Execute one exact, already-authorized native command. This must not
+    /// retry: a transport loss after invocation is reported as `Unknown`.
+    async fn execute(
+        &self,
+        command: NativeCommand,
+    ) -> Result<crate::types::ExecutionOutcome, AdapterError>;
+
+    /// Resolve an exact native approval after validating the native guard.
+    async fn resolve_approval(
+        &self,
+        request: &ApprovalRequest,
+        decision: Decision,
+    ) -> Result<crate::types::ExecutionOutcome, AdapterError>;
+
+    /// Answer an exact native question after validating the native guard.
+    async fn answer_question(
+        &self,
+        request: &QuestionRequest,
+        answer: QuestionAnswer,
+    ) -> Result<crate::types::ExecutionOutcome, AdapterError>;
+}
+
+/// Events for one attached watch. Dropping the receiver detaches the watch.
+pub struct WatchStream {
+    pub events: mpsc::Receiver<SourceEvent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelCatalog {
+    pub models: Vec<ModelOption>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelOption {
+    pub id: String,
+    pub label: String,
+    pub efforts: Vec<String>,
+    pub default_effort: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AdapterError {
+    #[error("transport failed: {0}")]
+    Transport(String),
+    #[error("protocol violation: {0}")]
+    Protocol(String),
+    #[error("source does not support this operation")]
+    Unsupported,
+    #[error("source rejected attachment: {0}")]
+    AttachmentRejected(String),
+    #[error("adapter failed: {0}")]
+    Internal(String),
+}
+
+/// Default capability advertisement for sources that expose only observation.
+pub fn observation_only() -> CapabilitySet {
+    use crate::types::OperationKind::*;
+    [ListSessions, ReadHistory, ReadState, Watch]
+        .into_iter()
+        .collect()
+}
+
+pub fn complete_page(sessions: Vec<SessionSummary>) -> SessionPage {
+    SessionPage {
+        sessions,
+        next_cursor: None,
+        completeness: Completeness::Complete,
+    }
+}

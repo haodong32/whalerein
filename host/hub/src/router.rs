@@ -1,0 +1,2796 @@
+//! Hub facade, routed operation admission and watch publication.
+//!
+//! This module is the only place where grants, the registry, inventory, the
+//! journal and adapters meet. Adapters never see grants, journal rows, session
+//! aliases or public identifiers: they receive one exact [`NativeCommand`] or
+//! one native approval/question reference after the Host has admitted the
+//! operation.
+//!
+//! Admission order is fixed:
+//!
+//! 1. protocol version, before any disclosure or dispatch;
+//! 2. device grant and operation right (unclassified operations are denied);
+//! 3. checked instance and visibility generation;
+//! 4. instance capability (a missing capability is a typed rejection);
+//! 5. session alias, incarnation and scope proof;
+//! 6. durable journal admission;
+//! 7. exact incarnation fence immediately before the native call.
+//!
+//! A duplicate operation id with the same payload digest returns the recorded
+//! receipt and never invokes the adapter again. A changed digest is a conflict.
+//! Transport loss after dispatch is `Unknown`; a crash between admission and
+//! receipt recovers as `Unknown`.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
+
+use crate::adapter::{
+    AdapterError, AgentAdapter, AttachedInstance, DiscoveryCandidate, ModelCatalog, WatchStream,
+};
+
+use crate::authority::{AuthorityBinding, AuthorityManager};
+use crate::error::{HubError, HubResult};
+use crate::grants::{Grant, Grants, PairingInvitation, PublicKeyRef};
+use crate::inventory::Inventory;
+use crate::isolation::{Isolation, IsolationConfig};
+use crate::lock::StateLock;
+use crate::registry::{RegisteredInstance, Registry};
+use crate::store::{
+    Admission, AttachmentRow, Availability, InstanceRow, JournalRow, JournalState, NewJournal,
+    SessionRow, Store,
+};
+use crate::types::{
+    approval_digest_v2, digest_hex, ApprovalRequest, Decision, DeviceId, HistoryCursor,
+    HistoryMessage, Interests, NativeCommand, NativeSessionId, NativeTurnId, OperationKind,
+    PublicApprovalId, PublicQuestionId, PublicSessionId, QuestionAnswer, QuestionRequest,
+    QueueEntry, RejectCode, Rights, ServiceMode, SessionPage, SourceEvent, StoreKind, TurnInput,
+    VisibilityGeneration, CURRENT_PROTOCOL_VERSION,
+};
+use crate::util::{constant_time_eq, now_unix_ms, random_hex};
+
+/// Hub configuration.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HubConfig {
+    pub state_dir: PathBuf,
+    pub protocol_version: u32,
+}
+
+impl fmt::Debug for HubConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HubConfig")
+            .field("protocol_version", &self.protocol_version)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HubConfig {
+    pub fn new(state_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            state_dir: state_dir.into(),
+            protocol_version: CURRENT_PROTOCOL_VERSION,
+        }
+    }
+}
+
+/// Where an operation is targeted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OperationTarget {
+    /// Opaque public instance id.
+    Instance(String),
+    /// Opaque public session id.
+    Session(PublicSessionId),
+}
+
+/// Typed operation input. The payload must agree with [`RoutedOperation::kind`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OperationPayload {
+    None,
+    ReadHistory {
+        cursor: Option<HistoryCursor>,
+        limit: usize,
+    },
+    SendText {
+        text: String,
+    },
+    Steer {
+        turn: String,
+        text: String,
+    },
+    Interrupt {
+        turn: Option<String>,
+    },
+    Fork {
+        from_turn: Option<String>,
+    },
+    SetModel {
+        model: String,
+        effort: Option<String>,
+    },
+    Approval {
+        public_id: PublicApprovalId,
+        decision: Decision,
+        digest_hex: String,
+        version: i64,
+    },
+    Question {
+        public_id: PublicQuestionId,
+        answer: QuestionAnswer,
+    },
+    QueueEdit {
+        item: String,
+        text: String,
+    },
+    QueueRemove {
+        item: String,
+    },
+    QueuePromote {
+        item: String,
+    },
+    AttachmentOpen {
+        attachment: String,
+    },
+    AttachmentPull {
+        handle: String,
+        offset: u64,
+        len: u32,
+    },
+    AttachmentClose {
+        handle: String,
+    },
+    ListModels,
+    QueueList,
+}
+
+/// One client-minted routed operation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutedOperation {
+    pub operation_id: String,
+    pub protocol_version: u32,
+    pub target: OperationTarget,
+    pub kind: OperationKind,
+    pub payload: OperationPayload,
+    pub deadline_ms: u64,
+}
+
+/// Terminal or in-flight state of a routed operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReceiptState {
+    Admitted,
+    Confirmed,
+    Rejected,
+    Unknown,
+    Denied,
+    FailedBeforeDispatch,
+}
+
+/// Durable receipt returned to the calling device.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OperationReceipt {
+    pub operation_id: String,
+    pub state: ReceiptState,
+    pub instance: Option<String>,
+    pub session: Option<PublicSessionId>,
+    pub detail: Option<String>,
+    pub result: Option<serde_json::Value>,
+}
+
+/// Public approval facts and digest, never the native guard.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutedApproval {
+    pub approval_id: PublicApprovalId,
+    pub session: PublicSessionId,
+    pub tool_name: String,
+    pub call_id: String,
+    pub reason: String,
+    pub version: i64,
+    pub expires_at_unix_ms: i64,
+    pub digest_hex: String,
+}
+
+/// Public question facts, never the native guard.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutedQuestion {
+    pub question_id: PublicQuestionId,
+    pub session: PublicSessionId,
+    pub prompt: String,
+    pub options: Vec<crate::types::QuestionOption>,
+    pub allows_free_text: bool,
+    pub answers: Option<usize>,
+    pub version: i64,
+    pub expires_at_unix_ms: i64,
+}
+
+/// Committed source events mapped to public identifiers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RoutedEvent {
+    SessionUpserted {
+        instance: String,
+        session: PublicSessionId,
+        title: String,
+        stale: bool,
+    },
+    SessionWithdrawn {
+        instance: String,
+        session: PublicSessionId,
+    },
+    HistoryBatch {
+        session: PublicSessionId,
+        from: Option<HistoryCursor>,
+        messages: Vec<HistoryMessage>,
+        cursor: HistoryCursor,
+    },
+    HistoryReset {
+        session: PublicSessionId,
+        reason: String,
+    },
+    ApprovalRequested {
+        instance: String,
+        approval: RoutedApproval,
+    },
+    ApprovalResolved {
+        approval: PublicApprovalId,
+    },
+    QuestionRequested {
+        instance: String,
+        question: RoutedQuestion,
+    },
+    QuestionResolved {
+        question: PublicQuestionId,
+    },
+    QueueChanged {
+        session: PublicSessionId,
+        entries: Vec<QueueEntry>,
+    },
+    /// Committed events were missed for one instance only; resynchronize from
+    /// that source's authoritative history.
+    Gap {
+        instance: String,
+        reason: String,
+    },
+}
+
+/// Stream of routed events for one watch.
+pub struct WatchHandle {
+    pub events: mpsc::Receiver<RoutedEvent>,
+}
+
+impl fmt::Debug for WatchHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WatchHandle").finish_non_exhaustive()
+    }
+}
+
+/// A source offered by discovery.
+#[derive(Clone)]
+pub struct DiscoveredSource {
+    pub product_key: String,
+    pub candidate: DiscoveryCandidate,
+}
+
+impl fmt::Debug for DiscoveredSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DiscoveredSource")
+            .field("product_key", &self.product_key)
+            .field("label", &self.candidate.label)
+            .field("install", &self.candidate.install)
+            .field("live", &self.candidate.live)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One catalog row. Labels and capabilities are source data and therefore
+/// require read rights.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogInstance {
+    pub public_id: String,
+    pub product_key: String,
+    pub label: String,
+    pub availability: Availability,
+    pub store: StoreKind,
+    pub capabilities: Vec<String>,
+    pub visibility_generation: u64,
+    pub connected: bool,
+    /// Owner sharing state. A device catalog only contains `true` rows; the
+    /// local owner projection reports both.
+    pub checked: bool,
+}
+
+/// Creation selection across eligible instances.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CatalogSelection {
+    /// No eligible target; the client must report an actionable unavailable
+    /// result instead of guessing.
+    Unavailable,
+    /// Exactly one eligible target can be used directly.
+    Single(String),
+    /// Multiple eligible targets require an explicit selection.
+    Multiple,
+}
+
+/// Checked-instance catalog shared by every authorized device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Catalog {
+    pub instances: Vec<CatalogInstance>,
+    pub selection: CatalogSelection,
+}
+
+/// Display-safe service projection for the local owner's tray.
+///
+/// This is an in-process value. It never travels over a device connection and
+/// contains no secret, path or endpoint material.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceStatus {
+    pub mode: Option<ServiceMode>,
+    pub authority: Option<String>,
+    pub enrolled: bool,
+    pub protocol_version: u32,
+}
+
+/// One visible session in a scoped list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisibleSession {
+    pub session_id: PublicSessionId,
+    pub title: String,
+    pub updated_at_unix_ms: i64,
+    pub stale: bool,
+    pub verified_target: bool,
+}
+
+/// Scoped session list for one instance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionList {
+    pub instance: String,
+    pub availability: Availability,
+    pub visibility_generation: u64,
+    pub sessions: Vec<VisibleSession>,
+}
+
+/// Inventory refresh result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InventoryRefresh {
+    pub instance: String,
+    pub replaced_membership: bool,
+    pub complete: bool,
+    pub pages: usize,
+    pub reason: String,
+}
+
+/// The Hub service.
+pub struct Hub {
+    config: HubConfig,
+    store: Arc<Store>,
+    authority: Arc<AuthorityManager>,
+    grants: Arc<Grants>,
+    registry: Arc<Registry>,
+    inventory: Arc<Inventory>,
+    isolation: Isolation,
+    adapters: RwLock<BTreeMap<String, Arc<dyn AgentAdapter>>>,
+    state_lock: Mutex<StateLock>,
+    closed: AtomicBool,
+}
+
+impl fmt::Debug for Hub {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Hub")
+            .field("authority", &self.authority.current())
+            .field("closed", &self.closed.load(Ordering::SeqCst))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Hub {
+    /// Open the Hub with default isolation limits.
+    pub fn open(config: HubConfig) -> HubResult<Arc<Self>> {
+        Self::open_with_limits(config, IsolationConfig::default())
+    }
+
+    /// Open the Hub with explicit isolation limits.
+    pub fn open_with_limits(config: HubConfig, limits: IsolationConfig) -> HubResult<Arc<Self>> {
+        if config.protocol_version != CURRENT_PROTOCOL_VERSION {
+            return Err(HubError::ProtocolMismatch {
+                offered: config.protocol_version,
+                expected: CURRENT_PROTOCOL_VERSION,
+            });
+        }
+        std::fs::create_dir_all(&config.state_dir)?;
+        let state_lock = StateLock::acquire(&config.state_dir)?;
+        let store = Arc::new(Store::open(&config.state_dir.join("hub-state.sqlite"))?);
+        let authority = Arc::new(AuthorityManager::new(&config.state_dir));
+        let grants = Arc::new(Grants::new(store.clone()));
+        let registry = Arc::new(Registry::new(store.clone()));
+        let inventory = Arc::new(Inventory::new(store.clone()));
+        let isolation = Isolation::new(limits);
+
+        if let Some((stored_authority, stored_mode)) = store.persisted_authority()? {
+            let authority_id = crate::types::AuthorityId::parse(stored_authority)
+                .map_err(|_| HubError::InvalidRequest("stored authority is invalid".into()))?;
+            let mode = match stored_mode.as_str() {
+                "standalone" => ServiceMode::Standalone,
+                _ => ServiceMode::Cloud,
+            };
+            authority.activate(authority_id.clone(), mode)?;
+            registry.mark_all_offline(&authority_id)?;
+        }
+
+        Ok(Arc::new(Self {
+            config,
+            store,
+            authority,
+            grants,
+            registry,
+            inventory,
+            isolation,
+            adapters: RwLock::new(BTreeMap::new()),
+            state_lock: Mutex::new(state_lock),
+            closed: AtomicBool::new(false),
+        }))
+    }
+
+    /// Configuration used by this Hub.
+    pub fn config(&self) -> &HubConfig {
+        &self.config
+    }
+
+    /// The active authority, if configured.
+    pub fn authority(&self) -> Option<AuthorityBinding> {
+        self.authority.current()
+    }
+
+    /// Select the service authority or switch to a different one.
+    ///
+    /// Switching clears live handles and per-instance budgets. Durable state
+    /// stays namespaced, so switching back restores only that authority's own
+    /// checked set and consent.
+    pub fn set_authority(
+        &self,
+        authority: crate::types::AuthorityId,
+        mode: ServiceMode,
+    ) -> HubResult<AuthorityBinding> {
+        self.ensure_open()?;
+        let previous = self.authority.current();
+        let binding = self.authority.activate(authority, mode)?;
+        self.store
+            .persist_authority(binding.authority.as_str(), binding.mode)?;
+        if previous.as_ref() != Some(&binding) {
+            self.registry.clear_live();
+            self.isolation.reset();
+            self.registry.mark_all_offline(&binding.authority)?;
+        }
+        Ok(binding)
+    }
+
+    /// Register one product adapter. Registration is build-time; there is no
+    /// dynamic plugin loading.
+    pub fn register_adapter(&self, adapter: Arc<dyn AgentAdapter>) -> HubResult<()> {
+        self.ensure_open()?;
+        let key = adapter.product_key().to_string();
+        if key.is_empty() {
+            return Err(HubError::InvalidRequest(
+                "adapter product key is empty".into(),
+            ));
+        }
+        let mut adapters = self
+            .adapters
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if adapters.contains_key(&key) {
+            return Err(HubError::InvalidRequest(
+                "an adapter is already registered for this product".into(),
+            ));
+        }
+        adapters.insert(key, adapter);
+        Ok(())
+    }
+
+    /// Discover installed and running sources. Discovery is read-only and does
+    /// not attach, approve or grant anything.
+    pub async fn discover(&self) -> HubResult<Vec<DiscoveredSource>> {
+        self.ensure_open()?;
+        self.authority.require()?;
+        let adapters = {
+            let guard = self
+                .adapters
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.values().cloned().collect::<Vec<_>>()
+        };
+        let mut found: Vec<DiscoveredSource> = Vec::new();
+        let mut failure: Option<String> = None;
+        for adapter in adapters {
+            match adapter.discover().await {
+                Ok(candidates) => {
+                    for candidate in candidates {
+                        if matches!(
+                            candidate.install,
+                            crate::adapter::InstallState::NotInstalled
+                                | crate::adapter::InstallState::Unsupported
+                        ) {
+                            continue;
+                        }
+                        let source = DiscoveredSource {
+                            product_key: adapter.product_key().to_string(),
+                            candidate,
+                        };
+                        if let Some(existing) = found.iter_mut().find(|existing| {
+                            existing.product_key == source.product_key
+                                && existing.candidate.endpoint.fingerprint
+                                    == source.candidate.endpoint.fingerprint
+                        }) {
+                            if !existing.candidate.live && source.candidate.live {
+                                *existing = source;
+                            }
+                        } else {
+                            found.push(source);
+                        }
+                    }
+                }
+                Err(error) => failure = Some(error.to_string()),
+            }
+        }
+        if found.is_empty() {
+            if let Some(error) = failure {
+                return Err(HubError::Adapter(error));
+            }
+        }
+        found.sort_by(|left, right| {
+            left.product_key
+                .cmp(&right.product_key)
+                .then_with(|| left.candidate.label.cmp(&right.candidate.label))
+        });
+        Ok(found)
+    }
+
+    /// Attach one discovered source and register its verified incarnation.
+    pub async fn attach(&self, source: &DiscoveredSource) -> HubResult<RegisteredInstance> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let adapter = {
+            let guard = self
+                .adapters
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.get(&source.product_key).cloned()
+        };
+        let adapter = adapter
+            .ok_or_else(|| HubError::Adapter("no adapter is registered for this product".into()))?;
+        let attached = adapter.attach(&source.candidate).await.map_err(|error| {
+            HubError::Adapter(format!(
+                "source could not be attached ({})",
+                error_kind(&error)
+            ))
+        })?;
+        self.registry.register(
+            &binding.authority,
+            &source.product_key,
+            &source.candidate,
+            attached,
+        )
+    }
+
+    /// Convenience attach for callers that already hold a candidate.
+    pub async fn attach_candidate(
+        &self,
+        product_key: &str,
+        candidate: &DiscoveryCandidate,
+    ) -> HubResult<RegisteredInstance> {
+        self.attach(&DiscoveredSource {
+            product_key: product_key.to_string(),
+            candidate: candidate.clone(),
+        })
+        .await
+    }
+
+    /// Enable or disable owner sharing for one instance.
+    pub fn set_checked(&self, instance: &str, checked: bool) -> HubResult<VisibilityGeneration> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        self.registry
+            .set_checked(&binding.authority, instance, checked)
+    }
+
+    /// Grant or withdraw wider-store consent for this authority.
+    pub fn set_store_consent(&self, store_id: &str, granted: bool) -> HubResult<()> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        self.registry
+            .set_store_consent(&binding.authority, store_id, granted)
+    }
+
+    /// Catalog of checked instances for one authorized device.
+    pub fn catalog(&self, device: &DeviceId) -> HubResult<Catalog> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Read) {
+            return Err(HubError::RightDenied);
+        }
+        let rows = self.registry.checked(&binding.authority)?;
+        let mut instances = Vec::with_capacity(rows.len());
+        let mut eligible = Vec::new();
+        for row in &rows {
+            let connected = self
+                .registry
+                .live(&binding.authority, &row.public_id)?
+                .is_some();
+            if connected {
+                eligible.push(row.public_id.clone());
+            }
+            instances.push(CatalogInstance {
+                public_id: row.public_id.clone(),
+                product_key: row.product_key.clone(),
+                label: row.label.clone(),
+                availability: row.availability,
+                store: row.store.clone(),
+                capabilities: row
+                    .capabilities
+                    .iter()
+                    .map(|kind| kind.wire_code().to_string())
+                    .collect(),
+                visibility_generation: row.visibility_generation,
+                connected,
+                checked: row.checked,
+            });
+        }
+        let selection = match eligible.len() {
+            0 => CatalogSelection::Unavailable,
+            1 => CatalogSelection::Single(eligible.remove(0)),
+            _ => CatalogSelection::Multiple,
+        };
+        Ok(Catalog {
+            instances,
+            selection,
+        })
+    }
+
+    /// Local owner projection of every registered instance.
+    ///
+    /// The Tauri tray is the local owner process, not a paired device. It needs
+    /// to render discovery and the shared checked set, including unchecked
+    /// instances, without holding a grant. **This projection is local-only**:
+    /// it must never be wired to a device request path. Device access always
+    /// goes through [`Hub::catalog`], which requires an active grant with read
+    /// rights.
+    pub fn owner_catalog(&self) -> HubResult<Vec<CatalogInstance>> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let mut rows = self.registry.rows(&binding.authority)?;
+        rows.sort_by(|left, right| {
+            left.label
+                .cmp(&right.label)
+                .then_with(|| left.public_id.cmp(&right.public_id))
+        });
+        let mut instances = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let connected = self
+                .registry
+                .live(&binding.authority, &row.public_id)?
+                .is_some();
+            instances.push(CatalogInstance {
+                public_id: row.public_id.clone(),
+                product_key: row.product_key.clone(),
+                label: row.label.clone(),
+                availability: row.availability,
+                store: row.store.clone(),
+                capabilities: row
+                    .capabilities
+                    .iter()
+                    .map(|kind| kind.wire_code().to_string())
+                    .collect(),
+                visibility_generation: row.visibility_generation,
+                connected,
+                checked: row.checked,
+            });
+        }
+        Ok(instances)
+    }
+
+    /// Local owner view of one checked instance's visible sessions.
+    ///
+    /// Local-only, exactly like [`Hub::owner_catalog`].
+    pub fn owner_sessions(&self, instance: &str) -> HubResult<SessionList> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        self.session_list_for(&binding, instance)
+    }
+
+    /// Display-safe service status for the tray. No secrets or paths.
+    pub fn service_status(&self) -> ServiceStatus {
+        let binding = self.authority.current();
+        ServiceStatus {
+            mode: binding.as_ref().map(|binding| binding.mode),
+            authority: binding
+                .as_ref()
+                .map(|binding| binding.authority.as_str().to_string()),
+            enrolled: binding.is_some(),
+            protocol_version: self.config.protocol_version,
+        }
+    }
+
+    /// Current availability of one instance for the local tray.
+    pub fn attach_state(&self, instance: &str) -> Option<Availability> {
+        let binding = self.authority.current()?;
+        self.registry
+            .instance_row(&binding.authority, instance)
+            .ok()
+            .map(|row| row.availability)
+    }
+
+    /// Scoped session list for one checked instance.
+    pub fn sessions(&self, device: &DeviceId, instance: &str) -> HubResult<SessionList> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Read) {
+            return Err(HubError::RightDenied);
+        }
+        self.session_list_for(&binding, instance)
+    }
+
+    fn session_list_for(
+        &self,
+        binding: &AuthorityBinding,
+        instance: &str,
+    ) -> HubResult<SessionList> {
+        let row = self.registry.instance_row(&binding.authority, instance)?;
+        if !row.checked {
+            return Err(HubError::NotChecked);
+        }
+        let visible = self
+            .inventory
+            .visible_sessions(binding.authority.as_str(), &row)?;
+        let mut sessions = Vec::with_capacity(visible.len());
+        for session in visible {
+            sessions.push(VisibleSession {
+                session_id: PublicSessionId::from_hex(session.public_id)?,
+                title: session.title,
+                updated_at_unix_ms: session.updated_at_unix_ms,
+                stale: session.stale,
+                verified_target: session.verified_target,
+            });
+        }
+        Ok(SessionList {
+            instance: row.public_id,
+            availability: row.availability,
+            visibility_generation: row.visibility_generation,
+            sessions,
+        })
+    }
+
+    /// Fetch and reconcile the inventory of one checked instance.
+    ///
+    /// A complete final page replaces membership, including empty. A partial
+    /// page or timeout keeps the previous membership marked stale. A page
+    /// captured before an uncheck or recheck is ignored.
+    pub async fn refresh_inventory(&self, instance: &str) -> HubResult<InventoryRefresh> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let row = self.registry.instance_row(&binding.authority, instance)?;
+        if !row.checked {
+            return Err(HubError::NotChecked);
+        }
+        let attached = self
+            .registry
+            .live(&binding.authority, instance)?
+            .ok_or(HubError::Offline)?;
+        if !attached.connection.supports(&OperationKind::ListSessions) {
+            return Err(HubError::Unsupported);
+        }
+        let _refresh = self.isolation.try_begin_refresh(instance)?;
+        let generation = row.visibility_generation;
+        let mut summaries = Vec::new();
+        let mut complete = false;
+        let mut pages = 0usize;
+        let mut cursor: Option<String> = None;
+        loop {
+            if pages >= self.isolation.config().max_inventory_pages {
+                break;
+            }
+            let call = attached.connection.list_sessions(cursor.clone());
+            match tokio::time::timeout(self.isolation.inventory_deadline(), call).await {
+                Err(_) => break,
+                Ok(Err(AdapterError::Unsupported)) => return Err(HubError::Unsupported),
+                Ok(Err(_)) => break,
+                Ok(Ok(page)) => {
+                    pages += 1;
+                    summaries.extend(page.sessions);
+                    let finished = page.completeness == crate::types::Completeness::Complete;
+                    cursor = page.next_cursor;
+                    if finished || cursor.is_none() {
+                        complete = finished;
+                        break;
+                    }
+                }
+            }
+        }
+        let page = SessionPage {
+            sessions: summaries,
+            next_cursor: cursor,
+            completeness: if complete {
+                crate::types::Completeness::Complete
+            } else {
+                crate::types::Completeness::Partial
+            },
+        };
+        let apply =
+            self.inventory
+                .apply_page(binding.authority.as_str(), &row, generation, &page)?;
+        if !apply.replaced {
+            self.registry.mark_stale(&binding.authority, instance)?;
+        } else {
+            let now = now_unix_ms();
+            self.store.set_instance_availability(
+                binding.authority.as_str(),
+                instance,
+                Availability::Online,
+                now,
+            )?;
+        }
+        Ok(InventoryRefresh {
+            instance: instance.to_string(),
+            replaced_membership: apply.replaced,
+            complete: complete && apply.replaced,
+            pages,
+            reason: apply.reason.to_string(),
+        })
+    }
+
+    /// Mark one instance unreachable. Membership stays visible but stale.
+    pub fn mark_offline(&self, instance: &str) -> HubResult<()> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        self.registry.mark_offline(&binding.authority, instance)
+    }
+
+    /// Admit or resume an eligible Cloud device without pairing.
+    pub fn admit_cloud_device(
+        &self,
+        device: &DeviceId,
+        key: PublicKeyRef,
+        rights: Rights,
+    ) -> HubResult<Grant> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        self.grants.admit_cloud(&binding, device, key, rights)
+    }
+
+    /// Create a Standalone invitation for one explicit pairing.
+    pub fn create_pairing_invitation(
+        &self,
+        rights: Rights,
+        ttl: Duration,
+    ) -> HubResult<PairingInvitation> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        self.grants.create_invitation(&binding, rights, ttl)
+    }
+
+    /// Redeem a Standalone invitation.
+    pub fn redeem_pairing_invitation(
+        &self,
+        invitation_id: &str,
+        secret: &str,
+        device: &DeviceId,
+        key: PublicKeyRef,
+    ) -> HubResult<Grant> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        self.grants
+            .redeem_invitation(&binding, invitation_id, secret, device, key)
+    }
+
+    /// Resume a stored grant after proving the device key.
+    pub fn resume_grant(&self, device: &DeviceId, key: PublicKeyRef) -> HubResult<Grant> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        self.grants.resume(&binding, device, key)
+    }
+
+    /// Revoke one device grant.
+    pub fn revoke_grant(&self, grant_id: &str, reason: &str) -> HubResult<bool> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        self.grants.revoke(&binding, grant_id, reason)
+    }
+
+    /// Recover the original outcome of one operation, scoped to its device.
+    pub fn recover(
+        &self,
+        device: &DeviceId,
+        operation_id: &str,
+    ) -> HubResult<Option<OperationReceipt>> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        if operation_id.is_empty() {
+            return Err(HubError::InvalidRequest("operation id is empty".into()));
+        }
+        let row = self.store.recover_journal(
+            binding.authority.as_str(),
+            device.as_str(),
+            operation_id,
+        )?;
+        Ok(row.as_ref().map(receipt_from_journal))
+    }
+
+    /// Route one operation through the full admission pipeline.
+    pub async fn dispatch(
+        &self,
+        device: &DeviceId,
+        operation: RoutedOperation,
+    ) -> HubResult<OperationReceipt> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let authority = binding.authority.as_str().to_string();
+        if operation.operation_id.trim().is_empty() {
+            return Err(HubError::InvalidRequest("operation id is empty".into()));
+        }
+        if operation.protocol_version != self.config.protocol_version {
+            return Ok(OperationReceipt {
+                operation_id: operation.operation_id,
+                state: ReceiptState::Denied,
+                instance: None,
+                session: None,
+                detail: Some("protocol_mismatch".into()),
+                result: None,
+            });
+        }
+        let Some(grant) = self.grants.find(&binding, device)? else {
+            return Err(HubError::Unauthorized);
+        };
+        let digest = operation_digest(&operation)?;
+        if let Some(existing) =
+            self.store
+                .journal_entry(&authority, &grant.grant_id, &operation.operation_id)?
+        {
+            return duplicate_receipt(&operation, &existing, &digest);
+        }
+        if grant.revoked {
+            return self.record_terminal(
+                &authority,
+                &grant,
+                &operation,
+                &digest,
+                JournalState::Denied,
+                Some(RejectCode::ScopeDenied),
+                "grant_revoked",
+                None,
+                None,
+                None,
+            );
+        }
+        let Some(right) = operation.kind.required_right() else {
+            return self.record_terminal(
+                &authority,
+                &grant,
+                &operation,
+                &digest,
+                JournalState::Denied,
+                None,
+                "unclassified_operation",
+                None,
+                None,
+                None,
+            );
+        };
+        if !grant.rights.allows(right) {
+            return self.record_terminal(
+                &authority,
+                &grant,
+                &operation,
+                &digest,
+                JournalState::Denied,
+                Some(RejectCode::ScopeDenied),
+                "right_denied",
+                None,
+                None,
+                None,
+            );
+        }
+        if !payload_matches(&operation.kind, &operation.payload) {
+            return Err(HubError::InvalidRequest(
+                "payload does not match the operation kind".into(),
+            ));
+        }
+
+        let resolved = match self.resolve_target(&authority, &grant, &operation) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                return self.deny_error(
+                    &authority, &grant, &operation, &digest, &error, None, None, None,
+                )
+            }
+        };
+        let instance = &resolved.instance;
+        if operation.kind != OperationKind::ListInstances
+            && !instance.capabilities.contains(&operation.kind)
+        {
+            return self.record_terminal(
+                &authority,
+                &grant,
+                &operation,
+                &digest,
+                JournalState::Rejected,
+                Some(RejectCode::Unsupported),
+                "capability_missing",
+                Some(&instance.public_id),
+                resolved
+                    .session
+                    .as_ref()
+                    .map(|session| session.public_id.as_str()),
+                Some(&instance.incarnation),
+            );
+        }
+        if let Err(error) = self.check_session(&binding, &resolved, &operation.kind) {
+            return self.deny_error(
+                &authority,
+                &grant,
+                &operation,
+                &digest,
+                &error,
+                Some(&instance.public_id),
+                resolved
+                    .session
+                    .as_ref()
+                    .map(|session| session.public_id.as_str()),
+                Some(&instance.incarnation),
+            );
+        }
+        if let Some(attachment) = &resolved.attachment {
+            if attachment.grant_id != grant.grant_id {
+                return self.deny_error(
+                    &authority,
+                    &grant,
+                    &operation,
+                    &digest,
+                    &HubError::ScopeDenied,
+                    Some(&instance.public_id),
+                    resolved
+                        .session
+                        .as_ref()
+                        .map(|session| session.public_id.as_str()),
+                    Some(&instance.incarnation),
+                );
+            }
+            if matches!(operation.kind, OperationKind::AttachmentPull)
+                && (!attachment.open
+                    || attachment.generation != instance.visibility_generation
+                    || attachment.incarnation != instance.incarnation)
+            {
+                return self.deny_error(
+                    &authority,
+                    &grant,
+                    &operation,
+                    &digest,
+                    &HubError::StaleTarget,
+                    Some(&instance.public_id),
+                    resolved
+                        .session
+                        .as_ref()
+                        .map(|session| session.public_id.as_str()),
+                    Some(&instance.incarnation),
+                );
+            }
+        }
+        match operation.kind {
+            OperationKind::Approve => {
+                return self
+                    .dispatch_approval(&binding, &grant, &operation, &digest, &resolved)
+                    .await
+            }
+            OperationKind::AnswerQuestion => {
+                return self
+                    .dispatch_answer(&binding, &grant, &operation, &digest, &resolved)
+                    .await
+            }
+            OperationKind::Watch => {
+                return self.record_terminal(
+                    &authority,
+                    &grant,
+                    &operation,
+                    &digest,
+                    JournalState::Rejected,
+                    Some(RejectCode::Unsupported),
+                    "use_watch_endpoint",
+                    Some(&instance.public_id),
+                    resolved
+                        .session
+                        .as_ref()
+                        .map(|session| session.public_id.as_str()),
+                    Some(&instance.incarnation),
+                )
+            }
+            _ => {}
+        }
+
+        // Durable admission, then the exact incarnation fence immediately
+        // before the native call.
+        let permit = self.isolation.try_begin_operation(&instance.public_id)?;
+        let entry = NewJournal {
+            grant_id: &grant.grant_id,
+            operation_id: &operation.operation_id,
+            digest: &digest,
+            kind: operation.kind.wire_code(),
+            instance_public: Some(&instance.public_id),
+            public_session: resolved
+                .session
+                .as_ref()
+                .map(|session| session.public_id.as_str()),
+            incarnation: Some(&instance.incarnation),
+        };
+        let admission = self.store.admit_journal(&authority, &entry)?;
+        let row = match admission {
+            Admission::Inserted => None,
+            Admission::Existing(row) => Some(row),
+            Admission::DecisionTaken => None,
+        };
+        if let Some(row) = row {
+            return duplicate_receipt(&operation, &row, &digest);
+        }
+        let session_public = resolved
+            .session
+            .as_ref()
+            .and_then(|session| PublicSessionId::from_hex(&session.public_id).ok());
+        let instance_public = instance.public_id.clone();
+        let generation = instance.visibility_generation;
+        let incarnation = instance.incarnation.clone();
+        let attached = match self.registry.fence(
+            &binding.authority,
+            &instance_public,
+            &incarnation,
+            generation,
+        ) {
+            Ok(attached) => attached,
+            Err(error) => {
+                self.finish(
+                    &authority,
+                    &grant,
+                    &operation,
+                    JournalState::FailedBeforeDispatch,
+                    Some(RejectCode::StaleTarget),
+                    Some("target_changed_before_dispatch"),
+                    None,
+                )?;
+                return Ok(OperationReceipt {
+                    operation_id: operation.operation_id,
+                    state: ReceiptState::FailedBeforeDispatch,
+                    instance: Some(instance_public),
+                    session: session_public,
+                    detail: Some(error.to_string()),
+                    result: None,
+                });
+            }
+        };
+        let deadline = self.isolation.deadline(operation.deadline_ms);
+        let outcome = self
+            .invoke(&authority, &operation, &resolved, &attached, deadline)
+            .await;
+        drop(permit);
+        let receipt = self.finish_native(
+            &authority,
+            &grant,
+            &operation,
+            outcome,
+            Some(instance_public),
+            session_public,
+        )?;
+        Ok(receipt)
+    }
+
+    /// Open a scoped watch for one visible session.
+    pub async fn watch(
+        &self,
+        device: &DeviceId,
+        public_session: &PublicSessionId,
+    ) -> HubResult<WatchHandle> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Watch) {
+            return Err(HubError::RightDenied);
+        }
+        let authority = binding.authority.as_str().to_string();
+        let session = self
+            .store
+            .session_by_public(&authority, public_session.as_str())?
+            .ok_or(HubError::SessionNotFound)?;
+        if !session.active {
+            return Err(HubError::StaleTarget);
+        }
+        let rows = self.store.instances(&authority)?;
+        let instance = rows
+            .into_iter()
+            .find(|row| row.registration == session.registration)
+            .ok_or(HubError::InstanceNotFound)?;
+        if !instance.checked {
+            return Err(HubError::NotChecked);
+        }
+        if session.incarnation != instance.incarnation {
+            return Err(HubError::StaleTarget);
+        }
+        if !self.inventory.is_visible(&authority, &instance, &session)? {
+            return Err(HubError::ScopeDenied);
+        }
+        if !instance.capabilities.contains(&OperationKind::Watch) {
+            return Err(HubError::Unsupported);
+        }
+        let attached = self.registry.fence(
+            &binding.authority,
+            &instance.public_id,
+            &instance.incarnation,
+            instance.visibility_generation,
+        )?;
+        let watch_permit = self.isolation.begin_watch(&instance.public_id)?;
+        let native = NativeSessionId(session.native_id.clone());
+        let stream = attached
+            .connection
+            .watch(
+                &native,
+                Interests {
+                    conversation: true,
+                    questions: true,
+                    approvals: true,
+                },
+            )
+            .await
+            .map_err(|error| {
+                HubError::Adapter(format!("watch could not start ({})", error_kind(&error)))
+            })?;
+        let (sender, receiver) = mpsc::channel(self.isolation.config().event_buffer.max(1));
+        let context = WatchContext {
+            store: self.store.clone(),
+            registry: self.registry.clone(),
+            authority,
+            grant_id: grant.grant_id.clone(),
+            instance: instance.public_id.clone(),
+            session: PublicSessionId::from_hex(&session.public_id)?,
+            native: session.native_id.clone(),
+            incarnation: instance.incarnation.clone(),
+            generation: instance.visibility_generation,
+        };
+        tokio::spawn(async move {
+            let _watch_permit = watch_permit;
+            forward_watch(stream, context, sender).await;
+        });
+        Ok(WatchHandle { events: receiver })
+    }
+
+    /// Close the Hub: stop publication, mark instances offline and release the
+    /// single-writer lock. Already committed journal rows remain recoverable.
+    pub fn close(&self) {
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.registry.clear_live();
+        if let Some(binding) = self.authority.current() {
+            let _ = self.registry.mark_all_offline(&binding.authority);
+        }
+        let guard = self
+            .state_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.release();
+    }
+
+    fn ensure_open(&self) -> HubResult<()> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(HubError::Closed);
+        }
+        Ok(())
+    }
+
+    fn resolve_target(
+        &self,
+        authority: &str,
+        grant: &Grant,
+        operation: &RoutedOperation,
+    ) -> HubResult<ResolvedTarget> {
+        let attachment = match &operation.payload {
+            OperationPayload::AttachmentPull { handle, .. }
+            | OperationPayload::AttachmentClose { handle, .. } => {
+                Some(self.store.attachment(authority, handle)?.ok_or_else(|| {
+                    HubError::InvalidRequest("attachment handle is not known".into())
+                })?)
+            }
+            _ => None,
+        };
+        if let Some(attachment) = &attachment {
+            if attachment.grant_id != grant.grant_id {
+                return Err(HubError::ScopeDenied);
+            }
+            if let OperationTarget::Session(requested) = &operation.target {
+                if requested.as_str() != attachment.public_session {
+                    return Err(HubError::ScopeDenied);
+                }
+            }
+            let session = self
+                .store
+                .session_by_public(authority, &attachment.public_session)?
+                .ok_or(HubError::SessionNotFound)?;
+            let rows = self.store.instances(authority)?;
+            let instance = rows
+                .into_iter()
+                .find(|row| row.registration == session.registration)
+                .ok_or(HubError::InstanceNotFound)?;
+            if !instance.checked {
+                return Err(HubError::NotChecked);
+            }
+            return Ok(ResolvedTarget {
+                instance,
+                session: Some(session),
+                attachment: Some(attachment.clone()),
+            });
+        }
+
+        let (instance, session) = match &operation.target {
+            OperationTarget::Instance(public_id) => {
+                let instance = self
+                    .store
+                    .instance_by_public(authority, public_id)?
+                    .ok_or(HubError::InstanceNotFound)?;
+                (instance, None)
+            }
+            OperationTarget::Session(public_session) => {
+                let session = self
+                    .store
+                    .session_by_public(authority, public_session.as_str())?
+                    .ok_or(HubError::SessionNotFound)?;
+                let rows = self.store.instances(authority)?;
+                let instance = rows
+                    .into_iter()
+                    .find(|row| row.registration == session.registration)
+                    .ok_or(HubError::InstanceNotFound)?;
+                (instance, Some(session))
+            }
+        };
+        if !instance.checked {
+            return Err(HubError::NotChecked);
+        }
+        Ok(ResolvedTarget {
+            instance,
+            session,
+            attachment: None,
+        })
+    }
+
+    fn check_session(
+        &self,
+        _binding: &AuthorityBinding,
+        resolved: &ResolvedTarget,
+        kind: &OperationKind,
+    ) -> HubResult<()> {
+        if matches!(
+            kind,
+            OperationKind::ListInstances | OperationKind::ListSessions
+        ) {
+            return Ok(());
+        }
+        let session = resolved.session.as_ref().ok_or_else(|| {
+            HubError::InvalidRequest("operation requires a session target".into())
+        })?;
+        if !session.active || session.incarnation != resolved.instance.incarnation {
+            return Err(HubError::StaleTarget);
+        }
+        let authority = _binding.authority.as_str();
+        if !self
+            .inventory
+            .is_visible(authority, &resolved.instance, session)?
+        {
+            return Err(HubError::ScopeDenied);
+        }
+        if is_mutating(kind) && !session.verified_target {
+            return Err(HubError::ScopeDenied);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn deny_error(
+        &self,
+        authority: &str,
+        grant: &Grant,
+        operation: &RoutedOperation,
+        digest: &str,
+        error: &HubError,
+        instance: Option<&str>,
+        session: Option<&str>,
+        incarnation: Option<&str>,
+    ) -> HubResult<OperationReceipt> {
+        let (state, code, detail) = denial_for(error);
+        self.record_terminal(
+            authority,
+            grant,
+            operation,
+            digest,
+            state,
+            code,
+            detail,
+            instance,
+            session,
+            incarnation,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_terminal(
+        &self,
+        authority: &str,
+        grant: &Grant,
+        operation: &RoutedOperation,
+        digest: &str,
+        state: JournalState,
+        code: Option<RejectCode>,
+        detail: &str,
+        instance: Option<&str>,
+        session: Option<&str>,
+        incarnation: Option<&str>,
+    ) -> HubResult<OperationReceipt> {
+        let entry = NewJournal {
+            grant_id: &grant.grant_id,
+            operation_id: &operation.operation_id,
+            digest,
+            kind: operation.kind.wire_code(),
+            instance_public: instance,
+            public_session: session,
+            incarnation,
+        };
+        let code = code.map(RejectCode::wire_code);
+        match self
+            .store
+            .record_journal(authority, &entry, state, code, Some(detail))?
+        {
+            Admission::Inserted | Admission::DecisionTaken => Ok(OperationReceipt {
+                operation_id: operation.operation_id.clone(),
+                state: receipt_state(state),
+                instance: instance.map(str::to_string),
+                session: session.and_then(|value| PublicSessionId::from_hex(value).ok()),
+                detail: Some(detail.to_string()),
+                result: None,
+            }),
+            Admission::Existing(row) => duplicate_receipt(operation, &row, digest),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        &self,
+        authority: &str,
+        grant: &Grant,
+        operation: &RoutedOperation,
+        state: JournalState,
+        code: Option<RejectCode>,
+        detail: Option<&str>,
+        result: Option<&serde_json::Value>,
+    ) -> HubResult<()> {
+        let result = match result {
+            Some(value) => Some(
+                serde_json::to_string(value)
+                    .map_err(|error| HubError::InvalidRequest(error.to_string()))?,
+            ),
+            None => None,
+        };
+        self.store.finish_journal(
+            authority,
+            &grant.grant_id,
+            &operation.operation_id,
+            state,
+            code.map(RejectCode::wire_code),
+            detail,
+            result.as_deref(),
+        )?;
+        Ok(())
+    }
+
+    async fn dispatch_approval(
+        &self,
+        binding: &AuthorityBinding,
+        grant: &Grant,
+        operation: &RoutedOperation,
+        digest: &str,
+        resolved: &ResolvedTarget,
+    ) -> HubResult<OperationReceipt> {
+        let authority = binding.authority.as_str();
+        let (public_id, decision, supplied_digest, supplied_version) = match &operation.payload {
+            OperationPayload::Approval {
+                public_id,
+                decision,
+                digest_hex,
+                version,
+            } => (public_id, decision, digest_hex, *version),
+            _ => {
+                return Err(HubError::InvalidRequest(
+                    "approval payload is missing".into(),
+                ))
+            }
+        };
+        let session = resolved.session.as_ref().ok_or(HubError::SessionNotFound)?;
+        let alias = match self
+            .store
+            .approval_by_public(authority, public_id.as_str())?
+        {
+            Some(alias) => alias,
+            None => {
+                return self.deny_error(
+                    authority,
+                    grant,
+                    operation,
+                    digest,
+                    &HubError::ApprovalNotFound,
+                    Some(&resolved.instance.public_id),
+                    Some(&session.public_id),
+                    Some(&resolved.instance.incarnation),
+                )
+            }
+        };
+        if alias.registration != resolved.instance.registration
+            || alias.incarnation != resolved.instance.incarnation
+            || alias.public_session != session.public_id
+            || alias.retired
+            || !alias.active
+        {
+            return self.deny_error(
+                authority,
+                grant,
+                operation,
+                digest,
+                &HubError::ApprovalNotFound,
+                Some(&resolved.instance.public_id),
+                Some(&session.public_id),
+                Some(&resolved.instance.incarnation),
+            );
+        }
+        if alias.decision.is_some() {
+            return self.deny_error(
+                authority,
+                grant,
+                operation,
+                digest,
+                &HubError::AlreadyDecided,
+                Some(&resolved.instance.public_id),
+                Some(&session.public_id),
+                Some(&resolved.instance.incarnation),
+            );
+        }
+        let expires_at = alias.expires_at_unix_ms;
+        if expires_at <= now_unix_ms() {
+            return self.deny_error(
+                authority,
+                grant,
+                operation,
+                digest,
+                &HubError::Expired,
+                Some(&resolved.instance.public_id),
+                Some(&session.public_id),
+                Some(&resolved.instance.incarnation),
+            );
+        }
+        let expected = digest_hex(&approval_digest_v2(
+            alias.public_id.as_str(),
+            alias.public_session.as_str(),
+            &alias.tool_name,
+            &alias.call_id,
+            &alias.reason,
+            alias.version,
+            alias.expires_at_unix_ms,
+        ));
+        if supplied_version != alias.version
+            || !constant_time_eq(expected.as_bytes(), supplied_digest.as_bytes())
+        {
+            return self.deny_error(
+                authority,
+                grant,
+                operation,
+                digest,
+                &HubError::ApprovalGuardMismatch,
+                Some(&resolved.instance.public_id),
+                Some(&session.public_id),
+                Some(&resolved.instance.incarnation),
+            );
+        }
+        let permit = self
+            .isolation
+            .try_begin_operation(&resolved.instance.public_id)?;
+        let entry = NewJournal {
+            grant_id: &grant.grant_id,
+            operation_id: &operation.operation_id,
+            digest,
+            kind: operation.kind.wire_code(),
+            instance_public: Some(&resolved.instance.public_id),
+            public_session: Some(&session.public_id),
+            incarnation: Some(&resolved.instance.incarnation),
+        };
+        let decision_key = match decision {
+            Decision::Approve => "approve",
+            Decision::Reject => "reject",
+        };
+        let admission = self.store.admit_approval(
+            authority,
+            &entry,
+            public_id.as_str(),
+            decision_key,
+            now_unix_ms(),
+        )?;
+        match admission {
+            Admission::Inserted => {}
+            Admission::Existing(row) => return duplicate_receipt(operation, &row, digest),
+            Admission::DecisionTaken => {
+                return Ok(OperationReceipt {
+                    operation_id: operation.operation_id.clone(),
+                    state: ReceiptState::Denied,
+                    instance: Some(resolved.instance.public_id.clone()),
+                    session: Some(PublicSessionId::from_hex(&session.public_id)?),
+                    detail: Some("already_decided".into()),
+                    result: None,
+                });
+            }
+        }
+        let attached = match self.registry.fence(
+            &binding.authority,
+            &resolved.instance.public_id,
+            &resolved.instance.incarnation,
+            resolved.instance.visibility_generation,
+        ) {
+            Ok(attached) => attached,
+            Err(error) => {
+                self.store.release_approval(authority, public_id.as_str())?;
+                self.finish(
+                    authority,
+                    grant,
+                    operation,
+                    JournalState::FailedBeforeDispatch,
+                    Some(RejectCode::StaleTarget),
+                    Some("target_changed_before_dispatch"),
+                    None,
+                )?;
+                drop(permit);
+                return Ok(OperationReceipt {
+                    operation_id: operation.operation_id.clone(),
+                    state: ReceiptState::FailedBeforeDispatch,
+                    instance: Some(resolved.instance.public_id.clone()),
+                    session: Some(PublicSessionId::from_hex(&session.public_id)?),
+                    detail: Some(error.to_string()),
+                    result: None,
+                });
+            }
+        };
+        let request = ApprovalRequest {
+            native_id: alias.native_id.clone(),
+            session: NativeSessionId(alias.native_session.clone()),
+            turn: alias.native_turn.clone().map(NativeTurnId),
+            tool_name: alias.tool_name.clone(),
+            call_id: alias.call_id.clone(),
+            reason: alias.reason.clone(),
+            version: alias.version,
+            expires_at_unix_ms: alias.expires_at_unix_ms,
+            native_guard: alias.native_guard.clone(),
+        };
+        let deadline = self.isolation.deadline(operation.deadline_ms);
+        let call = attached
+            .connection
+            .resolve_approval(&request, decision.clone());
+        let outcome = match tokio::time::timeout(deadline, call).await {
+            Err(_) => NativeCallOutcome::Unknown("deadline exceeded".into()),
+            Ok(Ok(outcome)) => NativeCallOutcome::from(outcome),
+            Ok(Err(error)) => NativeCallOutcome::from_error(error),
+        };
+        let state = outcome.state();
+        let code = outcome.code();
+        let detail = outcome.detail();
+        let result = outcome.result();
+        drop(permit);
+        self.store
+            .complete_approval(authority, public_id.as_str(), state_label(state))?;
+        self.finish(
+            authority,
+            grant,
+            operation,
+            state,
+            code,
+            Some(&detail),
+            result.as_ref(),
+        )?;
+        Ok(OperationReceipt {
+            operation_id: operation.operation_id.clone(),
+            state: receipt_state(state),
+            instance: Some(resolved.instance.public_id.clone()),
+            session: Some(PublicSessionId::from_hex(&session.public_id)?),
+            detail: Some(detail),
+            result,
+        })
+    }
+
+    async fn dispatch_answer(
+        &self,
+        binding: &AuthorityBinding,
+        grant: &Grant,
+        operation: &RoutedOperation,
+        digest: &str,
+        resolved: &ResolvedTarget,
+    ) -> HubResult<OperationReceipt> {
+        let authority = binding.authority.as_str();
+        let (public_id, answer) = match &operation.payload {
+            OperationPayload::Question { public_id, answer } => (public_id, answer),
+            _ => {
+                return Err(HubError::InvalidRequest(
+                    "question payload is missing".into(),
+                ))
+            }
+        };
+        let session = resolved.session.as_ref().ok_or(HubError::SessionNotFound)?;
+        let alias = match self
+            .store
+            .question_by_public(authority, public_id.as_str())?
+        {
+            Some(alias) => alias,
+            None => {
+                return self.deny_error(
+                    authority,
+                    grant,
+                    operation,
+                    digest,
+                    &HubError::QuestionNotFound,
+                    Some(&resolved.instance.public_id),
+                    Some(&session.public_id),
+                    Some(&resolved.instance.incarnation),
+                )
+            }
+        };
+        if alias.registration != resolved.instance.registration
+            || alias.incarnation != resolved.instance.incarnation
+            || alias.public_session != session.public_id
+            || alias.retired
+            || !alias.active
+        {
+            return self.deny_error(
+                authority,
+                grant,
+                operation,
+                digest,
+                &HubError::QuestionNotFound,
+                Some(&resolved.instance.public_id),
+                Some(&session.public_id),
+                Some(&resolved.instance.incarnation),
+            );
+        }
+        if alias.answered {
+            return self.deny_error(
+                authority,
+                grant,
+                operation,
+                digest,
+                &HubError::AlreadyDecided,
+                Some(&resolved.instance.public_id),
+                Some(&session.public_id),
+                Some(&resolved.instance.incarnation),
+            );
+        }
+        if alias.expires_at_unix_ms <= now_unix_ms() {
+            return self.deny_error(
+                authority,
+                grant,
+                operation,
+                digest,
+                &HubError::Expired,
+                Some(&resolved.instance.public_id),
+                Some(&session.public_id),
+                Some(&resolved.instance.incarnation),
+            );
+        }
+        if !valid_answer(
+            &alias.options,
+            alias.allows_free_text,
+            alias.answers,
+            answer,
+        ) {
+            return Err(HubError::InvalidRequest(
+                "answer does not fit the question options".into(),
+            ));
+        }
+        let permit = self
+            .isolation
+            .try_begin_operation(&resolved.instance.public_id)?;
+        let entry = NewJournal {
+            grant_id: &grant.grant_id,
+            operation_id: &operation.operation_id,
+            digest,
+            kind: operation.kind.wire_code(),
+            instance_public: Some(&resolved.instance.public_id),
+            public_session: Some(&session.public_id),
+            incarnation: Some(&resolved.instance.incarnation),
+        };
+        let admission =
+            self.store
+                .admit_answer(authority, &entry, public_id.as_str(), now_unix_ms())?;
+        match admission {
+            Admission::Inserted => {}
+            Admission::Existing(row) => return duplicate_receipt(operation, &row, digest),
+            Admission::DecisionTaken => {
+                return Ok(OperationReceipt {
+                    operation_id: operation.operation_id.clone(),
+                    state: ReceiptState::Denied,
+                    instance: Some(resolved.instance.public_id.clone()),
+                    session: Some(PublicSessionId::from_hex(&session.public_id)?),
+                    detail: Some("already_answered".into()),
+                    result: None,
+                });
+            }
+        }
+        let attached = match self.registry.fence(
+            &binding.authority,
+            &resolved.instance.public_id,
+            &resolved.instance.incarnation,
+            resolved.instance.visibility_generation,
+        ) {
+            Ok(attached) => attached,
+            Err(error) => {
+                self.store.release_question(authority, public_id.as_str())?;
+                self.finish(
+                    authority,
+                    grant,
+                    operation,
+                    JournalState::FailedBeforeDispatch,
+                    Some(RejectCode::StaleTarget),
+                    Some("target_changed_before_dispatch"),
+                    None,
+                )?;
+                drop(permit);
+                return Ok(OperationReceipt {
+                    operation_id: operation.operation_id.clone(),
+                    state: ReceiptState::FailedBeforeDispatch,
+                    instance: Some(resolved.instance.public_id.clone()),
+                    session: Some(PublicSessionId::from_hex(&session.public_id)?),
+                    detail: Some(error.to_string()),
+                    result: None,
+                });
+            }
+        };
+        let request = QuestionRequest {
+            native_id: alias.native_id.clone(),
+            session: NativeSessionId(alias.native_session.clone()),
+            turn: alias.native_turn.clone().map(NativeTurnId),
+            prompt: alias.prompt.clone(),
+            options: alias.options.clone(),
+            allows_free_text: alias.allows_free_text,
+            answers: alias.answers,
+            version: alias.version,
+            expires_at_unix_ms: alias.expires_at_unix_ms,
+            native_guard: alias.native_guard.clone(),
+        };
+        let deadline = self.isolation.deadline(operation.deadline_ms);
+        let call = attached
+            .connection
+            .answer_question(&request, answer.clone());
+        let outcome = match tokio::time::timeout(deadline, call).await {
+            Err(_) => NativeCallOutcome::Unknown("deadline exceeded".into()),
+            Ok(Ok(outcome)) => NativeCallOutcome::from(outcome),
+            Ok(Err(error)) => NativeCallOutcome::from_error(error),
+        };
+        let state = outcome.state();
+        let code = outcome.code();
+        let detail = outcome.detail();
+        let result = outcome.result();
+        drop(permit);
+        self.store
+            .complete_question(authority, public_id.as_str(), state_label(state))?;
+        self.finish(
+            authority,
+            grant,
+            operation,
+            state,
+            code,
+            Some(&detail),
+            result.as_ref(),
+        )?;
+        Ok(OperationReceipt {
+            operation_id: operation.operation_id.clone(),
+            state: receipt_state(state),
+            instance: Some(resolved.instance.public_id.clone()),
+            session: Some(PublicSessionId::from_hex(&session.public_id)?),
+            detail: Some(detail),
+            result,
+        })
+    }
+
+    async fn invoke(
+        &self,
+        authority: &str,
+        operation: &RoutedOperation,
+        resolved: &ResolvedTarget,
+        attached: &AttachedInstance,
+        deadline: Duration,
+    ) -> NativeCallOutcome {
+        if matches!(&operation.kind, OperationKind::ListInstances) {
+            return match self.store.instances(authority) {
+                Ok(rows) => {
+                    let instances: Vec<serde_json::Value> = rows
+                        .into_iter()
+                        .filter(|row| row.checked)
+                        .map(|row| {
+                            serde_json::json!({
+                                "instance_id": row.public_id,
+                                "product_key": row.product_key,
+                                "label": row.label,
+                                "availability": row.availability,
+                            })
+                        })
+                        .collect();
+                    NativeCallOutcome::Value(
+                        ReceiptState::Confirmed,
+                        serde_json::json!({ "instances": instances }),
+                    )
+                }
+                Err(error) => NativeCallOutcome::from_hub_error(&HubError::from(error)),
+            };
+        }
+        if matches!(&operation.kind, OperationKind::ListSessions) {
+            return match self
+                .inventory
+                .visible_sessions(authority, &resolved.instance)
+            {
+                Ok(rows) => {
+                    let sessions: Vec<serde_json::Value> = rows
+                        .into_iter()
+                        .map(|row| {
+                            serde_json::json!({
+                                "session_id": row.public_id,
+                                "title": row.title,
+                                "updated_at_unix_ms": row.updated_at_unix_ms,
+                                "stale": row.stale,
+                                "verified_target": row.verified_target,
+                            })
+                        })
+                        .collect();
+                    NativeCallOutcome::Value(
+                        ReceiptState::Confirmed,
+                        serde_json::json!({ "sessions": sessions }),
+                    )
+                }
+                Err(error) => NativeCallOutcome::from_hub_error(&error),
+            };
+        }
+        let session = match &resolved.session {
+            Some(session) => session,
+            None => {
+                return NativeCallOutcome::Rejected(
+                    RejectCode::InvalidRequest,
+                    "operation requires a session".into(),
+                )
+            }
+        };
+        match &operation.kind {
+            OperationKind::ReadHistory => {
+                let (cursor, limit) = match &operation.payload {
+                    OperationPayload::ReadHistory { cursor, limit } => (cursor.clone(), *limit),
+                    _ => (None, 50),
+                };
+                let limit = limit.clamp(1, 200);
+                let native = NativeSessionId(session.native_id.clone());
+                let call = attached.connection.read_history(&native, cursor, limit);
+                match tokio::time::timeout(deadline, call).await {
+                    Err(_) => NativeCallOutcome::Unknown("deadline exceeded".into()),
+                    Ok(Ok(page)) => NativeCallOutcome::Value(
+                        ReceiptState::Confirmed,
+                        serde_json::to_value(page).unwrap_or(serde_json::Value::Null),
+                    ),
+                    Ok(Err(error)) => NativeCallOutcome::from_error(error),
+                }
+            }
+            OperationKind::ReadState => {
+                let native = NativeSessionId(session.native_id.clone());
+                let call = attached.connection.read_state(&native);
+                match tokio::time::timeout(deadline, call).await {
+                    Err(_) => NativeCallOutcome::Unknown("deadline exceeded".into()),
+                    Ok(Ok(state)) => NativeCallOutcome::Value(
+                        ReceiptState::Confirmed,
+                        serde_json::to_value(state).unwrap_or(serde_json::Value::Null),
+                    ),
+                    Ok(Err(error)) => NativeCallOutcome::from_error(error),
+                }
+            }
+            OperationKind::ListModels => {
+                let native = NativeSessionId(session.native_id.clone());
+                let call = attached.connection.models(&native);
+                match tokio::time::timeout(deadline, call).await {
+                    Err(_) => NativeCallOutcome::Unknown("deadline exceeded".into()),
+                    Ok(Ok(catalog)) => NativeCallOutcome::Value(
+                        ReceiptState::Confirmed,
+                        model_catalog_json(&catalog),
+                    ),
+                    Ok(Err(error)) => NativeCallOutcome::from_error(error),
+                }
+            }
+            OperationKind::QueueList => {
+                let native = NativeSessionId(session.native_id.clone());
+                let call = attached.connection.queue(&native);
+                match tokio::time::timeout(deadline, call).await {
+                    Err(_) => NativeCallOutcome::Unknown("deadline exceeded".into()),
+                    Ok(Ok(entries)) => NativeCallOutcome::Value(
+                        ReceiptState::Confirmed,
+                        serde_json::to_value(entries).unwrap_or(serde_json::Value::Null),
+                    ),
+                    Ok(Err(error)) => NativeCallOutcome::from_error(error),
+                }
+            }
+            _ => {
+                let command = match native_command(operation, session) {
+                    Ok(command) => command,
+                    Err(error) => return NativeCallOutcome::from_hub_error(&error),
+                };
+                let call = attached.connection.execute(command);
+                match tokio::time::timeout(deadline, call).await {
+                    Err(_) => NativeCallOutcome::Unknown("deadline exceeded".into()),
+                    Ok(Ok(outcome)) => NativeCallOutcome::from(outcome),
+                    Ok(Err(error)) => NativeCallOutcome::from_error(error),
+                }
+            }
+        }
+    }
+
+    fn finish_native(
+        &self,
+        authority: &str,
+        grant: &Grant,
+        operation: &RoutedOperation,
+        outcome: NativeCallOutcome,
+        instance: Option<String>,
+        session: Option<PublicSessionId>,
+    ) -> HubResult<OperationReceipt> {
+        let state = outcome.state();
+        let code = outcome.code();
+        let detail = outcome.detail();
+        let mut result = outcome.result();
+        // An attachment open mints a public handle bound to this grant,
+        // session and incarnation; the native handle never leaves the Host, and
+        // the durable receipt stores only the public handle so recovery returns
+        // the same usable value.
+        if state == JournalState::Confirmed && operation.kind == OperationKind::AttachmentOpen {
+            if let Some(native_handle) = result
+                .as_ref()
+                .and_then(|value| value.get("native_receipt"))
+                .and_then(|value| value.as_str())
+            {
+                if let (Some(instance), Some(session)) = (instance.as_deref(), session.as_ref()) {
+                    if let Ok(Some(row)) = self.store.instance_by_public(authority, instance) {
+                        let handle = random_hex(16);
+                        self.store.insert_attachment(
+                            authority,
+                            &handle,
+                            &grant.grant_id,
+                            &row.registration,
+                            &row.incarnation,
+                            session.as_str(),
+                            native_handle,
+                            row.visibility_generation,
+                        )?;
+                        result = Some(serde_json::json!({ "handle": handle }));
+                    }
+                }
+            }
+        }
+        if state == JournalState::Confirmed && operation.kind == OperationKind::AttachmentClose {
+            if let OperationPayload::AttachmentClose { handle, .. } = &operation.payload {
+                self.store.close_attachment(authority, handle)?;
+            }
+        }
+        self.finish(
+            authority,
+            grant,
+            operation,
+            state,
+            code,
+            Some(&detail),
+            result.as_ref(),
+        )?;
+        Ok(OperationReceipt {
+            operation_id: operation.operation_id.clone(),
+            state: receipt_state(state),
+            instance,
+            session,
+            detail: Some(detail),
+            result,
+        })
+    }
+}
+
+struct ResolvedTarget {
+    instance: InstanceRow,
+    session: Option<SessionRow>,
+    attachment: Option<AttachmentRow>,
+}
+
+struct WatchContext {
+    store: Arc<Store>,
+    registry: Arc<Registry>,
+    authority: String,
+    grant_id: String,
+    instance: String,
+    session: PublicSessionId,
+    native: String,
+    incarnation: String,
+    generation: u64,
+}
+
+async fn forward_watch(
+    mut stream: WatchStream,
+    context: WatchContext,
+    sender: mpsc::Sender<RoutedEvent>,
+) {
+    loop {
+        let Some(event) = stream.events.recv().await else {
+            return;
+        };
+        let grant_active = matches!(
+            context.store.grant_by_id(&context.authority, &context.grant_id),
+            Ok(Some(grant)) if grant.revoked_at.is_none()
+        );
+        if !grant_active
+            || !context.registry.is_publishable(
+                &context.authority,
+                &context.instance,
+                &context.incarnation,
+                context.generation,
+            )
+        {
+            let reason = if grant_active { "unshared" } else { "revoked" };
+            let _ = sender
+                .send(RoutedEvent::Gap {
+                    instance: context.instance.clone(),
+                    reason: reason.into(),
+                })
+                .await;
+            return;
+        }
+        let Some(routed) = map_event(&context, event) else {
+            continue;
+        };
+        match sender.try_send(routed) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                // Bounded buffer: report one scoped gap instead of growing or
+                // replaying. Other instances have independent buffers.
+                if sender
+                    .send(RoutedEvent::Gap {
+                        instance: context.instance.clone(),
+                        reason: "overflow".into(),
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => return,
+        }
+    }
+}
+
+fn map_event(context: &WatchContext, event: SourceEvent) -> Option<RoutedEvent> {
+    match event {
+        SourceEvent::SessionUpserted(summary) => {
+            if summary.native_id.0 != context.native {
+                return None;
+            }
+            Some(RoutedEvent::SessionUpserted {
+                instance: context.instance.clone(),
+                session: context.session.clone(),
+                title: summary.title,
+                stale: false,
+            })
+        }
+        SourceEvent::SessionWithdrawn { native_id } => {
+            if native_id.0 != context.native {
+                return None;
+            }
+            Some(RoutedEvent::SessionWithdrawn {
+                instance: context.instance.clone(),
+                session: context.session.clone(),
+            })
+        }
+        SourceEvent::HistoryBatch {
+            session,
+            from,
+            messages,
+            cursor,
+        } => {
+            if session.0 != context.native {
+                return None;
+            }
+            Some(RoutedEvent::HistoryBatch {
+                session: context.session.clone(),
+                from,
+                messages,
+                cursor,
+            })
+        }
+        SourceEvent::HistoryReset { session, reason } => {
+            if session.0 != context.native {
+                return None;
+            }
+            let _ = reason;
+            Some(RoutedEvent::HistoryReset {
+                session: context.session.clone(),
+                reason: "source reset".into(),
+            })
+        }
+        SourceEvent::ApprovalRequested(request) => {
+            if request.session.0 != context.native {
+                return None;
+            }
+            let alias = context
+                .store
+                .alias_approval(
+                    &context.authority,
+                    &registration_of(context)?,
+                    &context.incarnation,
+                    context.session.as_str(),
+                    &request,
+                )
+                .ok()?;
+            if alias.retired || !alias.active {
+                return None;
+            }
+            let digest = digest_hex(&approval_digest_v2(
+                alias.public_id.as_str(),
+                alias.public_session.as_str(),
+                &alias.tool_name,
+                &alias.call_id,
+                &alias.reason,
+                alias.version,
+                alias.expires_at_unix_ms,
+            ));
+            Some(RoutedEvent::ApprovalRequested {
+                instance: context.instance.clone(),
+                approval: RoutedApproval {
+                    approval_id: PublicApprovalId::from_hex(alias.public_id).ok()?,
+                    session: context.session.clone(),
+                    tool_name: alias.tool_name,
+                    call_id: alias.call_id,
+                    reason: alias.reason,
+                    version: alias.version,
+                    expires_at_unix_ms: alias.expires_at_unix_ms,
+                    digest_hex: digest,
+                },
+            })
+        }
+        SourceEvent::ApprovalResolved { native_id } => {
+            let alias = context
+                .store
+                .approval_by_native(
+                    &context.authority,
+                    &registration_of(context)?,
+                    &context.incarnation,
+                    &native_id,
+                )
+                .ok()??;
+            if alias.retired || !alias.active {
+                return None;
+            }
+            Some(RoutedEvent::ApprovalResolved {
+                approval: PublicApprovalId::from_hex(alias.public_id).ok()?,
+            })
+        }
+        SourceEvent::QuestionRequested(request) => {
+            if request.session.0 != context.native {
+                return None;
+            }
+            let alias = context
+                .store
+                .alias_question(
+                    &context.authority,
+                    &registration_of(context)?,
+                    &context.incarnation,
+                    context.session.as_str(),
+                    &request,
+                )
+                .ok()?;
+            if alias.retired || !alias.active {
+                return None;
+            }
+            Some(RoutedEvent::QuestionRequested {
+                instance: context.instance.clone(),
+                question: RoutedQuestion {
+                    question_id: PublicQuestionId::from_hex(alias.public_id).ok()?,
+                    session: context.session.clone(),
+                    prompt: alias.prompt,
+                    options: alias.options,
+                    allows_free_text: alias.allows_free_text,
+                    answers: alias.answers,
+                    version: alias.version,
+                    expires_at_unix_ms: alias.expires_at_unix_ms,
+                },
+            })
+        }
+        SourceEvent::QuestionResolved { native_id } => {
+            let row = context
+                .store
+                .question_by_native(
+                    &context.authority,
+                    &registration_of(context)?,
+                    &context.incarnation,
+                    &native_id,
+                )
+                .ok()??;
+            if row.retired || !row.active {
+                return None;
+            }
+            Some(RoutedEvent::QuestionResolved {
+                question: PublicQuestionId::from_hex(row.public_id).ok()?,
+            })
+        }
+        SourceEvent::QueueChanged { session, entries } => {
+            if session.0 != context.native {
+                return None;
+            }
+            Some(RoutedEvent::QueueChanged {
+                session: context.session.clone(),
+                entries,
+            })
+        }
+        SourceEvent::Gap { .. } => Some(RoutedEvent::Gap {
+            instance: context.instance.clone(),
+            reason: "source_gap".into(),
+        }),
+    }
+}
+
+fn registration_of(context: &WatchContext) -> Option<String> {
+    Some(
+        context
+            .store
+            .session_by_public(&context.authority, context.session.as_str())
+            .ok()??
+            .registration,
+    )
+}
+
+fn model_catalog_json(catalog: &ModelCatalog) -> serde_json::Value {
+    let models: Vec<serde_json::Value> = catalog
+        .models
+        .iter()
+        .map(|model| {
+            serde_json::json!({
+                "id": model.id,
+                "label": model.label,
+                "efforts": model.efforts,
+                "default_effort": model.default_effort,
+            })
+        })
+        .collect();
+    serde_json::json!({ "models": models })
+}
+
+/// Native call outcome normalized for journaling.
+#[derive(Clone, Debug)]
+enum NativeCallOutcome {
+    Confirmed(serde_json::Value),
+    Rejected(RejectCode, String),
+    Unknown(String),
+    Value(ReceiptState, serde_json::Value),
+}
+
+impl NativeCallOutcome {
+    fn from(outcome: crate::types::ExecutionOutcome) -> Self {
+        match outcome {
+            crate::types::ExecutionOutcome::Confirmed(receipt) => {
+                Self::Confirmed(serde_json::json!({ "native_receipt": receipt.native_receipt }))
+            }
+            crate::types::ExecutionOutcome::Rejected { code, .. } => {
+                Self::Rejected(code, "source rejected the operation".into())
+            }
+            crate::types::ExecutionOutcome::Unknown { .. } => {
+                Self::Unknown("native outcome is uncertain".into())
+            }
+        }
+    }
+
+    fn from_error(error: AdapterError) -> Self {
+        match error {
+            AdapterError::Unsupported => {
+                Self::Rejected(RejectCode::Unsupported, "unsupported by source".into())
+            }
+            AdapterError::AttachmentRejected(_) => {
+                Self::Rejected(RejectCode::ScopeDenied, "attachment was rejected".into())
+            }
+            AdapterError::Transport(_) | AdapterError::Protocol(_) | AdapterError::Internal(_) => {
+                Self::Unknown("native outcome is uncertain".into())
+            }
+        }
+    }
+
+    fn from_hub_error(error: &HubError) -> Self {
+        match error {
+            HubError::InvalidRequest(_) => {
+                Self::Rejected(RejectCode::InvalidRequest, "invalid native request".into())
+            }
+            HubError::ScopeDenied => Self::Rejected(RejectCode::ScopeDenied, "scope denied".into()),
+            _ => Self::Unknown("native outcome is uncertain".into()),
+        }
+    }
+
+    fn state(&self) -> JournalState {
+        match self {
+            Self::Confirmed(_) | Self::Value(ReceiptState::Confirmed, _) => JournalState::Confirmed,
+            Self::Value(ReceiptState::Rejected, _) | Self::Rejected(..) => JournalState::Rejected,
+            Self::Value(ReceiptState::Unknown, _) | Self::Unknown(_) => JournalState::Unknown,
+            Self::Value(ReceiptState::Denied, _) => JournalState::Denied,
+            _ => JournalState::Unknown,
+        }
+    }
+
+    fn code(&self) -> Option<RejectCode> {
+        match self {
+            Self::Rejected(code, _) => Some(*code),
+            Self::Value(ReceiptState::Rejected, _) => Some(RejectCode::Internal),
+            _ => None,
+        }
+    }
+
+    fn detail(&self) -> String {
+        match self {
+            Self::Confirmed(_) => "source confirmed acceptance".into(),
+            Self::Rejected(_, detail) => detail.clone(),
+            Self::Unknown(detail) => detail.clone(),
+            Self::Value(state, _) => format!("read {state:?}"),
+        }
+    }
+
+    fn result(&self) -> Option<serde_json::Value> {
+        match self {
+            Self::Confirmed(value) => Some(value.clone()),
+            Self::Value(_, value) => Some(value.clone()),
+            _ => None,
+        }
+    }
+}
+
+fn native_command(operation: &RoutedOperation, session: &SessionRow) -> HubResult<NativeCommand> {
+    let session_id = NativeSessionId(session.native_id.clone());
+    Ok(match &operation.payload {
+        OperationPayload::SendText { text } => NativeCommand::Send {
+            request_id: operation.operation_id.clone(),
+            session: session_id,
+            input: TurnInput::Text(text.clone()),
+        },
+        OperationPayload::Steer { turn, text } => NativeCommand::Send {
+            request_id: operation.operation_id.clone(),
+            session: session_id,
+            input: TurnInput::Steer {
+                turn: NativeTurnId(turn.clone()),
+                text: text.clone(),
+            },
+        },
+        OperationPayload::Interrupt { turn } => NativeCommand::Interrupt {
+            session: session_id,
+            turn: turn.clone().map(NativeTurnId),
+        },
+        OperationPayload::Fork { from_turn } => NativeCommand::Fork {
+            session: session_id,
+            from_turn: from_turn.clone().map(NativeTurnId),
+        },
+        OperationPayload::SetModel { model, effort } => NativeCommand::SetModel {
+            session: session_id,
+            model: model.clone(),
+            effort: effort.clone(),
+        },
+        OperationPayload::QueueEdit { item, text } => NativeCommand::QueueEdit {
+            session: session_id,
+            item: item.clone(),
+            text: text.clone(),
+        },
+        OperationPayload::QueueRemove { item } => NativeCommand::QueueRemove {
+            session: session_id,
+            item: item.clone(),
+        },
+        OperationPayload::QueuePromote { item } => NativeCommand::QueuePromote {
+            session: session_id,
+            item: item.clone(),
+        },
+        OperationPayload::AttachmentOpen { attachment } => NativeCommand::AttachmentOpen {
+            session: session_id,
+            attachment: attachment.clone(),
+        },
+        OperationPayload::AttachmentPull {
+            handle,
+            offset,
+            len,
+        } => NativeCommand::AttachmentPull {
+            handle: handle.clone(),
+            offset: *offset,
+            len: *len,
+        },
+        OperationPayload::AttachmentClose { handle } => NativeCommand::AttachmentClose {
+            handle: handle.clone(),
+        },
+        _ => {
+            return Err(HubError::InvalidRequest(
+                "operation has no native command".into(),
+            ))
+        }
+    })
+}
+
+fn payload_matches(kind: &OperationKind, payload: &OperationPayload) -> bool {
+    matches!(
+        (kind, payload),
+        (
+            OperationKind::ReadHistory,
+            OperationPayload::ReadHistory { .. }
+        ) | (OperationKind::Send, OperationPayload::SendText { .. })
+            | (OperationKind::Send, OperationPayload::Steer { .. })
+            | (OperationKind::Interrupt, OperationPayload::Interrupt { .. })
+            | (OperationKind::Fork, OperationPayload::Fork { .. })
+            | (OperationKind::SetModel, OperationPayload::SetModel { .. })
+            | (OperationKind::Approve, OperationPayload::Approval { .. })
+            | (
+                OperationKind::AnswerQuestion,
+                OperationPayload::Question { .. }
+            )
+            | (OperationKind::QueueEdit, OperationPayload::QueueEdit { .. })
+            | (
+                OperationKind::QueueRemove,
+                OperationPayload::QueueRemove { .. }
+            )
+            | (
+                OperationKind::QueuePromote,
+                OperationPayload::QueuePromote { .. }
+            )
+            | (
+                OperationKind::AttachmentOpen,
+                OperationPayload::AttachmentOpen { .. }
+            )
+            | (
+                OperationKind::AttachmentPull,
+                OperationPayload::AttachmentPull { .. }
+            )
+            | (
+                OperationKind::AttachmentClose,
+                OperationPayload::AttachmentClose { .. }
+            )
+            | (OperationKind::ListModels, OperationPayload::ListModels)
+            | (OperationKind::QueueList, OperationPayload::QueueList)
+            | (OperationKind::ReadState, OperationPayload::None)
+            | (OperationKind::ListInstances, OperationPayload::None)
+            | (OperationKind::ListSessions, OperationPayload::None)
+            | (OperationKind::Watch, OperationPayload::None)
+            | (OperationKind::Unknown(_), _)
+    )
+}
+
+fn is_mutating(kind: &OperationKind) -> bool {
+    matches!(
+        kind,
+        OperationKind::Send
+            | OperationKind::Interrupt
+            | OperationKind::Fork
+            | OperationKind::SetModel
+            | OperationKind::QueueEdit
+            | OperationKind::QueueRemove
+            | OperationKind::QueuePromote
+            | OperationKind::Approve
+            | OperationKind::AnswerQuestion
+    )
+}
+
+fn operation_digest(operation: &RoutedOperation) -> HubResult<String> {
+    #[derive(Serialize)]
+    struct Canonical<'a> {
+        protocol_version: u32,
+        target: &'a OperationTarget,
+        kind: &'a OperationKind,
+        payload: &'a OperationPayload,
+    }
+    let canonical = Canonical {
+        protocol_version: operation.protocol_version,
+        target: &operation.target,
+        kind: &operation.kind,
+        payload: &operation.payload,
+    };
+    let encoded = serde_json::to_vec(&canonical)
+        .map_err(|error| HubError::InvalidRequest(error.to_string()))?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"whalerein/hub-operation/v1");
+    hasher.update([0u8]);
+    hasher.update(encoded);
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn duplicate_receipt(
+    operation: &RoutedOperation,
+    row: &JournalRow,
+    digest: &str,
+) -> HubResult<OperationReceipt> {
+    if row.digest != digest {
+        return Err(HubError::OperationConflict(operation.operation_id.clone()));
+    }
+    Ok(receipt_from_journal(row))
+}
+
+fn receipt_from_journal(row: &JournalRow) -> OperationReceipt {
+    OperationReceipt {
+        operation_id: row.operation_id.clone(),
+        state: receipt_state(row.state),
+        instance: row.instance_public.clone(),
+        session: row
+            .public_session
+            .as_deref()
+            .and_then(|value| PublicSessionId::from_hex(value).ok()),
+        detail: row.detail.clone(),
+        result: row
+            .result
+            .as_deref()
+            .and_then(|value| serde_json::from_str(value).ok()),
+    }
+}
+
+fn receipt_state(state: JournalState) -> ReceiptState {
+    match state {
+        JournalState::Admitted => ReceiptState::Admitted,
+        JournalState::Confirmed => ReceiptState::Confirmed,
+        JournalState::Rejected => ReceiptState::Rejected,
+        JournalState::Unknown => ReceiptState::Unknown,
+        JournalState::Denied => ReceiptState::Denied,
+        JournalState::FailedBeforeDispatch => ReceiptState::FailedBeforeDispatch,
+    }
+}
+
+fn state_label(state: JournalState) -> &'static str {
+    match state {
+        JournalState::Admitted => "admitted",
+        JournalState::Confirmed => "confirmed",
+        JournalState::Rejected => "rejected",
+        JournalState::Unknown => "unknown",
+        JournalState::Denied => "denied",
+        JournalState::FailedBeforeDispatch => "failed_before_dispatch",
+    }
+}
+
+fn denial_for(error: &HubError) -> (JournalState, Option<RejectCode>, &'static str) {
+    match error {
+        HubError::NotChecked => (
+            JournalState::Denied,
+            Some(RejectCode::ScopeDenied),
+            "instance_not_checked",
+        ),
+        HubError::Offline => (
+            JournalState::Denied,
+            Some(RejectCode::NotFound),
+            "instance_offline",
+        ),
+        HubError::StaleTarget => (
+            JournalState::Denied,
+            Some(RejectCode::StaleTarget),
+            "stale_target",
+        ),
+        HubError::ScopeDenied => (
+            JournalState::Denied,
+            Some(RejectCode::ScopeDenied),
+            "scope_denied",
+        ),
+        HubError::Unsupported => (
+            JournalState::Rejected,
+            Some(RejectCode::Unsupported),
+            "capability_missing",
+        ),
+        HubError::InstanceNotFound => (
+            JournalState::Denied,
+            Some(RejectCode::NotFound),
+            "instance_not_found",
+        ),
+        HubError::SessionNotFound => (
+            JournalState::Denied,
+            Some(RejectCode::NotFound),
+            "session_not_found",
+        ),
+        HubError::Expired => (JournalState::Denied, Some(RejectCode::Expired), "expired"),
+        HubError::AlreadyDecided => (
+            JournalState::Denied,
+            Some(RejectCode::Conflict),
+            "already_decided",
+        ),
+        HubError::ApprovalNotFound | HubError::QuestionNotFound => (
+            JournalState::Denied,
+            Some(RejectCode::NotFound),
+            "not_found",
+        ),
+        HubError::ApprovalGuardMismatch => (
+            JournalState::Denied,
+            Some(RejectCode::InvalidRequest),
+            "approval_guard_mismatch",
+        ),
+        HubError::InvalidRequest(_) => (
+            JournalState::Denied,
+            Some(RejectCode::InvalidRequest),
+            "invalid_request",
+        ),
+        _ => (JournalState::Denied, None, "denied"),
+    }
+}
+
+fn valid_answer(
+    options: &[crate::types::QuestionOption],
+    allows_free_text: bool,
+    answers: Option<usize>,
+    answer: &QuestionAnswer,
+) -> bool {
+    if let Some(free_text) = &answer.free_text {
+        if !allows_free_text && !free_text.is_empty() {
+            return false;
+        }
+    }
+    if answer.selected.len() > options.len() {
+        return false;
+    }
+    for selected in &answer.selected {
+        if !options.iter().any(|option| &option.id == selected) {
+            return false;
+        }
+    }
+    if let Some(expected) = answers {
+        if answer.selected.len() != expected {
+            return false;
+        }
+    }
+    !(answer.selected.is_empty()
+        && answer
+            .free_text
+            .as_deref()
+            .map(str::is_empty)
+            .unwrap_or(true))
+}
+
+fn error_kind(error: &AdapterError) -> &'static str {
+    match error {
+        AdapterError::Transport(_) => "transport",
+        AdapterError::Protocol(_) => "protocol",
+        AdapterError::Unsupported => "unsupported",
+        AdapterError::AttachmentRejected(_) => "attachment",
+        AdapterError::Internal(_) => "internal",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synthetic::{session, SyntheticAdapter, SyntheticInstanceSpec};
+
+    #[tokio::test]
+    async fn owner_catalog_is_local_only_and_device_catalog_requires_a_grant() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let hub = Hub::open(HubConfig::new(dir.path())).expect("open hub");
+        hub.set_authority(
+            crate::types::AuthorityId::parse("cloud:acct:ws").expect("authority"),
+            ServiceMode::Cloud,
+        )
+        .expect("authority");
+        let adapter = Arc::new(SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
+            "reg-a",
+            "Instance A",
+            "fp-a",
+            StoreKind::Isolated,
+        )
+        .with_session(session("native-1", "One", true, true, None))]));
+        hub.register_adapter(adapter.clone()).expect("adapter");
+        let source = hub.discover().await.expect("discover").remove(0);
+        hub.attach(&source).await.expect("attach");
+
+        // Local owner sees the instance even before a device grant exists.
+        let owner = hub.owner_catalog().expect("owner catalog");
+        assert_eq!(owner.len(), 1);
+        assert!(!owner[0].checked);
+        assert!(hub.attach_state(&owner[0].public_id).is_some());
+        let status = hub.service_status();
+        assert_eq!(status.mode, Some(ServiceMode::Cloud));
+        assert_eq!(status.protocol_version, CURRENT_PROTOCOL_VERSION);
+        assert!(status.enrolled);
+
+        // A device path without a grant discloses nothing.
+        let device = DeviceId::parse("phone").expect("device");
+        assert!(matches!(hub.catalog(&device), Err(HubError::Unauthorized)));
+    }
+}

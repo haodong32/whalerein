@@ -1,0 +1,810 @@
+//! Shared Host vocabulary: authorities, rights, routing identities and source
+//! operation types.
+//!
+//! Public identifiers are opaque. They never encode an OS path, display name,
+//! endpoint or native session identifier. Native identifiers stay inside the
+//! adapter and the operational store.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+/// Routed-source wire protocol shipped with this Hub.
+pub const CURRENT_PROTOCOL_VERSION: u32 = 2;
+
+/// Approval digest domain for public approval/session identifiers.
+pub const APPROVAL_DIGEST_DOMAIN: &str = "whalerein/v2/approval";
+
+/// Opaque service authority. A Cloud account/workspace pair and a Standalone
+/// installation produce different authorities; switching never reuses state.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct AuthorityId(String);
+
+impl AuthorityId {
+    pub fn parse(value: impl Into<String>) -> Result<Self, ValueError> {
+        let value = value.into();
+        if value.is_empty() || value.len() > 128 {
+            return Err(ValueError::new("authority id must be 1..=128 bytes"));
+        }
+        if !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_' | b'.' | b'/'))
+        {
+            return Err(ValueError::new("authority id has unsupported characters"));
+        }
+        Ok(Self(value))
+    }
+
+    /// Cloud authority bound to the server-issued account and workspace.
+    pub fn cloud(account: &str, workspace: &str) -> Result<Self, ValueError> {
+        if account.is_empty() || workspace.is_empty() {
+            return Err(ValueError::new(
+                "cloud authority requires account and workspace",
+            ));
+        }
+        Self::parse(format!("cloud:{account}:{workspace}"))
+    }
+
+    /// Standalone authority bound to the local installation identity.
+    pub fn standalone(installation: &str) -> Result<Self, ValueError> {
+        if installation.is_empty() {
+            return Err(ValueError::new(
+                "standalone authority requires an installation id",
+            ));
+        }
+        Self::parse(format!("standalone:{installation}"))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for AuthorityId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServiceMode {
+    Cloud,
+    Standalone,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct ValueError {
+    message: String,
+}
+
+impl ValueError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+/// One device (or client installation) known to an authority.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct DeviceId(String);
+
+impl DeviceId {
+    pub fn parse(value: impl Into<String>) -> Result<Self, ValueError> {
+        let value = value.into();
+        if value.is_empty() || value.len() > 128 {
+            return Err(ValueError::new("device id must be 1..=128 bytes"));
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for DeviceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Device rights owned by the Host grant, independent of source capability.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rights {
+    pub read: bool,
+    pub watch: bool,
+    pub command: bool,
+    pub approve: bool,
+    pub attach: bool,
+}
+
+impl Rights {
+    pub const NONE: Self = Self {
+        read: false,
+        watch: false,
+        command: false,
+        approve: false,
+        attach: false,
+    };
+
+    pub const FULL: Self = Self {
+        read: true,
+        watch: true,
+        command: true,
+        approve: true,
+        attach: true,
+    };
+
+    pub fn allows(self, right: Right) -> bool {
+        match right {
+            Right::Read => self.read,
+            Right::Watch => self.watch,
+            Right::Command => self.command,
+            Right::Approve => self.approve,
+            Right::Attach => self.attach,
+        }
+    }
+
+    pub fn intersect(self, other: Self) -> Self {
+        Self {
+            read: self.read && other.read,
+            watch: self.watch && other.watch,
+            command: self.command && other.command,
+            approve: self.approve && other.approve,
+            attach: self.attach && other.attach,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Right {
+    Read,
+    Watch,
+    Command,
+    Approve,
+    Attach,
+}
+
+/// Every Host operation is classified before it can be dispatched. Unknown
+/// operations stay denied.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum OperationKind {
+    ListInstances,
+    ListSessions,
+    ReadHistory,
+    ReadState,
+    Watch,
+    Send,
+    Interrupt,
+    Fork,
+    ListModels,
+    SetModel,
+    Approve,
+    AnswerQuestion,
+    QueueList,
+    QueueEdit,
+    QueueRemove,
+    QueuePromote,
+    AttachmentOpen,
+    AttachmentPull,
+    AttachmentClose,
+    Unknown(String),
+}
+
+impl OperationKind {
+    pub fn required_right(&self) -> Option<Right> {
+        match self {
+            Self::ListInstances | Self::ListSessions | Self::ReadHistory | Self::ReadState => {
+                Some(Right::Read)
+            }
+            Self::Watch => Some(Right::Watch),
+            Self::Send
+            | Self::Interrupt
+            | Self::Fork
+            | Self::SetModel
+            | Self::QueueEdit
+            | Self::QueueRemove
+            | Self::QueuePromote => Some(Right::Command),
+            Self::ListModels | Self::QueueList => Some(Right::Read),
+            Self::Approve | Self::AnswerQuestion => Some(Right::Approve),
+            Self::AttachmentOpen | Self::AttachmentPull | Self::AttachmentClose => {
+                Some(Right::Attach)
+            }
+            Self::Unknown(_) => None,
+        }
+    }
+
+    pub fn wire_code(&self) -> &str {
+        match self {
+            Self::ListInstances => "list_instances",
+            Self::ListSessions => "list_sessions",
+            Self::ReadHistory => "read_history",
+            Self::ReadState => "read_state",
+            Self::Watch => "watch",
+            Self::Send => "send",
+            Self::Interrupt => "interrupt",
+            Self::Fork => "fork",
+            Self::ListModels => "list_models",
+            Self::SetModel => "set_model",
+            Self::Approve => "approve",
+            Self::AnswerQuestion => "answer_question",
+            Self::QueueList => "queue_list",
+            Self::QueueEdit => "queue_edit",
+            Self::QueueRemove => "queue_remove",
+            Self::QueuePromote => "queue_promote",
+            Self::AttachmentOpen => "attachment_open",
+            Self::AttachmentPull => "attachment_pull",
+            Self::AttachmentClose => "attachment_close",
+            Self::Unknown(value) => value.as_str(),
+        }
+    }
+}
+
+pub type CapabilitySet = BTreeSet<OperationKind>;
+
+/// Durable registration identity and its current runtime incarnation are
+/// separate facts. A new process gets a new incarnation under the same
+/// registration only when the adapter proves continuity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceIdentity {
+    pub product_key: String,
+    pub registration: String,
+    pub incarnation: String,
+    pub label: String,
+    pub store: StoreKind,
+}
+
+impl InstanceIdentity {
+    pub fn same_incarnation(&self, other: &Self) -> bool {
+        self.registration == other.registration
+            && self.incarnation == other.incarnation
+            && self.product_key == other.product_key
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StoreKind {
+    /// Managed instance with its own session store.
+    Isolated,
+    /// External endpoint that can expose a shared store. A wider read scope
+    /// requires an explicit owner opt-in for `store_id`.
+    Shared { store_id: String, opt_in: bool },
+}
+
+/// Whether a session's membership in the checked scope is proved by source
+/// evidence. Visibility alone, or a known ID, is not proof.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeProof {
+    pub store_id: Option<String>,
+    pub proved_membership: bool,
+    pub evidence: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct NativeSessionId(pub String);
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct NativeTurnId(pub String);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub native_id: NativeSessionId,
+    pub title: String,
+    pub cwd: Option<String>,
+    pub updated_at_unix_ms: i64,
+    pub scope: ScopeProof,
+    /// True when the adapter can prove that this exact runtime can perform
+    /// mutations on the session. Inventory alone never grants mutation.
+    pub verified_target: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Completeness {
+    /// The final page for one scope and generation.
+    Complete,
+    /// The page is a partial view; membership may not be replaced.
+    Partial,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPage {
+    pub sessions: Vec<SessionSummary>,
+    pub next_cursor: Option<String>,
+    pub completeness: Completeness,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryCursor(pub String);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryMessage {
+    pub message_id: String,
+    pub role: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryPage {
+    pub messages: Vec<HistoryMessage>,
+    pub next_cursor: Option<HistoryCursor>,
+    pub complete: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeState {
+    pub session: NativeSessionId,
+    pub phase: String,
+    pub turn: Option<NativeTurnId>,
+    pub selected_model: Option<String>,
+    pub selected_effort: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Interests {
+    pub conversation: bool,
+    pub questions: bool,
+    pub approvals: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    pub native_id: String,
+    pub session: NativeSessionId,
+    pub turn: Option<NativeTurnId>,
+    pub tool_name: String,
+    pub call_id: String,
+    pub reason: String,
+    pub version: i64,
+    pub expires_at_unix_ms: i64,
+    /// Native guard checked at native resolution. Never forwarded publicly.
+    pub native_guard: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionRequest {
+    pub native_id: String,
+    pub session: NativeSessionId,
+    pub turn: Option<NativeTurnId>,
+    pub prompt: String,
+    pub options: Vec<QuestionOption>,
+    pub allows_free_text: bool,
+    pub answers: Option<usize>,
+    pub version: i64,
+    pub expires_at_unix_ms: i64,
+    pub native_guard: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Decision {
+    Approve,
+    Reject,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionAnswer {
+    pub selected: Vec<String>,
+    pub free_text: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueEntry {
+    pub native_id: String,
+    pub position: u32,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TurnInput {
+    Text(String),
+    Steer { turn: NativeTurnId, text: String },
+}
+
+/// Source-specific command after the Host resolved the public session and the
+/// exact target instance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NativeCommand {
+    Send {
+        request_id: String,
+        session: NativeSessionId,
+        input: TurnInput,
+    },
+    Interrupt {
+        session: NativeSessionId,
+        turn: Option<NativeTurnId>,
+    },
+    Fork {
+        session: NativeSessionId,
+        from_turn: Option<NativeTurnId>,
+    },
+    SetModel {
+        session: NativeSessionId,
+        model: String,
+        effort: Option<String>,
+    },
+    QueueList {
+        session: NativeSessionId,
+    },
+    QueueEdit {
+        session: NativeSessionId,
+        item: String,
+        text: String,
+    },
+    QueueRemove {
+        session: NativeSessionId,
+        item: String,
+    },
+    QueuePromote {
+        session: NativeSessionId,
+        item: String,
+    },
+    AttachmentOpen {
+        session: NativeSessionId,
+        attachment: String,
+    },
+    AttachmentPull {
+        handle: String,
+        offset: u64,
+        len: u32,
+    },
+    AttachmentClose {
+        handle: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub native_receipt: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExecutionOutcome {
+    /// The source accepted the exact invocation. Completion still arrives as
+    /// committed history or a typed event.
+    Confirmed(Receipt),
+    /// The source proved the operation did not happen.
+    Rejected { code: RejectCode, detail: String },
+    /// The operation may have executed; never resubmit it automatically.
+    Unknown { detail: String },
+}
+
+impl ExecutionOutcome {
+    pub fn is_confirmed(&self) -> bool {
+        matches!(self, Self::Confirmed(_))
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown { .. })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RejectCode {
+    Unsupported,
+    ScopeDenied,
+    StaleTarget,
+    Busy,
+    Conflict,
+    Expired,
+    NotFound,
+    ProtocolMismatch,
+    InvalidRequest,
+    Internal,
+}
+
+impl RejectCode {
+    pub fn wire_code(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::ScopeDenied => "scope_denied",
+            Self::StaleTarget => "stale_target",
+            Self::Busy => "busy",
+            Self::Conflict => "conflict",
+            Self::Expired => "expired",
+            Self::NotFound => "not_found",
+            Self::ProtocolMismatch => "protocol_mismatch",
+            Self::InvalidRequest => "invalid_request",
+            Self::Internal => "internal",
+        }
+    }
+}
+
+/// Typed source events consumed by the Host and reduced into routed updates.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SourceEvent {
+    SessionUpserted(SessionSummary),
+    SessionWithdrawn {
+        native_id: NativeSessionId,
+    },
+    HistoryBatch {
+        session: NativeSessionId,
+        from: Option<HistoryCursor>,
+        messages: Vec<HistoryMessage>,
+        cursor: HistoryCursor,
+    },
+    /// The view or cursor is no longer valid; request a fresh baseline.
+    HistoryReset {
+        session: NativeSessionId,
+        reason: String,
+    },
+    ApprovalRequested(ApprovalRequest),
+    ApprovalResolved {
+        native_id: String,
+    },
+    QuestionRequested(QuestionRequest),
+    QuestionResolved {
+        native_id: String,
+    },
+    QueueChanged {
+        session: NativeSessionId,
+        entries: Vec<QueueEntry>,
+    },
+    /// A scoped gap: committed history was missed for this instance only.
+    Gap {
+        scope: String,
+        reason: String,
+    },
+}
+
+/// Public (Hub-issued) identifiers.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PublicSessionId(String);
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PublicApprovalId(String);
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct PublicQuestionId(String);
+
+macro_rules! public_id {
+    ($name:ident) => {
+        impl $name {
+            pub fn from_hex(value: impl Into<String>) -> Result<Self, ValueError> {
+                let value = value.into();
+                if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(ValueError::new("public id must be 32 hex characters"));
+                }
+                Ok(Self(value.to_ascii_lowercase()))
+            }
+
+            pub fn generate() -> Self {
+                let mut bytes = [0u8; 16];
+                crate::util::fill_random(&mut bytes);
+                Self(hex::encode(bytes))
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+    };
+}
+
+public_id!(PublicSessionId);
+public_id!(PublicApprovalId);
+public_id!(PublicQuestionId);
+
+/// Digest shown to devices for an approval. Computed over public identifiers and
+/// the reviewed facts only. Native guards stay adapter-private.
+pub fn approval_digest_v2(
+    approval_id: &str,
+    session_id: &str,
+    tool_name: &str,
+    call_id: &str,
+    reason: &str,
+    version: i64,
+    expires_at_unix_ms: i64,
+) -> [u8; 32] {
+    let canonical = format!(
+        "{APPROVAL_DIGEST_DOMAIN}|{}|{}|{}|{}|{}|{version}|{expires_at_unix_ms}",
+        escape_field(approval_id),
+        escape_field(session_id),
+        escape_field(tool_name),
+        escape_field(call_id),
+        escape_field(reason),
+    );
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.as_bytes());
+    hasher.finalize().into()
+}
+
+fn escape_field(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub fn digest_hex(digest: &[u8; 32]) -> String {
+    hex::encode(digest)
+}
+
+/// Incremented whenever the owner changes the checked set for an instance.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct VisibilityGeneration(pub u64);
+
+impl VisibilityGeneration {
+    pub fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_operation_is_denied() {
+        assert!(OperationKind::Unknown("future_op".into())
+            .required_right()
+            .is_none());
+        assert_eq!(OperationKind::Send.required_right(), Some(Right::Command));
+        assert_eq!(
+            OperationKind::ListInstances.required_right(),
+            Some(Right::Read)
+        );
+    }
+
+    #[test]
+    fn rights_intersection_is_strict() {
+        let limited = Rights {
+            read: true,
+            ..Rights::NONE
+        };
+        assert!(limited.intersect(Rights::FULL).allows(Right::Read));
+        assert!(!limited.intersect(Rights::FULL).allows(Right::Command));
+    }
+
+    #[test]
+    fn public_ids_are_opaque_and_fixed_length() {
+        let id = PublicSessionId::generate();
+        assert_eq!(id.as_str().len(), 32);
+        assert!(PublicSessionId::from_hex(id.as_str()).is_ok());
+        assert!(PublicSessionId::from_hex("zz").is_err());
+    }
+
+    #[test]
+    fn approval_digest_escapes_boundaries() {
+        let base = approval_digest_v2("a", "s", "bash", "c", "r", 1, 99);
+        let piped = approval_digest_v2("a", "s", "bash|c", "c", "r", 1, 99);
+        assert_ne!(base, piped);
+        // Moving the boundary must change the digest.
+        let moved = approval_digest_v2("a", "s", "bash", "c|r", "", 1, 99);
+        assert_ne!(base, moved);
+    }
+
+    #[test]
+    fn authority_rejects_secrets_and_paths() {
+        assert!(AuthorityId::parse("cloud:acct:ws").is_ok());
+        assert!(AuthorityId::parse("").is_err());
+        assert!(AuthorityId::parse("cloud:acct:ws\n").is_err());
+    }
+
+    #[test]
+    fn authority_constructors_reject_empty_parts() {
+        assert!(AuthorityId::cloud("", "ws").is_err());
+        assert!(AuthorityId::cloud("acct", "").is_err());
+        assert!(AuthorityId::standalone("").is_err());
+        assert_eq!(
+            AuthorityId::cloud("acct", "ws").expect("cloud").as_str(),
+            "cloud:acct:ws"
+        );
+        assert_eq!(
+            AuthorityId::standalone("local")
+                .expect("standalone")
+                .to_string(),
+            "standalone:local"
+        );
+    }
+
+    #[test]
+    fn device_identity_is_bounded_and_displayed() {
+        assert!(DeviceId::parse("").is_err());
+        assert!(DeviceId::parse("x".repeat(129)).is_err());
+        let device = DeviceId::parse("phone").expect("device");
+        assert_eq!(device.as_str(), "phone");
+        assert_eq!(device.to_string(), "phone");
+    }
+
+    #[test]
+    fn operation_kinds_have_stable_wire_codes_and_rights() {
+        let expected = [
+            (OperationKind::ListInstances, "list_instances"),
+            (OperationKind::ListSessions, "list_sessions"),
+            (OperationKind::ReadHistory, "read_history"),
+            (OperationKind::ReadState, "read_state"),
+            (OperationKind::Watch, "watch"),
+            (OperationKind::Send, "send"),
+            (OperationKind::Interrupt, "interrupt"),
+            (OperationKind::Fork, "fork"),
+            (OperationKind::ListModels, "list_models"),
+            (OperationKind::SetModel, "set_model"),
+            (OperationKind::Approve, "approve"),
+            (OperationKind::AnswerQuestion, "answer_question"),
+            (OperationKind::QueueList, "queue_list"),
+            (OperationKind::QueueEdit, "queue_edit"),
+            (OperationKind::QueueRemove, "queue_remove"),
+            (OperationKind::QueuePromote, "queue_promote"),
+            (OperationKind::AttachmentOpen, "attachment_open"),
+            (OperationKind::AttachmentPull, "attachment_pull"),
+            (OperationKind::AttachmentClose, "attachment_close"),
+        ];
+        for (kind, code) in expected {
+            assert_eq!(kind.wire_code(), code);
+            assert!(kind.required_right().is_some());
+        }
+        assert_eq!(OperationKind::Watch.required_right(), Some(Right::Watch));
+        assert_eq!(
+            OperationKind::Approve.required_right(),
+            Some(Right::Approve)
+        );
+        assert_eq!(
+            OperationKind::Unknown("custom".into()).wire_code(),
+            "custom"
+        );
+    }
+
+    #[test]
+    fn identities_and_outcomes_have_small_helpers() {
+        let identity = InstanceIdentity {
+            product_key: "p".into(),
+            registration: "r".into(),
+            incarnation: "i".into(),
+            label: "l".into(),
+            store: StoreKind::Isolated,
+        };
+        assert!(identity.same_incarnation(&identity.clone()));
+        let confirmed = ExecutionOutcome::Confirmed(Receipt {
+            native_receipt: "ok".into(),
+        });
+        assert!(confirmed.is_confirmed());
+        assert!(!confirmed.is_unknown());
+        let unknown = ExecutionOutcome::Unknown { detail: "?".into() };
+        assert!(unknown.is_unknown());
+        assert_eq!(RejectCode::Unsupported.wire_code(), "unsupported");
+        assert_eq!(RejectCode::ScopeDenied.wire_code(), "scope_denied");
+        assert_eq!(RejectCode::StaleTarget.wire_code(), "stale_target");
+        assert_eq!(RejectCode::Busy.wire_code(), "busy");
+        assert_eq!(RejectCode::Conflict.wire_code(), "conflict");
+        assert_eq!(RejectCode::Expired.wire_code(), "expired");
+        assert_eq!(RejectCode::NotFound.wire_code(), "not_found");
+        assert_eq!(
+            RejectCode::ProtocolMismatch.wire_code(),
+            "protocol_mismatch"
+        );
+        assert_eq!(RejectCode::InvalidRequest.wire_code(), "invalid_request");
+        assert_eq!(RejectCode::Internal.wire_code(), "internal");
+        assert_eq!(VisibilityGeneration(1).next(), VisibilityGeneration(2));
+    }
+
+    #[test]
+    fn digest_escaping_covers_backslashes_and_public_id_errors() {
+        let escaped = approval_digest_v2(r"a\\b", "s", "t", "c", "r", 1, 2);
+        let plain = approval_digest_v2(r"a\b", "s", "t", "c", "r", 1, 2);
+        assert_ne!(escaped, plain);
+        assert!(PublicSessionId::from_hex("00").is_err());
+        assert!(PublicApprovalId::from_hex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").is_err());
+        let id = PublicQuestionId::generate();
+        assert_eq!(id.to_string().len(), 32);
+    }
+}

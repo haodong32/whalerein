@@ -1,0 +1,23 @@
+[package]
+name = "whalerein-hub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "WhaleRein Hub host: instance routing, grants, durable outcomes and agent adapters"
+publish = false
+
+[dependencies]
+async-trait = "0.1"
+fs4 = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+rusqlite = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

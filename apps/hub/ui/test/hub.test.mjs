@@ -1,0 +1,644 @@
+import assert from 'node:assert/strict';
+import { after, before, test } from 'node:test';
+import { capture, openPage, settleFonts, startHarness, writeEvidence } from './harness.mjs';
+
+let harness;
+
+before(async () => {
+  harness = await startHarness();
+});
+
+after(async () => {
+  await harness?.close();
+});
+
+function url(path, options = {}) {
+  const params = new URLSearchParams();
+  if (options.scenario) params.set('scenario', options.scenario);
+  if (options.pairing) params.set('pairing', options.pairing);
+  return `${harness.baseURL}/?${params.toString()}#${path}`;
+}
+
+async function open(path = '/settings', options = {}) {
+  const contextOptions = {};
+  if (options.viewport) contextOptions.viewport = options.viewport;
+  if (options.colorScheme) contextOptions.colorScheme = options.colorScheme;
+  const { context, page } = await openPage(harness.browser, contextOptions);
+  if (options.theme) {
+    await page.addInitScript((theme) => {
+      try {
+        localStorage.setItem('whalerein-hub.theme', theme);
+      } catch {
+        // Storage is optional in this test context.
+      }
+    }, options.theme);
+  }
+  await page.goto(url(path, options));
+  await settleFonts(page);
+  return { context, page };
+}
+
+async function phase(page, expected) {
+  await page.waitForFunction(
+    (value) => document.querySelector('main')?.getAttribute('data-phase') === value,
+    expected,
+    { timeout: 8000 }
+  );
+}
+
+async function callFor(page, command, timeout = 5000) {
+  await page.waitForFunction(
+    (name) => window.__whaleReinHubMock?.calls.some((call) => call.command === name),
+    command,
+    { timeout }
+  );
+  return page.evaluate(
+    (name) => window.__whaleReinHubMock.calls.filter((call) => call.command === name).at(-1),
+    command
+  );
+}
+
+async function callCount(page, command) {
+  return page.evaluate(
+    (name) => window.__whaleReinHubMock.calls.filter((call) => call.command === name).length,
+    command
+  );
+}
+
+async function bodyText(page) {
+  return page.locator('body').innerText();
+}
+
+function contains(text, expected, message = '') {
+  assert.ok(text.includes(expected), `${message} Expected to find ${JSON.stringify(expected)}`);
+}
+
+function excludes(text, expected, message = '') {
+  assert.ok(!text.includes(expected), `${message} Did not expect ${JSON.stringify(expected)}`);
+}
+
+test('settings renders safe projections and every source action invokes the bridge', async () => {
+  const { context, page } = await open('/settings');
+  try {
+    await phase(page, 'ready');
+    await page.getByRole('heading', { name: 'WhaleRein Hub', level: 1 }).waitFor();
+    const text = await bodyText(page);
+
+    contains(text, 'WhaleRein Hub');
+    contains(text, 'Standalone');
+    contains(text, 'Host ID');
+    contains(text, 'Studio Mac');
+    contains(text, 'Local · this device');
+    contains(text, 'Codex · Studio Mac');
+    contains(text, 'DSH Web · Default profile');
+    contains(text, 'Codex · MacBook Air');
+    contains(text, 'Preview agent · unsupported build');
+    contains(text, 'Plugin missing');
+    contains(text, 'Unsupported');
+    contains(text, 'Offline');
+    contains(text, 'Stale');
+    contains(text, 'Approvals');
+    excludes(text, 'No supported agents discovered');
+
+    assert.equal(
+      await page.getByRole('button', { name: /install/i }).count(),
+      0,
+      'No product-install action may be offered'
+    );
+
+    const offlineAttach = page.getByRole('button', {
+      name: 'Attach Codex · MacBook Air'
+    });
+    assert.equal(await offlineAttach.isDisabled(), true);
+    const unsupportedAttach = page.getByRole('button', {
+      name: 'Attach Preview agent · unsupported build'
+    });
+    assert.equal(await unsupportedAttach.isDisabled(), true);
+
+    const share = page.getByRole('switch', { name: 'Share Codex · Studio Mac' });
+    assert.equal(await share.getAttribute('aria-checked'), 'true');
+    await share.click();
+    const setChecked = await callFor(page, 'set_checked');
+    assert.deepEqual(setChecked.args, {
+      registration: 'reg_codex_studio',
+      checked: false
+    });
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[role="switch"][aria-label="Share Codex · Studio Mac"]')
+          ?.getAttribute('aria-checked') === 'false'
+    );
+
+    await page.getByRole('button', { name: 'Attach DSH Web · Default profile' }).click();
+    const attach = await callFor(page, 'attach_source');
+    assert.deepEqual(attach.args, { registration: 'reg_dsh_default' });
+    await page.getByText('Installed', { exact: true }).first().waitFor();
+
+    await page.getByRole('button', { name: 'Add or refresh sources' }).click();
+    const refresh = await callFor(page, 'refresh_sources');
+    assert.equal(refresh.command, 'refresh_sources');
+
+    await page.getByRole('button', { name: 'Standalone device pairing' }).click();
+    await callFor(page, 'open_pairing_window');
+    await phase(page, 'waiting');
+  } finally {
+    await context.close();
+  }
+});
+
+test('settings covers loading, empty, offline and error states with remediation', async () => {
+  {
+    const { context, page } = await open('/settings', { scenario: 'loading' });
+    try {
+      await phase(page, 'loading');
+      contains(await bodyText(page), 'Loading WhaleRein Hub');
+      await phase(page, 'ready');
+    } finally {
+      await context.close();
+    }
+  }
+
+  {
+    const { context, page } = await open('/settings', { scenario: 'empty' });
+    try {
+      await phase(page, 'ready');
+      const text = await bodyText(page);
+      contains(text, 'No supported agents discovered');
+      contains(text, 'never installs agent products');
+      await page.getByRole('button', { name: 'Add or refresh sources' }).click();
+      await callFor(page, 'refresh_sources');
+    } finally {
+      await context.close();
+    }
+  }
+
+  {
+    const { context, page } = await open('/settings', { scenario: 'offline' });
+    try {
+      await phase(page, 'ready');
+      const text = await bodyText(page);
+      contains(text, 'All discovered agents are offline');
+      contains(text, 'Last known identities stay listed');
+      contains(text, 'Offline');
+      contains(text, 'Stale');
+    } finally {
+      await context.close();
+    }
+  }
+
+  {
+    const { context, page } = await open('/settings', { scenario: 'error' });
+    try {
+      await phase(page, 'error');
+      const text = await bodyText(page);
+      contains(text, "WhaleRein Hub couldn't load settings");
+      contains(text, 'Quit and reopen WhaleRein Hub');
+      excludes(text, '/Users/');
+      excludes(text, 'abc123');
+      excludes(text, 'token=');
+
+      await page.getByRole('button', { name: 'Try again' }).click();
+      await phase(page, 'error');
+      await page.evaluate(() => window.__whaleReinHubMock.setNetwork('ok'));
+      await page.getByRole('button', { name: 'Try again' }).click();
+      await phase(page, 'ready');
+      contains(await bodyText(page), 'Codex · Studio Mac');
+    } finally {
+      await context.close();
+    }
+  }
+});
+
+test('pairing window follows waiting, approved, expired and error states', async () => {
+  {
+    const { context, page } = await open('/pairing');
+    try {
+      await phase(page, 'waiting');
+      const text = await bodyText(page);
+      contains(text, 'Pair a device');
+      contains(text.toUpperCase(), 'WHALEREIN HUB · STANDALONE');
+      contains(text, 'Fingerprint');
+      contains(text, '4F2A 9C1D 77B0 3E58');
+      contains(text, 'WRH-4K7P-9Q2M');
+      contains(text, 'Pending');
+      contains(text, 'Waiting for a device');
+      await page.getByRole('img', { name: 'Pairing QR code' }).waitFor();
+      assert.ok((await page.locator('.qr span').count()) > 100, 'a real QR matrix is rendered');
+
+      await page.evaluate(() =>
+        window.__whaleReinHubMock.setPairingState('paired', 'Device approved.')
+      );
+      await phase(page, 'paired');
+      contains(await bodyText(page), 'Device approved');
+      const before = await callCount(page, 'pairing_status');
+      await page.waitForTimeout(1500);
+      assert.equal(
+        await callCount(page, 'pairing_status'),
+        before,
+        'pairing status polling stops after approval'
+      );
+    } finally {
+      await context.close();
+    }
+  }
+
+  {
+    const { context, page } = await open('/pairing', { pairing: 'link' });
+    try {
+      await phase(page, 'waiting');
+      const text = await bodyText(page);
+      contains(text, 'whalerein://pair?invitation=');
+      contains(text, 'secret=deadbeef');
+      await page.getByRole('img', { name: 'Pairing QR code' }).waitFor();
+      assert.ok(
+        (await page.locator('.qr span').count()) > 100,
+        'the full invitation is encoded in the QR matrix'
+      );
+    } finally {
+      await context.close();
+    }
+  }
+
+  {
+    const { context, page } = await open('/pairing');
+    try {
+      await phase(page, 'waiting');
+      await page.getByRole('button', { name: 'Enter invitation instead' }).click();
+      await page.getByLabel('Device invitation').fill('WRH-TEST-1234');
+      await page.getByRole('button', { name: 'Submit invitation' }).click();
+      const submitted = await callFor(page, 'submit_device_invitation');
+      assert.deepEqual(submitted.args, { invitation: 'WRH-TEST-1234' });
+      await phase(page, 'paired');
+    } finally {
+      await context.close();
+    }
+  }
+
+  {
+    const { context, page } = await open('/pairing', { pairing: 'expired' });
+    try {
+      await phase(page, 'expired');
+      contains(await bodyText(page), 'Invitation expired');
+      await page.getByRole('button', { name: 'Create a new invitation' }).click();
+      await phase(page, 'waiting');
+      contains(await bodyText(page), 'Pending');
+    } finally {
+      await context.close();
+    }
+  }
+
+  {
+    const { context, page } = await open('/pairing', { pairing: 'error' });
+    try {
+      await phase(page, 'error');
+      const text = await bodyText(page);
+      contains(text, 'Pairing stopped');
+      contains(text, '[redacted path]');
+      excludes(text, '/Users/');
+      excludes(text, 'abc123');
+      await page.getByRole('button', { name: 'Try again' }).click();
+      await phase(page, 'waiting');
+    } finally {
+      await context.close();
+    }
+  }
+
+  {
+    const { context, page } = await open('/pairing');
+    try {
+      await phase(page, 'waiting');
+      await page.getByRole('button', { name: 'Cancel pairing' }).click();
+      const dialog = page.getByRole('alertdialog');
+      await dialog.waitFor();
+      await dialog.getByRole('button', { name: 'Cancel pairing' }).click();
+      const cancelled = await callFor(page, 'cancel_standalone_pairing');
+      assert.equal(cancelled.command, 'cancel_standalone_pairing');
+      await callFor(page, 'close_window');
+      await page.getByText('This window is closed').waitFor();
+    } finally {
+      await context.close();
+    }
+  }
+});
+
+test('keyboard focus is visible, Escape closes, and dialogs do not trap the window', async () => {
+  {
+    const { context, page } = await open('/settings');
+    try {
+      await phase(page, 'ready');
+      assert.equal(await page.evaluate(() => document.activeElement?.id), 'window-title');
+      await page.keyboard.press('Tab');
+      const focus = await page.evaluate(() => {
+        const element = document.activeElement;
+        const style = getComputedStyle(element);
+        return {
+          tag: element?.tagName ?? '',
+          outlineStyle: style.outlineStyle,
+          outlineWidth: style.outlineWidth
+        };
+      });
+      assert.equal(focus.tag, 'BUTTON');
+      assert.notEqual(focus.outlineStyle, 'none');
+      assert.ok(Number.parseFloat(focus.outlineWidth) >= 1);
+
+      await page.keyboard.press('Escape');
+      await callFor(page, 'close_window');
+      await page.getByText('This window is closed').waitFor();
+    } finally {
+      await context.close();
+    }
+  }
+
+  {
+    const { context, page } = await open('/pairing');
+    try {
+      await phase(page, 'waiting');
+      assert.equal(await page.evaluate(() => document.activeElement?.id), 'window-title');
+      await page.getByRole('button', { name: 'Cancel pairing' }).click();
+      const dialog = page.getByRole('alertdialog');
+      await dialog.waitFor();
+      assert.match(
+        await page.evaluate(() => document.activeElement?.textContent ?? ''),
+        /Keep pairing/
+      );
+
+      await page.keyboard.press('Escape');
+      await dialog.waitFor({ state: 'hidden' });
+      assert.equal(await callCount(page, 'close_window'), 0);
+
+      await page.keyboard.press('Escape');
+      await callFor(page, 'close_window');
+      await page.getByText('This window is closed').waitFor();
+    } finally {
+      await context.close();
+    }
+  }
+});
+
+test('closing or leaving the pairing route releases its polling timer', async () => {
+  const { context, page } = await open('/pairing');
+  try {
+    await phase(page, 'waiting');
+    await page.waitForTimeout(1400);
+    await page.evaluate(() => {
+      window.location.hash = '#/settings';
+    });
+    await phase(page, 'ready');
+    const before = await callCount(page, 'pairing_status');
+    await page.waitForTimeout(1600);
+    assert.equal(
+      await callCount(page, 'pairing_status'),
+      before,
+      'no pairing_status poll runs after the pairing view is released'
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test('360 px windows do not overflow horizontally', async () => {
+  for (const path of ['/settings', '/pairing']) {
+    const { context, page } = await open(path, { viewport: { width: 360, height: 640 } });
+    try {
+      await phase(page, path === '/settings' ? 'ready' : 'waiting');
+      const metrics = await page.evaluate(() => ({
+        documentWidth: document.documentElement.scrollWidth,
+        documentClient: document.documentElement.clientWidth,
+        bodyWidth: document.body.scrollWidth,
+        viewport: window.innerWidth
+      }));
+      assert.ok(
+        metrics.documentWidth <= metrics.documentClient + 1,
+        `${path} document overflowed: ${JSON.stringify(metrics)}`
+      );
+      assert.ok(
+        metrics.bodyWidth <= metrics.documentClient + 1,
+        `${path} body overflowed: ${JSON.stringify(metrics)}`
+      );
+      if (path === '/settings') {
+        await capture(page, 'settings-360.png');
+      } else {
+        await capture(page, 'pairing-360.png');
+      }
+    } finally {
+      await context.close();
+    }
+  }
+});
+
+test('theme follows system, light and dark package tokens', async () => {
+  {
+    const { context, page } = await open('/settings');
+    try {
+      await phase(page, 'ready');
+      const read = () =>
+        page.evaluate(() => ({
+          theme: document.documentElement.dataset.theme ?? 'system',
+          canvas: getComputedStyle(document.documentElement).getPropertyValue('--wr-canvas').trim()
+        }));
+      assert.deepEqual(await read(), { theme: 'system', canvas: '#f5f5f5' });
+
+      await page.getByRole('button', { name: /Appearance: System/ }).click();
+      assert.deepEqual(await read(), { theme: 'light', canvas: '#f5f5f5' });
+
+      await page.getByRole('button', { name: /Appearance: Light/ }).click();
+      assert.deepEqual(await read(), { theme: 'dark', canvas: '#202020' });
+
+      await page.getByRole('button', { name: /Appearance: Dark/ }).click();
+      assert.deepEqual(await read(), { theme: 'system', canvas: '#f5f5f5' });
+    } finally {
+      await context.close();
+    }
+  }
+
+  {
+    const { context, page } = await open('/settings', { colorScheme: 'dark' });
+    try {
+      await phase(page, 'ready');
+      const read = await page.evaluate(() => ({
+        theme: document.documentElement.dataset.theme ?? 'system',
+        canvas: getComputedStyle(document.documentElement).getPropertyValue('--wr-canvas').trim()
+      }));
+      assert.deepEqual(read, { theme: 'system', canvas: '#202020' });
+    } finally {
+      await context.close();
+    }
+  }
+});
+
+test('no secret-looking strings or endpoints reach the DOM', async () => {
+  const forbiddenText = [
+    /\/Users\//,
+    /abc123/,
+    /\bBearer\s/i,
+    /\bsk-[A-Za-z0-9]{4,}/,
+    /-----BEGIN/,
+    /https?:\/\//,
+    /localhost/i,
+    /\.sock\b/,
+    /token=/i
+  ];
+  const forbiddenMarkup = [
+    /\/Users\//,
+    /abc123/,
+    /\bBearer\s/i,
+    /\bsk-[A-Za-z0-9]{4,}/,
+    /-----BEGIN/,
+    /(?:https?:\/\/)(?!www\.w3\.org)/i,
+    /localhost/i,
+    /\.sock\b/,
+    /token=/i
+  ];
+
+  for (const target of [
+    { path: '/settings' },
+    { path: '/pairing' },
+    { path: '/settings', scenario: 'error' },
+    { path: '/pairing', pairing: 'error' }
+  ]) {
+    const { context, page } = await open(target.path, target);
+    try {
+      await phase(
+        page,
+        target.path === '/settings'
+          ? target.scenario === 'error'
+            ? 'error'
+            : 'ready'
+          : target.pairing === 'error'
+            ? 'error'
+            : 'waiting'
+      );
+      const text = await bodyText(page);
+      const html = await page.evaluate(() => document.body.innerHTML);
+      for (const pattern of forbiddenText) {
+        assert.ok(!pattern.test(text), `${target.path} text rendered ${pattern}`);
+      }
+      for (const pattern of forbiddenMarkup) {
+        assert.ok(!pattern.test(html), `${target.path} markup rendered ${pattern}`);
+      }
+    } finally {
+      await context.close();
+    }
+  }
+});
+
+test('capture AC-04 screenshots for both windows', async () => {
+  const shots = [];
+
+  {
+    const { context, page } = await open('/settings', {
+      theme: 'light',
+      viewport: { width: 440, height: 820 }
+    });
+    try {
+      await phase(page, 'ready');
+      await page.evaluate(() => document.activeElement?.blur());
+      shots.push({
+        file: await capture(page, 'settings-light.png'),
+        route: '#/settings',
+        theme: 'light'
+      });
+    } finally {
+      await context.close();
+    }
+  }
+
+  {
+    const { context, page } = await open('/settings', {
+      theme: 'dark',
+      viewport: { width: 440, height: 820 }
+    });
+    try {
+      await phase(page, 'ready');
+      await page.evaluate(() => document.activeElement?.blur());
+      shots.push({
+        file: await capture(page, 'settings-dark.png'),
+        route: '#/settings',
+        theme: 'dark'
+      });
+    } finally {
+      await context.close();
+    }
+  }
+
+  {
+    const { context, page } = await open('/settings', {
+      scenario: 'cloud',
+      theme: 'light',
+      viewport: { width: 440, height: 820 }
+    });
+    try {
+      await phase(page, 'ready');
+      contains(await bodyText(page), 'Northwind Studio · Design');
+      contains(await bodyText(page), 'Enrolled');
+      await page.evaluate(() => document.activeElement?.blur());
+      shots.push({
+        file: await capture(page, 'settings-cloud.png'),
+        route: '#/settings',
+        scenario: 'cloud',
+        theme: 'light'
+      });
+    } finally {
+      await context.close();
+    }
+  }
+
+  {
+    const { context, page } = await open('/pairing', {
+      theme: 'light',
+      viewport: { width: 440, height: 780 }
+    });
+    try {
+      await phase(page, 'waiting');
+      await page.evaluate(() => document.activeElement?.blur());
+      shots.push({
+        file: await capture(page, 'pairing-waiting.png'),
+        route: '#/pairing',
+        state: 'waiting'
+      });
+    } finally {
+      await context.close();
+    }
+  }
+
+  {
+    const { context, page } = await open('/pairing', {
+      pairing: 'paired',
+      theme: 'light',
+      viewport: { width: 440, height: 780 }
+    });
+    try {
+      await phase(page, 'paired');
+      await page.evaluate(() => document.activeElement?.blur());
+      shots.push({
+        file: await capture(page, 'pairing-approved.png'),
+        route: '#/pairing',
+        state: 'paired'
+      });
+    } finally {
+      await context.close();
+    }
+  }
+
+  {
+    const { context, page } = await open('/settings', {
+      scenario: 'empty',
+      theme: 'light',
+      viewport: { width: 440, height: 720 }
+    });
+    try {
+      await phase(page, 'ready');
+      await page.evaluate(() => document.activeElement?.blur());
+      shots.push({
+        file: await capture(page, 'settings-empty.png'),
+        route: '#/settings',
+        state: 'empty'
+      });
+    } finally {
+      await context.close();
+    }
+  }
+
+  await writeEvidence('screenshots.json', `${JSON.stringify(shots, null, 2)}\n`);
+});

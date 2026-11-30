@@ -1,0 +1,374 @@
+//! Per-instance inventory reconciliation.
+//!
+//! Membership is replaced only by the completed final page for the same scope
+//! and visibility generation, including an explicitly complete empty page.
+//! Partial pages, timeouts and disconnects retain previously authorized rows
+//! marked stale. Unsharing removes the scope immediately. A page captured for
+//! an older generation can never restore rows, because the store re-checks the
+//! checked flag and generation inside the replacement transaction.
+//!
+//! Visibility is computed per device request from one instance at a time. There
+//! is no whole-Host cache fallback: an offline or partial instance contributes
+//! only its own authorized rows.
+
+use std::fmt;
+use std::sync::Arc;
+
+use crate::error::HubResult;
+use crate::store::{InstanceRow, SessionRow, Store};
+use crate::types::{Completeness, SessionPage, StoreKind};
+
+/// Outcome of applying one inventory page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InventoryApply {
+    /// True when the page replaced membership.
+    pub replaced: bool,
+    /// Stable reason for diagnostics: `complete`, `partial`, `stale-generation`
+    /// or `unshared`.
+    pub reason: &'static str,
+}
+
+impl InventoryApply {
+    fn unchanged(reason: &'static str) -> Self {
+        Self {
+            replaced: false,
+            reason,
+        }
+    }
+}
+
+/// Per-instance inventory service.
+pub struct Inventory {
+    store: Arc<Store>,
+}
+
+impl fmt::Debug for Inventory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Inventory").finish_non_exhaustive()
+    }
+}
+
+impl Inventory {
+    pub fn new(store: Arc<Store>) -> Self {
+        Self { store }
+    }
+
+    /// Apply a fetched page captured at `generation`.
+    ///
+    /// Complete pages replace membership. Partial pages keep membership and
+    /// mark it stale. Both are ignored when the instance was unchecked or the
+    /// generation moved while the page was being fetched.
+    pub fn apply_page(
+        &self,
+        authority: &str,
+        instance: &InstanceRow,
+        generation: u64,
+        page: &SessionPage,
+    ) -> HubResult<InventoryApply> {
+        let replaced = match page.completeness {
+            Completeness::Complete => self.store.replace_instance_inventory(
+                authority,
+                &instance.registration,
+                generation,
+                &instance.incarnation,
+                &page.sessions,
+            )?,
+            Completeness::Partial => {
+                self.store.apply_partial_inventory(
+                    authority,
+                    &instance.registration,
+                    generation,
+                    &instance.incarnation,
+                    &page.sessions,
+                )?;
+                false
+            }
+        };
+        if replaced {
+            return Ok(InventoryApply {
+                replaced: true,
+                reason: "complete",
+            });
+        }
+        let current = self
+            .store
+            .instance_by_public(authority, &instance.public_id)?;
+        let reason = match current {
+            Some(row) if !row.checked => "unshared",
+            Some(row) if row.visibility_generation != generation => "stale-generation",
+            _ => "partial",
+        };
+        Ok(InventoryApply::unchanged(reason))
+    }
+
+    /// Authorized rows for one instance at its current generation.
+    ///
+    /// Rows from a shared store are disclosed only when their membership is
+    /// proved for this instance or the owner explicitly opted into that store.
+    pub fn visible_sessions(
+        &self,
+        authority: &str,
+        instance: &InstanceRow,
+    ) -> HubResult<Vec<SessionRow>> {
+        if !instance.checked {
+            return Ok(Vec::new());
+        }
+        let rows = self
+            .store
+            .sessions_for_instance(authority, &instance.registration)?;
+        let mut visible = Vec::new();
+        for row in rows {
+            if !row.active {
+                continue;
+            }
+            let authorized = match &instance.store {
+                StoreKind::Isolated => true,
+                StoreKind::Shared { store_id, .. } => {
+                    row.scope_proved
+                        || (row.scope_store_id.as_deref() == Some(store_id.as_str())
+                            && self.store.store_consent(authority, store_id)?)
+                }
+            };
+            if authorized {
+                visible.push(row);
+            }
+        }
+        Ok(visible)
+    }
+
+    /// Whether one exact row is visible now.
+    pub fn is_visible(
+        &self,
+        authority: &str,
+        instance: &InstanceRow,
+        session: &SessionRow,
+    ) -> HubResult<bool> {
+        if !instance.checked || !session.active || session.registration != instance.registration {
+            return Ok(false);
+        }
+        match &instance.store {
+            StoreKind::Isolated => Ok(true),
+            StoreKind::Shared { store_id, .. } => {
+                if session.scope_proved {
+                    return Ok(true);
+                }
+                if session.scope_store_id.as_deref() != Some(store_id.as_str()) {
+                    return Ok(false);
+                }
+                Ok(self.store.store_consent(authority, store_id)?)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{Availability, Store};
+    use crate::types::{InstanceIdentity, NativeSessionId, ScopeProof, SessionSummary, StoreKind};
+    use std::collections::BTreeSet;
+
+    const AUTHORITY: &str = "cloud:acct:ws";
+
+    fn fixture(store_kind: StoreKind) -> (tempfile::TempDir, Inventory, Arc<Store>, InstanceRow) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Arc::new(Store::open(&dir.path().join("hub.sqlite")).expect("store"));
+        let identity = InstanceIdentity {
+            product_key: "synthetic".into(),
+            registration: "reg-1".into(),
+            incarnation: "inc-1".into(),
+            label: "Instance".into(),
+            store: store_kind,
+        };
+        store
+            .insert_instance(
+                AUTHORITY,
+                &identity,
+                "public-instance",
+                "fp",
+                &BTreeSet::new(),
+                Availability::Online,
+                crate::util::now_unix_ms(),
+            )
+            .expect("instance");
+        store
+            .set_instance_checked(
+                AUTHORITY,
+                "public-instance",
+                true,
+                crate::util::now_unix_ms(),
+            )
+            .expect("check");
+        let instance = store
+            .instance_by_public(AUTHORITY, "public-instance")
+            .expect("query")
+            .expect("row");
+        (dir, Inventory::new(store.clone()), store, instance)
+    }
+
+    fn summary(native: &str, proved: bool, store_id: Option<&str>) -> SessionSummary {
+        SessionSummary {
+            native_id: NativeSessionId(native.into()),
+            title: native.into(),
+            cwd: None,
+            updated_at_unix_ms: 1,
+            scope: ScopeProof {
+                store_id: store_id.map(str::to_string),
+                proved_membership: proved,
+                evidence: "test".into(),
+            },
+            verified_target: proved,
+        }
+    }
+
+    #[test]
+    fn complete_page_replaces_membership_including_empty() {
+        let (_dir, inventory, _store, instance) = fixture(StoreKind::Isolated);
+        let generation = instance.visibility_generation;
+        let first = SessionPage {
+            sessions: vec![summary("a", true, None), summary("b", true, None)],
+            next_cursor: None,
+            completeness: Completeness::Complete,
+        };
+        assert!(
+            inventory
+                .apply_page(AUTHORITY, &instance, generation, &first)
+                .expect("apply")
+                .replaced
+        );
+        assert_eq!(
+            inventory
+                .visible_sessions(AUTHORITY, &instance)
+                .expect("rows")
+                .len(),
+            2
+        );
+        let empty = SessionPage {
+            sessions: Vec::new(),
+            next_cursor: None,
+            completeness: Completeness::Complete,
+        };
+        assert!(
+            inventory
+                .apply_page(AUTHORITY, &instance, generation, &empty)
+                .expect("apply")
+                .replaced
+        );
+        assert!(inventory
+            .visible_sessions(AUTHORITY, &instance)
+            .expect("rows")
+            .is_empty());
+    }
+
+    #[test]
+    fn partial_page_keeps_rows_and_marks_them_stale() {
+        let (_dir, inventory, _store, instance) = fixture(StoreKind::Isolated);
+        let generation = instance.visibility_generation;
+        let complete = SessionPage {
+            sessions: vec![summary("a", true, None)],
+            next_cursor: None,
+            completeness: Completeness::Complete,
+        };
+        inventory
+            .apply_page(AUTHORITY, &instance, generation, &complete)
+            .expect("apply");
+        let partial = SessionPage {
+            sessions: vec![summary("b", true, None)],
+            next_cursor: Some("next".into()),
+            completeness: Completeness::Partial,
+        };
+        let apply = inventory
+            .apply_page(AUTHORITY, &instance, generation, &partial)
+            .expect("apply");
+        assert!(!apply.replaced);
+        assert_eq!(apply.reason, "partial");
+        let rows = inventory
+            .visible_sessions(AUTHORITY, &instance)
+            .expect("rows");
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].stale);
+    }
+
+    #[test]
+    fn shared_store_rows_require_proof_or_explicit_consent() {
+        let (_dir, inventory, _store, instance) = fixture(StoreKind::Shared {
+            store_id: "store-1".into(),
+            opt_in: false,
+        });
+        let generation = instance.visibility_generation;
+        let page = SessionPage {
+            sessions: vec![
+                summary("proved", true, Some("store-1")),
+                summary("known", false, Some("store-1")),
+            ],
+            next_cursor: None,
+            completeness: Completeness::Complete,
+        };
+        inventory
+            .apply_page(AUTHORITY, &instance, generation, &page)
+            .expect("apply");
+        let rows = inventory
+            .visible_sessions(AUTHORITY, &instance)
+            .expect("rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].native_id, "proved");
+    }
+
+    #[test]
+    fn unsharing_removes_rows_and_old_generation_cannot_restore_them() {
+        let (_dir, inventory, store, instance) = fixture(StoreKind::Isolated);
+        let generation = instance.visibility_generation;
+        let page = SessionPage {
+            sessions: vec![summary("a", true, None)],
+            next_cursor: None,
+            completeness: Completeness::Complete,
+        };
+        inventory
+            .apply_page(AUTHORITY, &instance, generation, &page)
+            .expect("apply");
+        store
+            .set_instance_checked(
+                AUTHORITY,
+                "public-instance",
+                false,
+                crate::util::now_unix_ms(),
+            )
+            .expect("uncheck");
+        let unchecked = store
+            .instance_by_public(AUTHORITY, "public-instance")
+            .expect("query")
+            .expect("row");
+        let apply = inventory
+            .apply_page(AUTHORITY, &unchecked, generation, &page)
+            .expect("apply");
+        assert_eq!(apply.reason, "unshared");
+        assert!(inventory
+            .visible_sessions(AUTHORITY, &unchecked)
+            .expect("rows")
+            .is_empty());
+    }
+
+    #[test]
+    fn stale_generation_is_ignored() {
+        let (_dir, inventory, _store, instance) = fixture(StoreKind::Isolated);
+        let page = SessionPage {
+            sessions: vec![summary("late", true, None)],
+            next_cursor: None,
+            completeness: Completeness::Complete,
+        };
+        let apply = inventory
+            .apply_page(
+                AUTHORITY,
+                &instance,
+                instance.visibility_generation + 7,
+                &page,
+            )
+            .expect("apply");
+        assert!(!apply.replaced);
+        assert_eq!(apply.reason, "stale-generation");
+        assert!(inventory
+            .visible_sessions(AUTHORITY, &instance)
+            .expect("rows")
+            .is_empty());
+    }
+}

@@ -1,0 +1,1618 @@
+//! One verified live DSH Web connection.
+//!
+//! All session operations go through DSH's authorized Web API. Approvals are
+//! the one exception: they are arbitrated by the thin plugin and cross the
+//! local bridge channel. This type has no Web reply path for approvals.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use tokio::sync::{mpsc, Mutex};
+
+use whalerein_hub::{
+    approval_digest_v2, digest_hex, AdapterError, AgentConnection, ApprovalRequest, CapabilitySet,
+    Completeness, Decision, ExecutionOutcome, HistoryCursor, HistoryMessage, HistoryPage,
+    InstanceIdentity, Interests, ModelCatalog, ModelOption, NativeCommand, NativeSessionId,
+    NativeTurnId, OperationKind, QuestionAnswer, QuestionRequest, QueueEntry, Receipt, RejectCode,
+    RuntimeState, ScopeProof, SessionPage, SessionSummary, SourceEvent, TurnInput, WatchStream,
+};
+
+use crate::announce::{list_announcements, Announcement};
+use crate::channel::{ChannelError, HelloOk, LocalChannel};
+use crate::events::{
+    committed_question_result, message_from_event, pending_by_call_id, preview_from_frame,
+    question_guard, question_requests, split_native_question_id, PreviewEvent,
+};
+use crate::paths::redact_path;
+use crate::protocol::{
+    decision_outcome, reject, ApprovalNotice, DecisionWire, WireEventsPage, WireModelCatalog,
+    WireProjection, WireProjectionHints, WireQuestionProjection, WireSessionEvent, WireSessionList,
+    WireSessionState, WireSessionSummary,
+};
+use crate::web::{WebError, WebPeerSession};
+
+/// How long `answer_question` waits for DSH to commit the recorded result.
+const QUESTION_COMMIT_WAIT: Duration = Duration::from_secs(5);
+const QUESTION_COMMIT_POLL: Duration = Duration::from_millis(100);
+
+/// Run a command-shaped Remote call and return its value, or propagate a typed
+/// rejection/uncertainty from the caller.
+macro_rules! command_value {
+    ($this:expr, $endpoint:expr, $payload:expr) => {
+        match $this.command_call($endpoint, $payload).await {
+            Ok(value) => value,
+            Err(outcome) => return Ok(outcome),
+        }
+    };
+}
+
+pub struct DshConnection {
+    identity: InstanceIdentity,
+    capabilities: CapabilitySet,
+    home: PathBuf,
+    hub_id: String,
+    profile: String,
+    registration: String,
+    hello: HelloOk,
+    web: Mutex<Option<Arc<WebPeerSession>>>,
+}
+
+impl std::fmt::Debug for DshConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DshConnection")
+            .field("registration", &self.identity.registration)
+            .field("incarnation", &self.identity.incarnation)
+            .field("capabilities", &self.capabilities)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DshConnection {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        identity: InstanceIdentity,
+        capabilities: CapabilitySet,
+        home: PathBuf,
+        hub_id: String,
+        profile: String,
+        registration: String,
+        hello: HelloOk,
+        web: Arc<WebPeerSession>,
+    ) -> Self {
+        Self {
+            identity,
+            capabilities,
+            home,
+            hub_id,
+            profile,
+            registration,
+            hello,
+            web: Mutex::new(Some(web)),
+        }
+    }
+
+    pub fn profile(&self) -> &str {
+        &self.profile
+    }
+
+    pub fn bridge_version(&self) -> &str {
+        &self.hello.bridge_version
+    }
+
+    pub fn dsh_version(&self) -> &str {
+        &self.hello.dsh_version
+    }
+
+    /// Re-resolve the live announcement for this registration. It may move to a
+    /// new loopback port after a restart; the incarnation must still match.
+    fn current_announcement(&self) -> Result<Announcement, AdapterError> {
+        let live = list_announcements(&self.home)
+            .into_iter()
+            .map(|(_, announcement)| announcement)
+            .find(|announcement| {
+                announcement.registration_id == self.registration
+                    && announcement.instance_id == self.hello.instance_id
+            });
+        match live {
+            Some(announcement) => Ok(announcement),
+            None => Err(AdapterError::Transport(format!(
+                "DSH instance {} is no longer announcing; reattach required",
+                self.identity.incarnation
+            ))),
+        }
+    }
+
+    async fn channel(&self) -> Result<LocalChannel, AdapterError> {
+        let announcement = self.current_announcement()?;
+        LocalChannel::connect(&self.home, &announcement, &self.hub_id)
+            .await
+            .map_err(channel_error)
+    }
+
+    /// Cached authenticated Web session, or a fresh launch exchange.
+    async fn web(&self) -> Result<Arc<WebPeerSession>, AdapterError> {
+        {
+            let guard = self.web.lock().await;
+            if let Some(session) = guard.as_ref() {
+                return Ok(session.clone());
+            }
+        }
+        let mut channel = self.channel().await?;
+        let peer = channel.web_peer().await.map_err(channel_error)?;
+        let session = WebPeerSession::connect(&peer, &self.hello.instance_id)
+            .await
+            .map_err(web_error)?;
+        let session = Arc::new(session);
+        let mut guard = self.web.lock().await;
+        *guard = Some(session.clone());
+        Ok(session)
+    }
+
+    /// Unary call with exactly one re-authentication attempt. A `401` proves the
+    /// call was refused before dispatch, so retrying is safe there and only
+    /// there. A transport error is never retried.
+    async fn call(&self, endpoint: &str, payload: Value) -> Result<Value, AdapterError> {
+        // The incarnation must still be the one this handle was attached to; a
+        // cached Web session may outlive its announcement.
+        self.current_announcement()?;
+        let session = self.web().await?;
+        match session.call(endpoint, payload.clone()).await {
+            Ok(value) => Ok(value),
+            Err(WebError::Unauthorized) => {
+                self.reset_web().await;
+                let session = self.web().await?;
+                session.call(endpoint, payload).await.map_err(web_error)
+            }
+            Err(error) => Err(web_error(error)),
+        }
+    }
+
+    async fn reset_web(&self) {
+        if let Some(session) = self.web.lock().await.take() {
+            session.reset_mux().await;
+        }
+    }
+
+    /// Command-shaped call: source rejection becomes a typed `Rejected`.
+    async fn command_call(
+        &self,
+        endpoint: &str,
+        payload: Value,
+    ) -> Result<Value, ExecutionOutcome> {
+        let session = match self.web().await {
+            Ok(session) => session,
+            Err(error) => {
+                return Err(ExecutionOutcome::Unknown {
+                    detail: error.to_string(),
+                })
+            }
+        };
+        let first = session.call(endpoint, payload.clone()).await;
+        let result = match first {
+            Err(WebError::Unauthorized) => {
+                self.reset_web().await;
+                match self.web().await {
+                    Ok(session) => session.call(endpoint, payload).await,
+                    Err(error) => Err(WebError::Stream(error.to_string())),
+                }
+            }
+            other => other,
+        };
+        match result {
+            Ok(value) => Ok(value),
+            Err(WebError::Rpc {
+                code,
+                message,
+                endpoint: _,
+            }) => Err(reject(rpc_reject_code(&code), message)),
+            Err(WebError::Transport) => Err(ExecutionOutcome::Unknown {
+                detail: "Web peer connection failed after dispatch".into(),
+            }),
+            Err(other) => Err(ExecutionOutcome::Unknown {
+                detail: format!("Web peer call failed: {}", other.code()),
+            }),
+        }
+    }
+
+    pub async fn create_session(
+        &self,
+        cwd: Option<&str>,
+        agent_preset: Option<&str>,
+    ) -> Result<NativeSessionId, AdapterError> {
+        if !self.capabilities.contains(&OperationKind::Send) {
+            return Err(AdapterError::Unsupported);
+        }
+        let mut request = serde_json::Map::new();
+        if let Some(cwd) = cwd {
+            request.insert("cwd".into(), Value::String(cwd.to_string()));
+        }
+        if let Some(preset) = agent_preset {
+            request.insert("agentPreset".into(), Value::String(preset.to_string()));
+        }
+        let value = self
+            .call("session/create", json!({ "request": request }))
+            .await?;
+        let session = value
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| AdapterError::Protocol("session/create returned no id".into()))?;
+        Ok(NativeSessionId(session.to_string()))
+    }
+
+    /// Typed passive wait through `session/wait`. The synthetic Host command
+    /// vocabulary has no wait verb yet, so this stays an inherent operation and
+    /// is never advertised as an operation kind.
+    pub async fn wait(
+        &self,
+        session: &NativeSessionId,
+        timeout_ms: Option<u64>,
+        after_seq: Option<i64>,
+    ) -> Result<Value, AdapterError> {
+        let mut request = serde_json::Map::new();
+        request.insert("sessionId".into(), Value::String(session.0.clone()));
+        if let Some(timeout) = timeout_ms {
+            request.insert("timeoutMs".into(), json!(timeout));
+        }
+        if let Some(seq) = after_seq {
+            request.insert("afterSeq".into(), json!(seq));
+        }
+        self.call("session/wait", json!({ "request": request }))
+            .await
+    }
+
+    /// Live assistant previews. Committed output still arrives through history;
+    /// dropping the stream cancels the subscription.
+    pub async fn previews(&self, session: &NativeSessionId) -> Result<PreviewStream, AdapterError> {
+        if !self.capabilities.contains(&OperationKind::Watch) {
+            return Err(AdapterError::Unsupported);
+        }
+        self.current_announcement()?;
+        let web = self.web().await?;
+        let mux = web.mux().await.map_err(web_error)?;
+        let stream = mux
+            .open(
+                "session/follow",
+                json!({
+                    "request": {
+                        "address": {"kind": "session", "sessionId": session.0},
+                        "assistantStream": true,
+                    }
+                }),
+                64,
+            )
+            .await
+            .map_err(web_error)?;
+        Ok(PreviewStream { stream })
+    }
+
+    async fn question_projection(
+        &self,
+        session: &NativeSessionId,
+    ) -> Result<WireQuestionProjection, AdapterError> {
+        let value = self
+            .call(
+                "session/projections",
+                json!({"request": {"sessionId": session.0}}),
+            )
+            .await?;
+        let projection: WireProjection = serde_json::from_value(value)
+            .map_err(|_| AdapterError::Protocol("invalid projections value".into()))?;
+        let questions = projection.values.get("userQuestions").cloned();
+        match questions {
+            Some(value) => serde_json::from_value(value)
+                .map_err(|_| AdapterError::Protocol("invalid question projection".into())),
+            None => Ok(WireQuestionProjection {
+                active: vec![],
+                settled: vec![],
+            }),
+        }
+    }
+
+    async fn selection(
+        &self,
+        session: &NativeSessionId,
+    ) -> Result<(Option<String>, Option<String>), AdapterError> {
+        let value = self
+            .call(
+                "session/projections",
+                json!({"request": {"sessionId": session.0}}),
+            )
+            .await?;
+        let projection: WireProjection = serde_json::from_value(value)
+            .map_err(|_| AdapterError::Protocol("invalid projections value".into()))?;
+        let selection = projection
+            .values
+            .get("modelSelection")
+            .and_then(|value| value.get("next").or_else(|| value.get("lastUsed")));
+        let provider = selection
+            .and_then(|value| value.get("provider"))
+            .and_then(Value::as_str);
+        let model = selection
+            .and_then(|value| value.get("model"))
+            .and_then(Value::as_str);
+        let effort = selection
+            .and_then(|value| value.get("reasoningEffort"))
+            .and_then(Value::as_str);
+        Ok((
+            model.map(|model| match provider {
+                Some(provider) => format!("{provider}/{model}"),
+                None => model.to_string(),
+            }),
+            effort.map(str::to_string),
+        ))
+    }
+
+    async fn latest_turn(&self, session: &NativeSessionId) -> Result<Option<u32>, AdapterError> {
+        let value = self
+            .call(
+                "session/events",
+                json!({
+                    "request": {
+                        "address": {"kind": "session", "sessionId": session.0},
+                        "maxMessages": 200,
+                    }
+                }),
+            )
+            .await?;
+        let page: WireEventsPage = serde_json::from_value(value)
+            .map_err(|_| AdapterError::Protocol("invalid events page".into()))?;
+        let mut latest = None;
+        for record in page.records {
+            let Some(event) = record.event else { continue };
+            if event.kind == "turn/start" {
+                if let Some(turn) = event.data.get("turn").and_then(Value::as_u64) {
+                    latest = Some(turn as u32);
+                }
+            }
+        }
+        Ok(latest)
+    }
+}
+
+#[async_trait]
+impl AgentConnection for DshConnection {
+    fn identity(&self) -> &InstanceIdentity {
+        &self.identity
+    }
+
+    fn capabilities(&self) -> &CapabilitySet {
+        &self.capabilities
+    }
+
+    async fn list_sessions(&self, cursor: Option<String>) -> Result<SessionPage, AdapterError> {
+        if cursor.is_some() {
+            // The published `session/list` response has no continuation cursor;
+            // a single page for one scope is complete.
+            return Ok(SessionPage {
+                sessions: vec![],
+                next_cursor: None,
+                completeness: Completeness::Complete,
+            });
+        }
+        let value = self.call("session/list", json!({ "_request": {} })).await?;
+        let list: WireSessionList = serde_json::from_value(value)
+            .map_err(|_| AdapterError::Protocol("invalid session list".into()))?;
+        let sessions = list
+            .items
+            .into_iter()
+            .map(|row| summary_from_row(&self.identity, row))
+            .collect();
+        Ok(SessionPage {
+            sessions,
+            next_cursor: None,
+            completeness: Completeness::Complete,
+        })
+    }
+
+    async fn read_history(
+        &self,
+        session: &NativeSessionId,
+        cursor: Option<HistoryCursor>,
+        limit: usize,
+    ) -> Result<HistoryPage, AdapterError> {
+        let limit = limit.clamp(1, 500) as u64;
+        let parsed = cursor
+            .as_ref()
+            .map(|cursor| parse_history_cursor(&cursor.0))
+            .transpose()?;
+        let mut request = serde_json::Map::new();
+        request.insert(
+            "address".into(),
+            json!({"kind": "session", "sessionId": session.0}),
+        );
+        request.insert("maxMessages".into(), json!(limit));
+        let fixed_cut = match parsed {
+            Some((cut, before)) => {
+                request.insert("throughSeq".into(), json!(cut));
+                if before > 0 {
+                    request.insert("beforeSeq".into(), json!(before));
+                }
+                Some(cut)
+            }
+            None => None,
+        };
+        let value = self
+            .call("session/events", json!({ "request": request }))
+            .await?;
+        let page: WireEventsPage = serde_json::from_value(value)
+            .map_err(|_| AdapterError::Protocol("invalid events page".into()))?;
+        let cut = fixed_cut.unwrap_or(page.cursor);
+        let mut messages: Vec<HistoryMessage> = Vec::new();
+        let mut minimum_seq: Option<i64> = None;
+        for record in &page.records {
+            let Some(event) = record.event.as_ref() else {
+                continue;
+            };
+            if let Some(message) = message_from_event(event) {
+                minimum_seq = Some(minimum_seq.map_or(event.seq, |seq| seq.min(event.seq)));
+                messages.push(message);
+            }
+        }
+        let next_cursor = if page.has_more {
+            minimum_seq.map(|before| HistoryCursor(format!("v1:{cut}:{before}")))
+        } else {
+            None
+        };
+        Ok(HistoryPage {
+            messages,
+            next_cursor,
+            complete: !page.has_more,
+        })
+    }
+
+    async fn read_state(&self, session: &NativeSessionId) -> Result<RuntimeState, AdapterError> {
+        let value = self
+            .call(
+                "session/state",
+                json!({"request": {"sessionId": session.0}}),
+            )
+            .await?;
+        let state: WireSessionState = serde_json::from_value(value)
+            .map_err(|_| AdapterError::Protocol("invalid session state".into()))?;
+        let (model, effort) = self.selection(session).await?;
+        let phase = if state.running {
+            "running"
+        } else if state.active {
+            "idle"
+        } else {
+            "inactive"
+        };
+        Ok(RuntimeState {
+            session: session.clone(),
+            phase: phase.into(),
+            turn: None,
+            selected_model: model,
+            selected_effort: effort,
+        })
+    }
+
+    async fn watch(
+        &self,
+        session: &NativeSessionId,
+        _interests: Interests,
+    ) -> Result<WatchStream, AdapterError> {
+        if !self.capabilities.contains(&OperationKind::Watch) {
+            return Err(AdapterError::Unsupported);
+        }
+        self.current_announcement()?;
+        let session_id = session.0.clone();
+        let web = self.web().await?;
+        let mux = web.mux().await.map_err(web_error)?;
+        let follow = mux
+            .open(
+                "session/follow",
+                json!({
+                    "request": {
+                        "address": {"kind": "session", "sessionId": session_id},
+                        "assistantStream": true,
+                    }
+                }),
+                128,
+            )
+            .await
+            .map_err(web_error)?;
+
+        // A separate short connection carries approval events. Keeping it off
+        // the session follow stream preserves DSH's single-cookie rule for the
+        // mux and keeps the approval path independent from history delivery.
+        let approvals = self.channel().await?;
+        let approval_channel = approvals.subscribe().await.map_err(channel_error)?;
+
+        let (tx, rx) = mpsc::channel(256);
+        let home = self.home.clone();
+        let registration = self.registration.clone();
+        let instance = self.hello.instance_id.clone();
+        tokio::spawn(async move {
+            let mut follow = follow;
+            let mut approvals = approval_channel;
+            let mut live = LiveWatch {
+                tx,
+                session: session_id.clone(),
+                home,
+                registration,
+                instance,
+            };
+            loop {
+                tokio::select! {
+                    frame = follow.next() => {
+                        match frame {
+                            Some(Ok(value)) => live.handle_follow(value).await,
+                            Some(Err(error)) => {
+                                live.gap(format!("follow failed: {}", error.code())).await;
+                                break;
+                            }
+                            None => {
+                                live.gap("follow stream ended".into()).await;
+                                break;
+                            }
+                        }
+                    }
+                    event = approvals.next_event() => {
+                        match event {
+                            Ok(Some(event)) => live.handle_approval(event).await,
+                            Ok(None) => {
+                                live.gap("approval subscription ended".into()).await;
+                                break;
+                            }
+                            Err(error) => {
+                                live.gap(format!("approval subscription failed: {}", error.code())).await;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        Ok(WatchStream { events: rx })
+    }
+
+    async fn models(&self, _session: &NativeSessionId) -> Result<ModelCatalog, AdapterError> {
+        if !self.capabilities.contains(&OperationKind::ListModels) {
+            return Err(AdapterError::Unsupported);
+        }
+        let value = self.call("session/modelCatalog", json!({})).await?;
+        let catalog: WireModelCatalog = serde_json::from_value(value)
+            .map_err(|_| AdapterError::Protocol("invalid model catalog".into()))?;
+        let mut models = Vec::new();
+        for group in catalog.groups {
+            for model in group.models {
+                models.push(ModelOption {
+                    id: format!("{}/{}", group.id, model.id),
+                    label: if model.name.is_empty() {
+                        model.id.clone()
+                    } else {
+                        model.name
+                    },
+                    efforts: model
+                        .reasoning
+                        .as_ref()
+                        .map(|reasoning| {
+                            reasoning
+                                .efforts
+                                .iter()
+                                .map(|effort| {
+                                    if effort.name.is_empty() {
+                                        effort.id.clone()
+                                    } else {
+                                        effort.name.clone()
+                                    }
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    default_effort: model
+                        .reasoning
+                        .as_ref()
+                        .and_then(|reasoning| reasoning.default_effort.clone()),
+                });
+            }
+        }
+        Ok(ModelCatalog { models })
+    }
+
+    async fn queue(&self, session: &NativeSessionId) -> Result<Vec<QueueEntry>, AdapterError> {
+        if !self.capabilities.contains(&OperationKind::QueueList) {
+            return Err(AdapterError::Unsupported);
+        }
+        let value = self
+            .call(
+                "session/state",
+                json!({"request": {"sessionId": session.0}}),
+            )
+            .await?;
+        let state: WireSessionState = serde_json::from_value(value)
+            .map_err(|_| AdapterError::Protocol("invalid session state".into()))?;
+        Ok(queue_entries(state.queue.unwrap_or_default()))
+    }
+
+    async fn approvals(
+        &self,
+        session: Option<&NativeSessionId>,
+    ) -> Result<Vec<ApprovalRequest>, AdapterError> {
+        if !self.capabilities.contains(&OperationKind::Approve) {
+            return Err(AdapterError::Unsupported);
+        }
+        let mut channel = self.channel().await?;
+        let notices = channel.approvals().await.map_err(channel_error)?;
+        Ok(notices
+            .into_iter()
+            .filter(|notice| match session {
+                Some(session) => notice.session_id == session.0,
+                None => true,
+            })
+            .map(approval_from_notice)
+            .collect())
+    }
+
+    async fn questions(
+        &self,
+        session: Option<&NativeSessionId>,
+    ) -> Result<Vec<QuestionRequest>, AdapterError> {
+        if !self.capabilities.contains(&OperationKind::AnswerQuestion) {
+            return Err(AdapterError::Unsupported);
+        }
+        let sessions = match session {
+            Some(session) => vec![session.clone()],
+            None => {
+                let page = self.list_sessions(None).await?;
+                page.sessions
+                    .into_iter()
+                    .take(64)
+                    .map(|summary| summary.native_id)
+                    .collect()
+            }
+        };
+        let mut out = Vec::new();
+        for session in sessions {
+            let projection = self.question_projection(&session).await?;
+            out.extend(question_requests(
+                &self.hello.instance_id,
+                &session,
+                &projection,
+            ));
+        }
+        Ok(out)
+    }
+
+    async fn execute(&self, command: NativeCommand) -> Result<ExecutionOutcome, AdapterError> {
+        let operation = match &command {
+            NativeCommand::Send { .. } => OperationKind::Send,
+            NativeCommand::Interrupt { .. } => OperationKind::Interrupt,
+            NativeCommand::Fork { .. } => OperationKind::Fork,
+            NativeCommand::SetModel { .. } => OperationKind::SetModel,
+            NativeCommand::QueueList { .. } => OperationKind::QueueList,
+            NativeCommand::QueueEdit { .. } => OperationKind::QueueEdit,
+            NativeCommand::QueueRemove { .. } => OperationKind::QueueRemove,
+            NativeCommand::QueuePromote { .. } => OperationKind::QueuePromote,
+            NativeCommand::AttachmentOpen { .. } => OperationKind::AttachmentOpen,
+            NativeCommand::AttachmentPull { .. } => OperationKind::AttachmentPull,
+            NativeCommand::AttachmentClose { .. } => OperationKind::AttachmentClose,
+        };
+        if !self.capabilities.contains(&operation) {
+            return Err(AdapterError::Unsupported);
+        }
+        match command {
+            NativeCommand::Send {
+                request_id,
+                session,
+                input,
+            } => {
+                let (mode, text, expected_turn) = match input {
+                    TurnInput::Text(text) => ("queue", text, None),
+                    TurnInput::Steer { turn, text } => ("steer", text, Some(turn)),
+                };
+                if text.trim().is_empty() {
+                    return Ok(reject(RejectCode::InvalidRequest, "empty prompt"));
+                }
+                if let Some(turn) = expected_turn {
+                    let current = self.latest_turn(&session).await?;
+                    match turn.0.parse::<u32>() {
+                        Ok(expected) if current == Some(expected) => {}
+                        Ok(_) => {
+                            return Ok(reject(
+                                RejectCode::StaleTarget,
+                                "the addressed turn is no longer running",
+                            ))
+                        }
+                        Err(_) => {
+                            return Ok(reject(RejectCode::InvalidRequest, "turn id is not numeric"))
+                        }
+                    }
+                }
+                let value = command_value!(
+                    self,
+                    "session/prompt",
+                    json!({
+                        "request": {
+                            "requestId": request_id,
+                            "sessionId": session.0,
+                            "mode": mode,
+                            "content": [{"type": "text", "text": text}],
+                        }
+                    })
+                );
+                let accepted = value
+                    .get("accepted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !accepted {
+                    return Ok(reject(
+                        RejectCode::Conflict,
+                        "DSH did not accept the prompt",
+                    ));
+                }
+                Ok(ExecutionOutcome::Confirmed(Receipt {
+                    native_receipt: request_id.clone(),
+                }))
+            }
+            NativeCommand::Interrupt { session, turn } => {
+                if let Some(turn) = turn {
+                    let current = self.latest_turn(&session).await?;
+                    if turn.0.parse::<u32>().ok() != current {
+                        return Ok(reject(
+                            RejectCode::StaleTarget,
+                            "the addressed turn is no longer running",
+                        ));
+                    }
+                }
+                let value = command_value!(
+                    self,
+                    "session/cancel",
+                    json!({"request": {"sessionId": session.0}})
+                );
+                let accepted = value
+                    .get("accepted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !accepted {
+                    return Ok(reject(
+                        RejectCode::Conflict,
+                        "DSH did not accept cancellation",
+                    ));
+                }
+                Ok(ExecutionOutcome::Confirmed(Receipt {
+                    native_receipt: format!("cancel:{}", session.0),
+                }))
+            }
+            NativeCommand::Fork { session, from_turn } => {
+                let mut request = serde_json::Map::new();
+                request.insert("sessionId".into(), Value::String(session.0.clone()));
+                if let Some(turn) = from_turn {
+                    let seq = turn
+                        .0
+                        .parse::<i64>()
+                        .map_err(|_| AdapterError::Internal("fork cut is not a seq".into()))?;
+                    request.insert("atSeq".into(), json!(seq));
+                }
+                let value = command_value!(self, "session/fork", json!({"request": request}));
+                let child = value
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| AdapterError::Protocol("fork returned no session".into()))?;
+                Ok(ExecutionOutcome::Confirmed(Receipt {
+                    native_receipt: format!("fork:{child}"),
+                }))
+            }
+            NativeCommand::SetModel {
+                session,
+                model,
+                effort,
+            } => {
+                let Some((provider, model)) = model.split_once('/') else {
+                    return Ok(reject(
+                        RejectCode::InvalidRequest,
+                        "model id must be provider/model",
+                    ));
+                };
+                let mut request = json!({
+                    "sessionId": session.0,
+                    "provider": provider,
+                    "model": model,
+                });
+                if let Some(effort) = effort {
+                    request["reasoningEffort"] = Value::String(effort);
+                }
+                let value =
+                    command_value!(self, "session/selectModel", json!({"request": request}));
+                let selected = value
+                    .get("selected")
+                    .and_then(|value| value.get("model"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(model);
+                Ok(ExecutionOutcome::Confirmed(Receipt {
+                    native_receipt: format!("model:{provider}/{selected}"),
+                }))
+            }
+            NativeCommand::QueueList { .. } => Err(AdapterError::Unsupported),
+            NativeCommand::QueueEdit { session, text, .. } if text_is_empty(&text) => {
+                let _ = session;
+                Ok(reject(RejectCode::InvalidRequest, "empty queue text"))
+            }
+            NativeCommand::QueueEdit {
+                session,
+                item,
+                text,
+            } => {
+                if !self
+                    .queue(&session)
+                    .await?
+                    .iter()
+                    .any(|entry| entry.native_id == item)
+                {
+                    return Ok(reject(
+                        RejectCode::NotFound,
+                        "queue item is no longer pending",
+                    ));
+                }
+                self.update_queue(
+                    &session,
+                    &item,
+                    json!({"kind": "edit", "content": [{"type": "text", "text": text}]}),
+                )
+                .await
+            }
+            NativeCommand::QueueRemove { session, item } => {
+                if !self
+                    .queue(&session)
+                    .await?
+                    .iter()
+                    .any(|entry| entry.native_id == item)
+                {
+                    return Ok(reject(
+                        RejectCode::NotFound,
+                        "queue item is no longer pending",
+                    ));
+                }
+                self.update_queue(&session, &item, json!({"kind": "remove"}))
+                    .await
+            }
+            NativeCommand::QueuePromote { session, item } => {
+                if !self
+                    .queue(&session)
+                    .await?
+                    .iter()
+                    .any(|entry| entry.native_id == item)
+                {
+                    return Ok(reject(
+                        RejectCode::NotFound,
+                        "queue item is no longer pending",
+                    ));
+                }
+                self.update_queue(&session, &item, json!({"kind": "steer"}))
+                    .await
+            }
+            NativeCommand::AttachmentOpen { .. }
+            | NativeCommand::AttachmentPull { .. }
+            | NativeCommand::AttachmentClose { .. } => Err(AdapterError::Unsupported),
+        }
+    }
+
+    async fn resolve_approval(
+        &self,
+        request: &ApprovalRequest,
+        decision: Decision,
+    ) -> Result<ExecutionOutcome, AdapterError> {
+        if !self.capabilities.contains(&OperationKind::Approve) {
+            return Err(AdapterError::Unsupported);
+        }
+        let now = now_unix_ms();
+        if request.version <= 0 || request.expires_at_unix_ms <= 0 {
+            return Ok(reject(
+                RejectCode::InvalidRequest,
+                "approval request has no version or expiry",
+            ));
+        }
+        if now >= request.expires_at_unix_ms {
+            return Ok(reject(RejectCode::Expired, "approval already expired"));
+        }
+        if request.native_guard.is_empty() || request.native_guard.len() > 256 {
+            return Ok(reject(RejectCode::StaleTarget, "approval guard is missing"));
+        }
+        let mut channel = match self.channel().await {
+            Ok(channel) => channel,
+            Err(error) => {
+                return Ok(ExecutionOutcome::Unknown {
+                    detail: format!("approval bridge unavailable: {error}"),
+                })
+            }
+        };
+        let result = match channel
+            .decide(
+                &request.native_id,
+                &request.native_guard,
+                request.version,
+                DecisionWire::from(decision.clone()),
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(ChannelError::Rejected(detail)) => {
+                return Ok(reject(RejectCode::Conflict, detail));
+            }
+            Err(_) => {
+                return Ok(ExecutionOutcome::Unknown {
+                    detail: "approval bridge lost before a receipt arrived".into(),
+                })
+            }
+        };
+        let audit_id = match &result {
+            crate::protocol::DecisionResult::Confirmed { receipt } => receipt.audit_id.clone(),
+            _ => None,
+        };
+        let outcome = verify_receipt(&self.hello.instance_id, request, decision.clone(), result)?;
+        if !outcome.is_confirmed() {
+            return Ok(outcome);
+        }
+        // A phone receipt is not enough on its own: the committed DSH audit must
+        // name the same request and outcome before this Host claims success.
+        let Some(audit_id) = audit_id.filter(|value| !value.is_empty()) else {
+            return Ok(ExecutionOutcome::Unknown {
+                detail: "approval receipt carried no audit identity".into(),
+            });
+        };
+        match self
+            .reconcile_approval_audit(request, decision, &audit_id)
+            .await?
+        {
+            true => Ok(outcome),
+            false => Ok(ExecutionOutcome::Unknown {
+                detail: "DSH audit did not confirm this phone decision".into(),
+            }),
+        }
+    }
+
+    async fn answer_question(
+        &self,
+        request: &QuestionRequest,
+        answer: QuestionAnswer,
+    ) -> Result<ExecutionOutcome, AdapterError> {
+        if !self.capabilities.contains(&OperationKind::AnswerQuestion) {
+            return Err(AdapterError::Unsupported);
+        }
+        let Some((call_id, item_id)) = split_native_question_id(&request.native_id) else {
+            return Ok(reject(
+                RejectCode::StaleTarget,
+                "question id is not recognized",
+            ));
+        };
+        let expected_guard = question_guard(
+            &self.hello.instance_id,
+            &request.session.0,
+            call_id,
+            item_id,
+            request.version,
+        );
+        if request.native_guard != expected_guard {
+            return Ok(reject(
+                RejectCode::StaleTarget,
+                "question guard does not match the live projection",
+            ));
+        }
+        if request.expires_at_unix_ms > 0 && now_unix_ms() >= request.expires_at_unix_ms {
+            return Ok(reject(RejectCode::Expired, "question already expired"));
+        }
+        let projection = self.question_projection(&request.session).await?;
+        let Some(pending) = pending_by_call_id(&projection, call_id) else {
+            return Ok(reject(
+                RejectCode::NotFound,
+                "the question is no longer open",
+            ));
+        };
+        let mut answers = Vec::new();
+        for item in &pending.questions {
+            if item.id == item_id {
+                let offered: Vec<&str> = item
+                    .options
+                    .iter()
+                    .map(|option| option.label.as_str())
+                    .collect();
+                let unknown: Vec<&String> = answer
+                    .selected
+                    .iter()
+                    .filter(|selected| !offered.is_empty() && !offered.contains(&selected.as_str()))
+                    .collect();
+                if !unknown.is_empty() {
+                    return Ok(reject(
+                        RejectCode::InvalidRequest,
+                        "selected option is not offered by this question",
+                    ));
+                }
+                answers.push(crate::protocol::WireAnswerItemOut {
+                    id: item.id.clone(),
+                    selected: answer.selected.clone(),
+                    custom: answer.free_text.clone(),
+                });
+            } else {
+                // DSH's documented skip form keeps the batch complete without
+                // claiming an answer for an item this command did not address.
+                answers.push(crate::protocol::WireAnswerItemOut {
+                    id: item.id.clone(),
+                    selected: vec![],
+                    custom: None,
+                });
+            }
+        }
+        let value = command_value!(
+            self,
+            "userQuestions/answer",
+            json!({
+                "agentId": request.session.0,
+                "callId": call_id,
+                "answer": {"answers": answers},
+            })
+        );
+        let accepted = value.as_bool().unwrap_or(false);
+        if !accepted {
+            return Ok(reject(
+                RejectCode::Conflict,
+                "DSH did not accept this answer; another answer already won",
+            ));
+        }
+        let deadline = tokio::time::Instant::now() + QUESTION_COMMIT_WAIT;
+        loop {
+            let projection = self.question_projection(&request.session).await?;
+            if let Some(matches) = committed_question_result(
+                &projection,
+                call_id,
+                item_id,
+                &answer.selected,
+                answer.free_text.as_deref(),
+            ) {
+                return if matches {
+                    Ok(ExecutionOutcome::Confirmed(Receipt {
+                        native_receipt: format!(
+                            "question:{}",
+                            digest_hex(&question_hash(
+                                &self.hello.instance_id,
+                                &request.session.0,
+                                call_id,
+                                item_id,
+                                &answer,
+                            ))
+                        ),
+                    }))
+                } else {
+                    // Our RPC was acknowledged but DSH recorded a different
+                    // committed answer. Never attribute that result to us.
+                    Ok(ExecutionOutcome::Unknown {
+                        detail: "DSH committed a different question answer".into(),
+                    })
+                };
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(ExecutionOutcome::Unknown {
+                    detail: "DSH accepted the answer but no committed result was observed".into(),
+                });
+            }
+            tokio::time::sleep(QUESTION_COMMIT_POLL).await;
+        }
+    }
+}
+
+impl DshConnection {
+    /// Read the committed audit pair for one approval. DSH appends
+    /// `approval/decided` immediately after the waterfall settles, so this is a
+    /// short bounded observation rather than a source of authority.
+    async fn reconcile_approval_audit(
+        &self,
+        request: &ApprovalRequest,
+        decision: Decision,
+        audit_id: &str,
+    ) -> Result<bool, AdapterError> {
+        let expected = match decision {
+            Decision::Approve => "allowed-once",
+            Decision::Reject => "rejected",
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let value = self
+                .call(
+                    "session/events",
+                    json!({
+                        "request": {
+                            "address": {"kind": "session", "sessionId": request.session.0},
+                            "maxMessages": 50,
+                        }
+                    }),
+                )
+                .await?;
+            let page: WireEventsPage = serde_json::from_value(value)
+                .map_err(|_| AdapterError::Protocol("invalid events page".into()))?;
+            for record in &page.records {
+                let Some(event) = record.event.as_ref() else {
+                    continue;
+                };
+                if event.kind != "approval/decided" {
+                    continue;
+                }
+                if event.data.get("id").and_then(Value::as_str) != Some(audit_id) {
+                    continue;
+                }
+                let outcome = event
+                    .data
+                    .get("outcome")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                return Ok(outcome == expected);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn update_queue(
+        &self,
+        session: &NativeSessionId,
+        item: &str,
+        action: Value,
+    ) -> Result<ExecutionOutcome, AdapterError> {
+        let value = command_value!(
+            self,
+            "session/updateQueue",
+            json!({
+                "request": {
+                    "sessionId": session.0,
+                    "itemId": item,
+                    "action": action,
+                }
+            })
+        );
+        let accepted = value
+            .get("accepted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !accepted {
+            return Ok(reject(
+                RejectCode::Conflict,
+                "queue mutation was not accepted",
+            ));
+        }
+        Ok(ExecutionOutcome::Confirmed(Receipt {
+            native_receipt: format!("queue:{item}"),
+        }))
+    }
+}
+
+/// Live preview stream over one `session/follow` opening with assistant frames.
+pub struct PreviewStream {
+    stream: crate::web::MuxStream,
+}
+
+impl PreviewStream {
+    pub async fn next(&mut self) -> Option<Result<PreviewEvent, AdapterError>> {
+        loop {
+            match self.stream.next().await? {
+                Ok(value) => {
+                    if value.get("type").and_then(Value::as_str) == Some("assistant-stream") {
+                        if let Some(frame) = value.get("frame") {
+                            if let Some(preview) = preview_from_frame(frame) {
+                                return Some(Ok(preview));
+                            }
+                        }
+                        continue;
+                    }
+                    if value.get("type").and_then(Value::as_str) == Some("snapshot") {
+                        if let Some(attempt) = value
+                            .get("assistantStream")
+                            .and_then(|baseline| baseline.get("activeAttempt"))
+                        {
+                            return Some(Ok(PreviewEvent::Start {
+                                attempt: attempt
+                                    .get("attemptId")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                turn: attempt.get("turn").and_then(Value::as_u64).unwrap_or(0)
+                                    as u32,
+                                step: attempt.get("step").and_then(Value::as_u64).unwrap_or(0)
+                                    as u32,
+                                started_after_seq: attempt
+                                    .get("startedAfterSeq")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(0),
+                            }));
+                        }
+                        continue;
+                    }
+                }
+                Err(error) => return Some(Err(web_error(error))),
+            }
+        }
+    }
+}
+
+struct LiveWatch {
+    tx: mpsc::Sender<SourceEvent>,
+    session: String,
+    home: PathBuf,
+    registration: String,
+    instance: String,
+}
+
+impl LiveWatch {
+    async fn handle_follow(&mut self, value: Value) {
+        match value.get("type").and_then(Value::as_str) {
+            Some("snapshot") => {
+                let cursor = value.get("cursor").and_then(Value::as_i64).unwrap_or(0);
+                let messages = self.messages_from_records(value.get("records"));
+                let _ = cursor;
+                if !messages.is_empty() {
+                    let _ = self
+                        .tx
+                        .send(SourceEvent::HistoryBatch {
+                            session: NativeSessionId(self.session.clone()),
+                            from: None,
+                            messages,
+                            cursor: HistoryCursor(format!("seq:{cursor}")),
+                        })
+                        .await;
+                }
+            }
+            Some("event") => {
+                if let Some(event) = value.get("event") {
+                    if let Ok(event) = serde_json::from_value::<WireSessionEvent>(event.clone()) {
+                        if let Some(message) = message_from_event(&event) {
+                            let _ = self
+                                .tx
+                                .send(SourceEvent::HistoryBatch {
+                                    session: NativeSessionId(self.session.clone()),
+                                    from: None,
+                                    messages: vec![message],
+                                    cursor: HistoryCursor(format!("seq:{}", event.seq)),
+                                })
+                                .await;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn messages_from_records(&self, records: Option<&Value>) -> Vec<HistoryMessage> {
+        records
+            .and_then(Value::as_array)
+            .map(|records| {
+                records
+                    .iter()
+                    .filter_map(|record| {
+                        let event = record.get("event")?;
+                        let event: WireSessionEvent = serde_json::from_value(event.clone()).ok()?;
+                        message_from_event(&event)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    async fn handle_approval(&mut self, event: crate::protocol::ChannelEvent) {
+        match event {
+            crate::protocol::ChannelEvent::ApprovalRequested { request } => {
+                if request.session_id == self.session {
+                    let _ = self
+                        .tx
+                        .send(SourceEvent::ApprovalRequested(approval_from_notice(
+                            request,
+                        )))
+                        .await;
+                }
+            }
+            crate::protocol::ChannelEvent::ApprovalResolved { native_id } => {
+                let _ = self
+                    .tx
+                    .send(SourceEvent::ApprovalResolved { native_id })
+                    .await;
+            }
+        }
+    }
+
+    async fn gap(&mut self, reason: String) {
+        let scope = format!(
+            "{}:{}:{}",
+            self.registration,
+            self.instance,
+            redact_path(&self.home, &self.home.join(crate::paths::BRIDGE_DIR))
+        );
+        let _ = self.tx.send(SourceEvent::Gap { scope, reason }).await;
+    }
+}
+
+fn summary_from_row(identity: &InstanceIdentity, row: WireSessionSummary) -> SessionSummary {
+    let title = row
+        .projections
+        .as_ref()
+        .and_then(|hints: &WireProjectionHints| hints.values.get("title"))
+        .and_then(Value::as_str)
+        .filter(|title| !title.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| row.session_id.clone());
+    SessionSummary {
+        native_id: NativeSessionId(row.session_id),
+        title,
+        cwd: row.cwd,
+        updated_at_unix_ms: row.updated_at,
+        scope: ScopeProof {
+            store_id: Some(identity.registration.clone()),
+            proved_membership: true,
+            evidence: "session/list".into(),
+        },
+        verified_target: true,
+    }
+}
+
+fn approval_from_notice(notice: ApprovalNotice) -> ApprovalRequest {
+    ApprovalRequest {
+        native_id: notice.native_id,
+        session: NativeSessionId(notice.session_id),
+        turn: notice.turn.map(NativeTurnId),
+        tool_name: notice.tool_name,
+        call_id: notice.call_id,
+        reason: notice.reason,
+        version: notice.version,
+        expires_at_unix_ms: notice.expires_at_unix_ms,
+        native_guard: notice.native_guard,
+    }
+}
+
+fn queue_entries(items: Vec<crate::protocol::WireQueuedItem>) -> Vec<QueueEntry> {
+    items
+        .into_iter()
+        .enumerate()
+        .filter(|(_, item)| item.placement != "context")
+        .map(|(position, item)| QueueEntry {
+            native_id: item.id,
+            position: position as u32,
+            text: item
+                .content
+                .iter()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join(""),
+        })
+        .collect()
+}
+
+fn verify_receipt(
+    instance: &str,
+    request: &ApprovalRequest,
+    decision: Decision,
+    result: crate::protocol::DecisionResult,
+) -> Result<ExecutionOutcome, AdapterError> {
+    use crate::protocol::DecisionResult;
+    let receipt = match &result {
+        DecisionResult::Confirmed { receipt }
+        | DecisionResult::AlreadyResolved { receipt }
+        | DecisionResult::Expired { receipt }
+        | DecisionResult::GuardChanged { receipt } => Some(receipt.clone()),
+        DecisionResult::Unknown { .. } => None,
+    };
+    if let Some(receipt) = receipt {
+        let expected_decision = DecisionWire::from(decision);
+        if receipt.native_id != request.native_id
+            || receipt.request_version != request.version
+            || receipt.request_guard != request.native_guard
+            || receipt.decision != expected_decision
+            || receipt.plugin_instance != instance
+            || receipt.receipt_id.is_empty()
+            || receipt.audit_id.as_deref().is_none_or(str::is_empty)
+            || receipt.settled_at_unix_ms <= 0
+        {
+            return Ok(ExecutionOutcome::Unknown {
+                detail: "approval receipt did not match the exact request".into(),
+            });
+        }
+        if receipt.settled_at_unix_ms > now_unix_ms() + 60_000 {
+            return Ok(ExecutionOutcome::Unknown {
+                detail: "approval receipt carried an implausible settlement time".into(),
+            });
+        }
+    }
+    Ok(decision_outcome(result))
+}
+
+fn parse_history_cursor(cursor: &str) -> Result<(i64, i64), AdapterError> {
+    let mut parts = cursor.split(':');
+    let version = parts.next();
+    let cut = parts.next().and_then(|value| value.parse::<i64>().ok());
+    let before = parts.next().and_then(|value| value.parse::<i64>().ok());
+    match (version, cut, before, parts.next()) {
+        (Some("v1"), Some(cut), Some(before), None) if cut >= 0 && before >= 0 => Ok((cut, before)),
+        _ => Err(AdapterError::Protocol("invalid history cursor".into())),
+    }
+}
+
+fn question_hash(
+    instance: &str,
+    session: &str,
+    call_id: &str,
+    item_id: &str,
+    answer: &QuestionAnswer,
+) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(
+        format!(
+            "whalerein-hub/dsh-question-answer/v1|{instance}|{session}|{call_id}|{item_id}|{}|{}",
+            answer.selected.join("\u{1f}"),
+            answer.free_text.as_deref().unwrap_or("")
+        )
+        .as_bytes(),
+    );
+    hasher.finalize().into()
+}
+
+fn text_is_empty(text: &str) -> bool {
+    text.trim().is_empty()
+}
+
+fn rpc_reject_code(code: &str) -> RejectCode {
+    match code {
+        "session/not-found" | "subagent/not-found" => RejectCode::NotFound,
+        "session/queue-item-not-found" => RejectCode::NotFound,
+        "session/steer-unavailable" => RejectCode::Conflict,
+        "session/conflict" | "agent-preset/conflict" => RejectCode::Conflict,
+        "session/agent-busy" | "session/writer-held" => RejectCode::Busy,
+        "session/wait-timeout" => RejectCode::Expired,
+        "session/model-unavailable" | "session/provider-models-unavailable" => {
+            RejectCode::InvalidRequest
+        }
+        "session/migration-required" => RejectCode::Unsupported,
+        "gateway/method-unavailable" | "gateway/definition-unavailable" => RejectCode::Unsupported,
+        "gateway/input-invalid" | "gateway/arguments-invalid" => RejectCode::InvalidRequest,
+        "remote-access/denied" => RejectCode::ScopeDenied,
+        "gateway/peer-disposed" => RejectCode::Expired,
+        "userQuestions/reply-queued" => RejectCode::Conflict,
+        _ => RejectCode::Internal,
+    }
+}
+
+fn channel_error(error: ChannelError) -> AdapterError {
+    match error {
+        ChannelError::ProtocolMismatch => AdapterError::Protocol("bridge protocol mismatch".into()),
+        ChannelError::Rejected(detail) => AdapterError::AttachmentRejected(detail),
+        ChannelError::Unauthorized => {
+            AdapterError::AttachmentRejected("bridge denied the enrolled Hub".into())
+        }
+        ChannelError::Unavailable | ChannelError::Transport => {
+            AdapterError::Transport("bridge channel is unavailable".into())
+        }
+        ChannelError::InvalidFrame => {
+            AdapterError::Protocol("bridge channel sent an invalid frame".into())
+        }
+    }
+}
+
+fn web_error(error: WebError) -> AdapterError {
+    match error {
+        WebError::Unauthorized => {
+            AdapterError::Transport("DSH Web peer rejected the launch credential".into())
+        }
+        WebError::Transport => AdapterError::Transport("DSH Web peer is unreachable".into()),
+        WebError::Handshake(detail) => AdapterError::AttachmentRejected(detail),
+        WebError::Protocol(detail) => AdapterError::Protocol(detail),
+        WebError::Rpc {
+            code,
+            message,
+            endpoint,
+        } => AdapterError::Protocol(format!("{endpoint} failed: {code}: {message}")),
+        WebError::Stream(detail) => AdapterError::Transport(format!("stream failed: {detail}")),
+    }
+}
+
+pub(crate) fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Public approval digest used by the Host's device-facing projection. Kept here
+/// so the adapter can be tested against the same vectors without exposing a
+/// native guard publicly.
+pub fn public_approval_digest(
+    request: &ApprovalRequest,
+    public_approval: &str,
+    public_session: &str,
+) -> String {
+    digest_hex(&approval_digest_v2(
+        public_approval,
+        public_session,
+        &request.tool_name,
+        &request.call_id,
+        &request.reason,
+        request.version,
+        request.expires_at_unix_ms,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approval() -> ApprovalRequest {
+        ApprovalRequest {
+            native_id: "n".into(),
+            session: NativeSessionId("s".into()),
+            turn: None,
+            tool_name: "bash".into(),
+            call_id: "c".into(),
+            reason: "r".into(),
+            version: 1,
+            expires_at_unix_ms: now_unix_ms() + 60_000,
+            native_guard: "g".into(),
+        }
+    }
+
+    #[test]
+    fn history_cursors_are_strict_and_bounded() {
+        assert_eq!(parse_history_cursor("v1:10:5").unwrap(), (10, 5));
+        assert!(parse_history_cursor("v1:10").is_err());
+        assert!(parse_history_cursor("v2:10:5").is_err());
+        assert!(parse_history_cursor("v1:-1:5").is_err());
+    }
+
+    #[test]
+    fn receipt_must_match_every_bound_field() {
+        let request = approval();
+        let mut receipt = crate::protocol::ApprovalReceipt {
+            native_id: "n".into(),
+            decision: DecisionWire::Approve,
+            winner: "phone".into(),
+            settled_at_unix_ms: now_unix_ms(),
+            request_version: 1,
+            request_guard: "g".into(),
+            plugin_instance: "i".into(),
+            audit_id: Some("a1".into()),
+            receipt_id: "r1".into(),
+        };
+        let ok = verify_receipt(
+            "i",
+            &request,
+            Decision::Approve,
+            crate::protocol::DecisionResult::Confirmed {
+                receipt: receipt.clone(),
+            },
+        )
+        .unwrap();
+        assert!(ok.is_confirmed());
+
+        receipt.request_guard = "other".into();
+        let bad = verify_receipt(
+            "i",
+            &request,
+            Decision::Approve,
+            crate::protocol::DecisionResult::Confirmed { receipt },
+        )
+        .unwrap();
+        assert!(bad.is_unknown());
+    }
+
+    #[test]
+    fn queue_skips_context_entries_and_joins_text() {
+        let entries = queue_entries(vec![
+            crate::protocol::WireQueuedItem {
+                id: "1".into(),
+                placement: "queued".into(),
+                rpc_id: None,
+                content: vec![
+                    json!({"type": "text", "text": "a"}),
+                    json!({"type": "text", "text": "b"}),
+                ],
+            },
+            crate::protocol::WireQueuedItem {
+                id: "2".into(),
+                placement: "context".into(),
+                rpc_id: None,
+                content: vec![json!({"type": "text", "text": "hidden"})],
+            },
+        ]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].text, "ab");
+    }
+}

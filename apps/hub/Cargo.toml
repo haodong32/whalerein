@@ -1,0 +1,22 @@
+[package]
+name = "whalerein-hub-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "WhaleRein Hub native tray application"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+whalerein-hub = { path = "../../host/hub" }
+whalerein-hub-codex = { path = "../../host/adapters/codex" }
+whalerein-hub-dsh = { path = "../../host/adapters/dsh" }
+hex = { workspace = true }
+rand = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tokio = { workspace = true }

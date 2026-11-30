@@ -1,0 +1,513 @@
+import { invoke } from '@tauri-apps/api/core';
+
+/** The only window-facing service contract. No credentials, paths or endpoints cross it. */
+export type HubMode = 'cloud' | 'standalone' | null;
+export type InstallState = 'installed' | 'installedWithoutPlugin' | 'unsupported' | 'notInstalled';
+export type Availability = 'online' | 'offline' | 'stale';
+export type PairingState = 'idle' | 'waiting' | 'paired' | 'expired' | 'error';
+
+export interface HubStatus {
+  mode: HubMode;
+  authorityLabel: string | null;
+  enrolled: boolean;
+  protocolVersion: number;
+  version: string;
+}
+
+export interface Source {
+  registration: string;
+  product: string;
+  label: string;
+  install: InstallState;
+  live: boolean;
+  checked: boolean;
+  availability: Availability;
+  capabilities: string[];
+}
+
+export interface PairingInfo {
+  invitation: string;
+  fingerprint: string;
+  expiresAtUnixMs: number | null;
+}
+
+export interface PairingStatus {
+  state: PairingState;
+  detail: string | null;
+}
+
+export interface HubBridge {
+  status(): Promise<HubStatus>;
+  listSources(): Promise<Source[]>;
+  refreshSources(): Promise<Source[]>;
+  setChecked(registration: string, checked: boolean): Promise<void>;
+  attachSource(registration: string): Promise<void>;
+  beginStandalonePairing(): Promise<PairingInfo>;
+  cancelStandalonePairing(): Promise<void>;
+  pairingStatus(): Promise<PairingStatus>;
+  openPairingWindow(): Promise<void>;
+  closeWindow(label?: 'settings' | 'pairing'): Promise<void>;
+  quitHub(): Promise<void>;
+  /**
+   * Optional UI extension: the reviewed command list has no command for a manually
+   * entered device invitation. The Rust side may implement this name; when it does
+   * not, the form reports a safe remediation instead of breaking the window.
+   */
+  submitDeviceInvitation(invitation: string): Promise<void>;
+}
+
+export const HUB_WINDOW_CLOSED_EVENT = 'whalerein:hub-window-closed';
+
+export interface BridgeCall {
+  command: string;
+  args?: Record<string, unknown>;
+  at: number;
+}
+
+/** Browser-only controls used by the Playwright acceptance suite. */
+export interface HubMockControl {
+  readonly calls: BridgeCall[];
+  setPairingState(state: PairingState, detail?: string | null): void;
+  setNetwork(state: 'ok' | 'error'): void;
+  resetCalls(): void;
+}
+
+declare global {
+  interface Window {
+    __TAURI_INTERNALS__?: unknown;
+    __whaleReinHubMock?: HubMockControl;
+  }
+}
+
+export class HubBridgeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'HubBridgeError';
+  }
+}
+
+const SECRET_PATTERNS: Array<[RegExp, string]> = [
+  [/-----BEGIN [^-]{1,80}-----[\s\S]*?-----END [^-]{1,80}-----/g, '[redacted secret]'],
+  [/\b(?:https?|wss?|mqtts?):\/\/[^\s"'<>]+/gi, '[redacted endpoint]'],
+  [/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, '[redacted credential]'],
+  [
+    /\b(?:token|secret|password|authorization|credential)\s*[=:]\s*[^\s,;)]+/gi,
+    '[redacted credential]'
+  ],
+  [/\b(?:sk|pk|rk|tok|pat)[-_][A-Za-z0-9_-]{6,}\b/gi, '[redacted credential]'],
+  [/\b[A-Za-z]:\\[^\s"'<>]+/g, '[redacted path]'],
+  [/(^|[\s("'=])\/(?:[^\s"'<>]+)/g, '$1[redacted path]'],
+  [/\b[^\s"'<>]*\.(?:sock|socket|pem|key)\b/gi, '[redacted path]'],
+  [/\b(?:localhost|(?:\d{1,3}\.){3}\d{1,3})(?::\d+)?\b/gi, '[redacted endpoint]']
+];
+
+/**
+ * Removes transport details that must never reach a WebView. Display-safe projections
+ * are still passed through this boundary so a buggy source cannot leak a path or secret.
+ */
+export function redact(value: string): string {
+  let result = value;
+  for (const [pattern, replacement] of SECRET_PATTERNS)
+    result = result.replace(pattern, replacement);
+  return result;
+}
+
+export function safeText(value: unknown, limit = 120): string {
+  if (typeof value !== 'string') return '';
+  return redact(value).replace(/\s+/g, ' ').trim().slice(0, limit);
+}
+
+export function safeDetail(error: unknown): string {
+  const raw =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'string'
+        ? error
+        : error && typeof error === 'object' && 'message' in error
+          ? String((error as { message: unknown }).message)
+          : '';
+  return safeText(raw, 180) || 'The WhaleRein Hub service did not complete the request.';
+}
+
+const MODES = new Set<HubMode>(['cloud', 'standalone']);
+const INSTALL_STATES = new Set<InstallState>([
+  'installed',
+  'installedWithoutPlugin',
+  'unsupported',
+  'notInstalled'
+]);
+const AVAILABILITIES = new Set<Availability>(['online', 'offline', 'stale']);
+const PAIRING_STATES = new Set<PairingState>(['idle', 'waiting', 'paired', 'expired', 'error']);
+
+function projectStatus(raw: unknown): HubStatus {
+  const value = (raw ?? {}) as Record<string, unknown>;
+  const mode = MODES.has(value.mode as HubMode) ? (value.mode as HubMode) : null;
+  const protocol = Number(value.protocolVersion);
+  return {
+    mode,
+    authorityLabel: safeText(value.authorityLabel, 80) || null,
+    enrolled: value.enrolled === true,
+    protocolVersion: Number.isFinite(protocol) && protocol >= 0 ? Math.trunc(protocol) : 0,
+    version: safeText(value.version, 40) || 'unknown'
+  };
+}
+
+function projectSource(raw: unknown): Source | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const value = raw as Record<string, unknown>;
+  const registration = typeof value.registration === 'string' ? value.registration.trim() : '';
+  if (!registration || registration.length > 256) return null;
+  const capabilities = Array.isArray(value.capabilities)
+    ? [
+        ...new Set(
+          value.capabilities
+            .filter((item): item is string => typeof item === 'string')
+            .map((item) => item.trim())
+            .filter((item) => /^[a-z][a-z0-9-]{0,23}$/i.test(item))
+        )
+      ].slice(0, 8)
+    : [];
+  return {
+    registration,
+    product: safeText(value.product, 40) || 'Agent',
+    label: safeText(value.label, 80) || 'Unnamed source',
+    install: INSTALL_STATES.has(value.install as InstallState)
+      ? (value.install as InstallState)
+      : 'unsupported',
+    live: value.live === true,
+    checked: value.checked === true,
+    availability: AVAILABILITIES.has(value.availability as Availability)
+      ? (value.availability as Availability)
+      : 'offline',
+    capabilities
+  };
+}
+
+function projectSources(raw: unknown): Source[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map(projectSource).filter((source): source is Source => source !== null);
+}
+
+function projectPairingInfo(raw: unknown): PairingInfo {
+  const value = (raw ?? {}) as Record<string, unknown>;
+  const expires = Number(value.expiresAtUnixMs);
+  return {
+    invitation:
+      typeof value.invitation === 'string'
+        ? value.invitation.replace(/\s+/g, '').slice(0, 512)
+        : '',
+    fingerprint: safeText(value.fingerprint, 64),
+    expiresAtUnixMs: Number.isFinite(expires) && expires > 0 ? Math.trunc(expires) : null
+  };
+}
+
+function projectPairingStatus(raw: unknown): PairingStatus {
+  const value = (raw ?? {}) as Record<string, unknown>;
+  return {
+    state: PAIRING_STATES.has(value.state as PairingState)
+      ? (value.state as PairingState)
+      : 'error',
+    detail: safeText(value.detail, 200) || null
+  };
+}
+
+function createTauriBridge(): HubBridge {
+  return {
+    async status() {
+      return projectStatus(await invoke<unknown>('hub_status'));
+    },
+    async listSources() {
+      return projectSources(await invoke<unknown>('list_sources'));
+    },
+    async refreshSources() {
+      return projectSources(await invoke<unknown>('refresh_sources'));
+    },
+    async setChecked(registration, checked) {
+      await invoke('set_checked', { registration, checked });
+    },
+    async attachSource(registration) {
+      await invoke('attach_source', { registration });
+    },
+    async beginStandalonePairing() {
+      return projectPairingInfo(await invoke<unknown>('begin_standalone_pairing'));
+    },
+    async cancelStandalonePairing() {
+      await invoke('cancel_standalone_pairing');
+    },
+    async pairingStatus() {
+      return projectPairingStatus(await invoke<unknown>('pairing_status'));
+    },
+    async openPairingWindow() {
+      await invoke('open_pairing_window');
+    },
+    async closeWindow(label) {
+      const target = label ?? (window.location.hash.includes('pairing') ? 'pairing' : 'settings');
+      await invoke('close_window', { label: target });
+    },
+    async quitHub() {
+      await invoke('quit_hub');
+    },
+    async submitDeviceInvitation(invitation) {
+      try {
+        await invoke('submit_device_invitation', { invitation });
+      } catch (error) {
+        const message = String((error as { message?: unknown } | null)?.message ?? error ?? '');
+        if (/not found|unknown command|not allowed/i.test(message)) {
+          throw new HubBridgeError(
+            'This Hub build does not accept a typed device invitation yet. Use the invitation shown above.'
+          );
+        }
+        throw error;
+      }
+    }
+  };
+}
+
+type Scenario =
+  'default' | 'cloud' | 'unpaired' | 'unconfigured' | 'empty' | 'offline' | 'error' | 'loading';
+
+const BASE_SOURCES: Source[] = [
+  {
+    registration: 'reg_codex_studio',
+    product: 'Codex',
+    label: 'Codex · Studio Mac',
+    install: 'installed',
+    live: true,
+    checked: true,
+    availability: 'online',
+    capabilities: ['turns', 'approvals', 'questions', 'fork', 'models']
+  },
+  {
+    registration: 'reg_dsh_default',
+    product: 'DSH Web',
+    label: 'DSH Web · Default profile',
+    install: 'installedWithoutPlugin',
+    live: true,
+    checked: false,
+    availability: 'online',
+    capabilities: ['sessions', 'history', 'steer']
+  },
+  {
+    registration: 'reg_codex_air',
+    product: 'Codex',
+    label: 'Codex · MacBook Air',
+    install: 'installed',
+    live: false,
+    checked: true,
+    availability: 'offline',
+    capabilities: ['turns', 'history']
+  },
+  {
+    registration: 'reg_preview_agent',
+    product: 'Preview agent',
+    label: 'Preview agent · unsupported build',
+    install: 'unsupported',
+    live: false,
+    checked: false,
+    availability: 'stale',
+    capabilities: []
+  }
+];
+
+function copySources(scenario: Scenario): Source[] {
+  if (scenario === 'empty') return [];
+  const sources = BASE_SOURCES.map((source) => ({
+    ...source,
+    capabilities: [...source.capabilities]
+  }));
+  if (scenario === 'cloud') {
+    sources[0].label = 'Codex · Design workstation';
+    sources[2].label = 'Codex · Office iMac';
+  }
+  if (scenario === 'offline' || scenario === 'error') {
+    for (const source of sources) {
+      source.live = false;
+      source.availability = source.availability === 'stale' ? 'stale' : 'offline';
+    }
+  }
+  if (scenario === 'unpaired') {
+    for (const source of sources) source.checked = false;
+  }
+  return sources;
+}
+
+function scenarioStatus(scenario: Scenario): HubStatus {
+  const base = {
+    protocolVersion: 1,
+    version: '0.1.0'
+  };
+  if (scenario === 'cloud') {
+    return { ...base, mode: 'cloud', authorityLabel: 'Northwind Studio · Design', enrolled: true };
+  }
+  if (scenario === 'unpaired') {
+    return { ...base, mode: 'standalone', authorityLabel: 'Studio Mac', enrolled: false };
+  }
+  if (scenario === 'unconfigured') {
+    return { ...base, mode: null, authorityLabel: null, enrolled: false };
+  }
+  return { ...base, mode: 'standalone', authorityLabel: 'Studio Mac', enrolled: true };
+}
+
+function createMockBridge(): HubBridge & { control: HubMockControl } {
+  const params = new URLSearchParams(window.location.search);
+  const scenario = (params.get('scenario') ?? 'default') as Scenario;
+  const requestedPairing = params.get('pairing') as PairingState | null;
+  const pairingLink = params.get('pairing') === 'link';
+  const delayMs = scenario === 'loading' ? 650 : 0;
+  const calls: BridgeCall[] = [];
+  let network: 'ok' | 'error' = scenario === 'error' ? 'error' : 'ok';
+  let sources = copySources(scenario === 'error' ? 'offline' : scenario);
+  let pairingState: PairingState = 'waiting';
+  let pairingDetail: string | null = null;
+  let activePairing = false;
+  let pendingPairing =
+    requestedPairing && PAIRING_STATES.has(requestedPairing) && requestedPairing !== 'waiting'
+      ? {
+          state: requestedPairing,
+          detail:
+            requestedPairing === 'expired'
+              ? 'This invitation is no longer valid.'
+              : requestedPairing === 'paired'
+                ? 'Device approved.'
+                : requestedPairing === 'error'
+                  ? 'Pairing failed while reading /Users/example/.whalerein/hub.sock (token=abc123).'
+                  : null
+        }
+      : null;
+
+  function record(command: string, args?: Record<string, unknown>) {
+    calls.push({ command, args, at: Date.now() });
+  }
+
+  function wait() {
+    return new Promise((resolve) => setTimeout(resolve, delayMs));
+  }
+
+  function ensureNetwork() {
+    if (network === 'error') {
+      throw new HubBridgeError(
+        'WhaleRein Hub could not reach its local service at /Users/example/.whalerein/hub.sock (token=abc123).'
+      );
+    }
+  }
+
+  function cloneSources() {
+    return sources.map((source) => ({ ...source, capabilities: [...source.capabilities] }));
+  }
+
+  const bridge: HubBridge = {
+    async status() {
+      record('hub_status');
+      await wait();
+      ensureNetwork();
+      return scenarioStatus(scenario === 'error' ? 'offline' : scenario);
+    },
+    async listSources() {
+      record('list_sources');
+      await wait();
+      ensureNetwork();
+      return cloneSources();
+    },
+    async refreshSources() {
+      record('refresh_sources');
+      await wait();
+      ensureNetwork();
+      if (scenario === 'empty') sources = [];
+      return cloneSources();
+    },
+    async setChecked(registration, checked) {
+      record('set_checked', { registration, checked });
+      ensureNetwork();
+      const source = sources.find((item) => item.registration === registration);
+      if (source) source.checked = checked;
+    },
+    async attachSource(registration) {
+      record('attach_source', { registration });
+      ensureNetwork();
+      const source = sources.find((item) => item.registration === registration);
+      if (source?.install === 'installedWithoutPlugin') source.install = 'installed';
+    },
+    async beginStandalonePairing() {
+      record('begin_standalone_pairing');
+      await wait();
+      ensureNetwork();
+      activePairing = true;
+      pairingState = pendingPairing?.state ?? 'waiting';
+      pairingDetail = pendingPairing?.detail ?? null;
+      pendingPairing = null;
+      return {
+        invitation: pairingLink
+          ? 'whalerein://pair?invitation=0123456789abcdef0123456789abcdef&secret=deadbeefcafebabe0123456789abcdef'
+          : 'WRH-4K7P-9Q2M',
+        fingerprint: '4F2A9C1D77B03E58',
+        expiresAtUnixMs:
+          pairingState === 'expired' ? Date.now() - 1000 : Date.now() + 10 * 60 * 1000
+      };
+    },
+    async cancelStandalonePairing() {
+      record('cancel_standalone_pairing');
+      ensureNetwork();
+      activePairing = false;
+      pairingState = 'idle';
+      pairingDetail = null;
+    },
+    async pairingStatus() {
+      record('pairing_status');
+      ensureNetwork();
+      if (!activePairing) return { state: 'idle', detail: null };
+      return { state: pairingState, detail: safeText(pairingDetail, 200) || null };
+    },
+    async openPairingWindow() {
+      record('open_pairing_window');
+      window.location.hash = '#/pairing';
+    },
+    async closeWindow(label) {
+      const target = label ?? (window.location.hash.includes('pairing') ? 'pairing' : 'settings');
+      record('close_window', { label: target });
+      window.dispatchEvent(new CustomEvent(HUB_WINDOW_CLOSED_EVENT));
+    },
+    async quitHub() {
+      record('quit_hub');
+      window.dispatchEvent(new CustomEvent(HUB_WINDOW_CLOSED_EVENT));
+    },
+    async submitDeviceInvitation(invitation) {
+      record('submit_device_invitation', { invitation });
+      ensureNetwork();
+      const code = invitation.trim();
+      if (!/^[A-Za-z0-9-]{4,64}$/.test(code)) {
+        throw new HubBridgeError('That invitation does not match the expected format.');
+      }
+      if (!activePairing) {
+        activePairing = true;
+        pairingState = 'waiting';
+      }
+      pairingState = 'paired';
+      pairingDetail = 'Device approved.';
+    }
+  };
+
+  const control: HubMockControl = {
+    calls,
+    setPairingState(state, detail = null) {
+      activePairing = true;
+      pairingState = state;
+      pairingDetail = detail;
+    },
+    setNetwork(state) {
+      network = state;
+    },
+    resetCalls() {
+      calls.length = 0;
+    }
+  };
+
+  window.__whaleReinHubMock = control;
+  return Object.assign(bridge, { control });
+}
+
+const tauriRuntime =
+  typeof window !== 'undefined' && Boolean((window as Window).__TAURI_INTERNALS__);
+const mock = tauriRuntime ? null : createMockBridge();
+
+export const isTauriRuntime = tauriRuntime;
+export const bridge: HubBridge = mock ?? createTauriBridge();
