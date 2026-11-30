@@ -1667,6 +1667,8 @@ impl HostRouter {
         let (kind, target, payload) = map_operation(payload)?;
         let is_history = kind == OperationKind::ReadHistory;
         let is_answer = kind == OperationKind::AnswerQuestion;
+        let is_models = kind == OperationKind::ListModels;
+        let is_create = kind == OperationKind::CreateSession;
         let answer_batch = match &payload {
             OperationPayload::Question { public_id, .. } => Some(public_id.as_str().to_string()),
             _ => None,
@@ -1705,6 +1707,41 @@ impl HostRouter {
                             ..Default::default()
                         });
                     }
+                }
+                if is_create {
+                    let session_id = receipt
+                        .result
+                        .as_ref()
+                        .and_then(|value| value.get("session_id"))
+                        .and_then(|value| value.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    return Ok(ResponsePayload {
+                        payload: Some(response_payload::Payload::LifecycleReceipt(
+                            whalerein_proto::LifecycleReceipt {
+                                session_id,
+                                operation: "create".into(),
+                                disposition: whalerein_proto::LifecycleDisposition::Ready as i32,
+                                phase: "COMPLETE".into(),
+                                operation_id: receipt.operation_id.clone(),
+                                ..Default::default()
+                            },
+                        )),
+                        ..Default::default()
+                    });
+                }
+                if is_models {
+                    let catalog: crate::ModelCatalog = receipt
+                        .result
+                        .clone()
+                        .and_then(|value| serde_json::from_value(value).ok())
+                        .unwrap_or(crate::ModelCatalog { models: Vec::new() });
+                    return Ok(ResponsePayload {
+                        payload: Some(response_payload::Payload::ModelCatalog(model_catalog(
+                            catalog,
+                        ))),
+                        ..Default::default()
+                    });
                 }
                 Ok(ResponsePayload {
                     payload: Some(response_payload::Payload::CommandAccepted(
@@ -1825,6 +1862,37 @@ impl HostRouter {
 
     fn reply_empty(&self, request: &HostRequest, status: OnlineStatus) -> HostResult {
         self.reply(request, status, ErrorCode::Unspecified, "")
+    }
+}
+
+fn model_catalog(catalog: crate::ModelCatalog) -> whalerein_proto::ModelCatalog {
+    let models = catalog
+        .models
+        .into_iter()
+        .map(|model| whalerein_proto::ModelEntry {
+            id: model.id,
+            name: model.label,
+            efforts: model
+                .efforts
+                .into_iter()
+                .map(|effort| whalerein_proto::ModelEffort {
+                    name: effort.clone(),
+                    id: effort,
+                })
+                .collect(),
+            default_effort: model.default_effort.unwrap_or_default(),
+        })
+        .collect();
+    whalerein_proto::ModelCatalog {
+        default_selection: None,
+        groups: vec![whalerein_proto::ModelProvider {
+            id: "synthetic".into(),
+            name: "Synthetic".into(),
+            models,
+        }],
+        failures: Vec::new(),
+        effect_scope: "source".into(),
+        complete: true,
     }
 }
 
