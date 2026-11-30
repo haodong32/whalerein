@@ -49,10 +49,33 @@ pub struct EndpointRef {
     pub descriptor: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SourceFeatures {
+    pub live_reasoning: bool,
+    pub tool_activity: bool,
+    pub conversation_notices: bool,
+    pub attachments: bool,
+}
+
+impl SourceFeatures {
+    pub fn names(self) -> Vec<&'static str> {
+        [
+            (self.live_reasoning, "live_reasoning"),
+            (self.tool_activity, "tool_activity"),
+            (self.conversation_notices, "conversation_notices"),
+            (self.attachments, "attachments"),
+        ]
+        .into_iter()
+        .filter_map(|(enabled, name)| enabled.then_some(name))
+        .collect()
+    }
+}
+
 #[derive(Clone)]
 pub struct AttachedInstance {
     pub identity: InstanceIdentity,
     pub capabilities: CapabilitySet,
+    pub features: SourceFeatures,
     pub connection: Arc<dyn AgentConnection>,
 }
 

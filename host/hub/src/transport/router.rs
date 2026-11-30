@@ -1585,20 +1585,18 @@ impl HostRouter {
         let changes = page
             .messages
             .into_iter()
-            .map(|message| whalerein_proto::MessageUpsert {
-                message: Some(whalerein_proto::ConversationMessage {
-                    message_id: message.message_id,
-                    role: role_code(&message.role),
-                    blocks: vec![whalerein_proto::ContentBlock {
-                        block_id: "text".into(),
-                        content: Some(whalerein_proto::content_block::Content::Text(
-                            whalerein_proto::TextContent { text: message.text },
-                        )),
-                    }],
-                    authored_at_unix_ms: 0,
-                    delivery_id: String::new(),
-                }),
-                origin: None,
+            .map(|message| {
+                let blocks = history_blocks(message.clone());
+                whalerein_proto::MessageUpsert {
+                    message: Some(whalerein_proto::ConversationMessage {
+                        message_id: message.message_id,
+                        role: role_code(&message.role),
+                        blocks,
+                        authored_at_unix_ms: 0,
+                        delivery_id: String::new(),
+                    }),
+                    origin: None,
+                }
             })
             .collect();
         let from = page
@@ -2111,6 +2109,99 @@ fn proto_session(
     }
 }
 
+fn history_blocks(message: crate::HistoryMessage) -> Vec<whalerein_proto::ContentBlock> {
+    use whalerein_proto::content_block::Content;
+    let fallback = crate::HistoryMessage {
+        message_id: message.message_id.clone(),
+        role: message.role.clone(),
+        text: message.text.clone(),
+        blocks: Vec::new(),
+    };
+    let blocks = if message.blocks.is_empty() {
+        vec![crate::HistoryBlock::Text {
+            text: fallback.text,
+        }]
+    } else {
+        message.blocks
+    };
+    blocks
+        .into_iter()
+        .map(|block| whalerein_proto::ContentBlock {
+            block_id: match &block {
+                crate::HistoryBlock::Text { .. } => "text",
+                crate::HistoryBlock::Reasoning { .. } => "reasoning",
+                crate::HistoryBlock::ToolActivity(activity) => &activity.call_id,
+                crate::HistoryBlock::Notice(_) => "notice",
+                crate::HistoryBlock::Attachment(_) => "attachment",
+            }
+            .into(),
+            content: Some(match block {
+                crate::HistoryBlock::Text { text } => {
+                    Content::Text(whalerein_proto::TextContent { text })
+                }
+                crate::HistoryBlock::Reasoning { text } => {
+                    Content::Reasoning(whalerein_proto::ReasoningContent { text })
+                }
+                crate::HistoryBlock::ToolActivity(activity) => {
+                    Content::ToolActivity(whalerein_proto::ToolActivity {
+                        call_id: activity.call_id,
+                        stages: activity
+                            .stages
+                            .into_iter()
+                            .map(|stage| stage as i32)
+                            .collect(),
+                        name: activity.name,
+                        summary: activity.summary,
+                        result: activity
+                            .result
+                            .into_iter()
+                            .map(|part| whalerein_proto::ToolResultPart {
+                                content: Some(match part {
+                                    crate::ToolResultPart::Text { text } => {
+                                        whalerein_proto::tool_result_part::Content::Text(
+                                            whalerein_proto::TextContent { text },
+                                        )
+                                    }
+                                    crate::ToolResultPart::Attachment(attachment) => {
+                                        whalerein_proto::tool_result_part::Content::Attachment(
+                                            whalerein_proto::AttachmentContent {
+                                                media_type: attachment.media_type,
+                                                name: attachment.name,
+                                                size: attachment.size,
+                                                available: attachment.available,
+                                                attachment_ref: attachment.reference,
+                                            },
+                                        )
+                                    }
+                                }),
+                            })
+                            .collect(),
+                        outcome: activity.outcome as i32,
+                        progress: activity.progress,
+                        failure_code: activity.failure_code,
+                    })
+                }
+                crate::HistoryBlock::Notice(notice) => {
+                    Content::Notice(whalerein_proto::NoticeContent {
+                        category: notice.category as i32,
+                        state: notice.state as i32,
+                        summary: notice.summary,
+                    })
+                }
+                crate::HistoryBlock::Attachment(attachment) => {
+                    Content::Attachment(whalerein_proto::AttachmentContent {
+                        media_type: attachment.media_type,
+                        name: attachment.name,
+                        size: attachment.size,
+                        available: attachment.available,
+                        attachment_ref: attachment.reference,
+                    })
+                }
+            }),
+        })
+        .collect()
+}
+
 fn event_batch(
     from: Option<&crate::HistoryCursor>,
     messages: Vec<crate::HistoryMessage>,
@@ -2118,20 +2209,18 @@ fn event_batch(
 ) -> whalerein_proto::HistoryBatch {
     let changes = messages
         .into_iter()
-        .map(|message| whalerein_proto::MessageUpsert {
-            message: Some(whalerein_proto::ConversationMessage {
-                message_id: message.message_id,
-                role: role_code(&message.role),
-                blocks: vec![whalerein_proto::ContentBlock {
-                    block_id: "text".into(),
-                    content: Some(whalerein_proto::content_block::Content::Text(
-                        whalerein_proto::TextContent { text: message.text },
-                    )),
-                }],
-                authored_at_unix_ms: 0,
-                delivery_id: String::new(),
-            }),
-            origin: None,
+        .map(|message| {
+            let blocks = history_blocks(message.clone());
+            whalerein_proto::MessageUpsert {
+                message: Some(whalerein_proto::ConversationMessage {
+                    message_id: message.message_id,
+                    role: role_code(&message.role),
+                    blocks,
+                    authored_at_unix_ms: 0,
+                    delivery_id: String::new(),
+                }),
+                origin: None,
+            }
         })
         .collect();
     whalerein_proto::HistoryBatch {
@@ -2525,6 +2614,10 @@ fn source_capabilities(operations: &[String]) -> whalerein_proto::SourceCapabili
             whalerein_proto::DeliveryMode::EnqueueAfterRun as i32,
             whalerein_proto::DeliveryMode::Steer as i32,
         ],
+        live_reasoning: has("live_reasoning"),
+        tool_activity: has("tool_activity"),
+        conversation_notices: has("conversation_notices"),
+        attachments: has("attachment_open"),
         model_selection: has("set_model"),
         pending_queue_read: has("queue_list"),
         pending_queue_edit: has("queue_edit"),

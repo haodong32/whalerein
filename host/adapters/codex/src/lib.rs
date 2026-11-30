@@ -408,6 +408,12 @@ impl CodexAdapter {
             AttachedInstance {
                 identity,
                 capabilities: connection.capabilities().clone(),
+                features: whalerein_hub::SourceFeatures {
+                    live_reasoning: false,
+                    tool_activity: true,
+                    conversation_notices: false,
+                    attachments: false,
+                },
                 connection,
             },
             guard,
@@ -581,6 +587,12 @@ impl CodexAdapter {
             AttachedInstance {
                 identity,
                 capabilities: connection.capabilities().clone(),
+                features: whalerein_hub::SourceFeatures {
+                    live_reasoning: false,
+                    tool_activity: true,
+                    conversation_notices: false,
+                    attachments: false,
+                },
                 connection,
             },
             guard,

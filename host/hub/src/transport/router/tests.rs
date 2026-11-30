@@ -1,6 +1,7 @@
 //! In-process transport tests: a device performs the Noise handshake and
 //! exchanges encrypted frames with the Host router.
 
+use super::{history_blocks, source_capabilities};
 use std::sync::Arc;
 
 use chacha20poly1305::aead::{Aead, Payload};
@@ -2195,11 +2196,13 @@ async fn history_reads_return_typed_text_changes() {
                 message_id: "m1".into(),
                 role: "user".into(),
                 text: "hello".into(),
+                blocks: Vec::new(),
             },
             crate::HistoryMessage {
                 message_id: "m2".into(),
                 role: "system".into(),
                 text: "notice".into(),
+                blocks: Vec::new(),
             },
         ])
         .with_session(crate::synthetic::session(
@@ -2362,6 +2365,7 @@ async fn watch_events_are_sealed_for_the_device_channel() {
                 message_id: "m1".into(),
                 role: "assistant".into(),
                 text: "streamed".into(),
+                blocks: Vec::new(),
             }],
             cursor: crate::HistoryCursor("cursor-1".into()),
         })
@@ -3214,6 +3218,7 @@ async fn a_failed_result_upload_falls_back_to_inline() {
             message_id: format!("m{index}"),
             role: "user".into(),
             text: "x".repeat(120),
+            blocks: Vec::new(),
         })
         .collect();
     let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
@@ -3368,4 +3373,74 @@ async fn a_confirmed_command_is_recoverable_by_id() {
         panic!("accepted payload");
     };
     assert_eq!(accepted.message_id, "q-rc-send");
+}
+
+#[test]
+fn source_capabilities_surface_adapter_features() {
+    let capabilities = source_capabilities(&[
+        "read_history".into(),
+        "watch".into(),
+        "tool_activity".into(),
+        "conversation_notices".into(),
+        "attachment_open".into(),
+        "live_reasoning".into(),
+    ]);
+    assert!(capabilities.tool_activity);
+    assert!(capabilities.conversation_notices);
+    assert!(capabilities.attachments);
+    assert!(capabilities.live_reasoning);
+}
+
+#[test]
+fn rich_history_blocks_map_to_the_wire() {
+    let message = crate::HistoryMessage {
+        message_id: "m".into(),
+        role: "assistant".into(),
+        text: "fallback".into(),
+        blocks: vec![
+            crate::HistoryBlock::Reasoning { text: "why".into() },
+            crate::HistoryBlock::ToolActivity(crate::ToolActivity {
+                call_id: "call".into(),
+                name: "commandExecution".into(),
+                summary: None,
+                progress: None,
+                stages: vec![crate::ToolStage::Execution],
+                result: vec![crate::ToolResultPart::Text {
+                    text: "done".into(),
+                }],
+                outcome: crate::ToolOutcome::Succeeded,
+                failure_code: None,
+            }),
+            crate::HistoryBlock::Notice(crate::NoticeContent {
+                category: crate::NoticeCategory::Retry,
+                state: crate::NoticeState::Started,
+                summary: None,
+            }),
+            crate::HistoryBlock::Attachment(crate::AttachmentContent {
+                media_type: "text/plain".into(),
+                name: "a.txt".into(),
+                size: 1,
+                available: true,
+                reference: "ref".into(),
+            }),
+        ],
+    };
+    let blocks = history_blocks(message);
+    assert_eq!(blocks.len(), 4);
+    assert!(matches!(
+        blocks[0].content,
+        Some(whalerein_proto::content_block::Content::Reasoning(_))
+    ));
+    assert!(matches!(
+        blocks[1].content,
+        Some(whalerein_proto::content_block::Content::ToolActivity(_))
+    ));
+    assert!(matches!(
+        blocks[2].content,
+        Some(whalerein_proto::content_block::Content::Notice(_))
+    ));
+    assert!(matches!(
+        blocks[3].content,
+        Some(whalerein_proto::content_block::Content::Attachment(_))
+    ));
 }

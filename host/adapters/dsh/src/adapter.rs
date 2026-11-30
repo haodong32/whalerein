@@ -371,6 +371,11 @@ impl DshAdapter {
             AttachedInstance {
                 identity,
                 capabilities,
+                features: whalerein_hub::SourceFeatures {
+                    tool_activity: true,
+                    conversation_notices: true,
+                    ..Default::default()
+                },
                 connection: connection.clone(),
             },
             connection,

@@ -619,6 +619,22 @@ impl Hub {
     }
 
     /// Catalog of checked instances for one authorized device.
+    fn instance_capabilities(
+        &self,
+        authority: &crate::types::AuthorityId,
+        row: &crate::store::InstanceRow,
+    ) -> HubResult<Vec<String>> {
+        let mut capabilities = row
+            .capabilities
+            .iter()
+            .map(|kind| kind.wire_code().to_string())
+            .collect::<Vec<_>>();
+        if let Some(attached) = self.registry.live(authority, &row.public_id)? {
+            capabilities.extend(attached.features.names().into_iter().map(str::to_string));
+        }
+        Ok(capabilities)
+    }
+
     pub fn catalog(&self, device: &DeviceId) -> HubResult<Catalog> {
         self.ensure_open()?;
         let binding = self.authority.require()?;
@@ -643,11 +659,7 @@ impl Hub {
                 label: row.label.clone(),
                 availability: row.availability,
                 store: row.store.clone(),
-                capabilities: row
-                    .capabilities
-                    .iter()
-                    .map(|kind| kind.wire_code().to_string())
-                    .collect(),
+                capabilities: self.instance_capabilities(&binding.authority, row)?,
                 visibility_generation: row.visibility_generation,
                 connected,
                 checked: row.checked,
@@ -693,11 +705,7 @@ impl Hub {
                 label: row.label.clone(),
                 availability: row.availability,
                 store: row.store.clone(),
-                capabilities: row
-                    .capabilities
-                    .iter()
-                    .map(|kind| kind.wire_code().to_string())
-                    .collect(),
+                capabilities: self.instance_capabilities(&binding.authority, row)?,
                 visibility_generation: row.visibility_generation,
                 connected,
                 checked: row.checked,

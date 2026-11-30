@@ -327,7 +327,105 @@ pub struct HistoryCursor(pub String);
 pub struct HistoryMessage {
     pub message_id: String,
     pub role: String,
+    /// Plain fallback used by adapters that only expose text.
     pub text: String,
+    /// Ordered rich blocks. When empty, consumers project `text` as one block.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<HistoryBlock>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HistoryBlock {
+    Text { text: String },
+    Reasoning { text: String },
+    ToolActivity(ToolActivity),
+    Notice(NoticeContent),
+    Attachment(AttachmentContent),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolActivity {
+    pub call_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<ToolStage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub result: Vec<ToolResultPart>,
+    pub outcome: ToolOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_code: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolStage {
+    Preparation,
+    Execution,
+    Progress,
+    Settlement,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolOutcome {
+    Unspecified,
+    Succeeded,
+    Failed,
+    Interrupted,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToolResultPart {
+    Text { text: String },
+    Attachment(AttachmentContent),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeCategory {
+    Unspecified,
+    Retry,
+    MaxOutput,
+    Compaction,
+    Command,
+    Context,
+    Omission,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeState {
+    Unspecified,
+    Scheduled,
+    Started,
+    Cancelled,
+    Completed,
+    Failed,
+    Reached,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoticeContent {
+    pub category: NoticeCategory,
+    pub state: NoticeState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentContent {
+    pub media_type: String,
+    pub name: String,
+    pub size: u64,
+    pub available: bool,
+    pub reference: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

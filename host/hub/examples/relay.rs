@@ -70,6 +70,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         message_id: format!("m{index}"),
                         role: if index % 2 == 0 { "user" } else { "assistant" }.into(),
                         text: format!("history line {index} {}", "x".repeat(400)),
+                        blocks: Vec::new(),
                     })
                     .collect(),
             )
@@ -105,6 +106,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     message_id: "live-1".into(),
                     role: "assistant".into(),
                     text: "live event".into(),
+                    blocks: Vec::new(),
                 }],
                 cursor: whalerein_hub::HistoryCursor("cursor-live-1".into()),
             },

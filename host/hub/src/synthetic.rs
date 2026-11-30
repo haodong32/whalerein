@@ -429,6 +429,7 @@ impl AgentAdapter for SyntheticAdapter {
         Ok(AttachedInstance {
             identity,
             capabilities: connection.capabilities.clone(),
+            features: Default::default(),
             connection,
         })
     }
@@ -733,6 +734,7 @@ mod tests {
                     message_id: "m1".into(),
                     role: "user".into(),
                     text: "hello".into(),
+                    blocks: Vec::new(),
                 }])
                 .with_approval(ApprovalRequest {
                     native_id: "approval-1".into(),

@@ -27,7 +27,8 @@ pub mod util;
 
 pub use adapter::{
     AdapterError, AgentAdapter, AgentConnection, AttachedInstance, CreateRequest, CreatedSession,
-    DiscoveryCandidate, EndpointRef, InstallState, ModelCatalog, ModelOption, WatchStream,
+    DiscoveryCandidate, EndpointRef, InstallState, ModelCatalog, ModelOption, SourceFeatures,
+    WatchStream,
 };
 pub use authority::{AuthorityBinding, AuthorityManager, AuthorityNamespace};
 pub use error::{HubError, HubResult};

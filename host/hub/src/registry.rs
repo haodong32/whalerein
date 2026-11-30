@@ -229,6 +229,7 @@ impl Registry {
                 AttachedInstance {
                     identity: identity.clone(),
                     capabilities: attached.capabilities.clone(),
+                    features: attached.features,
                     connection: attached.connection.clone(),
                 },
                 true,
@@ -263,6 +264,7 @@ impl Registry {
             AttachedInstance {
                 identity: identity.clone(),
                 capabilities: attached.capabilities.clone(),
+                features: attached.features,
                 connection: attached.connection.clone(),
             },
             true,
@@ -635,6 +637,7 @@ mod tests {
         AttachedInstance {
             identity,
             capabilities,
+            features: Default::default(),
             connection: Arc::new(connection),
         }
     }

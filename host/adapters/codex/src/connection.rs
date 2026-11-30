@@ -1256,32 +1256,65 @@ fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
             Some(HistoryMessage {
                 message_id: id.clone(),
                 role: "user".into(),
+                blocks: vec![whalerein_hub::HistoryBlock::Text { text: text.clone() }],
                 text,
             })
         }
         NativeItem::AgentMessage { id, text } => Some(HistoryMessage {
             message_id: id.clone(),
             role: "assistant".into(),
+            blocks: vec![whalerein_hub::HistoryBlock::Text { text: text.clone() }],
             text: text.clone(),
         }),
         NativeItem::CommandExecution {
             id,
             command,
             aggregated_output,
-        } => Some(HistoryMessage {
-            message_id: id.clone(),
-            role: "tool".into(),
-            text: aggregated_output
+        } => {
+            let text = aggregated_output
                 .clone()
                 .filter(|output| !output.is_empty())
-                .unwrap_or_else(|| command.clone()),
-        }),
+                .unwrap_or_else(|| command.clone());
+            Some(HistoryMessage {
+                message_id: id.clone(),
+                role: "tool".into(),
+                blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
+                    whalerein_hub::ToolActivity {
+                        call_id: id.clone(),
+                        name: "commandExecution".into(),
+                        summary: None,
+                        progress: None,
+                        stages: vec![
+                            whalerein_hub::ToolStage::Execution,
+                            whalerein_hub::ToolStage::Settlement,
+                        ],
+                        result: vec![whalerein_hub::ToolResultPart::Text { text: text.clone() }],
+                        outcome: whalerein_hub::ToolOutcome::Unknown,
+                        failure_code: None,
+                    },
+                )],
+                text,
+            })
+        }
         NativeItem::Plan { id, text } => Some(HistoryMessage {
             message_id: id.clone(),
             role: "assistant".into(),
+            blocks: vec![whalerein_hub::HistoryBlock::Text { text: text.clone() }],
             text: text.clone(),
         }),
-        NativeItem::Reasoning { .. } | NativeItem::Other => None,
+        NativeItem::Reasoning { id, summary } => {
+            let text = summary.join("\n");
+            if text.trim().is_empty() {
+                return None;
+            }
+            Some(HistoryMessage {
+                message_id: id.clone(),
+                role: "assistant".into(),
+                blocks: vec![whalerein_hub::HistoryBlock::Reasoning { text: text.clone() }],
+                text,
+            })
+        }
+        NativeItem::Other => None,
     }
 }
 
@@ -1395,7 +1428,38 @@ mod tests {
             command: "ls".into(),
             aggregated_output: Some("files".into()),
         };
-        assert_eq!(item_to_message(&command).unwrap().text, "files");
+        let command_message = item_to_message(&command).unwrap();
+        assert_eq!(command_message.text, "files");
+        match &command_message.blocks[0] {
+            whalerein_hub::HistoryBlock::ToolActivity(activity) => {
+                assert_eq!(activity.call_id, "c");
+                assert_eq!(activity.name, "commandExecution");
+                assert_eq!(
+                    activity.stages,
+                    vec![
+                        whalerein_hub::ToolStage::Execution,
+                        whalerein_hub::ToolStage::Settlement
+                    ]
+                );
+                assert_eq!(
+                    activity.result,
+                    vec![whalerein_hub::ToolResultPart::Text {
+                        text: "files".into()
+                    }]
+                );
+            }
+            other => panic!("expected tool activity, got {other:?}"),
+        }
+        let reasoning = NativeItem::Reasoning {
+            id: "r".into(),
+            summary: vec!["why".into(), "because".into()],
+        };
+        let reasoning = item_to_message(&reasoning).unwrap();
+        assert_eq!(reasoning.text, "why\nbecause");
+        assert!(matches!(
+            reasoning.blocks[0],
+            whalerein_hub::HistoryBlock::Reasoning { ref text } if text == "why\nbecause"
+        ));
         let empty_output = NativeItem::CommandExecution {
             id: "c2".into(),
             command: "pwd".into(),
@@ -1557,6 +1621,7 @@ mod tests {
                     message_id: "m".into(),
                     role: "user".into(),
                     text: "t".into(),
+                    blocks: Vec::new(),
                 }],
                 cursor: HistoryCursor("c".into()),
             },

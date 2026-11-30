@@ -63,6 +63,7 @@ pub fn message_from_event(event: &WireSessionEvent) -> Option<HistoryMessage> {
             Some(HistoryMessage {
                 message_id: id,
                 role: "user".into(),
+                blocks: vec![whalerein_hub::HistoryBlock::Text { text: text.clone() }],
                 text,
             })
         }
@@ -76,11 +77,168 @@ pub fn message_from_event(event: &WireSessionEvent) -> Option<HistoryMessage> {
             Some(HistoryMessage {
                 message_id: id,
                 role: "assistant".into(),
+                blocks: content_blocks(message.get("content")?),
                 text,
+            })
+        }
+        "tool/result" => {
+            let data_message = data.get("message");
+            let call_id = data_message
+                .and_then(|message| message.get("source"))
+                .and_then(|source| source.get("callId"))
+                .or_else(|| data.get("callId"))
+                .or_else(|| data.get("call_id"))
+                .and_then(Value::as_str)?;
+            let failed = data_message
+                .and_then(|message| message.get("isError"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || data.get("error").is_some();
+            let content = data_message
+                .and_then(|message| message.get("content"))
+                .map(content_text)
+                .unwrap_or_default();
+            let mut result = Vec::new();
+            if !content.is_empty() {
+                result.push(whalerein_hub::ToolResultPart::Text { text: content });
+            }
+            Some(HistoryMessage {
+                message_id: format!("tool-{}", event.seq),
+                role: "tool".into(),
+                blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
+                    whalerein_hub::ToolActivity {
+                        call_id: call_id.to_string(),
+                        name: "Tool".into(),
+                        summary: Some(
+                            if failed {
+                                "Tool failed"
+                            } else {
+                                "Tool completed"
+                            }
+                            .into(),
+                        ),
+                        progress: None,
+                        stages: vec![whalerein_hub::ToolStage::Settlement],
+                        result,
+                        outcome: if failed {
+                            whalerein_hub::ToolOutcome::Failed
+                        } else {
+                            whalerein_hub::ToolOutcome::Succeeded
+                        },
+                        failure_code: failed.then(|| "tool_error".into()),
+                    },
+                )],
+                text: String::new(),
+            })
+        }
+        "tool/call" => {
+            let call_id = data.get("callId").and_then(Value::as_str)?;
+            let name = data.get("name").and_then(Value::as_str).unwrap_or("Tool");
+            Some(HistoryMessage {
+                message_id: format!("tool-call-{}", event.seq),
+                role: "tool".into(),
+                blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
+                    whalerein_hub::ToolActivity {
+                        call_id: call_id.to_string(),
+                        name: name.to_string(),
+                        summary: Some(name.to_string()),
+                        progress: None,
+                        stages: vec![whalerein_hub::ToolStage::Preparation],
+                        result: Vec::new(),
+                        outcome: whalerein_hub::ToolOutcome::Unspecified,
+                        failure_code: None,
+                    },
+                )],
+                text: String::new(),
+            })
+        }
+        "llm/retry" | "llm/retry-started" | "compaction/start" | "compaction/end" => {
+            let (category, state, summary) = match event.kind.as_str() {
+                "llm/retry" => (
+                    whalerein_hub::NoticeCategory::Retry,
+                    whalerein_hub::NoticeState::Scheduled,
+                    "Model request retry scheduled",
+                ),
+                "llm/retry-started" => (
+                    whalerein_hub::NoticeCategory::Retry,
+                    whalerein_hub::NoticeState::Started,
+                    "Model request retry started",
+                ),
+                "compaction/start" => (
+                    whalerein_hub::NoticeCategory::Compaction,
+                    whalerein_hub::NoticeState::Started,
+                    "Compaction started",
+                ),
+                _ if data.get("error").is_some() => (
+                    whalerein_hub::NoticeCategory::Compaction,
+                    whalerein_hub::NoticeState::Failed,
+                    "Compaction failed",
+                ),
+                _ => (
+                    whalerein_hub::NoticeCategory::Compaction,
+                    whalerein_hub::NoticeState::Completed,
+                    "Compaction completed",
+                ),
+            };
+            Some(HistoryMessage {
+                message_id: format!("notice-{}", event.seq),
+                role: "notice".into(),
+                blocks: vec![whalerein_hub::HistoryBlock::Notice(
+                    whalerein_hub::NoticeContent {
+                        category,
+                        state,
+                        summary: Some(summary.into()),
+                    },
+                )],
+                text: summary.into(),
             })
         }
         _ => None,
     }
+}
+
+fn content_blocks(content: &Value) -> Vec<whalerein_hub::HistoryBlock> {
+    use whalerein_hub::{HistoryBlock, ToolActivity, ToolOutcome, ToolStage};
+    let Some(blocks) = content.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    out.push(HistoryBlock::Text {
+                        text: text.to_string(),
+                    });
+                }
+            }
+            Some("reasoning") => {
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    out.push(HistoryBlock::Reasoning {
+                        text: text.to_string(),
+                    });
+                }
+            }
+            Some("tool-call") => {
+                let Some(call_id) = block.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let name = block.get("name").and_then(Value::as_str).unwrap_or("Tool");
+                out.push(HistoryBlock::ToolActivity(ToolActivity {
+                    call_id: call_id.to_string(),
+                    name: name.to_string(),
+                    summary: Some(name.to_string()),
+                    progress: None,
+                    stages: vec![ToolStage::Preparation],
+                    result: Vec::new(),
+                    outcome: ToolOutcome::Unspecified,
+                    failure_code: None,
+                }));
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Join every text block, ignoring reasoning, images, files and tool calls.
@@ -371,5 +529,64 @@ mod tests {
             committed_question_result(&projection, "missing", "q", &[], None),
             None
         );
+    }
+
+    #[test]
+    fn assistant_content_projects_text_reasoning_and_tool_blocks() {
+        let blocks = content_blocks(&serde_json::json!([
+            {"type": "reasoning", "text": "why"},
+            {"type": "text", "text": "answer"},
+            {"type": "tool-call", "id": "call-1", "name": "bash"},
+            {"type": "image", "attachment": {"id": "ignored"}}
+        ]));
+        assert_eq!(blocks.len(), 3);
+        assert!(
+            matches!(&blocks[0], whalerein_hub::HistoryBlock::Reasoning { text } if text == "why")
+        );
+        assert!(
+            matches!(&blocks[1], whalerein_hub::HistoryBlock::Text { text } if text == "answer")
+        );
+        assert!(matches!(
+            &blocks[2],
+            whalerein_hub::HistoryBlock::ToolActivity(activity)
+                if activity.call_id == "call-1" && activity.name == "bash"
+        ));
+    }
+
+    #[test]
+    fn tool_results_and_notices_project_to_ordered_blocks() {
+        let tool = WireSessionEvent {
+            kind: "tool/result".into(),
+            seq: 7,
+            time: 0,
+            data: serde_json::json!({
+                "message": {
+                    "id": "m",
+                    "source": {"callId": "call-1"},
+                    "content": [{"type": "text", "text": "done"}]
+                }
+            }),
+        };
+        let message = message_from_event(&tool).expect("tool result");
+        assert_eq!(message.role, "tool");
+        assert!(matches!(
+            &message.blocks[0],
+            whalerein_hub::HistoryBlock::ToolActivity(activity)
+                if activity.call_id == "call-1"
+                    && activity.outcome == whalerein_hub::ToolOutcome::Succeeded
+        ));
+        let notice = WireSessionEvent {
+            kind: "llm/retry".into(),
+            seq: 8,
+            time: 0,
+            data: serde_json::json!({"retryId": "r", "retry": 1, "maxRetries": 3}),
+        };
+        let message = message_from_event(&notice).expect("notice");
+        assert_eq!(message.role, "notice");
+        assert!(matches!(
+            &message.blocks[0],
+            whalerein_hub::HistoryBlock::Notice(notice)
+                if notice.category == whalerein_hub::NoticeCategory::Retry
+        ));
     }
 }

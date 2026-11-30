@@ -366,6 +366,7 @@ pub fn history_messages(count: usize) -> Vec<HistoryMessage> {
             message_id: format!("message-{index}"),
             role: if index % 2 == 0 { "user" } else { "assistant" }.to_string(),
             text: format!("message {index}"),
+            blocks: Vec::new(),
         })
         .collect()
 }
