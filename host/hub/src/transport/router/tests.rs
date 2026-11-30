@@ -1,0 +1,1001 @@
+//! In-process transport tests: a device performs the Noise handshake and
+//! exchanges encrypted frames with the Host router.
+
+use std::sync::Arc;
+
+use chacha20poly1305::aead::{Aead, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+use prost::Message as _;
+use snow::params::NoiseParams;
+use snow::Builder;
+use whalerein_proto::{
+    request_payload, response_payload, ChannelHello, EncryptedFrame, HostRequest, HostResult,
+    ListSessions, Ping, RequestKind, RequestPayload, ResponsePayload,
+};
+
+use super::{HostRouter, APPLICATION_PROTOCOL, RELAY_VERSION, ROUTING_VERSION};
+use crate::transport::crypto::{
+    channel_prologue, decode_nonce, encode_nonce, request_aad, ChannelKeys, HostIdentity,
+    RequestAad,
+};
+use crate::{AuthorityId, DeviceId, Hub, HubConfig, Rights, ServiceMode};
+
+const PHONE: &str = "phone";
+
+struct Device {
+    id: String,
+    private: [u8; 32],
+    public: [u8; 32],
+    channel_id: String,
+    handshake: snow::HandshakeState,
+    keys: Option<ChannelKeys>,
+    send: u64,
+}
+
+impl Device {
+    fn new() -> Self {
+        let mut private = [0u8; 32];
+        crate::util::fill_random(&mut private);
+        let secret = x25519_dalek::StaticSecret::from(private);
+        let public = x25519_dalek::PublicKey::from(&secret).to_bytes();
+        Self {
+            id: PHONE.into(),
+            private,
+            public,
+            channel_id: "channel-1".into(),
+            handshake: Self::state(&private, "unused"),
+            keys: None,
+            send: 0,
+        }
+    }
+
+    fn state(private: &[u8; 32], prologue: &str) -> snow::HandshakeState {
+        let params: NoiseParams = super::super::crypto::NOISE_PROTOCOL.parse().unwrap();
+        Builder::new(params)
+            .local_private_key(private)
+            .prologue(prologue.as_bytes())
+            .build_initiator()
+            .unwrap()
+    }
+
+    fn begin(&mut self, host_id: &str) {
+        let prologue = channel_prologue(host_id, &self.id, &self.channel_id);
+        self.handshake = Self::state(&self.private, &prologue);
+    }
+
+    fn hello(&mut self, host_id: &str, routing_version: u32) -> Vec<u8> {
+        let hello = ChannelHello {
+            device_id: self.id.clone(),
+            host_id: host_id.into(),
+            protocol_version: APPLICATION_PROTOCOL,
+            capabilities: None,
+            client_nonce: "n".into(),
+            receive: None,
+            routing_version,
+            grant_id: String::new(),
+        };
+        let mut message = vec![0u8; 4096];
+        let len = self
+            .handshake
+            .write_message(&hello.encode_to_vec(), &mut message)
+            .unwrap();
+        message.truncate(len);
+        message
+    }
+
+    fn finish(&mut self, message: &[u8]) {
+        let mut payload = vec![0u8; 4096];
+        let len = self.handshake.read_message(message, &mut payload).unwrap();
+        let ready = whalerein_proto::ChannelReady::decode(&payload[..len]).unwrap();
+        assert_eq!(ready.host_id, "host-1");
+        assert_eq!(ready.routing_version, ROUTING_VERSION);
+    }
+
+    fn complete(&mut self) {
+        let (c2h, h2c) = self.handshake.dangerously_get_raw_split();
+        self.keys = Some(ChannelKeys::new(c2h, h2c));
+    }
+
+    fn seal(&mut self, aad: &[u8], payload: &RequestPayload) -> EncryptedFrame {
+        let keys = self.keys.as_ref().unwrap();
+        let key = keys.c2h_for_test();
+        let nonce = encode_nonce(self.send);
+        self.send += 1;
+        let cipher = ChaCha20Poly1305::new_from_slice(&key).unwrap();
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &payload.encode_to_vec(),
+                    aad,
+                },
+            )
+            .unwrap();
+        EncryptedFrame {
+            channel_id: self.channel_id.clone(),
+            nonce: nonce.to_vec(),
+            ciphertext,
+        }
+    }
+
+    fn open(&self, frame: &EncryptedFrame, aad: &[u8]) -> ResponsePayload {
+        let keys = self.keys.as_ref().unwrap();
+        assert_eq!(frame.nonce.len(), 12);
+        let _ = decode_nonce(&frame.nonce).unwrap();
+        let cipher = ChaCha20Poly1305::new_from_slice(&keys.h2c_for_test()).unwrap();
+        let plaintext = cipher
+            .decrypt(
+                Nonce::from_slice(&frame.nonce),
+                Payload {
+                    msg: &frame.ciphertext,
+                    aad,
+                },
+            )
+            .unwrap();
+        ResponsePayload::decode(plaintext.as_slice()).unwrap()
+    }
+}
+
+fn request(id: &str, kind: RequestKind, device: &Device, body: Vec<u8>) -> HostRequest {
+    HostRequest {
+        request_id: id.into(),
+        host_id: "host-1".into(),
+        device_id: device.id.clone(),
+        kind: kind as i32,
+        command_id: String::new(),
+        payload_digest: Vec::new(),
+        expires_at_unix_ms: crate::util::now_unix_ms() + 30_000,
+        trace_id: String::new(),
+        protocol_version: APPLICATION_PROTOCOL,
+        channel_id: device.channel_id.clone(),
+        body,
+        transport: None,
+        relay_version: RELAY_VERSION,
+        body_reference: None,
+        connection_ref: String::new(),
+        grant_generation: 0,
+        enrollment_generation: 0,
+        device_session_id: String::new(),
+        proof_expected: false,
+    }
+}
+
+async fn fixture() -> (Arc<Hub>, HostRouter, Device) {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(HubConfig::new(dir.path().join("hub"))).unwrap();
+    hub.set_authority(
+        AuthorityId::cloud("acct", "ws").unwrap(),
+        ServiceMode::Cloud,
+    )
+    .unwrap();
+    let device = Device::new();
+    let grant = hub
+        .admit_cloud_device(
+            &DeviceId::parse(PHONE).unwrap(),
+            crate::PublicKeyRef::from_public_key(&device.public),
+            Rights::FULL,
+        )
+        .unwrap();
+    hub.register_transport_peer(
+        &DeviceId::parse(PHONE).unwrap(),
+        &device.public,
+        &grant.grant_id,
+    )
+    .unwrap();
+    let router = HostRouter::new(hub.clone(), "host-1", HostIdentity::generate());
+    // Keep the temp dir alive for the duration of the test.
+    std::mem::forget(dir);
+    (hub, router, device)
+}
+
+async fn establish(router: &HostRouter, device: &mut Device) {
+    device.begin(router.host_id());
+    let hello = device.hello(router.host_id(), ROUTING_VERSION);
+    let first = router
+        .handle(request("r1", RequestKind::Handshake, device, hello))
+        .await
+        .unwrap();
+    assert_eq!(
+        first.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32
+    );
+    device.finish(&first.result_body);
+    let finish = {
+        let mut message = vec![0u8; 4096];
+        let len = device.handshake.write_message(&[], &mut message).unwrap();
+        message.truncate(len);
+        message
+    };
+    device.complete();
+    let second = router
+        .handle(request("r2", RequestKind::Handshake, device, finish))
+        .await
+        .unwrap();
+    assert_eq!(
+        second.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{second:?}"
+    );
+    assert_eq!(router.channel_count(), 1);
+}
+
+fn aad(device: &Device, id: &str, expires: i64) -> Vec<u8> {
+    request_aad(&RequestAad {
+        request_id: id,
+        host_id: "host-1",
+        device_id: &device.id,
+        kind: RequestKind::Query,
+        command_id: "",
+        expires_at_unix_ms: expires,
+    })
+}
+
+#[tokio::test]
+async fn handshake_and_ping_round_trip() {
+    let (_hub, router, mut device) = fixture().await;
+    establish(&router, &mut device).await;
+    let payload = RequestPayload {
+        payload: Some(whalerein_proto::request_payload::Payload::Ping(Ping {
+            client_time_unix_ms: 1,
+        })),
+    };
+    let expires = crate::util::now_unix_ms() + 30_000;
+    let frame = device.seal(&aad(&device, "q1", expires), &payload);
+    let mut query = request("q1", RequestKind::Query, &device, frame.encode_to_vec());
+    query.expires_at_unix_ms = expires;
+    let result = router.handle(query).await.unwrap();
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{result:?}"
+    );
+    let frame = EncryptedFrame::decode(result.result_body.as_slice()).unwrap();
+    let response = device.open(&frame, &aad(&device, "q1", expires));
+    assert!(matches!(
+        response.payload,
+        Some(response_payload::Payload::Pong(_))
+    ));
+}
+
+#[tokio::test]
+async fn routing_version_zero_is_rejected_before_a_channel_exists() {
+    let (_hub, router, mut device) = fixture().await;
+    device.begin(router.host_id());
+    let hello = device.hello(router.host_id(), 0);
+    let result = router
+        .handle(request("r3", RequestKind::Handshake, &device, hello))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Rejected as i32
+    );
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::ProtocolVersionIncompatible as i32
+    );
+}
+
+#[tokio::test]
+async fn a_device_without_a_transport_key_cannot_handshake() {
+    let (_hub, router, _device) = fixture().await;
+    let mut stranger = Device::new();
+    stranger.id = "stranger".into();
+    stranger.begin(router.host_id());
+    let hello = stranger.hello(router.host_id(), ROUTING_VERSION);
+    let result = router
+        .handle(request("r4", RequestKind::Handshake, &stranger, hello))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Rejected as i32
+    );
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::Unauthorized as i32
+    );
+}
+
+#[tokio::test]
+async fn a_replaced_device_key_fails_at_handshake_finish() {
+    let (_hub, router, _device) = fixture().await;
+    let mut impostor = Device::new();
+    impostor.id = PHONE.into();
+    impostor.begin(router.host_id());
+    let hello = impostor.hello(router.host_id(), ROUTING_VERSION);
+    let first = router
+        .handle(request("r5", RequestKind::Handshake, &impostor, hello))
+        .await
+        .unwrap();
+    let mut message = vec![0u8; 4096];
+    let len = impostor
+        .handshake
+        .read_message(&first.result_body, &mut message)
+        .unwrap();
+    assert!(len > 0);
+    let mut finish = vec![0u8; 4096];
+    let len = impostor.handshake.write_message(&[], &mut finish).unwrap();
+    let result = router
+        .handle(request(
+            "r6",
+            RequestKind::Handshake,
+            &impostor,
+            finish[..len].to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Rejected as i32
+    );
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::Unauthorized as i32
+    );
+}
+
+async fn attach_shared(hub: &Hub, registration: &str) {
+    let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
+        crate::synthetic::SyntheticInstanceSpec::new(
+            registration,
+            registration,
+            registration,
+            crate::StoreKind::Isolated,
+        )
+        .with_send()
+        .with_create()
+        .with_models()
+        .with_session(crate::synthetic::session(
+            "native-1",
+            "Session one",
+            true,
+            true,
+            None,
+        )),
+    ]));
+    let _ = hub.register_adapter(adapter.clone());
+    let candidate = adapter.candidate(registration).unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+}
+
+async fn query_host(
+    router: &HostRouter,
+    device: &mut Device,
+    id: &str,
+    payload: RequestPayload,
+) -> HostResult {
+    let expires = crate::util::now_unix_ms() + 30_000;
+    let aad = aad(device, id, expires);
+    let frame = device.seal(&aad, &payload);
+    let mut request = request(id, RequestKind::Query, device, frame.encode_to_vec());
+    request.expires_at_unix_ms = expires;
+    router.handle(request).await.unwrap()
+}
+
+async fn query(
+    router: &HostRouter,
+    device: &mut Device,
+    id: &str,
+    payload: RequestPayload,
+) -> ResponsePayload {
+    let expires = crate::util::now_unix_ms() + 30_000;
+    let aad = aad(device, id, expires);
+    let frame = device.seal(&aad, &payload);
+    let mut request = request(id, RequestKind::Query, device, frame.encode_to_vec());
+    request.expires_at_unix_ms = expires;
+    let result = router.handle(request).await.unwrap();
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{result:?}"
+    );
+    let frame = EncryptedFrame::decode(result.result_body.as_slice()).unwrap();
+    device.open(&frame, &aad)
+}
+
+#[tokio::test]
+async fn catalog_and_sessions_cross_the_encrypted_query_lane() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+
+    let catalog = query(
+        &router,
+        &mut device,
+        "q-sources",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSources(
+                whalerein_proto::ListSources {},
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::SourceCatalog(catalog) = catalog.payload.unwrap() else {
+        panic!("expected a source catalog");
+    };
+    assert_eq!(catalog.instances.len(), 1);
+    assert_eq!(catalog.instances[0].label, "reg-a");
+    assert_eq!(catalog.routing_version, ROUTING_VERSION);
+
+    let sessions = query(
+        &router,
+        &mut device,
+        "q-sessions",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: None,
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(sessions) = sessions.payload.unwrap() else {
+        panic!("expected a session list");
+    };
+    assert_eq!(sessions.sessions.len(), 1);
+    assert_eq!(sessions.sessions[0].title, "Session one");
+    assert_eq!(
+        sessions.sessions[0].instance_id,
+        catalog.instances[0].instance_id
+    );
+}
+
+#[tokio::test]
+async fn relay_and_host_mismatch_are_rejected_before_channels() {
+    let (_hub, router, device) = fixture().await;
+    let mut relay = request("x1", RequestKind::Query, &device, Vec::new());
+    relay.relay_version = RELAY_VERSION - 1;
+    let result = router.handle(relay).await.unwrap();
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Rejected as i32
+    );
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::ProtocolVersionIncompatible as i32
+    );
+
+    let mut host = request("x2", RequestKind::HostClients, &device, Vec::new());
+    host.host_id = "other".into();
+    let result = router.handle(host).await.unwrap();
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Rejected as i32
+    );
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::Forbidden as i32
+    );
+}
+
+#[tokio::test]
+async fn incomplete_and_malformed_handshakes_are_rejected() {
+    let (_hub, router, device) = fixture().await;
+    let result = router
+        .handle(request("h1", RequestKind::Handshake, &device, Vec::new()))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Rejected as i32
+    );
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::InvalidArgument as i32
+    );
+
+    let mut malformed = device;
+    malformed.begin(router.host_id());
+    let result = router
+        .handle(request(
+            "h2",
+            RequestKind::Handshake,
+            &malformed,
+            vec![1, 2, 3],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Rejected as i32
+    );
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::Unauthorized as i32
+    );
+}
+
+#[tokio::test]
+async fn a_query_before_handshake_is_rejected() {
+    let (_hub, router, mut device) = fixture().await;
+    let frame = EncryptedFrame {
+        channel_id: device.channel_id.clone(),
+        nonce: vec![0; 12],
+        ciphertext: vec![0; 8],
+    };
+    let result = router
+        .handle(request(
+            "q-none",
+            RequestKind::Query,
+            &device,
+            frame.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Rejected as i32
+    );
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::Unauthorized as i32
+    );
+    device.keys = None;
+}
+
+#[tokio::test]
+async fn a_revocation_notice_drops_the_channel_and_acks() {
+    let (_hub, router, mut device) = fixture().await;
+    establish(&router, &mut device).await;
+    let notice = whalerein_proto::RevocationNotice {
+        replay_id: "replay-1".into(),
+        device_ids: vec![PHONE.into()],
+        r#final: true,
+        revoked_at_unix_ms: 1,
+        grant_generations: Default::default(),
+    };
+    let result = router
+        .handle(request(
+            "rev-1",
+            RequestKind::Revocation,
+            &device,
+            notice.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32
+    );
+    let ack = whalerein_proto::RevocationAck::decode(result.result_body.as_slice()).unwrap();
+    assert_eq!(ack.replay_id, "replay-1");
+    assert_eq!(router.channel_count(), 0);
+    assert!(
+        router
+            .handle(request(
+                "rev-bad",
+                RequestKind::Revocation,
+                &device,
+                vec![9, 9, 9]
+            ))
+            .await
+            .unwrap()
+            .error_code
+            == whalerein_proto::ErrorCode::InvalidArgument as i32
+    );
+}
+
+#[tokio::test]
+async fn list_sessions_requires_a_selection_with_two_instances() {
+    let (hub, router, mut device) = fixture().await;
+    let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
+        crate::synthetic::SyntheticInstanceSpec::new(
+            "reg-a",
+            "reg-a",
+            "reg-a",
+            crate::StoreKind::Isolated,
+        )
+        .with_session(crate::synthetic::session("a", "A", true, true, None)),
+        crate::synthetic::SyntheticInstanceSpec::new(
+            "reg-b",
+            "reg-b",
+            "reg-b",
+            crate::StoreKind::Isolated,
+        )
+        .with_session(crate::synthetic::session("b", "B", true, true, None)),
+    ]));
+    let _ = hub.register_adapter(adapter.clone());
+    for registration in ["reg-a", "reg-b"] {
+        let candidate = adapter.candidate(registration).unwrap();
+        let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+        hub.set_checked(&instance.public_id, true).unwrap();
+        hub.refresh_inventory(&instance.public_id).await.unwrap();
+    }
+    establish(&router, &mut device).await;
+    let expires = crate::util::now_unix_ms() + 30_000;
+    let aad = aad(&device, "q-many", expires);
+    let frame = device.seal(
+        &aad,
+        &RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: None,
+            })),
+        },
+    );
+    let mut raw = request("q-many", RequestKind::Query, &device, frame.encode_to_vec());
+    raw.expires_at_unix_ms = expires;
+    let result = router.handle(raw).await.unwrap();
+    assert_eq!(result.status, whalerein_proto::OnlineStatus::Failed as i32);
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::SelectionRequired as i32
+    );
+}
+
+#[tokio::test]
+async fn unsupported_and_unclassified_payloads_are_typed() {
+    let (_hub, router, mut device) = fixture().await;
+    establish(&router, &mut device).await;
+    let empty = query_host(
+        &router,
+        &mut device,
+        "q-empty",
+        RequestPayload { payload: None },
+    )
+    .await;
+    assert_eq!(
+        empty.error_code,
+        whalerein_proto::ErrorCode::InvalidArgument as i32
+    );
+    let unsupported = query_host(
+        &router,
+        &mut device,
+        "q-unsupported",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ReadPendingQueue(
+                whalerein_proto::ReadPendingQueue {
+                    session_id: "0123456789abcdef0123456789abcdef".into(),
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        unsupported.error_code,
+        whalerein_proto::ErrorCode::UnsupportedCapability as i32
+    );
+}
+
+#[tokio::test]
+async fn send_and_approval_map_into_host_operations() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let catalog = query(
+        &router,
+        &mut device,
+        "q-cat",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSources(
+                whalerein_proto::ListSources {},
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::SourceCatalog(catalog) = catalog.payload.unwrap() else {
+        panic!("catalog");
+    };
+    let instance = catalog.instances[0].instance_id.clone();
+    let sessions = query(
+        &router,
+        &mut device,
+        "q-list",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: Some(instance.clone()),
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(sessions) = sessions.payload.unwrap() else {
+        panic!("sessions");
+    };
+    let session = sessions.sessions[0].session_id.clone();
+
+    let send = query(
+        &router,
+        &mut device,
+        "q-send",
+        RequestPayload {
+            payload: Some(request_payload::Payload::SendMessage(
+                whalerein_proto::SendMessage {
+                    session_id: session.clone(),
+                    text: "hello".into(),
+                    delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
+                },
+            )),
+        },
+    )
+    .await;
+    assert!(matches!(
+        send.payload,
+        Some(response_payload::Payload::CommandAccepted(_))
+    ));
+
+    let approval = query_host(
+        &router,
+        &mut device,
+        "q-approve",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ResolveApproval(
+                whalerein_proto::ResolveApproval {
+                    approval_id: "ffffffffffffffffffffffffffffffff".into(),
+                    decision: whalerein_proto::ApprovalDecision::Approve as i32,
+                    expected_digest: vec![0; 32],
+                    expected_version: 1,
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        approval.error_code,
+        whalerein_proto::ErrorCode::NotFound as i32,
+        "{approval:?}"
+    );
+}
+
+#[tokio::test]
+async fn host_clients_and_capabilities_are_served() {
+    let (_hub, router, mut device) = fixture().await;
+    let result = router
+        .handle(request(
+            "hc-1",
+            RequestKind::HostClients,
+            &device,
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32
+    );
+
+    establish(&router, &mut device).await;
+    let capabilities = query(
+        &router,
+        &mut device,
+        "q-caps",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetHostCapabilities(
+                whalerein_proto::GetHostCapabilities {},
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::HostCapabilities(caps) = capabilities.payload.unwrap() else {
+        panic!("capabilities");
+    };
+    assert!(caps.session_create);
+    assert!(caps.model_catalog);
+}
+
+#[tokio::test]
+async fn model_catalog_selects_the_only_instance() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let models = query_host(
+        &router,
+        &mut device,
+        "q-models",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListModels(
+                whalerein_proto::ListModels { instance_id: None },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        models.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{models:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_named_unavailable_instance_is_typed() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let result = query_host(
+        &router,
+        &mut device,
+        "q-missing",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: Some("ffffffffffffffffffffffffffffffff".into()),
+            })),
+        },
+    )
+    .await;
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::InstanceUnavailable as i32,
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_empty_catalog_is_complete_and_has_no_instances() {
+    let (_hub, router, mut device) = fixture().await;
+    establish(&router, &mut device).await;
+    let catalog = query(
+        &router,
+        &mut device,
+        "q-empty-catalog",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSources(
+                whalerein_proto::ListSources {},
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::SourceCatalog(catalog) = catalog.payload.unwrap() else {
+        panic!("catalog");
+    };
+    assert!(catalog.instances.is_empty());
+    assert_eq!(catalog.visibility_generation, 0);
+}
+
+#[tokio::test]
+async fn an_invalid_device_id_is_rejected_at_handshake() {
+    let (_hub, router, mut device) = fixture().await;
+    device.id = String::new();
+    device.begin(router.host_id());
+    let hello = device.hello(router.host_id(), ROUTING_VERSION);
+    let result = router
+        .handle(request("h-bad", RequestKind::Handshake, &device, hello))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Rejected as i32
+    );
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::InvalidArgument as i32
+    );
+}
+
+#[tokio::test]
+async fn pairing_authority_and_self_status_kinds_are_typed() {
+    let (_hub, router, device) = fixture().await;
+    let pairing = router
+        .handle(request(
+            "k-pair",
+            RequestKind::PairingClaim,
+            &device,
+            vec![1],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        pairing.error_code,
+        whalerein_proto::ErrorCode::UnsupportedCapability as i32
+    );
+    let authority = router
+        .handle(request("k-auth", RequestKind::Authority, &device, vec![1]))
+        .await
+        .unwrap();
+    assert_eq!(
+        authority.error_code,
+        whalerein_proto::ErrorCode::InvalidArgument as i32
+    );
+    assert!(router
+        .handle(request("k-self", RequestKind::SelfStatus, &device, vec![1]))
+        .await
+        .is_none());
+    assert!(router
+        .handle(request(
+            "k-ready",
+            RequestKind::AccessReady,
+            &device,
+            vec![1]
+        ))
+        .await
+        .is_none());
+}
+
+#[tokio::test]
+async fn interrupt_fork_model_and_create_map_into_operations() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let catalog = query(
+        &router,
+        &mut device,
+        "q-cat2",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSources(
+                whalerein_proto::ListSources {},
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::SourceCatalog(catalog) = catalog.payload.unwrap() else {
+        panic!("catalog");
+    };
+    let instance = catalog.instances[0].instance_id.clone();
+    let sessions = query(
+        &router,
+        &mut device,
+        "q-list2",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: Some(instance.clone()),
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(sessions) = sessions.payload.unwrap() else {
+        panic!("sessions");
+    };
+    let session = sessions.sessions[0].session_id.clone();
+    for (id, payload) in [
+        (
+            "q-interrupt",
+            request_payload::Payload::Interrupt(whalerein_proto::Interrupt {
+                session_id: session.clone(),
+            }),
+        ),
+        (
+            "q-fork",
+            request_payload::Payload::ForkSession(whalerein_proto::ForkSession {
+                session_id: session.clone(),
+            }),
+        ),
+        (
+            "q-model",
+            request_payload::Payload::SelectSessionModel(whalerein_proto::SelectSessionModel {
+                session_id: session.clone(),
+                provider: "p".into(),
+                model: "m".into(),
+                effort: Some("high".into()),
+                instance_id: Some(instance.clone()),
+            }),
+        ),
+    ] {
+        let response = query(
+            &router,
+            &mut device,
+            id,
+            RequestPayload {
+                payload: Some(payload),
+            },
+        )
+        .await;
+        assert!(
+            matches!(
+                response.payload,
+                Some(response_payload::Payload::CommandAccepted(_))
+            ),
+            "{id}: {response:?}"
+        );
+    }
+    let created = query_host(
+        &router,
+        &mut device,
+        "q-create",
+        RequestPayload {
+            payload: Some(request_payload::Payload::CreateSession(
+                whalerein_proto::CreateSession {
+                    cwd: Some("/tmp".into()),
+                    workspace_id: None,
+                    agent_preset: None,
+                    preferred_session_id: None,
+                    instance_id: Some(instance),
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        created.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{created:?}"
+    );
+}

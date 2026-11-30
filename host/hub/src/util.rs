@@ -31,6 +31,12 @@ pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     difference == 0
 }
 
+pub fn random_bytes(len: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; len];
+    fill_random(&mut bytes);
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

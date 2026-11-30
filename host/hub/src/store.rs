@@ -35,7 +35,7 @@ use crate::types::{
 use crate::util::now_unix_ms;
 
 /// Latest schema understood by this build.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Failure of the operational store.
 #[derive(Debug, thiserror::Error)]
@@ -393,6 +393,7 @@ CREATE UNIQUE INDEX grants_one_active_per_device
     ON grants(authority, device_id) WHERE revoked_at IS NULL;
 CREATE INDEX grants_device ON grants(authority, device_id);
 
+
 CREATE TABLE invitations (
     authority TEXT NOT NULL,
     invitation_id TEXT NOT NULL,
@@ -548,6 +549,20 @@ CREATE TABLE store_consent (
 );
 "#;
 
+/// Transport peer keys are the exact Noise public keys of authorized devices.
+/// They are separate from the grant's digest reference because Noise needs the
+/// full key at handshake time.
+const SCHEMA_V2: &str = "
+CREATE TABLE IF NOT EXISTS transport_peers (
+    authority TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    public_key BLOB NOT NULL,
+    grant_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (authority, device_id)
+);
+";
+
 impl Store {
     /// Open the store, apply pragmas and migrate the schema.
     pub fn open(path: &Path) -> StoreResult<Self> {
@@ -592,6 +607,12 @@ impl Store {
         if found < 1 {
             let tx = conn.transaction()?;
             tx.execute_batch(SCHEMA_V1)?;
+            tx.execute_batch(SCHEMA_V2)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
+        } else if found < 2 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(SCHEMA_V2)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -742,6 +763,50 @@ impl Store {
                 grant_from_row,
             )
             .optional()?)
+    }
+
+    pub fn upsert_transport_peer(
+        &self,
+        authority: &str,
+        device_id: &str,
+        public_key: &[u8],
+        grant_id: &str,
+        created_at: i64,
+    ) -> StoreResult<()> {
+        self.lock().execute(
+            "INSERT INTO transport_peers (authority, device_id, public_key, grant_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(authority, device_id) DO UPDATE SET
+               public_key = excluded.public_key,
+               grant_id = excluded.grant_id,
+               created_at = excluded.created_at",
+            params![authority, device_id, public_key, grant_id, created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn transport_peer(
+        &self,
+        authority: &str,
+        device_id: &str,
+    ) -> StoreResult<Option<(Vec<u8>, String)>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT public_key, grant_id FROM transport_peers
+                 WHERE authority = ?1 AND device_id = ?2",
+                params![authority, device_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub fn delete_transport_peer(&self, authority: &str, device_id: &str) -> StoreResult<()> {
+        self.lock().execute(
+            "DELETE FROM transport_peers WHERE authority = ?1 AND device_id = ?2",
+            params![authority, device_id],
+        )?;
+        Ok(())
     }
 
     pub fn revoke_grant(

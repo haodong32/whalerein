@@ -1,0 +1,934 @@
+//! Host request router for the relay wire.
+//!
+//! The router owns Noise channel state, opens encrypted query/command frames,
+//! dispatches into the Hub service and seals the response. It is independent of
+//! the MQTT client so the same logic is exercised by in-process tests.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use prost::Message as _;
+use whalerein_proto::{
+    request_payload, response_payload, ChannelHello, ChannelReady, EncryptedFrame, ErrorCode,
+    HostRequest, HostResult, ListSessions, OnlineStatus, Ping, Pong, RequestKind, RequestPayload,
+    ResponsePayload, SessionList, SessionSummary, SourceAvailability, SourceCatalog,
+    SourceInstance,
+};
+
+use super::crypto::{
+    channel_prologue, request_aad, CryptoError, HostIdentity, NoiseSession, RequestAad,
+    SecureChannel,
+};
+use crate::{
+    Availability, DeviceId, Hub, HubError, OperationKind, OperationPayload, OperationTarget,
+    PublicApprovalId, PublicSessionId, ReceiptState, RoutedOperation, CURRENT_PROTOCOL_VERSION,
+};
+
+/// Relay epoch this Host implements.
+pub const RELAY_VERSION: u32 = 6;
+/// Application protocol carried inside the relay.
+pub const APPLICATION_PROTOCOL: u32 = 1;
+/// Routed-source contract this Host implements.
+pub const ROUTING_VERSION: u32 = 1;
+
+const MAX_PENDING_HANDSHAKES: usize = 32;
+
+struct Pending {
+    device: String,
+    grant_id: String,
+    device_key: [u8; 32],
+    noise: NoiseSession,
+    expires_at_unix_ms: i64,
+}
+
+struct ChannelEntry {
+    device: String,
+    grant_id: String,
+    channel: Arc<SecureChannel>,
+    last_used_unix_ms: i64,
+}
+
+/// One Host transport endpoint.
+pub struct HostRouter {
+    hub: Arc<Hub>,
+    host_id: String,
+    identity: HostIdentity,
+    pending: Mutex<HashMap<String, Pending>>,
+    channels: Mutex<HashMap<String, ChannelEntry>>,
+}
+
+impl HostRouter {
+    pub fn new(hub: Arc<Hub>, host_id: impl Into<String>, identity: HostIdentity) -> Self {
+        Self {
+            hub,
+            host_id: host_id.into(),
+            identity,
+            pending: Mutex::new(HashMap::new()),
+            channels: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn host_id(&self) -> &str {
+        &self.host_id
+    }
+
+    pub fn fingerprint(&self) -> String {
+        self.identity.fingerprint()
+    }
+
+    /// Handle one inbound `HostRequest`. `None` means the request is dropped
+    /// without a result (a malformed self-status or an unknown device).
+    pub async fn handle(&self, request: HostRequest) -> Option<HostResult> {
+        if request.request_id.is_empty() || request.request_id.len() > 128 {
+            return None;
+        }
+        let kind = RequestKind::try_from(request.kind).ok()?;
+        if kind == RequestKind::AccessReady {
+            return None;
+        }
+        if request.relay_version != RELAY_VERSION {
+            return Some(self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::ProtocolVersionIncompatible,
+                "relay epoch is not 6",
+            ));
+        }
+        if request.host_id != self.host_id {
+            return Some(self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Forbidden,
+                "host mismatch",
+            ));
+        }
+        match kind {
+            RequestKind::Handshake => Some(self.handshake(request).await),
+            RequestKind::Query | RequestKind::Command => Some(self.encrypted(request).await),
+            RequestKind::HostClients => Some(self.reply_empty(&request, OnlineStatus::Succeeded)),
+            RequestKind::Revocation => Some(self.revocation(request)),
+            RequestKind::PairingClaim | RequestKind::PairingAuthorize => Some(self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::UnsupportedCapability,
+                "pairing is not enabled on this endpoint",
+            )),
+            RequestKind::SelfStatus | RequestKind::AccessReady => None,
+            RequestKind::Unspecified | RequestKind::Authority | RequestKind::SessionProof => {
+                Some(self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::InvalidArgument,
+                    "unsupported request kind",
+                ))
+            }
+        }
+    }
+
+    async fn handshake(&self, request: HostRequest) -> HostResult {
+        if request.channel_id.is_empty() || request.device_id.is_empty() || request.body.is_empty()
+        {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::InvalidArgument,
+                "handshake envelope incomplete",
+            );
+        }
+        let device = match DeviceId::parse(request.device_id.clone()) {
+            Ok(device) => device,
+            Err(_) => {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::InvalidArgument,
+                    "device id invalid",
+                )
+            }
+        };
+        let Some((peer_key, grant_id)) = self.hub.transport_peer(&device).ok().flatten() else {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Unauthorized,
+                "device has no active grant",
+            );
+        };
+        let pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&request.channel_id);
+        let Some(pending) = pending else {
+            return self
+                .start_handshake(request, device, peer_key, grant_id)
+                .await;
+        };
+        if pending.device != request.device_id || pending.grant_id != grant_id {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Unauthorized,
+                "handshake identity changed",
+            );
+        }
+        if pending.expires_at_unix_ms <= crate::util::now_unix_ms() {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Expired,
+                "handshake expired",
+            );
+        }
+        let mut noise = pending.noise;
+        if noise.read(&request.body).is_err() {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Unauthorized,
+                "handshake finish rejected",
+            );
+        }
+        if noise.remote_static() != Some(pending.device_key) || pending.device_key != peer_key {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Unauthorized,
+                "device key mismatch",
+            );
+        }
+        let keys = match noise.finish() {
+            Ok(keys) => keys,
+            Err(_) => {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::Unauthorized,
+                    "handshake did not complete",
+                )
+            }
+        };
+        let channel = Arc::new(SecureChannel::new(request.channel_id.clone(), keys));
+        let now = crate::util::now_unix_ms();
+        self.prune(now);
+        let mut channels = self
+            .channels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if channels.contains_key(&request.channel_id) {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Conflict,
+                "channel already installed",
+            );
+        }
+        channels.insert(
+            request.channel_id.clone(),
+            ChannelEntry {
+                device: request.device_id.clone(),
+                grant_id,
+                channel,
+                last_used_unix_ms: now,
+            },
+        );
+        drop(channels);
+        self.reply_empty(&request, OnlineStatus::Succeeded)
+    }
+
+    async fn start_handshake(
+        &self,
+        request: HostRequest,
+        device: DeviceId,
+        peer_key: [u8; 32],
+        grant_id: String,
+    ) -> HostResult {
+        let now = crate::util::now_unix_ms();
+        self.prune(now);
+        {
+            let pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if pending.len() >= MAX_PENDING_HANDSHAKES {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::RateLimited,
+                    "too many pending handshakes",
+                );
+            }
+        }
+        if self
+            .channels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains_key(&request.channel_id)
+        {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Conflict,
+                "channel already installed",
+            );
+        }
+        let prologue = channel_prologue(
+            &self.host_id,
+            request.device_id.as_str(),
+            &request.channel_id,
+        );
+        let mut noise = match self.identity.begin(&prologue) {
+            Ok(noise) => noise,
+            Err(_) => {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::Internal,
+                    "handshake unavailable",
+                )
+            }
+        };
+        let payload = match noise.read(&request.body) {
+            Ok(payload) => payload,
+            Err(_) => {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::Unauthorized,
+                    "handshake hello rejected",
+                )
+            }
+        };
+        let hello = match ChannelHello::decode(payload.as_slice()) {
+            Ok(hello) => hello,
+            Err(_) => {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::InvalidArgument,
+                    "hello is not a ChannelHello",
+                )
+            }
+        };
+        if hello.device_id != request.device_id || hello.host_id != self.host_id {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Forbidden,
+                "hello identity mismatch",
+            );
+        }
+        if hello.protocol_version != APPLICATION_PROTOCOL {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::ProtocolVersionIncompatible,
+                "application protocol mismatch",
+            );
+        }
+        if hello.routing_version != ROUTING_VERSION {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::ProtocolVersionIncompatible,
+                "routing version mismatch",
+            );
+        }
+        if !hello.grant_id.is_empty() && hello.grant_id != grant_id {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Forbidden,
+                "channel grant mismatch",
+            );
+        }
+        let ready = ChannelReady {
+            host_id: self.host_id.clone(),
+            device_id: request.device_id.clone(),
+            protocol_version: APPLICATION_PROTOCOL,
+            capabilities: Some(host_capabilities()),
+            host_nonce: hex::encode(crate::util::random_bytes(16)),
+            receive: None,
+            grant_id: grant_id.clone(),
+            routing_version: ROUTING_VERSION,
+        };
+        let message = match noise.write(&ready.encode_to_vec()) {
+            Ok(message) => message,
+            Err(_) => {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::Internal,
+                    "handshake write failed",
+                )
+            }
+        };
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                request.channel_id.clone(),
+                Pending {
+                    device: device.as_str().to_string(),
+                    grant_id,
+                    device_key: peer_key,
+                    noise,
+                    expires_at_unix_ms: now + 60_000,
+                },
+            );
+        let mut result = self.reply_empty(&request, OnlineStatus::Succeeded);
+        result.result_body = message;
+        result
+    }
+
+    async fn encrypted(&self, request: HostRequest) -> HostResult {
+        let device = match DeviceId::parse(request.device_id.clone()) {
+            Ok(device) => device,
+            Err(_) => {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::InvalidArgument,
+                    "device id invalid",
+                )
+            }
+        };
+        let channel = {
+            let mut channels = self
+                .channels
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = channels.get_mut(&request.channel_id) else {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::Unauthorized,
+                    "channel is not installed",
+                );
+            };
+            if entry.device != request.device_id {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::Forbidden,
+                    "channel device mismatch",
+                );
+            }
+            if entry.grant_id.is_empty() {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::Unauthorized,
+                    "channel has no grant",
+                );
+            }
+            entry.last_used_unix_ms = crate::util::now_unix_ms();
+            Arc::clone(&entry.channel)
+        };
+        let frame = match EncryptedFrame::decode(request.body.as_slice()) {
+            Ok(frame) => frame,
+            Err(_) => {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::InvalidArgument,
+                    "body is not an EncryptedFrame",
+                )
+            }
+        };
+        let kind = RequestKind::try_from(request.kind).unwrap_or(RequestKind::Query);
+        let aad = request_aad(&RequestAad {
+            request_id: &request.request_id,
+            host_id: &request.host_id,
+            device_id: &request.device_id,
+            kind,
+            command_id: &request.command_id,
+            expires_at_unix_ms: request.expires_at_unix_ms,
+        });
+        let plaintext = match channel.open_request(&frame, &aad) {
+            Ok(plaintext) => plaintext,
+            Err(CryptoError::Replay | CryptoError::Stale) => {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::InvalidArgument,
+                    "duplicate or stale frame",
+                )
+            }
+            Err(_) => {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::Unauthorized,
+                    "frame authentication failed",
+                )
+            }
+        };
+        let payload = match RequestPayload::decode(plaintext.as_slice()) {
+            Ok(payload) => payload,
+            Err(_) => {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::InvalidArgument,
+                    "body is not a RequestPayload",
+                )
+            }
+        };
+        let response = match self.dispatch(&request, &device, payload).await {
+            Ok(response) => response,
+            Err((code, detail)) => {
+                let mut result =
+                    self.reply(&request, OnlineStatus::Failed, code, "operation failed");
+                result.error_message = detail;
+                return result;
+            }
+        };
+        let sealed = match channel.seal_response(&aad, &response.encode_to_vec()) {
+            Ok(frame) => frame,
+            Err(_) => {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Failed,
+                    ErrorCode::Internal,
+                    "response seal failed",
+                )
+            }
+        };
+        let mut result = self.reply_empty(&request, OnlineStatus::Succeeded);
+        result.result_body = sealed.encode_to_vec();
+        result
+    }
+
+    async fn dispatch(
+        &self,
+        request: &HostRequest,
+        device: &DeviceId,
+        payload: RequestPayload,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        let Some(kind) = payload.payload else {
+            return Err((ErrorCode::InvalidArgument, "empty request payload".into()));
+        };
+        match kind {
+            request_payload::Payload::Ping(Ping {
+                client_time_unix_ms: _,
+            }) => Ok(ResponsePayload {
+                payload: Some(response_payload::Payload::Pong(Pong {
+                    host_time_unix_ms: crate::util::now_unix_ms(),
+                })),
+                ..Default::default()
+            }),
+            request_payload::Payload::GetHostCapabilities(_) => Ok(ResponsePayload {
+                payload: Some(response_payload::Payload::HostCapabilities(
+                    whalerein_proto::HostCapabilities {
+                        model_catalog: true,
+                        model_read: true,
+                        session_create: true,
+                        session_fork: true,
+                    },
+                )),
+                ..Default::default()
+            }),
+            request_payload::Payload::ListSources(_) => self.list_sources(device),
+            request_payload::Payload::ListSessions(list) => self.list_sessions(device, list),
+            other => self.operation(request, device, other).await,
+        }
+    }
+
+    fn list_sources(&self, device: &DeviceId) -> Result<ResponsePayload, (ErrorCode, String)> {
+        let catalog = self.hub.catalog(device).map_err(hub_error)?;
+        let generation = catalog
+            .instances
+            .first()
+            .map(|instance| instance.visibility_generation)
+            .unwrap_or(0);
+        let instances = catalog
+            .instances
+            .into_iter()
+            .map(|instance| SourceInstance {
+                instance_id: instance.public_id,
+                product: instance.product_key,
+                label: instance.label,
+                availability: match instance.availability {
+                    Availability::Online => SourceAvailability::SourceOnline as i32,
+                    Availability::Offline => SourceAvailability::SourceOffline as i32,
+                    Availability::Stale => SourceAvailability::SourceStale as i32,
+                },
+                capabilities: Some(source_capabilities(&instance.capabilities)),
+                checked: true,
+                store_scope: match instance.store {
+                    crate::StoreKind::Isolated => "isolated".into(),
+                    crate::StoreKind::Shared { .. } => "shared".into(),
+                },
+            })
+            .collect();
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::SourceCatalog(SourceCatalog {
+                visibility_generation: generation,
+                instances,
+                routing_version: ROUTING_VERSION,
+            })),
+            ..Default::default()
+        })
+    }
+
+    fn list_sessions(
+        &self,
+        device: &DeviceId,
+        request: ListSessions,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        let catalog = self.hub.catalog(device).map_err(hub_error)?;
+        let instance = match request.instance_id.as_deref() {
+            Some(id) => catalog
+                .instances
+                .iter()
+                .find(|instance| instance.public_id == id)
+                .ok_or((
+                    ErrorCode::InstanceUnavailable,
+                    "instance unavailable".into(),
+                ))?,
+            None => match catalog.instances.len() {
+                0 => return Err((ErrorCode::InstanceUnavailable, "no instance".into())),
+                1 => &catalog.instances[0],
+                _ => {
+                    return Err((
+                        ErrorCode::SelectionRequired,
+                        "multiple instances require a selection".into(),
+                    ))
+                }
+            },
+        };
+        let list = self
+            .hub
+            .sessions(device, &instance.public_id)
+            .map_err(hub_error)?;
+        let sessions = list
+            .sessions
+            .into_iter()
+            .map(|session| SessionSummary {
+                session_id: session.session_id.as_str().to_string(),
+                title: session.title,
+                updated_at_unix_ms: session.updated_at_unix_ms,
+                instance_id: instance.public_id.clone(),
+                ..Default::default()
+            })
+            .collect();
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::SessionList(SessionList {
+                sessions,
+            })),
+            ..Default::default()
+        })
+    }
+
+    async fn operation(
+        &self,
+        request: &HostRequest,
+        device: &DeviceId,
+        payload: request_payload::Payload,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        let (kind, target, payload) = map_operation(payload)?;
+        let operation = RoutedOperation {
+            operation_id: if request.command_id.is_empty() {
+                request.request_id.clone()
+            } else {
+                request.command_id.clone()
+            },
+            protocol_version: CURRENT_PROTOCOL_VERSION,
+            target,
+            kind,
+            payload,
+            deadline_ms: 30_000,
+        };
+        let receipt = self
+            .hub
+            .dispatch(device, operation)
+            .await
+            .map_err(hub_error)?;
+        match receipt.state {
+            ReceiptState::Confirmed => Ok(ResponsePayload {
+                payload: Some(response_payload::Payload::CommandAccepted(
+                    whalerein_proto::CommandAccepted {
+                        message_id: receipt.operation_id.clone(),
+                        delivery_id: receipt.operation_id.clone(),
+                    },
+                )),
+                ..Default::default()
+            }),
+            ReceiptState::Rejected | ReceiptState::Denied | ReceiptState::FailedBeforeDispatch => {
+                Err((
+                    error_code_for(receipt.detail.as_deref()),
+                    receipt
+                        .detail
+                        .unwrap_or_else(|| "operation rejected".into()),
+                ))
+            }
+            ReceiptState::Admitted | ReceiptState::Unknown => Ok(ResponsePayload {
+                error_code: ErrorCode::Unavailable as i32,
+                error_detail: "operation outcome is uncertain".into(),
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn revocation(&self, request: HostRequest) -> HostResult {
+        // Revocation notices carry a decoded RevocationNotice. The Hub revokes
+        // grants through its own owner path; the transport only acknowledges
+        // and drops channel state for the listed devices.
+        match whalerein_proto::RevocationNotice::decode(request.body.as_slice()) {
+            Ok(notice) => {
+                let mut channels = self
+                    .channels
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                channels.retain(|_, entry| !notice.device_ids.contains(&entry.device));
+                drop(channels);
+                let ack = whalerein_proto::RevocationAck {
+                    replay_id: notice.replay_id.clone(),
+                    device_ids: notice.device_ids.clone(),
+                };
+                let mut result = self.reply_empty(&request, OnlineStatus::Succeeded);
+                result.result_body = ack.encode_to_vec();
+                result
+            }
+            Err(_) => self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::InvalidArgument,
+                "revocation notice invalid",
+            ),
+        }
+    }
+
+    fn prune(&self, now: i64) {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.retain(|_, entry| entry.expires_at_unix_ms > now);
+        drop(pending);
+        let mut channels = self
+            .channels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        channels.retain(|_, entry| now - entry.last_used_unix_ms < 30 * 60_000);
+    }
+
+    #[cfg(test)]
+    fn channel_count(&self) -> usize {
+        self.channels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
+    fn reply(
+        &self,
+        request: &HostRequest,
+        status: OnlineStatus,
+        code: ErrorCode,
+        message: &str,
+    ) -> HostResult {
+        HostResult {
+            request_id: request.request_id.clone(),
+            host_id: self.host_id.clone(),
+            device_id: request.device_id.clone(),
+            status: status as i32,
+            command_id: request.command_id.clone(),
+            payload_digest: request.payload_digest.clone(),
+            result_body: Vec::new(),
+            error_code: code as i32,
+            trace_id: request.trace_id.clone(),
+            error_message: message.to_string(),
+            completed_at_unix_ms: crate::util::now_unix_ms(),
+            protocol_version: APPLICATION_PROTOCOL,
+            channel_id: request.channel_id.clone(),
+            relay_version: RELAY_VERSION,
+            result_reference: None,
+        }
+    }
+
+    fn reply_empty(&self, request: &HostRequest, status: OnlineStatus) -> HostResult {
+        self.reply(request, status, ErrorCode::Unspecified, "")
+    }
+}
+
+fn map_operation(
+    payload: request_payload::Payload,
+) -> Result<(OperationKind, OperationTarget, OperationPayload), (ErrorCode, String)> {
+    use request_payload::Payload as P;
+    let session = |id: &str| {
+        PublicSessionId::from_hex(id)
+            .map(OperationTarget::Session)
+            .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))
+    };
+    match payload {
+        P::SendMessage(send) => {
+            let target = session(&send.session_id)?;
+            let delivery = whalerein_proto::DeliveryMode::try_from(send.delivery_mode)
+                .unwrap_or(whalerein_proto::DeliveryMode::StartIfIdle);
+            if delivery == whalerein_proto::DeliveryMode::EnqueueAfterRun {
+                return Err((
+                    ErrorCode::UnsupportedCapability,
+                    "queue placement requires a native queue command".into(),
+                ));
+            }
+            Ok((
+                OperationKind::Send,
+                target,
+                OperationPayload::SendText { text: send.text },
+            ))
+        }
+        P::Interrupt(interrupt) => Ok((
+            OperationKind::Interrupt,
+            session(&interrupt.session_id)?,
+            OperationPayload::Interrupt { turn: None },
+        )),
+        P::ResolveApproval(resolve) => {
+            let id = PublicApprovalId::from_hex(&resolve.approval_id)
+                .map_err(|_| (ErrorCode::InvalidArgument, "invalid approval id".into()))?;
+            let decision = match whalerein_proto::ApprovalDecision::try_from(resolve.decision) {
+                Ok(whalerein_proto::ApprovalDecision::Approve) => crate::Decision::Approve,
+                Ok(whalerein_proto::ApprovalDecision::Reject) => crate::Decision::Reject,
+                _ => return Err((ErrorCode::InvalidArgument, "invalid decision".into())),
+            };
+            Ok((
+                OperationKind::Approve,
+                OperationTarget::Auto,
+                OperationPayload::Approval {
+                    public_id: id,
+                    decision,
+                    digest_hex: hex::encode(resolve.expected_digest),
+                    version: resolve.expected_version,
+                },
+            ))
+        }
+        P::ListModels(_) => Ok((
+            OperationKind::ListModels,
+            OperationTarget::Auto,
+            OperationPayload::ListModels,
+        )),
+        P::SelectSessionModel(select) => {
+            let model = if select.provider.is_empty() {
+                select.model
+            } else {
+                format!("{}/{}", select.provider, select.model)
+            };
+            Ok((
+                OperationKind::SetModel,
+                session(&select.session_id)?,
+                OperationPayload::SetModel {
+                    model,
+                    effort: select.effort,
+                },
+            ))
+        }
+        P::ForkSession(fork) => Ok((
+            OperationKind::Fork,
+            session(&fork.session_id)?,
+            OperationPayload::Fork { from_turn: None },
+        )),
+        P::CreateSession(create) => {
+            let target = match create.instance_id {
+                Some(id) if !id.is_empty() => OperationTarget::Instance(id),
+                _ => OperationTarget::Auto,
+            };
+            Ok((
+                OperationKind::CreateSession,
+                target,
+                OperationPayload::Create {
+                    cwd: create.cwd,
+                    workspace: create.workspace_id,
+                    preset: create.agent_preset,
+                },
+            ))
+        }
+        _ => Err((
+            ErrorCode::UnsupportedCapability,
+            "operation is not served by this Host".into(),
+        )),
+    }
+}
+
+fn hub_error(error: HubError) -> (ErrorCode, String) {
+    match error {
+        HubError::Unauthorized => (ErrorCode::Unauthorized, "device unauthorized".into()),
+        HubError::RightDenied => (ErrorCode::Forbidden, "right denied".into()),
+        HubError::NotChecked => (ErrorCode::Forbidden, "instance not checked".into()),
+        HubError::SelectionRequired => (ErrorCode::SelectionRequired, "selection required".into()),
+        HubError::InstanceUnavailable => (
+            ErrorCode::InstanceUnavailable,
+            "instance unavailable".into(),
+        ),
+        HubError::InstanceNotFound => (ErrorCode::NotFound, "instance not found".into()),
+        HubError::SessionNotFound => (ErrorCode::NotFound, "session not found".into()),
+        HubError::ApprovalNotFound => (ErrorCode::NotFound, "approval not found".into()),
+        HubError::ApprovalGuardMismatch => (ErrorCode::Conflict, "approval guard mismatch".into()),
+        HubError::StaleTarget => (ErrorCode::Conflict, "stale target".into()),
+        HubError::Expired => (ErrorCode::Expired, "expired".into()),
+        HubError::Unsupported => (ErrorCode::UnsupportedCapability, "unsupported".into()),
+        HubError::Busy => (ErrorCode::Conflict, "busy".into()),
+        other => (ErrorCode::Internal, other.to_string()),
+    }
+}
+
+fn error_code_for(detail: Option<&str>) -> ErrorCode {
+    match detail {
+        Some("selection_required") => ErrorCode::SelectionRequired,
+        Some("instance_unavailable") => ErrorCode::InstanceUnavailable,
+        Some("capability_missing") => ErrorCode::UnsupportedCapability,
+        Some("instance_not_checked") | Some("scope_denied") | Some("right_denied") => {
+            ErrorCode::Forbidden
+        }
+        Some("protocol_mismatch") => ErrorCode::ProtocolVersionIncompatible,
+        Some("approval_not_found")
+        | Some("question_not_found")
+        | Some("session_not_found")
+        | Some("instance_not_found")
+        | Some("not_found") => ErrorCode::NotFound,
+        Some("stale_target") | Some("target_changed_before_dispatch") => ErrorCode::Conflict,
+        Some("expired") => ErrorCode::Expired,
+        _ => ErrorCode::Internal,
+    }
+}
+
+fn source_capabilities(operations: &[String]) -> whalerein_proto::SourceCapabilities {
+    let has = |name: &str| operations.iter().any(|operation| operation == name);
+    whalerein_proto::SourceCapabilities {
+        history: has("read_history"),
+        resumable_history: has("read_history"),
+        live_text: has("watch"),
+        interrupt: has("interrupt"),
+        approvals: has("approve"),
+        delivery_modes: vec![
+            whalerein_proto::DeliveryMode::StartIfIdle as i32,
+            whalerein_proto::DeliveryMode::Steer as i32,
+        ],
+        model_selection: has("set_model"),
+        pending_queue_read: has("queue_list"),
+        pending_queue_edit: has("queue_edit"),
+        pending_queue_remove: has("queue_remove"),
+        pending_queue_steer: has("queue_promote"),
+        session_fork: has("fork"),
+        ..Default::default()
+    }
+}
+
+fn host_capabilities() -> whalerein_proto::CapabilitySet {
+    use whalerein_proto::Capability;
+    whalerein_proto::CapabilitySet {
+        capabilities: vec![
+            Capability::Sessions as i32,
+            Capability::Events as i32,
+            Capability::Messages as i32,
+            Capability::Approvals as i32,
+            Capability::Interrupt as i32,
+            Capability::Sync as i32,
+            Capability::Snapshot as i32,
+        ],
+        protocol_version: APPLICATION_PROTOCOL,
+    }
+}
+
+#[cfg(test)]
+mod tests;

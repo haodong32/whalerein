@@ -161,6 +161,16 @@ impl ChannelKeys {
     pub fn new(c2h: [u8; 32], h2c: [u8; 32]) -> Self {
         Self { c2h, h2c }
     }
+
+    #[cfg(test)]
+    pub fn c2h_for_test(&self) -> [u8; 32] {
+        self.c2h
+    }
+
+    #[cfg(test)]
+    pub fn h2c_for_test(&self) -> [u8; 32] {
+        self.h2c
+    }
 }
 
 #[derive(Default)]
@@ -455,5 +465,70 @@ mod tests {
             aad,
             b"whalerein/v2/request|r|h|d|REQUEST_KIND_QUERY||5".to_vec()
         );
+    }
+}
+
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+
+    #[test]
+    fn prologues_bind_host_device_and_channel() {
+        assert_eq!(
+            pairing_prologue("h", "abc", "c"),
+            "whalerein/v1/pairing|h|abc|c"
+        );
+        assert_eq!(
+            channel_prologue("h", "d", "c"),
+            "whalerein/v1/channel|h|d|c"
+        );
+        let aad = event_aad(&EventAad {
+            host_id: "h",
+            device_id: "d",
+            channel_id: "c",
+            created_at_unix_ms: 4,
+        });
+        assert_eq!(aad, b"whalerein/v2/event|h|d|c|4".to_vec());
+    }
+
+    #[test]
+    fn invalid_nonce_and_channel_are_rejected() {
+        assert!(matches!(
+            decode_nonce(&[0u8; 8]),
+            Err(CryptoError::InvalidNonce)
+        ));
+        let mut nonce = [0u8; 12];
+        nonce[0] = 1;
+        assert!(matches!(
+            decode_nonce(&nonce),
+            Err(CryptoError::InvalidNonce)
+        ));
+        let channel = SecureChannel::new("ch", ChannelKeys::new([1u8; 32], [1u8; 32]));
+        let mut frame = channel.seal_response(b"a", b"p").unwrap();
+        frame.channel_id = "other".into();
+        assert!(matches!(
+            channel.open_request(&frame, b"a"),
+            Err(CryptoError::ChannelMismatch)
+        ));
+    }
+
+    #[test]
+    fn event_frames_have_their_own_counter() {
+        let channel = SecureChannel::new("ch", ChannelKeys::new([1u8; 32], [1u8; 32]));
+        let first = channel.seal_event(b"a", b"p").unwrap();
+        let second = channel.seal_event(b"a", b"p").unwrap();
+        assert_ne!(first.nonce, second.nonce);
+        assert_eq!(channel.channel_id(), "ch");
+    }
+
+    #[test]
+    fn identities_are_reproducible_from_private_bytes() {
+        let key = [5u8; 32];
+        let first = HostIdentity::from_private(key).unwrap();
+        let second = HostIdentity::from_private(key).unwrap();
+        assert_eq!(first.public_key(), second.public_key());
+        assert_eq!(first.fingerprint().len(), 64);
+        let generated = HostIdentity::generate();
+        assert_ne!(generated.public_key(), first.public_key());
     }
 }

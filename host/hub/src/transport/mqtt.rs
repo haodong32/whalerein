@@ -1,0 +1,190 @@
+//! Outbound MQTT 5 client for the Host relay.
+//!
+//! The Host opens one connection and no listener. Access publishes
+//! `HostRequest` messages on the Host request topic; this loop routes them and
+//! publishes `HostResult` on the result topic. Connection loss is retried with
+//! backoff; channel state is cleared so a replacement connection can never
+//! revive an old observation.
+
+use std::time::Duration;
+
+use prost::Message as _;
+use rumqttc::v5::mqttbytes::QoS;
+use rumqttc::v5::{AsyncClient, Event, Incoming, MqttOptions};
+use rumqttc::Transport;
+use tokio::sync::watch;
+use whalerein_proto::{HostReady, HostRequest, HostResult, OnlineStatus};
+
+use super::router::{HostRouter, RELAY_VERSION};
+
+/// One MQTT endpoint. Credentials stay in memory and never appear in logs.
+#[derive(Clone)]
+pub struct MqttConfig {
+    pub host: String,
+    pub port: u16,
+    pub client_id: String,
+    pub username: String,
+    pub password: String,
+    pub keep_alive: Duration,
+    pub tls: Option<Transport>,
+}
+
+impl std::fmt::Debug for MqttConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MqttConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("client_id", &self.client_id)
+            .field("tls", &self.tls.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum MqttError {
+    #[error("mqtt client failed: {0}")]
+    Client(String),
+}
+
+pub fn topics(host_id: &str) -> Topics {
+    Topics::new(host_id)
+}
+
+#[derive(Clone, Debug)]
+pub struct Topics {
+    pub request: String,
+    pub result: String,
+    pub event: String,
+    pub self_status_request: String,
+    pub self_status_reply: String,
+    pub presence: String,
+}
+
+impl Topics {
+    pub fn new(host_id: &str) -> Self {
+        Self {
+            request: format!("whalerein/v1/h/{host_id}/request"),
+            result: format!("whalerein/v1/h/{host_id}/result"),
+            event: format!("whalerein/v1/h/{host_id}/event"),
+            self_status_request: format!("whalerein/v1/h/{host_id}/svc/self-status/request"),
+            self_status_reply: format!("whalerein/v1/h/{host_id}/svc/self-status/reply"),
+            presence: format!("whalerein/v1/h/{host_id}/presence"),
+        }
+    }
+}
+
+/// Run the MQTT transport until `shutdown` changes.
+pub async fn run(
+    router: HostRouter,
+    config: MqttConfig,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), MqttError> {
+    let topics = Topics::new(router.host_id());
+    loop {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        let mut options = MqttOptions::new(&config.client_id, &config.host, config.port);
+        options.set_keep_alive(config.keep_alive);
+        options.set_clean_start(false);
+        if !config.username.is_empty() {
+            options.set_credentials(&config.username, &config.password);
+        }
+        if let Some(transport) = config.tls.clone() {
+            options.set_transport(transport);
+        }
+        let (client, mut eventloop) = AsyncClient::new(options, 64);
+        let mut ready = false;
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        let _ = client.disconnect().await;
+                        return Ok(());
+                    }
+                }
+                event = eventloop.poll() => {
+                    match event {
+                        Ok(Event::Incoming(Incoming::ConnAck(_))) => {
+                            if let Err(error) = client.subscribe(&topics.request, QoS::AtLeastOnce).await {
+                                return Err(MqttError::Client(error.to_string()));
+                            }
+                            let _ = client.subscribe(&topics.self_status_request, QoS::AtLeastOnce).await;
+                            ready = true;
+                            let ready_body = host_ready(router.host_id());
+                            let result = HostResult {
+                                request_id: String::new(),
+                                host_id: router.host_id().to_string(),
+                                status: OnlineStatus::Succeeded as i32,
+                                result_body: ready_body.encode_to_vec(),
+                                protocol_version: super::router::APPLICATION_PROTOCOL,
+                                relay_version: RELAY_VERSION,
+                                completed_at_unix_ms: crate::util::now_unix_ms(),
+                                ..Default::default()
+                            };
+                            let _ = client
+                                .publish(&topics.result, QoS::AtLeastOnce, false, result.encode_to_vec())
+                                .await;
+                        }
+                        Ok(Event::Incoming(Incoming::Publish(publish))) => {
+                            if publish.topic == topics.request
+                                || publish.topic == topics.self_status_request
+                            {
+                                let Ok(request) = HostRequest::decode(publish.payload.as_ref()) else {
+                                    continue;
+                                };
+                                let Some(result) = router.handle(request).await else {
+                                    continue;
+                                };
+                                let _ = client
+                                    .publish(&topics.result, QoS::AtLeastOnce, false, result.encode_to_vec())
+                                    .await;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+        let _ = ready;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+fn host_ready(host_id: &str) -> HostReady {
+    HostReady {
+        host_id: host_id.to_string(),
+        connected_at_unix_ms: crate::util::now_unix_ms(),
+        relay_version: RELAY_VERSION,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn topics_are_host_scoped() {
+        let topics = Topics::new("host-1");
+        assert_eq!(topics.request, "whalerein/v1/h/host-1/request");
+        assert_eq!(topics.result, "whalerein/v1/h/host-1/result");
+        assert_eq!(
+            topics.self_status_request,
+            "whalerein/v1/h/host-1/svc/self-status/request"
+        );
+        let config = MqttConfig {
+            host: "h".into(),
+            port: 1,
+            client_id: "c".into(),
+            username: "u".into(),
+            password: "secret".into(),
+            keep_alive: Duration::from_secs(5),
+            tls: None,
+        };
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("secret"));
+        assert!(debug.contains("tls"));
+    }
+}

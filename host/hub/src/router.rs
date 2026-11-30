@@ -900,11 +900,73 @@ impl Hub {
         self.grants.resume(&binding, device, key)
     }
 
+    /// Register the exact Noise public key for an active device grant. The
+    /// key must hash to the grant's stored reference; a mismatch fails closed.
+    pub fn register_transport_peer(
+        &self,
+        device: &DeviceId,
+        public_key: &[u8; 32],
+        grant_id: &str,
+    ) -> HubResult<()> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self
+            .grants
+            .find(&binding, device)?
+            .ok_or(HubError::Unauthorized)?;
+        if grant.grant_id != grant_id {
+            return Err(HubError::Unauthorized);
+        }
+        if PublicKeyRef::from_public_key(public_key) != grant.public_key {
+            return Err(HubError::RecoveryRequired);
+        }
+        self.store.upsert_transport_peer(
+            binding.authority.as_str(),
+            device.as_str(),
+            public_key,
+            grant_id,
+            now_unix_ms(),
+        )?;
+        Ok(())
+    }
+
+    /// Resolve the Noise key and grant bound to one device, if both are live.
+    pub fn transport_peer(&self, device: &DeviceId) -> HubResult<Option<([u8; 32], String)>> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let Some((bytes, grant_id)) = self
+            .store
+            .transport_peer(binding.authority.as_str(), device.as_str())?
+        else {
+            return Ok(None);
+        };
+        let Some(grant) = self.grants.find(&binding, device)? else {
+            return Ok(None);
+        };
+        if grant.revoked || grant.grant_id != grant_id {
+            return Ok(None);
+        }
+        let key: [u8; 32] = bytes.try_into().map_err(|_| {
+            HubError::InvalidRequest("stored transport key has the wrong length".into())
+        })?;
+        Ok(Some((key, grant_id)))
+    }
+
     /// Revoke one device grant.
     pub fn revoke_grant(&self, grant_id: &str, reason: &str) -> HubResult<bool> {
         self.ensure_open()?;
         let binding = self.authority.require()?;
-        self.grants.revoke(&binding, grant_id, reason)
+        let revoked = self.grants.revoke(&binding, grant_id, reason)?;
+        if revoked {
+            if let Some(grant) = self
+                .store
+                .grant_by_id(binding.authority.as_str(), grant_id)?
+            {
+                self.store
+                    .delete_transport_peer(binding.authority.as_str(), &grant.device_id)?;
+            }
+        }
+        Ok(revoked)
     }
 
     /// Recover the original outcome of one operation, scoped to its device.
@@ -1335,8 +1397,67 @@ impl Hub {
             });
         }
 
+        let approval_alias = match &operation.payload {
+            OperationPayload::Approval { public_id, .. } => Some(
+                self.store
+                    .approval_by_public(authority, public_id.as_str())?
+                    .ok_or(HubError::ApprovalNotFound)?,
+            ),
+            _ => None,
+        };
+        if let Some(alias) = approval_alias {
+            let session = self
+                .store
+                .session_by_public(authority, &alias.public_session)?
+                .ok_or(HubError::SessionNotFound)?;
+            let instance = self
+                .store
+                .instances(authority)?
+                .into_iter()
+                .find(|row| row.registration == alias.registration)
+                .ok_or(HubError::InstanceNotFound)?;
+            if !instance.checked {
+                return Err(HubError::NotChecked);
+            }
+            return Ok(ResolvedTarget {
+                instance,
+                session: Some(session),
+                attachment: None,
+            });
+        }
+        let question_alias = match &operation.payload {
+            OperationPayload::Question { public_id, .. } => Some(
+                self.store
+                    .question_by_public(authority, public_id.as_str())?
+                    .ok_or(HubError::QuestionNotFound)?,
+            ),
+            _ => None,
+        };
+        if let Some(alias) = question_alias {
+            let session = self
+                .store
+                .session_by_public(authority, &alias.public_session)?
+                .ok_or(HubError::SessionNotFound)?;
+            let instance = self
+                .store
+                .instances(authority)?
+                .into_iter()
+                .find(|row| row.registration == alias.registration)
+                .ok_or(HubError::InstanceNotFound)?;
+            if !instance.checked {
+                return Err(HubError::NotChecked);
+            }
+            return Ok(ResolvedTarget {
+                instance,
+                session: Some(session),
+                attachment: None,
+            });
+        }
         if matches!(operation.target, OperationTarget::Auto) {
-            if operation.kind != OperationKind::CreateSession {
+            if !matches!(
+                operation.kind,
+                OperationKind::CreateSession | OperationKind::ListModels
+            ) {
                 return Err(HubError::InvalidRequest(
                     "only session creation may select an instance automatically".into(),
                 ));
@@ -1348,7 +1469,7 @@ impl Hub {
                 .filter(|row| {
                     row.checked
                         && row.availability == Availability::Online
-                        && row.capabilities.contains(&OperationKind::CreateSession)
+                        && row.capabilities.contains(&operation.kind)
                 })
                 .collect();
             eligible.sort_by(|left, right| left.public_id.cmp(&right.public_id));
@@ -1409,6 +1530,7 @@ impl Hub {
             OperationKind::ListInstances
                 | OperationKind::ListSessions
                 | OperationKind::CreateSession
+                | OperationKind::ListModels
         ) {
             return Ok(());
         }
@@ -2077,6 +2199,22 @@ impl Hub {
                     "instance_id": resolved.instance.public_id,
                 }),
             );
+        }
+        if matches!(&operation.kind, OperationKind::ListModels) {
+            let native = resolved
+                .session
+                .as_ref()
+                .map(|session| NativeSessionId(session.native_id.clone()))
+                .unwrap_or_else(|| NativeSessionId(String::new()));
+            let call = attached.connection.models(&native);
+            return match tokio::time::timeout(deadline, call).await {
+                Err(_) => NativeCallOutcome::Unknown("deadline exceeded".into()),
+                Ok(Ok(catalog)) => NativeCallOutcome::Value(
+                    ReceiptState::Confirmed,
+                    serde_json::to_value(catalog).unwrap_or(serde_json::Value::Null),
+                ),
+                Ok(Err(error)) => NativeCallOutcome::from_error(error),
+            };
         }
         let session = match &resolved.session {
             Some(session) => session,
