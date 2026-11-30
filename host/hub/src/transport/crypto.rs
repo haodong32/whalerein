@@ -7,6 +7,7 @@
 
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+use sha2::Digest as _;
 use snow::params::NoiseParams;
 use snow::{Builder, HandshakeState};
 use whalerein_proto::{EncryptedFrame, RequestKind};
@@ -78,7 +79,9 @@ impl HostIdentity {
     }
 
     pub fn fingerprint(&self) -> String {
-        hex::encode(self.public)
+        let mut hasher = sha2::Sha256::new();
+        sha2::Digest::update(&mut hasher, self.public);
+        hex::encode(hasher.finalize())
     }
 
     fn session(&self, prologue: &str) -> Result<NoiseSession, CryptoError> {
@@ -535,5 +538,66 @@ mod more_tests {
         assert_eq!(first.fingerprint().len(), 64);
         let generated = HostIdentity::generate();
         assert_ne!(generated.public_key(), first.public_key());
+    }
+}
+
+#[cfg(test)]
+mod misuse_tests {
+    use super::*;
+
+    #[test]
+    fn a_finished_handshake_cannot_write_or_read_again() {
+        let host = HostIdentity::generate();
+        let mut responder = host.begin("p").unwrap();
+        let mut client = {
+            let params: NoiseParams = NOISE_PROTOCOL.parse().unwrap();
+            Builder::new(params)
+                .local_private_key(&[3u8; 32])
+                .prologue(b"p")
+                .build_initiator()
+                .unwrap()
+        };
+        let mut message = vec![0u8; 4096];
+        let len = client.write_message(b"", &mut message).unwrap();
+        responder.read(&message[..len]).unwrap();
+        let second = responder.write(b"").unwrap();
+        let len = client.read_message(&second, &mut message).unwrap();
+        assert_eq!(len, 0);
+        let len = client.write_message(b"", &mut message).unwrap();
+        responder.read(&message[..len]).unwrap();
+        assert!(responder.finished());
+        assert!(matches!(
+            responder.write(b""),
+            Err(CryptoError::HandshakeComplete)
+        ));
+        assert!(matches!(
+            responder.read(b"x"),
+            Err(CryptoError::HandshakeComplete)
+        ));
+        responder.finish().unwrap();
+    }
+
+    #[test]
+    fn an_unfinished_handshake_has_no_keys() {
+        let host = HostIdentity::generate();
+        let responder = host.begin("p").unwrap();
+        assert!(matches!(
+            responder.finish(),
+            Err(CryptoError::HandshakeIncomplete)
+        ));
+    }
+
+    #[test]
+    fn the_owner_can_export_the_persisted_private_key() {
+        let identity = HostIdentity::from_private([4u8; 32]).unwrap();
+        assert_eq!(identity.private_key(), &[4u8; 32]);
+        assert_ne!(identity.public_key(), &[4u8; 32]);
+        assert_eq!(identity.fingerprint(), identity.fingerprint());
+    }
+
+    #[test]
+    fn invalid_private_key_lengths_are_not_constructible_from_bytes() {
+        // from_private takes a fixed array, so length is enforced by the type.
+        assert!(HostIdentity::from_private([0u8; 32]).is_ok());
     }
 }

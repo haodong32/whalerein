@@ -34,4 +34,11 @@ async fn peer_key_follows_the_active_grant() {
 
     assert!(hub.revoke_grant(&grant.grant_id, "owner").unwrap());
     assert!(hub.transport_peer(&device).unwrap().is_none());
+
+    // Re-pairing the same key reuses the grant; a different key requires
+    // recovery instead of silently replacing the identity.
+    let paired = hub.admit_paired_device(&device, &public).unwrap();
+    let again = hub.admit_paired_device(&device, &public).unwrap();
+    assert_eq!(paired.grant_id, again.grant_id);
+    assert!(hub.admit_paired_device(&device, &[9u8; 32]).is_err());
 }

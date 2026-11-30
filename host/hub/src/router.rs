@@ -868,6 +868,31 @@ impl Hub {
         self.grants.admit_cloud(&binding, device, key, rights)
     }
 
+    /// Admit a device proved by a pairing claim. Access has already consumed
+    /// the invitation; this Host owns the resulting grant.
+    pub fn admit_paired_device(
+        &self,
+        device: &DeviceId,
+        public_key: &[u8; 32],
+    ) -> HubResult<Grant> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.admit_paired(
+            &binding,
+            device,
+            PublicKeyRef::from_public_key(public_key),
+            Rights::FULL,
+        )?;
+        self.store.upsert_transport_peer(
+            binding.authority.as_str(),
+            device.as_str(),
+            public_key,
+            &grant.grant_id,
+            now_unix_ms(),
+        )?;
+        Ok(grant)
+    }
+
     /// Create a Standalone invitation for one explicit pairing.
     pub fn create_pairing_invitation(
         &self,

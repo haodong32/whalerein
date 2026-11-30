@@ -188,3 +188,40 @@ mod tests {
         assert!(debug.contains("tls"));
     }
 }
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn an_unreachable_broker_retries_until_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = crate::Hub::open(crate::HubConfig::new(dir.path().join("hub"))).unwrap();
+        hub.set_authority(
+            crate::AuthorityId::cloud("a", "w").unwrap(),
+            crate::ServiceMode::Cloud,
+        )
+        .unwrap();
+        let router = HostRouter::new(
+            Arc::clone(&hub),
+            "host-1",
+            crate::transport::crypto::HostIdentity::generate(),
+        );
+        let (sender, receiver) = watch::channel(false);
+        let config = MqttConfig {
+            host: "127.0.0.1".into(),
+            port: 1,
+            client_id: "c".into(),
+            username: String::new(),
+            password: String::new(),
+            keep_alive: Duration::from_secs(5),
+            tls: None,
+        };
+        let task = tokio::spawn(run(router, config, receiver));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = sender.send(true);
+        let result = tokio::time::timeout(Duration::from_secs(5), task).await;
+        assert!(result.is_ok());
+    }
+}

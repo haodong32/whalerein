@@ -183,6 +183,44 @@ impl Grants {
         grant_from_row(grant, rights)
     }
 
+    /// Admit one device that Access authorized through a pairing claim.
+    ///
+    /// The invitation is consumed by Access; the Host creates its own grant
+    /// for the exact Noise key proved by the pairing handshake.
+    pub fn admit_paired(
+        &self,
+        binding: &AuthorityBinding,
+        device: &DeviceId,
+        key: PublicKeyRef,
+        rights: Rights,
+    ) -> HubResult<Grant> {
+        let authority = binding.authority.as_str();
+        let public_key = key.as_hex();
+        if let Some(existing) = self
+            .store
+            .active_grant_for_device(authority, device.as_str())?
+        {
+            if existing.public_key != public_key {
+                return Err(HubError::RecoveryRequired);
+            }
+            let effective = existing.rights.intersect(rights);
+            self.store
+                .update_grant_rights(authority, &existing.grant_id, effective)?;
+            return grant_from_row(existing, effective);
+        }
+        let grant = GrantRow {
+            grant_id: random_hex(16),
+            device_id: device.as_str().to_string(),
+            mode: binding.mode,
+            public_key,
+            rights,
+            revoked_at: None,
+            created_at: now_unix_ms(),
+        };
+        self.store.insert_grant(authority, &grant)?;
+        grant_from_row(grant, rights)
+    }
+
     /// Issue a Standalone pairing invitation for the owner to hand to a device.
     pub fn create_invitation(
         &self,
