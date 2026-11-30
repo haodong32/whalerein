@@ -417,7 +417,7 @@ class Supervisor:
 listen: "127.0.0.1:{self.ports['access']}"
 internal_listen: "127.0.0.1:{self.ports['internal']}"
 public_url: "http://127.0.0.1:{self.ports['access']}"
-database_url: "${{WHALEREIN_DATABASE_URL}}"
+database_path: "{self.directory}/access.db"
 admin_token: "${{WHALEREIN_ADMIN_TOKEN}}"
 host_provisioning_token: "${{WHALEREIN_HOST_PROVISIONING_TOKEN}}"
 broker:
@@ -438,6 +438,9 @@ admission:
   max_background_loads: 64
 internal:
   callback_token: "${{WHALEREIN_INTERNAL_TOKEN}}"
+storage:
+  backend: access-http
+  enabled: false
 pairing:
   invitation_ttl: 30m
   claim_timeout: 15s
