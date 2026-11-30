@@ -68,7 +68,8 @@ processes keep running; Hub never stops or restarts them on exit.
   selected model state, typed history pages, pending approvals and the
   command family;
 - watch baselines, sealed history/reset events on the Host event topic,
-  version checks and unwatch;
+  version checks and unwatch; question readiness with a complete empty
+  inventory; revocation closes channels and watches;
 - pairing claims: Noise hello, fingerprint confirmation, device-key proof and
   the Host-owned grant at finish;
 - HostReady with the Ed25519 authorization key Access registers for
