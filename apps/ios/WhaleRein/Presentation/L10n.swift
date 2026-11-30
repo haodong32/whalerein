@@ -81,6 +81,9 @@ enum L10nKey: String, CaseIterable, Sendable {
     case conversationStopPending = "conversation.stopPending"
     case conversationStopConfirmed = "conversation.stopConfirmed"
     case conversationSend = "conversation.send"
+    case conversationMessageSending = "conversation.messageSending"
+    case conversationMessageFailed = "conversation.messageFailed"
+    case conversationMessageUncertain = "conversation.messageUncertain"
     case conversationSendUncertain = "conversation.sendUncertain"
     case conversationSendAccepted = "conversation.sendAccepted"
     case conversationSendRejected = "conversation.sendRejected"
@@ -197,8 +200,6 @@ enum L10nKey: String, CaseIterable, Sendable {
     case settingsForgetConfirm = "settings.forgetConfirm"
     case settingsRevoke = "settings.revoke"
     case settingsRevokeConfirm = "settings.revokeConfirm"
-    case settingsStaging = "settings.staging"
-    case settingsFixtureData = "settings.fixtureData"
     case settingsForgotten = "settings.forgotten"
     case settingsRevoked = "settings.revoked"
     case settingsStorage = "settings.storage"
@@ -679,8 +680,6 @@ enum L10n {
     static let settingsForgetConfirm = L10nKey.settingsForgetConfirm
     static let settingsRevoke = L10nKey.settingsRevoke
     static let settingsRevokeConfirm = L10nKey.settingsRevokeConfirm
-    static let settingsStaging = L10nKey.settingsStaging
-    static let settingsFixtureData = L10nKey.settingsFixtureData
     static let settingsForgotten = L10nKey.settingsForgotten
     static let settingsRevoked = L10nKey.settingsRevoked
     static let settingsStorage = L10nKey.settingsStorage

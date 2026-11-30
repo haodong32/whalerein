@@ -66,8 +66,9 @@ extension AppShellModel {
         }
         selectedHostId = hostId
         hostList.select(hostId)
-        sessionList.reset()
-        await sessionList.load(hostId: hostId)
+        if !sessionList.restoreSnapshot(hostId: hostId) {
+            await sessionList.load(hostId: hostId)
+        }
         updateCachedBanner()
     }
 

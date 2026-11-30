@@ -67,6 +67,7 @@ struct FixtureScenario: Equatable, Sendable {
     var streamOnOpen = false
     var lateEventLeak = false
     var sendUncertain = false
+    var sendRejected = false
     /// Echo the committed user message back from the Host with a Core message
     /// id, exercising optimistic-send deduplication.
     var sendEcho = false
@@ -137,6 +138,12 @@ struct LaunchOverrides: Equatable, Sendable {
     var keychainLocked = false
     /// Use the staging bundle identity and Keychain scope.
     var staging = false
+    /// Holds the bootstrap screen long enough to exercise developer access.
+    var bootstrapDelay: TimeInterval = 0
+    /// Show recovery when the configuration cannot be opened.
+    var configurationUnavailable = false
+    /// Exercise recovery when the fixture storage root cannot be prepared.
+    var fixtureStorageUnavailable = false
 }
 
 struct Scenario: Identifiable, Equatable, Sendable {

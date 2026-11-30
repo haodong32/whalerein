@@ -23,7 +23,8 @@ extension ConversationModel {
             state.messages.append(row.message)
         }
         ensureSubscription()
-        async let restoredDraft: Void = restoreConversationDraft()
+        let initialDraftEditID = draftEditID
+        async let restoredDraft: Void = restoreConversationDraft(initialEditID: initialDraftEditID)
         async let updatedCapabilities: Void = refreshConversationCapabilities(opening: true)
         do {
             try await service.startWatch(hostId: hostId, sessionId: sessionId)
@@ -45,11 +46,10 @@ extension ConversationModel {
         await recoverRetainedSendIfNeeded()
     }
 
-    private func restoreConversationDraft() async {
+    private func restoreConversationDraft(initialEditID: UUID) async {
         // A composer edit or an accepted send while the claim is in flight owns
         // the text now. The stored draft is older than that action and must not
         // resurrect text the user already sent or replaced.
-        let editAtStart = draftEditID
         do {
             let claim = try await drafts.claim(hostId: hostId, sessionId: sessionId) { [weak self] editID, persisted in
                 self?.applySubmittedDraftClear(editID: editID, persisted: persisted)
@@ -60,10 +60,15 @@ extension ConversationModel {
             }
             draftLease = claim.lease
             if draft.isEmpty,
-               draftEditID == editAtStart,
+               draftEditID == initialEditID,
                clearedDraftBeforeRestore != claim.editID {
                 draft = claim.text
                 draftEditID = claim.editID
+            } else {
+                // Edits made before the lease existed could not be saved by
+                // draftChanged(). Keep the latest edit, including a clear,
+                // and persist it instead of restoring the older snapshot.
+                await persistDraftNow()
             }
             clearedDraftBeforeRestore = nil
             draftLoadErrorKey = nil

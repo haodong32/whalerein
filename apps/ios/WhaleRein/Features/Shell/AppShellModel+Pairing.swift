@@ -26,7 +26,8 @@ extension AppShellModel {
                 Task { await self.refreshVisibleOperationResults() }
             },
             drafts: drafts,
-            outgoingStore: outgoingStore
+            outgoingStore: outgoingStore,
+            appLog: appLog
         )
         // Staged attachments belong to the active instance's data directory,
         // never to a process-wide root keyed only by Host and session.
@@ -120,10 +121,12 @@ extension AppShellModel {
     /// arrived during it. Safe to call from every restore/bootstrap exit.
     func finishLaunch() {
         isLaunched = true
-        guard let url = pendingInvitationLink else { return }
-        pendingInvitationLink = nil
+        guard pendingInvitationLink != nil else { return }
+        let generation = activationGeneration
         Task { [weak self] in
-            await self?.handleOpenURL(url)
+            guard let self, self.isCurrentActivation(generation), let url = self.pendingInvitationLink else { return }
+            self.pendingInvitationLink = nil
+            await self.handleOpenURL(url)
         }
     }
 

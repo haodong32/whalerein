@@ -18,15 +18,25 @@ final class AppLog: @unchecked Sendable {
         store: AppLogStore(directory: URL(fileURLWithPath: NSTemporaryDirectory())),
         appVersion: "0"
     )
+    private nonisolated(unsafe) static var _live: AppLog?
 
     static var shared: AppLog {
         sharedLock.locked { _shared }
     }
 
-    /// Replaces the process logger once, at bootstrap. Later calls in the same
-    /// process are ignored so a runtime rebuild cannot split the log.
+    /// Selects the logger for the current runtime group.
     static func install(_ log: AppLog) {
         sharedLock.locked { _shared = log }
+    }
+
+    /// Live windows and startup retries share one writer for the live log.
+    static func live(appVersion: String) -> AppLog {
+        sharedLock.locked {
+            if let live = _live { return live }
+            let log = AppLog(store: makeDefaultStore(appVersion: appVersion), appVersion: appVersion)
+            _live = log
+            return log
+        }
     }
 
     let store: AppLogStore
@@ -101,6 +111,8 @@ final class AppLog: @unchecked Sendable {
     }
 
     func flush() { store.flush() }
+
+    func close() { store.close() }
 
     func reset() { store.reset() }
 

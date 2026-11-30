@@ -3,6 +3,7 @@
 // mobile-bindings agent will add.
 
 import CryptoKit
+import Darwin
 import Foundation
 
 enum AppStorageLocations {
@@ -65,13 +66,80 @@ enum AppStorageLocations {
         return directory
     }
 
-    static func resetDataDirectory(fileManager: FileManager = .default) throws -> URL {
-        let directory = applicationSupportDirectory(fileManager: fileManager)
-        if fileManager.fileExists(atPath: directory.path) {
-            try fileManager.removeItem(at: directory)
+    #if DEBUG
+    /// A fixture activation owns a fresh root outside the live client directory.
+    static func makeFixtureDataDirectory(
+        fileManager: FileManager = .default,
+        baseDirectory: URL? = nil
+    ) throws -> URL {
+        let base = baseDirectory ?? fileManager.temporaryDirectory
+            .appendingPathComponent("WhaleReinFixtures", isDirectory: true)
+        try fileManager.createDirectory(at: base, withIntermediateDirectories: true)
+        let values = try base.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        guard values.isDirectory == true, values.isSymbolicLink != true else {
+            throw CocoaError(.fileWriteNoPermission)
         }
-        return try prepareDataDirectory(fileManager: fileManager)
+        let directory = base.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: false)
+        do {
+            try String(ProcessInfo.processInfo.processIdentifier)
+                .write(to: directory.appendingPathComponent(".owner"), atomically: true, encoding: .utf8)
+        } catch {
+            try? fileManager.removeItem(at: directory)
+            throw error
+        }
+        return directory
     }
+
+    static func removeFixtureDataDirectory(_ directory: URL, fileManager: FileManager = .default) throws {
+        let base = fileManager.temporaryDirectory
+            .appendingPathComponent("WhaleReinFixtures", isDirectory: true).standardizedFileURL
+        let target = directory.standardizedFileURL
+        let baseValues = try base.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        let targetValues = try target.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        guard baseValues.isDirectory == true, baseValues.isSymbolicLink != true,
+              target.deletingLastPathComponent() == base,
+              UUID(uuidString: target.lastPathComponent) != nil,
+              targetValues.isDirectory == true, targetValues.isSymbolicLink != true,
+              fixtureOwner(at: target) == ProcessInfo.processInfo.processIdentifier else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        try fileManager.removeItem(at: target)
+    }
+
+    /// Remove only old fixture roots. Never traverse a symbolic link.
+    static func cleanupStaleFixtureDirectories(
+        fileManager: FileManager = .default,
+        baseDirectory: URL? = nil,
+        olderThan: Date = Date().addingTimeInterval(-7 * 24 * 60 * 60)
+    ) {
+        let base = baseDirectory ?? fileManager.temporaryDirectory
+            .appendingPathComponent("WhaleReinFixtures", isDirectory: true)
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey]
+        guard let baseValues = try? base.resourceValues(forKeys: keys),
+              baseValues.isDirectory == true, baseValues.isSymbolicLink != true,
+              let children = try? fileManager.contentsOfDirectory(
+                at: base, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
+              ) else { return }
+        for child in children {
+            guard UUID(uuidString: child.lastPathComponent) != nil,
+                  let values = try? child.resourceValues(forKeys: keys),
+                  values.isDirectory == true, values.isSymbolicLink != true,
+                  let modified = values.contentModificationDate, modified < olderThan,
+                  let pid = fixtureOwner(at: child), pid > 0,
+                  kill(pid, 0) == -1, errno == ESRCH else { continue }
+            try? fileManager.removeItem(at: child)
+        }
+    }
+
+    private static func fixtureOwner(at directory: URL) -> Int32? {
+        let marker = directory.appendingPathComponent(".owner")
+        guard let values = try? marker.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true,
+              let text = try? String(contentsOf: marker, encoding: .utf8) else { return nil }
+        return Int32(text)
+    }
+    #endif
 
     static func draftsDirectory(in dataDirectory: URL, fileManager: FileManager = .default) throws -> URL {
         let directory = dataDirectory.appendingPathComponent(draftsDirectoryName, isDirectory: true)

@@ -35,6 +35,7 @@ struct LaunchOptions: Sendable {
     var streamOnOpen = false
     var lateEventLeak = false
     var sendUncertain = false
+    var sendRejected = false
     /// Echo the committed user message back from the Host with a Core message
     /// id, exercising optimistic-send deduplication.
     var sendEcho = false
@@ -113,6 +114,7 @@ struct LaunchOptions: Sendable {
         self.streamOnOpen = fixture.streamOnOpen
         self.lateEventLeak = fixture.lateEventLeak
         self.sendUncertain = fixture.sendUncertain
+        self.sendRejected = fixture.sendRejected
         self.sendEcho = fixture.sendEcho
         self.replyWithoutUserEcho = fixture.replyWithoutUserEcho
         self.shortHistoryWithRetry = fixture.shortHistoryWithRetry

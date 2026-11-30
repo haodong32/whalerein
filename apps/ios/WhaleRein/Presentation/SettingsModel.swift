@@ -27,6 +27,7 @@ final class SettingsModel {
 
     private let service: any SessionService
     private let preferences: PreferencesStore
+    private let appLog: AppLog
     var onDeviceReset: () -> Void
 
     init(
@@ -35,10 +36,12 @@ final class SettingsModel {
         dataDirectory: URL,
         isStaging: Bool,
         isFixtureBacked: Bool,
-        onDeviceReset: @escaping () -> Void
+        onDeviceReset: @escaping () -> Void,
+        appLog: AppLog = AppLog.shared
     ) {
         self.service = service
         self.preferences = preferences
+        self.appLog = appLog
         self.dataPath = dataDirectory.path
         self.isStaging = isStaging
         self.isFixtureBacked = isFixtureBacked
@@ -60,7 +63,7 @@ final class SettingsModel {
     /// until the user picks a share destination.
     func prepareLogExport() {
         state = SettingsReduce.reduce(state, .logExportStarted)
-        if let url = try? AppLog.shared.exportSnapshot() {
+        if let url = try? appLog.exportSnapshot() {
             state = SettingsReduce.reduce(state, .logExportReady(url))
         } else {
             state = SettingsReduce.reduce(state, .logExportFailed)

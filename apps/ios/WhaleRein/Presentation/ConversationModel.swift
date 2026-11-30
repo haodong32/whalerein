@@ -12,11 +12,6 @@
 import Foundation
 import Observation
 
-struct ConversationScrollRequest: Equatable, Sendable {
-    let id: Int
-    let animated: Bool
-}
-
 @MainActor
 @Observable
 final class ConversationModel {
@@ -38,6 +33,7 @@ final class ConversationModel {
     let hostId: String
     let sessionId: String
     let sessionTitle: String
+    let appLog: AppLog
 
     var messages: [ConversationMessage] { state.messages }
     var approvals: [Approval] { state.approvals }
@@ -253,11 +249,14 @@ final class ConversationModel {
     }
 
     struct OptimisticMessage {
+        enum DisplayStatus: Equatable { case sending, failed, uncertain, sent }
         var commandId: String?
         var committedMessageId: String?
         var deliveryId: String?
         var preservesPosition = false
         var queuedBehindRun = false
+        var displayStatus: DisplayStatus = .sending
+        var draftEditID: UUID?
 
         func matches(_ message: ConversationMessage) -> Bool {
             if let deliveryId, !deliveryId.isEmpty, let committedDelivery = message.deliveryId {
@@ -326,11 +325,13 @@ final class ConversationModel {
         onReconnected: (() -> Void)? = nil,
         now: @escaping () -> Date = Date.init,
         drafts: DraftService? = nil,
-        outgoingStore: ConversationOutgoingStore? = nil
+        outgoingStore: ConversationOutgoingStore? = nil,
+        appLog: AppLog = AppLog.shared
     ) {
         self.hostId = hostId
         self.sessionId = sessionId
         self.sessionTitle = sessionTitle
+        self.appLog = appLog
         self.service = service
         self.historyService = service as? any ConversationHistoryService
         self.connectivity = connectivity

@@ -1,6 +1,31 @@
 import XCTest
 
 final class ConversationViewportUITests: WhaleReinUITestCase {
+    func testTranscriptScrollsBehindComposerAndLatestRemainsReachable() {
+        launchAndOpenConversation(scenario: "conversation.baseline")
+        let scroll = waitFor("conversation.scroll")
+        let composer = waitFor("composer.model")
+        let field = waitFor("composer.field")
+        if #available(iOS 26.0, *) {
+            XCTAssertGreaterThan(scroll.frame.maxY, composer.frame.minY)
+        }
+        let approval = waitFor("approval.allowOnce")
+        XCTAssertTrue(approval.isHittable)
+        XCTAssertLessThanOrEqual(approval.frame.maxY, composer.frame.minY + 1)
+        scroll.swipeDown()
+        capture("conversation-scroll-edge")
+        tap(field)
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 10))
+        field.typeText("First line\nSecond line\nThird line\nFourth line")
+        let jump = element("conversation.jumpToLatest")
+        if jump.waitForExistence(timeout: 3) { tap(jump) }
+        for _ in 0..<6 {
+            if approval.isHittable, approval.frame.maxY <= composer.frame.minY + 1 { break }
+            scroll.swipeUp()
+        }
+        XCTAssertTrue(approval.isHittable)
+        XCTAssertLessThanOrEqual(approval.frame.maxY, composer.frame.minY + 1)
+    }
     private let scenario = "conversation.delayed-viewport"
 
     func testSendAcrossFirstPageBoundaryKeepsReadingPosition() throws {

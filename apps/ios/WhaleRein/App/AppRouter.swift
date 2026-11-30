@@ -25,9 +25,9 @@ final class AppRouter {
     /// Root the app is currently showing.
     private(set) var root: AppRoute = .conversation
     #if DEBUG
-    /// Debug-only entry into the scenario gallery. Release builds have no
-    /// gallery symbol, so the property does not exist there.
-    var showsStateGallery = false
+    /// Debug-only developer tools presentation.
+    var showsDeveloperTools = false
+    var bootstrapToolsPresented = false
     #endif
 
     func present(_ route: AppRoute) {

@@ -23,6 +23,10 @@ enum AppCloudEnvironment: String, CaseIterable, Sendable {
 enum FixtureInstance: String, Sendable, CaseIterable {
     case standalone
     case cloudProduction = "cloud-production"
+    #if DEBUG
+    case cloudStaging = "cloud-staging"
+    case cloudLocal = "cloud-local"
+    #endif
 
     var instanceId: String { rawValue }
 }
@@ -381,7 +385,9 @@ final class AppConfigurationStore {
         showsStaging: Bool = AppConfigurationStore.defaultShowsStaging,
         showsLocal: Bool = AppConfigurationStore.defaultShowsLocal
     ) -> [AppServiceOption] {
-        let visible = instances.filter { showsLocal || $0.environment != .local }
+        let canShowStaging = defaultShowsStaging && showsStaging
+        let canShowLocal = defaultShowsLocal && showsLocal
+        let visible = instances.filter { canShowLocal || $0.environment != .local }
         var options: [AppServiceOption] = []
         if let production = visible.first(where: {
             $0.service == .cloud && $0.environment == .production
@@ -398,7 +404,7 @@ final class AppConfigurationStore {
                 )
             )
         }
-        if showsStaging {
+        if canShowStaging {
             if let staging = visible.first(where: {
                 $0.service == .cloud && $0.environment == .staging
             }) {
@@ -423,7 +429,7 @@ final class AppConfigurationStore {
                 )
             }
         }
-        if showsLocal {
+        if canShowLocal {
             if let local = visible.first(where: {
                 $0.service == .cloud && $0.environment == .local
             }) {
@@ -549,12 +555,27 @@ extension AppConfiguration {
         documentURL: URL,
         activeInstanceID: String = FixtureInstance.cloudProduction.instanceId
     ) -> AppConfiguration {
-        AppConfiguration(
+        var instances = fixtureInstances(in: documentURL)
+        #if DEBUG
+        if activeInstanceID == FixtureInstance.cloudStaging.instanceId
+            || activeInstanceID == FixtureInstance.cloudLocal.instanceId {
+            let client = documentURL.deletingLastPathComponent()
+            let directory = client.appendingPathComponent("instances/\(activeInstanceID)", isDirectory: true)
+            instances.append(AppInstance(
+                id: activeInstanceID, service: .cloud,
+                environment: activeInstanceID == FixtureInstance.cloudStaging.instanceId ? .staging : .local,
+                dataDirectory: directory.appendingPathComponent("data", isDirectory: true),
+                configPath: directory.appendingPathComponent("instance.toml"),
+                hasStandaloneCA: false, standaloneCAPath: nil
+            ))
+        }
+        #endif
+        return AppConfiguration(
             documentURL: documentURL,
             version: 1,
             activeInstanceID: activeInstanceID,
             reasoningVisible: false,
-            instances: fixtureInstances(in: documentURL)
+            instances: instances
         )
     }
 

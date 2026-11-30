@@ -91,6 +91,7 @@ final class AppShellModel {
 
     let serviceFactory: (@MainActor (AppInstance) async throws -> any SessionService)?
     let preferencesFactory: (@MainActor (AppInstance) -> PreferencesStore)?
+    let appLog: AppLog
     var didBootstrap = false
     var isBootstrapping = false
     /// Serializes the asynchronous work of accepted scene transitions. Each
@@ -106,7 +107,8 @@ final class AppShellModel {
         configuration: AppConfigurationStore? = nil,
         activeInstance: AppInstance? = nil,
         serviceFactory: (@MainActor (AppInstance) async throws -> any SessionService)? = nil,
-        preferencesFactory: (@MainActor (AppInstance) -> PreferencesStore)? = nil
+        preferencesFactory: (@MainActor (AppInstance) -> PreferencesStore)? = nil,
+        appLog: AppLog = AppLog.shared
     ) {
         self.service = service
         self.drafts = DraftService(service: service)
@@ -117,13 +119,15 @@ final class AppShellModel {
         self.activeInstance = activeInstance
         self.serviceFactory = serviceFactory
         self.preferencesFactory = preferencesFactory
+        self.appLog = appLog
 
         let models = Self.makeModels(
             service: service,
             preferences: preferences,
             dataDirectory: dataDirectory,
             options: options,
-            isStaging: options.staging || activeInstance?.environment == .staging
+            isStaging: options.staging || activeInstance?.environment == .staging,
+            appLog: appLog
         )
         self.pairing = models.pairing
         self.hostList = models.hostList
@@ -159,7 +163,8 @@ final class AppShellModel {
         preferences: PreferencesStore,
         dataDirectory: URL,
         options: LaunchOptions,
-        isStaging: Bool
+        isStaging: Bool,
+        appLog: AppLog
     ) -> (
         pairing: PairingModel,
         hostList: HostListModel,
@@ -180,10 +185,19 @@ final class AppShellModel {
                 preferences: preferences,
                 dataDirectory: dataDirectory,
                 isStaging: isStaging,
-                isFixtureBacked: service is FixtureSessionService,
-                onDeviceReset: {}
+                isFixtureBacked: Self.isFixtureService(service),
+                onDeviceReset: {},
+                appLog: appLog
             )
         )
+    }
+
+    static func isFixtureService(_ service: any SessionService) -> Bool {
+        #if DEBUG
+        return service is FixtureSessionService
+        #else
+        return false
+        #endif
     }
 
     /// Builds the management adapter from the active service. A service that

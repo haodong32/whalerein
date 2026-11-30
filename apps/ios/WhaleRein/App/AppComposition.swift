@@ -16,6 +16,7 @@ enum AppComposition {
         return try AppConfigurationStore(documentPath: document.path)
     }
 
+    #if DEBUG
     static func makeFixtureConfigurationStore(
         dataDirectory: URL,
         activeInstance: FixtureInstance = .standalone
@@ -28,6 +29,7 @@ enum AppComposition {
             )
         )
     }
+    #endif
 
     static func keychainService(
         for instance: AppInstance,
@@ -108,6 +110,7 @@ enum AppComposition {
         }
     }
 
+    #if DEBUG
     static func makeFixtureService(
         for instance: AppInstance,
         options: LaunchOptions,
@@ -122,4 +125,5 @@ enum AppComposition {
             serviceKind: instance.service
         )
     }
+    #endif
 }

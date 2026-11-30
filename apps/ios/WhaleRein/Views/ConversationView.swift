@@ -8,20 +8,14 @@ struct ConversationView: View {
     @Bindable var model: ConversationModel
     /// Presentation inputs the shell owns; the screen does not read it.
     let reasoningVisible: Bool
+    var management: SessionManagementModel? = nil
     let isCached: Bool
     /// True while this model is still the shell's current conversation.
     let isCurrent: () -> Bool
     @FocusState private var composerFocused: Bool
 
     var body: some View {
-        VStack(spacing: 0) {
-            content
-            ComposerView(
-                model: model,
-                isCached: isCached,
-                focused: $composerFocused
-            )
-        }
+        conversationWithComposer
         .background(Color(.systemBackground))
         .navigationTitle(model.sessionTitle)
         .inlineNavigationTitle()
@@ -37,11 +31,6 @@ struct ConversationView: View {
                 }
             }
         }
-        .toolbarBackground(.hidden, for: .navigationBar)
-        .modifier(TopScrollEdgeEffect())
-        .overlay(alignment: .top) {
-            TopTitlebarWash()
-        }
         .task {
             await model.start()
         }
@@ -51,6 +40,30 @@ struct ConversationView: View {
                 model.close()
             }
         }
+    }
+
+    @ViewBuilder
+    private var conversationWithComposer: some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            content
+                .safeAreaBar(edge: .bottom, spacing: 0) { composer }
+                .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
+        } else {
+            content.safeAreaInset(edge: .bottom, spacing: 0) { composer }
+        }
+        #else
+        content.safeAreaInset(edge: .bottom, spacing: 0) { composer }
+        #endif
+    }
+
+    private var composer: some View {
+        ComposerView(
+            model: model,
+            isCached: isCached,
+            management: management,
+            focused: $composerFocused
+        )
     }
 
     @ViewBuilder

@@ -56,6 +56,9 @@ targets:
         ENABLE_PREVIEWS: YES
         SWIFT_EMIT_LOC_STRINGS: NO
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+      configs:
+        Release:
+          EXCLUDED_SOURCE_FILE_NAMES: "Developer.xcstrings Fixture*.swift ScenarioBuilder.swift"
     dependencies:
       - target: WhaleReinMobile
         embed: false

@@ -99,7 +99,8 @@ struct ConversationCommandTests {
         #expect(model.pendingSubmission == nil)
         #expect(model.draft == "keep me")
         #expect(model.canSend)
-        #expect(model.messages.isEmpty, "A rejected send must not add an optimistic row")
+        let failed = try #require(model.messages.first)
+        #expect(model.optimisticMessages[failed.messageId]?.displayStatus == .failed)
         let persisted = try await service.loadDraft(hostId: "studio-mac", sessionId: "s-001")
         #expect(persisted == "keep me")
 
@@ -116,6 +117,7 @@ struct ConversationCommandTests {
         await model.send()
         #expect(service.sendCalls.count == 2)
         #expect(service.sendCalls[1].2 == "keep me")
+        #expect(model.messages.count == 1, "Retrying the unchanged draft must not duplicate its failed bubble")
         #expect(model.lastSendStatus == .accepted)
         #expect(model.pendingSubmission == nil)
     }

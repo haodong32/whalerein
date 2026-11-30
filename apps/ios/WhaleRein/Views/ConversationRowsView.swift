@@ -18,7 +18,7 @@ struct ConversationRowsView: View {
         .onAppear {
             guard !markedFirstRender else { return }
             markedFirstRender = true
-            AppSignposts.markFirstConversation()
+            AppSignposts.markFirstConversation(appLog: model.appLog)
         }
     }
 

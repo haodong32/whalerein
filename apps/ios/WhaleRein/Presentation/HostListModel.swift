@@ -19,7 +19,7 @@ final class HostListModel {
     /// One business state for the switcher lists; this model owns the Host part.
     private(set) var state = SessionsState()
 
-    var hosts: [HostSummary] { state.hostList }
+    var hosts: [HostSummary] { state.hosts.value ?? lastHosts ?? [] }
     var selectedHostId: String? { state.selectedHostId }
     var loadState: LoadState { Self.legacy(state.hosts) }
     var errorKey: L10nKey? { state.hosts.error.map { L10nKey.errorKey(for: $0) } }
@@ -39,6 +39,8 @@ final class HostListModel {
     private var isLoadInFlight = false
     private var reloadRequested = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var lastHosts: [HostSummary]?
+    private var cacheGeneration: UInt64 = 0
 
     init(service: any SessionService, preferences: PreferencesStore) {
         self.service = service
@@ -71,7 +73,7 @@ final class HostListModel {
 
     func select(_ hostId: String) {
         guard hosts.contains(where: { $0.hostId == hostId }) else { return }
-        state = SessionsReduce.reduce(state, .hostSelected(hostId))
+        state.selectedHostId = hostId
         preferences.update { $0.lastHostId = hostId }
     }
 
@@ -81,15 +83,21 @@ final class HostListModel {
 
     func reset() {
         state = SessionsReduce.reduce(state, .reset)
+        lastHosts = nil
+        cacheGeneration &+= 1
         reloadRequested = false
     }
 
     private func fetch() async {
+        let generation = cacheGeneration
         state = SessionsReduce.reduce(state, .hostsLoadStarted)
         do {
             let loaded = try await service.hosts()
+            guard generation == cacheGeneration else { return }
+            lastHosts = loaded
             state = SessionsReduce.reduce(state, .hostsLoaded(loaded))
         } catch {
+            guard generation == cacheGeneration else { return }
             let code = (error as? SessionServiceError)?.code ?? .internalError
             state = SessionsReduce.reduce(state, .hostsFailed(code))
         }

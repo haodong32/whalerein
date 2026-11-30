@@ -2,35 +2,28 @@
 
 import SwiftUI
 
-struct SessionSwitcherHostSection: View {
+struct SessionSwitcherCreateButton: View {
     let models: SessionSwitcherModels
-    let actions: SessionSwitcherActions
     @Binding var managementSheet: SessionManagementSheet?
-
 
     @ViewBuilder
     var body: some View {
-        createSection
-        hostPickerSection
-    }
-
-    @ViewBuilder
-    private var createSection: some View {
-        if let host = currentHost,
-           models.management.canCreate(hostId: host.hostId) {
-            Section {
-                Button {
-                    managementSheet = .create(hostId: host.hostId)
-                } label: {
-                    Label(
-                        L10nKey.sessionsCreateTitle.string,
-                        systemImage: "plus.circle"
-                    )
-                }
-                .accessibilityIdentifier("sessions.create")
+        if let host = models.currentHost, models.management.canCreate(hostId: host.hostId) {
+            Button {
+                managementSheet = .create(hostId: host.hostId)
+            } label: {
+                Image(systemName: "plus")
             }
+            .accessibilityLabel(L10nKey.sessionsCreateTitle.key)
+            .accessibilityIdentifier("sessions.create")
         }
     }
+}
+
+struct SessionSwitcherHostSection: View {
+    let models: SessionSwitcherModels
+    let actions: SessionSwitcherActions
+    var body: some View { hostPickerSection }
 
     // MARK: - Host picker
 
@@ -64,19 +57,17 @@ struct SessionSwitcherHostSection: View {
                 }
             } else {
                 hostPicker
-            }
-        } footer: {
-            Button {
-                // Replace the switcher sheet with the pairing sheet.
-                actions.close()
-                Task {
-                    try? await Task.sleep(for: .milliseconds(350))
-                    actions.addHost()
+                if case .failed = models.hosts.loadState {
+                    HStack {
+                        Text(L10n.hostsLoadError.key)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button(L10n.commonRetry.key) { Task { await actions.refresh() } }
+                            .accessibilityIdentifier("hosts.retry")
+                    }
                 }
-            } label: {
-                Label(L10n.hostsAdd.key, systemImage: "plus.circle")
             }
-            .accessibilityIdentifier("switcher.addHost")
         }
     }
 

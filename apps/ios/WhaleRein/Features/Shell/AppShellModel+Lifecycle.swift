@@ -10,9 +10,9 @@ extension AppShellModel {
     /// preferences lost the paired flag but Core still has authorized Hosts, the
     /// app adopts the Core pairing instead of stranding the user on onboarding.
     func launchRestore() async {
-        defer { finishLaunch() }
-        guard !isRevoked else { return }
         let generation = activationGeneration
+        defer { if isCurrentActivation(generation) { finishLaunch() } }
+        guard !isRevoked else { return }
         if let cloudSignIn {
             // Restore the locally verified Cloud session before deciding
             // whether this instance has a computer to open. A paired instance
@@ -53,11 +53,11 @@ extension AppShellModel {
     /// a restore is in flight or after a conversation has been opened.
     func bootstrapConversation() async {
         guard isPaired, conversation == nil, !didBootstrap, !isBootstrapping else { return }
-        defer { finishLaunch() }
         let generation = activationGeneration
+        defer { if isCurrentActivation(generation) { finishLaunch() } }
         isBootstrapping = true
         rootState = .restoring
-        defer { isBootstrapping = false }
+        defer { if isCurrentActivation(generation) { isBootstrapping = false } }
 
         await hostList.load()
         guard isCurrentActivation(generation), isPaired else { return }
