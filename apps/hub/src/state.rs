@@ -25,6 +25,7 @@ pub struct AppState {
     pub(crate) discovery: Mutex<Vec<Discovered>>,
     pub(crate) pairing: Mutex<Option<PendingPairing>>,
     transport_shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    identity: Mutex<Option<Arc<HostIdentity>>>,
 }
 
 impl AppState {
@@ -35,6 +36,7 @@ impl AppState {
             discovery: Mutex::new(Vec::new()),
             pairing: Mutex::new(None),
             transport_shutdown: Mutex::new(None),
+            identity: Mutex::new(None),
         }
     }
 
@@ -50,6 +52,13 @@ impl AppState {
                     .clone()
                     .unwrap_or_else(|| "the Hub service is not available".to_string())
             })
+    }
+
+    pub fn identity(&self) -> Option<Arc<HostIdentity>> {
+        self.identity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn set_hub(&self, hub: Arc<Hub>) {
@@ -136,8 +145,19 @@ pub fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Erro
         hub.set_authority(authority, ServiceMode::Standalone)?;
     }
 
+    let identity = match load_host_identity(&data_dir) {
+        Ok(identity) => Arc::new(identity),
+        Err(error) => {
+            state.set_startup_error(error);
+            return Ok(());
+        }
+    };
+    *state
+        .identity
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&identity));
     register_builtin_adapters(&hub, app);
-    start_transport(&hub, &state, &data_dir);
+    start_transport(&hub, &state, identity);
     state.set_hub(hub);
     Ok(())
 }
@@ -215,7 +235,7 @@ fn dsh_bundle_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
 ///
 /// The tray never prompts for these values: Cloud enrollment or Standalone
 /// setup writes them first. Until then the Host serves local windows only.
-fn start_transport(hub: &Arc<Hub>, state: &AppState, data_dir: &std::path::Path) {
+fn start_transport(hub: &Arc<Hub>, state: &AppState, identity: Arc<HostIdentity>) {
     let Ok(host_id) = std::env::var("WHALEREIN_HUB_HOST_ID") else {
         return;
     };
@@ -230,14 +250,7 @@ fn start_transport(hub: &Arc<Hub>, state: &AppState, data_dir: &std::path::Path)
         state.set_startup_error("WHALEREIN_HUB_MQTT port is invalid");
         return;
     };
-    let identity = match load_host_identity(data_dir) {
-        Ok(identity) => identity,
-        Err(error) => {
-            state.set_startup_error(error);
-            return;
-        }
-    };
-    let router = HostRouter::new(Arc::clone(hub), &host_id, identity);
+    let router = HostRouter::new(Arc::clone(hub), &host_id, (*identity).clone());
     let config = MqttConfig {
         host: host.to_string(),
         port,

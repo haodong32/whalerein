@@ -73,7 +73,9 @@ processes keep running; Hub never stops or restarts them on exit.
 The tray starts the transport only when `WHALEREIN_HUB_HOST_ID` and
 `WHALEREIN_HUB_MQTT=host:port` are provisioned, with optional
 `WHALEREIN_HUB_MQTT_USER` and `WHALEREIN_HUB_MQTT_PASSWORD`; set
-`WHALEREIN_HUB_MQTT_CA` to a PEM bundle to enable TLS.
+`WHALEREIN_HUB_MQTT_CA` to a PEM bundle to enable TLS. Setting
+`WHALEREIN_HUB_ACCESS` makes the tray request a signed Access invitation
+instead of minting a local Standalone one.
 
 ## Current limits
 

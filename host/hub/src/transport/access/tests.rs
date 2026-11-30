@@ -1,0 +1,125 @@
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+use super::*;
+
+async fn serve_once(status: u16, body: &'static str) -> (String, tokio::task::JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut read = 0;
+        loop {
+            let count = stream.read(&mut buffer[read..]).await.unwrap();
+            read += count;
+            let text = String::from_utf8_lossy(&buffer[..read]).to_string();
+            if let Some(header_end) = text.find("\r\n\r\n") {
+                let length = text[..header_end]
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if read >= header_end + 4 + length {
+                    break;
+                }
+            }
+        }
+        let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+        let response = format!(
+            "HTTP/1.1 {status} OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+        request
+    });
+    let url = format!("http://{address}");
+    (url, tokio::spawn(async move { handle.await.unwrap() }))
+}
+
+fn invitation_body(token: &str) -> String {
+    format!(
+        r#"{{"token":"{token}","hostId":"host-1","expiresAtUnixMs":99,"pairingUri":"whalerein://pair?token={token}"}}"#
+    )
+}
+
+#[tokio::test]
+async fn invitation_requests_are_signed_by_the_host_key() {
+    let body = Box::leak(invitation_body("tok").into_boxed_str());
+    let (url, captured) = serve_once(200, body).await;
+    let identity = HostIdentity::generate();
+    let invitation = AccessClient::new(url)
+        .create_pairing_invitation("host-1", &identity)
+        .await
+        .unwrap();
+    assert_eq!(invitation.token, "tok");
+    assert_eq!(invitation.host_id, "host-1");
+    assert_eq!(invitation.expires_at_unix_ms, 99);
+    assert_eq!(invitation.pairing_uri, "whalerein://pair?token=tok");
+    let debug = format!("{invitation:?}");
+    assert!(!debug.contains("tok"));
+
+    let request = captured.await.unwrap();
+    assert!(request.starts_with("POST /v1/pairing/invitations"));
+    let json_start = request.find("\r\n\r\n").unwrap() + 4;
+    let value: serde_json::Value = serde_json::from_str(&request[json_start..]).unwrap();
+    assert_eq!(value["hostId"], "host-1");
+    let signed_at = value["signedAtUnixMs"].as_i64().unwrap();
+    let message = format!("whalerein/v1/host-auth|invitation|host-1||{signed_at}");
+    let signature = STANDARD
+        .decode(value["signature"].as_str().unwrap())
+        .unwrap();
+    let key =
+        ed25519_dalek::VerifyingKey::from_bytes(&identity.authorization_public_key()).unwrap();
+    use ed25519_dalek::Verifier as _;
+    key.verify(
+        message.as_bytes(),
+        &ed25519_dalek::Signature::from_slice(&signature).unwrap(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn rejected_and_malformed_invitation_responses_are_typed() {
+    let (url, captured) = serve_once(403, "{}").await;
+    let error = AccessClient::new(url)
+        .create_pairing_invitation("host-1", &HostIdentity::generate())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AccessError::Rejected { status: 403 }));
+    let _ = captured.await;
+
+    let (url, captured) = serve_once(200, r#"{"token":""}"#).await;
+    let error = AccessClient::new(url)
+        .create_pairing_invitation("host-1", &HostIdentity::generate())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AccessError::InvalidBody));
+    let _ = captured.await;
+
+    let (url, captured) = serve_once(200, r#"{"token":"t"}"#).await;
+    let error = AccessClient::new(url)
+        .create_pairing_invitation("host-1", &HostIdentity::generate())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AccessError::InvalidBody));
+    let _ = captured.await;
+}
+
+#[tokio::test]
+async fn an_unreachable_access_is_a_transport_error() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let error = AccessClient::new(format!("http://{address}"))
+        .create_pairing_invitation("host-1", &HostIdentity::generate())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AccessError::Transport(_)));
+}

@@ -204,7 +204,23 @@ pub async fn attach_source(state: State<'_, AppState>, registration: String) -> 
 }
 
 #[tauri::command]
-pub fn begin_standalone_pairing(state: State<'_, AppState>) -> Result<PairingView, String> {
+pub async fn begin_standalone_pairing(state: State<'_, AppState>) -> Result<PairingView, String> {
+    if let Ok(access_url) = std::env::var("WHALEREIN_HUB_ACCESS") {
+        let host_id = std::env::var("WHALEREIN_HUB_HOST_ID")
+            .map_err(|_| "WHALEREIN_HUB_HOST_ID is required for Access pairing".to_string())?;
+        let identity = state
+            .identity()
+            .ok_or_else(|| "the Host identity is unavailable".to_string())?;
+        let invitation = whalerein_hub::transport::access::AccessClient::new(access_url)
+            .create_pairing_invitation(&host_id, &identity)
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok(PairingView {
+            invitation: invitation.pairing_uri,
+            fingerprint: identity.fingerprint(),
+            expires_at_unix_ms: Some(invitation.expires_at_unix_ms),
+        });
+    }
     let hub = state.hub()?;
     let status = hub.service_status();
     if status.mode != Some(whalerein_hub::ServiceMode::Standalone) {
