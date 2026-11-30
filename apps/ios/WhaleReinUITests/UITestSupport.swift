@@ -51,7 +51,10 @@ class WhaleReinUITestCase: XCTestCase {
     @discardableResult
     func scrollTo(_ identifier: String, maxSwipes: Int = 8) -> XCUIElement {
         let target = element(identifier)
-        for _ in 0..<maxSwipes where !target.exists {
+        // A realised row can still sit below the fold, where its frame has no
+        // valid activation point. Swipe until it is genuinely reachable.
+        for _ in 0..<maxSwipes {
+            if target.exists, target.isHittable { break }
             app.swipeUp()
         }
         return target
