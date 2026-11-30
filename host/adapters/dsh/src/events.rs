@@ -102,32 +102,43 @@ pub fn message_from_event(event: &WireSessionEvent) -> Option<HistoryMessage> {
             if !content.is_empty() {
                 result.push(whalerein_hub::ToolResultPart::Text { text: content });
             }
+            let mut blocks = vec![whalerein_hub::HistoryBlock::ToolActivity(
+                whalerein_hub::ToolActivity {
+                    call_id: call_id.to_string(),
+                    name: "Tool".into(),
+                    summary: Some(
+                        if failed {
+                            "Tool failed"
+                        } else {
+                            "Tool completed"
+                        }
+                        .into(),
+                    ),
+                    progress: None,
+                    stages: vec![whalerein_hub::ToolStage::Settlement],
+                    result,
+                    outcome: if failed {
+                        whalerein_hub::ToolOutcome::Failed
+                    } else {
+                        whalerein_hub::ToolOutcome::Succeeded
+                    },
+                    failure_code: failed.then(|| "tool_error".into()),
+                },
+            )];
+            if let Some(parts) = data_message
+                .and_then(|message| message.get("content"))
+                .and_then(Value::as_array)
+            {
+                for part in parts {
+                    if let Some(block) = attachment_block(part) {
+                        blocks.push(block);
+                    }
+                }
+            }
             Some(HistoryMessage {
                 message_id: format!("tool-{}", event.seq),
                 role: "tool".into(),
-                blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
-                    whalerein_hub::ToolActivity {
-                        call_id: call_id.to_string(),
-                        name: "Tool".into(),
-                        summary: Some(
-                            if failed {
-                                "Tool failed"
-                            } else {
-                                "Tool completed"
-                            }
-                            .into(),
-                        ),
-                        progress: None,
-                        stages: vec![whalerein_hub::ToolStage::Settlement],
-                        result,
-                        outcome: if failed {
-                            whalerein_hub::ToolOutcome::Failed
-                        } else {
-                            whalerein_hub::ToolOutcome::Succeeded
-                        },
-                        failure_code: failed.then(|| "tool_error".into()),
-                    },
-                )],
+                blocks,
                 text: String::new(),
             })
         }
@@ -197,6 +208,34 @@ pub fn message_from_event(event: &WireSessionEvent) -> Option<HistoryMessage> {
     }
 }
 
+fn attachment_block(block: &Value) -> Option<whalerein_hub::HistoryBlock> {
+    let attachment = block.get("attachment")?;
+    let attachment_id = attachment.get("attachmentId").and_then(Value::as_str)?;
+    if attachment_id.is_empty() {
+        return None;
+    }
+    Some(whalerein_hub::HistoryBlock::Attachment(
+        whalerein_hub::AttachmentContent {
+            media_type: attachment
+                .get("mediaType")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            name: attachment
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            size: attachment
+                .get("bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or_default(),
+            available: true,
+            reference: attachment.to_string(),
+        },
+    ))
+}
+
 fn content_blocks(content: &Value) -> Vec<whalerein_hub::HistoryBlock> {
     use whalerein_hub::{HistoryBlock, ToolActivity, ToolOutcome, ToolStage};
     let Some(blocks) = content.as_array() else {
@@ -220,35 +259,9 @@ fn content_blocks(content: &Value) -> Vec<whalerein_hub::HistoryBlock> {
                 }
             }
             Some("image") | Some("file") => {
-                let Some(attachment) = block.get("attachment") else {
-                    continue;
-                };
-                let attachment_id = attachment
-                    .get("attachmentId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if attachment_id.is_empty() {
-                    continue;
+                if let Some(block) = attachment_block(block) {
+                    out.push(block);
                 }
-                let media_type = attachment
-                    .get("mediaType")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let name = attachment
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let size = attachment
-                    .get("bytes")
-                    .and_then(Value::as_u64)
-                    .unwrap_or_default();
-                out.push(HistoryBlock::Attachment(whalerein_hub::AttachmentContent {
-                    media_type: media_type.to_string(),
-                    name: name.to_string(),
-                    size,
-                    available: true,
-                    reference: attachment.to_string(),
-                }));
             }
             Some("tool-call") => {
                 let Some(call_id) = block.get("id").and_then(Value::as_str) else {
@@ -594,7 +607,13 @@ mod tests {
                 "message": {
                     "id": "m",
                     "source": {"callId": "call-1"},
-                    "content": [{"type": "text", "text": "done"}]
+                    "content": [
+                        {"type": "text", "text": "done"},
+                        {"type": "image", "attachment": {
+                            "attachmentId": "sha256:abc", "mediaType": "image/webp",
+                            "bytes": 44, "width": 1, "height": 1, "name": "p.png"
+                        }}
+                    ]
                 }
             }),
         };
@@ -605,6 +624,11 @@ mod tests {
             whalerein_hub::HistoryBlock::ToolActivity(activity)
                 if activity.call_id == "call-1"
                     && activity.outcome == whalerein_hub::ToolOutcome::Succeeded
+        ));
+        assert!(matches!(
+            &message.blocks[1],
+            whalerein_hub::HistoryBlock::Attachment(attachment)
+                if attachment.name == "p.png" && attachment.size == 44
         ));
         let notice = WireSessionEvent {
             kind: "llm/retry".into(),
