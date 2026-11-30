@@ -155,11 +155,8 @@ pub fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Erro
     };
     if hub.authority().is_none() {
         let authority = match &cloud {
-            Some(credential) => AuthorityId::parse(format!(
-                "cloud:{}:{}",
-                credential.workspace_id, credential.region
-            ))
-            .map_err(|error| format!("invalid Cloud authority: {error}"))?,
+            Some(credential) => AuthorityId::parse(credential.authority())
+                .map_err(|error| format!("invalid Cloud authority: {error}"))?,
             None => {
                 let installation = installation_id(&data_dir)?;
                 AuthorityId::standalone(&installation)

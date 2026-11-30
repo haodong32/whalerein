@@ -70,9 +70,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     }
-    println!(
-        "enrolled cloud:{}:{}",
-        credential.workspace_id, credential.region
-    );
+    println!("enrolled {}", credential.authority());
     Ok(())
 }
