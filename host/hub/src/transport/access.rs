@@ -48,16 +48,8 @@ impl AccessClient {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             http: reqwest::Client::new(),
-            token: None,
+            token: std::env::var("WHALEREIN_HUB_PROVISIONING_TOKEN").ok(),
         }
-    }
-
-    /// Standalone Access deployments authenticate Host provisioning with one
-    /// deployment-scoped token. Managed Cloud credentials are carried by the
-    /// Host broker credential instead.
-    pub fn with_token(mut self, token: impl Into<String>) -> Self {
-        self.token = Some(token.into());
-        self
     }
 
     /// Ask Access for one invitation bound to this Host.
