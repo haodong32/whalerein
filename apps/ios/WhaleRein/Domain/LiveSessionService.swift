@@ -168,6 +168,21 @@ final class LiveSessionService: SessionService {
                 scope: SessionContext(hostId: session.hostId, sessionId: session.sessionId)
             )
             return
+        case .watchEnded:
+            // The consumer stops the watch before Core emits this event, so it
+            // must be delivered without the active-watch guard. Its scope still
+            // names the watch that ended.
+            if let watchScope {
+                broadcast(
+                    .watchEnded(reason: "ended"),
+                    scope: SessionContext(
+                        hostId: watchScope.hostId,
+                        sessionId: watchScope.sessionId
+                    ),
+                    watchScope: watchScope
+                )
+            }
+            return
         default:
             break
         }

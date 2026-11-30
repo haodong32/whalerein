@@ -633,8 +633,13 @@ extension IntegrationTestCase {
         // from the first watch must not reach the new one.
         let firstSequence = first.envelopes.last?.sequence ?? 0
         live.service.stopWatch()
-        let ended = await first.wait(timeout: 5) { _ in first.finished }
-        XCTAssertTrue(ended)
+        let ended = await first.wait(timeout: 5) { envelopes in
+            envelopes.contains { envelope in
+                if case .watchEnded = envelope.event { return true }
+                return false
+            }
+        }
+        XCTAssertTrue(ended, "the replaced watch did not report watchEnded")
         let firstCount = first.envelopes.count
         first.cancel()
 
@@ -1245,6 +1250,11 @@ extension IntegrationTestCase {
         try await live.pairFreshInvitation()
         let watch = try await startWatching(live)
         _ = await watch.wait(timeout: 20) { lastConnection(in: $0) == .connected }
+
+        // Seed the scoped cache while MQTT is still up. The contract keeps the
+        // last complete inventory available when the query lane is down.
+        let seeded = try await live.service.sessions(hostId: environment.hostId)
+        XCTAssertTrue(seeded.contains { $0.sessionId == environment.sessionId })
 
         try await live.control.stopBroker()
         addBrokerRestoreTeardown(live)
