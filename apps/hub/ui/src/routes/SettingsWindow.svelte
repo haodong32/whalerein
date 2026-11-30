@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { AlertDialog, Badge, Button, Card, Notice, toast } from '@whalerein/ui';
-  import { bridge, safeDetail, type HubStatus, type Source } from '../lib/bridge';
+  import { bridge, safeDetail, type CloudRecovery, type HubStatus, type Source } from '../lib/bridge';
   import SourceRow from '../components/SourceRow.svelte';
   import WindowHeader from '../components/WindowHeader.svelte';
 
@@ -15,6 +15,8 @@
   let quitOpen = $state(false);
   let quitting = $state(false);
   let quitError = $state<string | undefined>(undefined);
+  let recovery = $state<CloudRecovery | null>(null);
+  let recovering = $state(false);
 
   const visibleSources = $derived(sources.filter((source) => source.install !== 'notInstalled'));
   const liveCount = $derived(visibleSources.filter((source) => source.live).length);
@@ -117,6 +119,17 @@
       toast.error('The source could not be attached', { description: safeDetail(error) });
     } finally {
       attaching = null;
+    }
+  }
+
+  async function recoverCredential() {
+    recovering = true;
+    try {
+      recovery = await bridge.beginCloudRecovery();
+    } catch (error) {
+      toast.error('Recovery could not start', { description: safeDetail(error) });
+    } finally {
+      recovering = false;
     }
   }
 
@@ -310,6 +323,28 @@
           {/each}
         </ul>
       {/if}
+    </Card>
+
+    <Card>
+      <h2>Cloud credential recovery</h2>
+      <p class="privacy-note">
+        If this Hub lost its Cloud broker credential, approve a recovery in the
+        browser. The recovered credential is written for the next start.
+      </p>
+      <div class="footer-secondary">
+        <Button variant="secondary" size="sm" disabled={recovering} onclick={recoverCredential}>
+          {recovering ? 'Starting…' : 'Recover Cloud credential'}
+        </Button>
+        {#if recovery?.approvalUrl}
+          <a href={recovery.approvalUrl} target="_blank" rel="noreferrer">Open approval page</a>
+        {/if}
+        {#if recovery}
+          <Badge tone={recovery.status === 'recovered' ? 'success' : recovery.status === 'failed' ? 'danger' : 'neutral'}>
+            {recovery.status}
+          </Badge>
+        {/if}
+      </div>
+      {#if recovery?.error}<Notice tone="danger">{recovery.error}</Notice>{/if}
     </Card>
 
     <footer class="window-footer">

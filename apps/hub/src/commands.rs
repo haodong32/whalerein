@@ -310,3 +310,118 @@ pub fn quit_hub(app: tauri::AppHandle, state: State<'_, AppState>) {
     state.shutdown();
     app.exit(0);
 }
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryView {
+    pub approval_url: String,
+    pub status: String,
+    pub error: Option<String>,
+}
+
+static RECOVERY: std::sync::OnceLock<std::sync::Mutex<RecoveryView>> = std::sync::OnceLock::new();
+
+fn recovery_slot() -> &'static std::sync::Mutex<RecoveryView> {
+    RECOVERY.get_or_init(|| {
+        std::sync::Mutex::new(RecoveryView {
+            approval_url: String::new(),
+            status: "idle".to_string(),
+            error: None,
+        })
+    })
+}
+
+#[tauri::command]
+pub fn cloud_recovery_status() -> RecoveryView {
+    recovery_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+#[tauri::command]
+pub async fn begin_cloud_recovery(state: State<'_, AppState>) -> Result<RecoveryView, String> {
+    let identity = state
+        .identity()
+        .ok_or_else(|| "the Host identity is unavailable".to_string())?;
+    let api = std::env::var("WHALEREIN_CLOUD_API")
+        .map_err(|_| "WHALEREIN_CLOUD_API is required for recovery".to_string())?;
+    let host_id = std::env::var("WHALEREIN_HUB_HOST_ID")
+        .map_err(|_| "WHALEREIN_HUB_HOST_ID is required for recovery".to_string())?;
+    let credential_path = std::env::var("WHALEREIN_CLOUD_CREDENTIAL")
+        .map_err(|_| "WHALEREIN_CLOUD_CREDENTIAL is required for recovery".to_string())?;
+    let client = whalerein_hub::cloud::CloudEnrollment::new(
+        whalerein_hub::cloud::CloudEnrollmentConfig {
+            api_origin: api,
+            host_id,
+            display_name: "WhaleRein Hub".to_string(),
+            locale: "en".to_string(),
+            service: std::env::var("WHALEREIN_CLOUD_SERVICE")
+                .unwrap_or_else(|_| "official-local".to_string()),
+            environment: std::env::var("WHALEREIN_CLOUD_ENVIRONMENT")
+                .unwrap_or_else(|_| "local".to_string()),
+            allow_loopback: true,
+            ca_pem: std::env::var_os("WHALEREIN_CLOUD_CA")
+                .and_then(|path| std::fs::read(path).ok()),
+        },
+        (*identity).clone(),
+    )
+    .map_err(|error| error.to_string())?;
+    let intent = client
+        .create_recovery_intent()
+        .await
+        .map_err(|error| error.to_string())?;
+    let view = RecoveryView {
+        approval_url: intent.approval_url.clone(),
+        status: "waiting".to_string(),
+        error: None,
+    };
+    *recovery_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = view.clone();
+    tauri::async_runtime::spawn(async move {
+        let outcome = async {
+            let recovered = client.poll_recovery(&intent).await?;
+            let credential = client.replace_credential(&recovered).await?;
+            let bytes = serde_json::to_vec_pretty(&credential)
+                .map_err(|error| whalerein_hub::cloud::CloudError::Invalid(error.to_string()))?;
+            std::fs::write(&credential_path, bytes)
+                .map_err(|error| whalerein_hub::cloud::CloudError::Invalid(error.to_string()))?;
+            Ok::<(), whalerein_hub::cloud::CloudError>(())
+        }
+        .await;
+        let mut slot = recovery_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match outcome {
+            Ok(()) => slot.status = "recovered".to_string(),
+            Err(error) => {
+                slot.status = "failed".to_string();
+                slot.error = Some(error.to_string());
+            }
+        }
+    });
+    Ok(view)
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn recovery_status_is_idle_and_shared() {
+        let initial = cloud_recovery_status();
+        assert!(initial.approval_url.is_empty());
+        assert_eq!(initial.status, "idle");
+        {
+            let mut slot = recovery_slot()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slot.approval_url = "https://console.test/recover".into();
+            slot.status = "waiting".into();
+        }
+        let current = cloud_recovery_status();
+        assert_eq!(current.approval_url, "https://console.test/recover");
+        assert_eq!(current.status, "waiting");
+    }
+}

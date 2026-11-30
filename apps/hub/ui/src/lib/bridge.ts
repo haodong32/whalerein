@@ -31,6 +31,12 @@ export interface PairingInfo {
   expiresAtUnixMs: number | null;
 }
 
+export interface CloudRecovery {
+  approvalUrl: string;
+  status: 'idle' | 'waiting' | 'recovered' | 'failed';
+  error: string | null;
+}
+
 export interface PairingStatus {
   state: PairingState;
   detail: string | null;
@@ -45,6 +51,8 @@ export interface HubBridge {
   beginStandalonePairing(): Promise<PairingInfo>;
   cancelStandalonePairing(): Promise<void>;
   pairingStatus(): Promise<PairingStatus>;
+  beginCloudRecovery(): Promise<CloudRecovery>;
+  cloudRecoveryStatus(): Promise<CloudRecovery>;
   openPairingWindow(): Promise<void>;
   closeWindow(label?: 'settings' | 'pairing'): Promise<void>;
   quitHub(): Promise<void>;
@@ -236,6 +244,12 @@ function createTauriBridge(): HubBridge {
     },
     async pairingStatus() {
       return projectPairingStatus(await invoke<unknown>('pairing_status'));
+    },
+    async beginCloudRecovery() {
+      return (await invoke<CloudRecovery>('begin_cloud_recovery'));
+    },
+    async cloudRecoveryStatus() {
+      return (await invoke<CloudRecovery>('cloud_recovery_status'));
     },
     async openPairingWindow() {
       await invoke('open_pairing_window');
@@ -456,6 +470,12 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
       ensureNetwork();
       if (!activePairing) return { state: 'idle', detail: null };
       return { state: pairingState, detail: safeText(pairingDetail, 200) || null };
+    },
+    async beginCloudRecovery() {
+      return { approvalUrl: 'https://console.test/recover', status: 'waiting', error: null };
+    },
+    async cloudRecoveryStatus() {
+      return { approvalUrl: '', status: 'idle', error: null };
     },
     async openPairingWindow() {
       record('open_pairing_window');

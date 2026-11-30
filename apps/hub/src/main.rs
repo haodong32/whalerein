@@ -26,6 +26,8 @@ fn main() {
             commands::begin_standalone_pairing,
             commands::cancel_standalone_pairing,
             commands::pairing_status,
+            commands::begin_cloud_recovery,
+            commands::cloud_recovery_status,
             commands::open_settings_window,
             commands::open_pairing_window,
             commands::close_window,
