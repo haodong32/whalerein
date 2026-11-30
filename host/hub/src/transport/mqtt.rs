@@ -160,9 +160,12 @@ pub async fn run(
                                 completed_at_unix_ms: crate::util::now_unix_ms(),
                                 ..Default::default()
                             };
-                            let _ = client
+                            if let Err(error) = client
                                 .publish(&topics.result, QoS::AtLeastOnce, false, result.encode_to_vec())
-                                .await;
+                                .await
+                            {
+                                eprintln!("HostReady publish failed: {error}");
+                            }
                         }
                         Ok(Event::Incoming(Incoming::Publish(publish))) => {
                             if publish.topic == topics.request
