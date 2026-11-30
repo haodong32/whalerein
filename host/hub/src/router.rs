@@ -367,6 +367,23 @@ pub struct SessionList {
     pub sessions: Vec<VisibleSession>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentOpen {
+    pub handle: String,
+    pub media_type: String,
+    pub name: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentChunk {
+    pub data: Vec<u8>,
+    pub offset: u64,
+    pub total_size: u64,
+    pub final_chunk: bool,
+    pub sha256: Option<Vec<u8>>,
+}
+
 /// Inventory refresh result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InventoryRefresh {
@@ -754,6 +771,185 @@ impl Hub {
             return Err(HubError::RightDenied);
         }
         self.session_list_for(&binding, instance)
+    }
+
+    async fn attachment_target(
+        &self,
+        device: &DeviceId,
+        session_id: &str,
+    ) -> HubResult<(
+        crate::authority::AuthorityBinding,
+        crate::grants::Grant,
+        crate::store::InstanceRow,
+        crate::store::SessionRow,
+        std::sync::Arc<crate::adapter::AttachedInstance>,
+    )> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Read) {
+            return Err(HubError::RightDenied);
+        }
+        let session = self
+            .store
+            .session_by_public(binding.authority.as_str(), session_id)?
+            .ok_or(HubError::SessionNotFound)?;
+        if !session.active || session.stale {
+            return Err(HubError::StaleTarget);
+        }
+        let instance = self.instance_for_session(&binding.authority, &session)?;
+        if !instance.checked {
+            return Err(HubError::NotChecked);
+        }
+        if !self
+            .inventory
+            .is_visible(binding.authority.as_str(), &instance, &session)?
+        {
+            return Err(HubError::ScopeDenied);
+        }
+        let attached = self
+            .registry
+            .live(&binding.authority, &instance.public_id)?
+            .ok_or(HubError::InstanceUnavailable)?;
+        Ok((binding, grant, instance, session, attached))
+    }
+
+    pub async fn attachment_open(
+        &self,
+        device: &DeviceId,
+        session_id: &str,
+        reference: &str,
+    ) -> HubResult<AttachmentOpen> {
+        let (binding, grant, instance, session, attached) =
+            self.attachment_target(device, session_id).await?;
+        if !attached
+            .connection
+            .supports(&crate::types::OperationKind::AttachmentOpen)
+        {
+            return Err(HubError::Unsupported);
+        }
+        let opened = attached
+            .connection
+            .open_attachment(&NativeSessionId(session.native_id.clone()), reference)
+            .await
+            .map_err(|error| match error {
+                crate::adapter::AdapterError::Unsupported => HubError::Unsupported,
+                error => HubError::AttachmentRejected(error.to_string()),
+            })?;
+        let handle = random_hex(16);
+        self.store.insert_attachment(
+            binding.authority.as_str(),
+            &handle,
+            &grant.grant_id,
+            &instance.registration,
+            &instance.incarnation,
+            &session.public_id,
+            &opened.native_handle,
+            instance.visibility_generation,
+        )?;
+        Ok(AttachmentOpen {
+            handle,
+            media_type: opened.media_type,
+            name: opened.name,
+            size: opened.size,
+        })
+    }
+
+    pub async fn attachment_pull(
+        &self,
+        device: &DeviceId,
+        handle: &str,
+        offset: u64,
+        max_bytes: u32,
+    ) -> HubResult<AttachmentChunk> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Read) {
+            return Err(HubError::RightDenied);
+        }
+        let row = self
+            .store
+            .attachment(binding.authority.as_str(), handle)?
+            .ok_or(HubError::AttachmentNotFound)?;
+        if row.grant_id != grant.grant_id || !row.open {
+            return Err(HubError::ScopeDenied);
+        }
+        let (_, _, instance, _, attached) =
+            self.attachment_target(device, &row.public_session).await?;
+        if instance.incarnation != row.incarnation
+            || instance.visibility_generation != row.generation
+        {
+            return Err(HubError::StaleTarget);
+        }
+        let chunk = attached
+            .connection
+            .pull_attachment(&row.native_handle, offset, max_bytes)
+            .await
+            .map_err(|error| match error {
+                crate::adapter::AdapterError::Unsupported => HubError::Unsupported,
+                error => HubError::AttachmentRejected(error.to_string()),
+            })?;
+        Ok(AttachmentChunk {
+            data: chunk.data,
+            offset: chunk.offset,
+            total_size: chunk.total_size,
+            final_chunk: chunk.final_chunk,
+            sha256: chunk.sha256,
+        })
+    }
+
+    pub async fn attachment_close(
+        &self,
+        device: &DeviceId,
+        handle: &str,
+        cancel: bool,
+    ) -> HubResult<()> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Read) {
+            return Err(HubError::RightDenied);
+        }
+        let row = self
+            .store
+            .attachment(binding.authority.as_str(), handle)?
+            .ok_or(HubError::AttachmentNotFound)?;
+        if row.grant_id != grant.grant_id {
+            return Err(HubError::ScopeDenied);
+        }
+        if row.open {
+            if let Ok(Some(instance)) = self
+                .store
+                .instance_by_registration(binding.authority.as_str(), &row.registration)
+            {
+                if instance.incarnation == row.incarnation {
+                    if let Ok(Some(attached)) =
+                        self.registry.live(&binding.authority, &instance.public_id)
+                    {
+                        let _ = attached
+                            .connection
+                            .close_attachment(&row.native_handle, cancel)
+                            .await;
+                    }
+                }
+            }
+            self.store
+                .close_attachment(binding.authority.as_str(), handle)?;
+        }
+        Ok(())
+    }
+
+    fn instance_for_session(
+        &self,
+        authority: &crate::types::AuthorityId,
+        session: &crate::store::SessionRow,
+    ) -> HubResult<crate::store::InstanceRow> {
+        self.store
+            .instances(authority.as_str())?
+            .into_iter()
+            .find(|row| row.registration == session.registration)
+            .ok_or(HubError::InstanceUnavailable)
     }
 
     fn session_list_for(

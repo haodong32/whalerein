@@ -56,6 +56,10 @@ pub enum HubError {
     ScopeDenied,
     #[error("operation is not supported by this instance")]
     Unsupported,
+    #[error("attachment not found or closed")]
+    AttachmentNotFound,
+    #[error("attachment read was rejected: {0}")]
+    AttachmentRejected(String),
     #[error("instance is busy")]
     Busy,
     #[error("approval not found, retired or not bound to this instance")]

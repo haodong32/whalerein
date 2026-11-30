@@ -3444,3 +3444,133 @@ fn rich_history_blocks_map_to_the_wire() {
         Some(whalerein_proto::content_block::Content::Attachment(_))
     ));
 }
+
+#[tokio::test]
+async fn attachment_queries_flow_through_transport_without_the_journal() {
+    use crate::synthetic::{session as synthetic_session, SyntheticAdapter, SyntheticInstanceSpec};
+    use crate::StoreKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(HubConfig::new(dir.path().join("hub"))).unwrap();
+    hub.set_authority(
+        AuthorityId::cloud("acct", "ws").unwrap(),
+        ServiceMode::Cloud,
+    )
+    .unwrap();
+    let device_id = DeviceId::parse(PHONE).unwrap();
+    hub.admit_cloud_device(
+        &device_id,
+        crate::PublicKeyRef::from_public_key(b"phone"),
+        Rights::FULL,
+    )
+    .unwrap();
+    let adapter = Arc::new(SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
+        "reg-a",
+        "A",
+        "fp-a",
+        StoreKind::Isolated,
+    )
+    .with_send()
+    .with_session(synthetic_session("native-1", "One", true, true, None))
+    .with_attachment("att-1", "text/plain", "note.txt", b"hello".to_vec())]));
+    hub.register_adapter(adapter.clone()).unwrap();
+    let instance = hub
+        .attach_candidate("synthetic", &adapter.candidate("reg-a").unwrap())
+        .await
+        .unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    let sessions = hub.sessions(&device_id, &instance.public_id).unwrap();
+    let session_id = sessions.sessions[0].session_id.as_str().to_string();
+    let router = HostRouter::new(hub, "host-1", HostIdentity::generate());
+    let opened = router
+        .attachment_open(
+            &device_id,
+            whalerein_proto::OpenAttachment {
+                session: Some(whalerein_proto::SessionKey {
+                    host_id: "host-1".into(),
+                    session_id: session_id.clone(),
+                }),
+                attachment_ref: "att-1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let Some(response_payload::Payload::OpenAttachmentResult(opened)) = opened.payload else {
+        panic!("open")
+    };
+    let metadata = opened.attachment.unwrap();
+    assert_eq!(metadata.size, 5);
+    let transfer_id = metadata.transfer_id;
+    let pulled = router
+        .attachment_pull(
+            &device_id,
+            whalerein_proto::PullAttachment {
+                session: Some(whalerein_proto::SessionKey {
+                    host_id: "host-1".into(),
+                    session_id,
+                }),
+                attachment_ref: "att-1".into(),
+                transfer_id: transfer_id.clone(),
+                offset: 0,
+                max_bytes: 64,
+            },
+        )
+        .await
+        .unwrap();
+    let Some(response_payload::Payload::AttachmentPart(part)) = pulled.payload else {
+        panic!("pull")
+    };
+    assert_eq!(part.data, b"hello");
+    assert!(part.r#final);
+    assert_eq!(part.sha256.len(), 32);
+    let closed = router
+        .attachment_close(
+            &device_id,
+            whalerein_proto::CloseAttachment {
+                session: Some(whalerein_proto::SessionKey {
+                    host_id: "host-1".into(),
+                    session_id: String::new(),
+                }),
+                attachment_ref: "att-1".into(),
+                transfer_id,
+                cancel: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        closed.payload,
+        Some(response_payload::Payload::CloseAttachmentResult(_))
+    ));
+    std::mem::forget(dir);
+}
+
+#[tokio::test]
+async fn attachment_queries_require_a_session_key() {
+    let (_hub, router, _device) = fixture().await;
+    let device = DeviceId::parse(PHONE).unwrap();
+    assert!(router
+        .attachment_open(
+            &device,
+            whalerein_proto::OpenAttachment {
+                session: None,
+                attachment_ref: "x".into()
+            }
+        )
+        .await
+        .is_err());
+    assert!(router
+        .attachment_pull(
+            &device,
+            whalerein_proto::PullAttachment {
+                session: None,
+                attachment_ref: "x".into(),
+                transfer_id: "h".into(),
+                offset: 0,
+                max_bytes: 1
+            }
+        )
+        .await
+        .is_err());
+}

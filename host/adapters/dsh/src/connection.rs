@@ -28,9 +28,9 @@ use crate::events::{
 };
 use crate::paths::redact_path;
 use crate::protocol::{
-    decision_outcome, reject, ApprovalNotice, DecisionWire, WireEventsPage, WireModelCatalog,
-    WireProjection, WireProjectionHints, WireQuestionProjection, WireSessionEvent, WireSessionList,
-    WireSessionState, WireSessionSummary,
+    decision_outcome, reject, ApprovalNotice, ChannelOp, DecisionWire, WireEventsPage,
+    WireModelCatalog, WireProjection, WireProjectionHints, WireQuestionProjection,
+    WireSessionEvent, WireSessionList, WireSessionState, WireSessionSummary,
 };
 use crate::web::{WebError, WebPeerSession};
 
@@ -380,6 +380,100 @@ impl AgentConnection for DshConnection {
 
     fn capabilities(&self) -> &CapabilitySet {
         &self.capabilities
+    }
+
+    async fn open_attachment(
+        &self,
+        _session: &NativeSessionId,
+        reference: &str,
+    ) -> Result<whalerein_hub::SourceAttachment, AdapterError> {
+        let mut channel = self.channel().await?;
+        let value = channel
+            .request(ChannelOp::AttachmentOpen {
+                attachment: reference.to_string(),
+            })
+            .await
+            .map_err(channel_error)?;
+        Ok(whalerein_hub::SourceAttachment {
+            native_handle: value
+                .get("handle")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| AdapterError::Protocol("attachment handle is missing".into()))?
+                .to_string(),
+            media_type: value
+                .get("media_type")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            name: value
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            size: value
+                .get("size")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default(),
+        })
+    }
+
+    async fn pull_attachment(
+        &self,
+        handle: &str,
+        offset: u64,
+        max_bytes: u32,
+    ) -> Result<whalerein_hub::SourceAttachmentChunk, AdapterError> {
+        use base64::Engine as _;
+        let mut channel = self.channel().await?;
+        let value = channel
+            .request(ChannelOp::AttachmentPull {
+                handle: handle.to_string(),
+                offset,
+                length: max_bytes,
+            })
+            .await
+            .map_err(channel_error)?;
+        let data = value
+            .get("data")
+            .and_then(serde_json::Value::as_str)
+            .map(|value| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(value)
+                    .map_err(|_| AdapterError::Protocol("attachment chunk is not base64".into()))
+            })
+            .transpose()?
+            .ok_or_else(|| AdapterError::Protocol("attachment chunk is missing".into()))?;
+        Ok(whalerein_hub::SourceAttachmentChunk {
+            data,
+            offset: value
+                .get("offset")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(offset),
+            total_size: value
+                .get("total_size")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default(),
+            final_chunk: value
+                .get("final")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            sha256: value
+                .get("sha256")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|value| hex::decode(value).ok()),
+        })
+    }
+
+    async fn close_attachment(&self, handle: &str, cancel: bool) -> Result<(), AdapterError> {
+        let mut channel = self.channel().await?;
+        channel
+            .request(ChannelOp::AttachmentClose {
+                handle: handle.to_string(),
+                cancel,
+            })
+            .await
+            .map_err(channel_error)?;
+        Ok(())
     }
 
     async fn list_sessions(&self, cursor: Option<String>) -> Result<SessionPage, AdapterError> {

@@ -71,6 +71,23 @@ impl SourceFeatures {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceAttachment {
+    pub native_handle: String,
+    pub media_type: String,
+    pub name: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceAttachmentChunk {
+    pub data: Vec<u8>,
+    pub offset: u64,
+    pub total_size: u64,
+    pub final_chunk: bool,
+    pub sha256: Option<Vec<u8>>,
+}
+
 #[derive(Clone)]
 pub struct AttachedInstance {
     pub identity: InstanceIdentity,
@@ -168,6 +185,27 @@ pub trait AgentConnection: Send + Sync {
         request: &QuestionRequest,
         answer: QuestionAnswer,
     ) -> Result<crate::types::ExecutionOutcome, AdapterError>;
+
+    async fn open_attachment(
+        &self,
+        _session: &NativeSessionId,
+        _reference: &str,
+    ) -> Result<SourceAttachment, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+
+    async fn pull_attachment(
+        &self,
+        _handle: &str,
+        _offset: u64,
+        _max_bytes: u32,
+    ) -> Result<SourceAttachmentChunk, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+
+    async fn close_attachment(&self, _handle: &str, _cancel: bool) -> Result<(), AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
 }
 
 /// Events for one attached watch. Dropping the receiver detaches the watch.

@@ -88,6 +88,14 @@ pub enum InventoryMode {
     Empty,
 }
 
+#[derive(Clone, Debug)]
+pub struct SyntheticAttachment {
+    pub reference: String,
+    pub media_type: String,
+    pub name: String,
+    pub data: Vec<u8>,
+}
+
 /// One synthetic instance description.
 #[derive(Clone)]
 pub struct SyntheticInstanceSpec {
@@ -106,6 +114,7 @@ pub struct SyntheticInstanceSpec {
     pub read_gate: Option<Gate>,
     pub disconnect_after_admit: bool,
     pub read_delay: Option<Duration>,
+    pub attachments: Vec<SyntheticAttachment>,
 }
 
 impl SyntheticInstanceSpec {
@@ -126,6 +135,7 @@ impl SyntheticInstanceSpec {
             read_gate: None,
             disconnect_after_admit: false,
             read_delay: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -165,6 +175,22 @@ impl SyntheticInstanceSpec {
 
     pub fn with_models(mut self) -> Self {
         self.capabilities.insert(OperationKind::ListModels);
+        self
+    }
+
+    pub fn with_attachment(
+        mut self,
+        reference: &str,
+        media_type: &str,
+        name: &str,
+        data: Vec<u8>,
+    ) -> Self {
+        self.attachments.push(SyntheticAttachment {
+            reference: reference.to_string(),
+            media_type: media_type.to_string(),
+            name: name.to_string(),
+            data,
+        });
         self
     }
 
@@ -637,6 +663,65 @@ impl AgentConnection for SyntheticConnection {
         }))
     }
 
+    async fn open_attachment(
+        &self,
+        _session: &NativeSessionId,
+        reference: &str,
+    ) -> Result<crate::SourceAttachment, AdapterError> {
+        let attachment = self
+            .runtime
+            .spec
+            .attachments
+            .iter()
+            .find(|attachment| attachment.reference == reference)
+            .ok_or_else(|| AdapterError::AttachmentRejected("unknown attachment".into()))?;
+        Ok(crate::SourceAttachment {
+            native_handle: attachment.reference.clone(),
+            media_type: attachment.media_type.clone(),
+            name: attachment.name.clone(),
+            size: attachment.data.len() as u64,
+        })
+    }
+
+    async fn pull_attachment(
+        &self,
+        handle: &str,
+        offset: u64,
+        max_bytes: u32,
+    ) -> Result<crate::SourceAttachmentChunk, AdapterError> {
+        use sha2::{Digest, Sha256};
+        let attachment = self
+            .runtime
+            .spec
+            .attachments
+            .iter()
+            .find(|attachment| attachment.reference == handle)
+            .ok_or_else(|| AdapterError::AttachmentRejected("unknown attachment".into()))?;
+        let start = usize::try_from(offset)
+            .map_err(|_| AdapterError::AttachmentRejected("offset overflow".into()))?;
+        if start > attachment.data.len() {
+            return Err(AdapterError::AttachmentRejected(
+                "offset out of range".into(),
+            ));
+        }
+        let end = start
+            .saturating_add(max_bytes as usize)
+            .min(attachment.data.len());
+        let data = attachment.data[start..end].to_vec();
+        let final_chunk = end == attachment.data.len();
+        Ok(crate::SourceAttachmentChunk {
+            data,
+            offset,
+            total_size: attachment.data.len() as u64,
+            final_chunk,
+            sha256: final_chunk.then(|| Sha256::digest(&attachment.data).to_vec()),
+        })
+    }
+
+    async fn close_attachment(&self, _handle: &str, _cancel: bool) -> Result<(), AdapterError> {
+        Ok(())
+    }
+
     async fn answer_question(
         &self,
         request: &QuestionRequest,
@@ -730,6 +815,7 @@ mod tests {
             SyntheticInstanceSpec::new("reg-a", "Instance A", "fp-a", StoreKind::Isolated)
                 .with_send()
                 .with_session(session("native-1", "One", true, true, None))
+                .with_attachment("att-1", "text/plain", "note.txt", b"hello".to_vec())
                 .with_history(vec![HistoryMessage {
                     message_id: "m1".into(),
                     role: "user".into(),
@@ -809,6 +895,34 @@ mod tests {
                 .len(),
             1
         );
+        let opened = attached
+            .connection
+            .open_attachment(&NativeSessionId("native-1".into()), "att-1")
+            .await
+            .expect("open attachment");
+        assert_eq!(opened.size, 5);
+        let chunk = attached
+            .connection
+            .pull_attachment(&opened.native_handle, 0, 64)
+            .await
+            .expect("pull attachment");
+        assert_eq!(chunk.data, b"hello");
+        assert!(chunk.final_chunk);
+        assert!(attached
+            .connection
+            .pull_attachment("missing", 0, 1)
+            .await
+            .is_err());
+        assert!(attached
+            .connection
+            .open_attachment(&NativeSessionId("native-1".into()), "missing")
+            .await
+            .is_err());
+        attached
+            .connection
+            .close_attachment(&opened.native_handle, true)
+            .await
+            .expect("close attachment");
     }
 
     #[tokio::test]

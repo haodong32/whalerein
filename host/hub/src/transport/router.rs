@@ -1253,8 +1253,21 @@ impl HostRouter {
                     ),
                     _ => (false, 100),
                 };
-                self.operation(request, device, other, snapshot, limit)
-                    .await
+                match other {
+                    request_payload::Payload::OpenAttachment(open) => {
+                        self.attachment_open(device, open).await
+                    }
+                    request_payload::Payload::PullAttachment(pull) => {
+                        self.attachment_pull(device, pull).await
+                    }
+                    request_payload::Payload::CloseAttachment(close) => {
+                        self.attachment_close(device, close).await
+                    }
+                    other => {
+                        self.operation(request, device, other, snapshot, limit)
+                            .await
+                    }
+                }
             }
         }
     }
@@ -1840,6 +1853,105 @@ impl HostRouter {
             payload: Some(response_payload::Payload::SessionList(SessionList {
                 sessions,
             })),
+            ..Default::default()
+        })
+    }
+
+    async fn attachment_open(
+        &self,
+        device: &DeviceId,
+        open: whalerein_proto::OpenAttachment,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        let session = open.session.as_ref().ok_or((
+            ErrorCode::InvalidArgument,
+            "attachment session is missing".into(),
+        ))?;
+        let opened = self
+            .hub
+            .attachment_open(device, &session.session_id, &open.attachment_ref)
+            .await
+            .map_err(hub_error)?;
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::OpenAttachmentResult(
+                whalerein_proto::OpenAttachmentResult {
+                    attachment: Some(whalerein_proto::AttachmentMetadata {
+                        session: Some(session.clone()),
+                        attachment_ref: open.attachment_ref,
+                        media_type: opened.media_type,
+                        name: opened.name,
+                        size: opened.size,
+                        policy: Some(whalerein_proto::AttachmentPolicy {
+                            max_total_bytes: opened.size.clamp(1, 64 * 1024 * 1024),
+                            max_chunk_bytes: 64 * 1024,
+                            max_concurrent: 4,
+                            idle_timeout_ms: 30_000,
+                            overall_timeout_ms: 300_000,
+                        }),
+                        transfer_id: opened.handle,
+                        expires_at_unix_ms: crate::util::now_unix_ms() + 300_000,
+                    }),
+                },
+            )),
+            ..Default::default()
+        })
+    }
+
+    async fn attachment_pull(
+        &self,
+        device: &DeviceId,
+        pull: whalerein_proto::PullAttachment,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        let session = pull.session.as_ref().ok_or((
+            ErrorCode::InvalidArgument,
+            "attachment session is missing".into(),
+        ))?;
+        let chunk = self
+            .hub
+            .attachment_pull(device, &pull.transfer_id, pull.offset, pull.max_bytes)
+            .await
+            .map_err(hub_error)?;
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::AttachmentPart(
+                whalerein_proto::AttachmentPart {
+                    session: Some(session.clone()),
+                    attachment_ref: pull.attachment_ref,
+                    transfer_id: pull.transfer_id,
+                    offset: chunk.offset,
+                    length: chunk.data.len() as u32,
+                    data: chunk.data,
+                    r#final: chunk.final_chunk,
+                    total_size: if chunk.final_chunk {
+                        chunk.total_size
+                    } else {
+                        0
+                    },
+                    sha256: if chunk.final_chunk {
+                        chunk.sha256.unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    },
+                },
+            )),
+            ..Default::default()
+        })
+    }
+
+    async fn attachment_close(
+        &self,
+        device: &DeviceId,
+        close: whalerein_proto::CloseAttachment,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        self.hub
+            .attachment_close(device, &close.transfer_id, close.cancel)
+            .await
+            .map_err(hub_error)?;
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::CloseAttachmentResult(
+                whalerein_proto::CloseAttachmentResult {
+                    closed: true,
+                    cancelled: close.cancel,
+                },
+            )),
             ..Default::default()
         })
     }

@@ -366,6 +366,7 @@ impl DshAdapter {
             hello,
             web.clone(),
         );
+        let attachments = capabilities.contains(&whalerein_hub::OperationKind::AttachmentOpen);
         let connection = Arc::new(connection);
         Ok((
             AttachedInstance {
@@ -374,6 +375,7 @@ impl DshAdapter {
                 features: whalerein_hub::SourceFeatures {
                     tool_activity: true,
                     conversation_notices: true,
+                    attachments,
                     ..Default::default()
                 },
                 connection: connection.clone(),
