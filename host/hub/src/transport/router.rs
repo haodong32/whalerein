@@ -29,6 +29,15 @@ use crate::{
 
 /// Relay epoch this Host implements.
 pub const RELAY_VERSION: u32 = 6;
+
+/// Deployed relay epoch. The public default is 6; a pinned regional Access
+/// that has not been upgraded can be matched explicitly by the operator.
+pub fn relay_version() -> u32 {
+    std::env::var("WHALEREIN_HUB_RELAY_VERSION")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(RELAY_VERSION)
+}
 /// Application protocol carried inside the relay.
 pub const APPLICATION_PROTOCOL: u32 = 1;
 /// Routed-source contract this Host implements.
@@ -72,6 +81,26 @@ struct CompletedPairing {
     expires_at_unix_ms: i64,
 }
 
+#[derive(Clone)]
+pub struct CloudRoute {
+    pub service: String,
+    pub environment: String,
+    pub node_id: String,
+    pub incarnation: String,
+    pub generation: u64,
+}
+
+pub struct CloudRouteProof {
+    pub generation: u64,
+    pub challenge: String,
+    pub signed_at_unix_ms: i64,
+    pub signature: Vec<u8>,
+    pub service: String,
+    pub environment: String,
+    pub signing_public_key: Vec<u8>,
+    pub noise_public_key: Vec<u8>,
+}
+
 struct WatchEntry {
     device: String,
     channel_id: String,
@@ -96,6 +125,7 @@ pub struct HostRouter {
     completed_pairings: Mutex<HashMap<String, CompletedPairing>>,
     channels: Mutex<HashMap<String, ChannelEntry>>,
     watches: Mutex<HashMap<String, WatchEntry>>,
+    cloud_route: Mutex<Option<CloudRoute>>,
     outbox: Mutex<Option<mpsc::UnboundedSender<Outbound>>>,
     access: Mutex<Option<crate::transport::access::AccessClient>>,
 }
@@ -111,9 +141,59 @@ impl HostRouter {
             completed_pairings: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),
             watches: Mutex::new(HashMap::new()),
+            cloud_route: Mutex::new(None),
             outbox: Mutex::new(None),
             access: Mutex::new(None),
         }
+    }
+
+    pub fn set_cloud_route(&self, route: CloudRoute) {
+        *self
+            .cloud_route
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(route);
+    }
+
+    pub fn cloud_route_proof(&self) -> Option<CloudRouteProof> {
+        let route = self
+            .cloud_route
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()?;
+        let mut bytes = [0u8; 16];
+        crate::util::fill_random(&mut bytes);
+        let challenge = hex::encode(bytes);
+        let signed_at_unix_ms = crate::util::now_unix_ms();
+        let noise = {
+            use base64::Engine as _;
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(self.identity.public_key())
+        };
+        let message = format!(
+            "whalerein/v1/host-route|attach|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            route.service,
+            route.environment,
+            self.host_id,
+            route.node_id,
+            route.incarnation,
+            challenge,
+            route.generation,
+            noise,
+            signed_at_unix_ms
+        );
+        let signature = self
+            .identity
+            .sign_authorization(message.as_bytes())
+            .to_vec();
+        Some(CloudRouteProof {
+            generation: route.generation,
+            challenge,
+            signed_at_unix_ms,
+            signature,
+            service: route.service,
+            environment: route.environment,
+            signing_public_key: self.identity.authorization_public_key().to_vec(),
+            noise_public_key: self.identity.public_key().to_vec(),
+        })
     }
 
     /// Attach the transport publisher. Called once before the broker loop.
@@ -169,7 +249,7 @@ impl HostRouter {
         if kind == RequestKind::AccessReady {
             return None;
         }
-        if request.relay_version != RELAY_VERSION {
+        if request.relay_version != relay_version() {
             return Some(self.reply(
                 &request,
                 OnlineStatus::Rejected,
@@ -879,7 +959,7 @@ impl HostRouter {
                     transfer_timeout_ms: 120_000,
                 }),
                 connection_generation: 1,
-                relay_version: RELAY_VERSION,
+                relay_version: relay_version(),
             }),
             grant_id: grant_id.clone(),
             routing_version: ROUTING_VERSION,
@@ -1974,7 +2054,7 @@ impl HostRouter {
             completed_at_unix_ms: crate::util::now_unix_ms(),
             protocol_version: APPLICATION_PROTOCOL,
             channel_id: request.channel_id.clone(),
-            relay_version: RELAY_VERSION,
+            relay_version: relay_version(),
             result_reference: None,
         }
     }
@@ -2112,7 +2192,7 @@ async fn run_watch(
                     ciphertext: frame.ciphertext,
                     created_at_unix_ms: created_at,
                     trace_id: String::new(),
-                    relay_version: RELAY_VERSION,
+                    relay_version: relay_version(),
                     payload_reference: None,
                 },
             })
@@ -2473,3 +2553,33 @@ fn host_capabilities() -> whalerein_proto::CapabilitySet {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod cloud_route_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_cloud_route_produces_a_scoped_attach_proof() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let hub = Arc::new(crate::Hub::open(crate::HubConfig::new(dir.path())).expect("open hub"));
+        let identity = crate::transport::crypto::HostIdentity::generate();
+        let router = HostRouter::new(Arc::clone(&hub), "host-1", identity);
+        assert!(router.cloud_route_proof().is_none());
+        router.set_cloud_route(CloudRoute {
+            service: "service".into(),
+            environment: "local".into(),
+            node_id: "node-1".into(),
+            incarnation: "inc-1".into(),
+            generation: 3,
+        });
+        let proof = router.cloud_route_proof().expect("proof");
+        assert_eq!(proof.generation, 3);
+        assert_eq!(proof.service, "service");
+        assert_eq!(proof.environment, "local");
+        assert_eq!(proof.signature.len(), 64);
+        assert_eq!(proof.signing_public_key.len(), 32);
+        assert_eq!(proof.noise_public_key.len(), 32);
+        assert_eq!(proof.challenge.len(), 32);
+        assert!(proof.signed_at_unix_ms > 0);
+    }
+}

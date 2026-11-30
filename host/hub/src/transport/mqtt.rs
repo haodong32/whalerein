@@ -15,7 +15,11 @@ use rumqttc::Transport;
 use tokio::sync::watch;
 use whalerein_proto::{HostReady, HostRequest, HostResult, OnlineStatus};
 
-use super::router::{HostRouter, RELAY_VERSION};
+use super::router::HostRouter;
+
+fn outgoing_epoch() -> u32 {
+    super::router::relay_version()
+}
 
 /// One MQTT endpoint. Credentials stay in memory and never appear in logs.
 #[derive(Clone)]
@@ -130,7 +134,7 @@ pub async fn run(
                             status: OnlineStatus::Succeeded as i32,
                             result_body: host_ready(&router, true).encode_to_vec(),
                             protocol_version: super::router::APPLICATION_PROTOCOL,
-                            relay_version: RELAY_VERSION,
+                            relay_version: outgoing_epoch(),
                             completed_at_unix_ms: crate::util::now_unix_ms(),
                             ..Default::default()
                         };
@@ -156,7 +160,7 @@ pub async fn run(
                                 status: OnlineStatus::Succeeded as i32,
                                 result_body: ready_body.encode_to_vec(),
                                 protocol_version: super::router::APPLICATION_PROTOCOL,
-                                relay_version: RELAY_VERSION,
+                                relay_version: outgoing_epoch(),
                                 completed_at_unix_ms: crate::util::now_unix_ms(),
                                 ..Default::default()
                             };
@@ -197,7 +201,7 @@ pub async fn run(
 }
 
 fn host_ready(router: &HostRouter, closing: bool) -> HostReady {
-    HostReady {
+    let mut ready = HostReady {
         host_id: router.host_id().to_string(),
         connected_at_unix_ms: crate::util::now_unix_ms(),
         authorization_public_key: router.authorization_public_key().to_vec(),
@@ -211,14 +215,25 @@ fn host_ready(router: &HostRouter, closing: bool) -> HostReady {
                 transfer_timeout_ms: 120_000,
             }),
             connection_generation: 1,
-            relay_version: RELAY_VERSION,
+            relay_version: outgoing_epoch(),
         }),
-        relay_version: RELAY_VERSION,
+        relay_version: outgoing_epoch(),
         route_closing: closing,
         display_name: std::env::var("WHALEREIN_HUB_DISPLAY_NAME").unwrap_or_default(),
         os_family: std::env::var("WHALEREIN_HUB_OS").unwrap_or_default(),
         ..Default::default()
+    };
+    if let Some(proof) = router.cloud_route_proof() {
+        ready.route_generation = proof.generation;
+        ready.route_challenge = proof.challenge;
+        ready.route_signed_at_unix_ms = proof.signed_at_unix_ms;
+        ready.route_signature = proof.signature;
+        ready.route_service = proof.service;
+        ready.route_environment = proof.environment;
+        ready.route_signing_public_key = proof.signing_public_key;
+        ready.route_noise_public_key = proof.noise_public_key;
     }
+    ready
 }
 
 #[cfg(test)]

@@ -61,6 +61,8 @@ pub struct BrokerCredential {
     pub access_origin: String,
     pub workspace_id: String,
     pub region: String,
+    pub service: String,
+    pub environment: String,
     pub enrollment_revision: String,
     pub operation_id: String,
 }
@@ -508,6 +510,8 @@ impl CloudEnrollment {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
+            service: self.config.service.clone(),
+            environment: self.config.environment.clone(),
             enrollment_revision: status_payload
                 .get("enrollmentRevision")
                 .and_then(Value::as_str)
@@ -572,8 +576,23 @@ pub fn enrollment_proof(
 }
 
 fn string_field(value: &Value, key: &str) -> Result<String, CloudError> {
+    let snake = key
+        .chars()
+        .enumerate()
+        .fold(String::new(), |mut out, (index, ch)| {
+            if ch.is_ascii_uppercase() {
+                if index > 0 {
+                    out.push('_');
+                }
+                out.push(ch.to_ascii_lowercase());
+            } else {
+                out.push(ch);
+            }
+            out
+        });
     value
         .get(key)
+        .or_else(|| value.get(snake))
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
@@ -1029,6 +1048,15 @@ mod tests {
             Err(CloudError::Protocol(_))
         ));
         server.await.unwrap();
+    }
+
+    #[test]
+    fn snake_case_credential_fields_are_accepted() {
+        assert_eq!(
+            string_field(&json!({ "mqtt_url": "mqtts://example" }), "mqttUrl").unwrap(),
+            "mqtts://example"
+        );
+        assert!(string_field(&json!({}), "mqttUrl").is_err());
     }
 
     #[test]

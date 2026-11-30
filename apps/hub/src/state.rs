@@ -327,6 +327,22 @@ fn start_transport(
         }
     };
     let router = HostRouter::new(Arc::clone(hub), &host_id, (*identity).clone());
+    if let Some(credential) = &cloud {
+        let generation = match next_route_generation(&hub.config().state_dir) {
+            Ok(generation) => generation,
+            Err(error) => {
+                state.set_startup_error(format!("Cloud route generation failed: {error}"));
+                return;
+            }
+        };
+        router.set_cloud_route(whalerein_hub::transport::router::CloudRoute {
+            service: credential.service.clone(),
+            environment: credential.environment.clone(),
+            node_id: credential.node_id.clone(),
+            incarnation: credential.incarnation.clone(),
+            generation,
+        });
+    }
     if let Some(url) = access {
         router.set_access(whalerein_hub::transport::access::AccessClient::new(url));
     }
@@ -362,6 +378,18 @@ fn start_transport(
         .transport_shutdown
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(shutdown);
+}
+
+fn next_route_generation(dir: &std::path::Path) -> Result<u64, String> {
+    let path = dir.join("cloud-route-generation");
+    let current = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let next = current.saturating_add(1);
+    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    std::fs::write(&path, format!("{next}\n")).map_err(|error| error.to_string())?;
+    Ok(next)
 }
 
 fn load_host_identity(data_dir: &std::path::Path) -> Result<HostIdentity, String> {
