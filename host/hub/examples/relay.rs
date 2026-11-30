@@ -35,6 +35,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         expires_at_unix_ms: whalerein_hub::util::now_unix_ms() + 600_000,
         native_guard: "guard".into(),
     };
+    let question = whalerein_hub::QuestionRequest {
+        native_id: "question-live-1".into(),
+        session: whalerein_hub::NativeSessionId("native-1".into()),
+        turn: None,
+        prompt: "Choose a color".into(),
+        options: vec![
+            whalerein_hub::QuestionOption {
+                id: "red".into(),
+                label: "Red".into(),
+            },
+            whalerein_hub::QuestionOption {
+                id: "blue".into(),
+                label: "Blue".into(),
+            },
+        ],
+        allows_free_text: false,
+        answers: Some(1),
+        version: 1,
+        expires_at_unix_ms: whalerein_hub::util::now_unix_ms() + 600_000,
+        native_guard: "guard".into(),
+    };
     let adapter = Arc::new(SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
         "example",
         "Example source",
@@ -45,6 +66,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_create()
     .with_models()
     .with_approval(approval.clone())
+    .with_question(question.clone())
+    .with_send()
     .with_history(vec![whalerein_hub::HistoryMessage {
         message_id: "m1".into(),
         role: "user".into(),
@@ -64,6 +87,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         emitter.emit(
             "example",
             whalerein_hub::SourceEvent::ApprovalRequested(approval),
+        );
+        emitter.emit(
+            "example",
+            whalerein_hub::SourceEvent::QuestionRequested(question),
         );
         emitter.emit(
             "example",

@@ -3185,8 +3185,11 @@ async fn a_watched_question_is_listed_and_answered() {
         },
     )
     .await;
-    assert!(matches!(
-        answer.payload,
-        Some(response_payload::Payload::CommandAccepted(_))
-    ));
+    let response_payload::Payload::QuestionReceipt(receipt) = answer.payload.unwrap() else {
+        panic!("question receipt");
+    };
+    assert_eq!(
+        receipt.phase,
+        whalerein_proto::QuestionPhase::QuestionSettled as i32
+    );
 }

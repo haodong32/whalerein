@@ -1666,6 +1666,11 @@ impl HostRouter {
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let (kind, target, payload) = map_operation(payload)?;
         let is_history = kind == OperationKind::ReadHistory;
+        let is_answer = kind == OperationKind::AnswerQuestion;
+        let answer_batch = match &payload {
+            OperationPayload::Question { public_id, .. } => Some(public_id.as_str().to_string()),
+            _ => None,
+        };
         let operation = RoutedOperation {
             operation_id: if request.command_id.is_empty() {
                 request.request_id.clone()
@@ -1686,13 +1691,20 @@ impl HostRouter {
         match receipt.state {
             ReceiptState::Confirmed => {
                 if is_history {
-                    if std::env::var("WR_DEBUG_HISTORY").is_ok() {
-                        eprintln!(
-                            "history receipt session={:?} result={:?}",
-                            receipt.session, receipt.result
-                        );
-                    }
                     return self.history_response(&receipt, snapshot);
+                }
+                if is_answer {
+                    if let Some(batch_id) = answer_batch {
+                        return Ok(ResponsePayload {
+                            payload: Some(response_payload::Payload::QuestionReceipt(
+                                whalerein_proto::QuestionReceipt {
+                                    batch_id,
+                                    phase: whalerein_proto::QuestionPhase::QuestionSettled as i32,
+                                },
+                            )),
+                            ..Default::default()
+                        });
+                    }
                 }
                 Ok(ResponsePayload {
                     payload: Some(response_payload::Payload::CommandAccepted(
