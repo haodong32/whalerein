@@ -40,6 +40,15 @@ impl std::fmt::Debug for MqttConfig {
     }
 }
 
+/// TLS using a deployment-provided CA bundle and system trust.
+pub fn tls_with_ca(ca: Vec<u8>) -> Transport {
+    Transport::Tls(rumqttc::TlsConfiguration::Simple {
+        ca,
+        alpn: None,
+        client_auth: None,
+    })
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum MqttError {
     #[error("mqtt client failed: {0}")]

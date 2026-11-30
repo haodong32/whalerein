@@ -246,7 +246,13 @@ fn start_transport(hub: &Arc<Hub>, state: &AppState, data_dir: &std::path::Path)
             .unwrap_or_else(|_| format!("host:{host_id}")),
         password: std::env::var("WHALEREIN_HUB_MQTT_PASSWORD").unwrap_or_default(),
         keep_alive: std::time::Duration::from_secs(30),
-        tls: None,
+        tls: std::env::var("WHALEREIN_HUB_MQTT_CA")
+            .ok()
+            .and_then(|path| {
+                std::fs::read(path)
+                    .ok()
+                    .map(whalerein_hub::transport::mqtt::tls_with_ca)
+            }),
     };
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
     tauri::async_runtime::spawn(async move {
