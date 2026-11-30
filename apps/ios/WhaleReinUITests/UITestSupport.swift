@@ -51,7 +51,10 @@ class WhaleReinUITestCase: XCTestCase {
     @discardableResult
     func scrollTo(_ identifier: String, maxSwipes: Int = 8) -> XCUIElement {
         let target = element(identifier)
-        for _ in 0..<maxSwipes where !target.exists {
+        // A realised row can still sit below the fold, where its frame has no
+        // valid activation point. Swipe until it is genuinely reachable.
+        for _ in 0..<maxSwipes {
+            if target.exists, target.isHittable { break }
             app.swipeUp()
         }
         return target
@@ -66,6 +69,25 @@ class WhaleReinUITestCase: XCTestCase {
             file: file,
             line: line
         )
+    }
+
+    /// Waits for a realised element to become hittable. A drag or an animated
+    /// layout can leave a row temporarily unreachable while its frame settles.
+    @discardableResult
+    func waitForHittable(
+        _ element: XCUIElement,
+        timeout: TimeInterval = 5,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if element.isHittable { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+        let hittable = element.isHittable
+        XCTAssertTrue(hittable, "Element stayed unreachable", file: file, line: line)
+        return hittable
     }
 
     func tap(_ element: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {

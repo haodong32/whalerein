@@ -1,8 +1,9 @@
 //go:build acceptance
 
-// Package acceptance drives the deployed Mosquitto line over real MQTT and
-// PostgreSQL. It is opt-in and expects the Compose stack from
-// deploy/compose/stack.yaml to be running.
+// Package acceptance drives the deployed Mosquitto line over real MQTT and the
+// node-local SQLite database. It is opt-in and expects the Compose stack from
+// deploy/compose/stack.yaml, started with the acceptance override, to be
+// running.
 //
 //	WHALEREIN_ACCEPTANCE=1 go test -tags acceptance ./tests/acceptance -v
 //
@@ -13,7 +14,7 @@ package acceptance
 import (
 	"bufio"
 	"context"
-	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -27,7 +28,6 @@ import (
 
 	"github.com/eclipse/paho.golang/packets"
 	"github.com/eclipse/paho.golang/paho"
-	"github.com/jackc/pgx/v5/pgxpool"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"google.golang.org/protobuf/proto"
 )
@@ -142,22 +142,20 @@ func (c *mqttClient) next(t *testing.T, prefix string, timeout time.Duration) []
 }
 
 type stack struct {
-	root              *testing.T
-	mqttAddr          string
-	accessURL         string
-	db                *pgxpool.Pool
-	hostToken         string
-	adminToken        string
-	hostID            string
-	devices           []string
-	tokens            []string
-	restartAccess     string
-	restartBroker     string
-	restartPostgres   string
-	stopAccess        string
-	startAccess       string
-	accessContainer   string
-	postgresContainer string
+	root            *testing.T
+	mqttAddr        string
+	accessURL       string
+	databasePath    string
+	hostToken       string
+	adminToken      string
+	hostID          string
+	devices         []string
+	tokens          []string
+	restartAccess   string
+	restartBroker   string
+	stopAccess      string
+	startAccess     string
+	accessContainer string
 }
 
 // requiredEnv returns a required acceptance setting. A missing restart command
@@ -183,65 +181,58 @@ func newStack(t *testing.T) *stack {
 		}
 		return fallback
 	}
-	db, err := pgxpool.New(context.Background(), get("WHALEREIN_ACCEPTANCE_DATABASE_URL", "postgres://postgres@127.0.0.1:55432/whalerein_dev?sslmode=disable"))
-	if err != nil {
-		t.Fatalf("database: %v", err)
-	}
-	t.Cleanup(db.Close)
-	if err := db.Ping(context.Background()); err != nil {
-		t.Fatalf("database ping: %v", err)
-	}
 	unique := fmt.Sprintf("%d", time.Now().UnixNano())
 	hostID := "accept-host-" + unique
 	s := &stack{
-		root:              t,
-		mqttAddr:          get("WHALEREIN_ACCEPTANCE_MQTT", "127.0.0.1:1883"),
-		accessURL:         get("WHALEREIN_ACCEPTANCE_ACCESS", "http://127.0.0.1:8080"),
-		db:                db,
-		hostToken:         get("WHALEREIN_HOST_PROVISIONING_TOKEN", "dev-host-token"),
-		adminToken:        get("WHALEREIN_ADMIN_TOKEN", "dev-admin-token"),
-		hostID:            hostID,
-		restartAccess:     requiredEnv(t, "WHALEREIN_ACCEPTANCE_RESTART_ACCESS"),
-		restartBroker:     requiredEnv(t, "WHALEREIN_ACCEPTANCE_RESTART_BROKER"),
-		restartPostgres:   get("WHALEREIN_ACCEPTANCE_RESTART_POSTGRES", ""),
-		stopAccess:        get("WHALEREIN_ACCEPTANCE_STOP_ACCESS", ""),
-		startAccess:       get("WHALEREIN_ACCEPTANCE_START_ACCESS", ""),
-		accessContainer:   get("WHALEREIN_ACCEPTANCE_ACCESS_CONTAINER", "whalerein-access"),
-		postgresContainer: get("WHALEREIN_ACCEPTANCE_POSTGRES_CONTAINER", "whalerein-postgres"),
+		root:            t,
+		mqttAddr:        get("WHALEREIN_ACCEPTANCE_MQTT", "127.0.0.1:1883"),
+		accessURL:       get("WHALEREIN_ACCEPTANCE_ACCESS", "http://127.0.0.1:8080"),
+		databasePath:    databasePath(t),
+		hostToken:       get("WHALEREIN_HOST_PROVISIONING_TOKEN", "dev-host-token"),
+		adminToken:      get("WHALEREIN_ADMIN_TOKEN", "dev-admin-token"),
+		hostID:          hostID,
+		restartAccess:   requiredEnv(t, "WHALEREIN_ACCEPTANCE_RESTART_ACCESS"),
+		restartBroker:   requiredEnv(t, "WHALEREIN_ACCEPTANCE_RESTART_BROKER"),
+		stopAccess:      get("WHALEREIN_ACCEPTANCE_STOP_ACCESS", ""),
+		startAccess:     get("WHALEREIN_ACCEPTANCE_START_ACCESS", ""),
+		accessContainer: get("WHALEREIN_ACCEPTANCE_ACCESS_CONTAINER", "whalerein-access"),
 	}
-	seedGrant(t, db, hostID, "accept-device-a-"+unique, "acceptance-device-a-"+unique)
-	seedGrant(t, db, hostID, "accept-device-b-"+unique, "acceptance-device-b-"+unique)
 	s.devices = []string{"accept-device-a-" + unique, "accept-device-b-" + unique}
 	s.tokens = []string{"acceptance-device-a-" + unique, "acceptance-device-b-" + unique}
-	t.Cleanup(func() {
-		ctx := context.Background()
-		for _, device := range s.devices {
-			_, _ = db.Exec(ctx, "DELETE FROM grants WHERE device_id=$1", device)
-			_, _ = db.Exec(ctx, "DELETE FROM device_credentials WHERE device_id=$1", device)
-			_, _ = db.Exec(ctx, "DELETE FROM devices WHERE device_id=$1", device)
-		}
-		_, _ = db.Exec(ctx, "DELETE FROM grants WHERE host_id=$1", hostID)
-		_, _ = db.Exec(ctx, "DELETE FROM hosts WHERE host_id=$1", hostID)
+	s.withStoppedDatabase(t, func(db *sql.DB) {
+		seedGrant(t, db, hostID, s.devices[0], s.tokens[0])
+		seedGrant(t, db, hostID, s.devices[1], s.tokens[1])
 	})
 	return s
 }
 
-func seedGrant(t *testing.T, db *pgxpool.Pool, hostID, deviceID, token string) {
+// withStoppedDatabase stops Access, opens the node database on the host, runs
+// the callback and starts Access again.
+//
+// Access holds the only live SQLite connection. Opening the same WAL database
+// from the host while Access serves it is not portable: a Docker Desktop bind
+// mount does not share the WAL index memory across the VM boundary, so a host
+// write can stay invisible to the container until it reopens. Every host-side
+// read or write therefore happens with Access stopped, which is also how an
+// operator would inspect the file.
+func (s *stack) withStoppedDatabase(t *testing.T, fn func(db *sql.DB)) {
 	t.Helper()
-	ctx := context.Background()
-	hash := sha256.Sum256([]byte(token))
-	if _, err := db.Exec(ctx, "INSERT INTO hosts (host_id) VALUES ($1) ON CONFLICT DO NOTHING", hostID); err != nil {
-		t.Fatalf("seed host: %v", err)
+	stop := requireConfig(t, "WHALEREIN_ACCEPTANCE_STOP_ACCESS", s.stopAccess)
+	start := requireConfig(t, "WHALEREIN_ACCEPTANCE_START_ACCESS", s.startAccess)
+	if _, err := runCommand(t, stop); err != nil {
+		t.Fatalf("stop Access for database access: %v", err)
 	}
-	if _, err := db.Exec(ctx, "INSERT INTO devices (device_id, public_key_fingerprint) VALUES ($1, '') ON CONFLICT DO NOTHING", deviceID); err != nil {
-		t.Fatalf("seed device: %v", err)
+	// A failed assertion must not leave the stack stopped for the next case.
+	defer runCommandBestEffort(start)
+	func() {
+		db := openDatabase(t, s.databasePath)
+		defer db.Close()
+		fn(db)
+	}()
+	if _, err := runCommand(t, start); err != nil {
+		t.Fatalf("start Access after database access: %v", err)
 	}
-	if _, err := db.Exec(ctx, "INSERT INTO device_credentials (auth_hash, device_id) VALUES ($1, $2) ON CONFLICT DO NOTHING", hash[:], deviceID); err != nil {
-		t.Fatalf("seed credential: %v", err)
-	}
-	if _, err := db.Exec(ctx, "INSERT INTO grants (host_id, device_id) VALUES ($1, $2) ON CONFLICT DO NOTHING", hostID, deviceID); err != nil {
-		t.Fatalf("seed grant: %v", err)
-	}
+	waitReady(t, s.accessURL)
 }
 
 func (s *stack) hostClient(t *testing.T) *mqttClient {
@@ -259,7 +250,7 @@ func (s *stack) hostClient(t *testing.T) *mqttClient {
 		HostId:            s.hostID,
 		ConnectedAtUnixMs: now,
 		Receive:           acceptanceAdvertisement(1),
-		RelayVersion:      relayEpochV5,
+		RelayVersion:      relayEpochV6,
 	})
 	if err != nil {
 		t.Fatalf("encode HostReady: %v", err)
@@ -270,7 +261,7 @@ func (s *stack) hostClient(t *testing.T) *mqttClient {
 		ResultBody:        ready,
 		CompletedAtUnixMs: now,
 		ProtocolVersion:   1,
-		RelayVersion:      relayEpochV5,
+		RelayVersion:      relayEpochV6,
 	})
 	if err != nil {
 		t.Fatalf("encode HostReady result: %v", err)
@@ -419,24 +410,8 @@ func waitReady(t *testing.T, accessURL string) {
 	t.Fatal("Access did not become ready")
 }
 
-func waitNotReady(t *testing.T, accessURL string) {
-	t.Helper()
-	deadline := time.Now().Add(60 * time.Second)
-	for time.Now().Before(deadline) {
-		response, err := http.Get(accessURL + "/readyz")
-		if err == nil {
-			response.Body.Close()
-			if response.StatusCode != http.StatusOK {
-				return
-			}
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-	t.Fatal("Access stayed ready on a read-only database")
-}
-
-// relayEpochV5 is the only relay contract Access admits (proto/v1/WIRE.md).
-const relayEpochV5 uint32 = 5
+// relayEpochV6 is the only relay contract Access admits (proto/v1/WIRE.md).
+const relayEpochV6 uint32 = 6
 
 // acceptanceAdvertisement is the Host receive budget the broker requires on
 // readiness; values mirror the packaged default transport profile.
@@ -449,7 +424,7 @@ func acceptanceAdvertisement(generation uint64) *whalereinv1.ReceiveAdvertisemen
 			TransferTimeoutMs: 120000,
 		},
 		ConnectionGeneration: generation,
-		RelayVersion:         relayEpochV5,
+		RelayVersion:         relayEpochV6,
 	}
 }
 
@@ -462,7 +437,7 @@ func eventPayload(hostID, deviceID string) []byte {
 		Ciphertext:      []byte("ciphertext-acceptance"),
 		TraceId:         "acceptance",
 		CreatedAtUnixMs: time.Now().UnixMilli(),
-		RelayVersion:    relayEpochV5,
+		RelayVersion:    relayEpochV6,
 	}
 	encoded, err := proto.Marshal(envelope)
 	if err != nil {
