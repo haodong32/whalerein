@@ -175,6 +175,7 @@ pub enum Right {
 pub enum OperationKind {
     ListInstances,
     ListSessions,
+    CreateSession,
     ReadHistory,
     ReadState,
     Watch,
@@ -201,6 +202,7 @@ impl OperationKind {
             Self::ListInstances | Self::ListSessions | Self::ReadHistory | Self::ReadState => {
                 Some(Right::Read)
             }
+            Self::CreateSession => Some(Right::Command),
             Self::Watch => Some(Right::Watch),
             Self::Send
             | Self::Interrupt
@@ -222,6 +224,7 @@ impl OperationKind {
         match self {
             Self::ListInstances => "list_instances",
             Self::ListSessions => "list_sessions",
+            Self::CreateSession => "create_session",
             Self::ReadHistory => "read_history",
             Self::ReadState => "read_state",
             Self::Watch => "watch",

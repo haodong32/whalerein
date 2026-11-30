@@ -569,6 +569,19 @@ impl AgentConnection for DshConnection {
         Ok(WatchStream { events: rx })
     }
 
+    async fn create_session(
+        &self,
+        request: whalerein_hub::CreateRequest,
+    ) -> Result<whalerein_hub::CreatedSession, AdapterError> {
+        let native_id = self
+            .create_session(request.cwd.as_deref(), request.preset.as_deref())
+            .await?;
+        Ok(whalerein_hub::CreatedSession {
+            native_id,
+            title: String::new(),
+        })
+    }
+
     async fn models(&self, _session: &NativeSessionId) -> Result<ModelCatalog, AdapterError> {
         if !self.capabilities.contains(&OperationKind::ListModels) {
             return Err(AdapterError::Unsupported);

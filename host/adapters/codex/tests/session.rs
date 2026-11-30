@@ -491,3 +491,31 @@ async fn identity_mismatch_is_refused_not_adopted() {
     };
     assert!(format!("{error}").contains("Codex home"), "{error}");
 }
+
+#[tokio::test]
+async fn create_session_starts_a_thread_and_lists_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = FakeStore::new(directory.path().join("codex-home"));
+    let server = FakeServer::start(Arc::clone(&store)).await;
+    let binary = fake_binary(directory.path());
+    let adapter = external_adapter(&store, &server.socket, &binary);
+    let connection = attach_connection(&adapter, &server.socket).await;
+
+    let created = connection
+        .create_session(whalerein_hub::CreateRequest {
+            request_id: "create-1".into(),
+            cwd: Some("/tmp/project".into()),
+            workspace: None,
+            preset: None,
+        })
+        .await
+        .unwrap();
+    assert!(created.native_id.0.starts_with("thr-"));
+
+    let page = connection.list_sessions(None).await.unwrap();
+    assert_eq!(page.completeness, Completeness::Complete);
+    assert!(page
+        .sessions
+        .iter()
+        .any(|summary| summary.native_id == created.native_id));
+}

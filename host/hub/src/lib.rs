@@ -24,7 +24,7 @@ pub mod types;
 pub mod util;
 
 pub use adapter::{
-    AdapterError, AgentAdapter, AgentConnection, AttachedInstance, DiscoveryCandidate, EndpointRef,
+    AdapterError, AgentAdapter, AgentConnection, AttachedInstance, CreateRequest, CreatedSession, DiscoveryCandidate, EndpointRef,
     InstallState, ModelCatalog, ModelOption, WatchStream,
 };
 pub use authority::{AuthorityBinding, AuthorityManager, AuthorityNamespace};

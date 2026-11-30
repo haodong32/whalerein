@@ -60,7 +60,5 @@ processes keep running; Hub never stops or restarts them on exit.
 - The crate exposes the Host service but does not implement the deployed
   MQTT 5 query lane, HTTPS durable command lane, Noise channels or Cloud
   enrollment client. Device journeys are not wired yet.
-- Routed session creation is not implemented in the Host dispatcher even
-  though the wire schema and clients carry a selector.
 - Codex App Server 0.130.0 has no authoritative pending-queue verbs.
 - Windows packaging and process-lifetime behavior are not verified.

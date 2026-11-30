@@ -44,6 +44,10 @@ pub enum HubError {
     NotChecked,
     #[error("instance is offline")]
     Offline,
+    #[error("several eligible source instances require an explicit selection")]
+    SelectionRequired,
+    #[error("no eligible source instance is available")]
+    InstanceUnavailable,
     #[error("session not found")]
     SessionNotFound,
     #[error("target was replaced by a newer runtime incarnation")]

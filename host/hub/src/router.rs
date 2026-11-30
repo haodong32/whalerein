@@ -48,11 +48,12 @@ use crate::store::{
     SessionRow, Store,
 };
 use crate::types::{
-    approval_digest_v2, digest_hex, ApprovalRequest, Decision, DeviceId, HistoryCursor,
-    HistoryMessage, Interests, NativeCommand, NativeSessionId, NativeTurnId, OperationKind,
-    PublicApprovalId, PublicQuestionId, PublicSessionId, QuestionAnswer, QuestionRequest,
-    QueueEntry, RejectCode, Rights, ServiceMode, SessionPage, SourceEvent, StoreKind, TurnInput,
-    VisibilityGeneration, CURRENT_PROTOCOL_VERSION,
+    approval_digest_v2, digest_hex, ApprovalRequest, Decision, DeviceId,
+    HistoryCursor, HistoryMessage, Interests, NativeCommand, NativeSessionId, NativeTurnId,
+    OperationKind, PublicApprovalId, PublicQuestionId, PublicSessionId, QuestionAnswer,
+    QuestionRequest, QueueEntry, RejectCode, Rights, ScopeProof, ServiceMode, SessionPage,
+    SessionSummary, SourceEvent, StoreKind, TurnInput, VisibilityGeneration,
+    CURRENT_PROTOCOL_VERSION,
 };
 use crate::util::{constant_time_eq, now_unix_ms, random_hex};
 
@@ -87,12 +88,19 @@ pub enum OperationTarget {
     Instance(String),
     /// Opaque public session id.
     Session(PublicSessionId),
+    /// Creation selects exactly one eligible instance by the Host.
+    Auto,
 }
 
 /// Typed operation input. The payload must agree with [`RoutedOperation::kind`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OperationPayload {
     None,
+    Create {
+        cwd: Option<String>,
+        workspace: Option<String>,
+        preset: Option<String>,
+    },
     ReadHistory {
         cursor: Option<HistoryCursor>,
         limit: usize,
@@ -1328,6 +1336,33 @@ impl Hub {
             });
         }
 
+        if matches!(operation.target, OperationTarget::Auto) {
+            if operation.kind != OperationKind::CreateSession {
+                return Err(HubError::InvalidRequest(
+                    "only session creation may select an instance automatically".into(),
+                ));
+            }
+            let mut eligible: Vec<InstanceRow> = self
+                .store
+                .instances(authority)?
+                .into_iter()
+                .filter(|row| {
+                    row.checked
+                        && row.availability == Availability::Online
+                        && row.capabilities.contains(&OperationKind::CreateSession)
+                })
+                .collect();
+            eligible.sort_by(|left, right| left.public_id.cmp(&right.public_id));
+            return match eligible.len() {
+                0 => Err(HubError::InstanceUnavailable),
+                1 => Ok(ResolvedTarget {
+                    instance: eligible.remove(0),
+                    session: None,
+                    attachment: None,
+                }),
+                _ => Err(HubError::SelectionRequired),
+            };
+        }
         let (instance, session) = match &operation.target {
             OperationTarget::Instance(public_id) => {
                 let instance = self
@@ -1335,6 +1370,11 @@ impl Hub {
                     .instance_by_public(authority, public_id)?
                     .ok_or(HubError::InstanceNotFound)?;
                 (instance, None)
+            }
+            OperationTarget::Auto => {
+                return Err(HubError::InvalidRequest(
+                    "automatic selection is not valid for this operation".into(),
+                ))
             }
             OperationTarget::Session(public_session) => {
                 let session = self
@@ -1367,7 +1407,9 @@ impl Hub {
     ) -> HubResult<()> {
         if matches!(
             kind,
-            OperationKind::ListInstances | OperationKind::ListSessions
+            OperationKind::ListInstances
+                | OperationKind::ListSessions
+                | OperationKind::CreateSession
         ) {
             return Ok(());
         }
@@ -1954,6 +1996,85 @@ impl Hub {
                 Err(error) => NativeCallOutcome::from_hub_error(&error),
             };
         }
+        if matches!(&operation.kind, OperationKind::CreateSession) {
+            let (cwd, workspace, preset) = match &operation.payload {
+                OperationPayload::Create {
+                    cwd,
+                    workspace,
+                    preset,
+                } => (cwd.clone(), workspace.clone(), preset.clone()),
+                _ => (None, None, None),
+            };
+            let request = crate::CreateRequest {
+                request_id: operation.operation_id.clone(),
+                cwd: cwd.clone(),
+                workspace,
+                preset,
+            };
+            let call = attached.connection.create_session(request);
+            let created = match tokio::time::timeout(deadline, call).await {
+                Err(_) => return NativeCallOutcome::Unknown("deadline exceeded".into()),
+                Ok(Err(error)) => return NativeCallOutcome::from_error(error),
+                Ok(Ok(created)) => created,
+            };
+            let store_scope = match &resolved.instance.store {
+                StoreKind::Isolated => None,
+                StoreKind::Shared { store_id, .. } => Some(store_id.clone()),
+            };
+            let summary = SessionSummary {
+                native_id: created.native_id.clone(),
+                title: if created.title.is_empty() {
+                    "New session".to_string()
+                } else {
+                    created.title
+                },
+                cwd,
+                updated_at_unix_ms: now_unix_ms(),
+                scope: ScopeProof {
+                    store_id: store_scope.clone(),
+                    proved_membership: true,
+                    evidence: "created on the selected instance".into(),
+                },
+                verified_target: true,
+            };
+            let generation = resolved.instance.visibility_generation;
+            match self.store.upsert_created_session(
+                authority,
+                &resolved.instance.registration,
+                generation,
+                &resolved.instance.incarnation,
+                &summary,
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return NativeCallOutcome::Rejected(
+                        RejectCode::StaleTarget,
+                        "the instance changed before creation completed".into(),
+                    )
+                }
+                Err(error) => return NativeCallOutcome::from_hub_error(&error.into()),
+            }
+            let public = match self.store.session_by_native(
+                authority,
+                &resolved.instance.registration,
+                &created.native_id.0,
+            ) {
+                Ok(Some(row)) => row.public_id,
+                _ => {
+                    return NativeCallOutcome::Rejected(
+                        RejectCode::Internal,
+                        "created session was not registered".into(),
+                    )
+                }
+            };
+            return NativeCallOutcome::Value(
+                ReceiptState::Confirmed,
+                serde_json::json!({
+                    "session_id": public,
+                    "instance_id": resolved.instance.public_id,
+                }),
+            );
+        }
         let session = match &resolved.session {
             Some(session) => session,
             None => {
@@ -2521,7 +2642,8 @@ fn payload_matches(kind: &OperationKind, payload: &OperationPayload) -> bool {
         (
             OperationKind::ReadHistory,
             OperationPayload::ReadHistory { .. }
-        ) | (OperationKind::Send, OperationPayload::SendText { .. })
+        ) | (OperationKind::CreateSession, OperationPayload::Create { .. })
+            | (OperationKind::Send, OperationPayload::SendText { .. })
             | (OperationKind::Send, OperationPayload::Steer { .. })
             | (OperationKind::Interrupt, OperationPayload::Interrupt { .. })
             | (OperationKind::Fork, OperationPayload::Fork { .. })
@@ -2676,6 +2798,16 @@ fn denial_for(error: &HubError) -> (JournalState, Option<RejectCode>, &'static s
             JournalState::Rejected,
             Some(RejectCode::Unsupported),
             "capability_missing",
+        ),
+        HubError::SelectionRequired => (
+            JournalState::Rejected,
+            Some(RejectCode::InvalidRequest),
+            "selection_required",
+        ),
+        HubError::InstanceUnavailable => (
+            JournalState::Rejected,
+            Some(RejectCode::NotFound),
+            "instance_unavailable",
         ),
         HubError::InstanceNotFound => (
             JournalState::Denied,

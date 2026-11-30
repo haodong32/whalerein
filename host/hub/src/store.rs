@@ -1344,6 +1344,33 @@ impl Store {
         Ok(true)
     }
 
+    /// Register one session created on the exact runtime. This never replaces
+    /// membership; it only adds or refreshes the created row.
+    pub fn upsert_created_session(
+        &self,
+        authority: &str,
+        registration: &str,
+        generation: u64,
+        incarnation: &str,
+        summary: &crate::types::SessionSummary,
+    ) -> StoreResult<bool> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let (checked, current, current_incarnation): (i64, u64, String) = tx.query_row(
+            "SELECT checked, visibility_generation, incarnation FROM instances
+             WHERE authority = ?1 AND registration = ?2",
+            params![authority, registration],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        if checked == 0 || current != generation || current_incarnation != incarnation {
+            tx.rollback()?;
+            return Ok(false);
+        }
+        Self::upsert_session_tx(&tx, authority, registration, incarnation, summary, generation)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub fn deactivate_sessions(&self, authority: &str, registration: &str) -> StoreResult<()> {
         self.lock().execute(
             "UPDATE sessions SET active = 0, stale = 1

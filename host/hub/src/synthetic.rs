@@ -136,6 +136,12 @@ impl SyntheticInstanceSpec {
     }
 
     /// Add every mutation capability.
+    /// Advertise and serve session creation.
+    pub fn with_create(mut self) -> Self {
+        self.capabilities.insert(OperationKind::CreateSession);
+        self
+    }
+
     pub fn with_send(mut self) -> Self {
         for kind in [
             OperationKind::Send,
@@ -450,6 +456,19 @@ impl AgentConnection for SyntheticConnection {
 
     fn capabilities(&self) -> &CapabilitySet {
         &self.capabilities
+    }
+
+    async fn create_session(
+        &self,
+        request: crate::CreateRequest,
+    ) -> Result<crate::CreatedSession, AdapterError> {
+        if !self.capabilities.contains(&OperationKind::CreateSession) {
+            return Err(AdapterError::Unsupported);
+        }
+        Ok(crate::CreatedSession {
+            native_id: NativeSessionId(format!("created-{}", request.request_id)),
+            title: "Created session".into(),
+        })
     }
 
     async fn list_sessions(&self, _cursor: Option<String>) -> Result<SessionPage, AdapterError> {

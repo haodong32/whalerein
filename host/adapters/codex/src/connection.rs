@@ -710,7 +710,7 @@ impl crate::AgentConnection for CodexConnection {
             "threadId": session.0,
             "limit": limit,
             "itemsView": "full",
-            "sortDirection": "ascending",
+            "sortDirection": "asc",
         });
         if let Some(cursor) = &cursor {
             params["cursor"] = json!(cursor.0);
@@ -801,6 +801,49 @@ impl crate::AgentConnection for CodexConnection {
             }
         });
         Ok(WatchStream { events })
+    }
+
+    async fn create_session(
+        &self,
+        request: whalerein_hub::CreateRequest,
+    ) -> Result<whalerein_hub::CreatedSession, AdapterError> {
+        let mut params = json!({});
+        if let Some(cwd) = request.cwd {
+            params["cwd"] = json!(cwd);
+        }
+        if let Some(preset) = request.preset {
+            params["config"] = json!({ "preset": preset });
+        }
+        let result = self
+            .rpc
+            .request(method::THREAD_START, params)
+            .await
+            .map_err(failure_to_error)?;
+        match result {
+            Ok(value) => {
+                let start: ThreadResumeResult = serde_json::from_value(value)
+                    .map_err(|error| AdapterError::Protocol(error.to_string()))?;
+                if start.thread.id.is_empty() {
+                    return Err(AdapterError::Protocol(
+                        "thread/start returned no thread id".into(),
+                    ));
+                }
+                let summary = self.summarize(&start.thread);
+                let title = summary.title.clone();
+                self.cache_thread(&start.thread, summary).await;
+                self.cache_selection(
+                    &start.thread.id,
+                    Some(start.model),
+                    start.reasoning_effort,
+                )
+                .await;
+                Ok(whalerein_hub::CreatedSession {
+                    native_id: NativeSessionId(start.thread.id),
+                    title,
+                })
+            }
+            Err(error) => Err(AdapterError::Protocol(error.message)),
+        }
     }
 
     async fn models(&self, _session: &NativeSessionId) -> Result<ModelCatalog, AdapterError> {

@@ -92,6 +92,9 @@ pub fn capability_set(features: &BTreeSet<BridgeFeature>) -> whalerein_hub::Capa
             capabilities.insert(operation.clone());
         }
     }
+    if features.contains(&BridgeFeature::SessionPrompt) {
+        capabilities.insert(OperationKind::CreateSession);
+    }
     capabilities
 }
 

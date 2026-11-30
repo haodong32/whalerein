@@ -104,6 +104,15 @@ pub trait AgentConnection: Send + Sync {
 
     async fn models(&self, session: &NativeSessionId) -> Result<ModelCatalog, AdapterError>;
 
+    /// Create one session on this exact instance. The target is already
+    /// authorized and selected by the Host.
+    async fn create_session(
+        &self,
+        _request: CreateRequest,
+    ) -> Result<CreatedSession, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+
     async fn queue(&self, session: &NativeSessionId) -> Result<Vec<QueueEntry>, AdapterError>;
 
     async fn approvals(
@@ -141,6 +150,22 @@ pub trait AgentConnection: Send + Sync {
 /// Events for one attached watch. Dropping the receiver detaches the watch.
 pub struct WatchStream {
     pub events: mpsc::Receiver<SourceEvent>,
+}
+
+/// Parameters for creating one session on a selected instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateRequest {
+    /// Client-minted identity for correlating the accepted creation.
+    pub request_id: String,
+    pub cwd: Option<String>,
+    pub workspace: Option<String>,
+    pub preset: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedSession {
+    pub native_id: NativeSessionId,
+    pub title: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

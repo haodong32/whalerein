@@ -123,6 +123,7 @@ impl CodexAdapter {
     fn capabilities() -> BTreeSet<crate::types::OperationKind> {
         [
             crate::types::OperationKind::ListSessions,
+            crate::types::OperationKind::CreateSession,
             crate::types::OperationKind::ReadHistory,
             crate::types::OperationKind::ReadState,
             crate::types::OperationKind::Watch,
