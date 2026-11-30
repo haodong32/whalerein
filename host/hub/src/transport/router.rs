@@ -13,8 +13,8 @@ use prost::Message as _;
 use whalerein_proto::{
     request_payload, response_payload, ChannelHello, ChannelReady, EncryptedFrame, ErrorCode,
     HostRequest, HostResult, ListSessions, OnlineStatus, PairingFinish, Ping, Pong, RequestKind,
-    RequestPayload, ResponsePayload, SessionList, SessionSummary, SourceAvailability,
-    SourceCatalog, SourceInstance,
+    RequestPayload, ResponsePayload, SessionList, SourceAvailability, SourceCatalog,
+    SourceInstance,
 };
 
 use super::crypto::{
@@ -1042,10 +1042,7 @@ impl HostRouter {
             }
             request_payload::Payload::UnwatchSession(unwatch) => self.unwatch_session(&unwatch),
             request_payload::Payload::CheckVersions(check) => self.check_versions(request, check),
-            request_payload::Payload::GetSession(_) => Err((
-                ErrorCode::UnsupportedCapability,
-                "session info is not served by this Host".into(),
-            )),
+            request_payload::Payload::GetSession(get) => self.get_session(device, get),
             request_payload::Payload::ReadMessageReply(reply) => {
                 self.read_message_reply(device, reply).await
             }
@@ -1053,6 +1050,9 @@ impl HostRouter {
                 ErrorCode::UnsupportedCapability,
                 "command result lookups are not served by this Host".into(),
             )),
+            request_payload::Payload::ReadSessionModel(read) => {
+                self.read_session_model(device, read).await
+            }
             other => {
                 let snapshot = matches!(
                     &other,
@@ -1061,6 +1061,92 @@ impl HostRouter {
                 self.operation(request, device, other, snapshot).await
             }
         }
+    }
+
+    fn get_session(
+        &self,
+        device: &DeviceId,
+        request: whalerein_proto::GetSession,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        let id = PublicSessionId::from_hex(&request.session_id)
+            .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))?;
+        let catalog = self.hub.catalog(device).map_err(hub_error)?;
+        for instance in catalog.instances {
+            let Ok(list) = self.hub.sessions(device, &instance.public_id) else {
+                continue;
+            };
+            if let Some(session) = list
+                .sessions
+                .into_iter()
+                .find(|session| session.session_id == id)
+            {
+                return Ok(ResponsePayload {
+                    payload: Some(response_payload::Payload::SessionInfo(proto_session(
+                        &instance.public_id,
+                        &instance.capabilities,
+                        session,
+                    ))),
+                    ..Default::default()
+                });
+            }
+        }
+        Err((ErrorCode::NotFound, "session not found".into()))
+    }
+
+    async fn read_session_model(
+        &self,
+        device: &DeviceId,
+        request: whalerein_proto::ReadSessionModel,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        let session = PublicSessionId::from_hex(&request.session_id)
+            .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))?;
+        let operation = RoutedOperation {
+            operation_id: hex::encode(crate::util::random_bytes(16)),
+            protocol_version: CURRENT_PROTOCOL_VERSION,
+            target: OperationTarget::Session(session),
+            kind: OperationKind::ReadState,
+            payload: OperationPayload::None,
+            deadline_ms: 30_000,
+        };
+        let receipt = self
+            .hub
+            .dispatch(device, operation)
+            .await
+            .map_err(hub_error)?;
+        if receipt.state != ReceiptState::Confirmed {
+            return Err((
+                error_code_for(receipt.detail.as_deref()),
+                receipt
+                    .detail
+                    .unwrap_or_else(|| "session state is unavailable".into()),
+            ));
+        }
+        let state: Option<crate::RuntimeState> = receipt
+            .result
+            .and_then(|value| serde_json::from_value(value).ok());
+        let choice = state.and_then(|state| {
+            state.selected_model.map(|model| {
+                let (provider, model) = model
+                    .split_once('/')
+                    .map(|(provider, model)| (provider.to_string(), model.to_string()))
+                    .unwrap_or_else(|| (String::new(), model));
+                whalerein_proto::ModelChoice {
+                    provider,
+                    model,
+                    effort: state.selected_effort,
+                }
+            })
+        });
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::SessionModel(
+                whalerein_proto::SessionModel {
+                    next: choice,
+                    pending_known: false,
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        })
     }
 
     async fn read_message_reply(
@@ -1383,13 +1469,7 @@ impl HostRouter {
         let sessions = list
             .sessions
             .into_iter()
-            .map(|session| SessionSummary {
-                session_id: session.session_id.as_str().to_string(),
-                title: session.title,
-                updated_at_unix_ms: session.updated_at_unix_ms,
-                instance_id: instance.public_id.clone(),
-                ..Default::default()
-            })
+            .map(|session| proto_session(&instance.public_id, &instance.capabilities, session))
             .collect();
         Ok(ResponsePayload {
             payload: Some(response_payload::Payload::SessionList(SessionList {
@@ -1541,6 +1621,22 @@ impl HostRouter {
 
     fn reply_empty(&self, request: &HostRequest, status: OnlineStatus) -> HostResult {
         self.reply(request, status, ErrorCode::Unspecified, "")
+    }
+}
+
+fn proto_session(
+    instance_id: &str,
+    operations: &[String],
+    session: crate::VisibleSession,
+) -> whalerein_proto::SessionSummary {
+    whalerein_proto::SessionSummary {
+        session_id: session.session_id.as_str().to_string(),
+        title: session.title,
+        created_at_unix_ms: 0,
+        updated_at_unix_ms: session.updated_at_unix_ms,
+        instance_id: instance_id.to_string(),
+        source_capabilities: Some(source_capabilities(operations)),
+        ..Default::default()
     }
 }
 

@@ -1879,14 +1879,11 @@ async fn unimplemented_query_families_fail_typed() {
     let (_hub, router, mut device) = fixture().await;
     establish(&router, &mut device).await;
     let session = "0123456789abcdef0123456789abcdef".to_string();
-    let payloads = vec![
-        request_payload::Payload::GetSession(whalerein_proto::GetSession {
-            session_id: session.clone(),
-        }),
-        request_payload::Payload::GetCommandResult(whalerein_proto::GetCommandResult {
+    let payloads = vec![request_payload::Payload::GetCommandResult(
+        whalerein_proto::GetCommandResult {
             command_id: "c".into(),
-        }),
-    ];
+        },
+    )];
     for (index, payload) in payloads.into_iter().enumerate() {
         let result = query_host(
             &router,
@@ -2467,14 +2464,14 @@ async fn version_checks_follow_the_active_watch() {
         panic!("sessions");
     };
     let session = sessions.sessions[0].session_id.clone();
-    let check = |id: &str| RequestPayload {
+    let check = || RequestPayload {
         payload: Some(request_payload::Payload::CheckVersions(
             whalerein_proto::CheckVersions {
                 session_id: session.clone(),
             },
         )),
     };
-    let before = query_host(&router, &mut device, "q-v-none", check("q-v-none")).await;
+    let before = query_host(&router, &mut device, "q-v-none", check()).await;
     assert_eq!(
         before.error_code,
         whalerein_proto::ErrorCode::NotFound as i32
@@ -2500,7 +2497,7 @@ async fn version_checks_follow_the_active_watch() {
     let response_payload::Payload::WatchReady(ready) = ready.payload.unwrap() else {
         panic!("watch ready");
     };
-    let versions = query(&router, &mut device, "q-v-check", check("q-v-check")).await;
+    let versions = query(&router, &mut device, "q-v-check", check()).await;
     let response_payload::Payload::VersionChecks(versions) = versions.payload.unwrap() else {
         panic!("version checks");
     };
@@ -2508,4 +2505,80 @@ async fn version_checks_follow_the_active_watch() {
     assert_eq!(first.watch_id, ready.watch_id);
     assert_eq!(first.projection_id, "whalerein/synthetic/v1");
     assert!(!first.live_epoch.is_empty());
+}
+
+#[tokio::test]
+async fn session_info_and_model_reads_are_served() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let sessions = query(
+        &router,
+        &mut device,
+        "q-s-list",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: None,
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(sessions) = sessions.payload.unwrap() else {
+        panic!("sessions");
+    };
+    let session = sessions.sessions[0].session_id.clone();
+    let info = query(
+        &router,
+        &mut device,
+        "q-s-info",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetSession(
+                whalerein_proto::GetSession {
+                    session_id: session.clone(),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionInfo(info) = info.payload.unwrap() else {
+        panic!("session info");
+    };
+    assert_eq!(info.session_id, session);
+    assert!(info.source_capabilities.is_some());
+
+    let model = query(
+        &router,
+        &mut device,
+        "q-s-model",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ReadSessionModel(
+                whalerein_proto::ReadSessionModel {
+                    session_id: session.clone(),
+                },
+            )),
+        },
+    )
+    .await;
+    assert!(matches!(
+        model.payload,
+        Some(response_payload::Payload::SessionModel(_))
+    ));
+
+    let missing = query_host(
+        &router,
+        &mut device,
+        "q-s-missing",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetSession(
+                whalerein_proto::GetSession {
+                    session_id: "ffffffffffffffffffffffffffffffff".into(),
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        missing.error_code,
+        whalerein_proto::ErrorCode::NotFound as i32
+    );
 }
