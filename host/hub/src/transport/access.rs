@@ -101,7 +101,11 @@ fn invitation_from_json(value: &serde_json::Value) -> Result<Invitation, AccessE
     let expires_at_unix_ms = value
         .get("expiresAtUnixMs")
         .or_else(|| value.get("expires_at_unix_ms"))
-        .and_then(serde_json::Value::as_i64)
+        .and_then(|value| {
+            value
+                .as_i64()
+                .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+        })
         .ok_or(AccessError::InvalidBody)?;
     Ok(Invitation {
         token: token.to_string(),

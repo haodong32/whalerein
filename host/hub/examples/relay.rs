@@ -1,0 +1,90 @@
+//! Run the Host relay against a real broker for local end-to-end checks.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use whalerein_hub::transport::access::AccessClient;
+use whalerein_hub::transport::crypto::HostIdentity;
+use whalerein_hub::transport::mqtt::{self, MqttConfig};
+use whalerein_hub::transport::router::HostRouter;
+use whalerein_hub::{
+    AuthorityId, Hub, HubConfig, ServiceMode, StoreKind, SyntheticAdapter, SyntheticInstanceSpec,
+};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let state = std::env::var("WHALEREIN_HUB_STATE_DIR").unwrap_or_else(|_| "/tmp/wr-relay".into());
+    let host_id = std::env::var("WHALEREIN_HUB_HOST_ID")?;
+    let broker = std::env::var("WHALEREIN_HUB_MQTT")?;
+    let (broker_host, broker_port) = broker.rsplit_once(':').expect("host:port");
+    let hub = Hub::open(HubConfig::new(std::path::Path::new(&state).join("host")))?;
+    if hub.authority().is_none() {
+        hub.set_authority(
+            AuthorityId::standalone("relay-example")?,
+            ServiceMode::Standalone,
+        )?;
+    }
+    let adapter = Arc::new(SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
+        "example",
+        "Example source",
+        "example",
+        StoreKind::Isolated,
+    )
+    .with_send()
+    .with_create()
+    .with_models()
+    .with_session(whalerein_hub::synthetic::session(
+        "native-1",
+        "Example session",
+        true,
+        true,
+        None,
+    ))]));
+    hub.register_adapter(adapter.clone())?;
+    let candidate = adapter.candidate("example").unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await?;
+    hub.set_checked(&instance.public_id, true)?;
+    hub.refresh_inventory(&instance.public_id).await?;
+
+    let identity = match std::env::var("WHALEREIN_HUB_HOST_KEY_HEX") {
+        Ok(hex) => {
+            let bytes = hex::decode(hex)?;
+            let key: [u8; 32] = bytes.try_into().map_err(|_| "key length")?;
+            HostIdentity::from_private(key)?
+        }
+        Err(_) => HostIdentity::generate(),
+    };
+    eprintln!("host_id={host_id}");
+    eprintln!("fingerprint={}", identity.fingerprint());
+    let router = HostRouter::new(Arc::clone(&hub), &host_id, identity.clone());
+    let (shutdown, receiver) = tokio::sync::watch::channel(false);
+    let config = MqttConfig {
+        host: broker_host.to_string(),
+        port: broker_port.parse()?,
+        client_id: format!("whalerein-host-{host_id}"),
+        username: format!("host:{host_id}"),
+        password: std::env::var("WHALEREIN_HUB_MQTT_PASSWORD").unwrap_or_default(),
+        keep_alive: Duration::from_secs(30),
+        tls: None,
+    };
+    tokio::spawn(mqtt::run(router, config, receiver));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    if let Ok(access) = std::env::var("WHALEREIN_HUB_ACCESS") {
+        match AccessClient::new(access)
+            .create_pairing_invitation(&host_id, &identity)
+            .await
+        {
+            Ok(invitation) => {
+                println!("PAIRING_URI={}", invitation.pairing_uri);
+                println!("EXPIRES_AT={}", invitation.expires_at_unix_ms);
+            }
+            Err(error) => eprintln!("invitation failed: {error}"),
+        }
+    }
+    eprintln!("relay running");
+    let _ = tokio::signal::ctrl_c().await;
+    let _ = shutdown.send(true);
+    hub.close();
+    Ok(())
+}

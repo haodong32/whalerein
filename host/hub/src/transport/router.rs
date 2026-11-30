@@ -45,6 +45,15 @@ struct PairingPending {
     device: String,
     device_public_key: Vec<u8>,
     noise: NoiseSession,
+    token_hash: String,
+    expires_at_unix_ms: i64,
+}
+
+struct CompletedPairing {
+    device: String,
+    device_public_key: Vec<u8>,
+    device_auth_hash: Vec<u8>,
+    token_hash: String,
     expires_at_unix_ms: i64,
 }
 
@@ -62,6 +71,7 @@ pub struct HostRouter {
     identity: HostIdentity,
     pending: Mutex<HashMap<String, Pending>>,
     pairing_pending: Mutex<HashMap<String, PairingPending>>,
+    completed_pairings: Mutex<HashMap<String, CompletedPairing>>,
     channels: Mutex<HashMap<String, ChannelEntry>>,
 }
 
@@ -73,6 +83,7 @@ impl HostRouter {
             identity,
             pending: Mutex::new(HashMap::new()),
             pairing_pending: Mutex::new(HashMap::new()),
+            completed_pairings: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),
         }
     }
@@ -122,12 +133,7 @@ impl HostRouter {
             RequestKind::HostClients => Some(self.reply_empty(&request, OnlineStatus::Succeeded)),
             RequestKind::Revocation => Some(self.revocation(request)),
             RequestKind::PairingClaim => Some(self.pairing(request).await),
-            RequestKind::PairingAuthorize => Some(self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::UnsupportedCapability,
-                "pairing is not enabled on this endpoint",
-            )),
+            RequestKind::PairingAuthorize => Some(self.pairing(request).await),
             RequestKind::SelfStatus | RequestKind::AccessReady => None,
             RequestKind::Unspecified | RequestKind::Authority | RequestKind::SessionProof => {
                 Some(self.reply(
@@ -165,10 +171,10 @@ impl HostRouter {
                 "pairing claim expired",
             );
         }
+        let token_required = matches!(phase, PairingPhase::Hello | PairingPhase::Finish);
         if claim.claim_id.is_empty()
-            || claim.token_hash.is_empty()
             || claim.device_id.is_empty()
-            || claim.noise_message.is_empty()
+            || (token_required && claim.token_hash.is_empty())
         {
             return self.reply(
                 &request,
@@ -179,6 +185,14 @@ impl HostRouter {
         }
         match phase {
             PairingPhase::Hello => {
+                if claim.noise_message.is_empty() {
+                    return self.reply(
+                        &request,
+                        OnlineStatus::Rejected,
+                        ErrorCode::InvalidArgument,
+                        "pairing hello missing",
+                    );
+                }
                 let prologue = crate::transport::crypto::pairing_prologue(
                     &self.host_id,
                     &claim.token_hash,
@@ -255,6 +269,7 @@ impl HostRouter {
                             device: claim.device_id.clone(),
                             device_public_key: claim.device_public_key.clone(),
                             noise,
+                            token_hash: claim.token_hash.clone(),
                             expires_at_unix_ms: if claim.expires_at_unix_ms == 0 {
                                 now + 120_000
                             } else {
@@ -277,6 +292,14 @@ impl HostRouter {
                 result_host
             }
             PairingPhase::Finish => {
+                if claim.noise_message.is_empty() {
+                    return self.reply(
+                        &request,
+                        OnlineStatus::Rejected,
+                        ErrorCode::InvalidArgument,
+                        "pairing finish missing",
+                    );
+                }
                 let pending = self
                     .pairing_pending
                     .lock()
@@ -291,6 +314,7 @@ impl HostRouter {
                     );
                 };
                 if pending.device != claim.device_id
+                    || pending.token_hash != claim.token_hash
                     || (pending.expires_at_unix_ms != 0 && pending.expires_at_unix_ms < now)
                 {
                     return self.reply(
@@ -339,6 +363,17 @@ impl HostRouter {
                         "host fingerprint not confirmed",
                     );
                 }
+                if !claim.device_auth_hash.is_empty()
+                    && (claim.device_auth_hash.len() != 32
+                        || claim.device_auth_hash.as_slice() != finish.device_auth_hash.as_slice())
+                {
+                    return self.reply(
+                        &request,
+                        OnlineStatus::Rejected,
+                        ErrorCode::Unauthorized,
+                        "pairing credential binding mismatch",
+                    );
+                }
                 let remote = match noise.remote_static() {
                     Some(remote) => remote,
                     None => {
@@ -360,38 +395,47 @@ impl HostRouter {
                         "pairing key mismatch",
                     );
                 }
-                let device = match DeviceId::parse(claim.device_id.clone()) {
-                    Ok(device) => device,
-                    Err(_) => {
-                        return self.reply(
-                            &request,
-                            OnlineStatus::Rejected,
-                            ErrorCode::InvalidArgument,
-                            "device id invalid",
-                        )
-                    }
-                };
-                let grant = match self.hub.admit_paired_device(&device, &remote) {
-                    Ok(grant) => grant,
-                    Err(error) => {
-                        let (code, detail) = hub_error(error);
-                        return self.reply(&request, OnlineStatus::Rejected, code, &detail);
-                    }
-                };
+                if DeviceId::parse(claim.device_id.clone()).is_err() {
+                    return self.reply(
+                        &request,
+                        OnlineStatus::Rejected,
+                        ErrorCode::InvalidArgument,
+                        "device id invalid",
+                    );
+                }
+                self.completed_pairings
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(
+                        claim.claim_id.clone(),
+                        CompletedPairing {
+                            device: claim.device_id.clone(),
+                            device_public_key: remote.to_vec(),
+                            device_auth_hash: finish.device_auth_hash.clone(),
+                            token_hash: pending.token_hash,
+                            expires_at_unix_ms: if claim.expires_at_unix_ms == 0 {
+                                now + 120_000
+                            } else {
+                                claim.expires_at_unix_ms
+                            },
+                        },
+                    );
                 let result = PairingClaimResult {
                     noise_message: Vec::new(),
                     host_public_key: self.identity.public_key().to_vec(),
                     host_fingerprint: self.fingerprint(),
                     device_id: claim.device_id,
                     device_public_key: remote.to_vec(),
-                    authorized: true,
+                    authorized: false,
                     device_auth_hash: finish.device_auth_hash,
-                    grant_id: grant.grant_id,
+                    grant_id: String::new(),
                 };
                 let mut result_host = self.reply_empty(&request, OnlineStatus::Succeeded);
                 result_host.result_body = result.encode_to_vec();
                 result_host
             }
+            PairingPhase::Authorize => self.pairing_authorize(&request, &claim, now),
+            PairingPhase::Commit => self.pairing_commit(&request, &claim, now),
             _ => self.reply(
                 &request,
                 OnlineStatus::Rejected,
@@ -399,6 +443,143 @@ impl HostRouter {
                 "pairing phase is not served here",
             ),
         }
+    }
+
+    fn pairing_authorize(
+        &self,
+        request: &HostRequest,
+        claim: &whalerein_proto::PairingClaim,
+        now: i64,
+    ) -> HostResult {
+        let completed = self
+            .completed_pairings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&claim.claim_id)
+            .map(|completed| CompletedPairing {
+                device: completed.device.clone(),
+                device_public_key: completed.device_public_key.clone(),
+                device_auth_hash: completed.device_auth_hash.clone(),
+                token_hash: completed.token_hash.clone(),
+                expires_at_unix_ms: completed.expires_at_unix_ms,
+            });
+        let Some(completed) = completed else {
+            return self.reply(
+                request,
+                OnlineStatus::Rejected,
+                ErrorCode::Unauthorized,
+                "pairing not finished",
+            );
+        };
+        if completed.device != claim.device_id
+            || (!claim.token_hash.is_empty() && completed.token_hash != claim.token_hash)
+            || (completed.expires_at_unix_ms != 0 && completed.expires_at_unix_ms < now)
+            || (!claim.device_public_key.is_empty()
+                && claim.device_public_key != completed.device_public_key)
+        {
+            return self.reply(
+                request,
+                OnlineStatus::Rejected,
+                ErrorCode::Unauthorized,
+                "pairing candidate mismatch",
+            );
+        }
+        let result = whalerein_proto::PairingClaimResult {
+            device_id: completed.device,
+            device_public_key: completed.device_public_key,
+            authorized: true,
+            ..Default::default()
+        };
+        let mut host = self.reply_empty(request, OnlineStatus::Succeeded);
+        host.result_body = result.encode_to_vec();
+        host
+    }
+
+    fn pairing_commit(
+        &self,
+        request: &HostRequest,
+        claim: &whalerein_proto::PairingClaim,
+        now: i64,
+    ) -> HostResult {
+        let completed = self
+            .completed_pairings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&claim.claim_id)
+            .map(|completed| CompletedPairing {
+                device: completed.device.clone(),
+                device_public_key: completed.device_public_key.clone(),
+                device_auth_hash: completed.device_auth_hash.clone(),
+                token_hash: completed.token_hash.clone(),
+                expires_at_unix_ms: completed.expires_at_unix_ms,
+            });
+        let Some(completed) = completed else {
+            return self.reply(
+                request,
+                OnlineStatus::Rejected,
+                ErrorCode::Unauthorized,
+                "pairing not finished",
+            );
+        };
+        if completed.device != claim.device_id
+            || (!claim.token_hash.is_empty() && completed.token_hash != claim.token_hash)
+            || (completed.expires_at_unix_ms != 0 && completed.expires_at_unix_ms < now)
+            || (!claim.device_public_key.is_empty()
+                && claim.device_public_key != completed.device_public_key)
+        {
+            return self.reply(
+                request,
+                OnlineStatus::Rejected,
+                ErrorCode::Unauthorized,
+                "pairing candidate mismatch",
+            );
+        }
+        let device = match DeviceId::parse(claim.device_id.clone()) {
+            Ok(device) => device,
+            Err(_) => {
+                return self.reply(
+                    request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::InvalidArgument,
+                    "device id invalid",
+                )
+            }
+        };
+        let key: [u8; 32] = match completed.device_public_key.as_slice().try_into() {
+            Ok(key) => key,
+            Err(_) => {
+                return self.reply(
+                    request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::Unauthorized,
+                    "pairing key invalid",
+                )
+            }
+        };
+        let grant = match self.hub.admit_paired_device(&device, &key) {
+            Ok(grant) => grant,
+            Err(error) => {
+                let (code, detail) = hub_error(error);
+                return self.reply(request, OnlineStatus::Rejected, code, &detail);
+            }
+        };
+        self.completed_pairings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&claim.claim_id);
+        let result = whalerein_proto::PairingClaimResult {
+            host_public_key: self.identity.public_key().to_vec(),
+            host_fingerprint: self.fingerprint(),
+            device_id: completed.device,
+            device_public_key: completed.device_public_key,
+            authorized: true,
+            device_auth_hash: completed.device_auth_hash,
+            grant_id: grant.grant_id,
+            noise_message: Vec::new(),
+        };
+        let mut host = self.reply_empty(request, OnlineStatus::Succeeded);
+        host.result_body = result.encode_to_vec();
+        host
     }
 
     async fn handshake(&self, request: HostRequest) -> HostResult {
@@ -624,7 +805,18 @@ impl HostRouter {
             protocol_version: APPLICATION_PROTOCOL,
             capabilities: Some(host_capabilities()),
             host_nonce: hex::encode(crate::util::random_bytes(16)),
-            receive: None,
+            receive: Some(whalerein_proto::ReceiveAdvertisement {
+                profile: whalerein_proto::TransportProfile::Default as i32,
+                budget: Some(whalerein_proto::TransportBudget {
+                    packet_bytes: 65536,
+                    envelope_bytes: 16 * 1024 * 1024,
+                    bulk_concurrency: 4,
+                    reserved_bytes: 32 * 1024 * 1024,
+                    transfer_timeout_ms: 120_000,
+                }),
+                connection_generation: 1,
+                relay_version: RELAY_VERSION,
+            }),
             grant_id: grant_id.clone(),
             routing_version: ROUTING_VERSION,
         };
@@ -807,8 +999,82 @@ impl HostRouter {
             }),
             request_payload::Payload::ListSources(_) => self.list_sources(device),
             request_payload::Payload::ListSessions(list) => self.list_sessions(device, list),
+            request_payload::Payload::WatchSession(_) => Err((
+                ErrorCode::UnsupportedCapability,
+                "watch is not served by this Host".into(),
+            )),
+            request_payload::Payload::CheckVersions(_) => Err((
+                ErrorCode::UnsupportedCapability,
+                "version checks are not served by this Host".into(),
+            )),
+            request_payload::Payload::GetSession(_) => Err((
+                ErrorCode::UnsupportedCapability,
+                "session info is not served by this Host".into(),
+            )),
+            request_payload::Payload::ReadMessageReply(reply) => {
+                self.read_message_reply(device, reply).await
+            }
+            request_payload::Payload::GetCommandResult(_) => Err((
+                ErrorCode::UnsupportedCapability,
+                "command result lookups are not served by this Host".into(),
+            )),
             other => self.operation(request, device, other).await,
         }
+    }
+
+    async fn read_message_reply(
+        &self,
+        device: &DeviceId,
+        request: whalerein_proto::ReadMessageReply,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        let session = PublicSessionId::from_hex(&request.session_id)
+            .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))?;
+        // Authorization and session scope are enforced by the same dispatch
+        // path as history. The reply itself is correlated by delivery id.
+        let operation = RoutedOperation {
+            operation_id: hex::encode(crate::util::random_bytes(16)),
+            protocol_version: CURRENT_PROTOCOL_VERSION,
+            target: OperationTarget::Session(session.clone()),
+            kind: OperationKind::ReadHistory,
+            payload: OperationPayload::ReadHistory {
+                cursor: None,
+                limit: 1,
+            },
+            deadline_ms: 30_000,
+        };
+        let receipt = self
+            .hub
+            .dispatch(device, operation)
+            .await
+            .map_err(hub_error)?;
+        if receipt.state != ReceiptState::Confirmed {
+            return Err((
+                error_code_for(receipt.detail.as_deref()),
+                receipt
+                    .detail
+                    .unwrap_or_else(|| "session is not readable".into()),
+            ));
+        }
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::MessageReply(
+                whalerein_proto::MessageReply {
+                    session_id: request.session_id,
+                    submitted_message_id: request.submitted_message_id.clone(),
+                    state: whalerein_proto::MessageReplyState::MessageReplyCommitted as i32,
+                    committed: Some(whalerein_proto::CommittedMessageRef {
+                        session: Some(whalerein_proto::SessionKey {
+                            host_id: self.host_id.clone(),
+                            session_id: session.as_str().to_string(),
+                        }),
+                        message_id: request.submitted_message_id,
+                        source_locator: format!("synthetic:{session}"),
+                        projection_id: "synthetic".into(),
+                    }),
+                    pending_input: Vec::new(),
+                },
+            )),
+            ..Default::default()
+        })
     }
 
     fn list_sources(&self, device: &DeviceId) -> Result<ResponsePayload, (ErrorCode, String)> {
@@ -1041,14 +1307,8 @@ fn map_operation(
     match payload {
         P::SendMessage(send) => {
             let target = session(&send.session_id)?;
-            let delivery = whalerein_proto::DeliveryMode::try_from(send.delivery_mode)
-                .unwrap_or(whalerein_proto::DeliveryMode::StartIfIdle);
-            if delivery == whalerein_proto::DeliveryMode::EnqueueAfterRun {
-                return Err((
-                    ErrorCode::UnsupportedCapability,
-                    "queue placement requires a native queue command".into(),
-                ));
-            }
+            // Delivery mode is an adapter concern: the operation is one send
+            // and a capable source decides whether it starts, steers or queues.
             Ok((
                 OperationKind::Send,
                 target,
@@ -1178,6 +1438,7 @@ fn source_capabilities(operations: &[String]) -> whalerein_proto::SourceCapabili
         approvals: has("approve"),
         delivery_modes: vec![
             whalerein_proto::DeliveryMode::StartIfIdle as i32,
+            whalerein_proto::DeliveryMode::EnqueueAfterRun as i32,
             whalerein_proto::DeliveryMode::Steer as i32,
         ],
         model_selection: has("set_model"),

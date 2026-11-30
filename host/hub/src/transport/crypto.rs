@@ -24,7 +24,7 @@ pub fn pairing_prologue(host_id: &str, token_hash_hex: &str, claim_id: &str) -> 
 }
 
 pub fn channel_prologue(host_id: &str, device_id: &str, channel_id: &str) -> String {
-    format!("whalerein/v1/channel|{host_id}|{device_id}|{channel_id}")
+    format!("whalerein/v2/channel|{host_id}|{device_id}|{channel_id}")
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -505,7 +505,7 @@ mod more_tests {
         );
         assert_eq!(
             channel_prologue("h", "d", "c"),
-            "whalerein/v1/channel|h|d|c"
+            "whalerein/v2/channel|h|d|c"
         );
         let aad = event_aad(&EventAad {
             host_id: "h",

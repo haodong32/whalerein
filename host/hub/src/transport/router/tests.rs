@@ -1074,7 +1074,7 @@ async fn a_standalone_pairing_claim_creates_the_host_grant() {
         device_id: PHONE.into(),
         host_id: "host-1".into(),
         host_fingerprint: fingerprint,
-        device_auth_hash: vec![1, 2, 3],
+        device_auth_hash: vec![1u8; 32],
     };
     let len = device
         .handshake
@@ -1089,7 +1089,7 @@ async fn a_standalone_pairing_claim_creates_the_host_grant() {
         device_public_key: device.public.to_vec(),
         expires_at_unix_ms: crate::util::now_unix_ms() + 30_000,
         grant_generation: 0,
-        device_auth_hash: vec![1, 2, 3],
+        device_auth_hash: vec![1u8; 32],
     };
     let result = router
         .handle(request(
@@ -1105,6 +1105,52 @@ async fn a_standalone_pairing_claim_creates_the_host_grant() {
         whalerein_proto::OnlineStatus::Succeeded as i32,
         "{result:?}"
     );
+    let reply = PairingClaimResult::decode(result.result_body.as_slice()).unwrap();
+    assert!(!reply.authorized);
+    assert!(!reply.device_public_key.is_empty());
+
+    // Access first authorizes the staged candidate, then commits the grant.
+    let authorize = PairingClaim {
+        claim_id: "claim-1".into(),
+        token_hash: "abcd".into(),
+        phase: PairingPhase::Authorize as i32,
+        noise_message: Vec::new(),
+        device_id: PHONE.into(),
+        device_public_key: device.public.to_vec(),
+        expires_at_unix_ms: crate::util::now_unix_ms() + 30_000,
+        grant_generation: 0,
+        device_auth_hash: vec![1u8; 32],
+    };
+    let result = router
+        .handle(request(
+            "p-auth",
+            RequestKind::PairingClaim,
+            &device,
+            authorize.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{result:?}"
+    );
+    let reply = PairingClaimResult::decode(result.result_body.as_slice()).unwrap();
+    assert!(reply.authorized, "{reply:?}");
+
+    let commit = PairingClaim {
+        phase: PairingPhase::Commit as i32,
+        ..authorize
+    };
+    let result = router
+        .handle(request(
+            "p-commit",
+            RequestKind::PairingClaim,
+            &device,
+            commit.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
     let reply = PairingClaimResult::decode(result.result_body.as_slice()).unwrap();
     assert!(reply.authorized);
     assert!(!reply.grant_id.is_empty());
@@ -1213,7 +1259,7 @@ async fn pairing_rejects_incomplete_expired_and_unconfirmed_claims() {
         .unwrap();
     assert_eq!(
         result.error_code,
-        whalerein_proto::ErrorCode::UnsupportedCapability as i32
+        whalerein_proto::ErrorCode::Unauthorized as i32
     );
 }
 
@@ -1396,18 +1442,46 @@ async fn listing_sessions_without_an_instance_is_unavailable() {
 }
 
 #[tokio::test]
-async fn an_enqueue_delivery_mode_is_typed_unsupported() {
+async fn an_enqueue_delivery_mode_is_forwarded_to_the_source() {
     let (hub, router, mut device) = fixture().await;
     attach_shared(&hub, "reg-a").await;
     establish(&router, &mut device).await;
-    let result = query_host(
+    let catalog = query(
+        &router,
+        &mut device,
+        "q-cat-e",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSources(
+                whalerein_proto::ListSources {},
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::SourceCatalog(catalog) = catalog.payload.unwrap() else {
+        panic!("catalog");
+    };
+    let sessions = query(
+        &router,
+        &mut device,
+        "q-list-e",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: Some(catalog.instances[0].instance_id.clone()),
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(sessions) = sessions.payload.unwrap() else {
+        panic!("sessions");
+    };
+    let response = query(
         &router,
         &mut device,
         "q-enqueue",
         RequestPayload {
             payload: Some(request_payload::Payload::SendMessage(
                 whalerein_proto::SendMessage {
-                    session_id: "0123456789abcdef0123456789abcdef".into(),
+                    session_id: sessions.sessions[0].session_id.clone(),
                     text: "later".into(),
                     delivery_mode: whalerein_proto::DeliveryMode::EnqueueAfterRun as i32,
                 },
@@ -1415,11 +1489,10 @@ async fn an_enqueue_delivery_mode_is_typed_unsupported() {
         },
     )
     .await;
-    assert_eq!(
-        result.error_code,
-        whalerein_proto::ErrorCode::UnsupportedCapability as i32,
-        "{result:?}"
-    );
+    assert!(matches!(
+        response.payload,
+        Some(response_payload::Payload::CommandAccepted(_))
+    ));
 }
 
 #[tokio::test]
@@ -1653,6 +1726,452 @@ async fn malformed_envelopes_and_authorize_requests_are_handled() {
         .unwrap();
     assert_eq!(
         authorize.error_code,
-        whalerein_proto::ErrorCode::UnsupportedCapability as i32
+        whalerein_proto::ErrorCode::InvalidArgument as i32
+    );
+}
+
+#[tokio::test]
+async fn message_replies_carry_a_committed_reference() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let catalog = query(
+        &router,
+        &mut device,
+        "q-cat-r",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSources(
+                whalerein_proto::ListSources {},
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::SourceCatalog(catalog) = catalog.payload.unwrap() else {
+        panic!("catalog");
+    };
+    let sessions = query(
+        &router,
+        &mut device,
+        "q-list-r",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: Some(catalog.instances[0].instance_id.clone()),
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(sessions) = sessions.payload.unwrap() else {
+        panic!("sessions");
+    };
+    let session = sessions.sessions[0].session_id.clone();
+    let reply = query(
+        &router,
+        &mut device,
+        "q-reply",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ReadMessageReply(
+                whalerein_proto::ReadMessageReply {
+                    session_id: session.clone(),
+                    submitted_message_id: "submitted-1".into(),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::MessageReply(reply) = reply.payload.unwrap() else {
+        panic!("reply");
+    };
+    assert_eq!(
+        reply.state,
+        whalerein_proto::MessageReplyState::MessageReplyCommitted as i32
+    );
+    let committed = reply.committed.unwrap();
+    assert_eq!(committed.message_id, "submitted-1");
+    assert_eq!(committed.session.unwrap().session_id, session);
+    assert!(!committed.source_locator.is_empty());
+    assert!(!committed.projection_id.is_empty());
+}
+
+#[tokio::test]
+async fn message_replies_are_scoped_and_typed() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let invalid = query_host(
+        &router,
+        &mut device,
+        "q-reply-bad",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ReadMessageReply(
+                whalerein_proto::ReadMessageReply {
+                    session_id: "not-hex".into(),
+                    submitted_message_id: "x".into(),
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        invalid.error_code,
+        whalerein_proto::ErrorCode::InvalidArgument as i32
+    );
+    let missing = query_host(
+        &router,
+        &mut device,
+        "q-reply-missing",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ReadMessageReply(
+                whalerein_proto::ReadMessageReply {
+                    session_id: "ffffffffffffffffffffffffffffffff".into(),
+                    submitted_message_id: "x".into(),
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        missing.error_code,
+        whalerein_proto::ErrorCode::NotFound as i32,
+        "{missing:?}"
+    );
+}
+
+#[tokio::test]
+async fn authorize_and_commit_require_a_staged_candidate() {
+    use whalerein_proto::{PairingClaim, PairingPhase};
+    let (_hub, router, device) = fixture().await;
+    for (id, phase) in [
+        ("s-auth", PairingPhase::Authorize),
+        ("s-commit", PairingPhase::Commit),
+    ] {
+        let claim = PairingClaim {
+            claim_id: "missing".into(),
+            token_hash: String::new(),
+            phase: phase as i32,
+            noise_message: Vec::new(),
+            device_id: PHONE.into(),
+            device_public_key: vec![0; 32],
+            expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
+            grant_generation: 0,
+            device_auth_hash: Vec::new(),
+        };
+        let result = router
+            .handle(request(
+                id,
+                RequestKind::PairingAuthorize,
+                &device,
+                claim.encode_to_vec(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            result.error_code,
+            whalerein_proto::ErrorCode::Unauthorized as i32,
+            "{id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unimplemented_query_families_fail_typed() {
+    let (_hub, router, mut device) = fixture().await;
+    establish(&router, &mut device).await;
+    let session = "0123456789abcdef0123456789abcdef".to_string();
+    let payloads = vec![
+        request_payload::Payload::WatchSession(whalerein_proto::WatchSession {
+            session_id: session.clone(),
+            interests: None,
+        }),
+        request_payload::Payload::CheckVersions(whalerein_proto::CheckVersions {
+            session_id: session.clone(),
+        }),
+        request_payload::Payload::GetSession(whalerein_proto::GetSession {
+            session_id: session.clone(),
+        }),
+        request_payload::Payload::GetCommandResult(whalerein_proto::GetCommandResult {
+            command_id: "c".into(),
+        }),
+    ];
+    for (index, payload) in payloads.into_iter().enumerate() {
+        let result = query_host(
+            &router,
+            &mut device,
+            &format!("q-unsupported-{index}"),
+            RequestPayload {
+                payload: Some(payload),
+            },
+        )
+        .await;
+        assert_eq!(
+            result.error_code,
+            whalerein_proto::ErrorCode::UnsupportedCapability as i32,
+            "{index}: {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pairing_finish_binds_the_client_credential() {
+    use sha2::{Digest, Sha256};
+    use whalerein_proto::{
+        PairingClaim, PairingClaimResult, PairingFinish, PairingHello, PairingPhase,
+    };
+    let (_hub, router, mut device) = fixture().await;
+    let prologue = crate::transport::crypto::pairing_prologue("host-1", "abcd", "claim-c");
+    device.handshake = Device::state(&device.private, &prologue);
+    let hello = PairingHello {
+        device_id: PHONE.into(),
+        host_id: "host-1".into(),
+        protocol_version: APPLICATION_PROTOCOL,
+        capabilities: None,
+        device_nonce: "n".into(),
+        display_name: "Phone".into(),
+        os: "ios".into(),
+    };
+    let mut message = vec![0u8; 4096];
+    let len = device
+        .handshake
+        .write_message(&hello.encode_to_vec(), &mut message)
+        .unwrap();
+    let claim = PairingClaim {
+        claim_id: "claim-c".into(),
+        token_hash: "abcd".into(),
+        phase: PairingPhase::Hello as i32,
+        noise_message: message[..len].to_vec(),
+        device_id: PHONE.into(),
+        device_public_key: Vec::new(),
+        expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
+        grant_generation: 0,
+        device_auth_hash: Vec::new(),
+    };
+    let result = router
+        .handle(request(
+            "pc-hello",
+            RequestKind::PairingClaim,
+            &device,
+            claim.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    let reply = PairingClaimResult::decode(result.result_body.as_slice()).unwrap();
+    let mut payload = vec![0u8; 4096];
+    device
+        .handshake
+        .read_message(&reply.noise_message, &mut payload)
+        .unwrap();
+    let fingerprint = hex::encode(Sha256::digest(&reply.host_public_key));
+    let finish = PairingFinish {
+        device_id: PHONE.into(),
+        host_id: "host-1".into(),
+        host_fingerprint: fingerprint,
+        device_auth_hash: vec![7u8; 32],
+    };
+    let len = device
+        .handshake
+        .write_message(&finish.encode_to_vec(), &mut message)
+        .unwrap();
+    let claim = PairingClaim {
+        claim_id: "claim-c".into(),
+        token_hash: "abcd".into(),
+        phase: PairingPhase::Finish as i32,
+        noise_message: message[..len].to_vec(),
+        device_id: PHONE.into(),
+        device_public_key: Vec::new(),
+        expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
+        grant_generation: 0,
+        device_auth_hash: vec![8u8; 32],
+    };
+    let result = router
+        .handle(request(
+            "pc-finish",
+            RequestKind::PairingClaim,
+            &device,
+            claim.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::Unauthorized as i32
+    );
+}
+
+#[tokio::test]
+async fn pairing_rejects_transcripts_that_are_not_pairing_messages() {
+    use whalerein_proto::{PairingClaim, PairingClaimResult, PairingHello, PairingPhase};
+    let (_hub, router, mut device) = fixture().await;
+    let prologue = crate::transport::crypto::pairing_prologue("host-1", "abcd", "claim-j");
+    device.handshake = Device::state(&device.private, &prologue);
+    let mut message = vec![0u8; 4096];
+    let len = device
+        .handshake
+        .write_message(b"not a pairing hello", &mut message)
+        .unwrap();
+    let claim = PairingClaim {
+        claim_id: "claim-j".into(),
+        token_hash: "abcd".into(),
+        phase: PairingPhase::Hello as i32,
+        noise_message: message[..len].to_vec(),
+        device_id: PHONE.into(),
+        device_public_key: Vec::new(),
+        expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
+        grant_generation: 0,
+        device_auth_hash: Vec::new(),
+    };
+    let result = router
+        .handle(request(
+            "pj-hello",
+            RequestKind::PairingClaim,
+            &device,
+            claim.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::InvalidArgument as i32
+    );
+
+    // A valid hello, then a transcript whose third message is not a
+    // PairingFinish payload.
+    device.handshake = Device::state(&device.private, &prologue);
+    let hello = PairingHello {
+        device_id: PHONE.into(),
+        host_id: "host-1".into(),
+        protocol_version: APPLICATION_PROTOCOL,
+        capabilities: None,
+        device_nonce: "n".into(),
+        display_name: "Phone".into(),
+        os: "ios".into(),
+    };
+    let len = device
+        .handshake
+        .write_message(&hello.encode_to_vec(), &mut message)
+        .unwrap();
+    let claim = PairingClaim {
+        claim_id: "claim-j".into(),
+        token_hash: "abcd".into(),
+        phase: PairingPhase::Hello as i32,
+        noise_message: message[..len].to_vec(),
+        device_id: PHONE.into(),
+        device_public_key: Vec::new(),
+        expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
+        grant_generation: 0,
+        device_auth_hash: Vec::new(),
+    };
+    let result = router
+        .handle(request(
+            "pj-hello-2",
+            RequestKind::PairingClaim,
+            &device,
+            claim.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    let reply = PairingClaimResult::decode(result.result_body.as_slice()).unwrap();
+    let mut payload = vec![0u8; 4096];
+    device
+        .handshake
+        .read_message(&reply.noise_message, &mut payload)
+        .unwrap();
+    let len = device
+        .handshake
+        .write_message(b"not a pairing finish", &mut message)
+        .unwrap();
+    let claim = PairingClaim {
+        phase: PairingPhase::Finish as i32,
+        noise_message: message[..len].to_vec(),
+        ..claim
+    };
+    let result = router
+        .handle(request(
+            "pj-finish",
+            RequestKind::PairingClaim,
+            &device,
+            claim.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::InvalidArgument as i32
+    );
+}
+
+#[tokio::test]
+async fn pairing_finish_must_name_the_host() {
+    use whalerein_proto::{
+        PairingClaim, PairingClaimResult, PairingFinish, PairingHello, PairingPhase,
+    };
+    let (_hub, router, mut device) = fixture().await;
+    let prologue = crate::transport::crypto::pairing_prologue("host-1", "abcd", "claim-h");
+    device.handshake = Device::state(&device.private, &prologue);
+    let hello = PairingHello {
+        device_id: PHONE.into(),
+        host_id: "host-1".into(),
+        protocol_version: APPLICATION_PROTOCOL,
+        capabilities: None,
+        device_nonce: "n".into(),
+        display_name: "Phone".into(),
+        os: "ios".into(),
+    };
+    let mut message = vec![0u8; 4096];
+    let len = device
+        .handshake
+        .write_message(&hello.encode_to_vec(), &mut message)
+        .unwrap();
+    let claim = PairingClaim {
+        claim_id: "claim-h".into(),
+        token_hash: "abcd".into(),
+        phase: PairingPhase::Hello as i32,
+        noise_message: message[..len].to_vec(),
+        device_id: PHONE.into(),
+        device_public_key: Vec::new(),
+        expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
+        grant_generation: 0,
+        device_auth_hash: Vec::new(),
+    };
+    let result = router
+        .handle(request(
+            "ph-hello",
+            RequestKind::PairingClaim,
+            &device,
+            claim.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    let reply = PairingClaimResult::decode(result.result_body.as_slice()).unwrap();
+    let mut payload = vec![0u8; 4096];
+    device
+        .handshake
+        .read_message(&reply.noise_message, &mut payload)
+        .unwrap();
+    let finish = PairingFinish {
+        device_id: PHONE.into(),
+        host_id: "other-host".into(),
+        host_fingerprint: String::new(),
+        device_auth_hash: Vec::new(),
+    };
+    let len = device
+        .handshake
+        .write_message(&finish.encode_to_vec(), &mut message)
+        .unwrap();
+    let claim = PairingClaim {
+        phase: PairingPhase::Finish as i32,
+        noise_message: message[..len].to_vec(),
+        ..claim
+    };
+    let result = router
+        .handle(request(
+            "ph-finish",
+            RequestKind::PairingClaim,
+            &device,
+            claim.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::Forbidden as i32
     );
 }

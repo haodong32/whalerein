@@ -95,6 +95,18 @@ async fn rejected_and_malformed_invitation_responses_are_typed() {
     assert!(matches!(error, AccessError::Rejected { status: 403 }));
     let _ = captured.await;
 
+    let (url, captured) = serve_once(
+        200,
+        r#"{"token":"t","hostId":"h","pairingUri":"u","expiresAtUnixMs":"123"}"#,
+    )
+    .await;
+    let invitation = AccessClient::new(url)
+        .create_pairing_invitation("host-1", &HostIdentity::generate())
+        .await
+        .unwrap();
+    assert_eq!(invitation.expires_at_unix_ms, 123);
+    let _ = captured.await;
+
     let (url, captured) = serve_once(200, r#"{"token":""}"#).await;
     let error = AccessClient::new(url)
         .create_pairing_invitation("host-1", &HostIdentity::generate())

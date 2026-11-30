@@ -166,6 +166,18 @@ fn host_ready(router: &HostRouter) -> HostReady {
         host_id: router.host_id().to_string(),
         connected_at_unix_ms: crate::util::now_unix_ms(),
         authorization_public_key: router.authorization_public_key().to_vec(),
+        receive: Some(whalerein_proto::ReceiveAdvertisement {
+            profile: whalerein_proto::TransportProfile::Default as i32,
+            budget: Some(whalerein_proto::TransportBudget {
+                packet_bytes: 65536,
+                envelope_bytes: 16 * 1024 * 1024,
+                bulk_concurrency: 4,
+                reserved_bytes: 32 * 1024 * 1024,
+                transfer_timeout_ms: 120_000,
+            }),
+            connection_generation: 1,
+            relay_version: RELAY_VERSION,
+        }),
         relay_version: RELAY_VERSION,
         display_name: std::env::var("WHALEREIN_HUB_DISPLAY_NAME").unwrap_or_default(),
         os_family: std::env::var("WHALEREIN_HUB_OS").unwrap_or_default(),
