@@ -39,6 +39,13 @@ struct ApprovalCardView: View {
                     // Verified, credential-masked facts from the Host
                     // projection. Nothing is inferred from the tool name.
                     reviewRows(review)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(
+                            [review.action, review.target, review.impact]
+                                .compactMap { $0 }
+                                .filter { !$0.isEmpty }
+                                .joined(separator: " ")
+                        )
                         .accessibilityIdentifier("approval.review.\(approval.approvalId)")
                 }
                 row(L10n.approvalReason, approval.reason)
