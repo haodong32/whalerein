@@ -185,6 +185,15 @@ pub fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Erro
     register_builtin_adapters(&hub, app);
     start_transport(&hub, &state, identity, cloud);
     state.set_hub(hub);
+    if std::env::var_os("WHALEREIN_HUB_OPEN_SETTINGS").is_some() {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            if let Err(error) = crate::windows::open(&app, crate::windows::WindowKind::Settings) {
+                eprintln!("open settings failed: {error}");
+            }
+        });
+    }
     Ok(())
 }
 
