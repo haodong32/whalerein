@@ -127,7 +127,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("fingerprint={}", identity.fingerprint());
     let router = HostRouter::new(Arc::clone(&hub), &host_id, identity.clone());
     if let Ok(url) = std::env::var("WHALEREIN_HUB_ACCESS") {
-        router.set_access(AccessClient::new(url));
+        let mut access = AccessClient::new(url);
+        if let Ok(token) = std::env::var("WHALEREIN_HUB_PROVISIONING_TOKEN") {
+            access = access.with_token(token);
+        }
+        router.set_access(access);
     }
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
     let config = MqttConfig {
@@ -143,10 +147,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::time::sleep(Duration::from_secs(1)).await;
 
     if let Ok(access) = std::env::var("WHALEREIN_HUB_ACCESS") {
-        match AccessClient::new(access)
-            .create_pairing_invitation(&host_id, &identity)
-            .await
-        {
+        let mut client = AccessClient::new(access);
+        if let Ok(token) = std::env::var("WHALEREIN_HUB_PROVISIONING_TOKEN") {
+            client = client.with_token(token);
+        }
+        match client.create_pairing_invitation(&host_id, &identity).await {
             Ok(invitation) => {
                 println!("PAIRING_URI={}", invitation.pairing_uri);
                 println!("EXPIRES_AT={}", invitation.expires_at_unix_ms);

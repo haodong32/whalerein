@@ -40,6 +40,7 @@ impl std::fmt::Debug for Invitation {
 pub struct AccessClient {
     base_url: String,
     http: reqwest::Client,
+    token: Option<String>,
 }
 
 impl AccessClient {
@@ -47,7 +48,16 @@ impl AccessClient {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             http: reqwest::Client::new(),
+            token: None,
         }
+    }
+
+    /// Standalone Access deployments authenticate Host provisioning with one
+    /// deployment-scoped token. Managed Cloud credentials are carried by the
+    /// Host broker credential instead.
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.token = Some(token.into());
+        self
     }
 
     /// Ask Access for one invitation bound to this Host.
@@ -64,11 +74,15 @@ impl AccessClient {
             "signedAtUnixMs": signed_at,
             "signature": STANDARD.encode(signature),
         });
-        let response = self
+        let mut request = self
             .http
             .post(format!("{}/v1/pairing/invitations", self.base_url))
             .header("content-type", "application/json")
-            .header("accept", "application/json")
+            .header("accept", "application/json");
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        let response = request
             .json(&body)
             .send()
             .await
