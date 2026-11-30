@@ -31,5 +31,6 @@ export function detectFeatures(ctx) {
   }
   if (ctx?.get?.('userQuestions')) features.push('question_answer')
   if (ctx?.get?.('approval')) features.push('approval_waterfall')
+  if (ctx?.get?.('attachments')) features.push('attachments')
   return features
 }

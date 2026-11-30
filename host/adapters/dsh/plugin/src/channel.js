@@ -73,6 +73,9 @@ export async function createChannelServer(options) {
     enrolledHub,
     onEnroll,
     onRevoke,
+    openAttachment,
+    pullAttachment,
+    closeAttachment,
     log = () => {},
   } = options
   let pinnedHub = enrolledHub ?? null
@@ -250,6 +253,33 @@ export async function createChannelServer(options) {
             await Promise.resolve(onRevoke?.()).catch(() => {})
             for (const socket of [...sockets]) socket.destroy()
             return
+          case 'attachment_open': {
+            if (typeof openAttachment !== 'function') {
+              reply({ type: 'response', id: frame.id, ok: false, error: { code: 'unsupported', message: 'attachments unavailable' } })
+              return
+            }
+            const result = await openAttachment(frame.attachment)
+            reply({ type: 'response', id: frame.id, ok: true, result })
+            return
+          }
+          case 'attachment_pull': {
+            if (typeof pullAttachment !== 'function') {
+              reply({ type: 'response', id: frame.id, ok: false, error: { code: 'unsupported', message: 'attachments unavailable' } })
+              return
+            }
+            const result = await pullAttachment(frame.handle, frame.offset, frame.length)
+            reply({ type: 'response', id: frame.id, ok: true, result })
+            return
+          }
+          case 'attachment_close': {
+            if (typeof closeAttachment !== 'function') {
+              reply({ type: 'response', id: frame.id, ok: false, error: { code: 'unsupported', message: 'attachments unavailable' } })
+              return
+            }
+            const result = await closeAttachment(frame.handle, frame.cancel === true)
+            reply({ type: 'response', id: frame.id, ok: true, result })
+            return
+          }
           case 'ping':
             reply({ type: 'response', id: frame.id, ok: true, result: { ok: true } })
             return

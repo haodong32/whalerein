@@ -42,6 +42,9 @@ async function start(options = {}) {
     enrolledHub: options.enrolledHub ?? null,
     onEnroll: options.onEnroll,
     onRevoke: options.onRevoke,
+    openAttachment: options.openAttachment,
+    pullAttachment: options.pullAttachment,
+    closeAttachment: options.closeAttachment,
   })
   serverRef = server
   return { server, arbiter }
@@ -401,3 +404,40 @@ test('a reset peer triggers the socket error handler', async (t) => {
   t.after(() => next.close())
   assert.equal((await next.hello()).type, 'hello_ok')
 })
+test('attachment ops are forwarded with bounded pull data', async (t) => {
+  const calls = []
+  const { server } = await start({
+    openAttachment: async (attachment) => {
+      calls.push(['open', attachment])
+      return { handle: 'h1', media_type: 'text/plain', name: 'a.txt', size: 5 }
+    },
+    pullAttachment: async (handle, offset, length) => {
+      calls.push(['pull', handle, offset, length])
+      return { data: 'aGVsbG8=', offset, final: true, total_size: 5 }
+    },
+    closeAttachment: async (handle, cancel) => {
+      calls.push(['close', handle, cancel])
+      return { closed: true, cancelled: cancel }
+    },
+  })
+  t.after(() => server.close())
+  const client = await FrameClient.open(server.port)
+  t.after(() => client.close())
+  await client.hello()
+  client.send({ type: 'request', id: 1, op: 'attachment_open', attachment: 'ref' })
+  const opened = await client.next()
+  assert.equal(opened.ok, true)
+  assert.equal(opened.result.handle, 'h1')
+  client.send({ type: 'request', id: 2, op: 'attachment_pull', handle: 'h1', offset: 0, length: 65536 })
+  const pulled = await client.next()
+  assert.equal(pulled.result.data, 'aGVsbG8=')
+  client.send({ type: 'request', id: 3, op: 'attachment_close', handle: 'h1', cancel: true })
+  const closed = await client.next()
+  assert.equal(closed.result.cancelled, true)
+  assert.deepEqual(calls, [
+    ['open', 'ref'],
+    ['pull', 'h1', 0, 65536],
+    ['close', 'h1', true],
+  ])
+})
+

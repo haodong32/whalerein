@@ -219,6 +219,37 @@ fn content_blocks(content: &Value) -> Vec<whalerein_hub::HistoryBlock> {
                     });
                 }
             }
+            Some("image") | Some("file") => {
+                let Some(attachment) = block.get("attachment") else {
+                    continue;
+                };
+                let attachment_id = attachment
+                    .get("attachmentId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if attachment_id.is_empty() {
+                    continue;
+                }
+                let media_type = attachment
+                    .get("mediaType")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let name = attachment
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let size = attachment
+                    .get("bytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default();
+                out.push(HistoryBlock::Attachment(whalerein_hub::AttachmentContent {
+                    media_type: media_type.to_string(),
+                    name: name.to_string(),
+                    size,
+                    available: true,
+                    reference: attachment.to_string(),
+                }));
+            }
             Some("tool-call") => {
                 let Some(call_id) = block.get("id").and_then(Value::as_str) else {
                     continue;

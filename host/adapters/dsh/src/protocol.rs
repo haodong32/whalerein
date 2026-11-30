@@ -36,10 +36,11 @@ pub enum BridgeFeature {
     SessionWait,
     QuestionAnswer,
     ApprovalWaterfall,
+    Attachments,
 }
 
 impl BridgeFeature {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::SessionList,
         Self::SessionEvents,
         Self::SessionState,
@@ -53,6 +54,7 @@ impl BridgeFeature {
         Self::SessionWait,
         Self::QuestionAnswer,
         Self::ApprovalWaterfall,
+        Self::Attachments,
     ];
 
     /// Operations advertised only after the live plugin proved the native
@@ -73,6 +75,7 @@ impl BridgeFeature {
             Self::SessionWait => &[],
             Self::QuestionAnswer => &[AnswerQuestion],
             Self::ApprovalWaterfall => &[Approve],
+            Self::Attachments => &[AttachmentOpen, AttachmentPull, AttachmentClose],
         }
     }
 
@@ -130,6 +133,18 @@ pub enum ChannelOp {
         decision: DecisionWire,
     },
     SubscribeApprovals,
+    AttachmentOpen {
+        attachment: String,
+    },
+    AttachmentPull {
+        handle: String,
+        offset: u64,
+        length: u32,
+    },
+    AttachmentClose {
+        handle: String,
+        cancel: bool,
+    },
     Revoke,
     Ping,
 }
