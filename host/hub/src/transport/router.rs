@@ -85,6 +85,11 @@ impl HostRouter {
         self.identity.fingerprint()
     }
 
+    /// Ed25519 key Access registers for Host-origin HTTP signatures.
+    pub fn authorization_public_key(&self) -> [u8; 32] {
+        self.identity.authorization_public_key()
+    }
+
     /// Handle one inbound `HostRequest`. `None` means the request is dropped
     /// without a result (a malformed self-status or an unknown device).
     pub async fn handle(&self, request: HostRequest) -> Option<HostResult> {

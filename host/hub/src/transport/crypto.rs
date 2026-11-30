@@ -54,13 +54,19 @@ pub enum CryptoError {
 pub struct HostIdentity {
     private: [u8; 32],
     public: [u8; 32],
+    signing: ed25519_dalek::SigningKey,
 }
 
 impl HostIdentity {
     pub fn from_private(private: [u8; 32]) -> Result<Self, CryptoError> {
         let secret = x25519_dalek::StaticSecret::from(private);
         let public = x25519_dalek::PublicKey::from(&secret).to_bytes();
-        Ok(Self { private, public })
+        let signing = ed25519_dalek::SigningKey::from_bytes(&private);
+        Ok(Self {
+            private,
+            public,
+            signing,
+        })
     }
 
     pub fn generate() -> Self {
@@ -82,6 +88,17 @@ impl HostIdentity {
         let mut hasher = sha2::Sha256::new();
         sha2::Digest::update(&mut hasher, self.public);
         hex::encode(hasher.finalize())
+    }
+
+    /// Ed25519 public key registered on the authenticated MQTT session.
+    pub fn authorization_public_key(&self) -> [u8; 32] {
+        self.signing.verifying_key().to_bytes()
+    }
+
+    /// Sign a Host-origin HTTP authorization message.
+    pub fn sign_authorization(&self, message: &[u8]) -> [u8; 64] {
+        use ed25519_dalek::Signer as _;
+        self.signing.sign(message).to_bytes()
     }
 
     fn session(&self, prologue: &str) -> Result<NoiseSession, CryptoError> {
@@ -593,6 +610,19 @@ mod misuse_tests {
         assert_eq!(identity.private_key(), &[4u8; 32]);
         assert_ne!(identity.public_key(), &[4u8; 32]);
         assert_eq!(identity.fingerprint(), identity.fingerprint());
+    }
+
+    #[test]
+    fn authorization_signatures_verify_against_the_registered_key() {
+        use ed25519_dalek::Verifier as _;
+        let identity = HostIdentity::from_private([6u8; 32]).unwrap();
+        let message = b"whalerein/v1/host-auth|invitation|host-1||1";
+        let signature = identity.sign_authorization(message);
+        let key =
+            ed25519_dalek::VerifyingKey::from_bytes(&identity.authorization_public_key()).unwrap();
+        let sig = ed25519_dalek::Signature::from_bytes(&signature);
+        assert!(key.verify(message, &sig).is_ok());
+        assert!(key.verify(b"other", &sig).is_err());
     }
 
     #[test]

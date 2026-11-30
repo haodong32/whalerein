@@ -241,8 +241,9 @@ fn start_transport(hub: &Arc<Hub>, state: &AppState, data_dir: &std::path::Path)
     let config = MqttConfig {
         host: host.to_string(),
         port,
-        client_id: format!("hub-{host_id}"),
-        username: std::env::var("WHALEREIN_HUB_MQTT_USER").unwrap_or_default(),
+        client_id: format!("whalerein-host-{host_id}"),
+        username: std::env::var("WHALEREIN_HUB_MQTT_USER")
+            .unwrap_or_else(|_| format!("host:{host_id}")),
         password: std::env::var("WHALEREIN_HUB_MQTT_PASSWORD").unwrap_or_default(),
         keep_alive: std::time::Duration::from_secs(30),
         tls: None,

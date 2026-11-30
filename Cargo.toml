@@ -36,6 +36,7 @@ prost = "0.14"
 rand = "0.9"
 rusqlite = { version = "0.37", features = ["bundled"] }
 snow = { version = "0.9", features = ["default-resolver", "risky-raw-split"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }

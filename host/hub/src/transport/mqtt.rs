@@ -111,7 +111,7 @@ pub async fn run(
                             }
                             let _ = client.subscribe(&topics.self_status_request, QoS::AtLeastOnce).await;
                             ready = true;
-                            let ready_body = host_ready(router.host_id());
+                            let ready_body = host_ready(&router);
                             let result = HostResult {
                                 request_id: String::new(),
                                 host_id: router.host_id().to_string(),
@@ -152,11 +152,14 @@ pub async fn run(
     }
 }
 
-fn host_ready(host_id: &str) -> HostReady {
+fn host_ready(router: &HostRouter) -> HostReady {
     HostReady {
-        host_id: host_id.to_string(),
+        host_id: router.host_id().to_string(),
         connected_at_unix_ms: crate::util::now_unix_ms(),
+        authorization_public_key: router.authorization_public_key().to_vec(),
         relay_version: RELAY_VERSION,
+        display_name: std::env::var("WHALEREIN_HUB_DISPLAY_NAME").unwrap_or_default(),
+        os_family: std::env::var("WHALEREIN_HUB_OS").unwrap_or_default(),
         ..Default::default()
     }
 }

@@ -16,6 +16,7 @@ rand = { workspace = true }
 prost = { workspace = true }
 rumqttc = "0.25"
 snow = { workspace = true }
+ed25519-dalek = { workspace = true }
 whalerein-proto = { workspace = true }
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 rusqlite = { workspace = true }
