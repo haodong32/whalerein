@@ -2,6 +2,9 @@
 
 use std::sync::{Arc, Mutex};
 
+use whalerein_hub::transport::crypto::HostIdentity;
+use whalerein_hub::transport::mqtt::{self, MqttConfig};
+use whalerein_hub::transport::router::HostRouter;
 use whalerein_hub::{AuthorityId, Hub, HubConfig, PairingInvitation, ServiceMode, ServiceStatus};
 
 /// One source the tray has discovered, cached so the UI can attach it later.
@@ -21,6 +24,7 @@ pub struct AppState {
     startup_error: Mutex<Option<String>>,
     pub(crate) discovery: Mutex<Vec<Discovered>>,
     pub(crate) pairing: Mutex<Option<PendingPairing>>,
+    transport_shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
 }
 
 impl AppState {
@@ -30,6 +34,7 @@ impl AppState {
             startup_error: Mutex::new(None),
             discovery: Mutex::new(Vec::new()),
             pairing: Mutex::new(None),
+            transport_shutdown: Mutex::new(None),
         }
     }
 
@@ -83,6 +88,14 @@ impl AppState {
     /// Stop remote admission and release the Host lock. Local agent processes
     /// are not ours to stop.
     pub fn shutdown(&self) {
+        if let Some(sender) = self
+            .transport_shutdown
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = sender.send(true);
+        }
         if let Some(hub) = self
             .hub
             .lock()
@@ -124,6 +137,7 @@ pub fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Erro
     }
 
     register_builtin_adapters(&hub, app);
+    start_transport(&hub, &state, &data_dir);
     state.set_hub(hub);
     Ok(())
 }
@@ -194,4 +208,78 @@ fn dsh_bundle_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
         return Some(development);
     }
     None
+}
+
+/// Start the relay transport when this installation has been provisioned with
+/// a Host identity and broker credentials.
+///
+/// The tray never prompts for these values: Cloud enrollment or Standalone
+/// setup writes them first. Until then the Host serves local windows only.
+fn start_transport(hub: &Arc<Hub>, state: &AppState, data_dir: &std::path::Path) {
+    let Ok(host_id) = std::env::var("WHALEREIN_HUB_HOST_ID") else {
+        return;
+    };
+    let Ok(broker) = std::env::var("WHALEREIN_HUB_MQTT") else {
+        return;
+    };
+    let Some((host, port)) = broker.rsplit_once(':') else {
+        state.set_startup_error("WHALEREIN_HUB_MQTT must be host:port");
+        return;
+    };
+    let Ok(port) = port.parse::<u16>() else {
+        state.set_startup_error("WHALEREIN_HUB_MQTT port is invalid");
+        return;
+    };
+    let identity = match load_host_identity(data_dir) {
+        Ok(identity) => identity,
+        Err(error) => {
+            state.set_startup_error(error);
+            return;
+        }
+    };
+    let router = HostRouter::new(Arc::clone(hub), &host_id, identity);
+    let config = MqttConfig {
+        host: host.to_string(),
+        port,
+        client_id: format!("hub-{host_id}"),
+        username: std::env::var("WHALEREIN_HUB_MQTT_USER").unwrap_or_default(),
+        password: std::env::var("WHALEREIN_HUB_MQTT_PASSWORD").unwrap_or_default(),
+        keep_alive: std::time::Duration::from_secs(30),
+        tls: None,
+    };
+    let (shutdown, receiver) = tokio::sync::watch::channel(false);
+    tauri::async_runtime::spawn(async move {
+        let _ = mqtt::run(router, config, receiver).await;
+    });
+    *state
+        .transport_shutdown
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(shutdown);
+}
+
+fn load_host_identity(data_dir: &std::path::Path) -> Result<HostIdentity, String> {
+    let path = data_dir.join("host-noise-key");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let bytes =
+            hex::decode(text.trim()).map_err(|_| "stored Host key is invalid".to_string())?;
+        let key: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| "stored Host key has the wrong length".to_string())?;
+        return HostIdentity::from_private(key)
+            .map_err(|_| "stored Host key is unusable".to_string());
+    }
+    let identity = HostIdentity::generate();
+    let private = identity_private(&identity);
+    std::fs::write(&path, format!("{}\n", hex::encode(private)))
+        .map_err(|_| "Host key could not be stored".to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(identity)
+}
+
+fn identity_private(identity: &HostIdentity) -> &[u8; 32] {
+    identity.private_key()
 }

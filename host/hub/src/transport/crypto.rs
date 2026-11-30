@@ -72,6 +72,11 @@ impl HostIdentity {
         &self.public
     }
 
+    /// Export the private key for owner-controlled secure storage.
+    pub fn private_key(&self) -> &[u8; 32] {
+        &self.private
+    }
+
     pub fn fingerprint(&self) -> String {
         hex::encode(self.public)
     }

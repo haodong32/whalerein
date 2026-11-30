@@ -55,10 +55,26 @@ Closing a window destroys its WebView. Quitting Hub stops remote admission,
 detaches watches and releases the Host state lock. Independently owned agent
 processes keep running; Hub never stops or restarts them on exit.
 
+## Relay transport
+
+`host/hub/src/transport/` implements the Host half of the relay:
+
+- one outbound MQTT 5 connection (no listener), `HostReady`, request and
+  self-status subscriptions, and `HostResult` replies;
+- Noise XX handshakes with a pinned device key, Split-key channels, request
+  and event AAD, and the authenticated replay window;
+- encrypted query/command dispatch into the Hub for ping, capabilities, the
+  source catalog, scoped session lists, model catalogs and the command family.
+
+The tray starts the transport only when `WHALEREIN_HUB_HOST_ID` and
+`WHALEREIN_HUB_MQTT=host:port` are provisioned, with optional
+`WHALEREIN_HUB_MQTT_USER` and `WHALEREIN_HUB_MQTT_PASSWORD`.
+
 ## Current limits
 
-- The crate exposes the Host service but does not implement the deployed
-  MQTT 5 query lane, HTTPS durable command lane, Noise channels or Cloud
-  enrollment client. Device journeys are not wired yet.
+- The transport has no Access enrollment or pairing flow, no TLS
+  configuration, no reference-object transfer, and no watch/event
+  publication yet. Command replies currently carry an accepted receipt rather
+  than the full typed result.
 - Codex App Server 0.130.0 has no authoritative pending-queue verbs.
 - Windows packaging and process-lifetime behavior are not verified.
