@@ -53,6 +53,58 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Ok(state) => println!("state={state:?}"),
                             Err(error) => println!("read_state rejected: {error}"),
                         }
+                        match attached.connection.models(&created.native_id).await {
+                            Ok(catalog) => {
+                                println!("models={}", catalog.models.len());
+                                for model in &catalog.models {
+                                    println!("model id={} label={}", model.id, model.label);
+                                }
+                                if let Some(model) = catalog.models.get(1) {
+                                    let outcome = attached
+                                        .connection
+                                        .execute(whalerein_hub_codex::NativeCommand::SetModel {
+                                            session: created.native_id.clone(),
+                                            model: model.id.clone(),
+                                            effort: None,
+                                        })
+                                        .await;
+                                    println!("set_model={outcome:?}");
+                                    if let Ok(state) =
+                                        attached.connection.read_state(&created.native_id).await
+                                    {
+                                        println!("state_after_model={state:?}");
+                                    }
+                                }
+                            }
+                            Err(error) => println!("models rejected: {error}"),
+                        }
+                        match attached
+                            .connection
+                            .execute(whalerein_hub_codex::NativeCommand::Fork {
+                                session: created.native_id.clone(),
+                                from_turn: None,
+                            })
+                            .await
+                        {
+                            Ok(whalerein_hub_codex::ExecutionOutcome::Confirmed(receipt)) => {
+                                println!("fork child={}", receipt.native_receipt);
+                                let child = whalerein_hub_codex::NativeSessionId(
+                                    receipt.native_receipt.clone(),
+                                );
+                                match attached.connection.read_state(&child).await {
+                                    Ok(state) => println!("child_state={state:?}"),
+                                    Err(error) => println!("child_state rejected: {error}"),
+                                }
+                                match attached.connection.read_history(&child, None, 20).await {
+                                    Ok(page) => {
+                                        println!("child_history={}", page.messages.len())
+                                    }
+                                    Err(error) => println!("child_history rejected: {error}"),
+                                }
+                            }
+                            Ok(other) => println!("fork rejected: {other:?}"),
+                            Err(error) => println!("fork failed: {error}"),
+                        }
                     }
                     Err(error) => println!("create rejected: {error}"),
                 }
