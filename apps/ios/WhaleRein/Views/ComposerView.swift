@@ -108,7 +108,6 @@ struct ComposerView: View {
                 .disabled(!model.canStop)
                 .accessibilityIdentifier("composer.stop")
             }
-            Spacer(minLength: 0)
             if model.watchEnded {
                 Text(L10n.conversationWatchEnded.key)
                     .font(.caption2)
@@ -124,6 +123,9 @@ struct ComposerView: View {
                 .accessibilityLabel(L10n.conversationReconnect.key)
                 .accessibilityValue(L10n.conversationWatchEndedHint.key)
             }
+            // Keep the reconnect control clear of the floating debug chip,
+            // which occupies the trailing edge in fixture builds.
+            Spacer(minLength: 0)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
