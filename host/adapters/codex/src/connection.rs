@@ -61,6 +61,8 @@ struct ThreadMeta {
 
 struct State {
     threads: Mutex<HashMap<String, ThreadMeta>>,
+    /// Threads created through this exact connection in a shared store.
+    created: std::sync::RwLock<HashSet<String>>,
     seen_items: Mutex<HashSet<String>>,
     deltas: Mutex<HashMap<String, String>>,
     approvals: ApprovalRegistry,
@@ -93,6 +95,7 @@ impl CodexConnection {
         let (events, _) = broadcast::channel::<SourceEvent>(512);
         let state = Arc::new(State {
             threads: Mutex::new(HashMap::new()),
+            created: std::sync::RwLock::new(HashSet::new()),
             seen_items: Mutex::new(HashSet::new()),
             deltas: Mutex::new(HashMap::new()),
             approvals: ApprovalRegistry::default(),
@@ -504,21 +507,38 @@ impl CodexConnection {
     }
 
     fn summarize(&self, thread: &NativeThread) -> SessionSummary {
-        let proved = match &self.scope.store {
-            StoreKind::Isolated => true,
-            StoreKind::Shared { .. } => thread
-                .path
-                .as_deref()
-                .map(|path| Path::new(path).starts_with(&self.scope.codex_home))
-                .unwrap_or(false),
+        // An isolated managed root proves instance membership. A shared store
+        // proves store-level visibility only: exposing the wider store needs an
+        // explicit owner choice, and a mutation needs a target this exact
+        // connection created.
+        let (proved, verified) = match &self.scope.store {
+            StoreKind::Isolated => (true, true),
+            StoreKind::Shared { .. } => {
+                let created = self
+                    .state
+                    .created
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .contains(&thread.id);
+                (false, created)
+            }
         };
         let evidence = match &self.scope.store {
             StoreKind::Isolated => "managed App Server with an isolated data root".to_string(),
-            StoreKind::Shared { .. } if proved => {
-                "rollout path resolves inside the configured Codex home".to_string()
+            StoreKind::Shared { .. } if verified => {
+                "shared store; created on this runtime".to_string()
             }
             StoreKind::Shared { .. } => {
-                "rollout path resolves outside the configured Codex home".to_string()
+                let inside = thread
+                    .path
+                    .as_deref()
+                    .map(|path| Path::new(path).starts_with(&self.scope.codex_home))
+                    .unwrap_or(false);
+                if inside {
+                    "shared store; explicit owner consent required".to_string()
+                } else {
+                    "session rollout is outside the configured Codex home".to_string()
+                }
             }
         };
         SessionSummary {
@@ -531,7 +551,7 @@ impl CodexConnection {
                 proved_membership: proved,
                 evidence,
             },
-            verified_target: proved,
+            verified_target: verified,
         }
     }
 
@@ -700,6 +720,7 @@ impl crate::AgentConnection for CodexConnection {
         cursor: Option<HistoryCursor>,
         limit: usize,
     ) -> Result<HistoryPage, AdapterError> {
+        self.ensure_thread(&session.0).await?;
         let limit = if limit == 0 {
             DEFAULT_HISTORY_LIMIT
         } else {
@@ -830,6 +851,11 @@ impl crate::AgentConnection for CodexConnection {
                 }
                 let summary = self.summarize(&start.thread);
                 let title = summary.title.clone();
+                self.state
+                    .created
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(start.thread.id.clone());
                 self.cache_thread(&start.thread, summary).await;
                 self.cache_selection(
                     &start.thread.id,

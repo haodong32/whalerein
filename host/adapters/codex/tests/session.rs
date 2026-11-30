@@ -36,8 +36,10 @@ async fn two_clients_share_one_server_and_observe_the_same_turn() {
         .iter()
         .find(|summary| summary.native_id == session(&thread))
         .expect("thread listed");
-    assert!(summary.scope.proved_membership);
-    assert!(summary.verified_target);
+    // An external App Server serves a shared store: listing it proves
+    // store-level visibility, not instance scope.
+    assert!(!summary.scope.proved_membership);
+    assert!(!summary.verified_target);
     assert_eq!(summary.title, "existing question");
 
     let mut watch = second
@@ -427,7 +429,7 @@ async fn reconnect_rejoins_the_same_store_with_a_new_incarnation() {
 }
 
 #[tokio::test]
-async fn shared_store_reports_only_path_derived_membership_evidence() {
+async fn shared_store_requires_explicit_owner_consent() {
     let directory = tempfile::tempdir().unwrap();
     let store = FakeStore::new(directory.path().join("codex-home"));
     let local = store.seed_thread("/tmp/project", "local").await;
@@ -449,12 +451,12 @@ async fn shared_store_reports_only_path_derived_membership_evidence() {
         .find(|summary| summary.native_id == session(&foreign))
         .unwrap();
 
-    assert!(local_summary.scope.proved_membership);
-    assert!(local_summary.verified_target);
+    assert!(!local_summary.scope.proved_membership);
+    assert!(!local_summary.verified_target);
     assert!(local_summary
         .scope
         .evidence
-        .contains("inside the configured Codex home"));
+        .contains("explicit owner consent"));
 
     assert!(!foreign_summary.scope.proved_membership);
     assert!(!foreign_summary.verified_target);
@@ -518,4 +520,44 @@ async fn create_session_starts_a_thread_and_lists_it() {
         .sessions
         .iter()
         .any(|summary| summary.native_id == created.native_id));
+}
+
+
+#[tokio::test]
+async fn a_shared_store_thread_is_verified_only_on_the_connection_that_created_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = FakeStore::new(directory.path().join("codex-home"));
+    let server = FakeServer::start(Arc::clone(&store)).await;
+    let binary = fake_binary(directory.path());
+    let adapter = external_adapter(&store, &server.socket, &binary);
+    let first = attach_connection(&adapter, &server.socket).await;
+    let second = attach_connection(&adapter, &server.socket).await;
+
+    let created = first
+        .create_session(whalerein_hub::CreateRequest {
+            request_id: "shared-create".into(),
+            cwd: Some("/tmp/project".into()),
+            workspace: None,
+            preset: None,
+        })
+        .await
+        .unwrap();
+
+    let first_page = first.list_sessions(None).await.unwrap();
+    let owned = first_page
+        .sessions
+        .iter()
+        .find(|summary| summary.native_id == created.native_id)
+        .expect("creator lists its thread");
+    assert!(!owned.scope.proved_membership);
+    assert!(owned.verified_target);
+
+    let second_page = second.list_sessions(None).await.unwrap();
+    let other = second_page
+        .sessions
+        .iter()
+        .find(|summary| summary.native_id == created.native_id)
+        .expect("sibling lists the shared thread");
+    assert!(!other.scope.proved_membership);
+    assert!(!other.verified_target);
 }
