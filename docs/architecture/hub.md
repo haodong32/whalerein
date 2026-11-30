@@ -70,6 +70,8 @@ processes keep running; Hub never stops or restarts them on exit.
 - watch baselines, sealed history/reset events on the Host event topic,
   version checks and unwatch; question readiness with a complete empty
   inventory; revocation closes channels and watches;
+- referenced request bodies fetched from the Access relay directory with a
+  Host signature and verified for length and digest before decryption;
 - pairing claims: Noise hello, fingerprint confirmation, device-key proof and
   the Host-owned grant at finish;
 - HostReady with the Ed25519 authorization key Access registers for
