@@ -183,6 +183,8 @@ async fn fixture() -> (Arc<Hub>, HostRouter, Device) {
     )
     .unwrap();
     let router = HostRouter::new(hub.clone(), "host-1", HostIdentity::generate());
+    let (outbox, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    router.set_outbox(outbox);
     // Keep the temp dir alive for the duration of the test.
     std::mem::forget(dir);
     (hub, router, device)
@@ -1878,13 +1880,6 @@ async fn unimplemented_query_families_fail_typed() {
     establish(&router, &mut device).await;
     let session = "0123456789abcdef0123456789abcdef".to_string();
     let payloads = vec![
-        request_payload::Payload::WatchSession(whalerein_proto::WatchSession {
-            session_id: session.clone(),
-            interests: None,
-        }),
-        request_payload::Payload::CheckVersions(whalerein_proto::CheckVersions {
-            session_id: session.clone(),
-        }),
         request_payload::Payload::GetSession(whalerein_proto::GetSession {
             session_id: session.clone(),
         }),
@@ -2258,4 +2253,259 @@ async fn history_reads_return_typed_text_changes() {
         message.blocks[0].content,
         Some(whalerein_proto::content_block::Content::Text(_))
     ));
+}
+
+#[tokio::test]
+async fn watch_returns_a_baseline_and_unwatch_clears_it() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let sessions = query(
+        &router,
+        &mut device,
+        "q-w-list",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: None,
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(sessions) = sessions.payload.unwrap() else {
+        panic!("sessions");
+    };
+    let session = sessions.sessions[0].session_id.clone();
+    let ready = query(
+        &router,
+        &mut device,
+        "q-watch",
+        RequestPayload {
+            payload: Some(request_payload::Payload::WatchSession(
+                whalerein_proto::WatchSession {
+                    session_id: session.clone(),
+                    interests: Some(whalerein_proto::ObservationInterests {
+                        conversation: true,
+                        questions: false,
+                    }),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::WatchReady(ready) = ready.payload.unwrap() else {
+        panic!("watch ready");
+    };
+    assert!(!ready.watch_id.is_empty());
+    let state = ready.state.unwrap();
+    assert_eq!(state.session.as_ref().unwrap().session_id, session);
+    assert!(!state.live_epoch.is_empty());
+    assert_eq!(state.projection_id, "whalerein/synthetic/v1");
+
+    let unwatch = query(
+        &router,
+        &mut device,
+        "q-unwatch",
+        RequestPayload {
+            payload: Some(request_payload::Payload::UnwatchSession(
+                whalerein_proto::UnwatchSession {
+                    watch_id: ready.watch_id,
+                },
+            )),
+        },
+    )
+    .await;
+    assert!(unwatch.payload.is_none());
+}
+
+#[tokio::test]
+async fn watch_events_are_sealed_for_the_device_channel() {
+    use chacha20poly1305::aead::{Aead, Payload as AeadPayload};
+    use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+
+    let channel = Arc::new(crate::transport::crypto::SecureChannel::new(
+        "channel-1",
+        ChannelKeys::new([1u8; 32], [2u8; 32]),
+    ));
+    let (outbox, mut published) = tokio::sync::mpsc::unbounded_channel();
+    let (events, receiver) = tokio::sync::mpsc::channel(4);
+    let (_cancel, cancel_rx) = tokio::sync::oneshot::channel();
+    let session = crate::PublicSessionId::from_hex("0123456789abcdef0123456789abcdef").unwrap();
+    let key = whalerein_proto::SessionKey {
+        host_id: "host-1".into(),
+        session_id: session.as_str().to_string(),
+    };
+    tokio::spawn(super::run_watch(
+        receiver,
+        cancel_rx,
+        super::WatchContext {
+            outbox,
+            channel: Arc::clone(&channel),
+            host_id: "host-1".into(),
+            device_id: PHONE.into(),
+            watch_id: "watch-1".into(),
+            session: key.clone(),
+        },
+    ));
+    events
+        .send(crate::RoutedEvent::HistoryBatch {
+            session: session.clone(),
+            from: None,
+            messages: vec![crate::HistoryMessage {
+                message_id: "m1".into(),
+                role: "assistant".into(),
+                text: "streamed".into(),
+            }],
+            cursor: crate::HistoryCursor("cursor-1".into()),
+        })
+        .await
+        .unwrap();
+
+    let super::Outbound::Event { envelope, .. } =
+        tokio::time::timeout(std::time::Duration::from_secs(2), published.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    let aad = crate::transport::crypto::event_aad(&crate::transport::crypto::EventAad {
+        host_id: "host-1",
+        device_id: PHONE,
+        channel_id: "channel-1",
+        created_at_unix_ms: envelope.created_at_unix_ms,
+    });
+    let cipher = ChaCha20Poly1305::new_from_slice(&[2u8; 32]).unwrap();
+    let plaintext = cipher
+        .decrypt(
+            Nonce::from_slice(&envelope.nonce),
+            AeadPayload {
+                msg: &envelope.ciphertext,
+                aad: &aad,
+            },
+        )
+        .unwrap();
+    let payload = whalerein_proto::EventPayload::decode(plaintext.as_slice()).unwrap();
+    let update = payload.update.unwrap();
+    assert_eq!(update.watch_id, "watch-1");
+    assert_eq!(update.session.as_ref().unwrap(), &key);
+    let whalerein_proto::session_update::Payload::History(batch) = update.payload.unwrap() else {
+        panic!("history update");
+    };
+    assert_eq!(batch.to_cursor, "cursor-1");
+    assert_eq!(batch.projection_id, "whalerein/synthetic/v1");
+    let message = batch.changes[0].message.as_ref().unwrap();
+    assert_eq!(message.role, whalerein_proto::MessageRole::Assistant as i32);
+    assert!(matches!(
+        message.blocks[0].content,
+        Some(whalerein_proto::content_block::Content::Text(_))
+    ));
+
+    let decrypt = |envelope: &whalerein_proto::EventEnvelope| {
+        let aad = crate::transport::crypto::event_aad(&crate::transport::crypto::EventAad {
+            host_id: "host-1",
+            device_id: PHONE,
+            channel_id: "channel-1",
+            created_at_unix_ms: envelope.created_at_unix_ms,
+        });
+        let cipher = ChaCha20Poly1305::new_from_slice(&[2u8; 32]).unwrap();
+        let plaintext = cipher
+            .decrypt(
+                Nonce::from_slice(&envelope.nonce),
+                AeadPayload {
+                    msg: &envelope.ciphertext,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        whalerein_proto::EventPayload::decode(plaintext.as_slice()).unwrap()
+    };
+
+    events
+        .send(crate::RoutedEvent::HistoryReset {
+            session: session.clone(),
+            reason: "projection changed".into(),
+        })
+        .await
+        .unwrap();
+    let super::Outbound::Event { envelope, .. } = published.recv().await.unwrap();
+    let payload = decrypt(&envelope);
+    let whalerein_proto::session_update::Payload::Reset(reset) =
+        payload.update.unwrap().payload.unwrap()
+    else {
+        panic!("reset update");
+    };
+    assert_eq!(reset.reason, "projection changed");
+
+    events
+        .send(crate::RoutedEvent::SessionWithdrawn {
+            instance: "i".into(),
+            session: session.clone(),
+        })
+        .await
+        .unwrap();
+    let super::Outbound::Event { envelope, .. } = published.recv().await.unwrap();
+    let payload = decrypt(&envelope);
+    let closed = payload.watch_closed.unwrap();
+    assert_eq!(closed.watch_id, "watch-1");
+    assert_eq!(closed.reason, "session_withdrawn");
+}
+
+#[tokio::test]
+async fn version_checks_follow_the_active_watch() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let sessions = query(
+        &router,
+        &mut device,
+        "q-v-list",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: None,
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(sessions) = sessions.payload.unwrap() else {
+        panic!("sessions");
+    };
+    let session = sessions.sessions[0].session_id.clone();
+    let check = |id: &str| RequestPayload {
+        payload: Some(request_payload::Payload::CheckVersions(
+            whalerein_proto::CheckVersions {
+                session_id: session.clone(),
+            },
+        )),
+    };
+    let before = query_host(&router, &mut device, "q-v-none", check("q-v-none")).await;
+    assert_eq!(
+        before.error_code,
+        whalerein_proto::ErrorCode::NotFound as i32
+    );
+
+    let ready = query(
+        &router,
+        &mut device,
+        "q-v-watch",
+        RequestPayload {
+            payload: Some(request_payload::Payload::WatchSession(
+                whalerein_proto::WatchSession {
+                    session_id: session.clone(),
+                    interests: Some(whalerein_proto::ObservationInterests {
+                        conversation: true,
+                        questions: false,
+                    }),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::WatchReady(ready) = ready.payload.unwrap() else {
+        panic!("watch ready");
+    };
+    let versions = query(&router, &mut device, "q-v-check", check("q-v-check")).await;
+    let response_payload::Payload::VersionChecks(versions) = versions.payload.unwrap() else {
+        panic!("version checks");
+    };
+    let first = &versions.checks[0];
+    assert_eq!(first.watch_id, ready.watch_id);
+    assert_eq!(first.projection_id, "whalerein/synthetic/v1");
+    assert!(!first.live_epoch.is_empty());
 }

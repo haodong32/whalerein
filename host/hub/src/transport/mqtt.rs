@@ -89,6 +89,8 @@ pub async fn run(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), MqttError> {
     let topics = Topics::new(router.host_id());
+    let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::unbounded_channel();
+    router.set_outbox(outbound_tx);
     loop {
         if *shutdown.borrow() {
             return Ok(());
@@ -106,6 +108,14 @@ pub async fn run(
         let mut ready = false;
         loop {
             tokio::select! {
+                Some(outbound) = outbound_rx.recv() => {
+                    if ready {
+                        let super::router::Outbound::Event { envelope, .. } = outbound;
+                        let _ = client
+                            .publish(&topics.event, QoS::AtLeastOnce, false, envelope.encode_to_vec())
+                            .await;
+                    }
+                }
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
                         let _ = client.disconnect().await;

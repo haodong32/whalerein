@@ -7,6 +7,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use tokio::sync::mpsc;
+
 use prost::Message as _;
 use whalerein_proto::{
     request_payload, response_payload, ChannelHello, ChannelReady, EncryptedFrame, ErrorCode,
@@ -32,6 +34,16 @@ pub const APPLICATION_PROTOCOL: u32 = 1;
 pub const ROUTING_VERSION: u32 = 1;
 
 const MAX_PENDING_HANDSHAKES: usize = 32;
+const WATCH_PROJECTION: &str = "whalerein/synthetic/v1";
+
+/// A message the transport must publish outside the request/result exchange.
+pub enum Outbound {
+    /// Encrypted Host event for Access to route to one device.
+    Event {
+        device_id: String,
+        envelope: whalerein_proto::EventEnvelope,
+    },
+}
 
 struct Pending {
     device: String,
@@ -57,6 +69,13 @@ struct CompletedPairing {
     expires_at_unix_ms: i64,
 }
 
+struct WatchEntry {
+    device: String,
+    channel_id: String,
+    session: String,
+    cancel: tokio::sync::oneshot::Sender<()>,
+}
+
 struct ChannelEntry {
     device: String,
     grant_id: String,
@@ -73,6 +92,8 @@ pub struct HostRouter {
     pairing_pending: Mutex<HashMap<String, PairingPending>>,
     completed_pairings: Mutex<HashMap<String, CompletedPairing>>,
     channels: Mutex<HashMap<String, ChannelEntry>>,
+    watches: Mutex<HashMap<String, WatchEntry>>,
+    outbox: Mutex<Option<mpsc::UnboundedSender<Outbound>>>,
 }
 
 impl HostRouter {
@@ -85,7 +106,24 @@ impl HostRouter {
             pairing_pending: Mutex::new(HashMap::new()),
             completed_pairings: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),
+            watches: Mutex::new(HashMap::new()),
+            outbox: Mutex::new(None),
         }
+    }
+
+    /// Attach the transport publisher. Called once before the broker loop.
+    pub fn set_outbox(&self, outbox: mpsc::UnboundedSender<Outbound>) {
+        *self
+            .outbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outbox);
+    }
+
+    fn outbox(&self) -> Option<mpsc::UnboundedSender<Outbound>> {
+        self.outbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn host_id(&self) -> &str {
@@ -999,14 +1037,11 @@ impl HostRouter {
             }),
             request_payload::Payload::ListSources(_) => self.list_sources(device),
             request_payload::Payload::ListSessions(list) => self.list_sessions(device, list),
-            request_payload::Payload::WatchSession(_) => Err((
-                ErrorCode::UnsupportedCapability,
-                "watch is not served by this Host".into(),
-            )),
-            request_payload::Payload::CheckVersions(_) => Err((
-                ErrorCode::UnsupportedCapability,
-                "version checks are not served by this Host".into(),
-            )),
+            request_payload::Payload::WatchSession(watch) => {
+                self.watch_session(request, device, watch).await
+            }
+            request_payload::Payload::UnwatchSession(unwatch) => self.unwatch_session(&unwatch),
+            request_payload::Payload::CheckVersions(check) => self.check_versions(request, check),
             request_payload::Payload::GetSession(_) => Err((
                 ErrorCode::UnsupportedCapability,
                 "session info is not served by this Host".into(),
@@ -1018,7 +1053,13 @@ impl HostRouter {
                 ErrorCode::UnsupportedCapability,
                 "command result lookups are not served by this Host".into(),
             )),
-            other => self.operation(request, device, other).await,
+            other => {
+                let snapshot = matches!(
+                    &other,
+                    request_payload::Payload::ReadHistory(read) if read.snapshot
+                );
+                self.operation(request, device, other, snapshot).await
+            }
         }
     }
 
@@ -1080,6 +1121,7 @@ impl HostRouter {
     fn history_response(
         &self,
         receipt: &crate::OperationReceipt,
+        snapshot: bool,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let value = receipt
             .result
@@ -1134,7 +1176,7 @@ impl HostRouter {
                     }),
                     cut_cursor: from.clone(),
                     complete: page.complete,
-                    snapshot: false,
+                    snapshot,
                     continuation: from,
                     projection_id: "whalerein/synthetic/v1".into(),
                     source: whalerein_proto::HistorySource::Online as i32,
@@ -1142,6 +1184,133 @@ impl HostRouter {
             )),
             ..Default::default()
         })
+    }
+
+    async fn watch_session(
+        &self,
+        request: &HostRequest,
+        device: &DeviceId,
+        watch: whalerein_proto::WatchSession,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        let session = PublicSessionId::from_hex(&watch.session_id)
+            .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))?;
+        let handle = self.hub.watch(device, &session).await.map_err(hub_error)?;
+        let channel = {
+            let channels = self
+                .channels
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entry = channels
+                .get(&request.channel_id)
+                .ok_or((ErrorCode::Unauthorized, "channel is not installed".into()))?;
+            Arc::clone(&entry.channel)
+        };
+        let outbox = self.outbox().ok_or((
+            ErrorCode::Unavailable,
+            "event transport is not ready".into(),
+        ))?;
+        let watch_id = hex::encode(crate::util::random_bytes(16));
+        let (cancel, cancel_rx) = tokio::sync::oneshot::channel();
+        self.watches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                watch_id.clone(),
+                WatchEntry {
+                    device: request.device_id.clone(),
+                    channel_id: request.channel_id.clone(),
+                    session: session.as_str().to_string(),
+                    cancel,
+                },
+            );
+        let key = whalerein_proto::SessionKey {
+            host_id: self.host_id.clone(),
+            session_id: session.as_str().to_string(),
+        };
+        let state = whalerein_proto::SessionState {
+            session: Some(key.clone()),
+            live_epoch: format!("watch:{watch_id}"),
+            revision: 0,
+            history_head: "history-start".into(),
+            run_phase: whalerein_proto::RunPhase::Idle as i32,
+            questions: None,
+            projection_id: WATCH_PROJECTION.into(),
+        };
+        tokio::spawn(run_watch(
+            handle.events,
+            cancel_rx,
+            WatchContext {
+                outbox,
+                channel,
+                host_id: self.host_id.clone(),
+                device_id: request.device_id.clone(),
+                watch_id: watch_id.clone(),
+                session: key,
+            },
+        ));
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::WatchReady(
+                whalerein_proto::WatchReady {
+                    watch_id,
+                    state: Some(state),
+                    lease_ms: 60_000,
+                    questions: None,
+                },
+            )),
+            ..Default::default()
+        })
+    }
+
+    fn check_versions(
+        &self,
+        request: &HostRequest,
+        check: whalerein_proto::CheckVersions,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        let watch = self
+            .watches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .find(|(_, entry)| {
+                entry.device == request.device_id
+                    && entry.channel_id == request.channel_id
+                    && entry.session == check.session_id
+            })
+            .map(|(watch_id, _)| watch_id.clone());
+        let Some(watch_id) = watch else {
+            return Err((ErrorCode::NotFound, "watch is not active".into()));
+        };
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::VersionChecks(
+                whalerein_proto::VersionChecks {
+                    checks: vec![whalerein_proto::VersionCheck {
+                        watch_id: watch_id.clone(),
+                        revision: 0,
+                        run_phase: whalerein_proto::RunPhase::Idle as i32,
+                        live_epoch: format!("watch:{watch_id}"),
+                        history_head: "history-end".into(),
+                        projection_id: WATCH_PROJECTION.into(),
+                        questions: None,
+                    }],
+                },
+            )),
+            ..Default::default()
+        })
+    }
+
+    fn unwatch_session(
+        &self,
+        unwatch: &whalerein_proto::UnwatchSession,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        if let Some(entry) = self
+            .watches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&unwatch.watch_id)
+        {
+            let _ = entry.cancel.send(());
+        }
+        Ok(ResponsePayload::default())
     }
 
     fn list_sources(&self, device: &DeviceId) -> Result<ResponsePayload, (ErrorCode, String)> {
@@ -1235,6 +1404,7 @@ impl HostRouter {
         request: &HostRequest,
         device: &DeviceId,
         payload: request_payload::Payload,
+        snapshot: bool,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let (kind, target, payload) = map_operation(payload)?;
         let is_history = kind == OperationKind::ReadHistory;
@@ -1258,7 +1428,13 @@ impl HostRouter {
         match receipt.state {
             ReceiptState::Confirmed => {
                 if is_history {
-                    return self.history_response(&receipt);
+                    if std::env::var("WR_DEBUG_HISTORY").is_ok() {
+                        eprintln!(
+                            "history receipt session={:?} result={:?}",
+                            receipt.session, receipt.result
+                        );
+                    }
+                    return self.history_response(&receipt, snapshot);
                 }
                 Ok(ResponsePayload {
                     payload: Some(response_payload::Payload::CommandAccepted(
@@ -1365,6 +1541,146 @@ impl HostRouter {
 
     fn reply_empty(&self, request: &HostRequest, status: OnlineStatus) -> HostResult {
         self.reply(request, status, ErrorCode::Unspecified, "")
+    }
+}
+
+fn event_batch(
+    from: Option<&crate::HistoryCursor>,
+    messages: Vec<crate::HistoryMessage>,
+    to: &crate::HistoryCursor,
+) -> whalerein_proto::HistoryBatch {
+    let changes = messages
+        .into_iter()
+        .map(|message| whalerein_proto::MessageUpsert {
+            message: Some(whalerein_proto::ConversationMessage {
+                message_id: message.message_id,
+                role: role_code(&message.role),
+                blocks: vec![whalerein_proto::ContentBlock {
+                    block_id: "text".into(),
+                    content: Some(whalerein_proto::content_block::Content::Text(
+                        whalerein_proto::TextContent { text: message.text },
+                    )),
+                }],
+                authored_at_unix_ms: 0,
+                delivery_id: String::new(),
+            }),
+            origin: None,
+        })
+        .collect();
+    whalerein_proto::HistoryBatch {
+        from_cursor: from
+            .map(|cursor| cursor.0.clone())
+            .unwrap_or_else(|| "history-start".into()),
+        to_cursor: to.0.clone(),
+        batch_id: hex::encode(crate::util::random_bytes(16)),
+        changes,
+        projection_id: WATCH_PROJECTION.into(),
+    }
+}
+
+struct WatchContext {
+    outbox: mpsc::UnboundedSender<Outbound>,
+    channel: Arc<SecureChannel>,
+    host_id: String,
+    device_id: String,
+    watch_id: String,
+    session: whalerein_proto::SessionKey,
+}
+
+async fn run_watch(
+    mut events: mpsc::Receiver<crate::RoutedEvent>,
+    mut cancel: tokio::sync::oneshot::Receiver<()>,
+    context: WatchContext,
+) {
+    let WatchContext {
+        outbox,
+        channel,
+        host_id,
+        device_id,
+        watch_id,
+        session,
+    } = context;
+    let emit = |payload: whalerein_proto::EventPayload| {
+        let created_at = crate::util::now_unix_ms();
+        let aad = crate::transport::crypto::EventAad {
+            host_id: &host_id,
+            device_id: &device_id,
+            channel_id: channel.channel_id(),
+            created_at_unix_ms: created_at,
+        };
+        let Ok(frame) = channel.seal_event(
+            &crate::transport::crypto::event_aad(&aad),
+            &payload.encode_to_vec(),
+        ) else {
+            return false;
+        };
+        outbox
+            .send(Outbound::Event {
+                device_id: device_id.clone(),
+                envelope: whalerein_proto::EventEnvelope {
+                    host_id: host_id.clone(),
+                    device_id: device_id.clone(),
+                    channel_id: channel.channel_id().to_string(),
+                    nonce: frame.nonce,
+                    ciphertext: frame.ciphertext,
+                    created_at_unix_ms: created_at,
+                    trace_id: String::new(),
+                    relay_version: RELAY_VERSION,
+                    payload_reference: None,
+                },
+            })
+            .is_ok()
+    };
+    loop {
+        tokio::select! {
+            _ = &mut cancel => return,
+            event = events.recv() => {
+                match event {
+                    Some(crate::RoutedEvent::HistoryBatch { from, messages, cursor, .. }) => {
+                        let update = whalerein_proto::SessionUpdate {
+                            watch_id: watch_id.clone(),
+                            session: Some(session.clone()),
+                            payload: Some(whalerein_proto::session_update::Payload::History(
+                                event_batch(from.as_ref(), messages, &cursor),
+                            )),
+                        };
+                        if !emit(whalerein_proto::EventPayload {
+                            update: Some(update),
+                            watch_closed: None,
+                        }) {
+                            return;
+                        }
+                    }
+                    Some(crate::RoutedEvent::HistoryReset { reason, .. }) => {
+                        let update = whalerein_proto::SessionUpdate {
+                            watch_id: watch_id.clone(),
+                            session: Some(session.clone()),
+                            payload: Some(whalerein_proto::session_update::Payload::Reset(
+                                whalerein_proto::HistoryReset { reason },
+                            )),
+                        };
+                        if !emit(whalerein_proto::EventPayload {
+                            update: Some(update),
+                            watch_closed: None,
+                        }) {
+                            return;
+                        }
+                    }
+                    Some(crate::RoutedEvent::SessionWithdrawn { .. }) | None => {
+                        let _ = emit(whalerein_proto::EventPayload {
+                            update: None,
+                            watch_closed: Some(whalerein_proto::WatchClosed {
+                                watch_id: watch_id.clone(),
+                                session: Some(session.clone()),
+                                reason: "session_withdrawn".into(),
+                            }),
+                        });
+                        return;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
     }
 }
 

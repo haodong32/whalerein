@@ -46,6 +46,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None,
     ))]));
     hub.register_adapter(adapter.clone())?;
+    let emitter = adapter.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        emitter.emit(
+            "example",
+            whalerein_hub::SourceEvent::HistoryBatch {
+                session: whalerein_hub::NativeSessionId("native-1".into()),
+                from: Some(whalerein_hub::HistoryCursor("history-end".into())),
+                messages: vec![whalerein_hub::HistoryMessage {
+                    message_id: "live-1".into(),
+                    role: "assistant".into(),
+                    text: "live event".into(),
+                }],
+                cursor: whalerein_hub::HistoryCursor("cursor-live-1".into()),
+            },
+        );
+    });
     let candidate = adapter.candidate("example").unwrap();
     let instance = hub.attach_candidate("synthetic", &candidate).await?;
     hub.set_checked(&instance.public_id, true)?;

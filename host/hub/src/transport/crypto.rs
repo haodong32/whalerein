@@ -252,7 +252,6 @@ pub struct SecureChannel {
     channel_id: String,
     keys: ChannelKeys,
     send_request: std::sync::atomic::AtomicU64,
-    send_event: std::sync::atomic::AtomicU64,
     recv_request: std::sync::Mutex<ReceiveWindow>,
 }
 
@@ -262,7 +261,6 @@ impl SecureChannel {
             channel_id: channel_id.into(),
             keys,
             send_request: std::sync::atomic::AtomicU64::new(0),
-            send_event: std::sync::atomic::AtomicU64::new(0),
             recv_request: std::sync::Mutex::new(ReceiveWindow::default()),
         }
     }
@@ -309,10 +307,11 @@ impl SecureChannel {
         self.seal(&self.keys.h2c, counter, aad, plaintext)
     }
 
-    /// Seal one host-to-device event frame on its own counter.
+    /// Seal one host-to-device event frame. Responses and events share the
+    /// h2c counter space, so a record can never reuse a nonce.
     pub fn seal_event(&self, aad: &[u8], plaintext: &[u8]) -> Result<EncryptedFrame, CryptoError> {
         let counter = self
-            .send_event
+            .send_request
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.seal(&self.keys.h2c, counter, aad, plaintext)
     }
