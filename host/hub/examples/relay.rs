@@ -115,13 +115,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     hub.set_checked(&instance.public_id, true)?;
     hub.refresh_inventory(&instance.public_id).await?;
 
+    let key_path = std::path::Path::new(&state).join("host-noise-key");
     let identity = match std::env::var("WHALEREIN_HUB_HOST_KEY_HEX") {
         Ok(hex) => {
             let bytes = hex::decode(hex)?;
             let key: [u8; 32] = bytes.try_into().map_err(|_| "key length")?;
             HostIdentity::from_private(key)?
         }
-        Err(_) => HostIdentity::generate(),
+        Err(_) => match std::fs::read_to_string(&key_path) {
+            Ok(text) => {
+                let bytes = hex::decode(text.trim())?;
+                let key: [u8; 32] = bytes.try_into().map_err(|_| "key length")?;
+                HostIdentity::from_private(key)?
+            }
+            Err(_) => {
+                let identity = HostIdentity::generate();
+                std::fs::write(
+                    &key_path,
+                    format!("{}\n", hex::encode(identity.private_key())),
+                )?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))?;
+                }
+                identity
+            }
+        },
     };
     eprintln!("host_id={host_id}");
     eprintln!("fingerprint={}", identity.fingerprint());
