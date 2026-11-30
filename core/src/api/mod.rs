@@ -99,7 +99,8 @@ pub use types::{
     QuestionAnswer, QuestionBatchInfo, QuestionFreshness, QuestionItemInfo, QuestionOptionInfo,
     QuestionPageInfo, QuestionReceiptInfo, QuestionStamp, QuestionView, RevocationOutcome,
     RevocationRetention, SessionCapabilities, SessionEvent, SessionEventPayload, SessionList,
-    SessionModel, SessionSummary, WaitInput, WaitObservation, WaitReason, WaitState,
+    SessionModel, SessionSummary, SourceAvailability, SourceCatalog, SourceInstance, WaitInput,
+    WaitObservation, WaitReason, WaitState,
 };
 
 // Delivery choices are Core-owned; wire conversion stays internal.

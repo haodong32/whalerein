@@ -7,7 +7,8 @@ pub mod noise;
 pub mod secrets;
 
 pub use channel::{
-    approval_digest, decode_frame, encode_frame, EventAad, RequestAad, SecureChannel,
+    approval_digest, approval_digest_v2, decode_frame, encode_frame, EventAad, RequestAad,
+    SecureChannel,
 };
 pub use identity::{
     load_device_identity, load_device_token, load_or_create_cache_key, store_device_identity,

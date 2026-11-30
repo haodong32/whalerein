@@ -26,6 +26,12 @@ fn invocation(config: &Path) -> Command {
     command
 }
 
+fn human_invocation(config: &Path) -> Command {
+    let mut command = binary();
+    command.arg("--config").arg(config);
+    command
+}
+
 fn outcome(result: &Output, code: i32) -> Value {
     assert_eq!(result.status.code(), Some(code), "{result:?}");
     let stdout = std::str::from_utf8(&result.stdout).unwrap();
@@ -673,6 +679,199 @@ fn history_without_a_pairing_is_a_single_error_envelope() {
     assert_eq!(value["command"], "session.history");
     assert_eq!(value["error"]["code"], "not_paired");
     assert!(result.stderr.is_empty());
+}
+
+fn routed_instance(id: &str, online: bool) -> whalerein_proto::SourceInstance {
+    whalerein_proto::SourceInstance {
+        instance_id: id.into(),
+        product: "codex".into(),
+        label: format!("{id} workstation"),
+        availability: if online {
+            whalerein_proto::SourceAvailability::SourceOnline as i32
+        } else {
+            whalerein_proto::SourceAvailability::SourceOffline as i32
+        },
+        checked: true,
+        store_scope: "isolated".into(),
+        capabilities: Some(whalerein_proto::SourceCapabilities {
+            history: true,
+            live_text: true,
+            approvals: true,
+            model_selection: true,
+            session_fork: true,
+            ..Default::default()
+        }),
+    }
+}
+
+#[test]
+fn sources_command_lists_the_catalog_with_human_and_json_output() {
+    let (_runtime, _temp, config, access) = paired_binary();
+    {
+        let mut host = access.host.lock().unwrap();
+        host.routing_version = 1;
+        host.visibility_generation = 3;
+        host.sources = vec![routed_instance("inst-a", true)];
+    }
+    let result = invocation(&config)
+        .args(["sources", "--host", "host-1"])
+        .output()
+        .unwrap();
+    let value = outcome(&result, 0);
+    assert_eq!(value["command"], "source.list");
+    assert_eq!(value["data"]["visibility_generation"], 3);
+    assert_eq!(value["data"]["routing_version"], 1);
+    assert_eq!(value["data"]["instances"][0]["instance_id"], "inst-a");
+    assert_eq!(value["data"]["instances"][0]["product"], "codex");
+    assert_eq!(value["data"]["instances"][0]["label"], "inst-a workstation");
+    assert_eq!(value["data"]["instances"][0]["availability"], "online");
+    assert_eq!(value["data"]["instances"][0]["checked"], true);
+
+    let human = human_invocation(&config)
+        .args(["sources", "--host", "host-1"])
+        .output()
+        .unwrap();
+    assert_eq!(human.status.code(), Some(0), "{human:?}");
+    let text = String::from_utf8(human.stdout).unwrap();
+    assert!(text.contains("inst-a"), "{text}");
+    assert!(text.contains("inst-a workstation"), "{text}");
+    assert!(text.contains("online"), "{text}");
+    assert!(text.contains("model-selection"), "{text}");
+
+    // `instances` is an accepted alias for the same leaf command.
+    let alias = human_invocation(&config)
+        .args(["instances", "--host", "host-1"])
+        .output()
+        .unwrap();
+    assert_eq!(alias.status.code(), Some(0), "{alias:?}");
+}
+
+#[test]
+fn session_create_and_model_catalog_require_an_instance_when_several_are_eligible() {
+    let (_runtime, _temp, config, access) = paired_binary();
+    {
+        let mut host = access.host.lock().unwrap();
+        host.routing_version = 1;
+        host.session_create_supported = true;
+        host.sources = vec![
+            routed_instance("inst-a", true),
+            routed_instance("inst-b", true),
+        ];
+    }
+
+    let create = invocation(&config)
+        .args(["session", "create", "--host", "host-1"])
+        .output()
+        .unwrap();
+    let value = outcome(&create, 2);
+    assert_eq!(value["command"], "session.create");
+    assert_eq!(value["error"]["code"], "selection_required");
+    assert!(value["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("--instance"));
+
+    let models = invocation(&config)
+        .args(["session", "models", "--host", "host-1"])
+        .output()
+        .unwrap();
+    let value = outcome(&models, 2);
+    assert_eq!(value["error"]["code"], "selection_required");
+
+    let routed = invocation(&config)
+        .args([
+            "session",
+            "models",
+            "--host",
+            "host-1",
+            "--instance",
+            "inst-b",
+        ])
+        .output()
+        .unwrap();
+    let value = outcome(&routed, 0);
+    assert_eq!(value["command"], "session.models");
+    assert_eq!(value["data"]["default_selection"]["provider"], "provider");
+
+    let created = invocation(&config)
+        .args([
+            "session",
+            "create",
+            "--host",
+            "host-1",
+            "--instance",
+            "inst-b",
+        ])
+        .output()
+        .unwrap();
+    let value = outcome(&created, 0);
+    assert_eq!(value["command"], "session.create");
+}
+
+#[test]
+fn an_unknown_instance_is_a_typed_unavailable_error() {
+    let (_runtime, _temp, config, access) = paired_binary();
+    {
+        let mut host = access.host.lock().unwrap();
+        host.routing_version = 1;
+        host.session_create_supported = true;
+        host.sources = vec![routed_instance("inst-a", true)];
+    }
+    let result = invocation(&config)
+        .args([
+            "session",
+            "create",
+            "--host",
+            "host-1",
+            "--instance",
+            "inst-missing",
+        ])
+        .output()
+        .unwrap();
+    let value = outcome(&result, 8);
+    assert_eq!(value["error"]["code"], "instance_unavailable");
+    assert!(value["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("inst-missing"));
+}
+
+#[test]
+fn session_list_shows_origin_instance_in_human_and_json_output() {
+    let (_runtime, _temp, config, access) = paired_binary();
+    {
+        let mut host = access.host.lock().unwrap();
+        host.routing_version = 1;
+        host.sessions = vec![whalerein_proto::SessionSummary {
+            session_id: "public-a".into(),
+            title: "Release".into(),
+            cwd: "/work".into(),
+            updated_at_unix_ms: 10,
+            running: false,
+            agent_available: true,
+            instance_id: "inst-a".into(),
+            source_capabilities: Some(whalerein_proto::SourceCapabilities {
+                model_selection: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+    }
+    let human = human_invocation(&config)
+        .args(["session", "list", "--host", "host-1"])
+        .output()
+        .unwrap();
+    assert_eq!(human.status.code(), Some(0), "{human:?}");
+    let text = String::from_utf8(human.stdout).unwrap();
+    assert!(text.contains("INSTANCE"), "{text}");
+    assert!(text.contains("inst-a"), "{text}");
+
+    let json = invocation(&config)
+        .args(["session", "list", "--host", "host-1"])
+        .output()
+        .unwrap();
+    let value = outcome(&json, 0);
+    assert_eq!(value["data"]["sessions"][0]["instance_id"], "inst-a");
 }
 
 fn paired_binary() -> (

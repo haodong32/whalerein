@@ -1088,8 +1088,60 @@ impl MobileCore {
         let input = crate::session_management::create_input(input)?;
         self.run(
             COMMAND_TIMEOUT,
-            crate::session_management::create_session(&self.core, &host_id, input),
+            crate::session_management::create_session(&self.core, &host_id, input, None),
         )
+    }
+
+    /// Create one Host session on an explicit source instance.
+    pub fn create_session_in_instance(
+        &self,
+        host_id: String,
+        input: crate::session_management::SessionCreateInputView,
+        instance_id: Option<String>,
+    ) -> Result<crate::session_management::SessionCreateResultView, MobileError> {
+        validate_id(&host_id)?;
+        if let Some(instance_id) = &instance_id {
+            validate_id(instance_id)?;
+        }
+        let input = crate::session_management::create_input(input)?;
+        self.run(
+            COMMAND_TIMEOUT,
+            crate::session_management::create_session(
+                &self.core,
+                &host_id,
+                input,
+                instance_id.as_deref(),
+            ),
+        )
+    }
+
+    /// Checked source catalog for one Host.
+    pub fn sources(
+        &self,
+        host_id: String,
+    ) -> Result<crate::session_management::SourceCatalogView, MobileError> {
+        validate_id(&host_id)?;
+        self.run(
+            QUERY_TIMEOUT,
+            crate::session_management::source_catalog(&self.core, &host_id),
+        )
+    }
+
+    /// List sessions for one Host, filtered to one source instance.
+    pub fn sessions_in_instance(
+        &self,
+        host_id: String,
+        instance_id: Option<String>,
+    ) -> Result<Vec<SessionSummaryView>, MobileError> {
+        validate_id(&host_id)?;
+        if let Some(instance_id) = &instance_id {
+            validate_id(instance_id)?;
+        }
+        let list = self.run(
+            QUERY_TIMEOUT,
+            self.core.sessions_for(&host_id, instance_id.as_deref()),
+        )?;
+        Ok(list.sessions.into_iter().map(Into::into).collect())
     }
 
     /// Read one Host-qualified session summary.
@@ -1130,7 +1182,23 @@ impl MobileCore {
         validate_id(&host_id)?;
         self.run(
             QUERY_TIMEOUT,
-            crate::session_management::model_catalog(&self.core, &host_id),
+            crate::session_management::model_catalog(&self.core, &host_id, None),
+        )
+    }
+
+    /// Read the model catalog of one explicit source instance.
+    pub fn model_catalog_in_instance(
+        &self,
+        host_id: String,
+        instance_id: Option<String>,
+    ) -> Result<crate::session_management::ModelCatalogView, MobileError> {
+        validate_id(&host_id)?;
+        if let Some(instance_id) = &instance_id {
+            validate_id(instance_id)?;
+        }
+        self.run(
+            QUERY_TIMEOUT,
+            crate::session_management::model_catalog(&self.core, &host_id, instance_id.as_deref()),
         )
     }
 
@@ -1170,7 +1238,42 @@ impl MobileCore {
         self.run(
             COMMAND_TIMEOUT,
             crate::session_management::select_session_model(
-                &self.core, &key, &provider, &model, effort,
+                &self.core, &key, &provider, &model, effort, None,
+            ),
+        )
+    }
+
+    /// Submit one model selection routed through an explicit source instance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_session_model_in_instance(
+        &self,
+        host_id: String,
+        session_id: String,
+        provider: String,
+        model: String,
+        effort: Option<String>,
+        instance_id: Option<String>,
+    ) -> Result<crate::session_management::ModelSelectionResultView, MobileError> {
+        validate_id(&host_id)?;
+        validate_id(&session_id)?;
+        validate_id(&provider)?;
+        validate_id(&model)?;
+        if let Some(effort) = &effort {
+            validate_id(effort)?;
+        }
+        if let Some(instance_id) = &instance_id {
+            validate_id(instance_id)?;
+        }
+        let key = crate::session_management::key(&host_id, &session_id);
+        self.run(
+            COMMAND_TIMEOUT,
+            crate::session_management::select_session_model(
+                &self.core,
+                &key,
+                &provider,
+                &model,
+                effort,
+                instance_id.as_deref(),
             ),
         )
     }

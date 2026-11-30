@@ -38,9 +38,10 @@ whalerein status
 whalerein login
 whalerein host list
 whalerein host connect <host-id>
+whalerein sources                 # checked source instances for the selected Host
 whalerein session list            # archived sessions are hidden
 whalerein session list --all      # include archived sessions
-whalerein session create
+whalerein session create --instance <instance-id>   # when several are eligible
 whalerein session history <session-id>
 whalerein session send <session-id> "Hello"
 ```
@@ -64,6 +65,9 @@ Compare the fingerprint with a value obtained from the Host. For
 non-interactive pairing, pass the verified `--fingerprint <hex>` or `--yes`.
 Use `--help` on each leaf command to see its arguments. Where supported,
 `--host <id>` follows the leaf command and overrides its Host selection.
+`--instance <id>` selects one shared source instance for `session create`,
+`session list`, `session models` and `session model set`; without it, one
+eligible instance is used directly and several are `selection_required`.
 Session IDs belong to the selected Host.
 
 ## Commands

@@ -378,6 +378,25 @@ pub struct FakeHost {
     pub last_hello_grant_id: String,
     /// Forces a different grant echo in `ChannelReady`, for mismatch tests.
     pub ready_grant_override: Option<String>,
+    /// Routed-source contract version advertised in `ChannelReady`. Zero
+    /// keeps the legacy base contract.
+    pub routing_version: u32,
+    /// Routed-source contract version the device sent in `ChannelHello`.
+    pub last_hello_routing_version: u32,
+    /// Instances served by `ListSources`.
+    pub sources: Vec<whalerein_proto::SourceInstance>,
+    /// Visibility generation served with the catalog.
+    pub visibility_generation: u64,
+    /// Forces `ListSources` to fail with this code.
+    pub list_sources_error: Option<ErrorCode>,
+    /// Number of `ListSources` queries served.
+    pub list_sources_calls: usize,
+    /// Instance filter received by the latest `ListSessions`.
+    pub last_list_sessions_instance: Option<String>,
+    /// Instance selector received by the latest `ListModels`.
+    pub last_list_models_instance: Option<String>,
+    /// Instance selector received by the latest `SelectSessionModel`.
+    pub last_select_model_instance: Option<String>,
     /// Overrides the Host receive advertisement in `ChannelReady`.
     pub channel_receive: Option<whalerein_proto::ReceiveAdvertisement>,
     /// Omits the Host receive advertisement to exercise the explicit failure.
@@ -804,6 +823,15 @@ impl FakeHost {
             drop_channel_after_command: false,
             reject_channel_handshakes: false,
             channel_capabilities: None,
+            routing_version: 0,
+            last_hello_routing_version: 0,
+            sources: Vec::new(),
+            visibility_generation: 1,
+            list_sources_error: None,
+            list_sources_calls: 0,
+            last_list_sessions_instance: None,
+            last_list_models_instance: None,
+            last_select_model_instance: None,
             last_hello_receive: None,
             last_hello_grant_id: String::new(),
             ready_grant_override: None,
@@ -1438,6 +1466,7 @@ impl FakeHost {
             ChannelHello::decode(payload.as_slice()).map_err(|_| ErrorCode::InvalidArgument)?;
         self.last_hello_receive = hello.receive;
         self.last_hello_grant_id = hello.grant_id.clone();
+        self.last_hello_routing_version = hello.routing_version;
         if hello.protocol_version != PROTOCOL_VERSION {
             return Err(ErrorCode::ProtocolVersionIncompatible);
         }
@@ -1466,6 +1495,7 @@ impl FakeHost {
                 .ready_grant_override
                 .clone()
                 .unwrap_or_else(|| hello.grant_id.clone()),
+            routing_version: self.routing_version,
         };
         let message = noise
             .write(&ready.encode_to_vec())
@@ -1519,22 +1549,46 @@ impl FakeHost {
     ) -> Result<ResponsePayload, ErrorCode> {
         use whalerein_proto::request_payload::Payload;
         let response = match payload.payload {
-            Some(Payload::ListSessions(_)) => ResponsePayload {
-                payload: Some(whalerein_proto::response_payload::Payload::SessionList(
-                    SessionList {
-                        sessions: if host_id == "host-2" {
-                            vec![self.extra_host_summary()]
-                        } else {
-                            self.sessions
-                                .clone()
-                                .into_iter()
-                                .map(|session| self.session_with_capabilities(session))
-                                .collect()
+            Some(Payload::ListSessions(list)) => {
+                self.last_list_sessions_instance = list.instance_id.clone();
+                ResponsePayload {
+                    payload: Some(whalerein_proto::response_payload::Payload::SessionList(
+                        SessionList {
+                            sessions: if host_id == "host-2" {
+                                vec![self.extra_host_summary()]
+                            } else {
+                                self.sessions
+                                    .clone()
+                                    .into_iter()
+                                    .filter(|session| {
+                                        list.instance_id.as_deref().is_none_or(|id| {
+                                            id.is_empty() || session.instance_id == id
+                                        })
+                                    })
+                                    .map(|session| self.session_with_capabilities(session))
+                                    .collect()
+                            },
                         },
-                    },
-                )),
-                ..Default::default()
-            },
+                    )),
+                    ..Default::default()
+                }
+            }
+            Some(Payload::ListSources(_)) => {
+                if let Some(code) = self.list_sources_error {
+                    return Err(code);
+                }
+                self.list_sources_calls += 1;
+                ResponsePayload {
+                    payload: Some(whalerein_proto::response_payload::Payload::SourceCatalog(
+                        whalerein_proto::SourceCatalog {
+                            visibility_generation: self.visibility_generation,
+                            instances: self.sources.clone(),
+                            routing_version: self.routing_version,
+                        },
+                    )),
+                    ..Default::default()
+                }
+            }
             Some(Payload::GetSession(get)) => {
                 if let Some((id, code)) = &self.fail_get_session_for {
                     if id == &get.session_id {
@@ -2125,21 +2179,24 @@ impl FakeHost {
                 ),
                 ..Default::default()
             },
-            Some(Payload::ListModels(_)) => ResponsePayload {
-                payload: Some(whalerein_proto::response_payload::Payload::ModelCatalog(
-                    whalerein_proto::ModelCatalog {
-                        default_selection: Some(whalerein_proto::ModelChoice {
-                            provider: "provider".into(),
-                            model: "model".into(),
-                            effort: None,
-                        }),
-                        effect_scope: "session_and_source_default_attempt".into(),
-                        complete: true,
-                        ..Default::default()
-                    },
-                )),
-                ..Default::default()
-            },
+            Some(Payload::ListModels(list)) => {
+                self.last_list_models_instance = list.instance_id.clone();
+                ResponsePayload {
+                    payload: Some(whalerein_proto::response_payload::Payload::ModelCatalog(
+                        whalerein_proto::ModelCatalog {
+                            default_selection: Some(whalerein_proto::ModelChoice {
+                                provider: "provider".into(),
+                                model: "model".into(),
+                                effort: None,
+                            }),
+                            effect_scope: "session_and_source_default_attempt".into(),
+                            complete: true,
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                }
+            }
             Some(Payload::ReadSessionModel(_)) => ResponsePayload {
                 payload: Some(whalerein_proto::response_payload::Payload::SessionModel(
                     whalerein_proto::SessionModel {
@@ -2270,6 +2327,7 @@ impl FakeHost {
                     whalerein_proto::response_payload::Payload::LifecycleReceipt(receipt)
                 }
                 Some(whalerein_proto::request_payload::Payload::SelectSessionModel(selection)) => {
+                    self.last_select_model_instance = selection.instance_id.clone();
                     whalerein_proto::response_payload::Payload::ModelSelectionReceipt(
                         whalerein_proto::ModelSelectionReceipt {
                             selected: Some(whalerein_proto::ModelChoice {

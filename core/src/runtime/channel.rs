@@ -240,6 +240,7 @@ async fn ensure_channel_guarded(
             // The capability set is read from `ChannelReady` once, next to the
             // channel it belongs to; gating reads it back from the Runtime.
             runtime.set_capabilities(host_id, established.capabilities);
+            runtime.set_routing_version(host_id, established.routing_version);
             runtime.set_channel_receive(
                 host_id,
                 established.receive,
@@ -263,6 +264,8 @@ struct Established {
     /// The capability set the Host advertised in `ChannelReady`. An absent
     /// field decodes to the empty set, which advertises nothing.
     capabilities: CapabilitySet,
+    /// Routed-source contract version negotiated by this handshake.
+    routing_version: u32,
     receive: crate::access::transport::TransportBudget,
     receive_generation: u64,
 }
@@ -298,6 +301,7 @@ async fn handshake(
         // The caller supplies the current Host grant identity once known. An
         // unset/legacy profile sends an empty field and fabricates nothing.
         grant_id: grant_id.unwrap_or_default().to_owned(),
+        routing_version: super::ROUTING_VERSION,
     };
     let msg1 = noise.write(&hello.encode_to_vec())?;
     let msg2 = send_handshake(
@@ -314,6 +318,12 @@ async fn handshake(
     let ready = ChannelReady::decode(ready_payload.as_slice())
         .map_err(|_| CoreError::Security("invalid ChannelReady payload".into()))?;
     if ready.protocol_version != PROTOCOL_VERSION {
+        return Err(CoreError::ProtocolIncompatible);
+    }
+    // Routing is negotiated separately. A peer that advertises zero keeps the
+    // legacy base contract; a peer that advertises a newer routed contract
+    // than this client understands must not be dispatched to.
+    if ready.routing_version > super::ROUTING_VERSION {
         return Err(CoreError::ProtocolIncompatible);
     }
     if !ready.host_id.is_empty() && ready.host_id != host_id {
@@ -389,6 +399,7 @@ async fn handshake(
     Ok(Established {
         channel,
         capabilities,
+        routing_version: ready.routing_version,
         receive: host_receive,
         receive_generation: host_receive_generation,
     })
@@ -429,6 +440,10 @@ pub fn required_capability(payload: &RequestPayload) -> Option<Capability> {
         Payload::WaitSession(_) | Payload::CancelSessionWait(_) | Payload::ReadWaitState(_) => {
             Some(Capability::Sync)
         }
+        // The catalog reveals the checked set and instance labels, so it
+        // requires the same read capability as session data. It grants no
+        // mutation or approval right by itself.
+        Payload::ListSources(_) => Some(Capability::Sessions),
         Payload::ReadMessageReply(_) => None,
         Payload::OpenAttachment(_) | Payload::PullAttachment(_) | Payload::CloseAttachment(_) => {
             Some(Capability::Messages)
@@ -881,7 +896,7 @@ mod fake_host_tests {
 
         // An advertised capability on the same channel is still accepted.
         let list = RequestPayload {
-            payload: Some(Payload::ListSessions(ListSessions {})),
+            payload: Some(Payload::ListSessions(ListSessions { instance_id: None })),
         };
         assert!(
             require_payload_capability(&runtime, "host-1", &list, &Diagnostics::default()).is_ok()
@@ -925,7 +940,7 @@ mod fake_host_tests {
 
         let gated = [
             RequestPayload {
-                payload: Some(Payload::ListSessions(ListSessions {})),
+                payload: Some(Payload::ListSessions(ListSessions { instance_id: None })),
             },
             RequestPayload {
                 payload: Some(Payload::WatchSession(WatchSession {
@@ -985,7 +1000,7 @@ mod fake_host_tests {
                 "d-1",
                 &channel,
                 RequestPayload {
-                    payload: Some(Payload::ListSessions(ListSessions {})),
+                    payload: Some(Payload::ListSessions(ListSessions { instance_id: None })),
                 },
             )
             .await

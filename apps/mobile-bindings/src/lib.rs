@@ -35,7 +35,8 @@ pub use secret::{MemorySecretStore, SecretStore, SecretStoreError};
 pub use session_management::{
     ForkResultView, ModelCatalogView, ModelChoiceView, ModelEffortView, ModelEntryView,
     ModelProviderFailureView, ModelProviderView, ModelSelectionResultView, SessionCreateInputView,
-    SessionCreateResultView, SessionDetailView, SessionModelView,
+    SessionCreateResultView, SessionDetailView, SessionModelView, SourceAvailabilityView,
+    SourceCatalogView, SourceInstanceView,
 };
 pub use types::{
     ApprovalView, AttachmentDownloadRequestView, AttachmentDownloadView, AttachmentProgressView,

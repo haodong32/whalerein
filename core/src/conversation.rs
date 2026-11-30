@@ -558,6 +558,8 @@ pub struct Approval {
     pub expires_at_unix_ms: i64,
     pub state: ApprovalState,
     pub decision: ApprovalDecision,
+    /// Opaque public instance id that owns this routed approval.
+    pub instance_id: String,
     /// Bounded, credential-masked review fact projected by the Host.
     ///
     /// Empty means the Host supplied no such fact; consumers render the value
@@ -760,6 +762,7 @@ impl From<whalerein_proto::Approval> for Approval {
             expires_at_unix_ms: value.expires_at_unix_ms,
             state: ApprovalState::try_from(value.state).unwrap_or_default(),
             decision: ApprovalDecision::try_from(value.decision).unwrap_or_default(),
+            instance_id: value.instance_id,
             review_action: value.review_action,
             review_target: value.review_target,
             review_impact: value.review_impact,

@@ -73,6 +73,13 @@ enum AccountArgs {
     Logout,
     /// Inspect configuration, sign-in and Device access.
     Status,
+    /// List the shared source instances this paired Host exposes.
+    #[command(alias = "instances")]
+    Sources {
+        /// Select the Host for this operation.
+        #[arg(long, value_name = "HOST_ID")]
+        host: Option<String>,
+    },
     /// Show the paired Access address and local unfinished command counts.
     Doctor {
         /// Remove the last failure's local diagnostic metadata.
@@ -112,6 +119,7 @@ impl AccountArgs {
             Self::Login => (Command::Login, None),
             Self::Logout => (Command::Logout, None),
             Self::Status => (Command::AccountStatus, None),
+            Self::Sources { host } => (Command::Sources, host),
             Self::Doctor {
                 clear_diagnostics,
                 export,
@@ -210,6 +218,9 @@ enum SessionArgs {
         /// Select the Host for this operation.
         #[arg(long, value_name = "HOST_ID")]
         host: Option<String>,
+        /// Filter to one shared source instance.
+        #[arg(long, value_name = "INSTANCE_ID")]
+        instance: Option<String>,
         /// Include sessions the source reports as archived.
         #[arg(long)]
         all: bool,
@@ -224,6 +235,10 @@ enum SessionArgs {
         preset: Option<String>,
         #[arg(long)]
         session_id: Option<String>,
+        /// Create on one shared source instance. Required only when several
+        /// source instances are eligible.
+        #[arg(long, value_name = "INSTANCE_ID")]
+        instance: Option<String>,
         /// Select the Host for this operation.
         #[arg(long, value_name = "HOST_ID")]
         host: Option<String>,
@@ -362,6 +377,9 @@ enum SessionArgs {
         /// Select the Host for this operation.
         #[arg(long, value_name = "HOST_ID")]
         host: Option<String>,
+        /// Read the catalog of one shared source instance.
+        #[arg(long, value_name = "INSTANCE_ID")]
+        instance: Option<String>,
     },
     /// Inspect or change a session's model.
     Model {
@@ -386,9 +404,14 @@ enum SessionArgs {
 impl SessionArgs {
     fn into_command(self) -> (Command, Option<String>) {
         match self {
-            Self::List { host, all } => (
+            Self::List {
+                host,
+                instance,
+                all,
+            } => (
                 Command::Sessions {
                     host: String::new(),
+                    instance,
                     all,
                 },
                 host,
@@ -398,6 +421,7 @@ impl SessionArgs {
                 workspace,
                 preset,
                 session_id,
+                instance,
                 host,
             } => (
                 Command::SessionCreate {
@@ -406,6 +430,7 @@ impl SessionArgs {
                     workspace,
                     preset,
                     session_id,
+                    instance,
                 },
                 host,
             ),
@@ -495,9 +520,10 @@ impl SessionArgs {
                 host,
             ),
             Self::Interrupt { session, host } => (Command::Interrupt { session }, host),
-            Self::Models { host } => (
+            Self::Models { host, instance } => (
                 Command::Models {
                     host: String::new(),
+                    instance,
                 },
                 host,
             ),
@@ -758,15 +784,20 @@ pub enum Command {
         host: Option<String>,
     },
 
+    /// List the shared source instances this paired Host exposes.
+    Sources,
+
     /// List sessions on one host.
     Sessions {
         host: String,
+        instance: Option<String>,
         all: bool,
     },
 
     /// List currently available source models.
     Models {
         host: String,
+        instance: Option<String>,
     },
 
     /// Inspect or change a session's model.
@@ -781,6 +812,7 @@ pub enum Command {
         workspace: Option<String>,
         preset: Option<String>,
         session_id: Option<String>,
+        instance: Option<String>,
     },
 
     /// List unfinished command identities available for recovery.
@@ -960,6 +992,9 @@ pub enum ModelAction {
         host: Option<String>,
         #[arg(long)]
         session: String,
+        /// Route the selection through one shared source instance.
+        #[arg(long, value_name = "INSTANCE_ID")]
+        instance: Option<String>,
         #[arg(long)]
         provider: String,
         #[arg(long)]
@@ -1074,6 +1109,7 @@ impl Command {
             Self::Logout => "logout",
             Self::Hosts => "host.list",
             Self::HostStatus { .. } => "host.status",
+            Self::Sources => "source.list",
             Self::Sessions { .. } => "session.list",
             Self::Models { .. } => "session.models",
             Self::Model {

@@ -122,6 +122,52 @@ or repeat the exact FINISH. An operation begun under an earlier Cloud session
 is reconciled through Access using current authorization. Connecting to
 another Host remains available while an earlier operation is unresolved.
 
+### Routed source instances
+
+A Host may share several source instances through one authority. Core advertises
+`routing_version = 1` in `ChannelHello` and stores the version the Host echoes in
+`ChannelReady`. Zero means the peer predates routed sources: base session
+operations keep working, while every routed operation fails with
+`protocol_version_incompatible` before dispatch. A Host advertising a newer
+version than this Core understands is refused at the handshake.
+
+`list_sources` requires the routed contract and the device read right, and
+returns the authority-scoped `SourceCatalog` (visibility generation, routing
+version, and the checked instance list with product, label, availability,
+checked state, store scope and capabilities). Core caches the newest catalog per
+Host; a delayed response from an older visibility generation never rolls the
+cached view back. The catalog is presentation and routing data only: fetching it
+grants no mutation, approval or history right.
+
+`CreateSession`, `ListSessions`, `ListModels` and `SelectSessionModel` accept an
+optional public instance id. Core resolves the selector before dispatch:
+
+| Eligible checked instances | Empty selector | Named selector |
+| --- | --- | --- |
+| zero | `instance_unavailable` | `instance_unavailable` |
+| one | used directly | validated and used |
+| several | `selection_required` | validated and used |
+
+An unchecked, offline, stale or unknown instance is
+`instance_unavailable`. A selector against a peer with no routed contract is
+`protocol_version_incompatible`. Missing model or create capabilities still fail
+with `unsupported_capability` before the source call. An unclassified request
+payload is denied before any I/O.
+
+`SessionSummary.instance_id` and `Approval.instance_id` are origin metadata.
+Session rows and cached messages stay keyed by `(host_id, public_session_id)`;
+Core never receives or caches a native session id, so colliding native ids in
+two instances remain distinct public rows. Catalog capabilities never confer a
+right.
+
+For routed approvals the client re-reads the approval and checks its public
+instance against the current catalog, the expected version, and the public
+`whalerein/v2/approval` digest over the Hub-issued approval and session ids and
+the displayed facts. A forged, stale or legacy reviewed-facts digest is
+`payload_digest_mismatch` and no decision is sent. The Host keeps the native
+guard separate and checks it at native resolution; Core never treats the public
+digest as that guard. Legacy peers keep the previous approval path.
+
 ### Session keys
 
 A SessionKey is `(host_id, session_id)`. Resolve an unqualified session ID

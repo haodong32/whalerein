@@ -44,6 +44,12 @@ pub enum CoreError {
     Unsupported,
     #[error("protocol version incompatible")]
     ProtocolIncompatible,
+    #[error("several source instances are eligible; select one explicitly: {candidates}")]
+    SelectionRequired { candidates: String },
+    #[error("source instance is unavailable: {instance_id}")]
+    InstanceUnavailable { instance_id: String },
+    #[error("approval digest does not match the reviewed public facts")]
+    ApprovalDigestMismatch,
     #[error("pairing was cancelled")]
     PairingCancelled,
     #[error("operation was cancelled")]
@@ -131,6 +137,9 @@ impl CoreError {
             Self::Conflict(_) => "conflict",
             Self::Unsupported => "unsupported_capability",
             Self::ProtocolIncompatible => "protocol_version_incompatible",
+            Self::SelectionRequired { .. } => "selection_required",
+            Self::InstanceUnavailable { .. } => "instance_unavailable",
+            Self::ApprovalDigestMismatch => "payload_digest_mismatch",
             Self::PairingCancelled | Self::Cancelled => "cancelled",
             Self::PairingFenced => "pairing_fenced",
             Self::PairingCommittedUnavailable => "pairing_committed_unavailable",
@@ -171,6 +180,9 @@ impl CoreError {
             Self::Security(_) | Self::FingerprintMismatch { .. } => "security",
             Self::Cache(_) => "storage",
             Self::Unavailable(_) => "transport",
+            Self::SelectionRequired { .. }
+            | Self::InstanceUnavailable { .. }
+            | Self::ApprovalDigestMismatch => "core",
             Self::AuthenticationRequired | Self::AuthorizationExpired => "cloud",
             Self::Revoked | Self::RevokedRetentionUnverified => "access",
             _ => "core",
@@ -209,6 +221,8 @@ impl CoreError {
             | Self::ChannelMismatch
             | Self::StaleCommand { .. } => 8,
             Self::Unsupported | Self::ProtocolIncompatible => 9,
+            Self::SelectionRequired { .. } => 2,
+            Self::InstanceUnavailable { .. } | Self::ApprovalDigestMismatch => 8,
             Self::PairingCancelled | Self::Cancelled => 2,
             Self::Cache(_) | Self::Security(_) | Self::Internal(_) => 1,
             Self::Host { code: None, .. }
@@ -249,6 +263,9 @@ impl CoreError {
             Self::Timeout | Self::UnknownResult => "retry",
             Self::Conflict(_) | Self::FingerprintMismatch { .. } => "refresh",
             Self::Unsupported | Self::ProtocolIncompatible => "upgrade",
+            Self::SelectionRequired { .. } => "fix_input",
+            Self::InstanceUnavailable { .. } => "resync",
+            Self::ApprovalDigestMismatch => "refresh",
             Self::PairingCancelled | Self::PairingFenced | Self::PairingCommittedUnavailable => {
                 "restart_pairing"
             }
@@ -457,6 +474,8 @@ pub fn error_code_name(code: ErrorCode) -> &'static str {
         ErrorCode::RouteStale => "route_stale",
         ErrorCode::PolicyDenied => "policy_denied",
         ErrorCode::NodeUnavailable => "node_unavailable",
+        ErrorCode::SelectionRequired => "selection_required",
+        ErrorCode::InstanceUnavailable => "instance_unavailable",
         ErrorCode::ChannelReplaced => "channel_replaced",
     }
 }
@@ -483,7 +502,8 @@ pub fn error_code_action(code: ErrorCode) -> &'static str {
         | ErrorCode::ApprovalExpired
         | ErrorCode::ApprovalVersionMismatch
         | ErrorCode::ApprovalAlreadyResolved => "refresh",
-        ErrorCode::SnapshotRequired => "resync",
+        ErrorCode::SnapshotRequired | ErrorCode::InstanceUnavailable => "resync",
+        ErrorCode::SelectionRequired => "fix_input",
         ErrorCode::PairingFenced | ErrorCode::PairingCommittedUnavailable => "restart_pairing",
         ErrorCode::PairingCommittedUnconfirmed => "review_pairing",
         ErrorCode::RouteStale => "refresh",
@@ -498,6 +518,7 @@ pub fn error_code_exit_code(code: ErrorCode) -> u8 {
         ErrorCode::NotFound => 3,
         ErrorCode::Unauthorized | ErrorCode::Forbidden | ErrorCode::PolicyDenied => 4,
         ErrorCode::Unavailable | ErrorCode::PayloadTooLarge | ErrorCode::NodeUnavailable => 5,
+        ErrorCode::SelectionRequired => 2,
         ErrorCode::Conflict
         | ErrorCode::PairingFenced
         | ErrorCode::PairingCommittedUnavailable
@@ -511,7 +532,8 @@ pub fn error_code_exit_code(code: ErrorCode) -> u8 {
         | ErrorCode::ApprovalUnavailable
         | ErrorCode::SnapshotRequired
         | ErrorCode::RevocationsPending
-        | ErrorCode::RateLimited => 8,
+        | ErrorCode::RateLimited
+        | ErrorCode::InstanceUnavailable => 8,
         ErrorCode::Expired => 7,
         ErrorCode::UnsupportedCapability | ErrorCode::ProtocolVersionIncompatible => 9,
         ErrorCode::Internal | ErrorCode::Unspecified => 1,

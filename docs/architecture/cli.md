@@ -24,6 +24,21 @@ receipt, resolves the confirmed canonical message through Core's public history
 read, and renders its typed blocks in the original command under one remaining
 deadline.
 
+`sources` (alias `instances`) prints the checked source catalog for one Host:
+visibility generation, routed contract version, and each instance's public id,
+product, label, availability, checked state and capabilities. `--json` emits the
+same typed value under `source.list`.
+
+`--instance <id>` selects a source instance for session creation, session
+listing and model catalog/selection. An empty selector is valid only when one
+instance is eligible; several produce `selection_required` (exit 2) and zero or
+a named unavailable/unknown instance produces `instance_unavailable` (exit 8).
+Both fail before dispatch and print the `sources` command that refreshes the
+choice. Session lists show the origin instance in both human and JSON output;
+the cache identity remains the public session id. A peer without the routed
+contract keeps base session operations and rejects a selector with
+`protocol_version_incompatible`.
+
 `host list` reports directory presence derived by Access from Broker lifecycle
 events and snapshots. It answers whether the Host is ready in the deployment,
 not whether this client can reach it.

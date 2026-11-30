@@ -174,6 +174,10 @@ pub struct ApprovalInfo {
     pub expires_at_unix_ms: i64,
     pub state: String,
     pub decision: String,
+    /// Opaque public instance id that owns this native approval. Empty means
+    /// the Host predates the routed contract.
+    #[serde(default)]
+    pub instance_id: String,
     /// Bounded, credential-masked review fact projected by the Host.
     ///
     /// Empty means the Host supplied no such fact. Clients render the value
@@ -218,6 +222,7 @@ impl From<whalerein_proto::Approval> for ApprovalInfo {
             decision: enum_label::<whalerein_proto::ApprovalDecision>(value.decision, |decision| {
                 decision.as_str_name()
             }),
+            instance_id: value.instance_id,
             review_action: value.review_action,
             review_target: value.review_target,
             review_impact: value.review_impact,
@@ -229,7 +234,7 @@ impl From<whalerein_proto::Approval> for ApprovalInfo {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SessionCapabilities {
     pub history: bool,
     pub resumable_history: bool,
@@ -360,6 +365,10 @@ pub struct SessionSummary {
     /// The source's own default listing hides this Session; it is still listed
     /// here so a client can offer an archived view.
     pub archived: bool,
+    /// Opaque public instance id that owns this session. It is origin metadata
+    /// only: the cache key stays `(host_id, session_id)`.
+    #[serde(default)]
+    pub instance_id: String,
 }
 
 impl From<whalerein_proto::SessionSummary> for SessionSummary {
@@ -379,6 +388,7 @@ impl From<whalerein_proto::SessionSummary> for SessionSummary {
             source_capabilities: value.source_capabilities.map(Into::into),
             queued_prompts: value.queued_prompts,
             archived: value.archived,
+            instance_id: value.instance_id,
         }
     }
 }
@@ -400,6 +410,7 @@ impl From<SessionSummary> for whalerein_proto::SessionSummary {
             queued_prompts: value.queued_prompts,
             source_capabilities: value.source_capabilities.map(Into::into),
             archived: value.archived,
+            instance_id: value.instance_id,
         }
     }
 }
@@ -431,6 +442,122 @@ impl From<whalerein_proto::HostCapabilities> for HostCapabilities {
         Self {
             model_catalog: value.model_catalog,
             model_read: value.model_read,
+        }
+    }
+}
+
+/// Per-instance presence advertised for one authorized device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceAvailability {
+    /// A value this build cannot classify. Never claims reachability.
+    #[default]
+    Unspecified,
+    Online,
+    Offline,
+    /// Reachable, but its last inventory was incomplete or a fence advanced.
+    Stale,
+}
+
+impl SourceAvailability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unspecified => "unspecified",
+            Self::Online => "online",
+            Self::Offline => "offline",
+            Self::Stale => "stale",
+        }
+    }
+}
+
+impl From<whalerein_proto::SourceAvailability> for SourceAvailability {
+    fn from(value: whalerein_proto::SourceAvailability) -> Self {
+        match value {
+            whalerein_proto::SourceAvailability::SourceOnline => Self::Online,
+            whalerein_proto::SourceAvailability::SourceOffline => Self::Offline,
+            whalerein_proto::SourceAvailability::SourceStale => Self::Stale,
+            whalerein_proto::SourceAvailability::Unspecified => Self::Unspecified,
+        }
+    }
+}
+
+/// One shared source instance from the Host catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceInstance {
+    /// Opaque Hub-issued public instance id.
+    pub instance_id: String,
+    /// Product presentation key. Routing never dispatches on it.
+    pub product: String,
+    pub label: String,
+    pub availability: SourceAvailability,
+    pub capabilities: SessionCapabilities,
+    pub checked: bool,
+    /// Presentation-only store scope: `isolated` or `shared`.
+    pub store_scope: String,
+}
+
+impl SourceInstance {
+    /// An instance a new routed operation may use without another prompt.
+    #[must_use]
+    pub fn eligible(&self) -> bool {
+        self.checked && self.availability == SourceAvailability::Online
+    }
+}
+
+impl From<whalerein_proto::SourceInstance> for SourceInstance {
+    fn from(value: whalerein_proto::SourceInstance) -> Self {
+        Self {
+            instance_id: value.instance_id,
+            product: value.product,
+            label: value.label,
+            availability: SourceAvailability::from(
+                whalerein_proto::SourceAvailability::try_from(value.availability)
+                    .unwrap_or_default(),
+            ),
+            capabilities: value
+                .capabilities
+                .map(SessionCapabilities::from)
+                .unwrap_or_default(),
+            checked: value.checked,
+            store_scope: value.store_scope,
+        }
+    }
+}
+
+/// The checked source set for one authority at one visibility generation.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SourceCatalog {
+    /// Advances when the checked set or an instance incarnation changes.
+    pub visibility_generation: u64,
+    pub instances: Vec<SourceInstance>,
+    /// Routed-source contract version the Host negotiated.
+    pub routing_version: u32,
+}
+
+impl SourceCatalog {
+    #[must_use]
+    pub fn instance(&self, instance_id: &str) -> Option<&SourceInstance> {
+        self.instances
+            .iter()
+            .find(|instance| instance.instance_id == instance_id)
+    }
+
+    /// Instances a routed operation may use without an explicit selector.
+    #[must_use]
+    pub fn eligible(&self) -> Vec<&SourceInstance> {
+        self.instances
+            .iter()
+            .filter(|instance| instance.eligible())
+            .collect()
+    }
+}
+
+impl From<whalerein_proto::SourceCatalog> for SourceCatalog {
+    fn from(value: whalerein_proto::SourceCatalog) -> Self {
+        Self {
+            visibility_generation: value.visibility_generation,
+            instances: value.instances.into_iter().map(Into::into).collect(),
+            routing_version: value.routing_version,
         }
     }
 }
@@ -886,6 +1013,7 @@ mod tests {
     #[test]
     fn preserves_session_summary_fields_through_proto_conversion() {
         let summary = SessionSummary {
+            instance_id: String::new(),
             session_id: "s-1".into(),
             title: "title".into(),
             cwd: "/tmp".into(),
@@ -992,6 +1120,7 @@ mod tests {
         availability: whalerein_proto::ApprovalReviewAvailability,
     ) -> ApprovalInfo {
         whalerein_proto::Approval {
+            instance_id: String::new(),
             approval_id: "approval-1".into(),
             session_id: "session-1".into(),
             tool_name: "bash".into(),

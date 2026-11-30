@@ -27,8 +27,8 @@ use crate::output::{
     render_download, render_history_message, render_history_page, render_host_status, render_hosts,
     render_lifecycle_outcome, render_manifest, render_models, render_pair, render_pairing_history,
     render_questions, render_queue, render_session_model, render_sessions, render_snapshot,
-    retain_visible_sessions, sanitize_field, sessions_data, shell_quote, snapshot_data,
-    tail_event_json, CliError, CliOutcome, DownloadProgressRenderer, TailRenderer,
+    render_sources, retain_visible_sessions, sanitize_field, sessions_data, shell_quote,
+    snapshot_data, tail_event_json, CliError, CliOutcome, DownloadProgressRenderer, TailRenderer,
 };
 
 const DEFAULT_TAIL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -306,7 +306,7 @@ where
         Err(error) => return core_error_outcome(&command, error),
     };
     if let Command::Sessions { host, .. }
-    | Command::Models { host }
+    | Command::Models { host, .. }
     | Command::SessionCreate { host, .. } = &mut command
     {
         let resolved = core.resolve_operation_host(cli.host.as_deref()).await;
@@ -700,7 +700,22 @@ async fn dispatch(
             )),
             Err(error) => Err(error),
         },
-        Command::Sessions { host, all } => match core.sessions(host).await {
+        Command::Sources => {
+            let host = core.resolve_operation_host(cli.host.as_deref()).await?;
+            match core.list_sources(&host).await {
+                Ok(catalog) => Ok(CliOutcome::success(
+                    command,
+                    serde_json::to_value(&catalog).unwrap_or_else(|_| json!({})),
+                    render_sources(&host, &catalog),
+                )),
+                Err(error) => Err(error),
+            }
+        }
+        Command::Sessions {
+            host,
+            instance,
+            all,
+        } => match core.sessions_for(host, instance.as_deref()).await {
             Ok(mut list) => {
                 retain_visible_sessions(&mut list, *all);
                 Ok(CliOutcome::success(
@@ -711,14 +726,16 @@ async fn dispatch(
             }
             Err(error) => Err(error),
         },
-        Command::Models { host } => match core.list_models(host).await {
-            Ok(catalog) => Ok(CliOutcome::success(
-                command,
-                json!(catalog),
-                render_models(&catalog),
-            )),
-            Err(error) => Err(error),
-        },
+        Command::Models { host, instance } => {
+            match core.list_models_in(host, instance.as_deref()).await {
+                Ok(catalog) => Ok(CliOutcome::success(
+                    command,
+                    json!(catalog),
+                    render_models(&catalog),
+                )),
+                Err(error) => Err(error),
+            }
+        }
         Command::Model {
             action: ModelAction::Get { .. },
         } => {
@@ -739,6 +756,7 @@ async fn dispatch(
                     provider,
                     model,
                     effort,
+                    instance,
                     ..
                 },
         } => {
@@ -755,7 +773,13 @@ async fn dispatch(
                 }
             }
             match core
-                .select_session_model(key, provider, model, effort.as_deref())
+                .select_session_model_in(
+                    key,
+                    provider,
+                    model,
+                    effort.as_deref(),
+                    instance.as_deref(),
+                )
                 .await
             {
                 Ok(handle) => Ok(CliOutcome::success(
@@ -821,9 +845,10 @@ async fn dispatch(
             workspace,
             preset,
             session_id,
+            instance,
         } => {
             match core
-                .create_session(
+                .create_session_in(
                     host,
                     CreateSessionInput {
                         cwd: cwd.clone(),
@@ -831,6 +856,7 @@ async fn dispatch(
                         agent_preset: preset.clone(),
                         preferred_session_id: session_id.clone(),
                     },
+                    instance.as_deref(),
                 )
                 .await
             {

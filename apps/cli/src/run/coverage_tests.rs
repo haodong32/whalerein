@@ -167,6 +167,7 @@ pub(super) fn approval(id: &str, state: ApprovalState) -> Approval {
         expires_at_unix_ms: 9,
         state: state as i32,
         decision: ApprovalDecision::Unspecified as i32,
+        instance_id: String::new(),
         review_action: "Change one file".into(),
         review_target: "Sources/App.swift".into(),
         review_impact: "Replaces the selected file content.".into(),

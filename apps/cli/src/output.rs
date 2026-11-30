@@ -1034,6 +1034,21 @@ pub fn core_error_outcome(command: &Command, error: whalerein_core::CoreError) -
             error,
             shell_quote(session)
         ),
+        ("selection_required", _) => format!(
+            "{}; several source instances are eligible. Run `whalerein sources --host <host-id>`, then retry the same command with `--instance <instance-id>`",
+            error
+        ),
+        ("instance_unavailable", _) => format!(
+            "{}; the named source instance is unknown, unchecked, offline or stale. Run `whalerein sources --host <host-id>` to refresh the checked list before retrying",
+            error
+        ),
+        (
+            "payload_digest_mismatch",
+            Command::Approve { .. } | Command::Reject { .. },
+        ) => format!(
+            "{}; the approval changed or the digest is not the public routed digest. Re-read it with `whalerein session approval list --session <session-id>` and decide again from the refreshed value",
+            error
+        ),
         ("protocol_version_incompatible", _) => format!(
             "{}; upgrade WhaleRein so the CLI, Host plugin, and Access share a supported protocol version (do not retry the same request)",
             error
@@ -1285,6 +1300,62 @@ pub fn retain_visible_sessions(list: &mut SessionList, all: bool) {
     }
 }
 
+/// Human rendering of the checked source catalog.
+pub fn render_sources(host_id: &str, catalog: &whalerein_core::api::SourceCatalog) -> String {
+    let mut out = format!(
+        "host: {}\nvisibility generation: {}\nrouting version: {}\n",
+        sanitize_field(host_id),
+        catalog.visibility_generation,
+        catalog.routing_version
+    );
+    if catalog.instances.is_empty() {
+        out.push_str("No checked source instances are shared with this device.\n");
+        return out;
+    }
+    out.push_str("INSTANCE\tPRODUCT\tLABEL\tAVAILABILITY\tCHECKED\tCAPABILITIES\n");
+    for instance in &catalog.instances {
+        out.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\n",
+            sanitize_field(&instance.instance_id),
+            sanitize_field(&instance.product),
+            sanitize_field(&instance.label),
+            instance.availability.as_str(),
+            if instance.checked { "yes" } else { "no" },
+            sanitize_field(&source_capability_summary(&instance.capabilities))
+        ));
+    }
+    out
+}
+
+/// Installed capabilities of one source instance, in a bounded display form.
+///
+/// This is presentation only. Advertising a capability never grants a right.
+fn source_capability_summary(capabilities: &whalerein_core::api::SessionCapabilities) -> String {
+    let mut names = Vec::new();
+    for (enabled, name) in [
+        (capabilities.history, "history"),
+        (capabilities.live_text, "live-text"),
+        (capabilities.live_reasoning, "live-reasoning"),
+        (capabilities.tool_activity, "tool-activity"),
+        (capabilities.approvals, "approvals"),
+        (capabilities.interrupt, "interrupt"),
+        (capabilities.model_selection, "model-selection"),
+        (capabilities.questions_read, "questions"),
+        (capabilities.pending_queue_read, "queue"),
+        (capabilities.session_fork, "fork"),
+        (capabilities.attachments, "attachments"),
+    ] {
+        if enabled {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        "none".into()
+    } else {
+        names.join(",")
+    }
+}
+
 pub fn render_sessions(list: &SessionList) -> String {
     if list.sessions.is_empty() {
         return format!(
@@ -1292,8 +1363,9 @@ pub fn render_sessions(list: &SessionList) -> String {
             sanitize_field(&list.source)
         );
     }
-    let mut out =
-        String::from("SOURCE\tCOMPLETE\tSESSION\tPARENT\tORIGIN\tRUNNING\tARCHIVED\tTITLE\n");
+    let mut out = String::from(
+        "SOURCE\tCOMPLETE\tSESSION\tPARENT\tORIGIN\tINSTANCE\tRUNNING\tARCHIVED\tTITLE\n",
+    );
     for session in &list.sessions {
         // Fork lineage is part of the session identity: an empty parent marks a
         // root session, any value names the session it was forked from.
@@ -1307,13 +1379,19 @@ pub fn render_sessions(list: &SessionList) -> String {
         } else {
             session.origin.as_str()
         };
+        let instance = if session.instance_id.is_empty() {
+            "-"
+        } else {
+            session.instance_id.as_str()
+        };
         out.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             sanitize_field(&list.source),
             if list.complete { "yes" } else { "no" },
             sanitize_field(&session.session_id),
             sanitize_field(parent),
             sanitize_field(origin),
+            sanitize_field(instance),
             if session.running { "yes" } else { "no" },
             if session.archived { "yes" } else { "no" },
             sanitize_field(&session.title)
@@ -2168,6 +2246,12 @@ pub fn render_approval(approval: &whalerein_core::api::ApprovalInfo) -> String {
     if !approval.call_id.is_empty() {
         out.push_str(&format!("call: {}\n", sanitize_field(&approval.call_id)));
     }
+    if !approval.instance_id.is_empty() {
+        out.push_str(&format!(
+            "instance: {}\n",
+            sanitize_field(&approval.instance_id)
+        ));
+    }
     push_review_facts(&mut out, approval, "");
     out
 }
@@ -2458,6 +2542,7 @@ mod tests {
                 origin: "cli".into(),
                 history_cursor: String::new(),
                 source_capabilities: None,
+                instance_id: String::new(),
                 queued_prompts: 0,
                 archived: false,
             }],
@@ -3202,6 +3287,7 @@ mod typed_content_tests {
             expires_at_unix_ms: 9,
             state: "Pending".into(),
             decision: "Unspecified".into(),
+            instance_id: String::new(),
             review_action: "Change one file".into(),
             review_target: "Sources/App.swift".into(),
             review_impact: "Replaces the selected file content.".into(),
@@ -3572,6 +3658,7 @@ mod cli_contract_tests {
             expires_at_unix_ms: 9,
             state: state.into(),
             decision: decision.into(),
+            instance_id: String::new(),
             review_action: "Change one file".into(),
             review_target: "Sources/App.swift".into(),
             review_impact: "Replaces the selected file content.".into(),
@@ -3738,6 +3825,7 @@ mod cli_contract_tests {
             origin: "cli".into(),
             history_cursor: String::new(),
             source_capabilities: None,
+            instance_id: String::new(),
             queued_prompts: 0,
             archived,
         };
@@ -3762,8 +3850,8 @@ mod cli_contract_tests {
         retain_visible_sessions(&mut all, true);
         let text = render_sessions(&all);
         assert!(text.contains("ARCHIVED"), "{text}");
-        assert!(text.contains("archived-1\t-\tcli\tno\tyes"), "{text}");
-        assert!(text.contains("live-1\t-\tcli\tno\tno"), "{text}");
+        assert!(text.contains("archived-1\t-\tcli\t-\tno\tyes"), "{text}");
+        assert!(text.contains("live-1\t-\tcli\t-\tno\tno"), "{text}");
         let data = sessions_data("h-1", &all);
         assert_eq!(data["sessions"][1]["archived"], true);
     }
@@ -3783,6 +3871,7 @@ mod cli_contract_tests {
             origin: origin.into(),
             history_cursor: String::new(),
             source_capabilities: None,
+            instance_id: String::new(),
             queued_prompts: 0,
             archived: false,
         };
@@ -3915,6 +4004,7 @@ mod cli_contract_tests {
                 provider: "provider".into(),
                 model: "model".into(),
                 effort: None,
+                instance: None,
                 host: None,
             },
         }

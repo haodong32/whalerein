@@ -157,6 +157,8 @@ pub struct SessionSummaryView {
     pub title: String,
     pub updated_at_unix_ms: i64,
     pub cwd: String,
+    /// Origin source instance. Empty when the Host predates routing.
+    pub instance_id: String,
     /// True while the Source reports an active turn.
     pub running: bool,
     /// The source's own default listing hides this Session. Clients hide
@@ -173,6 +175,7 @@ impl From<SessionSummary> for SessionSummaryView {
             title: value.title,
             updated_at_unix_ms: value.updated_at_unix_ms,
             cwd: value.cwd,
+            instance_id: value.instance_id,
             running: value.running,
             archived: value.archived,
             capabilities: value.source_capabilities.map(SessionCapabilitiesView::from),
@@ -1710,6 +1713,7 @@ mod tests {
             expires_at_unix_ms: 1,
             state,
             decision: ApprovalDecision::Unspecified,
+            instance_id: "instance-1".into(),
             review_action: "Change one file".into(),
             review_target: "Sources/App.swift".into(),
             review_impact: "Replaces the selected file content.".into(),
@@ -1729,6 +1733,7 @@ mod tests {
             expires_at_unix_ms: 11,
             state: "Pending".into(),
             decision: "Unspecified".into(),
+            instance_id: "instance-1".into(),
             review_action: "Change one file".into(),
             review_target: "Sources/App.swift".into(),
             review_impact: "Replaces the selected file content.".into(),
@@ -2270,6 +2275,7 @@ mod tests {
             blank: false,
             parent_session_id: String::new(),
             origin: "cli".into(),
+            instance_id: "instance-1".into(),
             history_cursor: "c".into(),
             source_capabilities: Some(SessionCapabilities {
                 history: true,

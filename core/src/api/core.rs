@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use url::Url;
 use whalerein_proto::{
-    ApprovalDecision, GetApproval, GetSession, Interrupt, ListSessions, RequestPayload,
-    ResolveApproval, ResponsePayload, SendMessage,
+    ApprovalDecision, GetApproval, GetSession, Interrupt, ListModels, ListSessions, ListSources,
+    RequestPayload, ResolveApproval, ResponsePayload, SendMessage,
 };
 
 use super::config::{ConfigStore, PersistedConfig};
@@ -22,7 +22,7 @@ use super::types::{
     HostCapabilities, HostInfo, ModelCatalog, ModelChoice, ModelSelectionReceipt, OnlineStatus,
     PairingOutcome, PairingPrompt, PendingCommand, PendingQueue, PendingQueueAction,
     QuestionAnswer, QuestionBatchInfo, QuestionPageInfo, QuestionPhase, RevocationOutcome,
-    RevocationRetention, SessionList, SessionModel, SessionSummary,
+    RevocationRetention, SessionList, SessionModel, SessionSummary, SourceCatalog, SourceInstance,
 };
 use crate::access::{AccessClient, HostDirectoryPreview, MqttSettings};
 use crate::api::{
@@ -111,6 +111,45 @@ fn bounded_approval_host_candidates(hosts: &[HostInfo]) -> String {
     shown
 }
 
+/// Deny an operation this client has not classified before any dispatch.
+///
+/// New routed operations are added to the classification set explicitly. An
+/// empty payload is the only representable unclassified request, and it must
+/// never reach a Host.
+fn require_classified_payload(payload: &RequestPayload) -> CoreResult<()> {
+    if payload.payload.is_none() {
+        return Err(CoreError::Unsupported);
+    }
+    Ok(())
+}
+
+/// Bounded, secret-free candidate list for an ambiguous instance choice.
+fn bounded_instance_candidates(instances: &[&SourceInstance]) -> String {
+    const MAX_INSTANCES: usize = 8;
+    const MAX_CHARS: usize = 64;
+    let mut shown = instances
+        .iter()
+        .take(MAX_INSTANCES)
+        .map(|instance| {
+            let label = if instance.label.trim().is_empty() {
+                instance.instance_id.as_str()
+            } else {
+                instance.label.as_str()
+            };
+            format!(
+                "{} ({})",
+                instance.instance_id,
+                label.chars().take(MAX_CHARS).collect::<String>()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if instances.len() > MAX_INSTANCES {
+        shown.push_str(&format!(" and {} more", instances.len() - MAX_INSTANCES));
+    }
+    shown
+}
+
 /// Convert a Core question phase to its wire value for a guarded answer.
 fn wire_question_phase(phase: QuestionPhase) -> i32 {
     match phase {
@@ -138,6 +177,10 @@ pub struct Core {
     /// One device connection per Host, independent of any session.
     connections: Arc<crate::connection::HostConnections>,
     pub(crate) attachments: Arc<crate::attachments::Downloads>,
+    /// Latest `SourceCatalog` per Host. The catalog is authority-scoped and
+    /// keyed by Host plus its advertised visibility generation; an older
+    /// generation can never roll a newer cached view back.
+    source_catalogs: Arc<Mutex<std::collections::HashMap<String, SourceCatalog>>>,
     instance: Option<Arc<Instance>>,
     /// Platform anchors supplied as data by a client that must extract them
     /// from a store Rust cannot enumerate. System mode uses them instead of
@@ -372,6 +415,7 @@ impl Core {
             watch_active: Arc::new(AtomicBool::new(false)),
             connections: Arc::new(crate::connection::HostConnections::new()),
             attachments: Arc::new(crate::attachments::Downloads::new()),
+            source_catalogs: Arc::new(Mutex::new(std::collections::HashMap::new())),
             instance,
             platform_roots: platform_roots.map(Arc::new),
             #[cfg(test)]
@@ -1605,6 +1649,7 @@ impl Core {
         let expected_session = self.cloud_session_id()?;
         let result = async {
             self.ensure_authorized_host(host_id)?;
+            require_classified_payload(&payload)?;
             let config = self.require_config()?;
             let channel = self.ensure_channel(host_id, false).await?;
             require_payload_capability(&self.runtime, host_id, &payload, &self.diagnostics)?;
@@ -1669,6 +1714,7 @@ impl Core {
     fn request_payload_name(payload: &RequestPayload) -> &'static str {
         match payload.payload {
             Some(whalerein_proto::request_payload::Payload::ListSessions(_)) => "list_sessions",
+            Some(whalerein_proto::request_payload::Payload::ListSources(_)) => "list_sources",
             Some(whalerein_proto::request_payload::Payload::GetSession(_)) => "get_session",
             Some(whalerein_proto::request_payload::Payload::GetApproval(_)) => "get_approval",
             Some(whalerein_proto::request_payload::Payload::GetCommandResult(_)) => {
@@ -1750,6 +1796,7 @@ impl Core {
         let expected_session = self.cloud_session_id()?;
         let submitted_ns = self.diagnostics.bench().now_ns();
         let result = async {
+            require_classified_payload(&payload)?;
             let config = self.require_config()?;
             let channel = self.ensure_channel(host_id, false).await?;
             require_payload_capability(&self.runtime, host_id, &payload, &self.diagnostics)?;
@@ -2525,10 +2572,27 @@ impl Core {
     }
 
     pub async fn sessions(&self, host_id: &str) -> CoreResult<SessionList> {
+        self.sessions_for(host_id, None).await
+    }
+
+    /// List sessions, optionally filtered to one shared instance. The filter
+    /// is resolved and validated before the request leaves the device; the
+    /// cache still keys rows by `(host_id, public session_id)`.
+    pub async fn sessions_for(
+        &self,
+        host_id: &str,
+        instance_id: Option<&str>,
+    ) -> CoreResult<SessionList> {
         self.ensure_authorized_host(host_id)?;
+        let instance_filter = match instance_id {
+            Some(_) => self.select_instance(host_id, instance_id).await?,
+            None => None,
+        };
         let payload = RequestPayload {
             payload: Some(whalerein_proto::request_payload::Payload::ListSessions(
-                ListSessions {},
+                ListSessions {
+                    instance_id: instance_filter,
+                },
             )),
         };
         match self.query(host_id, payload).await {
@@ -2575,6 +2639,142 @@ impl Core {
     #[cfg(test)]
     pub async fn list_sessions(&self, host_id: &str) -> CoreResult<SessionList> {
         self.sessions(host_id).await
+    }
+
+    /// Negotiated routed-source contract version for one Host.
+    ///
+    /// Zero means the peer advertised no routed contract; base session
+    /// operations keep working against it, but routed operations refuse.
+    #[must_use]
+    pub fn routing_version(&self, host_id: &str) -> u32 {
+        self.runtime.routing_version(host_id)
+    }
+
+    /// Cached catalog for one Host, or `None` when none was fetched in this
+    /// process. The value is authority-scoped and never shared across Hosts.
+    #[must_use]
+    pub fn cached_sources(&self, host_id: &str) -> Option<SourceCatalog> {
+        self.source_catalogs
+            .lock()
+            .expect("source catalog lock")
+            .get(host_id)
+            .cloned()
+    }
+
+    /// Store a catalog only when it advances the visibility generation.
+    ///
+    /// A delayed page from an older generation can never roll back the view
+    /// this client already has for the Host.
+    fn store_source_catalog(&self, host_id: &str, catalog: SourceCatalog) -> SourceCatalog {
+        let mut catalogs = self.source_catalogs.lock().expect("source catalog lock");
+        if let Some(current) = catalogs.get(host_id) {
+            if current.visibility_generation > catalog.visibility_generation {
+                return current.clone();
+            }
+        }
+        catalogs.insert(host_id.to_owned(), catalog.clone());
+        catalog
+    }
+
+    /// Fetch the checked source catalog from one Host and cache it.
+    ///
+    /// The catalog requires the caller's read right and the routed contract;
+    /// a peer that advertises no routed contract fails before any source
+    /// disclosure. Fetching a catalog grants no mutation or approval right.
+    pub async fn list_sources(&self, host_id: &str) -> CoreResult<SourceCatalog> {
+        self.ensure_authorized_host(host_id)?;
+        let negotiated = self.ensure_routing_version(host_id).await?;
+        if negotiated == 0 {
+            return Err(CoreError::ProtocolIncompatible);
+        }
+        let response = self
+            .query(
+                host_id,
+                RequestPayload {
+                    payload: Some(whalerein_proto::request_payload::Payload::ListSources(
+                        ListSources {},
+                    )),
+                },
+            )
+            .await
+            .map_err(|error| match error.code() {
+                // A routed peer that cannot answer its own catalog is speaking
+                // an unsupported contract, not exposing a transient failure.
+                "unsupported_capability" | "invalid_argument" => CoreError::ProtocolIncompatible,
+                _ => error,
+            })?;
+        let catalog = match response.payload {
+            Some(whalerein_proto::response_payload::Payload::SourceCatalog(catalog)) => {
+                SourceCatalog::from(catalog)
+            }
+            _ => {
+                return Err(CoreError::Internal(
+                    "unexpected source catalog response".into(),
+                ))
+            }
+        };
+        // The catalog must name the contract this channel negotiated. A
+        // mismatch is rejected before any instance is used.
+        if catalog.routing_version != negotiated {
+            return Err(CoreError::ProtocolIncompatible);
+        }
+        Ok(self.store_source_catalog(host_id, catalog))
+    }
+
+    /// Ensure the channel is negotiated and return its routed version.
+    async fn ensure_routing_version(&self, host_id: &str) -> CoreResult<u32> {
+        self.ensure_authorized_host(host_id)?;
+        let _ = self.ensure_channel(host_id, false).await?;
+        Ok(self.runtime.routing_version(host_id))
+    }
+
+    /// Resolve an optional instance selector before any source dispatch.
+    ///
+    /// * A legacy peer (`routing_version = 0`) accepts only an empty selector;
+    ///   a named instance is a protocol mismatch.
+    /// * A routed peer resolves zero (unavailable), one (used directly) or
+    ///   several (selection required) eligible instances.
+    /// * A named instance must exist in the checked catalog and be online.
+    async fn select_instance(
+        &self,
+        host_id: &str,
+        selector: Option<&str>,
+    ) -> CoreResult<Option<String>> {
+        let version = self.ensure_routing_version(host_id).await?;
+        let selector = selector.map(str::trim).filter(|value| !value.is_empty());
+        let Some(selector) = selector else {
+            if version == 0 {
+                return Ok(None);
+            }
+            let catalog = self.list_sources(host_id).await?;
+            let eligible = catalog.eligible();
+            return match eligible.as_slice() {
+                [] => Err(CoreError::InstanceUnavailable {
+                    instance_id: "none eligible".into(),
+                }),
+                [single] => Ok(Some(single.instance_id.clone())),
+                many => Err(CoreError::SelectionRequired {
+                    candidates: bounded_instance_candidates(many),
+                }),
+            };
+        };
+        if version == 0 {
+            return Err(CoreError::ProtocolIncompatible);
+        }
+        let catalog = self.list_sources(host_id).await?;
+        // Refresh once when a cached view is involved only to resolve a name;
+        // an unknown name stays a typed unavailable result without dispatch.
+        let Some(instance) = catalog.instance(selector) else {
+            return Err(CoreError::InstanceUnavailable {
+                instance_id: selector.to_owned(),
+            });
+        };
+        if !instance.eligible() {
+            return Err(CoreError::InstanceUnavailable {
+                instance_id: selector.to_owned(),
+            });
+        }
+        Ok(Some(instance.instance_id.clone()))
     }
 
     pub async fn get_session(&self, key: &SessionKey) -> CoreResult<SessionSummary> {
@@ -2647,6 +2847,20 @@ impl Core {
 
     /// Fetch current source catalog. Offline values are never served from cache.
     pub async fn list_models(&self, host_id: &str) -> CoreResult<ModelCatalog> {
+        self.list_models_in(host_id, None).await
+    }
+
+    /// Fetch the model catalog for one explicit source instance.
+    ///
+    /// The selector is resolved before dispatch, so zero/several eligible
+    /// instances, a named unavailable instance, a legacy contract and an
+    /// unsupported capability all fail before any source call.
+    pub async fn list_models_in(
+        &self,
+        host_id: &str,
+        instance_id: Option<&str>,
+    ) -> CoreResult<ModelCatalog> {
+        let instance_id = self.select_instance(host_id, instance_id).await?;
         if !self.host_capabilities(host_id).await?.model_catalog {
             return Err(CoreError::Unsupported);
         }
@@ -2655,7 +2869,7 @@ impl Core {
                 host_id,
                 RequestPayload {
                     payload: Some(whalerein_proto::request_payload::Payload::ListModels(
-                        whalerein_proto::ListModels {},
+                        ListModels { instance_id },
                     )),
                 },
             )
@@ -2708,8 +2922,25 @@ impl Core {
         model: &str,
         effort: Option<&str>,
     ) -> CoreResult<CommandHandle> {
+        self.select_session_model_in(key, provider, model, effort, None)
+            .await
+    }
+
+    /// Select a session model through one explicit source instance.
+    ///
+    /// The existing per-session `model_selection` capability is still checked
+    /// before submission; a catalog capability alone never grants the write.
+    pub async fn select_session_model_in(
+        &self,
+        key: &SessionKey,
+        provider: &str,
+        model: &str,
+        effort: Option<&str>,
+        instance_id: Option<&str>,
+    ) -> CoreResult<CommandHandle> {
         self.authorized_session(key)?;
         let host = key.host_id.as_str();
+        let instance_id = self.select_instance(host, instance_id).await?;
         let session_id = key.session_id.as_str();
         let response = self
             .query(
@@ -2777,6 +3008,7 @@ impl Core {
                                 provider: provider.to_owned(),
                                 model: model.to_owned(),
                                 effort: effort.map(str::to_owned),
+                                instance_id,
                             },
                         ),
                     ),
@@ -2865,7 +3097,22 @@ impl Core {
         host_id: &str,
         input: CreateSessionInput,
     ) -> CoreResult<CommandHandle> {
+        self.create_session_in(host_id, input, None).await
+    }
+
+    /// Create a session on one explicit source instance.
+    ///
+    /// The selector resolves before any create command is journaled: zero
+    /// eligible instances are unavailable, one is used directly and several
+    /// require an explicit choice. A legacy peer accepts no selector.
+    pub async fn create_session_in(
+        &self,
+        host_id: &str,
+        input: CreateSessionInput,
+        instance_id: Option<&str>,
+    ) -> CoreResult<CommandHandle> {
         Self::validate_create_input(&input)?;
+        let instance_id = self.select_instance(host_id, instance_id).await?;
         if !self.session_create_supported(host_id).await? {
             return Err(CoreError::Unsupported);
         }
@@ -2879,6 +3126,7 @@ impl Core {
                             workspace_id: input.workspace_id,
                             agent_preset: input.agent_preset,
                             preferred_session_id: input.preferred_session_id,
+                            instance_id,
                         },
                     )),
                 },
@@ -3632,6 +3880,44 @@ impl Core {
         expected_version: i64,
     ) -> CoreResult<CommandHandle> {
         self.ensure_authorized_host(host_id)?;
+        let routing_version = self.ensure_routing_version(host_id).await?;
+        if routing_version > 0 {
+            // Routed approvals are addressed by public instance and session
+            // ids. Re-read the live approval and verify the public v2 digest
+            // against the reviewed facts before any decision is dispatched.
+            // The legacy reviewed-facts digest is never accepted here.
+            let current = self.get_approval(host_id, approval_id).await?;
+            if current.instance_id.is_empty() {
+                return Err(CoreError::ProtocolIncompatible);
+            }
+            let catalog = self.list_sources(host_id).await?;
+            match catalog.instance(&current.instance_id) {
+                Some(instance) if instance.eligible() => {}
+                _ => {
+                    return Err(CoreError::InstanceUnavailable {
+                        instance_id: current.instance_id.clone(),
+                    })
+                }
+            }
+            if current.version != expected_version {
+                return Err(CoreError::Host {
+                    code: Some(whalerein_proto::ErrorCode::ApprovalVersionMismatch),
+                    message: "approval version changed; refresh before deciding".into(),
+                });
+            }
+            let public_digest = crate::security::approval_digest_v2(
+                &current.approval_id,
+                &current.session_id,
+                &current.tool_name,
+                &current.call_id,
+                &current.reason,
+                current.version,
+                current.expires_at_unix_ms,
+            );
+            if current.digest != public_digest || expected_digest != public_digest {
+                return Err(CoreError::ApprovalDigestMismatch);
+            }
+        }
         self.control(
             host_id,
             RequestPayload {
@@ -4791,6 +5077,33 @@ impl Core {
             expires_at_unix_ms,
         ))
     }
+
+    /// Public routed-approval digest over Hub-issued approval and session ids.
+    ///
+    /// Clients compute this from the displayed facts to verify a routed
+    /// approval. It is deliberately a different value from the legacy
+    /// reviewed-facts digest; the Host keeps the native guard separate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn approval_digest_v2_hex(
+        &self,
+        approval_id: &str,
+        session_id: &str,
+        tool_name: &str,
+        call_id: &str,
+        reason: &str,
+        version: i64,
+        expires_at_unix_ms: i64,
+    ) -> String {
+        hex::encode(crate::security::approval_digest_v2(
+            approval_id,
+            session_id,
+            tool_name,
+            call_id,
+            reason,
+            version,
+            expires_at_unix_ms,
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -4806,6 +5119,9 @@ mod queue_tests;
 
 #[cfg(test)]
 mod cache_tests;
+
+#[cfg(test)]
+mod routing_tests;
 
 #[cfg(test)]
 mod session_tests;

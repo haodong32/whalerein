@@ -211,6 +211,7 @@ impl TransportBudget {
             client_nonce: "nonce".into(),
             receive: Some(self.advertisement(1)?),
             grant_id: String::new(),
+            routing_version: crate::runtime::ROUTING_VERSION,
         };
         let ready = ChannelReady {
             host_id: "host".into(),
@@ -220,6 +221,7 @@ impl TransportBudget {
             host_nonce: "nonce".into(),
             receive: Some(self.advertisement(1)?),
             grant_id: String::new(),
+            routing_version: crate::runtime::ROUTING_VERSION,
         };
         for (name, encoded) in [
             ("channel hello", hello.encoded_len()),

@@ -5,6 +5,12 @@
 
 pub mod channel;
 
+/// Routed-source contract version this client speaks.
+///
+/// The value is negotiated independently of `PROTOCOL_VERSION`: a peer that
+/// advertises zero predates routed sources and keeps serving base operations.
+pub const ROUTING_VERSION: u32 = 1;
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -90,6 +96,9 @@ struct HostRuntime {
     /// Receive limits advertised by this channel's `ChannelReady`.
     receive: Option<TransportBudget>,
     receive_generation: Option<u64>,
+    /// Routed-source contract version advertised by this channel's
+    /// `ChannelReady`. Zero means the peer predates the routed contract.
+    routing_version: u32,
 }
 
 impl Default for HostRuntime {
@@ -103,6 +112,7 @@ impl Default for HostRuntime {
             handshake_phase: HandshakePhase::Idle,
             receive: None,
             receive_generation: None,
+            routing_version: 0,
         }
     }
 }
@@ -190,6 +200,7 @@ impl Runtime {
             host.capabilities = None;
             host.receive = None;
             host.receive_generation = None;
+            host.routing_version = 0;
         }
         let metrics = &inner.metrics;
         metrics.record_connection(next.as_str());
@@ -221,7 +232,32 @@ impl Runtime {
             host.capabilities = None;
             host.receive = None;
             host.receive_generation = None;
+            host.routing_version = 0;
         }
+    }
+
+    /// Routed-source contract version negotiated on the current channel.
+    ///
+    /// `0` means the peer advertised no routed contract (legacy Node Host).
+    pub fn routing_version(&self, host_id: &str) -> u32 {
+        self.inner
+            .lock()
+            .expect("runtime mutex")
+            .hosts
+            .get(host_id)
+            .map_or(0, |host| host.routing_version)
+    }
+
+    pub fn set_routing_version(&self, host_id: &str, routing_version: u32) {
+        let mut inner = self.inner.lock().expect("runtime mutex");
+        if inner.revoked {
+            return;
+        }
+        inner
+            .hosts
+            .entry(host_id.to_owned())
+            .or_default()
+            .routing_version = routing_version;
     }
 
     /// Capabilities advertised by the current channel's `ChannelReady`.
