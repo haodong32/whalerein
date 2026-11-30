@@ -78,6 +78,20 @@ impl std::fmt::Debug for BrokerCredential {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct RecoveryIntent {
+    pub intent_id: String,
+    pub approval_url: String,
+    pub poll_token: String,
+    pub expires_at_unix_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecoveryAuthorization {
+    pub authorization: Value,
+    pub access_origin: String,
+}
+
 #[derive(Debug)]
 pub enum CloudError {
     Invalid(String),
@@ -104,6 +118,12 @@ pub struct CloudEnrollment {
     http: reqwest::Client,
     config: CloudEnrollmentConfig,
     identity: HostIdentity,
+}
+
+impl BrokerCredential {
+    pub fn authority(&self) -> String {
+        format!("cloud:{}:{}", self.workspace_id, self.region)
+    }
 }
 
 impl CloudEnrollment {
@@ -575,6 +595,182 @@ pub fn enrollment_proof(
     .join("")
 }
 
+impl CloudEnrollment {
+    fn host_proof(&self, purpose: &str, subject: &str) -> Result<String, CloudError> {
+        let issued_at = now_unix_ms();
+        let mut nonce = [0u8; 16];
+        crate::util::fill_random(&mut nonce);
+        let nonce = URL_SAFE_NO_PAD.encode(nonce);
+        let text = format!(
+            "whalerein/v1/host-proof-v1\n|{purpose}\n|{}\n|{subject}\n|{issued_at}\n|{nonce}",
+            self.config.host_id
+        );
+        let signature = URL_SAFE_NO_PAD.encode(self.identity.sign_authorization(text.as_bytes()));
+        let proof = json!({
+            "hostId": self.config.host_id,
+            "issuedAt": issued_at,
+            "nonce": nonce,
+            "signature": signature,
+        });
+        Ok(URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&proof).map_err(|error| CloudError::Invalid(error.to_string()))?,
+        ))
+    }
+
+    pub async fn create_recovery_intent(&self) -> Result<RecoveryIntent, CloudError> {
+        let proof = self.host_proof("recovery_intent", &self.config.host_id)?;
+        let response = self
+            .http
+            .post(format!(
+                "{}/api/hosts/recovery-intents",
+                self.config.api_origin
+            ))
+            .header("X-Whalerein-Host-Proof", proof)
+            .json(&json!({ "host_id": self.config.host_id }))
+            .send()
+            .await
+            .map_err(http_error)?;
+        let status = response.status();
+        let payload: Value = response.json().await.map_err(http_error)?;
+        if !status.is_success() {
+            return Err(CloudError::Http(
+                status.as_u16(),
+                payload
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("recovery intent failed")
+                    .to_string(),
+            ));
+        }
+        Ok(RecoveryIntent {
+            intent_id: string_field(&payload, "intentId")?,
+            approval_url: string_field(&payload, "approvalUrl")?,
+            poll_token: string_field(&payload, "pollToken")?,
+            expires_at_unix_ms: parse_time(payload.get("expiresAtUnixMs")).unwrap_or_default(),
+        })
+    }
+
+    pub async fn poll_recovery(
+        &self,
+        intent: &RecoveryIntent,
+    ) -> Result<RecoveryAuthorization, CloudError> {
+        let deadline = now_unix_ms() + 600_000;
+        let mut delay = 500u64;
+        loop {
+            if now_unix_ms() >= deadline {
+                return Err(CloudError::Rejected("recovery approval timed out".into()));
+            }
+            let response = self
+                .http
+                .get(format!(
+                    "{}/api/hosts/recovery-intents/{}?token={}",
+                    self.config.api_origin,
+                    intent.intent_id,
+                    urlencode(&intent.poll_token)
+                ))
+                .send()
+                .await
+                .map_err(http_error)?;
+            if response.status().as_u16() == 401 {
+                return Err(CloudError::Rejected(
+                    "recovery poll token was refused".into(),
+                ));
+            }
+            let payload: Value = response.json().await.map_err(http_error)?;
+            match payload
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+            {
+                "approved" | "delivered" => {
+                    let authorization = payload.get("authorization").cloned().ok_or_else(|| {
+                        CloudError::Protocol("recovery authorization is missing".into())
+                    })?;
+                    let access_origin = payload
+                        .get("route")
+                        .and_then(|route| route.get("accessOrigin"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .ok_or_else(|| CloudError::Protocol("recovery route is missing".into()))?;
+                    return Ok(RecoveryAuthorization {
+                        authorization,
+                        access_origin,
+                    });
+                }
+                "denied" | "expired" | "failed" => {
+                    return Err(CloudError::Rejected(
+                        "recovery intent was not approved".into(),
+                    ));
+                }
+                _ => {}
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            delay = (delay * 2).min(5_000);
+        }
+    }
+
+    pub async fn replace_credential(
+        &self,
+        recovered: &RecoveryAuthorization,
+    ) -> Result<BrokerCredential, CloudError> {
+        let authorization_id = string_field(&recovered.authorization, "authorizationId")?;
+        let proof = self.host_proof("credential_replacement", &authorization_id)?;
+        let response = self
+            .http
+            .post(format!(
+                "{}/v1/enrollments/hosts/{}/credential",
+                recovered.access_origin.trim_end_matches('/'),
+                self.config.host_id
+            ))
+            .header("X-Whalerein-Host-Proof", proof)
+            .json(&json!({ "authorization": recovered.authorization }))
+            .send()
+            .await
+            .map_err(http_error)?;
+        let status = response.status();
+        let payload: Value = response.json().await.map_err(http_error)?;
+        if !status.is_success() {
+            return Err(CloudError::Http(
+                status.as_u16(),
+                payload
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("credential replacement failed")
+                    .to_string(),
+            ));
+        }
+        let mut credential = credential_from_json(&payload)?;
+        credential.access_origin = recovered.access_origin.clone();
+        credential.workspace_id = recovered
+            .authorization
+            .get("workspaceId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        credential.region = recovered
+            .authorization
+            .get("regionId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        credential.service = self.config.service.clone();
+        credential.environment = self.config.environment.clone();
+        credential.enrollment_revision = recovered
+            .authorization
+            .get("enrollmentRevision")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        credential.operation_id = recovered
+            .authorization
+            .get("operationId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        Ok(credential)
+    }
+}
+
 fn string_field(value: &Value, key: &str) -> Result<String, CloudError> {
     let snake = key
         .chars()
@@ -597,6 +793,37 @@ fn string_field(value: &Value, key: &str) -> Result<String, CloudError> {
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .ok_or_else(|| CloudError::Protocol(format!("credential field {key} is missing")))
+}
+
+fn urlencode(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (byte as char).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+fn credential_from_json(payload: &Value) -> Result<BrokerCredential, CloudError> {
+    let credential = payload.get("credential").unwrap_or(payload);
+    Ok(BrokerCredential {
+        mqtt_url: string_field(credential, "mqttUrl")?,
+        username: string_field(credential, "username")?,
+        password: string_field(credential, "password")?,
+        node_id: string_field(credential, "nodeId").unwrap_or_default(),
+        incarnation: string_field(credential, "incarnation").unwrap_or_default(),
+        authority_public_key: string_field(credential, "authorityPublicKey").unwrap_or_default(),
+        access_origin: String::new(),
+        workspace_id: String::new(),
+        region: String::new(),
+        service: String::new(),
+        environment: String::new(),
+        enrollment_revision: String::new(),
+        operation_id: String::new(),
+    })
 }
 
 fn http_error(error: reqwest::Error) -> CloudError {
@@ -1121,5 +1348,120 @@ mod tests {
             Err(CloudError::Rejected(_))
         ));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovery_round_trip_parses_and_replaces_the_credential() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let origin = format!("http://{address}");
+        let access_origin = origin.clone();
+        let server = tokio::spawn(async move {
+            for index in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buffer = vec![0u8; 16384];
+                let _ = stream.read(&mut buffer).await;
+                let body = match index {
+                    0 => json!({
+                        "intent_id": "rcv-1",
+                        "approval_url": "https://console.test/recover?intent=rcv-1",
+                        "poll_token": "poll-token",
+                        "expires_at_unix_ms": now_unix_ms() + 60_000,
+                    })
+                    .to_string(),
+                    1 => json!({
+                        "state": "approved",
+                        "authorization": {
+                            "authorizationId": "auth-1",
+                            "workspaceId": "ws-1",
+                            "regionId": "local",
+                            "enrollmentRevision": "1",
+                            "operationId": "op-1",
+                        },
+                        "route": {"accessOrigin": access_origin},
+                    })
+                    .to_string(),
+                    _ => json!({
+                        "credential": {
+                            "mqttUrl": "mqtts://access.test:443",
+                            "username": "host:host-cloud-1",
+                            "password": "secret",
+                            "nodeId": "node-1",
+                            "incarnation": "inc-1",
+                            "authorityPublicKey": "authority",
+                        },
+                    })
+                    .to_string(),
+                };
+                let status = if index == 0 { "201 Created" } else { "200 OK" };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let client = CloudEnrollment::new(
+            CloudEnrollmentConfig {
+                api_origin: origin.clone(),
+                host_id: "host-cloud-1".into(),
+                display_name: "Host".into(),
+                locale: "en".into(),
+                service: "service".into(),
+                environment: "local".into(),
+                allow_loopback: true,
+                ca_pem: None,
+            },
+            HostIdentity::generate(),
+        )
+        .unwrap();
+        let intent = client.create_recovery_intent().await.unwrap();
+        assert_eq!(intent.intent_id, "rcv-1");
+        assert_eq!(intent.poll_token, "poll-token");
+        let recovered = client.poll_recovery(&intent).await.unwrap();
+        assert_eq!(recovered.access_origin, origin);
+        let credential = client.replace_credential(&recovered).await.unwrap();
+        assert_eq!(credential.mqtt_url, "mqtts://access.test:443");
+        assert_eq!(credential.workspace_id, "ws-1");
+        assert_eq!(credential.region, "local");
+        assert_eq!(credential.access_origin, origin);
+        assert_eq!(credential.authority(), "cloud:ws-1:local");
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn recovery_helpers_escape_and_parse() {
+        assert_eq!(urlencode("a b/c"), "a%20b%2Fc");
+        let credential = credential_from_json(&json!({
+            "credential": {
+                "mqttUrl": "mqtts://a",
+                "username": "u",
+                "password": "p",
+            }
+        }))
+        .unwrap();
+        assert_eq!(credential.mqtt_url, "mqtts://a");
+        assert_eq!(credential.username, "u");
+    }
+
+    #[test]
+    fn credential_authority_is_workspace_scoped() {
+        let credential = BrokerCredential {
+            mqtt_url: "mqtts://a".into(),
+            username: "u".into(),
+            password: "p".into(),
+            node_id: String::new(),
+            incarnation: String::new(),
+            authority_public_key: String::new(),
+            access_origin: "https://a".into(),
+            workspace_id: "ws-1".into(),
+            region: "local".into(),
+            service: "s".into(),
+            environment: "local".into(),
+            enrollment_revision: "1".into(),
+            operation_id: "op".into(),
+        };
+        assert_eq!(credential.authority(), "cloud:ws-1:local");
     }
 }
