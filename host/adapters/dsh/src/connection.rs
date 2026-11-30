@@ -1539,6 +1539,10 @@ pub fn public_approval_digest(
         &request.tool_name,
         &request.call_id,
         &request.reason,
+        "",
+        "",
+        "",
+        "",
         request.version,
         request.expires_at_unix_ms,
     ))

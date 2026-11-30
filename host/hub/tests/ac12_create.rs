@@ -56,7 +56,10 @@ async fn ac12_create_with_one_instance_selects_it_directly() {
         .and_then(|value| value.get("session_id"))
         .and_then(|value| value.as_str())
         .expect("created session id");
-    assert_eq!(receipt.instance.as_deref(), Some(instance.public_id.as_str()));
+    assert_eq!(
+        receipt.instance.as_deref(),
+        Some(instance.public_id.as_str())
+    );
     let sessions = fixture
         .hub
         .sessions(&device(PHONE), &instance.public_id)
@@ -89,7 +92,10 @@ async fn ac12_create_with_several_instances_requires_a_selection() {
         .hub
         .dispatch(
             &device(PHONE),
-            create_op("op-explicit", OperationTarget::Instance(a.public_id.clone())),
+            create_op(
+                "op-explicit",
+                OperationTarget::Instance(a.public_id.clone()),
+            ),
         )
         .await
         .expect("dispatch");

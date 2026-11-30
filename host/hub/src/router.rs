@@ -48,12 +48,11 @@ use crate::store::{
     SessionRow, Store,
 };
 use crate::types::{
-    approval_digest_v2, digest_hex, ApprovalRequest, Decision, DeviceId,
-    HistoryCursor, HistoryMessage, Interests, NativeCommand, NativeSessionId, NativeTurnId,
-    OperationKind, PublicApprovalId, PublicQuestionId, PublicSessionId, QuestionAnswer,
-    QuestionRequest, QueueEntry, RejectCode, Rights, ScopeProof, ServiceMode, SessionPage,
-    SessionSummary, SourceEvent, StoreKind, TurnInput, VisibilityGeneration,
-    CURRENT_PROTOCOL_VERSION,
+    approval_digest_v2, digest_hex, ApprovalRequest, Decision, DeviceId, HistoryCursor,
+    HistoryMessage, Interests, NativeCommand, NativeSessionId, NativeTurnId, OperationKind,
+    PublicApprovalId, PublicQuestionId, PublicSessionId, QuestionAnswer, QuestionRequest,
+    QueueEntry, RejectCode, Rights, ScopeProof, ServiceMode, SessionPage, SessionSummary,
+    SourceEvent, StoreKind, TurnInput, VisibilityGeneration, CURRENT_PROTOCOL_VERSION,
 };
 use crate::util::{constant_time_eq, now_unix_ms, random_hex};
 
@@ -1618,6 +1617,10 @@ impl Hub {
             &alias.tool_name,
             &alias.call_id,
             &alias.reason,
+            "",
+            "",
+            "",
+            "",
             alias.version,
             alias.expires_at_unix_ms,
         ));
@@ -2362,6 +2365,10 @@ fn map_event(context: &WatchContext, event: SourceEvent) -> Option<RoutedEvent> 
                 &alias.tool_name,
                 &alias.call_id,
                 &alias.reason,
+                "",
+                "",
+                "",
+                "",
                 alias.version,
                 alias.expires_at_unix_ms,
             ));
@@ -2642,8 +2649,10 @@ fn payload_matches(kind: &OperationKind, payload: &OperationPayload) -> bool {
         (
             OperationKind::ReadHistory,
             OperationPayload::ReadHistory { .. }
-        ) | (OperationKind::CreateSession, OperationPayload::Create { .. })
-            | (OperationKind::Send, OperationPayload::SendText { .. })
+        ) | (
+            OperationKind::CreateSession,
+            OperationPayload::Create { .. }
+        ) | (OperationKind::Send, OperationPayload::SendText { .. })
             | (OperationKind::Send, OperationPayload::Steer { .. })
             | (OperationKind::Interrupt, OperationPayload::Interrupt { .. })
             | (OperationKind::Fork, OperationPayload::Fork { .. })

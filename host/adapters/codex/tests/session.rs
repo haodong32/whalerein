@@ -522,7 +522,6 @@ async fn create_session_starts_a_thread_and_lists_it() {
         .any(|summary| summary.native_id == created.native_id));
 }
 
-
 #[tokio::test]
 async fn a_shared_store_thread_is_verified_only_on_the_connection_that_created_it() {
     let directory = tempfile::tempdir().unwrap();

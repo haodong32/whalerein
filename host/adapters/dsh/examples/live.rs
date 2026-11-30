@@ -74,7 +74,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     println!("session/create: {}", created.native_id.0);
     let after = attached.connection.list_sessions(None).await?;
-    println!("session/list after create: {} session(s)", after.sessions.len());
+    println!(
+        "session/list after create: {} session(s)",
+        after.sessions.len()
+    );
     let catalog = attached
         .connection
         .models(&NativeSessionId(String::new()))

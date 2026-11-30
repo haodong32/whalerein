@@ -604,34 +604,6 @@ pub fn approval_digest(
     crate::util::sha256(canonical.as_bytes())
 }
 
-/// Routed-source approval digest over the **public** approval and session ids.
-///
-/// The routed contract binds the digest to the Hub-issued public identities and
-/// the displayed review facts (tool, call, reason, version, expiry) using the
-/// `whalerein/v2/approval` domain and the vectors in
-/// `proto/v1/approval_digest_v2_vectors.json`. A native connector guard is
-/// retained separately by the Host and is never derived from this value.
-#[allow(clippy::too_many_arguments)]
-pub fn approval_digest_v2(
-    approval_id: &str,
-    session_id: &str,
-    tool_name: &str,
-    call_id: &str,
-    reason: &str,
-    version: i64,
-    expires_at_unix_ms: i64,
-) -> [u8; 32] {
-    let canonical = format!(
-        "whalerein/v2/approval|{}|{}|{}|{}|{}|{version}|{expires_at_unix_ms}",
-        escape_approval_field(approval_id),
-        escape_approval_field(session_id),
-        escape_approval_field(tool_name),
-        escape_approval_field(call_id),
-        escape_approval_field(reason),
-    );
-    crate::util::sha256(canonical.as_bytes())
-}
-
 /// Seal arbitrary bytes with a raw application key.
 ///
 /// Used by interop tooling and by Core's local draft store; both must bind the
@@ -1053,12 +1025,18 @@ mod tests {
         let mut digest_of = std::collections::HashMap::new();
         for case in cases {
             let fields = &case["fields"];
-            let digest = approval_digest_v2(
+            let digest = approval_digest(
                 fields["approval_id"].as_str().unwrap(),
                 fields["session_id"].as_str().unwrap(),
                 fields["tool_name"].as_str().unwrap(),
                 fields["call_id"].as_str().unwrap(),
                 fields["reason"].as_str().unwrap(),
+                fields["review_action"].as_str().unwrap_or(""),
+                fields["review_target"].as_str().unwrap_or(""),
+                fields["review_impact"].as_str().unwrap_or(""),
+                fields["review_availability"]
+                    .as_str()
+                    .unwrap_or("unavailable"),
                 fields["version"].as_i64().unwrap(),
                 fields["expires_at_unix_ms"].as_i64().unwrap(),
             );
@@ -1080,22 +1058,13 @@ mod tests {
             let right = pair[1].as_str().unwrap();
             assert_ne!(digest_of[left], digest_of[right], "{left} vs {right}");
         }
-        // The routed public digest and the legacy reviewed-facts digest are
-        // different contracts; a routed approval must never accept the other.
+        // A changed review fact must change the canonical value.
         assert_ne!(
-            approval_digest_v2("appr", "sess", "Write", "call", "reason", 3, 1),
             approval_digest(
-                "appr",
-                "sess",
-                "Write",
-                "call",
-                "reason",
-                "",
-                "",
-                "",
-                "unavailable",
-                3,
-                1
+                "appr", "sess", "Write", "call", "reason", "a", "b", "c", "complete", 3, 1
+            ),
+            approval_digest(
+                "appr", "sess", "Write", "call", "reason", "a", "b2", "c", "complete", 3, 1
             )
         );
     }

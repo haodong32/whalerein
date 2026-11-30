@@ -604,22 +604,35 @@ public_id!(PublicQuestionId);
 
 /// Digest shown to devices for an approval. Computed over public identifiers and
 /// the reviewed facts only. Native guards stay adapter-private.
+#[allow(clippy::too_many_arguments)]
 pub fn approval_digest_v2(
     approval_id: &str,
     session_id: &str,
     tool_name: &str,
     call_id: &str,
     reason: &str,
+    review_action: &str,
+    review_target: &str,
+    review_impact: &str,
+    review_availability: &str,
     version: i64,
     expires_at_unix_ms: i64,
 ) -> [u8; 32] {
+    let availability = match review_availability {
+        "complete" | "incomplete" => review_availability,
+        _ => "unavailable",
+    };
     let canonical = format!(
-        "{APPROVAL_DIGEST_DOMAIN}|{}|{}|{}|{}|{}|{version}|{expires_at_unix_ms}",
+        "{APPROVAL_DIGEST_DOMAIN}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{version}|{expires_at_unix_ms}",
         escape_field(approval_id),
         escape_field(session_id),
         escape_field(tool_name),
         escape_field(call_id),
         escape_field(reason),
+        escape_field(review_action),
+        escape_field(review_target),
+        escape_field(review_impact),
+        escape_field(availability),
     );
     let mut hasher = Sha256::new();
     hasher.update(canonical.as_bytes());
@@ -688,11 +701,11 @@ mod tests {
 
     #[test]
     fn approval_digest_escapes_boundaries() {
-        let base = approval_digest_v2("a", "s", "bash", "c", "r", 1, 99);
-        let piped = approval_digest_v2("a", "s", "bash|c", "c", "r", 1, 99);
+        let base = approval_digest_v2("a", "s", "bash", "c", "r", "", "", "", "", 1, 99);
+        let piped = approval_digest_v2("a", "s", "bash|c", "c", "r", "", "", "", "", 1, 99);
         assert_ne!(base, piped);
         // Moving the boundary must change the digest.
-        let moved = approval_digest_v2("a", "s", "bash", "c|r", "", 1, 99);
+        let moved = approval_digest_v2("a", "s", "bash", "c|r", "", "", "", "", "", 1, 99);
         assert_ne!(base, moved);
     }
 
@@ -802,8 +815,8 @@ mod tests {
 
     #[test]
     fn digest_escaping_covers_backslashes_and_public_id_errors() {
-        let escaped = approval_digest_v2(r"a\\b", "s", "t", "c", "r", 1, 2);
-        let plain = approval_digest_v2(r"a\b", "s", "t", "c", "r", 1, 2);
+        let escaped = approval_digest_v2(r"a\\b", "s", "t", "c", "r", "", "", "", "", 1, 2);
+        let plain = approval_digest_v2(r"a\b", "s", "t", "c", "r", "", "", "", "", 1, 2);
         assert_ne!(escaped, plain);
         assert!(PublicSessionId::from_hex("00").is_err());
         assert!(PublicApprovalId::from_hex("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").is_err());

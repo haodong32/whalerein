@@ -857,12 +857,8 @@ impl crate::AgentConnection for CodexConnection {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .insert(start.thread.id.clone());
                 self.cache_thread(&start.thread, summary).await;
-                self.cache_selection(
-                    &start.thread.id,
-                    Some(start.model),
-                    start.reasoning_effort,
-                )
-                .await;
+                self.cache_selection(&start.thread.id, Some(start.model), start.reasoning_effort)
+                    .await;
                 Ok(whalerein_hub::CreatedSession {
                     native_id: NativeSessionId(start.thread.id),
                     title,

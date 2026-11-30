@@ -68,7 +68,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     println!("thread/start: created {}", created.native_id.0);
     let after = attached.connection.list_sessions(None).await?;
-    println!("thread/list after create: {} session(s)", after.sessions.len());
+    println!(
+        "thread/list after create: {} session(s)",
+        after.sessions.len()
+    );
     let history = attached
         .connection
         .read_history(&created.native_id, None, 20)

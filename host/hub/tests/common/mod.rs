@@ -304,6 +304,10 @@ pub fn approval_digest(approval: &RoutedApproval) -> String {
         &approval.tool_name,
         &approval.call_id,
         &approval.reason,
+        "",
+        "",
+        "",
+        "",
         approval.version,
         approval.expires_at_unix_ms,
     ))

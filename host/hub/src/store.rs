@@ -1366,7 +1366,14 @@ impl Store {
             tx.rollback()?;
             return Ok(false);
         }
-        Self::upsert_session_tx(&tx, authority, registration, incarnation, summary, generation)?;
+        Self::upsert_session_tx(
+            &tx,
+            authority,
+            registration,
+            incarnation,
+            summary,
+            generation,
+        )?;
         tx.commit()?;
         Ok(true)
     }

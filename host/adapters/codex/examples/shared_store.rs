@@ -10,12 +10,12 @@
 //! A and then asks B to list it and read it by known id, printing the scope
 //! evidence each connection reports.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use whalerein_hub::AgentAdapter;
 use whalerein_hub_codex::{CodexAdapter, CodexAdapterConfig, ExternalEndpoint};
 
-fn endpoint(label: &str, socket: &str, home: &PathBuf) -> ExternalEndpoint {
+fn endpoint(label: &str, socket: &str, home: &Path) -> ExternalEndpoint {
     ExternalEndpoint {
         label: label.into(),
         descriptor: format!("unix:{socket}"),
@@ -88,10 +88,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for session in &listed.sessions {
         println!(
             "  B sees native={} title={:?} scope_proved={} verified_target={}",
-            session.native_id.0, session.title, session.scope.proved_membership, session.verified_target
+            session.native_id.0,
+            session.title,
+            session.scope.proved_membership,
+            session.verified_target
         );
     }
-    match b.connection.read_history(&created.native_id, None, 10).await {
+    match b
+        .connection
+        .read_history(&created.native_id, None, 10)
+        .await
+    {
         Ok(history) => println!(
             "B read known id: messages={} complete={}",
             history.messages.len(),

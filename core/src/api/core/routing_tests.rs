@@ -81,12 +81,16 @@ fn routed_approval(
     version: i64,
     expires_at_unix_ms: i64,
 ) -> (whalerein_proto::Approval, Vec<u8>) {
-    let digest = crate::security::approval_digest_v2(
+    let digest = crate::security::approval_digest(
         approval_id,
         session_id,
         "bash",
         "call-1",
         "fixture",
+        "",
+        "",
+        "",
+        "unavailable",
         version,
         expires_at_unix_ms,
     );
@@ -639,12 +643,16 @@ async fn a_changed_reviewed_fact_invalidates_the_public_digest() {
     let (mut approval, reviewed_digest) =
         routed_approval("approval-1", "session-1", "inst-a", 3, 10);
     // The Host now reports a different reason and its matching public digest.
-    let changed = crate::security::approval_digest_v2(
+    let changed = crate::security::approval_digest(
         "approval-1",
         "session-1",
         "bash",
         "call-1",
         "changed after review",
+        "",
+        "",
+        "",
+        "unavailable",
         3,
         10,
     );

@@ -3905,12 +3905,16 @@ impl Core {
                     message: "approval version changed; refresh before deciding".into(),
                 });
             }
-            let public_digest = crate::security::approval_digest_v2(
+            let public_digest = crate::security::approval_digest(
                 &current.approval_id,
                 &current.session_id,
                 &current.tool_name,
                 &current.call_id,
                 &current.reason,
+                &current.review_action,
+                &current.review_target,
+                &current.review_impact,
+                &current.review_availability,
                 current.version,
                 current.expires_at_unix_ms,
             );
@@ -5083,6 +5087,10 @@ impl Core {
     /// Clients compute this from the displayed facts to verify a routed
     /// approval. It is deliberately a different value from the legacy
     /// reviewed-facts digest; the Host keeps the native guard separate.
+    /// Public routed-approval digest over Hub-issued approval and session ids.
+    ///
+    /// The displayed review facts are part of the canonical value, so a
+    /// changed target or impact invalidates a decision made after review.
     #[allow(clippy::too_many_arguments)]
     pub fn approval_digest_v2_hex(
         &self,
@@ -5091,15 +5099,23 @@ impl Core {
         tool_name: &str,
         call_id: &str,
         reason: &str,
+        review_action: &str,
+        review_target: &str,
+        review_impact: &str,
+        review_availability: &str,
         version: i64,
         expires_at_unix_ms: i64,
     ) -> String {
-        hex::encode(crate::security::approval_digest_v2(
+        hex::encode(crate::security::approval_digest(
             approval_id,
             session_id,
             tool_name,
             call_id,
             reason,
+            review_action,
+            review_target,
+            review_impact,
+            review_availability,
             version,
             expires_at_unix_ms,
         ))
