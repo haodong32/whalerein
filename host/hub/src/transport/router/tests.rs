@@ -2760,3 +2760,75 @@ async fn question_interest_gets_a_descriptor_and_a_complete_empty_page() {
         whalerein_proto::ErrorCode::NotFound as i32
     );
 }
+
+#[tokio::test]
+async fn revocation_cancels_an_active_watch() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let sessions = query(
+        &router,
+        &mut device,
+        "q-rv-list",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: None,
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(sessions) = sessions.payload.unwrap() else {
+        panic!("sessions");
+    };
+    let session = sessions.sessions[0].session_id.clone();
+    query(
+        &router,
+        &mut device,
+        "q-rv-watch",
+        RequestPayload {
+            payload: Some(request_payload::Payload::WatchSession(
+                whalerein_proto::WatchSession {
+                    session_id: session.clone(),
+                    interests: Some(whalerein_proto::ObservationInterests {
+                        conversation: true,
+                        questions: false,
+                    }),
+                },
+            )),
+        },
+    )
+    .await;
+    let notice = whalerein_proto::RevocationNotice {
+        replay_id: "replay-2".into(),
+        device_ids: vec![PHONE.into()],
+        r#final: true,
+        revoked_at_unix_ms: 1,
+        grant_generations: Default::default(),
+    };
+    router
+        .handle(request(
+            "rv-1",
+            RequestKind::Revocation,
+            &device,
+            notice.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    let check = query_host(
+        &router,
+        &mut device,
+        "rv-check",
+        RequestPayload {
+            payload: Some(request_payload::Payload::CheckVersions(
+                whalerein_proto::CheckVersions {
+                    session_id: session,
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        check.error_code,
+        whalerein_proto::ErrorCode::Unauthorized as i32
+    );
+}

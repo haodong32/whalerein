@@ -1667,6 +1667,20 @@ impl HostRouter {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 channels.retain(|_, entry| !notice.device_ids.contains(&entry.device));
                 drop(channels);
+                let mut watches = self
+                    .watches
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let revoked: Vec<String> = watches
+                    .iter()
+                    .filter(|(_, entry)| notice.device_ids.contains(&entry.device))
+                    .map(|(watch_id, _)| watch_id.clone())
+                    .collect();
+                for watch_id in revoked {
+                    if let Some(entry) = watches.remove(&watch_id) {
+                        let _ = entry.cancel.send(());
+                    }
+                }
                 let ack = whalerein_proto::RevocationAck {
                     replay_id: notice.replay_id.clone(),
                     device_ids: notice.device_ids.clone(),
