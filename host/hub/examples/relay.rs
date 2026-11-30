@@ -24,6 +24,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ServiceMode::Standalone,
         )?;
     }
+    let approval = whalerein_hub::ApprovalRequest {
+        native_id: "approval-live-1".into(),
+        session: whalerein_hub::NativeSessionId("native-1".into()),
+        turn: None,
+        tool_name: "shell".into(),
+        call_id: "call-live-1".into(),
+        reason: "list the workspace".into(),
+        version: 1,
+        expires_at_unix_ms: whalerein_hub::util::now_unix_ms() + 600_000,
+        native_guard: "guard".into(),
+    };
     let adapter = Arc::new(SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
         "example",
         "Example source",
@@ -33,6 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_send()
     .with_create()
     .with_models()
+    .with_approval(approval.clone())
     .with_history(vec![whalerein_hub::HistoryMessage {
         message_id: "m1".into(),
         role: "user".into(),
@@ -51,17 +63,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::time::sleep(Duration::from_secs(10)).await;
         emitter.emit(
             "example",
-            whalerein_hub::SourceEvent::ApprovalRequested(whalerein_hub::ApprovalRequest {
-                native_id: "approval-live-1".into(),
-                session: whalerein_hub::NativeSessionId("native-1".into()),
-                turn: None,
-                tool_name: "shell".into(),
-                call_id: "call-live-1".into(),
-                reason: "list the workspace".into(),
-                version: 1,
-                expires_at_unix_ms: whalerein_hub::util::now_unix_ms() + 600_000,
-                native_guard: "guard".into(),
-            }),
+            whalerein_hub::SourceEvent::ApprovalRequested(approval),
         );
         emitter.emit(
             "example",

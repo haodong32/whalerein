@@ -1987,6 +1987,16 @@ fn question_stamp(session: &str) -> whalerein_proto::QuestionStamp {
 }
 
 fn proto_approval(approval: crate::RoutedApproval) -> whalerein_proto::Approval {
+    let decision = match approval.decision.as_deref() {
+        Some("approve") => whalerein_proto::ApprovalDecision::Approve,
+        Some("reject") => whalerein_proto::ApprovalDecision::Reject,
+        _ => whalerein_proto::ApprovalDecision::Unspecified,
+    };
+    let state = match approval.decision.as_deref() {
+        Some("approve") => whalerein_proto::ApprovalState::Approved,
+        Some("reject") => whalerein_proto::ApprovalState::Rejected,
+        _ => whalerein_proto::ApprovalState::Pending,
+    };
     whalerein_proto::Approval {
         approval_id: approval.approval_id.as_str().to_string(),
         session_id: approval.session.as_str().to_string(),
@@ -1996,8 +2006,8 @@ fn proto_approval(approval: crate::RoutedApproval) -> whalerein_proto::Approval 
         digest: hex::decode(&approval.digest_hex).unwrap_or_default(),
         version: approval.version,
         expires_at_unix_ms: approval.expires_at_unix_ms,
-        state: whalerein_proto::ApprovalState::Pending as i32,
-        decision: whalerein_proto::ApprovalDecision::Unspecified as i32,
+        state: state as i32,
+        decision: decision as i32,
         instance_id: approval.instance,
         review_availability: whalerein_proto::ApprovalReviewAvailability::ApprovalReviewUnavailable
             as i32,

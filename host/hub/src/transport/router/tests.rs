@@ -2666,11 +2666,16 @@ async fn approvals_are_listed_and_typed() {
         expires_at_unix_ms: 2,
         digest_hex: "00".repeat(32),
         instance: "instance-1".into(),
+        decision: Some("approve".into()),
     });
     assert_eq!(approval.digest.len(), 32);
     assert_eq!(
         approval.state,
-        whalerein_proto::ApprovalState::Pending as i32
+        whalerein_proto::ApprovalState::Approved as i32
+    );
+    assert_eq!(
+        approval.decision,
+        whalerein_proto::ApprovalDecision::Approve as i32
     );
 }
 

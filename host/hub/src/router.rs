@@ -202,6 +202,8 @@ pub struct RoutedApproval {
     pub digest_hex: String,
     /// Public instance that owns the native approval.
     pub instance: String,
+    /// Recorded decision token (`approve`/`reject`) while the outcome settles.
+    pub decision: Option<String>,
 }
 
 /// Public question facts, never the native guard.
@@ -2609,6 +2611,7 @@ fn map_event(context: &WatchContext, event: SourceEvent) -> Option<RoutedEvent> 
                     expires_at_unix_ms: alias.expires_at_unix_ms,
                     digest_hex: digest,
                     instance: context.instance.clone(),
+                    decision: None,
                 },
             })
         }
@@ -3147,6 +3150,7 @@ fn routed_approval(row: crate::store::ApprovalRow, instance: String) -> RoutedAp
         expires_at_unix_ms: row.expires_at_unix_ms,
         digest_hex: hex::encode(digest),
         instance,
+        decision: row.decision,
     }
 }
 
