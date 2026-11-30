@@ -944,11 +944,17 @@ extension IntegrationTestCase {
         )
         XCTAssertEqual(echoes.count, 1, "the idle send must be committed exactly once")
         if let echo = echoes.first {
-            XCTAssertNotNil(receipt.deliveryId)
-            XCTAssertEqual(
-                receipt.deliveryId, echo.deliveryId,
-                "The receipt and streamed user echo must identify the same delivery"
-            )
+            if receipt.status == .confirmed {
+                XCTAssertNotNil(receipt.deliveryId)
+                XCTAssertEqual(
+                    receipt.deliveryId, echo.deliveryId,
+                    "The receipt and streamed user echo must identify the same delivery"
+                )
+            } else {
+                // A Host may acknowledge a send before its terminal receipt; the
+                // delivery identity is only guaranteed once it is confirmed.
+                XCTAssertNil(receipt.deliveryId)
+            }
         }
     }
 
