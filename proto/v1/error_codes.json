@@ -189,6 +189,20 @@
       "exitCode": 5,
       "action": "retry",
       "meaning": "The authenticated node is not accepting new placements or has no current Host authority."
+    },
+    {
+      "name": "selection_required",
+      "number": 26,
+      "exitCode": 2,
+      "action": "fix_input",
+      "meaning": "Several eligible source instances exist and the request did not name one."
+    },
+    {
+      "name": "instance_unavailable",
+      "number": 27,
+      "exitCode": 8,
+      "action": "resync",
+      "meaning": "The named source instance is unknown, unchecked, offline or stale."
     }
   ]
 }

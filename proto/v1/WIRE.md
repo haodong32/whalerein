@@ -616,6 +616,48 @@ reopens expired content, a revoked scope or a closed execution. No new plaintext
 content is added to MQTT; previews remain sealed, notices carry metadata only,
 and complete bodies travel inline when they fit or through the HTTPS directory.
 
+## Routed source contract
+
+A Hub serves one external Host identity per service authority and may expose
+several checked source instances through it. The routed contract is negotiated
+independently of the application protocol: `ChannelHello.routing_version` and
+`ChannelReady.routing_version` carry it, and the Hub rejects an unknown value
+before disclosure or dispatch.
+
+- `ListSources` returns `SourceCatalog` for the caller's authority. It requires
+  read rights and contains only the checked set for that authority.
+  `visibility_generation` advances whenever the checked set or an instance
+  incarnation changes. `instance_id` is opaque, stable for the registration and
+  never derived from a path, label or endpoint.
+- `SessionSummary.instance_id` identifies the owning instance. Public session
+  identifiers are Hub-issued and unique across the authority, so
+  `(host_id, session_id)` remains a valid cache key while colliding native
+  session identifiers stay distinct.
+- `CreateSession.instance_id`, `ListSessions.instance_id`,
+  `ListModels.instance_id`, `SelectSessionModel.instance_id` and
+  `Approval.instance_id` select a source explicitly. With exactly one eligible
+  instance an empty selector is valid; with several, the Hub returns
+  `selection_required` before any source dispatch. Zero eligible instances
+  return `instance_unavailable`.
+- `SourceCapabilities` describes what the selected instance can prove.
+  Capability discovery grants no read, mutation or approval right; the Host
+  grant and the owner's checked set are intersected separately.
+- Inventory is per instance. Only the final complete page for the current
+  scope and visibility generation replaces membership. A partial page keeps
+  previously authorized rows marked stale. Unsharing removes the instance's
+  rows immediately, including during an outage.
+
+### Approval identities
+
+The Hub mints a public approval id bound to one enrolled instance, its runtime
+incarnation, the routed session and the exact native request. Devices verify
+the approval digest over the **public** approval and session ids, the displayed
+review fields, version and expiry. The routed contract uses the
+`whalerein/v2/approval` domain and the vectors in
+`proto/v1/approval_digest_v2_vectors.json`. The adapter retains the native
+guard separately and checks it at native resolution; a public digest is never
+forwarded as the native guard.
+
 ## Query lane
 
 Post-pairing Noise establishment and session queries use one MQTT 5
@@ -1085,6 +1127,8 @@ and Host mappings and must stay identical to it.
 | `route_stale` | 8 | `refresh` | The serving route is closed or superseded; refresh the directory and retry on the current node. |
 | `policy_denied` | 4 | `reauth` | Current managed policy denies this exact scope; do not retry on another node. |
 | `node_unavailable` | 5 | `retry` | The authenticated node is not accepting placements or has no current Host authority. |
+| `selection_required` | 2 | `fix_input` | Several eligible source instances exist and the request did not name one. |
+| `instance_unavailable` | 8 | `resync` | The named source instance is unknown, unchecked, offline or stale. |
 | `channel_replaced` | 8 | `retry` | The Host replaced the channel that owned the observation. |
 
 `upgrade` is terminal for the current attempt: a client must surface an upgrade

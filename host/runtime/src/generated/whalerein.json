@@ -63,6 +63,8 @@
                 "route_stale": 23,
                 "policy_denied": 24,
                 "node_unavailable": 25,
+                "selection_required": 26,
+                "instance_unavailable": 27,
                 "channel_replaced": 220
               }
             },
@@ -1261,6 +1263,10 @@
                   "type": "ReceiveAdvertisement",
                   "id": 6
                 },
+                "routing_version": {
+                  "type": "uint32",
+                  "id": 8
+                },
                 "grant_id": {
                   "type": "string",
                   "id": 7
@@ -1296,6 +1302,10 @@
                 "grant_id": {
                   "type": "string",
                   "id": 7
+                },
+                "routing_version": {
+                  "type": "uint32",
+                  "id": 8
                 }
               }
             },
@@ -1442,7 +1452,8 @@
                     "fork_session",
                     "open_attachment",
                     "pull_attachment",
-                    "close_attachment"
+                    "close_attachment",
+                    "list_sources"
                   ]
                 }
               },
@@ -1574,6 +1585,10 @@
                 "close_attachment": {
                   "type": "CloseAttachment",
                   "id": 322
+                },
+                "list_sources": {
+                  "type": "ListSources",
+                  "id": 340
                 }
               }
             },
@@ -1606,7 +1621,8 @@
                     "question_cancel_receipt",
                     "open_attachment_result",
                     "attachment_part",
-                    "close_attachment_result"
+                    "close_attachment_result",
+                    "source_catalog"
                   ]
                 }
               },
@@ -1715,6 +1731,10 @@
                   "type": "CloseAttachmentResult",
                   "id": 322
                 },
+                "source_catalog": {
+                  "type": "SourceCatalog",
+                  "id": 340
+                },
                 "error_code": {
                   "type": "ErrorCode",
                   "id": 8
@@ -1749,7 +1769,22 @@
               }
             },
             "ListModels": {
-              "fields": {}
+              "oneofs": {
+                "_instance_id": {
+                  "oneof": [
+                    "instance_id"
+                  ]
+                }
+              },
+              "fields": {
+                "instance_id": {
+                  "type": "string",
+                  "id": 1,
+                  "options": {
+                    "proto3_optional": true
+                  }
+                }
+              }
             },
             "ReadSessionModel": {
               "fields": {
@@ -1911,6 +1946,11 @@
                   "oneof": [
                     "effort"
                   ]
+                },
+                "_instance_id": {
+                  "oneof": [
+                    "instance_id"
+                  ]
                 }
               },
               "fields": {
@@ -1929,6 +1969,13 @@
                 "effort": {
                   "type": "string",
                   "id": 4,
+                  "options": {
+                    "proto3_optional": true
+                  }
+                },
+                "instance_id": {
+                  "type": "string",
+                  "id": 5,
                   "options": {
                     "proto3_optional": true
                   }
@@ -1980,6 +2027,11 @@
                   "oneof": [
                     "preferred_session_id"
                   ]
+                },
+                "_instance_id": {
+                  "oneof": [
+                    "instance_id"
+                  ]
                 }
               },
               "fields": {
@@ -2007,6 +2059,13 @@
                 "preferred_session_id": {
                   "type": "string",
                   "id": 4,
+                  "options": {
+                    "proto3_optional": true
+                  }
+                },
+                "instance_id": {
+                  "type": "string",
+                  "id": 5,
                   "options": {
                     "proto3_optional": true
                   }
@@ -2085,7 +2144,22 @@
               }
             },
             "ListSessions": {
-              "fields": {}
+              "oneofs": {
+                "_instance_id": {
+                  "oneof": [
+                    "instance_id"
+                  ]
+                }
+              },
+              "fields": {
+                "instance_id": {
+                  "type": "string",
+                  "id": 1,
+                  "options": {
+                    "proto3_optional": true
+                  }
+                }
+              }
             },
             "QuestionPhase": {
               "values": {
@@ -2638,6 +2712,10 @@
                 "archived": {
                   "type": "bool",
                   "id": 11
+                },
+                "instance_id": {
+                  "type": "string",
+                  "id": 15
                 }
               }
             },
@@ -2719,6 +2797,10 @@
                 "state": {
                   "type": "ApprovalState",
                   "id": 9
+                },
+                "instance_id": {
+                  "type": "string",
+                  "id": 20
                 },
                 "decision": {
                   "type": "ApprovalDecision",
@@ -2914,6 +2996,66 @@
                   "id": 300
                 }
               }
+            },
+            "SourceAvailability": {
+              "values": {
+                "SOURCE_AVAILABILITY_UNSPECIFIED": 0,
+                "SOURCE_ONLINE": 1,
+                "SOURCE_OFFLINE": 2,
+                "SOURCE_STALE": 3
+              }
+            },
+            "SourceInstance": {
+              "fields": {
+                "instance_id": {
+                  "type": "string",
+                  "id": 1
+                },
+                "product": {
+                  "type": "string",
+                  "id": 2
+                },
+                "label": {
+                  "type": "string",
+                  "id": 3
+                },
+                "availability": {
+                  "type": "SourceAvailability",
+                  "id": 4
+                },
+                "capabilities": {
+                  "type": "SourceCapabilities",
+                  "id": 5
+                },
+                "checked": {
+                  "type": "bool",
+                  "id": 6
+                },
+                "store_scope": {
+                  "type": "string",
+                  "id": 7
+                }
+              }
+            },
+            "SourceCatalog": {
+              "fields": {
+                "visibility_generation": {
+                  "type": "uint64",
+                  "id": 1
+                },
+                "instances": {
+                  "rule": "repeated",
+                  "type": "SourceInstance",
+                  "id": 2
+                },
+                "routing_version": {
+                  "type": "uint32",
+                  "id": 3
+                }
+              }
+            },
+            "ListSources": {
+              "fields": {}
             },
             "DeliveryMode": {
               "values": {

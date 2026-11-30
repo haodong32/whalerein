@@ -602,7 +602,7 @@ mod tests {
 
         let known = require_request_payload(RequestPayload {
             payload: Some(request_payload::Payload::ListSessions(
-                crate::ListSessions {},
+                crate::ListSessions { instance_id: None },
             )),
         })
         .unwrap();

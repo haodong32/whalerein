@@ -30,6 +30,7 @@
     "whalerein.v1.RouteOutcome",
     "whalerein.v1.RouteState",
     "whalerein.v1.RunPhase",
+    "whalerein.v1.SourceAvailability",
     "whalerein.v1.ToolOutcome",
     "whalerein.v1.ToolStage",
     "whalerein.v1.TransportProfile",
@@ -62,7 +63,9 @@
     "channel_replaced",
     "route_stale",
     "policy_denied",
-    "node_unavailable"
+    "node_unavailable",
+    "selection_required",
+    "instance_unavailable"
   ],
   "harnessTypes": {
     "ApprovalState": "Approval",
@@ -168,6 +171,7 @@
     "whalerein.v1.ListModels",
     "whalerein.v1.ListQuestions",
     "whalerein.v1.ListSessions",
+    "whalerein.v1.ListSources",
     "whalerein.v1.LiveBlockDelta",
     "whalerein.v1.LiveBlockReset",
     "whalerein.v1.LiveFrame",
@@ -262,6 +266,8 @@
     "whalerein.v1.SessionWaitState",
     "whalerein.v1.SessionWaitStateResult",
     "whalerein.v1.SourceCapabilities",
+    "whalerein.v1.SourceCatalog",
+    "whalerein.v1.SourceInstance",
     "whalerein.v1.TextContent",
     "whalerein.v1.ToolActivity",
     "whalerein.v1.ToolResultPart",

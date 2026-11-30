@@ -1,0 +1,71 @@
+{
+  "format": "whalerein/v2/approval",
+  "canonical": "sha256(\"whalerein/v2/approval|{approval_id}|{session_id}|{tool_name}|{call_id}|{reason}|{version}|{expires_at_unix_ms}\") with \\\\ and | escaped as \\\\\\\\ and \\\\| inside every string field; approval_id and session_id are the public Hub-issued identifiers",
+  "cases": [
+    {
+      "name": "base",
+      "fields": {
+        "approval_id": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f",
+        "session_id": "abababababababababababababababab",
+        "tool_name": "Write",
+        "call_id": "call",
+        "reason": "reason text",
+        "version": 3,
+        "expires_at_unix_ms": 1700000000000
+      },
+      "digest_hex": "a4970b06c62d450e82a2c7944226a0bfa836a3a2248bc24b3b3fc82c7250d020"
+    },
+    {
+      "name": "empty fields",
+      "fields": {
+        "approval_id": "",
+        "session_id": "",
+        "tool_name": "",
+        "call_id": "",
+        "reason": "",
+        "version": 0,
+        "expires_at_unix_ms": 0
+      },
+      "digest_hex": "a0f0a12de75751d3532319b2238cee41958da33c6266f7b70ae848ec785798c7"
+    },
+    {
+      "name": "pipe in reason",
+      "fields": {
+        "approval_id": "a",
+        "session_id": "s",
+        "tool_name": "bash",
+        "call_id": "c",
+        "reason": "a|b",
+        "version": 1,
+        "expires_at_unix_ms": 99
+      },
+      "digest_hex": "c8b54aa33bbe67f2f038b7cd2061401be2006dbda588303d2b39c31e02e2eff4"
+    },
+    {
+      "name": "backslash in call id",
+      "fields": {
+        "approval_id": "a",
+        "session_id": "s",
+        "tool_name": "bash",
+        "call_id": "c\\d",
+        "reason": "r",
+        "version": 1,
+        "expires_at_unix_ms": 99
+      },
+      "digest_hex": "63c306be142897ce0236d78d53817a7a3d8731f2b8d765ca2c1b6f69a1ccd325"
+    },
+    {
+      "name": "public ids",
+      "fields": {
+        "approval_id": "0123456789abcdef0123456789abcdef",
+        "session_id": "fedcba9876543210fedcba9876543210",
+        "tool_name": "CommandExecution",
+        "call_id": "item_1",
+        "reason": "Needs network access",
+        "version": 7,
+        "expires_at_unix_ms": 1800000000000
+      },
+      "digest_hex": "f224056629ebe2fa41e09da6f5de8f4dea517cd8ff2c2b687d7779b581bac6e0"
+    }
+  ]
+}

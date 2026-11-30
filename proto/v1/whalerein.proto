@@ -108,6 +108,11 @@ enum ErrorCode {
   // The authenticated node is not accepting new placements or has no current
   // authority for the Host.
   node_unavailable = 25;
+  // More than one eligible source instance exists and the caller did not name
+  // one. The Host refuses before any source dispatch.
+  selection_required = 26;
+  // The named instance is not checked, offline, stale or unknown.
+  instance_unavailable = 27;
   // The authenticated Host replaced the channel that owned this observation.
   channel_replaced = 220;
 }
@@ -781,6 +786,9 @@ message ChannelHello {
   string client_nonce = 5;
   // Device receive limits for the channel this authenticated handshake creates.
   ReceiveAdvertisement receive = 6;
+  // Routed-source contract version. The Host rejects an unknown version before
+  // dispatch or disclosure.
+  uint32 routing_version = 8;
   // The exact Host-issued grant this channel expects. The Host snapshots the
   // active (device key, grant) tuple at the first message and installs the
   // channel only if that same tuple is still active at finish. A non-empty
@@ -801,6 +809,7 @@ message ChannelReady {
   // Echo of the grant bound by this channel. Must equal the hello value and the
   // active Host grant for the authenticated device key.
   string grant_id = 7;
+  uint32 routing_version = 8;
 }
 
 // Noise payload for pairing message 1.
@@ -890,6 +899,9 @@ message RequestPayload {
     OpenAttachment open_attachment = 320;
     PullAttachment pull_attachment = 321;
     CloseAttachment close_attachment = 322;
+    // Routed-source catalog. Requires read rights; disclosure is limited to
+    // the checked set for the caller's authority.
+    ListSources list_sources = 340;
   }
 }
 
@@ -925,6 +937,7 @@ message ResponsePayload {
     OpenAttachmentResult open_attachment_result = 320;
     AttachmentPart attachment_part = 321;
     CloseAttachmentResult close_attachment_result = 322;
+    SourceCatalog source_catalog = 340;
   }
   // Domain failure. HostResult.status carries the online status copy.
   ErrorCode error_code = 8;
@@ -934,7 +947,10 @@ message ResponsePayload {
 // Model selection values are owned by the source, never cached as authority.
 message GetHostCapabilities {}
 message HostCapabilities { bool model_catalog = 200; bool model_read = 201; bool session_create = 240; bool session_fork = 300; }
-message ListModels {}
+message ListModels {
+  // Source-specific catalogs are answered by exactly one instance.
+  optional string instance_id = 1;
+}
 message ReadSessionModel { string session_id = 1; }
 message ModelChoice { string provider = 1; string model = 2; optional string effort = 3; }
 message ModelEffort { string id = 1; string name = 2; }
@@ -943,7 +959,7 @@ message ModelProvider { string id = 1; string name = 2; repeated ModelEntry mode
 message ModelProviderFailure { string id = 1; string name = 2; ErrorCode code = 3; }
 message ModelCatalog { ModelChoice default_selection = 1; repeated ModelProvider groups = 2; repeated ModelProviderFailure failures = 3; string effect_scope = 4; bool complete = 5; }
 message SessionModel { ModelChoice pending = 1; ModelChoice last_used = 2; ModelChoice default_selection = 3; bool default_is_fallback = 4; ModelChoice next = 5; bool pending_known = 6; }
-message SelectSessionModel { string session_id = 1; string provider = 2; string model = 3; optional string effort = 4; }
+message SelectSessionModel { string session_id = 1; string provider = 2; string model = 3; optional string effort = 4; optional string instance_id = 5; }
 message ModelSelectionReceipt { ModelChoice selected = 1; string effect_scope = 2; string default_persistence = 3; }
 
 message ForkSession { string session_id = 1; }
@@ -952,6 +968,10 @@ message CreateSession {
   optional string workspace_id = 2;
   optional string agent_preset = 3;
   optional string preferred_session_id = 4;
+  // Explicit target for creation when more than one eligible instance exists.
+  // With exactly one eligible source it may stay empty; with zero or several
+  // the Hub returns a typed error before dispatch.
+  optional string instance_id = 5;
 }
 enum LifecycleDisposition {
   LIFECYCLE_DISPOSITION_UNSPECIFIED = 0;
@@ -982,7 +1002,11 @@ message LifecycleReceipt {
   optional string warning_detail = 12;
 }
 
-message ListSessions {}
+message ListSessions {
+  // Optional instance filter. Empty lists every checked instance the caller
+  // may read.
+  optional string instance_id = 1;
+}
 
 // Question contents are source-owned and transmitted only within the encrypted
 // session. A projection may be discoverable without an answerable live handle.
@@ -1141,6 +1165,8 @@ message SessionSummary {
   string history_cursor = 13;
   SourceCapabilities source_capabilities = 14;
   bool archived = 11;
+  // Opaque public instance id that owns this session.
+  string instance_id = 15;
 }
 
 message SessionList {
@@ -1178,6 +1204,8 @@ message Approval {
   int64 version = 7;
   int64 expires_at_unix_ms = 8;
   ApprovalState state = 9;
+  // Opaque public instance id that owns this native approval.
+  string instance_id = 20;
   ApprovalDecision decision = 10;
   // Bounded, credential-masked review facts projected by the Host from the
   // live native request. Only a device with current approval rights receives
@@ -1254,6 +1282,44 @@ message SourceCapabilities {
   bool questions_answer_continued = 262;
   bool session_fork = 300;
 }
+// Per-instance presence advertised to one authorized device. A source
+// instance is one durable Hub registration; its runtime incarnation stays
+// internal.
+enum SourceAvailability {
+  SOURCE_AVAILABILITY_UNSPECIFIED = 0;
+  SOURCE_ONLINE = 1;
+  SOURCE_OFFLINE = 2;
+  // Reachable but the last inventory was incomplete or a fence advanced.
+  SOURCE_STALE = 3;
+}
+
+message SourceInstance {
+  // Opaque Hub-issued public instance id. Stable for the life of the
+  // registration and never derived from a path, label or endpoint.
+  string instance_id = 1;
+  // Product presentation key (for example `codex` or `dsh`). Routing and
+  // authorization never dispatch on it.
+  string product = 2;
+  string label = 3;
+  SourceAvailability availability = 4;
+  SourceCapabilities capabilities = 5;
+  bool checked = 6;
+  // Presentation-only store scope: `isolated` or `shared`. An explicit wider
+  // read scope is a separate owner consent, not a catalog flag.
+  string store_scope = 7;
+}
+
+message SourceCatalog {
+  // Advances whenever the checked set or an instance incarnation changes.
+  uint64 visibility_generation = 1;
+  repeated SourceInstance instances = 2;
+  // Routed-source contract version. The Hub refuses a mismatch before
+  // disclosure.
+  uint32 routing_version = 3;
+}
+
+message ListSources {}
+
 enum DeliveryMode { DELIVERY_MODE_UNSPECIFIED = 0; START_IF_IDLE = 1; ENQUEUE_AFTER_RUN = 2; STEER = 3; }
 // Committed authorship. UNSPECIFIED is invalid for a committed Message: a
 // missing or unknown native classification must be normalized to UNKNOWN so a

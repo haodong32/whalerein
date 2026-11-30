@@ -270,6 +270,14 @@
         "number": 25
       },
       {
+        "name": "selection_required",
+        "number": 26
+      },
+      {
+        "name": "instance_unavailable",
+        "number": 27
+      },
+      {
         "name": "channel_replaced",
         "number": 220
       }
@@ -760,6 +768,24 @@
         "number": 4
       }
     ],
+    "SourceAvailability": [
+      {
+        "name": "SOURCE_AVAILABILITY_UNSPECIFIED",
+        "number": 0
+      },
+      {
+        "name": "SOURCE_ONLINE",
+        "number": 1
+      },
+      {
+        "name": "SOURCE_OFFLINE",
+        "number": 2
+      },
+      {
+        "name": "SOURCE_STALE",
+        "number": 3
+      }
+    ],
     "ToolOutcome": [
       {
         "name": "TOOL_OUTCOME_UNSPECIFIED",
@@ -1000,6 +1026,13 @@
           "repeated": false,
           "type": "TYPE_ENUM",
           "type_name": "whalerein.v1.ApprovalReviewAvailability"
+        },
+        {
+          "json_name": "instanceId",
+          "name": "instance_id",
+          "number": 20,
+          "repeated": false,
+          "type": "TYPE_STRING"
         }
       ]
     },
@@ -1517,6 +1550,13 @@
           "number": 7,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "routingVersion",
+          "name": "routing_version",
+          "number": 8,
+          "repeated": false,
+          "type": "TYPE_UINT32"
         }
       ]
     },
@@ -1572,6 +1612,13 @@
           "number": 7,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "routingVersion",
+          "name": "routing_version",
+          "number": 8,
+          "repeated": false,
+          "type": "TYPE_UINT32"
         }
       ]
     },
@@ -1741,15 +1788,6 @@
           "type_name": "whalerein.v1.TextContent"
         },
         {
-          "json_name": "toolActivity",
-          "name": "tool_activity",
-          "number": 8,
-          "oneof": "content",
-          "repeated": false,
-          "type": "TYPE_MESSAGE",
-          "type_name": "whalerein.v1.ToolActivity"
-        },
-        {
           "json_name": "notice",
           "name": "notice",
           "number": 5,
@@ -1775,6 +1813,15 @@
           "repeated": false,
           "type": "TYPE_MESSAGE",
           "type_name": "whalerein.v1.ReasoningContent"
+        },
+        {
+          "json_name": "toolActivity",
+          "name": "tool_activity",
+          "number": 8,
+          "oneof": "content",
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.ToolActivity"
         }
       ]
     },
@@ -1849,6 +1896,14 @@
           "json_name": "preferredSessionId",
           "name": "preferred_session_id",
           "number": 4,
+          "optional": true,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "instanceId",
+          "name": "instance_id",
+          "number": 5,
           "optional": true,
           "repeated": false,
           "type": "TYPE_STRING"
@@ -3554,7 +3609,16 @@
       ]
     },
     "ListModels": {
-      "fields": []
+      "fields": [
+        {
+          "json_name": "instanceId",
+          "name": "instance_id",
+          "number": 1,
+          "optional": true,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        }
+      ]
     },
     "ListQuestions": {
       "fields": [
@@ -3575,6 +3639,18 @@
       ]
     },
     "ListSessions": {
+      "fields": [
+        {
+          "json_name": "instanceId",
+          "name": "instance_id",
+          "number": 1,
+          "optional": true,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        }
+      ]
+    },
+    "ListSources": {
       "fields": []
     },
     "LiveBlockDelta": {
@@ -6137,24 +6213,6 @@
           "type_name": "whalerein.v1.CreateSession"
         },
         {
-          "json_name": "readPendingQueue",
-          "name": "read_pending_queue",
-          "number": 280,
-          "oneof": "payload",
-          "repeated": false,
-          "type": "TYPE_MESSAGE",
-          "type_name": "whalerein.v1.ReadPendingQueue"
-        },
-        {
-          "json_name": "updatePendingQueue",
-          "name": "update_pending_queue",
-          "number": 281,
-          "oneof": "payload",
-          "repeated": false,
-          "type": "TYPE_MESSAGE",
-          "type_name": "whalerein.v1.UpdatePendingQueue"
-        },
-        {
           "json_name": "listQuestions",
           "name": "list_questions",
           "number": 260,
@@ -6191,6 +6249,24 @@
           "type_name": "whalerein.v1.CancelQuestionAnswer"
         },
         {
+          "json_name": "readPendingQueue",
+          "name": "read_pending_queue",
+          "number": 280,
+          "oneof": "payload",
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.ReadPendingQueue"
+        },
+        {
+          "json_name": "updatePendingQueue",
+          "name": "update_pending_queue",
+          "number": 281,
+          "oneof": "payload",
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.UpdatePendingQueue"
+        },
+        {
           "json_name": "forkSession",
           "name": "fork_session",
           "number": 300,
@@ -6225,6 +6301,15 @@
           "repeated": false,
           "type": "TYPE_MESSAGE",
           "type_name": "whalerein.v1.CloseAttachment"
+        },
+        {
+          "json_name": "listSources",
+          "name": "list_sources",
+          "number": 340,
+          "oneof": "payload",
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.ListSources"
         }
       ]
     },
@@ -6534,6 +6619,21 @@
           "type_name": "whalerein.v1.Pong"
         },
         {
+          "json_name": "errorCode",
+          "name": "error_code",
+          "number": 8,
+          "repeated": false,
+          "type": "TYPE_ENUM",
+          "type_name": "whalerein.v1.ErrorCode"
+        },
+        {
+          "json_name": "errorDetail",
+          "name": "error_detail",
+          "number": 9,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
           "json_name": "approvalList",
           "name": "approval_list",
           "number": 10,
@@ -6651,15 +6751,6 @@
           "type_name": "whalerein.v1.LifecycleReceipt"
         },
         {
-          "json_name": "pendingQueue",
-          "name": "pending_queue",
-          "number": 280,
-          "oneof": "payload",
-          "repeated": false,
-          "type": "TYPE_MESSAGE",
-          "type_name": "whalerein.v1.PendingQueue"
-        },
-        {
           "json_name": "questionPage",
           "name": "question_page",
           "number": 260,
@@ -6696,6 +6787,15 @@
           "type_name": "whalerein.v1.QuestionCancelReceipt"
         },
         {
+          "json_name": "pendingQueue",
+          "name": "pending_queue",
+          "number": 280,
+          "oneof": "payload",
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.PendingQueue"
+        },
+        {
           "json_name": "openAttachmentResult",
           "name": "open_attachment_result",
           "number": 320,
@@ -6723,19 +6823,13 @@
           "type_name": "whalerein.v1.CloseAttachmentResult"
         },
         {
-          "json_name": "errorCode",
-          "name": "error_code",
-          "number": 8,
+          "json_name": "sourceCatalog",
+          "name": "source_catalog",
+          "number": 340,
+          "oneof": "payload",
           "repeated": false,
-          "type": "TYPE_ENUM",
-          "type_name": "whalerein.v1.ErrorCode"
-        },
-        {
-          "json_name": "errorDetail",
-          "name": "error_detail",
-          "number": 9,
-          "repeated": false,
-          "type": "TYPE_STRING"
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.SourceCatalog"
         }
       ]
     },
@@ -7062,6 +7156,14 @@
           "json_name": "effort",
           "name": "effort",
           "number": 4,
+          "optional": true,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "instanceId",
+          "name": "instance_id",
+          "number": 5,
           "optional": true,
           "repeated": false,
           "type": "TYPE_STRING"
@@ -7413,6 +7515,13 @@
           "type": "TYPE_STRING"
         },
         {
+          "json_name": "archived",
+          "name": "archived",
+          "number": 11,
+          "repeated": false,
+          "type": "TYPE_BOOL"
+        },
+        {
           "json_name": "queuedPrompts",
           "name": "queued_prompts",
           "number": 12,
@@ -7435,11 +7544,11 @@
           "type_name": "whalerein.v1.SourceCapabilities"
         },
         {
-          "json_name": "archived",
-          "name": "archived",
-          "number": 11,
+          "json_name": "instanceId",
+          "name": "instance_id",
+          "number": 15,
           "repeated": false,
-          "type": "TYPE_BOOL"
+          "type": "TYPE_STRING"
         }
       ]
     },
@@ -7695,6 +7804,27 @@
           "type": "TYPE_BOOL"
         },
         {
+          "json_name": "questionsRead",
+          "name": "questions_read",
+          "number": 260,
+          "repeated": false,
+          "type": "TYPE_BOOL"
+        },
+        {
+          "json_name": "questionsAnswerOpen",
+          "name": "questions_answer_open",
+          "number": 261,
+          "repeated": false,
+          "type": "TYPE_BOOL"
+        },
+        {
+          "json_name": "questionsAnswerContinued",
+          "name": "questions_answer_continued",
+          "number": 262,
+          "repeated": false,
+          "type": "TYPE_BOOL"
+        },
+        {
           "json_name": "pendingQueueRead",
           "name": "pending_queue_read",
           "number": 280,
@@ -7723,32 +7853,92 @@
           "type": "TYPE_BOOL"
         },
         {
-          "json_name": "questionsRead",
-          "name": "questions_read",
-          "number": 260,
-          "repeated": false,
-          "type": "TYPE_BOOL"
-        },
-        {
-          "json_name": "questionsAnswerOpen",
-          "name": "questions_answer_open",
-          "number": 261,
-          "repeated": false,
-          "type": "TYPE_BOOL"
-        },
-        {
-          "json_name": "questionsAnswerContinued",
-          "name": "questions_answer_continued",
-          "number": 262,
-          "repeated": false,
-          "type": "TYPE_BOOL"
-        },
-        {
           "json_name": "sessionFork",
           "name": "session_fork",
           "number": 300,
           "repeated": false,
           "type": "TYPE_BOOL"
+        }
+      ]
+    },
+    "SourceCatalog": {
+      "fields": [
+        {
+          "json_name": "visibilityGeneration",
+          "name": "visibility_generation",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_UINT64"
+        },
+        {
+          "json_name": "instances",
+          "name": "instances",
+          "number": 2,
+          "repeated": true,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.SourceInstance"
+        },
+        {
+          "json_name": "routingVersion",
+          "name": "routing_version",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        }
+      ]
+    },
+    "SourceInstance": {
+      "fields": [
+        {
+          "json_name": "instanceId",
+          "name": "instance_id",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "product",
+          "name": "product",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "label",
+          "name": "label",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "availability",
+          "name": "availability",
+          "number": 4,
+          "repeated": false,
+          "type": "TYPE_ENUM",
+          "type_name": "whalerein.v1.SourceAvailability"
+        },
+        {
+          "json_name": "capabilities",
+          "name": "capabilities",
+          "number": 5,
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.SourceCapabilities"
+        },
+        {
+          "json_name": "checked",
+          "name": "checked",
+          "number": 6,
+          "repeated": false,
+          "type": "TYPE_BOOL"
+        },
+        {
+          "json_name": "storeScope",
+          "name": "store_scope",
+          "number": 7,
+          "repeated": false,
+          "type": "TYPE_STRING"
         }
       ]
     },
