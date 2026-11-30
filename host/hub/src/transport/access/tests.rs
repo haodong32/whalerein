@@ -225,6 +225,7 @@ async fn result_objects_are_reserved_uploaded_and_finished() {
             "session-1",
             "channel-1",
             "request-1",
+            crate::util::now_unix_ms() + 60_000,
             0,
             "",
             &identity,

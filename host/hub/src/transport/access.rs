@@ -97,6 +97,7 @@ impl AccessClient {
         session_id: &str,
         channel_id: &str,
         request_id: &str,
+        expires_at_unix_ms: i64,
         enrollment_generation: u64,
         connection_ref: &str,
         identity: &HostIdentity,
@@ -106,7 +107,7 @@ impl AccessClient {
         hasher.update(bytes);
         let sha256 = hasher.finalize().to_vec();
         let signed_at = crate::util::now_unix_ms();
-        let expires_at = signed_at + 300_000;
+        let expires_at = expires_at_unix_ms.min(signed_at + 300_000);
         let message = format!(
             "whalerein/v1/relay|reserve|6|{host_id}|{device_id}|{session_id}|{channel_id}|PAYLOAD_PURPOSE_RESULT||{}|{}|{expires_at}|{signed_at}",
             bytes.len(),
@@ -208,6 +209,8 @@ impl AccessClient {
             .header("content-type", "application/json")
             .json(&serde_json::json!({
                 "relayVersion": 6,
+                "ciphertextBytes": bytes.len(),
+                "sha256": STANDARD.encode(&sha256),
                 "completedParts": [],
                 "signedAtUnixMs": finish_signed_at,
                 "signature": finish_signature,

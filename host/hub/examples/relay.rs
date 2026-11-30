@@ -73,7 +73,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|index| whalerein_hub::HistoryMessage {
                 message_id: format!("m{index}"),
                 role: if index % 2 == 0 { "user" } else { "assistant" }.into(),
-                text: format!("history line {index} {}", "x".repeat(96)),
+                text: format!("history line {index} {}", "x".repeat(400)),
             })
             .collect(),
     )

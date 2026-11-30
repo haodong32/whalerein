@@ -1056,11 +1056,6 @@ impl HostRouter {
                 )
             }
         };
-        let session_hint = match &payload.payload {
-            Some(request_payload::Payload::ReadHistory(read)) => Some(read.session_id.clone()),
-            Some(request_payload::Payload::WatchSession(watch)) => Some(watch.session_id.clone()),
-            _ => None,
-        };
         let response = match self.dispatch(&request, &device, payload).await {
             Ok(response) => response,
             Err((code, detail)) => {
@@ -1085,7 +1080,7 @@ impl HostRouter {
         let sealed_bytes = sealed.encode_to_vec();
         if sealed_bytes.len() > RESULT_INLINE_LIMIT {
             if let Some(access) = self.access() {
-                let session = session_hint.unwrap_or_default();
+                let session = String::new();
                 if let Ok(reference) = access
                     .upload_result_object(
                         &sealed_bytes,
@@ -1094,6 +1089,7 @@ impl HostRouter {
                         &session,
                         &request.channel_id,
                         &request.request_id,
+                        request.expires_at_unix_ms,
                         request.enrollment_generation,
                         &request.connection_ref,
                         &self.identity,
