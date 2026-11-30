@@ -1878,7 +1878,7 @@ async fn authorize_and_commit_require_a_staged_candidate() {
 async fn unimplemented_query_families_fail_typed() {
     let (_hub, router, mut device) = fixture().await;
     establish(&router, &mut device).await;
-    let session = "0123456789abcdef0123456789abcdef".to_string();
+    let _session = "0123456789abcdef0123456789abcdef".to_string();
     let payloads = vec![request_payload::Payload::GetCommandResult(
         whalerein_proto::GetCommandResult {
             command_id: "c".into(),
@@ -2580,5 +2580,95 @@ async fn session_info_and_model_reads_are_served() {
     assert_eq!(
         missing.error_code,
         whalerein_proto::ErrorCode::NotFound as i32
+    );
+}
+
+#[tokio::test]
+async fn approvals_are_listed_and_typed() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let list = query(
+        &router,
+        &mut device,
+        "q-a-list",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListApprovals(
+                whalerein_proto::ListApprovals {
+                    session_id: String::new(),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::ApprovalList(list) = list.payload.unwrap() else {
+        panic!("approval list");
+    };
+    assert!(list.approvals.is_empty());
+
+    let sessions = query(
+        &router,
+        &mut device,
+        "q-a-sessions",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: None,
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(sessions) = sessions.payload.unwrap() else {
+        panic!("sessions");
+    };
+    let scoped = query(
+        &router,
+        &mut device,
+        "q-a-scoped",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListApprovals(
+                whalerein_proto::ListApprovals {
+                    session_id: sessions.sessions[0].session_id.clone(),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::ApprovalList(scoped) = scoped.payload.unwrap() else {
+        panic!("scoped approvals");
+    };
+    assert!(scoped.approvals.is_empty());
+
+    let missing = query_host(
+        &router,
+        &mut device,
+        "q-a-get",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetApproval(
+                whalerein_proto::GetApproval {
+                    approval_id: "ffffffffffffffffffffffffffffffff".into(),
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        missing.error_code,
+        whalerein_proto::ErrorCode::NotFound as i32
+    );
+
+    let approval = super::proto_approval(crate::RoutedApproval {
+        approval_id: crate::PublicApprovalId::from_hex("0123456789abcdef0123456789abcdef").unwrap(),
+        session: crate::PublicSessionId::from_hex("fedcba9876543210fedcba9876543210").unwrap(),
+        tool_name: "shell".into(),
+        call_id: "call-1".into(),
+        reason: "run".into(),
+        version: 1,
+        expires_at_unix_ms: 2,
+        digest_hex: "00".repeat(32),
+    });
+    assert_eq!(approval.digest.len(), 32);
+    assert_eq!(
+        approval.state,
+        whalerein_proto::ApprovalState::Pending as i32
     );
 }

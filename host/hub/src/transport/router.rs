@@ -1053,6 +1053,8 @@ impl HostRouter {
             request_payload::Payload::ReadSessionModel(read) => {
                 self.read_session_model(device, read).await
             }
+            request_payload::Payload::ListApprovals(list) => self.list_approvals(device, list),
+            request_payload::Payload::GetApproval(get) => self.get_approval(device, get),
             other => {
                 let snapshot = matches!(
                     &other,
@@ -1061,6 +1063,50 @@ impl HostRouter {
                 self.operation(request, device, other, snapshot).await
             }
         }
+    }
+
+    fn list_approvals(
+        &self,
+        device: &DeviceId,
+        request: whalerein_proto::ListApprovals,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        let session = if request.session_id.is_empty() {
+            None
+        } else {
+            Some(
+                PublicSessionId::from_hex(&request.session_id)
+                    .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))?,
+            )
+        };
+        let approvals = self
+            .hub
+            .approvals(device, session.as_ref())
+            .map_err(hub_error)?
+            .into_iter()
+            .map(proto_approval)
+            .collect();
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::ApprovalList(
+                whalerein_proto::ApprovalList { approvals },
+            )),
+            ..Default::default()
+        })
+    }
+
+    fn get_approval(
+        &self,
+        device: &DeviceId,
+        request: whalerein_proto::GetApproval,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        let id = PublicApprovalId::from_hex(&request.approval_id)
+            .map_err(|_| (ErrorCode::InvalidArgument, "invalid approval id".into()))?;
+        let approval = self.hub.approval(device, &id).map_err(hub_error)?;
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::Approval(proto_approval(
+                approval,
+            ))),
+            ..Default::default()
+        })
     }
 
     fn get_session(
@@ -1777,6 +1823,22 @@ async fn run_watch(
                 }
             }
         }
+    }
+}
+
+fn proto_approval(approval: crate::RoutedApproval) -> whalerein_proto::Approval {
+    whalerein_proto::Approval {
+        approval_id: approval.approval_id.as_str().to_string(),
+        session_id: approval.session.as_str().to_string(),
+        tool_name: approval.tool_name,
+        call_id: approval.call_id,
+        reason: approval.reason,
+        digest: hex::decode(&approval.digest_hex).unwrap_or_default(),
+        version: approval.version,
+        expires_at_unix_ms: approval.expires_at_unix_ms,
+        state: whalerein_proto::ApprovalState::Pending as i32,
+        decision: whalerein_proto::ApprovalDecision::Unspecified as i32,
+        ..Default::default()
     }
 }
 

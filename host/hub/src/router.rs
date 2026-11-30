@@ -893,6 +893,48 @@ impl Hub {
         Ok(grant)
     }
 
+    /// Pending approval facts for one device, optionally scoped to a session.
+    pub fn approvals(
+        &self,
+        device: &DeviceId,
+        session: Option<&PublicSessionId>,
+    ) -> HubResult<Vec<RoutedApproval>> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Approve)
+            && !grant.rights.allows(crate::types::Right::Read)
+        {
+            return Err(HubError::RightDenied);
+        }
+        let rows = self.store.approvals_for_session(
+            binding.authority.as_str(),
+            session.map(PublicSessionId::as_str),
+        )?;
+        Ok(rows.into_iter().map(routed_approval).collect())
+    }
+
+    /// One pending approval by public id.
+    pub fn approval(
+        &self,
+        device: &DeviceId,
+        approval_id: &PublicApprovalId,
+    ) -> HubResult<RoutedApproval> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Approve)
+            && !grant.rights.allows(crate::types::Right::Read)
+        {
+            return Err(HubError::RightDenied);
+        }
+        let row = self
+            .store
+            .approval_by_public(binding.authority.as_str(), approval_id.as_str())?
+            .ok_or(HubError::ApprovalNotFound)?;
+        Ok(routed_approval(row))
+    }
+
     /// Create a Standalone invitation for one explicit pairing.
     pub fn create_pairing_invitation(
         &self,
@@ -3058,6 +3100,34 @@ fn error_kind(error: &AdapterError) -> &'static str {
     }
 }
 
+fn routed_approval(row: crate::store::ApprovalRow) -> RoutedApproval {
+    let digest = crate::types::approval_digest_v2(
+        &row.public_id,
+        &row.public_session,
+        &row.tool_name,
+        &row.call_id,
+        &row.reason,
+        "",
+        "",
+        "",
+        "unavailable",
+        row.version,
+        row.expires_at_unix_ms,
+    );
+    RoutedApproval {
+        approval_id: PublicApprovalId::from_hex(&row.public_id)
+            .unwrap_or_else(|_| PublicApprovalId::from_hex("0".repeat(32)).expect("zero")),
+        session: PublicSessionId::from_hex(&row.public_session)
+            .unwrap_or_else(|_| PublicSessionId::from_hex("0".repeat(32)).expect("zero")),
+        tool_name: row.tool_name,
+        call_id: row.call_id,
+        reason: row.reason,
+        version: row.version,
+        expires_at_unix_ms: row.expires_at_unix_ms,
+        digest_hex: hex::encode(digest),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3096,5 +3166,40 @@ mod tests {
         // A device path without a grant discloses nothing.
         let device = DeviceId::parse("phone").expect("device");
         assert!(matches!(hub.catalog(&device), Err(HubError::Unauthorized)));
+    }
+
+    #[test]
+    fn routed_approvals_project_public_ids_and_a_digest() {
+        let row = crate::store::ApprovalRow {
+            public_id: "0123456789abcdef0123456789abcdef".into(),
+            registration: "reg".into(),
+            incarnation: "inc".into(),
+            public_session: "fedcba9876543210fedcba9876543210".into(),
+            native_session: "native".into(),
+            native_turn: None,
+            native_id: "native-approval".into(),
+            native_guard: "guard".into(),
+            tool_name: "shell".into(),
+            call_id: "call-1".into(),
+            reason: "run".into(),
+            version: 3,
+            expires_at_unix_ms: 42,
+            retired: false,
+            active: true,
+            decision: None,
+            outcome: None,
+        };
+        let approval = routed_approval(row);
+        assert_eq!(
+            approval.approval_id.as_str(),
+            "0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(
+            approval.session.as_str(),
+            "fedcba9876543210fedcba9876543210"
+        );
+        assert_eq!(approval.version, 3);
+        assert_eq!(approval.expires_at_unix_ms, 42);
+        assert_eq!(approval.digest_hex.len(), 64);
     }
 }

@@ -1575,6 +1575,37 @@ impl Store {
             .optional()?)
     }
 
+    pub fn approvals_for_session(
+        &self,
+        authority: &str,
+        session: Option<&str>,
+    ) -> StoreResult<Vec<ApprovalRow>> {
+        let conn = self.lock();
+        let mut rows = Vec::new();
+        match session {
+            Some(session) => {
+                let mut statement = conn.prepare(&format!(
+                    "{APPROVAL_SELECT} WHERE authority = ?1 AND public_session = ?2 AND active = 1"
+                ))?;
+                let iterator =
+                    statement.query_map(params![authority, session], approval_from_row)?;
+                for row in iterator {
+                    rows.push(row?);
+                }
+            }
+            None => {
+                let mut statement = conn.prepare(&format!(
+                    "{APPROVAL_SELECT} WHERE authority = ?1 AND active = 1"
+                ))?;
+                let iterator = statement.query_map(params![authority], approval_from_row)?;
+                for row in iterator {
+                    rows.push(row?);
+                }
+            }
+        }
+        Ok(rows)
+    }
+
     pub fn retire_approvals(&self, authority: &str, registration: &str) -> StoreResult<()> {
         self.lock().execute(
             "UPDATE approvals SET retired = 1, active = 0
