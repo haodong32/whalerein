@@ -2832,3 +2832,113 @@ async fn revocation_cancels_an_active_watch() {
         whalerein_proto::ErrorCode::Unauthorized as i32
     );
 }
+
+async fn serve_relay_bytes(bytes: Vec<u8>) -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let body = bytes.clone();
+    let handle = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buffer = vec![0u8; 8192];
+        let _ = stream.read(&mut buffer).await;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+        stream.shutdown().await.unwrap();
+    });
+    (format!("http://{address}"), handle)
+}
+
+#[tokio::test]
+async fn referenced_bodies_are_fetched_and_verified() {
+    use sha2::{Digest, Sha256};
+
+    let (_hub, router, device) = fixture().await;
+    let payload = vec![9u8; 32];
+    let digest = Sha256::digest(&payload).to_vec();
+    let reference = whalerein_proto::PayloadReference {
+        object_id: "0123456789abcdef0123456789abcdef".into(),
+        owner_node_id: String::new(),
+        ciphertext_bytes: payload.len() as u64,
+        sha256: digest,
+        expires_at_unix_ms: 0,
+        purpose: whalerein_proto::PayloadPurpose::Request as i32,
+    };
+
+    let missing = router
+        .handle(request(
+            "ref-no-access",
+            RequestKind::Query,
+            &device,
+            Vec::new(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        missing.error_code,
+        whalerein_proto::ErrorCode::InvalidArgument as i32
+    );
+
+    let mut referenced = request("ref-no-client", RequestKind::Query, &device, Vec::new());
+    referenced.body_reference = Some(reference.clone());
+    let missing = router.handle(referenced).await.unwrap();
+    assert_eq!(
+        missing.error_code,
+        whalerein_proto::ErrorCode::Unavailable as i32
+    );
+
+    let (url, server) = serve_relay_bytes(payload.clone()).await;
+    router.set_access(crate::transport::access::AccessClient::new(url));
+    let mut referenced = request("ref-fetch", RequestKind::Query, &device, Vec::new());
+    referenced.body_reference = Some(reference.clone());
+    let result = router.handle(referenced).await.unwrap();
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::Unauthorized as i32
+    );
+    server.await.unwrap();
+
+    let (url, server) = serve_relay_bytes(payload).await;
+    router.set_access(crate::transport::access::AccessClient::new(url));
+    let mut bad = reference.clone();
+    bad.sha256 = vec![0u8; 32];
+    let mut referenced = request("ref-bad", RequestKind::Query, &device, Vec::new());
+    referenced.body_reference = Some(bad);
+    let result = router.handle(referenced).await.unwrap();
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::InvalidArgument as i32
+    );
+    server.await.unwrap();
+
+    let (url, server) = serve_relay_bytes(vec![9u8; 32]).await;
+    router.set_access(crate::transport::access::AccessClient::new(url));
+    let mut wrong_length = reference.clone();
+    wrong_length.ciphertext_bytes = 31;
+    let mut referenced = request("ref-length", RequestKind::Query, &device, Vec::new());
+    referenced.body_reference = Some(wrong_length);
+    let result = router.handle(referenced).await.unwrap();
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::InvalidArgument as i32
+    );
+    server.await.unwrap();
+
+    let (url, server) = serve_relay_bytes(vec![7u8; 16]).await;
+    router.set_access(crate::transport::access::AccessClient::new(url));
+    let mut no_digest = reference.clone();
+    no_digest.sha256.clear();
+    no_digest.ciphertext_bytes = 16;
+    let mut referenced = request("ref-nodigest", RequestKind::Query, &device, Vec::new());
+    referenced.body_reference = Some(no_digest);
+    let result = router.handle(referenced).await.unwrap();
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::Unauthorized as i32
+    );
+    server.await.unwrap();
+}

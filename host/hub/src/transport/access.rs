@@ -3,7 +3,7 @@
 //! These requests carry no bearer token: the Host signs the documented
 //! `host-auth` message with the Ed25519 key it registered in `HostReady`.
 
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 
 use super::crypto::HostIdentity;
@@ -83,6 +83,38 @@ impl AccessClient {
             .await
             .map_err(|error| AccessError::Transport(error.to_string()))?;
         invitation_from_json(&value)
+    }
+}
+
+impl AccessClient {
+    /// Fetch one reserved ciphertext object as the Host authority.
+    pub async fn fetch_relay_object(
+        &self,
+        object_id: &str,
+        identity: &HostIdentity,
+    ) -> Result<Vec<u8>, AccessError> {
+        let signed_at = crate::util::now_unix_ms();
+        let message = format!("whalerein/v1/relay|object|6|{object_id}|{signed_at}");
+        let signature = URL_SAFE_NO_PAD.encode(identity.sign_authorization(message.as_bytes()));
+        let response = self
+            .http
+            .get(format!("{}/v1/relay/objects/{object_id}", self.base_url))
+            .header("WhaleRein-Relay-Epoch", "6")
+            .header("WhaleRein-Host-Signed-At-Unix-Ms", signed_at.to_string())
+            .header("WhaleRein-Host-Signature", signature)
+            .send()
+            .await
+            .map_err(|error| AccessError::Transport(error.to_string()))?;
+        if !response.status().is_success() {
+            return Err(AccessError::Rejected {
+                status: response.status().as_u16(),
+            });
+        }
+        response
+            .bytes()
+            .await
+            .map(|bytes| bytes.to_vec())
+            .map_err(|error| AccessError::Transport(error.to_string()))
     }
 }
 

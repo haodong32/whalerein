@@ -118,6 +118,7 @@ async fn host_publishes_ready_and_answers_over_mqtt() {
         device_id: "phone".into(),
         kind: RequestKind::Query as i32,
         channel_id: "missing-channel".into(),
+        body: vec![1],
         protocol_version: 1,
         relay_version: RELAY_VERSION,
         expires_at_unix_ms: whalerein_hub::util::now_unix_ms() + 30_000,

@@ -79,6 +79,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("host_id={host_id}");
     eprintln!("fingerprint={}", identity.fingerprint());
     let router = HostRouter::new(Arc::clone(&hub), &host_id, identity.clone());
+    if let Ok(url) = std::env::var("WHALEREIN_HUB_ACCESS") {
+        router.set_access(AccessClient::new(url));
+    }
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
     let config = MqttConfig {
         host: broker_host.to_string(),

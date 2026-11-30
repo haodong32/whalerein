@@ -251,6 +251,9 @@ fn start_transport(hub: &Arc<Hub>, state: &AppState, identity: Arc<HostIdentity>
         return;
     };
     let router = HostRouter::new(Arc::clone(hub), &host_id, (*identity).clone());
+    if let Ok(url) = std::env::var("WHALEREIN_HUB_ACCESS") {
+        router.set_access(whalerein_hub::transport::access::AccessClient::new(url));
+    }
     let config = MqttConfig {
         host: host.to_string(),
         port,

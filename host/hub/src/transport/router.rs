@@ -94,6 +94,7 @@ pub struct HostRouter {
     channels: Mutex<HashMap<String, ChannelEntry>>,
     watches: Mutex<HashMap<String, WatchEntry>>,
     outbox: Mutex<Option<mpsc::UnboundedSender<Outbound>>>,
+    access: Mutex<Option<crate::transport::access::AccessClient>>,
 }
 
 impl HostRouter {
@@ -108,6 +109,7 @@ impl HostRouter {
             channels: Mutex::new(HashMap::new()),
             watches: Mutex::new(HashMap::new()),
             outbox: Mutex::new(None),
+            access: Mutex::new(None),
         }
     }
 
@@ -117,6 +119,21 @@ impl HostRouter {
             .outbox
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outbox);
+    }
+
+    /// Attach the Access client used to resolve referenced request bodies.
+    pub fn set_access(&self, access: crate::transport::access::AccessClient) {
+        *self
+            .access
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(access);
+    }
+
+    fn access(&self) -> Option<crate::transport::access::AccessClient> {
+        self.access
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     fn outbox(&self) -> Option<mpsc::UnboundedSender<Outbound>> {
@@ -888,6 +905,61 @@ impl HostRouter {
     }
 
     async fn encrypted(&self, request: HostRequest) -> HostResult {
+        let mut body = request.body.clone();
+        if body.is_empty() {
+            let Some(reference) = request.body_reference.as_ref() else {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::InvalidArgument,
+                    "request has no body",
+                );
+            };
+            let Some(access) = self.access() else {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::Unavailable,
+                    "referenced bodies are not configured",
+                );
+            };
+            body = match access
+                .fetch_relay_object(&reference.object_id, &self.identity)
+                .await
+            {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    return self.reply(
+                        &request,
+                        OnlineStatus::Rejected,
+                        ErrorCode::Unavailable,
+                        "referenced body is unavailable",
+                    )
+                }
+            };
+            if !reference.sha256.is_empty() {
+                use sha2::Digest as _;
+                let mut hasher = sha2::Sha256::new();
+                hasher.update(&body);
+                if hasher.finalize().as_slice() != reference.sha256.as_slice() {
+                    return self.reply(
+                        &request,
+                        OnlineStatus::Rejected,
+                        ErrorCode::InvalidArgument,
+                        "referenced body digest mismatch",
+                    );
+                }
+            }
+            if reference.ciphertext_bytes != 0 && reference.ciphertext_bytes as usize != body.len()
+            {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::InvalidArgument,
+                    "referenced body length mismatch",
+                );
+            }
+        }
         let device = match DeviceId::parse(request.device_id.clone()) {
             Ok(device) => device,
             Err(_) => {
@@ -931,7 +1003,7 @@ impl HostRouter {
             entry.last_used_unix_ms = crate::util::now_unix_ms();
             Arc::clone(&entry.channel)
         };
-        let frame = match EncryptedFrame::decode(request.body.as_slice()) {
+        let frame = match EncryptedFrame::decode(body.as_slice()) {
             Ok(frame) => frame,
             Err(_) => {
                 return self.reply(

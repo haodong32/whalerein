@@ -134,3 +134,55 @@ async fn an_unreachable_access_is_a_transport_error() {
         .unwrap_err();
     assert!(matches!(error, AccessError::Transport(_)));
 }
+
+#[tokio::test]
+async fn relay_objects_are_fetched_with_a_host_signature() {
+    let (url, captured) = serve_once(200, "ciphertext-bytes").await;
+    let identity = HostIdentity::generate();
+    let bytes = AccessClient::new(url)
+        .fetch_relay_object("0123456789abcdef0123456789abcdef", &identity)
+        .await
+        .unwrap();
+    assert_eq!(bytes, b"ciphertext-bytes");
+    let request = captured.await.unwrap();
+    assert!(request.starts_with("GET /v1/relay/objects/0123456789abcdef0123456789abcdef"));
+    let header = |name: &str| {
+        request.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_string())
+        })
+    };
+    let signed_at = header("WhaleRein-Host-Signed-At-Unix-Ms")
+        .unwrap()
+        .parse::<i64>()
+        .unwrap();
+    let signature = header("WhaleRein-Host-Signature").unwrap();
+    let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(signature)
+        .unwrap();
+    let message =
+        format!("whalerein/v1/relay|object|6|0123456789abcdef0123456789abcdef|{signed_at}");
+    use ed25519_dalek::Verifier as _;
+    ed25519_dalek::VerifyingKey::from_bytes(&identity.authorization_public_key())
+        .unwrap()
+        .verify(
+            message.as_bytes(),
+            &ed25519_dalek::Signature::from_slice(&signature).unwrap(),
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_rejected_relay_fetch_is_typed() {
+    let (url, captured) = serve_once(403, "{}").await;
+    let error = AccessClient::new(url)
+        .fetch_relay_object(
+            "0123456789abcdef0123456789abcdef",
+            &HostIdentity::generate(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AccessError::Rejected { status: 403 }));
+    let _ = captured.await;
+}
