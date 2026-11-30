@@ -1464,4 +1464,27 @@ mod tests {
         };
         assert_eq!(credential.authority(), "cloud:ws-1:local");
     }
+
+    #[test]
+    fn recovery_proofs_are_stable_and_complete() {
+        let intent = canonical_intent_proof(
+            "intent-1",
+            "host-1",
+            "signing",
+            "noise",
+            "official-local",
+            "local",
+            "WhaleRein Hub",
+            "en",
+            "2026-11-30T00:00:00Z",
+            "nonce",
+        );
+        assert!(intent.starts_with("whalerein/host-intent-v1\nintent-1\nhost-1"));
+        assert!(intent.ends_with("\nnonce"));
+        let enrollment = enrollment_proof("auth-1", "nonce", "host-1", "signing", "op-1");
+        assert_eq!(
+            enrollment,
+            "whalerein/v1/enrollment|auth-1|nonce|host-1|signing|op-1"
+        );
+    }
 }
