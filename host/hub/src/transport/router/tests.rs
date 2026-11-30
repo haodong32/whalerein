@@ -2672,3 +2672,91 @@ async fn approvals_are_listed_and_typed() {
         whalerein_proto::ApprovalState::Pending as i32
     );
 }
+
+#[tokio::test]
+async fn question_interest_gets_a_descriptor_and_a_complete_empty_page() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let sessions = query(
+        &router,
+        &mut device,
+        "q-q-list",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: None,
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(sessions) = sessions.payload.unwrap() else {
+        panic!("sessions");
+    };
+    let session = sessions.sessions[0].session_id.clone();
+    let ready = query(
+        &router,
+        &mut device,
+        "q-q-watch",
+        RequestPayload {
+            payload: Some(request_payload::Payload::WatchSession(
+                whalerein_proto::WatchSession {
+                    session_id: session.clone(),
+                    interests: Some(whalerein_proto::ObservationInterests {
+                        conversation: false,
+                        questions: true,
+                    }),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::WatchReady(ready) = ready.payload.unwrap() else {
+        panic!("watch ready");
+    };
+    let descriptor = ready.questions.expect("question descriptor");
+    assert_eq!(
+        descriptor.availability,
+        whalerein_proto::QuestionAvailability::Available as i32
+    );
+    let stamp = descriptor.stamp.expect("stamp");
+
+    let page = query(
+        &router,
+        &mut device,
+        "q-q-page",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListQuestions(
+                whalerein_proto::ListQuestions {
+                    session_id: session.clone(),
+                    cursor: String::new(),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::QuestionPage(page) = page.payload.unwrap() else {
+        panic!("question page");
+    };
+    assert!(page.complete);
+    assert!(page.batches.is_empty());
+    assert_eq!(page.stamp.as_ref().unwrap(), &stamp);
+
+    let missing = query_host(
+        &router,
+        &mut device,
+        "q-q-get",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetQuestion(
+                whalerein_proto::GetQuestion {
+                    session_id: session,
+                    batch_id: "missing".into(),
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        missing.error_code,
+        whalerein_proto::ErrorCode::NotFound as i32
+    );
+}

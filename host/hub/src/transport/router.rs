@@ -1054,6 +1054,10 @@ impl HostRouter {
                 self.read_session_model(device, read).await
             }
             request_payload::Payload::ListApprovals(list) => self.list_approvals(device, list),
+            request_payload::Payload::ListQuestions(list) => {
+                self.list_questions(device, list).await
+            }
+            request_payload::Payload::GetQuestion(get) => self.get_question(device, get),
             request_payload::Payload::GetApproval(get) => self.get_approval(device, get),
             other => {
                 let snapshot = matches!(
@@ -1063,6 +1067,60 @@ impl HostRouter {
                 self.operation(request, device, other, snapshot).await
             }
         }
+    }
+
+    async fn list_questions(
+        &self,
+        device: &DeviceId,
+        request: whalerein_proto::ListQuestions,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        let session = PublicSessionId::from_hex(&request.session_id)
+            .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))?;
+        let operation = RoutedOperation {
+            operation_id: hex::encode(crate::util::random_bytes(16)),
+            protocol_version: CURRENT_PROTOCOL_VERSION,
+            target: OperationTarget::Session(session.clone()),
+            kind: OperationKind::ReadHistory,
+            payload: OperationPayload::ReadHistory {
+                cursor: None,
+                limit: 1,
+            },
+            deadline_ms: 30_000,
+        };
+        let receipt = self
+            .hub
+            .dispatch(device, operation)
+            .await
+            .map_err(hub_error)?;
+        if receipt.state != ReceiptState::Confirmed {
+            return Err((
+                error_code_for(receipt.detail.as_deref()),
+                receipt
+                    .detail
+                    .unwrap_or_else(|| "session is not readable".into()),
+            ));
+        }
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::QuestionPage(
+                whalerein_proto::QuestionPage {
+                    batches: Vec::new(),
+                    next_cursor: String::new(),
+                    stamp: Some(question_stamp(session.as_str())),
+                    complete: true,
+                },
+            )),
+            ..Default::default()
+        })
+    }
+
+    fn get_question(
+        &self,
+        _device: &DeviceId,
+        request: whalerein_proto::GetQuestion,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        PublicSessionId::from_hex(&request.session_id)
+            .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))?;
+        Err((ErrorCode::NotFound, "question batch not found".into()))
     }
 
     fn list_approvals(
@@ -1380,13 +1438,22 @@ impl HostRouter {
                 session: key,
             },
         ));
+        let questions = watch
+            .interests
+            .as_ref()
+            .filter(|interests| interests.questions)
+            .map(|_| whalerein_proto::QuestionDescriptor {
+                availability: whalerein_proto::QuestionAvailability::Available as i32,
+                unavailable_code: String::new(),
+                stamp: Some(question_stamp(session.as_str())),
+            });
         Ok(ResponsePayload {
             payload: Some(response_payload::Payload::WatchReady(
                 whalerein_proto::WatchReady {
                     watch_id,
                     state: Some(state),
                     lease_ms: 60_000,
-                    questions: None,
+                    questions,
                 },
             )),
             ..Default::default()
@@ -1823,6 +1890,13 @@ async fn run_watch(
                 }
             }
         }
+    }
+}
+
+fn question_stamp(session: &str) -> whalerein_proto::QuestionStamp {
+    whalerein_proto::QuestionStamp {
+        observation_epoch: format!("questions:{session}"),
+        revision: 0,
     }
 }
 
