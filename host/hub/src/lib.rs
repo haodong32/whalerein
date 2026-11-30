@@ -20,6 +20,7 @@ pub mod registry;
 pub mod router;
 pub mod store;
 pub mod synthetic;
+pub mod transport;
 pub mod types;
 pub mod util;
 
