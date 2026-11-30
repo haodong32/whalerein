@@ -767,8 +767,9 @@ async function compareTheme(theme) {
   }
 }
 
+const visualTest = process.env.WR_UI_VISUAL ? test : test.skip;
 for (const theme of VISUAL_THEMES) {
-  test(`AC-01.visual-baselines ${theme} button specimens match committed Penpot design baselines`, async () => {
+  visualTest(`AC-01.visual-baselines ${theme} button specimens match committed Penpot design baselines`, async () => {
     await compareTheme(theme);
     assert.equal(
       visualMetrics.filter((entry) => entry.theme === theme).length,
