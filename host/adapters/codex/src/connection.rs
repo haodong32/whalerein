@@ -956,6 +956,17 @@ impl crate::AgentConnection for CodexConnection {
                 }
             }
             NativeCommand::Interrupt { session, turn } => {
+                let turn = match turn {
+                    Some(turn) => Some(turn),
+                    None => self
+                        .state
+                        .threads
+                        .lock()
+                        .await
+                        .get(&session.0)
+                        .and_then(|meta| meta.active_turn.clone())
+                        .map(NativeTurnId),
+                };
                 let Some(turn) = turn else {
                     return Ok(rejected(
                         RejectCode::InvalidRequest,
