@@ -171,15 +171,52 @@ impl Core {
         text: &str,
         mode: DeliveryMode,
     ) -> CoreResult<SendOperation> {
+        self.submit_message_operation_with_images(operation_id, key, text, mode, &[])
+            .await
+    }
+
+    pub async fn submit_message_operation_with_images(
+        &self,
+        operation_id: &str,
+        key: &SessionKey,
+        text: &str,
+        mode: DeliveryMode,
+        images: &[whalerein_proto::ImageInput],
+    ) -> CoreResult<SendOperation> {
         self.authorized_session(key)?;
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && images.is_empty() {
             return Err(CoreError::InvalidInput("message is empty".into()));
+        }
+        if images.len() > 4 {
+            return Err(CoreError::InvalidInput(
+                "at most four images may be attached".into(),
+            ));
+        }
+        let mut total = 0usize;
+        for image in images {
+            if !image.media_type.starts_with("image/") || image.data.is_empty() {
+                return Err(CoreError::InvalidInput("invalid image attachment".into()));
+            }
+            total = total.saturating_add(image.data.len());
+        }
+        if total > 8 * 1024 * 1024 {
+            return Err(CoreError::InvalidInput(
+                "image attachments exceed the 8 MiB budget".into(),
+            ));
         }
         let config = self.require_config()?;
         let path = self.send_record_path(operation_id)?;
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(format!("{}\n{text}", mode.as_str_name()));
+        for image in images {
+            digest.update(image.media_type.as_bytes());
+            digest.update([0]);
+            digest.update(Sha256::digest(&image.data));
+        }
         let intent = self
             .cache()?
-            .send_intent_digest(&format!("{}\n{text}", mode.as_str_name()));
+            .send_intent_digest(&format!("{:x}", digest.finalize()));
         let mut record = SendRecord {
             outcome: SendOperation {
                 operation_id: operation_id.to_owned(),
@@ -221,6 +258,7 @@ impl Core {
                     session_id: key.session_id.clone(),
                     text: text.to_owned(),
                     delivery_mode: whalerein_proto::DeliveryMode::from(mode) as i32,
+                    images: images.to_vec(),
                 },
             )),
         };

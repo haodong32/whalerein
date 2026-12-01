@@ -106,6 +106,7 @@ pub enum OperationPayload {
     },
     SendText {
         text: String,
+        images: Vec<crate::InputImage>,
     },
     Steer {
         turn: String,
@@ -3217,10 +3218,17 @@ impl NativeCallOutcome {
 fn native_command(operation: &RoutedOperation, session: &SessionRow) -> HubResult<NativeCommand> {
     let session_id = NativeSessionId(session.native_id.clone());
     Ok(match &operation.payload {
-        OperationPayload::SendText { text } => NativeCommand::Send {
+        OperationPayload::SendText { text, images } => NativeCommand::Send {
             request_id: operation.operation_id.clone(),
             session: session_id,
-            input: TurnInput::Text(text.clone()),
+            input: if images.is_empty() {
+                TurnInput::Text(text.clone())
+            } else {
+                TurnInput::WithImages {
+                    text: text.clone(),
+                    images: images.clone(),
+                }
+            },
         },
         OperationPayload::Steer { turn, text } => NativeCommand::Send {
             request_id: operation.operation_id.clone(),

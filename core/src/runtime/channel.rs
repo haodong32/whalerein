@@ -956,6 +956,7 @@ mod fake_host_tests {
                     session_id: "session-1".into(),
                     text: "hello".into(),
                     delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
+                    images: Vec::new(),
                 })),
             },
             RequestPayload {

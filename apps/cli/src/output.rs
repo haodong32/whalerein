@@ -2400,6 +2400,7 @@ mod tests {
     fn unsupported_send_includes_a_runtime_compatibility_hint() {
         let command = Command::Send {
             session: "fixture".into(),
+            image: Vec::new(),
             delivery: crate::cli::Delivery::EnqueueAfterRun,
             detach: false,
             timeout: None,

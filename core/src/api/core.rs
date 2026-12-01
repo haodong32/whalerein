@@ -3395,6 +3395,7 @@ impl Core {
                             session_id: session_id.to_owned(),
                             text: text.to_owned(),
                             delivery_mode: whalerein_proto::DeliveryMode::from(mode) as i32,
+                            images: Vec::new(),
                         },
                     )),
                 },

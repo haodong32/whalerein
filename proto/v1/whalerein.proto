@@ -1129,6 +1129,14 @@ message SendMessage {
   string session_id = 1;
   string text = 2;
   DeliveryMode delivery_mode = 3;
+  // Bounded inline images for one prompt. Bytes never enter history.
+  repeated ImageInput images = 4;
+}
+
+message ImageInput {
+  string media_type = 1;
+  string name = 2;
+  bytes data = 3;
 }
 
 message Interrupt {

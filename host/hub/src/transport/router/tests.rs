@@ -708,6 +708,11 @@ async fn send_and_approval_map_into_host_operations() {
                     session_id: session.clone(),
                     text: "hello".into(),
                     delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
+                    images: vec![whalerein_proto::ImageInput {
+                        media_type: "image/png".into(),
+                        name: "a.png".into(),
+                        data: vec![1, 2, 3],
+                    }],
                 },
             )),
         },
@@ -1502,6 +1507,7 @@ async fn an_enqueue_delivery_mode_is_forwarded_to_the_source() {
                     session_id: sessions.sessions[0].session_id.clone(),
                     text: "later".into(),
                     delivery_mode: whalerein_proto::DeliveryMode::EnqueueAfterRun as i32,
+                    images: Vec::new(),
                 },
             )),
         },
@@ -3380,6 +3386,7 @@ async fn a_confirmed_command_is_recoverable_by_id() {
                     session_id: sessions.sessions[0].session_id.clone(),
                     text: "hello".into(),
                     delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
+                    images: Vec::new(),
                 },
             )),
         },
@@ -3649,5 +3656,39 @@ fn live_updates_map_to_typed_proto_payloads() {
     assert_eq!(
         ended.outcome,
         whalerein_proto::AttemptOutcome::Abandoned as i32
+    );
+}
+
+#[test]
+fn send_rejects_more_than_four_or_non_image_attachments() {
+    use request_payload::Payload;
+    let images = (0..5)
+        .map(|_| whalerein_proto::ImageInput {
+            media_type: "image/png".into(),
+            name: "a.png".into(),
+            data: vec![1],
+        })
+        .collect();
+    assert!(
+        super::map_operation(Payload::SendMessage(whalerein_proto::SendMessage {
+            session_id: "0".repeat(32),
+            text: "hello".into(),
+            delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
+            images,
+        }))
+        .is_err()
+    );
+    assert!(
+        super::map_operation(Payload::SendMessage(whalerein_proto::SendMessage {
+            session_id: "0".repeat(32),
+            text: "hello".into(),
+            delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
+            images: vec![whalerein_proto::ImageInput {
+                media_type: "text/plain".into(),
+                name: "a.txt".into(),
+                data: vec![1],
+            }],
+        }))
+        .is_err()
     );
 }

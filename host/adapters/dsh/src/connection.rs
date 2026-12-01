@@ -812,11 +812,12 @@ impl AgentConnection for DshConnection {
                 session,
                 input,
             } => {
-                let (mode, text, expected_turn) = match input {
-                    TurnInput::Text(text) => ("queue", text, None),
-                    TurnInput::Steer { turn, text } => ("steer", text, Some(turn)),
+                let (mode, text, images, expected_turn) = match input {
+                    TurnInput::Text(text) => ("queue", text, Vec::new(), None),
+                    TurnInput::WithImages { text, images } => ("queue", text, images, None),
+                    TurnInput::Steer { turn, text } => ("steer", text, Vec::new(), Some(turn)),
                 };
-                if text.trim().is_empty() {
+                if text.trim().is_empty() && images.is_empty() {
                     return Ok(reject(RejectCode::InvalidRequest, "empty prompt"));
                 }
                 if let Some(turn) = expected_turn {
@@ -834,6 +835,16 @@ impl AgentConnection for DshConnection {
                         }
                     }
                 }
+                use base64::Engine as _;
+                let mut content = vec![serde_json::json!({"type": "text", "text": text})];
+                for image in images {
+                    content.push(serde_json::json!({
+                        "type": "image",
+                        "mediaType": image.media_type,
+                        "name": image.name,
+                        "data": base64::engine::general_purpose::STANDARD.encode(image.data),
+                    }));
+                }
                 let value = command_value!(
                     self,
                     "session/prompt",
@@ -842,7 +853,7 @@ impl AgentConnection for DshConnection {
                             "requestId": request_id,
                             "sessionId": session.0,
                             "mode": mode,
-                            "content": [{"type": "text", "text": text}],
+                            "content": content,
                         }
                     })
                 );

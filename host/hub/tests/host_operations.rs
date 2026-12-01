@@ -588,6 +588,7 @@ async fn rights_and_lookup_errors_are_typed_before_native_dispatch() {
                 OperationKind::Send,
                 OperationPayload::SendText {
                     text: "hello".into(),
+                    images: Vec::new(),
                 },
             ),
         )

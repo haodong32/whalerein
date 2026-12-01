@@ -499,6 +499,7 @@ async fn accepted_command_channel_reopen_failure_before_poll_remains_unknown() {
                         session_id: "session-1".into(),
                         text: "fixture".into(),
                         delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
+                        images: Vec::new(),
                     },
                 )),
             },

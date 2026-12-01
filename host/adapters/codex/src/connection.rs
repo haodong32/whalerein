@@ -984,6 +984,24 @@ impl crate::AgentConnection for CodexConnection {
                             "input": [{"type": "text", "text": text}],
                         }),
                     ),
+                    TurnInput::WithImages { text, images } => {
+                        use base64::Engine as _;
+                        let mut input = vec![serde_json::json!({"type": "text", "text": text})];
+                        for image in images {
+                            input.push(serde_json::json!({
+                                "type": "image",
+                                "url": format!(
+                                    "data:{};base64,{}",
+                                    image.media_type,
+                                    base64::engine::general_purpose::STANDARD.encode(&image.data)
+                                ),
+                            }));
+                        }
+                        (
+                            method::TURN_START,
+                            json!({"threadId": session.0, "input": input}),
+                        )
+                    }
                     TurnInput::Steer { turn, text } => (
                         method::TURN_STEER,
                         json!({

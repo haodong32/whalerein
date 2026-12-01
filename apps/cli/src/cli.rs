@@ -322,6 +322,9 @@ enum SessionArgs {
         /// with `-` is accepted; use `--` if it could also be read as a flag.
         #[arg(allow_negative_numbers = true)]
         text: String,
+        /// Attach a local image. Repeat for up to four images.
+        #[arg(long, value_name = "PATH", action = clap::ArgAction::Append)]
+        image: Vec<String>,
         /// Return the submission receipt without waiting for a reply.
         #[arg(long)]
         detach: bool,
@@ -478,6 +481,7 @@ impl SessionArgs {
                 session,
                 delivery,
                 text,
+                image,
                 detach,
                 timeout,
                 operation_id,
@@ -487,6 +491,7 @@ impl SessionArgs {
                     session,
                     delivery,
                     text,
+                    image,
                     detach,
                     timeout,
                     operation_id,
@@ -880,6 +885,7 @@ pub enum Command {
         /// Message text. It is sent, never logged or echoed. A text that starts
         /// with `-` is accepted; use `--` if it could also be read as a flag.
         text: String,
+        image: Vec<String>,
         detach: bool,
         timeout: Option<String>,
         operation_id: Option<String>,

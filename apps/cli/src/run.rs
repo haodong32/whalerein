@@ -1124,6 +1124,7 @@ async fn dispatch(
         }
         Command::Send {
             text,
+            image,
             delivery,
             detach,
             operation_id,
@@ -1133,7 +1134,14 @@ async fn dispatch(
             let id = operation_id
                 .as_deref()
                 .ok_or_else(|| CoreError::Internal("operation ID not prepared".into()))?;
-            let work = core.submit_message_operation(id, target, text, (*delivery).into());
+            let images = load_images(image)?;
+            let work = core.submit_message_operation_with_images(
+                id,
+                target,
+                text,
+                (*delivery).into(),
+                &images,
+            );
             let result = match deadline {
                 Some(deadline) => tokio::time::timeout_at(deadline, work)
                     .await
@@ -1607,6 +1615,52 @@ fn send_recovery_command(target: &SessionKey, reference: &str) -> String {
         shell_quote(&target.host_id),
         shell_quote(reference)
     )
+}
+
+fn load_images(paths: &[String]) -> Result<Vec<whalerein_proto::ImageInput>, CoreError> {
+    if paths.len() > 4 {
+        return Err(CoreError::InvalidInput(
+            "at most four images may be attached".into(),
+        ));
+    }
+    let mut images = Vec::new();
+    let mut total = 0usize;
+    for path in paths {
+        let data = std::fs::read(path)
+            .map_err(|error| CoreError::InvalidInput(format!("cannot read image: {error}")))?;
+        total = total.saturating_add(data.len());
+        let media_type = match std::path::Path::new(path)
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(|value| value.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("png") => "image/png",
+            Some("jpg") | Some("jpeg") => "image/jpeg",
+            Some("webp") => "image/webp",
+            Some("gif") => "image/gif",
+            _ => {
+                return Err(CoreError::InvalidInput(
+                    "image must be png, jpeg, webp or gif".into(),
+                ))
+            }
+        };
+        images.push(whalerein_proto::ImageInput {
+            media_type: media_type.into(),
+            name: std::path::Path::new(path)
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("image")
+                .to_owned(),
+            data,
+        });
+    }
+    if total > 8 * 1024 * 1024 {
+        return Err(CoreError::InvalidInput(
+            "image attachments exceed the 8 MiB budget".into(),
+        ));
+    }
+    Ok(images)
 }
 
 fn send_followup_data(
@@ -4778,5 +4832,20 @@ mod pairing_prompt_cli_tests {
             "unbounded preview: {} bytes",
             line.len()
         );
+    }
+
+    #[test]
+    fn image_paths_become_bounded_proto_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pixel.png");
+        std::fs::write(&path, b"png").unwrap();
+        let images = load_images(&[path.display().to_string()]).unwrap();
+        assert_eq!(images[0].media_type, "image/png");
+        assert_eq!(images[0].name, "pixel.png");
+        assert_eq!(images[0].data, b"png");
+
+        let text = dir.path().join("note.txt");
+        std::fs::write(&text, b"no").unwrap();
+        assert!(load_images(&[text.display().to_string()]).is_err());
     }
 }

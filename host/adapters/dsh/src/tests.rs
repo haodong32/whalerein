@@ -321,6 +321,30 @@ async fn sends_queue_steers_interrupts_waits_models_forks_and_creates() {
     assert_eq!(prompt.payload["request"]["requestId"], "req-1");
     assert_eq!(prompt.payload["request"]["mode"], "queue");
 
+    let with_image = connection
+        .execute(NativeCommand::Send {
+            request_id: "req-image".into(),
+            session: session.clone(),
+            input: TurnInput::WithImages {
+                text: "look".into(),
+                images: vec![whalerein_hub::InputImage {
+                    media_type: "image/png".into(),
+                    name: "a.png".into(),
+                    data: vec![1, 2, 3],
+                }],
+            },
+        })
+        .await
+        .unwrap();
+    assert!(with_image.is_confirmed());
+    let prompt = fixture
+        .dsh
+        .requests()
+        .into_iter()
+        .find(|request| request.payload["request"]["requestId"] == "req-image")
+        .unwrap();
+    assert_eq!(prompt.payload["request"]["content"][1]["type"], "image");
+
     fixture.dsh.state.runtime_state.lock().unwrap()["running"] = json!(true);
     let steered = connection
         .execute(NativeCommand::Send {

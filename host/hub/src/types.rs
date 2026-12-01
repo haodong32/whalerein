@@ -505,9 +505,23 @@ pub struct QueueEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputImage {
+    pub media_type: String,
+    pub name: String,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnInput {
     Text(String),
-    Steer { turn: NativeTurnId, text: String },
+    WithImages {
+        text: String,
+        images: Vec<InputImage>,
+    },
+    Steer {
+        turn: NativeTurnId,
+        text: String,
+    },
 }
 
 /// Source-specific command after the Host resolved the public session and the

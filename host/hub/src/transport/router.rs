@@ -2630,13 +2630,42 @@ fn map_operation(
     };
     match payload {
         P::SendMessage(send) => {
+            if send.images.len() > 4 {
+                return Err((
+                    ErrorCode::InvalidArgument,
+                    "at most four images may be attached".into(),
+                ));
+            }
+            let total: usize = send.images.iter().map(|image| image.data.len()).sum();
+            if total > 8 * 1024 * 1024
+                || send
+                    .images
+                    .iter()
+                    .any(|image| !image.media_type.starts_with("image/") || image.data.is_empty())
+            {
+                return Err((
+                    ErrorCode::InvalidArgument,
+                    "invalid image attachment".into(),
+                ));
+            }
             let target = session(&send.session_id)?;
             // Delivery mode is an adapter concern: the operation is one send
             // and a capable source decides whether it starts, steers or queues.
             Ok((
                 OperationKind::Send,
                 target,
-                OperationPayload::SendText { text: send.text },
+                OperationPayload::SendText {
+                    text: send.text,
+                    images: send
+                        .images
+                        .into_iter()
+                        .map(|image| crate::InputImage {
+                            media_type: image.media_type,
+                            name: image.name,
+                            data: image.data,
+                        })
+                        .collect(),
+                },
             ))
         }
         P::Interrupt(interrupt) => Ok((

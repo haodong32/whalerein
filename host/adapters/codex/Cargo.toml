@@ -8,6 +8,7 @@ description = "WhaleRein Hub connector for the Codex App Server"
 publish = false
 
 [dependencies]
+base64 = { workspace = true }
 whalerein-hub = { path = "../../hub" }
 async-trait = "0.1"
 futures-util = "0.3"

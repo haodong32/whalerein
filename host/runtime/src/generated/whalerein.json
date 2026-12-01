@@ -2608,6 +2608,27 @@
                 "delivery_mode": {
                   "type": "DeliveryMode",
                   "id": 3
+                },
+                "images": {
+                  "rule": "repeated",
+                  "type": "ImageInput",
+                  "id": 4
+                }
+              }
+            },
+            "ImageInput": {
+              "fields": {
+                "media_type": {
+                  "type": "string",
+                  "id": 1
+                },
+                "name": {
+                  "type": "string",
+                  "id": 2
+                },
+                "data": {
+                  "type": "bytes",
+                  "id": 3
                 }
               }
             },

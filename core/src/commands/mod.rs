@@ -1822,6 +1822,7 @@ mod tests {
                     session_id: "s".into(),
                     text: "x".repeat(text_len),
                     delivery_mode: DeliveryMode::EnqueueAfterRun as i32,
+                    images: Vec::new(),
                 })),
             };
             let frame = channel
@@ -2940,6 +2941,7 @@ mod host_tests {
                     payload: Some(whalerein_proto::request_payload::Payload::SendMessage(
                         whalerein_proto::SendMessage {
                             delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
+                            images: Vec::new(),
                             session_id: "session-1".into(),
                             text: "hello".into(),
                         },
@@ -3557,6 +3559,7 @@ mod relay_command_tests {
                             session_id: "s".into(),
                             text: "x".repeat(8 * 1024),
                             delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
+                            images: Vec::new(),
                         },
                     )),
                 },
@@ -3606,6 +3609,7 @@ mod relay_command_tests {
                             session_id: "s".into(),
                             text: "small".into(),
                             delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
+                            images: Vec::new(),
                         },
                     )),
                 },

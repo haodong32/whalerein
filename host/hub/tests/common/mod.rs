@@ -122,6 +122,7 @@ pub fn send_op(session: &PublicSessionId, text: &str, id: &str) -> RoutedOperati
         OperationKind::Send,
         OperationPayload::SendText {
             text: text.to_string(),
+            images: Vec::new(),
         },
     )
 }
