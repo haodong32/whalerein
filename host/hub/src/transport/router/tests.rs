@@ -4227,6 +4227,7 @@ struct AttachmentFixture {
     identity: HostIdentity,
     device_id: DeviceId,
     session_id: String,
+    instance: String,
     handle: String,
     adapter: Arc<SyntheticAdapter>,
 }
@@ -4274,8 +4275,16 @@ impl AttachmentFixture {
 }
 
 async fn attachment_fixture() -> AttachmentFixture {
+    attachment_fixture_with_store(crate::StoreKind::Isolated, true, None, false).await
+}
+
+async fn attachment_fixture_with_store(
+    store: crate::StoreKind,
+    scope_proved: bool,
+    scope_store: Option<&str>,
+    consent: bool,
+) -> AttachmentFixture {
     use crate::synthetic::{session as synthetic_session, SyntheticAdapter, SyntheticInstanceSpec};
-    use crate::StoreKind;
 
     let dir = tempfile::tempdir().unwrap();
     let hub = Hub::open(HubConfig::new(dir.path().join("hub"))).unwrap();
@@ -4292,19 +4301,26 @@ async fn attachment_fixture() -> AttachmentFixture {
     )
     .unwrap();
     let adapter = Arc::new(SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
-        "reg-a",
-        "A",
-        "fp-a",
-        StoreKind::Isolated,
+        "reg-a", "A", "fp-a", store,
     )
     .with_send()
-    .with_session(synthetic_session("native-1", "One", true, true, None))
+    .with_session(synthetic_session(
+        "native-1",
+        "One",
+        scope_proved,
+        true,
+        scope_store,
+    ))
     .with_attachment("att-1", "text/plain", "note.txt", b"hello".to_vec())]));
     hub.register_adapter(adapter.clone()).unwrap();
     let instance = hub
         .attach_candidate("synthetic", &adapter.candidate("reg-a").unwrap())
         .await
         .unwrap();
+    if consent {
+        hub.set_store_consent(scope_store.expect("consent store"), true)
+            .unwrap();
+    }
     hub.set_checked(&instance.public_id, true).unwrap();
     hub.refresh_inventory(&instance.public_id).await.unwrap();
     let session_id = hub
@@ -4341,6 +4357,7 @@ async fn attachment_fixture() -> AttachmentFixture {
         identity,
         device_id,
         session_id,
+        instance: instance.public_id.clone(),
         handle,
         adapter,
     }
@@ -4927,6 +4944,26 @@ async fn cached_attachment_object_survives_a_full_restart_and_still_decrypts() {
     drop(fixture.hub);
     drop(fixture.adapter);
     let hub = Hub::open(HubConfig::new(&state_dir)).unwrap();
+    // A real Host restart also reattaches its agent instance. The cache-hit
+    // authorization path requires a live registration, so restore one before
+    // opening the attachment again.
+    use crate::synthetic::{session as synthetic_session, SyntheticAdapter, SyntheticInstanceSpec};
+    let adapter = Arc::new(SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
+        "reg-a",
+        "A",
+        "fp-a",
+        crate::StoreKind::Isolated,
+    )
+    .with_send()
+    .with_session(synthetic_session("native-1", "One", true, true, None))
+    .with_attachment("att-1", "text/plain", "note.txt", b"hello".to_vec())]));
+    hub.register_adapter(adapter.clone()).unwrap();
+    let instance = hub
+        .attach_candidate("synthetic", &adapter.candidate("reg-a").unwrap())
+        .await
+        .unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
     let router = HostRouter::new(hub.clone(), "host-1", identity);
     router.set_access(access);
 
@@ -5134,6 +5171,113 @@ async fn a_second_device_never_reuses_the_first_devices_cached_object() {
         b"hello"
     );
     drop(captured);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_cached_attachment_is_rejected_after_the_instance_is_unchecked() {
+    let fixture = attachment_fixture().await;
+    let (access, _requests, server) = serve_owned_attachment_access(204).await;
+    fixture.router.set_access(access);
+    fixture.open().await.unwrap();
+
+    fixture
+        .hub
+        .set_checked(&fixture.instance, false)
+        .expect("uncheck");
+    let fresh = fixture.reseal(Some(5));
+    let (code, _) = open_attachment_metadata(
+        &fixture.router,
+        &fixture.device_id,
+        &fixture.session_id,
+        &fresh,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            code,
+            whalerein_proto::ErrorCode::Forbidden | whalerein_proto::ErrorCode::Conflict
+        ),
+        "an unchecked instance rejects the cached object: {code:?}"
+    );
+    assert_eq!(
+        fixture.adapter.attachment_open_count("reg-a"),
+        1,
+        "the rejected cache hit must not touch the adapter"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_cached_attachment_is_rejected_after_the_session_becomes_stale() {
+    let fixture = attachment_fixture().await;
+    let (access, _requests, server) = serve_owned_attachment_access(204).await;
+    fixture.router.set_access(access);
+    fixture.open().await.unwrap();
+
+    let authority = fixture
+        .hub
+        .authority()
+        .expect("authority")
+        .authority
+        .as_str()
+        .to_string();
+    fixture
+        .hub
+        .store()
+        .mark_sessions_stale(&authority, "reg-a")
+        .expect("stale");
+    let fresh = fixture.reseal(Some(5));
+    let (code, _) = open_attachment_metadata(
+        &fixture.router,
+        &fixture.device_id,
+        &fixture.session_id,
+        &fresh,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code, whalerein_proto::ErrorCode::Conflict);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_cached_attachment_is_rejected_after_shared_store_consent_is_revoked() {
+    let fixture =
+        attachment_fixture_with_store(
+            crate::StoreKind::Shared {
+                store_id: "store-1".into(),
+                opt_in: false,
+            },
+            false,
+            Some("store-1"),
+            true,
+        )
+        .await;
+    let (access, _requests, server) = serve_owned_attachment_access(204).await;
+    fixture.router.set_access(access);
+    let first = fixture.open().await.unwrap();
+    assert_eq!(first.size, 5);
+
+    fixture
+        .hub
+        .set_store_consent("store-1", false)
+        .expect("revoke consent");
+    let fresh = fixture.reseal(Some(5));
+    let (code, _) = open_attachment_metadata(
+        &fixture.router,
+        &fixture.device_id,
+        &fixture.session_id,
+        &fresh,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code, whalerein_proto::ErrorCode::Forbidden);
+    assert_eq!(
+        fixture.adapter.attachment_open_count("reg-a"),
+        1,
+        "the cached object must not be served after consent is withdrawn"
+    );
     server.abort();
 }
 

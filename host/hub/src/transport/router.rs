@@ -2179,12 +2179,19 @@ impl HostRouter {
                 "attachment session is invalid".into(),
             )
         })?;
-        let instance = self
+        // Both the cache-hit and the materialize path run this exact check. A
+        // cached object must never outlive a revoked grant, a deleted or stale
+        // session, an unchecked instance, hidden inventory or withdrawn
+        // shared-store consent.
+        let (binding, _grant, instance, _target_session, _attached) = self
             .hub
-            .session_instance(device.as_str(), &session.session_id)
+            .attachment_target(device, &session.session_id)
+            .await
             .map_err(hub_error)?;
+        let instance = instance.public_id;
         let scope =
             self.attachment_scope(device.as_str(), Some(&public_session), Some(&instance))?;
+        debug_assert_eq!(scope.authority, binding.authority.as_str());
         let native_ref = crate::transport::attachment_handle::open(
             &self.identity,
             &open.attachment_ref,
@@ -3612,6 +3619,7 @@ fn hub_error(error: HubError) -> (ErrorCode, String) {
         HubError::Unauthorized => (ErrorCode::Unauthorized, "device unauthorized".into()),
         HubError::RightDenied => (ErrorCode::Forbidden, "right denied".into()),
         HubError::NotChecked => (ErrorCode::Forbidden, "instance not checked".into()),
+        HubError::ScopeDenied => (ErrorCode::Forbidden, "scope denied".into()),
         HubError::SelectionRequired => (ErrorCode::SelectionRequired, "selection required".into()),
         HubError::InstanceUnavailable => (
             ErrorCode::InstanceUnavailable,

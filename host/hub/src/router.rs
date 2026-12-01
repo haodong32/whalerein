@@ -785,7 +785,14 @@ impl Hub {
         self.session_list_for(&binding, instance)
     }
 
-    async fn attachment_target(
+    /// Shared authorization path for attachment opens.
+    ///
+    /// Both the durable cache lookup and the native materialization path must
+    /// prove the same facts: a live read grant, an active non-stale session, a
+    /// checked instance, inventory visibility (including shared-store consent)
+    /// and a live adapter registration. Keeping this in one place prevents a
+    /// cache hit from bypassing a check that the full path enforces.
+    pub(crate) async fn attachment_target(
         &self,
         device: &DeviceId,
         session_id: &str,
