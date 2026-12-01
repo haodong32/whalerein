@@ -128,7 +128,7 @@ pub fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Erro
         Some(path) => std::path::PathBuf::from(path),
         None => app.path().app_data_dir()?,
     };
-    std::fs::create_dir_all(&data_dir)?;
+    create_private_directory(&data_dir)?;
     let state = app.state::<AppState>();
     let hub = match Hub::open(HubConfig::new(data_dir.join("host"))) {
         Ok(hub) => hub,
@@ -393,9 +393,61 @@ fn next_route_generation(dir: &std::path::Path) -> Result<u64, String> {
         .and_then(|text| text.trim().parse::<u64>().ok())
         .unwrap_or(0);
     let next = current.saturating_add(1);
-    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-    std::fs::write(&path, format!("{next}\n")).map_err(|error| error.to_string())?;
+    create_private_directory(dir)?;
+    write_private_file(&path, format!("{next}\n").as_bytes())?;
     Ok(next)
+}
+
+/// Create (or tighten) a directory that holds Host identity and history.
+///
+/// The state directory may contain plaintext conversation history, sealed
+/// attachment keys and the Host private key. It is private to the current
+/// user even when the installer or a previous version created it with the
+/// process umask. Windows inherits the user's profile ACL.
+fn create_private_directory(dir: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|_| "Host state directory permissions could not be secured".to_string())?;
+    }
+    Ok(())
+}
+
+/// Write a private file with its final mode already in place.
+///
+/// The file is opened with `create_new` when absent so the mode applies before
+/// any secret byte is written; an existing file is truncated only after the
+/// mode is tightened. A failed `chmod` is an error, never ignored.
+fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if path.exists() {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|_| "Host state file permissions could not be secured".to_string())?;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true).mode(0o600);
+        let mut file = options
+            .open(path)
+            .map_err(|_| "Host state file could not be stored".to_string())?;
+        // The process umask narrows but never widens the requested mode; make
+        // the final mode explicit even if the file already existed.
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|_| "Host state file permissions could not be secured".to_string())?;
+        file.write_all(bytes)
+            .map_err(|_| "Host state file could not be stored".to_string())?;
+        file.sync_all()
+            .map_err(|_| "Host state file could not be stored".to_string())?;
+        return Ok(());
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes).map_err(|_| "Host state file could not be stored".to_string())
+    }
 }
 
 fn load_host_identity(data_dir: &std::path::Path) -> Result<HostIdentity, String> {
@@ -406,21 +458,64 @@ fn load_host_identity(data_dir: &std::path::Path) -> Result<HostIdentity, String
         let key: [u8; 32] = bytes
             .try_into()
             .map_err(|_| "stored Host key has the wrong length".to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|_| "stored Host key permissions could not be secured".to_string())?;
+        }
         return HostIdentity::from_private(key)
             .map_err(|_| "stored Host key is unusable".to_string());
     }
     let identity = HostIdentity::generate();
     let private = identity_private(&identity);
-    std::fs::write(&path, format!("{}\n", hex::encode(private)))
+    write_private_file(&path, format!("{}\n", hex::encode(private)).as_bytes())
         .map_err(|_| "Host key could not be stored".to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
     Ok(identity)
 }
 
 fn identity_private(identity: &HostIdentity) -> &[u8; 32] {
     identity.private_key()
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use super::{create_private_directory, write_private_file};
+
+    #[cfg(unix)]
+    #[test]
+    fn hub_state_is_private_to_the_current_user() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "whalerein-hub-state-{}",
+            std::process::id()
+        ));
+        let dir = root.join("state");
+        create_private_directory(&dir).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let secret = dir.join("host-noise-key");
+        write_private_file(&secret, b"secret\n").unwrap();
+        assert_eq!(
+            std::fs::metadata(&secret).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read(&secret).unwrap(), b"secret\n");
+
+        // Rewriting must keep the private mode even if it was widened.
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private_file(&secret, b"next\n").unwrap();
+        assert_eq!(
+            std::fs::metadata(&secret).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read(&secret).unwrap(), b"next\n");
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
