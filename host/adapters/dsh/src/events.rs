@@ -51,9 +51,45 @@ pub fn message_from_event(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 .and_then(Value::as_str)
                 .unwrap_or("user");
             if source_kind != "user" {
-                // Synthetic injected context is model-visible, not a human
-                // message; a phone conversation should not replay it.
-                return None;
+                // Injected context is model-visible but not authored by the
+                // human. Expose only a fixed safe label, never its body.
+                let known = matches!(
+                    source_kind,
+                    "runtime-context"
+                        | "skill-invocation"
+                        | "system-prompt"
+                        | "model-selection"
+                        | "working-directory"
+                        | "user-approval"
+                        | "agent-message"
+                        | "subagent-settled"
+                        | "plan-mode"
+                        | "schedule"
+                        | "ptc-mode"
+                        | "user-question-reply"
+                        | "goal"
+                        | "session-reference"
+                );
+                return Some(HistoryMessage {
+                    message_id: format!("context-{}", event.seq),
+                    role: "notice".into(),
+                    blocks: vec![whalerein_hub::HistoryBlock::Notice(
+                        whalerein_hub::NoticeContent {
+                            category: if known {
+                                whalerein_hub::NoticeCategory::Context
+                            } else {
+                                whalerein_hub::NoticeCategory::Omission
+                            },
+                            state: whalerein_hub::NoticeState::Completed,
+                            summary: Some(if known {
+                                "Source context updated".into()
+                            } else {
+                                "Source context is unavailable".into()
+                            }),
+                        },
+                    )],
+                    text: String::new(),
+                });
             }
             let id = data.get("id")?.as_str()?.to_string();
             let text = content_text(data.get("content")?);
@@ -142,6 +178,72 @@ pub fn message_from_event(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 text: String::new(),
             })
         }
+        "tool/ptc-dispatch-start" | "tool/ptc-dispatch" => {
+            let call_id = data.get("subCallId").and_then(Value::as_str)?;
+            if call_id.is_empty() {
+                return None;
+            }
+            let name = data.get("name").and_then(Value::as_str).unwrap_or("Tool");
+            let settlement = event.kind == "tool/ptc-dispatch";
+            let failed = data
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut result = Vec::new();
+            if settlement {
+                if let Some(content) = data.get("content") {
+                    let text = content_text(content);
+                    if !text.is_empty() {
+                        result.push(whalerein_hub::ToolResultPart::Text { text });
+                    }
+                    if let Some(parts) = content.as_array() {
+                        for part in parts {
+                            if let Some(whalerein_hub::HistoryBlock::Attachment(attachment)) =
+                                attachment_block(part)
+                            {
+                                result.push(whalerein_hub::ToolResultPart::Attachment(attachment));
+                            }
+                        }
+                    }
+                }
+            }
+            Some(HistoryMessage {
+                message_id: format!("tool-ptc-{}", event.seq),
+                role: "tool".into(),
+                blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
+                    whalerein_hub::ToolActivity {
+                        call_id: call_id.to_string(),
+                        name: name.to_string(),
+                        summary: Some(if settlement {
+                            if failed {
+                                "Tool failed"
+                            } else {
+                                "Tool completed"
+                            }
+                            .to_string()
+                        } else {
+                            name.to_string()
+                        }),
+                        progress: None,
+                        stages: vec![if settlement {
+                            whalerein_hub::ToolStage::Settlement
+                        } else {
+                            whalerein_hub::ToolStage::Execution
+                        }],
+                        result,
+                        outcome: if !settlement {
+                            whalerein_hub::ToolOutcome::Unspecified
+                        } else if failed {
+                            whalerein_hub::ToolOutcome::Failed
+                        } else {
+                            whalerein_hub::ToolOutcome::Succeeded
+                        },
+                        failure_code: failed.then(|| "tool_error".into()),
+                    },
+                )],
+                text: String::new(),
+            })
+        }
         "tool/call" => {
             let call_id = data.get("callId").and_then(Value::as_str)?;
             let name = data.get("name").and_then(Value::as_str).unwrap_or("Tool");
@@ -158,6 +260,67 @@ pub fn message_from_event(event: &WireSessionEvent) -> Option<HistoryMessage> {
                         result: Vec::new(),
                         outcome: whalerein_hub::ToolOutcome::Unspecified,
                         failure_code: None,
+                    },
+                )],
+                text: String::new(),
+            })
+        }
+        "command/run" | "command/done" | "turn/end" => {
+            let (category, state, summary) = match event.kind.as_str() {
+                "command/run" => {
+                    let name = data.get("name").and_then(Value::as_str).unwrap_or_default();
+                    (
+                        whalerein_hub::NoticeCategory::Command,
+                        whalerein_hub::NoticeState::Started,
+                        if name.is_empty() {
+                            "Command started".to_string()
+                        } else {
+                            format!("Command {name} started")
+                        },
+                    )
+                }
+                "command/done" => {
+                    let name = data.get("name").and_then(Value::as_str).unwrap_or_default();
+                    let failed = data.get("kind").and_then(Value::as_str) == Some("error");
+                    let action = if failed { "failed" } else { "completed" };
+                    (
+                        whalerein_hub::NoticeCategory::Command,
+                        if failed {
+                            whalerein_hub::NoticeState::Failed
+                        } else {
+                            whalerein_hub::NoticeState::Completed
+                        },
+                        if name.is_empty() {
+                            format!("Command {action}")
+                        } else {
+                            format!("Command {name} {action}")
+                        },
+                    )
+                }
+                _ => {
+                    let max_tokens = data
+                        .get("reason")
+                        .and_then(|reason| reason.get("kind"))
+                        .and_then(Value::as_str)
+                        == Some("max-tokens");
+                    if !max_tokens {
+                        return None;
+                    }
+                    (
+                        whalerein_hub::NoticeCategory::MaxOutput,
+                        whalerein_hub::NoticeState::Reached,
+                        "Output limit reached".to_string(),
+                    )
+                }
+            };
+            Some(HistoryMessage {
+                message_id: format!("notice-{}", event.seq),
+                role: "notice".into(),
+                blocks: vec![whalerein_hub::HistoryBlock::Notice(
+                    whalerein_hub::NoticeContent {
+                        category,
+                        state,
+                        summary: Some(summary),
                     },
                 )],
                 text: String::new(),
@@ -623,7 +786,14 @@ mod tests {
                 "content": [{"type": "text", "text": "secret context"}],
             }),
         );
-        assert!(message_from_event(&injected).is_none());
+        let notice = message_from_event(&injected).expect("context notice");
+        assert_eq!(notice.role, "notice");
+        assert!(matches!(
+            &notice.blocks[0],
+            whalerein_hub::HistoryBlock::Notice(notice)
+                if notice.category == whalerein_hub::NoticeCategory::Omission
+        ));
+        assert!(!notice.text.contains("secret context"));
     }
 
     #[test]
@@ -892,5 +1062,88 @@ mod live_tests {
             "phase": "chunk", "block_kind": "BLOCK_KIND_TOOL", "text": "x"
         }))
         .is_none());
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+
+    fn event(kind: &str, data: Value) -> WireSessionEvent {
+        WireSessionEvent {
+            kind: kind.into(),
+            seq: 1,
+            time: 0,
+            data,
+        }
+    }
+
+    #[test]
+    fn command_and_max_output_events_project_to_notices() {
+        let started = message_from_event(&event(
+            "command/run",
+            serde_json::json!({"commandId": "c", "name": "build"}),
+        ))
+        .expect("command start");
+        assert!(matches!(
+            &started.blocks[0],
+            whalerein_hub::HistoryBlock::Notice(notice)
+                if notice.category == whalerein_hub::NoticeCategory::Command
+                    && notice.state == whalerein_hub::NoticeState::Started
+        ));
+        let failed = message_from_event(&event(
+            "command/done",
+            serde_json::json!({"commandId": "c", "name": "build", "kind": "error"}),
+        ))
+        .expect("command done");
+        assert!(matches!(
+            &failed.blocks[0],
+            whalerein_hub::HistoryBlock::Notice(notice)
+                if notice.state == whalerein_hub::NoticeState::Failed
+        ));
+        let max = message_from_event(&event(
+            "turn/end",
+            serde_json::json!({"reason": {"kind": "max-tokens"}}),
+        ))
+        .expect("max output");
+        assert!(matches!(
+            &max.blocks[0],
+            whalerein_hub::HistoryBlock::Notice(notice)
+                if notice.category == whalerein_hub::NoticeCategory::MaxOutput
+        ));
+        assert!(message_from_event(&event(
+            "turn/end",
+            serde_json::json!({"reason": {"kind": "stop"}}),
+        ))
+        .is_none());
+    }
+
+    #[test]
+    fn ptc_subcalls_settle_as_structured_tool_activity() {
+        let start = message_from_event(&event(
+            "tool/ptc-dispatch-start",
+            serde_json::json!({"subCallId": "sub-1", "name": "search"}),
+        ))
+        .expect("ptc start");
+        assert!(matches!(
+            &start.blocks[0],
+            whalerein_hub::HistoryBlock::ToolActivity(activity)
+                if activity.call_id == "sub-1"
+                    && activity.stages == vec![whalerein_hub::ToolStage::Execution]
+        ));
+        let done = message_from_event(&event(
+            "tool/ptc-dispatch",
+            serde_json::json!({
+                "subCallId": "sub-1", "name": "search", "isError": false,
+                "content": [{"type": "text", "text": "found"}]
+            }),
+        ))
+        .expect("ptc done");
+        assert!(matches!(
+            &done.blocks[0],
+            whalerein_hub::HistoryBlock::ToolActivity(activity)
+                if activity.outcome == whalerein_hub::ToolOutcome::Succeeded
+                    && matches!(&activity.result[0], whalerein_hub::ToolResultPart::Text { text } if text == "found")
+        ));
     }
 }

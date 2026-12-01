@@ -1201,9 +1201,14 @@ async fn error_and_protocol_notifications_publish_scoped_gaps() {
         }))
         .await;
     match next_event(&mut watch).await {
-        SourceEvent::Gap { scope, reason } => {
-            assert_eq!(scope, thread);
-            assert_eq!(reason, "native failure");
+        SourceEvent::HistoryBatch { messages, .. } => {
+            assert_eq!(messages[0].role, "notice");
+            assert!(matches!(
+                &messages[0].blocks[0],
+                whalerein_hub::HistoryBlock::Notice(notice)
+                    if notice.category == whalerein_hub::NoticeCategory::Omission
+                        && notice.state == whalerein_hub::NoticeState::Failed
+            ));
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -2393,4 +2398,40 @@ async fn external_version_mismatch_is_rejected_unless_relaxed() {
         })
         .unwrap();
     assert!(relaxed.attach(&candidate).await.is_ok());
+}
+
+#[tokio::test]
+async fn warning_notifications_become_display_safe_notices() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, server, _adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    let mut watch = connection
+        .watch(
+            &session(&thread),
+            Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        )
+        .await
+        .unwrap();
+    server
+        .notify(serde_json::json!({
+            "method": "warning",
+            "params": {"threadId": thread, "message": "careful"},
+        }))
+        .await;
+    match next_event(&mut watch).await {
+        SourceEvent::HistoryBatch { messages, .. } => {
+            assert_eq!(messages[0].role, "notice");
+            assert!(matches!(
+                &messages[0].blocks[0],
+                whalerein_hub::HistoryBlock::Notice(notice)
+                    if notice.category == whalerein_hub::NoticeCategory::Context
+                        && notice.state == whalerein_hub::NoticeState::Completed
+            ));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
 }

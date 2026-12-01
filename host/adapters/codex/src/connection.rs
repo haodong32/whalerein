@@ -305,6 +305,37 @@ impl CodexConnection {
         let _ = self.state.events.send(event);
     }
 
+    fn publish_notice(
+        &self,
+        thread_id: Option<&str>,
+        category: crate::NoticeCategory,
+        state: crate::NoticeState,
+        summary: &str,
+    ) {
+        let Some(thread_id) = thread_id.filter(|thread| !thread.is_empty()) else {
+            return;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_millis())
+            .unwrap_or_default();
+        self.publish(SourceEvent::HistoryBatch {
+            session: NativeSessionId(thread_id.to_string()),
+            from: None,
+            messages: vec![HistoryMessage {
+                message_id: format!("notice-{now}"),
+                role: "notice".into(),
+                blocks: vec![whalerein_hub::HistoryBlock::Notice(crate::NoticeContent {
+                    category,
+                    state,
+                    summary: Some(summary.to_string()),
+                })],
+                text: String::new(),
+            }],
+            cursor: HistoryCursor(format!("notice:{now}")),
+        });
+    }
+
     async fn run_notifications(
         self: Arc<Self>,
         notifications: &mut broadcast::Receiver<crate::rpc::Notification>,
@@ -471,11 +502,31 @@ impl CodexConnection {
             notification::ERROR => {
                 let params = serde_json::from_value::<ErrorNotificationParams>(notification.params)
                     .unwrap_or_default();
-                let scope = params.thread_id.unwrap_or_else(|| "codex".into());
-                self.publish(SourceEvent::Gap {
-                    scope,
-                    reason: params.message.unwrap_or_else(|| "native error".into()),
-                });
+                if params
+                    .thread_id
+                    .as_deref()
+                    .is_some_and(|thread| !thread.is_empty())
+                {
+                    self.publish_notice(
+                        params.thread_id.as_deref(),
+                        crate::NoticeCategory::Omission,
+                        crate::NoticeState::Failed,
+                        "Codex reported an error",
+                    );
+                } else {
+                    self.publish(SourceEvent::Gap {
+                        scope: "codex".into(),
+                        reason: "native error".into(),
+                    });
+                }
+            }
+            notification::WARNING => {
+                self.publish_notice(
+                    notification.params.get("threadId").and_then(Value::as_str),
+                    crate::NoticeCategory::Context,
+                    crate::NoticeState::Completed,
+                    "Codex warning",
+                );
             }
             "__protocol/error" => {
                 self.publish(SourceEvent::Gap {
