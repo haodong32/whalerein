@@ -4164,3 +4164,43 @@ fn attachment_aad_is_domain_separated() {
     );
     assert_eq!(super::sha256_bytes(b"x").len(), 32);
 }
+
+#[tokio::test]
+async fn attachment_close_requires_a_transfer() {
+    let (_hub, router, device) = fixture().await;
+    let error = router
+        .attachment_close(
+            &DeviceId::parse(PHONE).unwrap(),
+            whalerein_proto::CloseAttachment {
+                session: None,
+                attachment_ref: "handle".into(),
+                transfer_id: "0".repeat(32),
+                cancel: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.0, whalerein_proto::ErrorCode::Internal);
+    let _ = device;
+}
+
+#[tokio::test]
+async fn attachment_open_rejects_an_unsealed_reference() {
+    let (_hub, router, _device) = fixture().await;
+    let device = DeviceId::parse(PHONE).unwrap();
+    let error = router
+        .attachment_open(
+            &device,
+            "channel",
+            whalerein_proto::OpenAttachment {
+                session: Some(whalerein_proto::SessionKey {
+                    host_id: "host-1".into(),
+                    session_id: "0123456789abcdef0123456789abcdef".into(),
+                }),
+                attachment_ref: "not-a-handle".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.0, whalerein_proto::ErrorCode::NotFound);
+}

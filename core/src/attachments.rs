@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 use whalerein_proto::{
     request_payload, response_payload, AttachmentPart, CloseAttachment, ErrorCode, IdKind,
-    OpenAttachment, OpenAttachmentResult, PullAttachment, RequestPayload, ResponsePayload,
+    OpenAttachment, OpenAttachmentResult, RequestPayload, ResponsePayload,
 };
 
 use crate::api::{Cancellation, Core, CoreError, CoreResult};
@@ -322,6 +322,7 @@ fn rate_limited(message: &str) -> CoreError {
     }
 }
 
+#[allow(dead_code)]
 fn invalid_part(message: &str) -> CoreError {
     CoreError::InvalidInput(message.to_owned())
 }
@@ -809,6 +810,7 @@ fn attachment_object_aad(reference: &str, plaintext_bytes: u64) -> Vec<u8> {
     format!("whalerein/attachment/v2|{reference}|{plaintext_bytes}").into_bytes()
 }
 
+#[allow(dead_code)]
 fn validate_part(
     part: &AttachmentPart,
     reference: &AttachmentReference,
@@ -983,7 +985,7 @@ impl Core {
     {
         let started = Instant::now();
         let overall_deadline = started + limits.overall_timeout;
-        let mut idle_deadline = started + limits.idle_timeout;
+        let idle_deadline = started + limits.idle_timeout;
 
         self.attachment_diagnostic("download_open", "started", None, 0, None, None);
         let open_payload = RequestPayload {
@@ -1169,8 +1171,8 @@ impl Core {
         });
 
         let mut hasher = Sha256::new();
-        let mut received = 0u64;
-        let mut parts = 0u32;
+        let received;
+        let parts;
         let expected_sha = if let Some(object) = object {
             let reference = object
                 .object
@@ -1203,184 +1205,9 @@ impl Core {
             });
             object.plaintext_sha256.clone()
         } else {
-        let mut last_part: Option<AttachmentPart> = None;
-        let mut last_retried = false;
-        loop {
-            idle_deadline = Instant::now() + policy.idle;
-            let pull_payload = RequestPayload {
-                payload: Some(request_payload::Payload::PullAttachment(PullAttachment {
-                    session: Some((&request.reference.session).into()),
-                    attachment_ref: request.reference.attachment_ref.clone(),
-                    transfer_id: metadata.transfer_id.clone(),
-                    offset: received,
-                    max_bytes: policy.chunk,
-                })),
-            };
-            let response = self
-                .bounded_query(
-                    &request.reference.session.host_id,
-                    pull_payload,
-                    cancellation,
-                    overall_deadline,
-                    idle_deadline,
-                )
-                .await
-                .inspect_err(|error| {
-                    self.attachment_diagnostic(
-                        "download_part",
-                        "failed",
-                        Some(code_for(error)),
-                        received,
-                        Some(policy.chunk as u64),
-                        Some(parts),
-                    );
-                })?;
-            let part = match response.payload {
-                Some(response_payload::Payload::AttachmentPart(part)) => part,
-                _ => {
-                    let error =
-                        CoreError::Security("unexpected attachment pull response payload".into());
-                    self.attachment_diagnostic(
-                        "download_part",
-                        "failed",
-                        Some(code_for(&error)),
-                        received,
-                        Some(policy.chunk as u64),
-                        Some(parts),
-                    );
-                    return Err(error);
-                }
-            };
-            if received > 0 && part.offset < received {
-                // Only the last completed offset is an idempotent retry; every
-                // other overlap is a conflict and never writes more bytes.
-                if last_part
-                    .as_ref()
-                    .is_none_or(|previous| previous.offset != part.offset)
-                {
-                    let error = CoreError::Conflict(
-                        "attachment part overlaps an already received range".into(),
-                    );
-                    self.attachment_diagnostic(
-                        "download_part",
-                        "failed",
-                        Some(code_for(&error)),
-                        received,
-                        Some(policy.chunk as u64),
-                        Some(parts),
-                    );
-                    return Err(error);
-                }
-                if last_retried {
-                    let error =
-                        CoreError::Conflict("attachment part was duplicated more than once".into());
-                    self.attachment_diagnostic(
-                        "download_part",
-                        "failed",
-                        Some(code_for(&error)),
-                        received,
-                        Some(policy.chunk as u64),
-                        Some(parts),
-                    );
-                    return Err(error);
-                }
-                let previous = last_part.as_ref().expect("checked above");
-                if previous.data != part.data
-                    || previous.r#final != part.r#final
-                    || previous.total_size != part.total_size
-                    || previous.sha256 != part.sha256
-                {
-                    let error =
-                        digest_mismatch("attachment retried part conflicts with the prior part");
-                    self.attachment_diagnostic(
-                        "download_part",
-                        "failed",
-                        Some(code_for(&error)),
-                        received,
-                        Some(policy.chunk as u64),
-                        Some(parts),
-                    );
-                    return Err(error);
-                }
-                last_retried = true;
-                continue;
-            }
-            validate_part(
-                &part,
-                &request.reference,
-                &metadata.transfer_id,
-                received,
-                metadata.size,
-                policy.chunk,
-            )
-            .inspect_err(|error| {
-                self.attachment_diagnostic(
-                    "download_part",
-                    "failed",
-                    Some(code_for(error)),
-                    received,
-                    Some(policy.chunk as u64),
-                    Some(parts),
-                );
-            })?;
-            if part.data.is_empty() && !part.r#final && received < metadata.size {
-                let error = invalid_part("attachment part made no progress");
-                self.attachment_diagnostic(
-                    "download_part",
-                    "failed",
-                    Some(code_for(&error)),
-                    received,
-                    Some(policy.chunk as u64),
-                    Some(parts),
-                );
-                return Err(error);
-            }
-            if !part.data.is_empty() {
-                staging.write_all(&part.data).inspect_err(|error| {
-                    self.attachment_diagnostic(
-                        "download_part",
-                        "failed",
-                        Some(save_code_for(error)),
-                        received,
-                        Some(policy.chunk as u64),
-                        Some(parts),
-                    );
-                })?;
-                hasher.update(&part.data);
-                received += u64::from(part.length);
-            }
-            parts += 1;
-            progress(DownloadProgress {
-                received,
-                total: metadata.size,
-            });
-            self.attachment_diagnostic(
-                "download_part",
-                "succeeded",
-                None,
-                received,
-                Some(policy.chunk as u64),
-                Some(parts),
-            );
-            last_retried = false;
-            last_part = Some(part.clone());
-            if part.r#final {
-                break part.sha256.clone();
-            }
-            if received == metadata.size {
-                let error =
-                    digest_mismatch("attachment source ended without terminal integrity metadata");
-                self.attachment_diagnostic(
-                    "download_part",
-                    "failed",
-                    Some(code_for(&error)),
-                    received,
-                    Some(policy.chunk as u64),
-                    Some(parts),
-                );
-                return Err(error);
-            }
-        }
+            return Err(CoreError::InvalidInput(
+                "attachment source did not provide a relay object".into(),
+            ));
         };
 
         let digest = hasher.finalize();
