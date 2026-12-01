@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use crate::types::{
     ApprovalRequest, CapabilitySet, Completeness, Decision, HistoryCursor, HistoryPage,
     InstanceIdentity, Interests, NativeCommand, NativeSessionId, QuestionAnswer, QuestionRequest,
-    QueueEntry, RuntimeState, SessionPage, SessionSummary, SourceEvent, StoreKind,
+    QueueSnapshot, RuntimeState, SessionPage, SessionSummary, SourceEvent, StoreKind,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,7 +155,7 @@ pub trait AgentConnection: Send + Sync {
         Err(AdapterError::Unsupported)
     }
 
-    async fn queue(&self, session: &NativeSessionId) -> Result<Vec<QueueEntry>, AdapterError>;
+    async fn queue(&self, session: &NativeSessionId) -> Result<QueueSnapshot, AdapterError>;
 
     async fn approvals(
         &self,

@@ -745,7 +745,10 @@ impl AgentConnection for DshConnection {
         Ok(ModelCatalog { models })
     }
 
-    async fn queue(&self, session: &NativeSessionId) -> Result<Vec<QueueEntry>, AdapterError> {
+    async fn queue(
+        &self,
+        session: &NativeSessionId,
+    ) -> Result<whalerein_hub::QueueSnapshot, AdapterError> {
         if !self.capabilities.contains(&OperationKind::QueueList) {
             return Err(AdapterError::Unsupported);
         }
@@ -757,7 +760,12 @@ impl AgentConnection for DshConnection {
             .await?;
         let state: WireSessionState = serde_json::from_value(value)
             .map_err(|_| AdapterError::Protocol("invalid session state".into()))?;
-        Ok(queue_entries(state.queue.unwrap_or_default()))
+        let available = state.queue.is_some();
+        Ok(whalerein_hub::QueueSnapshot {
+            available,
+            running: state.running,
+            entries: queue_entries(state.queue.unwrap_or_default()),
+        })
     }
 
     async fn approvals(
@@ -982,6 +990,7 @@ impl AgentConnection for DshConnection {
                 if !self
                     .queue(&session)
                     .await?
+                    .entries
                     .iter()
                     .any(|entry| entry.native_id == item)
                 {
@@ -1001,6 +1010,7 @@ impl AgentConnection for DshConnection {
                 if !self
                     .queue(&session)
                     .await?
+                    .entries
                     .iter()
                     .any(|entry| entry.native_id == item)
                 {
@@ -1016,6 +1026,7 @@ impl AgentConnection for DshConnection {
                 if !self
                     .queue(&session)
                     .await?
+                    .entries
                     .iter()
                     .any(|entry| entry.native_id == item)
                 {
@@ -1574,7 +1585,6 @@ fn queue_entries(items: Vec<crate::protocol::WireQueuedItem>) -> Vec<QueueEntry>
     items
         .into_iter()
         .enumerate()
-        .filter(|(_, item)| item.placement != "context")
         .map(|(position, item)| {
             let placement = match item.placement.as_str() {
                 "queued" => whalerein_hub::QueuePlacement::Queued,
@@ -1587,17 +1597,40 @@ fn queue_entries(items: Vec<crate::protocol::WireQueuedItem>) -> Vec<QueueEntry>
                     placement,
                     whalerein_hub::QueuePlacement::Queued | whalerein_hub::QueuePlacement::Steering
                 );
-            let blocks = crate::events::content_blocks(&Value::Array(item.content));
+            let mut blocks = if editable {
+                crate::events::content_blocks(&Value::Array(item.content))
+            } else {
+                vec![whalerein_hub::HistoryBlock::Notice(
+                    whalerein_hub::NoticeContent {
+                        category: whalerein_hub::NoticeCategory::Omission,
+                        state: whalerein_hub::NoticeState::Completed,
+                        summary: Some("Content is unavailable in this projection".into()),
+                    },
+                )]
+            };
+            if blocks.is_empty() && !editable {
+                blocks.push(whalerein_hub::HistoryBlock::Notice(
+                    whalerein_hub::NoticeContent {
+                        category: whalerein_hub::NoticeCategory::Omission,
+                        state: whalerein_hub::NoticeState::Completed,
+                        summary: Some("Content is unavailable in this projection".into()),
+                    },
+                ));
+            }
             QueueEntry {
                 native_id: item.id,
                 position: position as u32,
-                text: blocks
-                    .iter()
-                    .filter_map(|block| match block {
-                        whalerein_hub::HistoryBlock::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<String>(),
+                text: if editable {
+                    blocks
+                        .iter()
+                        .filter_map(|block| match block {
+                            whalerein_hub::HistoryBlock::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<String>()
+                } else {
+                    String::new()
+                },
                 placement,
                 actions: if editable {
                     vec![
@@ -1865,7 +1898,7 @@ mod tests {
                 content: vec![json!({"type": "text", "text": "hidden"})],
             },
         ]);
-        assert_eq!(entries.len(), 1);
+        assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].text, "ab");
         assert_eq!(entries[0].placement, whalerein_hub::QueuePlacement::Queued);
         assert_eq!(entries[0].actions.len(), 3);
@@ -1873,6 +1906,12 @@ mod tests {
             &entries[0].blocks[2],
             whalerein_hub::HistoryBlock::Attachment(attachment)
                 if attachment.name == "q.png" && attachment.available
+        ));
+        assert_eq!(entries[1].placement, whalerein_hub::QueuePlacement::Context);
+        assert!(entries[1].actions.is_empty());
+        assert!(matches!(
+            &entries[1].blocks[0],
+            whalerein_hub::HistoryBlock::Notice(_)
         ));
     }
 

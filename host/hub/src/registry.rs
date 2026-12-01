@@ -497,7 +497,7 @@ mod tests {
     use crate::types::{
         ApprovalRequest, CapabilitySet, Completeness, Decision, HistoryCursor, HistoryPage,
         InstanceIdentity, Interests, NativeCommand, NativeSessionId, OperationKind, QuestionAnswer,
-        QuestionRequest, QueueEntry, RuntimeState, SessionPage,
+        QuestionRequest, RuntimeState, SessionPage,
     };
     use async_trait::async_trait;
     use std::sync::Arc;
@@ -559,8 +559,12 @@ mod tests {
         async fn queue(
             &self,
             _session: &NativeSessionId,
-        ) -> Result<Vec<QueueEntry>, crate::adapter::AdapterError> {
-            Ok(Vec::new())
+        ) -> Result<crate::QueueSnapshot, crate::adapter::AdapterError> {
+            Ok(crate::QueueSnapshot {
+                available: true,
+                running: false,
+                entries: Vec::new(),
+            })
         }
         async fn approvals(
             &self,

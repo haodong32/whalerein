@@ -1598,9 +1598,10 @@ impl HostRouter {
             .result
             .clone()
             .ok_or((ErrorCode::Internal, "queue result missing".into()))?;
-        let entries: Vec<crate::QueueEntry> = serde_json::from_value(value)
+        let snapshot: crate::QueueSnapshot = serde_json::from_value(value)
             .map_err(|_| (ErrorCode::Internal, "queue result invalid".into()))?;
-        let items = entries
+        let items = snapshot
+            .entries
             .into_iter()
             .map(|entry| {
                 let blocks = history_blocks(crate::HistoryMessage {
@@ -1649,8 +1650,8 @@ impl HostRouter {
                     session_id: session
                         .map(|id| id.as_str().to_string())
                         .unwrap_or_default(),
-                    available: true,
-                    running: false,
+                    available: snapshot.available,
+                    running: snapshot.running,
                     items,
                 },
             )),

@@ -498,6 +498,13 @@ pub struct QuestionAnswer {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueSnapshot {
+    pub available: bool,
+    pub running: bool,
+    pub entries: Vec<QueueEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueEntry {
     pub native_id: String,
     pub position: u32,

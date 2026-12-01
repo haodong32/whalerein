@@ -26,8 +26,8 @@ use crate::adapter::{
 use crate::types::{
     ApprovalRequest, CapabilitySet, Completeness, Decision, ExecutionOutcome, HistoryCursor,
     HistoryMessage, HistoryPage, InstanceIdentity, Interests, NativeCommand, NativeSessionId,
-    OperationKind, QuestionAnswer, QuestionRequest, QueueEntry, Receipt, RuntimeState, ScopeProof,
-    SessionPage, SessionSummary, SourceEvent, StoreKind,
+    OperationKind, QuestionAnswer, QuestionRequest, Receipt, RuntimeState, ScopeProof, SessionPage,
+    SessionSummary, SourceEvent, StoreKind,
 };
 
 /// One-shot barrier used to make delayed or stalled adapter behavior
@@ -593,8 +593,15 @@ impl AgentConnection for SyntheticConnection {
         })
     }
 
-    async fn queue(&self, _session: &NativeSessionId) -> Result<Vec<QueueEntry>, AdapterError> {
-        Ok(Vec::new())
+    async fn queue(
+        &self,
+        _session: &NativeSessionId,
+    ) -> Result<crate::QueueSnapshot, AdapterError> {
+        Ok(crate::QueueSnapshot {
+            available: true,
+            running: false,
+            entries: Vec::new(),
+        })
     }
 
     async fn approvals(
@@ -876,6 +883,7 @@ mod tests {
             .queue(&NativeSessionId("native-1".into()))
             .await
             .expect("queue")
+            .entries
             .is_empty());
         assert_eq!(
             attached

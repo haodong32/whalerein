@@ -3764,20 +3764,25 @@ async fn queue_response_carries_blocks_placement_and_actions() {
         instance: None,
         session: Some(session.clone()),
         detail: None,
-        result: Some(serde_json::json!([{
-            "native_id": "item-1",
-            "position": 0,
-            "text": "hello",
-            "placement": "queued",
-            "actions": ["edit", "remove", "promote"],
-            "blocks": [{"type": "text", "text": "hello"}]
-        }])),
+        result: Some(serde_json::json!({
+            "available": true,
+            "running": true,
+            "entries": [{
+                "native_id": "item-1",
+                "position": 0,
+                "text": "hello",
+                "placement": "queued",
+                "actions": ["edit", "remove", "promote"],
+                "blocks": [{"type": "text", "text": "hello"}]
+            }]
+        })),
     };
     let response = router.queue_response(&receipt, Some(&session)).unwrap();
     let response_payload::Payload::PendingQueue(queue) = response.payload.unwrap() else {
         panic!("queue");
     };
     assert!(queue.available);
+    assert!(queue.running);
     assert_eq!(queue.items.len(), 1);
     assert_eq!(queue.items[0].item_id, "item-1");
     assert_eq!(
@@ -3875,13 +3880,17 @@ async fn queue_response_accepts_an_empty_queue() {
         instance: None,
         session: Some(session.clone()),
         detail: None,
-        result: Some(serde_json::json!([])),
+        result: Some(serde_json::json!({
+            "available": false,
+            "running": false,
+            "entries": []
+        })),
     };
     let response = router.queue_response(&receipt, Some(&session)).unwrap();
     let response_payload::Payload::PendingQueue(queue) = response.payload.unwrap() else {
         panic!("queue");
     };
-    assert!(queue.available);
+    assert!(!queue.available);
     assert!(queue.items.is_empty());
 }
 
@@ -3940,7 +3949,10 @@ async fn queue_response_covers_every_placement_and_action() {
         instance: None,
         session: Some(session.clone()),
         detail: None,
-        result: Some(serde_json::json!([
+        result: Some(serde_json::json!({
+            "available": true,
+            "running": false,
+            "entries": [
             {
                 "native_id": "a", "position": 0, "text": "a",
                 "placement": "steering", "actions": ["remove"], "blocks": []
@@ -3953,7 +3965,8 @@ async fn queue_response_covers_every_placement_and_action() {
                 "native_id": "c", "position": 2, "text": "c",
                 "placement": "unspecified", "actions": [], "blocks": []
             }
-        ])),
+            ]
+        })),
     };
     let response = router.queue_response(&receipt, None).unwrap();
     let response_payload::Payload::PendingQueue(queue) = response.payload.unwrap() else {

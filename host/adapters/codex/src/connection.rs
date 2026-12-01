@@ -981,7 +981,10 @@ impl crate::AgentConnection for CodexConnection {
         })
     }
 
-    async fn queue(&self, _session: &NativeSessionId) -> Result<Vec<QueueEntry>, AdapterError> {
+    async fn queue(
+        &self,
+        _session: &NativeSessionId,
+    ) -> Result<whalerein_hub::QueueSnapshot, AdapterError> {
         Err(AdapterError::Unsupported)
     }
 

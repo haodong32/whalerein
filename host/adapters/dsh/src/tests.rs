@@ -375,8 +375,13 @@ async fn sends_queue_steers_interrupts_waits_models_forks_and_creates() {
     }
 
     let queue = connection.queue(&session).await.unwrap();
-    assert_eq!(queue.len(), 1);
-    assert_eq!(queue[0].text, "queued text");
+    assert_eq!(queue.entries.len(), 1);
+    assert_eq!(queue.entries[0].text, "");
+    assert!(matches!(
+        &queue.entries[0].blocks[0],
+        whalerein_hub::HistoryBlock::Notice(notice)
+            if notice.summary.as_deref() == Some("Content is unavailable in this projection")
+    ));
     for command in [
         NativeCommand::QueueEdit {
             session: session.clone(),
