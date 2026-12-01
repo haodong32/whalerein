@@ -248,9 +248,9 @@ configuration error, not a transient failure.
 
 ## Retention and Host TTL (B1)
 
-Automated only after the Host exposes `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS`.
-Until then the harness reports `BLOCKED` with that exact dependency and the
-operator drill is:
+Automated by `--scenario retention` when the built Host exposes
+`WHALEREIN_ATTACHMENT_OBJECT_TTL_MS`; a re-used older binary reports `BLOCKED`
+with that exact dependency. The operator drill is:
 
 1. Set Access `storage.retention: 12s`, `cleanup_interval: 1s`.
 2. Restart Access and the Host with `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS=6000`.

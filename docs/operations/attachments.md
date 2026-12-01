@@ -56,20 +56,25 @@ storage:
 ```
 
 `storage.retention` must be at least the Host attachment object TTL. The Host
-default TTL is short enough that Access retention should keep a margin; the
-planned override contract is `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS` (milliseconds,
-positive, at most the remaining Access retention). Until that override lands,
-do not shorten Access retention below the Host TTL or reservations will be
-rejected with `expiry exceeds the node retention`.
+default is 12h and `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS` (milliseconds, positive)
+overrides it; keep Access retention above the effective Host TTL or reservations
+are rejected with `expiry exceeds the node retention`. The acceptance harness
+reads the env from the exact Host binary before it attempts the retention
+scenario.
 
 `upload_timeout` bounds how long a reservation may stay without finishing
 before restart reconciliation can fence it. Set it well below `retention`.
+Access enforces a one-minute clock-skew margin: `retention` must exceed
+`upload_timeout`, `read_timeout` (60s by default) and, in s3 mode, `presign_ttl`
+by that margin. A short `retention` therefore fails `-check-config` before the
+listener opens; pick the smallest value that satisfies all three. Example for a
+fast lifecycle drill: `retention: 5m`, `upload_timeout: 5s`, `presign_ttl: 1m`.
 
 ## Host settings
 
 | Variable | Purpose |
 | --- | --- |
-| `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS` | Object/cache lifetime override in milliseconds (contract; see gap ledger D4). |
+| `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS` | Object/cache lifetime override in milliseconds; must stay below Access `storage.retention`. |
 | `WHALEREIN_HUB_METRICS_ADDR` | Enables a localhost-only Prometheus `/metrics` endpoint, for example `127.0.0.1:9464`. |
 | `WHALEREIN_HUB_STATE_DIR` | Durable Host state; the attachment cache lives in `host/hub.sqlite`. |
 | `WHALEREIN_HUB_ACCESS` | Access public base URL used for reserve/verify/delete. |
@@ -175,7 +180,7 @@ until the Host metrics endpoint exists; that is a missing signal, not a pass.
 | --- | --- | --- |
 | Downloads fail after a cache hit; verify logs `missing` | Provider object deleted/expired, lifecycle policy shorter than Access retention, or a wrong prefix | Check bucket lifecycle and prefix. The Host should re-upload automatically; if it does not, collect Host verify metrics/logs. |
 | Verify returns `403` | Wrong credentials, bucket policy, or a device requesting another device's object | Check the policy actions above. Device objects are device-scoped; a foreign device must get `403`, not a successful plan. |
-| Reserve returns `400 expiry exceeds the node retention` | Host TTL/expiry larger than `storage.retention` | Raise `storage.retention` or set the Host TTL override (contract: `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS`). |
+| Reserve returns `400 expiry exceeds the node retention` | Host TTL/expiry larger than `storage.retention` | Raise `storage.retention` or lower `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS`. |
 | Reserve returns `400` size/quota | `max_object_bytes`, `max_host_bytes`, `max_node_bytes`, `max_objects` | Compare ciphertext bytes (plaintext + 20-byte final frame) with the configured limit. |
 | `PathStyleDomainForbidden` | `force_path_style: true` against COS | Set it to `false` and use the regional COS endpoint. |
 | `403` on a signed part URL | Part URL expired (`presign_ttl`) or clock skew | Re-open the attachment; check NTP. A retry should get a fresh plan without a new reservation. |
@@ -183,7 +188,7 @@ until the Host metrics endpoint exists; that is a missing signal, not a pass.
 | Downloads fail with `attachment spool failed` / ENOSPC | Host `TMPDIR` is full | Free space or move `TMPDIR`; retry. Partial spool files are removed by RAII. |
 | `503` around verify | Access/provider transient failure (fail-closed) | Check provider reachability and Access logs; retry. A sustained outage should page on verify failures, not be worked around by disabling verification. |
 | Download plan expired immediately | `presign_ttl` shorter than the transfer budget | Raise `presign_ttl`; the Host refreshes the plan on the next `GET`, but an already issued URL cannot be extended. |
-| Device B gets `403` for a device A attachment | Cross-device object reuse; cache key is not device-scoped | Expected until the device-scoped cache key lands (gap-ledger D1/N1). Do not enable cross-device sharing as a workaround. |
+| Device B gets `403` for a device A attachment | An older Host reused device A's object; the current Host keys the cache by device and B materializes its own object | Confirm the deployed Host has the device-scoped cache key. A **third** device receiving `403` is the intended boundary, not a fault. Never enable cross-device object reuse as a workaround. |
 
 ## Multi-node note
 
