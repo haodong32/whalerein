@@ -4629,6 +4629,97 @@ async fn serve_recording_attachment_access() -> (
     )
 }
 
+/// The request line of one raw recorded HTTP request.
+fn recorded_request_line(request: &[u8]) -> &str {
+    let end = find_bytes(request, b"\r\n").unwrap_or(request.len());
+    std::str::from_utf8(&request[..end]).unwrap_or_default()
+}
+
+fn recorded_request_path(request: &[u8]) -> &str {
+    recorded_request_line(request)
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_default()
+}
+
+fn cache_hit_verify_requests(requests: &[Vec<u8>]) -> usize {
+    requests
+        .iter()
+        .filter(|request| recorded_request_path(request).ends_with("/verify"))
+        .count()
+}
+
+fn reserve_requests(requests: &[Vec<u8>]) -> usize {
+    requests
+        .iter()
+        .filter(|request| recorded_request_line(request) == "POST /v1/relay/objects HTTP/1.1")
+        .count()
+}
+
+/// Serve attachment Access requests until aborted, answering every verify POST
+/// with `verify_status` and every reserve POST with a fixed ready object.
+async fn serve_verifying_attachment_access(
+    verify_status: u16,
+) -> (
+    crate::transport::access::AccessClient,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let reserves = Arc::new(AtomicUsize::new(0));
+    let verifies = Arc::new(AtomicUsize::new(0));
+    let reserve_counter = reserves.clone();
+    let verify_counter = verifies.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Some(request) = read_http_request(&mut stream).await else {
+                return;
+            };
+            let method = recorded_request_line(&request)
+                .split_whitespace()
+                .next()
+                .unwrap_or_default();
+            let path = recorded_request_path(&request);
+            let response = if path.ends_with("/verify") {
+                verify_counter.fetch_add(1, Ordering::SeqCst);
+                let reason = match verify_status {
+                    204 => "No Content",
+                    404 => "Not Found",
+                    _ => "Internal Server Error",
+                };
+                format!(
+                    "HTTP/1.1 {verify_status} {reason}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                )
+            } else if method == "PUT" {
+                "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string()
+            } else if path.ends_with("/finish") {
+                let body = r#"{"objectId":"0123456789abcdef0123456789abcdef","state":"ready"}"#;
+                format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+            } else {
+                reserve_counter.fetch_add(1, Ordering::SeqCst);
+                let body = r#"{"objectId":"0123456789abcdef0123456789abcdef","ownerNodeId":"access","uploadPath":"/v1/relay/objects/0123456789abcdef0123456789abcdef","maxBytes":5,"expiresAtUnixMs":"99"}"#;
+                format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+            };
+            if stream.write_all(response.as_bytes()).await.is_err() {
+                return;
+            }
+            let _ = stream.shutdown().await;
+        }
+    });
+    (
+        crate::transport::access::AccessClient::new(format!("http://{address}")),
+        reserves,
+        verifies,
+        server,
+    )
+}
+
 /// Decrypt one captured attachment object exactly as Core's `FrameReader` does:
 /// STREAM frames keyed by the cached key and nonce, bound to the v4 AAD.
 fn decrypt_like_core(metadata: &whalerein_proto::AttachmentMetadata, ciphertext: &[u8]) -> Vec<u8> {
@@ -4746,12 +4837,20 @@ async fn cached_attachment_object_survives_a_full_restart_and_still_decrypts() {
     );
     assert_eq!(second.object.as_ref().unwrap().key, first_key);
 
-    // Exactly the first materialization reached Access: reserve, PUT and finish.
+    // Exactly the first materialization reached Access: reserve, PUT and
+    // finish. The cache hit adds one separate verify POST and no new reserve,
+    // PUT or finish.
     let captured = requests.lock().unwrap();
     assert_eq!(
         captured.len(),
-        3,
+        4,
         "a restart must not reserve or upload the object again"
+    );
+    assert_eq!(reserve_requests(&captured), 1, "one reserve");
+    assert_eq!(
+        cache_hit_verify_requests(&captured),
+        1,
+        "the cache hit verifies the payload"
     );
     assert!(
         captured[1].starts_with(b"PUT "),
@@ -4891,7 +4990,17 @@ async fn a_second_device_reuses_the_first_devices_cached_object() {
     assert_eq!(fixture.adapter.attachment_close_count("reg-a"), 1);
 
     let captured = requests.lock().unwrap();
-    assert_eq!(captured.len(), 3, "B reuses the object without an upload");
+    assert_eq!(
+        captured.len(),
+        4,
+        "B verifies and reuses the object without an upload"
+    );
+    assert_eq!(reserve_requests(&captured), 1, "one reserve");
+    assert_eq!(
+        cache_hit_verify_requests(&captured),
+        1,
+        "B's cache hit verifies the payload"
+    );
     assert_eq!(
         decrypt_like_core(&metadata, request_body_bytes(&captured[1])),
         b"hello"
@@ -4926,6 +5035,121 @@ async fn invalidated_attachment_cache_is_reuploaded_on_the_next_open() {
             .unwrap(),
         6
     );
+}
+
+#[tokio::test]
+async fn a_verified_cache_hit_reuses_the_object_without_a_new_upload() {
+    let fixture = attachment_fixture().await;
+    let (access, reserves, verifies, server) = serve_verifying_attachment_access(204).await;
+    fixture.router.set_access(access);
+    let first = fixture.open().await.unwrap();
+    let first_key = first.object.as_ref().unwrap().key.clone();
+
+    let fresh = fixture.reseal(Some(5));
+    let second = open_attachment_metadata(
+        &fixture.router,
+        &fixture.device_id,
+        &fixture.session_id,
+        &fresh,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        second.attachment_ref, fresh,
+        "the fresh reference is restamped"
+    );
+    assert_eq!(second.object.as_ref().unwrap().key, first_key);
+    assert_eq!(
+        reserves.load(Ordering::SeqCst),
+        1,
+        "a verified cache hit must not reserve again"
+    );
+    assert_eq!(
+        verifies.load(Ordering::SeqCst),
+        1,
+        "the cache hit verifies exactly once"
+    );
+    assert_eq!(
+        fixture.adapter.attachment_open_count("reg-a"),
+        1,
+        "byte metadata names the object before any native open"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_missing_provider_object_is_evicted_and_reuploaded() {
+    let fixture = attachment_fixture().await;
+    let (access, reserves, verifies, server) = serve_verifying_attachment_access(404).await;
+    fixture.router.set_access(access);
+    let first = fixture.open().await.unwrap();
+    let first_key = first.object.as_ref().unwrap().key.clone();
+
+    let fresh = fixture.reseal(Some(5));
+    let second = open_attachment_metadata(
+        &fixture.router,
+        &fixture.device_id,
+        &fixture.session_id,
+        &fresh,
+    )
+    .await
+    .unwrap();
+    assert_ne!(
+        second.object.as_ref().unwrap().key,
+        first_key,
+        "a provider 404 must re-materialize the object"
+    );
+    assert_eq!(
+        reserves.load(Ordering::SeqCst),
+        2,
+        "the dead cache row is replaced by one new upload"
+    );
+    assert_eq!(
+        verifies.load(Ordering::SeqCst),
+        1,
+        "only the cache hit verifies; the replacement upload does not"
+    );
+    assert_eq!(fixture.adapter.attachment_open_count("reg-a"), 2);
+
+    let connection = rusqlite::Connection::open(fixture.database()).unwrap();
+    let rows: i64 = connection
+        .query_row("SELECT COUNT(*) FROM attachment_objects", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 1, "the dead row is deleted before replacement");
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_transient_verify_failure_returns_the_cached_object() {
+    let fixture = attachment_fixture().await;
+    let (access, reserves, verifies, server) = serve_verifying_attachment_access(500).await;
+    fixture.router.set_access(access);
+    let first = fixture.open().await.unwrap();
+    let first_key = first.object.as_ref().unwrap().key.clone();
+
+    let fresh = fixture.reseal(Some(5));
+    let second = open_attachment_metadata(
+        &fixture.router,
+        &fixture.device_id,
+        &fixture.session_id,
+        &fresh,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        second.object.as_ref().unwrap().key,
+        first_key,
+        "a transient verify failure fails open to the cached object"
+    );
+    assert_eq!(
+        reserves.load(Ordering::SeqCst),
+        1,
+        "a failed verify must not force a re-upload"
+    );
+    assert_eq!(verifies.load(Ordering::SeqCst), 1);
+    server.abort();
 }
 
 #[tokio::test]

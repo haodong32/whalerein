@@ -2189,12 +2189,10 @@ impl HostRouter {
                 &native_ref,
                 native_ref.bytes.unwrap_or_default(),
             );
-            if let Some(metadata) = self.cached_attachment_for(
-                &scope.authority,
-                &cache_key,
-                &session,
-                &open.attachment_ref,
-            ) {
+            if let Some(metadata) = self
+                .cached_attachment_for(&scope.authority, &cache_key, &session, &open.attachment_ref)
+                .await
+            {
                 return Ok(attachment_open_response(metadata));
             }
         }
@@ -2273,8 +2271,9 @@ impl HostRouter {
                 native_ref,
                 native_ref.bytes.unwrap_or_default(),
             );
-            if let Some(metadata) =
-                self.cached_attachment_for(authority, &cache_key, session, attachment_ref)
+            if let Some(metadata) = self
+                .cached_attachment_for(authority, &cache_key, session, attachment_ref)
+                .await
             {
                 return Ok(metadata);
             }
@@ -2296,8 +2295,9 @@ impl HostRouter {
         // A handle without native byte metadata only reveals the cache identity
         // after the open. Close it immediately on a hit so no native handle
         // outlives the request.
-        if let Some(metadata) =
-            self.cached_attachment_for(authority, &cache_key, session, attachment_ref)
+        if let Some(metadata) = self
+            .cached_attachment_for(authority, &cache_key, session, attachment_ref)
+            .await
         {
             self.close_opened_attachment(device, &opened.handle).await?;
             return Ok(metadata);
@@ -2411,23 +2411,53 @@ impl HostRouter {
             .map_err(|_| (ErrorCode::Internal, "attachment close failed".into()))
     }
 
-    /// Load one durable cache entry and restamp it for the current open.
-    fn cached_attachment_for(
+    /// Load one durable cache entry, prove the Access object still exists and
+    /// restamp it for the current open.
+    ///
+    /// A definitive `404` means the cached reference is dead: drop the row so
+    /// the caller continues to re-spool and upload. A transient verify failure
+    /// must not turn into a download outage, so the cached metadata is still
+    /// returned and the failure stays a diagnostic.
+    async fn cached_attachment_for(
         &self,
         authority: &str,
         cache_key: &str,
         session: &whalerein_proto::SessionKey,
         attachment_ref: &str,
     ) -> Option<whalerein_proto::AttachmentMetadata> {
-        self.cached_attachment(authority, cache_key)
-            .map(|mut metadata| {
-                // Core rejects metadata whose session or reference differs from
-                // the request, and a fresh history read always carries a fresh
-                // sealed reference.
-                metadata.session = Some(session.clone());
-                metadata.attachment_ref = attachment_ref.to_string();
-                metadata
-            })
+        let mut metadata = self.cached_attachment(authority, cache_key)?;
+        let object_id = metadata
+            .object
+            .as_ref()
+            .and_then(|object| object.object.as_ref())
+            .map(|reference| reference.object_id.clone());
+        if let (Some(object_id), Some(access)) = (object_id, self.access()) {
+            match access
+                .verify_attachment_object(&object_id, &self.identity)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.invalidate_attachment_cache_at(authority, cache_key);
+                    return None;
+                }
+                Err(error) => {
+                    // Keep the cached object: Access may be briefly unavailable
+                    // or the request may have been rejected for an unrelated
+                    // reason. Never print the object id or provider URL.
+                    eprintln!(
+                        "attachment object verify failed: {}",
+                        Self::access_error_label(&error)
+                    );
+                }
+            }
+        }
+        // Core rejects metadata whose session or reference differs from the
+        // request, and a fresh history read always carries a fresh sealed
+        // reference.
+        metadata.session = Some(session.clone());
+        metadata.attachment_ref = attachment_ref.to_string();
+        Some(metadata)
     }
 
     fn cached_attachment(
@@ -2475,6 +2505,17 @@ impl HostRouter {
         Some(metadata)
     }
 
+    /// A stable, identifier-free label for one failed verify attempt. The raw
+    /// transport error can contain the provider URL, so only its class is logged.
+    fn access_error_label(error: &crate::transport::access::AccessError) -> &'static str {
+        use crate::transport::access::AccessError;
+        match error {
+            AccessError::Transport(_) => "transport",
+            AccessError::Rejected { .. } => "rejected",
+            AccessError::InvalidBody => "invalid body",
+        }
+    }
+
     /// Drop one durable attachment object cache entry.
     ///
     /// This is the single invalidation path for a cache entry that may no
@@ -2483,19 +2524,10 @@ impl HostRouter {
     /// second device may still be reading it or a retry may still be in
     /// flight.
     ///
-    /// The Host currently has no way to observe that an Access object has
-    /// disappeared. It only uploads attachment objects; the Device/Core fetches
-    /// them. The one host-side fetch, [`super::access::AccessClient::fetch_relay_object`],
-    /// downloads referenced request bodies and never attachment objects, so it
-    /// has no cache key and no attachment failure to report. Access does serve
-    /// host-signed `GET /v1/relay/objects/{id}` (and its router maps `HEAD` onto
-    /// that GET), but with the `s3` backend the Fetch response is a presigned
-    /// download plan and the provider object is never touched, so a `HEAD`
-    /// there cannot prove existence. A host-side probe would therefore need
-    /// either a new Access verify route that checks the provider, or a
-    /// Device-to-Host "attachment fetch failed" signal; neither exists today.
-    /// When one does, call this with the cache key of the failed object and the
-    /// next open re-materializes it.
+    /// [`cached_attachment_for`](Self::cached_attachment_for) calls this after
+    /// the provider-backed verify route answers `404`. That route proves the
+    /// object is gone without presigning a download, so the next open
+    /// re-materializes it.
     ///
     /// Returns `false` only when the Host has no active authority or the store
     /// rejected the delete.

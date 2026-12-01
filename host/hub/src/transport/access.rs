@@ -725,6 +725,42 @@ impl AccessClient {
         })
     }
 
+    /// Verify that one referenced ciphertext object still exists at Access.
+    ///
+    /// The route is provider-backed: Access answers `204` only when the stored
+    /// object is present with the reserved length, and `404` when it is gone.
+    /// No download plan or provider URL is ever returned.
+    pub async fn verify_attachment_object(
+        &self,
+        object_id: &str,
+        identity: &HostIdentity,
+    ) -> Result<bool, AccessError> {
+        let signed_at = crate::util::now_unix_ms();
+        let message = format!("whalerein/v1/relay|object|6|{object_id}|{signed_at}");
+        let signature = URL_SAFE_NO_PAD.encode(identity.sign_authorization(message.as_bytes()));
+        let response = self
+            .http
+            .post(format!(
+                "{}/v1/relay/objects/{object_id}/verify",
+                self.base_url
+            ))
+            .header("WhaleRein-Relay-Epoch", "6")
+            .header("WhaleRein-Host-Signed-At-Unix-Ms", signed_at.to_string())
+            .header("WhaleRein-Host-Signature", signature)
+            .send()
+            .await
+            .map_err(|error| AccessError::Transport(error.to_string()))?;
+        if response.status().is_success() {
+            return Ok(true);
+        }
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        Err(AccessError::Rejected {
+            status: response.status().as_u16(),
+        })
+    }
+
     /// Fetch one reserved ciphertext object as the Host authority.
     pub async fn fetch_relay_object(
         &self,

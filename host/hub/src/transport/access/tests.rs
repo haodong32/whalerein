@@ -188,6 +188,70 @@ async fn a_rejected_relay_fetch_is_typed() {
 }
 
 #[tokio::test]
+async fn verify_attachment_object_uses_the_host_object_signature() {
+    let identity = HostIdentity::generate();
+    let (url, captured) = serve_once(204, "").await;
+    let exists = AccessClient::new(url)
+        .verify_attachment_object("0123456789abcdef0123456789abcdef", &identity)
+        .await
+        .unwrap();
+    assert!(exists);
+    let request = captured.await.unwrap();
+    assert!(request.starts_with("POST /v1/relay/objects/0123456789abcdef0123456789abcdef/verify "));
+    let header = |name: &str| {
+        request.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_string())
+        })
+    };
+    assert_eq!(header("WhaleRein-Relay-Epoch").as_deref(), Some("6"));
+    let signed_at = header("WhaleRein-Host-Signed-At-Unix-Ms")
+        .unwrap()
+        .parse::<i64>()
+        .unwrap();
+    let signature = header("WhaleRein-Host-Signature").unwrap();
+    let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(signature)
+        .unwrap();
+    let message =
+        format!("whalerein/v1/relay|object|6|0123456789abcdef0123456789abcdef|{signed_at}");
+    use ed25519_dalek::Verifier as _;
+    ed25519_dalek::VerifyingKey::from_bytes(&identity.authorization_public_key())
+        .unwrap()
+        .verify(
+            message.as_bytes(),
+            &ed25519_dalek::Signature::from_slice(&signature).unwrap(),
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn verify_attachment_object_distinguishes_missing_and_rejected() {
+    let (url, captured) = serve_once(404, "{}").await;
+    let exists = AccessClient::new(url)
+        .verify_attachment_object(
+            "0123456789abcdef0123456789abcdef",
+            &HostIdentity::generate(),
+        )
+        .await
+        .unwrap();
+    assert!(!exists);
+    let _ = captured.await;
+
+    let (url, captured) = serve_once(503, "{}").await;
+    let error = AccessClient::new(url)
+        .verify_attachment_object(
+            "0123456789abcdef0123456789abcdef",
+            &HostIdentity::generate(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AccessError::Rejected { status: 503 }));
+    let _ = captured.await;
+}
+
+#[tokio::test]
 async fn result_objects_are_reserved_uploaded_and_finished() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
