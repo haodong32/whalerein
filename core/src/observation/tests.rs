@@ -2272,3 +2272,14 @@ async fn paged_observation_active_projection_rotation_replaces_and_fences_old_pa
     assert_eq!(snapshot_ids(&replacement), ["row-3"]);
     observation.close().await;
 }
+
+#[test]
+fn transient_host_errors_do_not_end_an_observation() {
+    assert!(transient_observation_error(&CoreError::Unavailable(
+        "operation outcome is uncertain".into()
+    )));
+    assert!(transient_observation_error(&CoreError::Timeout));
+    assert!(!transient_observation_error(&CoreError::NotFound(
+        "gone".into()
+    )));
+}

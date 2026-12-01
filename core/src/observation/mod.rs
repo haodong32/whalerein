@@ -1086,6 +1086,10 @@ struct ApprovalCache {
     stale: bool,
 }
 
+fn transient_observation_error(error: &CoreError) -> bool {
+    matches!(error.code(), "unavailable" | "timeout")
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn conversation_loop(
     core: &Core,
@@ -1445,15 +1449,24 @@ async fn conversation_loop(
                             generation,
                             failed: false,
                         };
-                        core.sync_conversation(
-                            key,
-                            conversation,
-                            true,
-                            false,
-                            &projection,
-                            &mut sink,
-                        )
-                        .await?;
+                        let synchronize = core
+                            .sync_conversation(
+                                key,
+                                conversation,
+                                true,
+                                false,
+                                &projection,
+                                &mut sink,
+                            )
+                            .await;
+                        match synchronize {
+                            Ok(_) => {}
+                            // A transient Host uncertainty must not tear down a
+                            // live observation; the next lease tick retries the
+                            // same bounded history repair.
+                            Err(error) if transient_observation_error(&error) => {}
+                            Err(error) => return Err(error),
+                        }
                         if sink.failed {
                             pump.finish().await;
                             return Ok(End::Done);
