@@ -165,14 +165,16 @@ fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                 });
             }
             let id = data.get("id")?.as_str()?.to_string();
-            let text = content_text(data.get("content")?);
-            if text.trim().is_empty() {
+            let content = data.get("content")?;
+            let text = content_text(content);
+            let blocks = content_blocks(content);
+            if text.trim().is_empty() && blocks.is_empty() {
                 return None;
             }
             Some(HistoryMessage {
                 message_id: id,
                 role: "user".into(),
-                blocks: vec![whalerein_hub::HistoryBlock::Text { text: text.clone() }],
+                blocks,
                 text,
             })
         }
@@ -1263,5 +1265,28 @@ mod projection_tests {
             whalerein_hub::HistoryBlock::Notice(notice)
                 if notice.state == whalerein_hub::NoticeState::Cancelled
         )));
+    }
+
+    #[test]
+    fn user_images_are_history_attachments_not_body_text() {
+        let message = message_from_event(&event(
+            "user/message",
+            serde_json::json!({
+                "id": "u1", "source": {"kind": "user"},
+                "content": [
+                    {"type": "text", "text": "look"},
+                    {"type": "image", "attachment": {
+                        "attachmentId": "sha256:x", "mediaType": "image/png",
+                        "bytes": 3, "width": 1, "height": 1, "name": "a.png"
+                    }}
+                ]
+            }),
+        ))
+        .expect("user message");
+        assert!(matches!(
+            &message.blocks[1],
+            whalerein_hub::HistoryBlock::Attachment(attachment)
+                if attachment.name == "a.png"
+        ));
     }
 }
