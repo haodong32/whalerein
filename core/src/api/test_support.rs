@@ -11,6 +11,9 @@ use crate::security::{
     channel_prologue, pairing_prologue, NoiseSession, SecureChannel, StaticIdentity,
 };
 use crate::util::{sha256, sha256_hex};
+use chacha20poly1305::aead::{Aead as _, Payload as AeadPayload};
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit as _, Nonce};
+use sha2::{Digest as _, Sha256};
 use prost::Message;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -560,8 +563,31 @@ impl FakeHost {
         {
             return Err(ErrorCode::PayloadTooLarge);
         }
+        let mut key = [7u8; 32];
+        let mut nonce = [9u8; 12];
+        key[0] = (self.attachment_counter & 0xff) as u8;
+        nonce[0] = (self.attachment_counter & 0xff) as u8;
+        let aad = format!(
+            "whalerein/attachment/v2|{}|{}",
+            open.attachment_ref,
+            attachment.bytes.len()
+        );
+        let cipher = ChaCha20Poly1305::new((&key).into());
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                AeadPayload {
+                    msg: &attachment.bytes,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .unwrap();
+        let ciphertext_sha = Sha256::digest(&ciphertext).to_vec();
+        let object_id = hex::encode(&ciphertext_sha[..16]);
+        self.relay_objects
+            .insert(object_id.clone(), (ciphertext.clone(), 0));
         self.attachment_counter += 1;
-        let transfer_id = format!("transfer-{:08x}", self.attachment_counter);
+        let transfer_id = String::new();
         self.attachment_transfers.insert(
             transfer_id.clone(),
             FakeAttachmentTransfer {
@@ -586,7 +612,20 @@ impl FakeHost {
                             policy: Some(attachment.policy),
                             transfer_id,
                             expires_at_unix_ms: crate::util::now_unix_ms() + 120_000,
-                            object: None,
+                            object: Some(whalerein_proto::AttachmentObject {
+                                object: Some(whalerein_proto::PayloadReference {
+                                    object_id,
+                                    owner_node_id: "access".into(),
+                                    ciphertext_bytes: ciphertext.len() as u64,
+                                    sha256: ciphertext_sha,
+                                    expires_at_unix_ms: crate::util::now_unix_ms() + 120_000,
+                                    purpose: whalerein_proto::PayloadPurpose::AttachmentPart as i32,
+                                }),
+                                key: key.to_vec(),
+                                nonce: nonce.to_vec(),
+                                plaintext_sha256: Sha256::digest(&attachment.bytes).to_vec(),
+                                plaintext_bytes: attachment.bytes.len() as u64,
+                            }),
                         }),
                     },
                 ),
