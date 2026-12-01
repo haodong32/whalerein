@@ -67,7 +67,6 @@ pub fn decrypt_frames(
     }
 }
 
-
 /// Incremental STREAM encryptor. Full frames are emitted as soon as the
 /// 1 MiB plaintext buffer fills; the caller can write each returned chunk to a
 /// spool file without ever holding the whole plaintext.
@@ -144,7 +143,10 @@ mod tests {
         for len in [0usize, 1, FRAME_BYTES, FRAME_BYTES + 1, FRAME_BYTES * 2] {
             let plaintext = vec![7u8; len];
             let frames = encrypt_frames(&key, &nonce, b"aad", &plaintext);
-            assert_eq!(decrypt_frames(&key, &nonce, b"aad", &frames).unwrap(), plaintext);
+            assert_eq!(
+                decrypt_frames(&key, &nonce, b"aad", &frames).unwrap(),
+                plaintext
+            );
         }
     }
 
@@ -161,7 +163,22 @@ mod tests {
         }
         frames.extend_from_slice(&encryptor.finish());
         assert_eq!(frames, expected);
-        assert_eq!(decrypt_frames(&key, &nonce, b"aad", &frames).unwrap(), plaintext);
+        assert_eq!(
+            decrypt_frames(&key, &nonce, b"aad", &frames).unwrap(),
+            plaintext
+        );
+    }
+
+    #[test]
+    fn stream_rejects_truncated_and_zero_frames() {
+        let key = [3u8; 32];
+        let nonce = [4u8; 7];
+        assert!(decrypt_frames(&key, &nonce, b"aad", b"").is_err());
+        assert!(decrypt_frames(&key, &nonce, b"aad", b"\x00\x00").is_err());
+        assert!(decrypt_frames(&key, &nonce, b"aad", b"\x00\x00\x00\x00").is_err());
+        let mut frames = encrypt_frames(&key, &nonce, b"aad", b"hello");
+        frames.truncate(frames.len() - 1);
+        assert!(decrypt_frames(&key, &nonce, b"aad", &frames).is_err());
     }
 
     #[test]
