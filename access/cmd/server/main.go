@@ -312,7 +312,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			return fmt.Errorf("object transport binding: %w", err)
 		}
 		s3Backend, err := relay.NewS3Backend(ctx, s3Config, db, payloadLimits(cfg),
-			cfg.Storage.NodeID, ownerNodeID(cfg), logger)
+			cfg.Storage.NodeID, ownerNodeID(cfg), metrics, logger)
 		if err != nil {
 			return fmt.Errorf("s3 payload storage: %w", err)
 		}
@@ -460,6 +460,9 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			Retention:        cfg.Storage.Retention.D(),
 			UploadTimeout:    cfg.Storage.UploadTimeout.D(),
 			ReadTimeout:      cfg.Storage.ReadTimeout.D(),
+
+			VerifyRatePerSecond: cfg.Storage.VerifyRatePerSecond,
+			VerifyBurst:         cfg.Storage.VerifyBurst,
 		},
 	})
 	if err != nil {

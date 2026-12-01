@@ -151,6 +151,12 @@ storage:
   cleanup_batch: 100
   upload_timeout: 2m
   read_timeout: 60s
+  # Authenticated Host verify budget. Zero selects the 20/s, burst 40 defaults;
+  # a negative rate disables the bound. Only a caller that proved its Host key
+  # consumes a token, so an unauthenticated probe cannot use 429 to learn
+  # whether an object exists.
+  verify_rate_per_second: 20
+  verify_burst: 40
   # s3 only; ignored when backend is access-http. SQLite still owns object
   # lifecycle, quota, completion and abort. Credentials are env placeholders:
   # never write key material in this file. Session tokens are optional and only

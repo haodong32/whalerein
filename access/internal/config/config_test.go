@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/base64"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -174,6 +175,11 @@ func TestValidateRejectsInvalidConfigurationValues(t *testing.T) {
 		{"rejects nonpositive revocation acknowledgement timeout", func(c *Config) { c.Revocation.AckTimeout = 0 }, "ack_timeout"},
 		{"rejects nonpositive presence cache TTL", func(c *Config) { c.Presence.CacheTTL = 0 }, "presence.cache_ttl"},
 		{"rejects nonpositive cleanup interval", func(c *Config) { c.Cleanup.Interval = 0 }, "cleanup durations"},
+		{"rejects negative verify burst", func(c *Config) { c.Storage.Backend = StorageBackendAccessHTTP; c.Storage.VerifyBurst = -1 }, "verify_burst"},
+		{"rejects nonfinite verify rate", func(c *Config) {
+			c.Storage.Backend = StorageBackendAccessHTTP
+			c.Storage.VerifyRatePerSecond = math.Inf(1)
+		}, "verify_rate_per_second"},
 		{"rejects unsupported protocol version", func(c *Config) { c.Protocol.Version = 0 }, "protocol.version"},
 		{"rejects nonpositive broker keepalive", func(c *Config) { c.Broker.KeepAlive = 0 }, "broker durations"},
 		{"rejects unsupported log level", func(c *Config) { c.Log.Level = "trace" }, "log.level"},

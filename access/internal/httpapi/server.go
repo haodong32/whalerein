@@ -266,6 +266,7 @@ func (s *Server) observe(next http.Handler) http.Handler {
 			duration := time.Since(started)
 			status := recorder.Status()
 			s.deps.Metrics.ObserveHTTP(duration, meta.errorCode)
+			s.deps.Metrics.ObserveHTTPRoute(meta.route, status, duration)
 			attrs := []any{
 				"method", r.Method,
 				"route", meta.route,

@@ -1,0 +1,90 @@
+package relay
+
+import (
+	"math"
+	"sync"
+	"time"
+)
+
+const (
+	// defaultVerifyRatePerSecond and defaultVerifyBurst bound verify without
+	// turning a high-frequency Host into a provider amplifier. A Host that
+	// legitimately verifies more often must configure a higher bound.
+	defaultVerifyRatePerSecond = 20.0
+	defaultVerifyBurst         = 40
+	// maxVerifyLimiterHosts bounds the in-memory limiter. Oldest entries are
+	// evicted first, so a Host scanning random ids cannot grow the map without
+	// bound; eviction only resets that Host's tokens.
+	maxVerifyLimiterHosts = 4096
+)
+
+// verifyLimiter is a bounded per-Host token bucket. It is deliberately keyed by
+// an already authenticated Host id: an unauthenticated caller never allocates
+// state and still sees the uniform 401, so the limiter cannot become an object
+// existence oracle.
+type verifyLimiter struct {
+	mu      sync.Mutex
+	entries map[string]*verifyBucket
+	rate    float64
+	burst   float64
+	now     func() time.Time
+}
+
+type verifyBucket struct {
+	tokens  float64
+	updated time.Time
+}
+
+func newVerifyLimiter(rate float64, burst int) *verifyLimiter {
+	if rate <= 0 || burst <= 0 {
+		return nil
+	}
+	return &verifyLimiter{
+		entries: make(map[string]*verifyBucket),
+		rate:    rate,
+		burst:   float64(burst),
+		now:     time.Now,
+	}
+}
+
+// allow consumes one token for host. A nil limiter always allows, which is how
+// a deployment disables the bound.
+func (l *verifyLimiter) allow(hostID string) bool {
+	if l == nil || hostID == "" {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	bucket, ok := l.entries[hostID]
+	if !ok {
+		if len(l.entries) >= maxVerifyLimiterHosts {
+			l.evictOldestLocked()
+		}
+		bucket = &verifyBucket{tokens: l.burst, updated: now}
+		l.entries[hostID] = bucket
+	}
+	elapsed := now.Sub(bucket.updated).Seconds()
+	if elapsed > 0 {
+		bucket.tokens = math.Min(l.burst, bucket.tokens+elapsed*l.rate)
+	}
+	bucket.updated = now
+	if bucket.tokens < 1 {
+		return false
+	}
+	bucket.tokens--
+	return true
+}
+
+func (l *verifyLimiter) evictOldestLocked() {
+	var oldestKey string
+	var oldest time.Time
+	for key, bucket := range l.entries {
+		if oldestKey == "" || bucket.updated.Before(oldest) {
+			oldestKey, oldest = key, bucket.updated
+		}
+	}
+	if oldestKey != "" {
+		delete(l.entries, oldestKey)
+	}
+}

@@ -39,8 +39,13 @@ type Metrics struct {
 	Registry    *prometheus.Registry
 	HostResults *prometheus.CounterVec
 
-	HTTPRequestDuration   prometheus.Histogram
-	HTTPRequestErrors     *prometheus.CounterVec
+	HTTPRequestDuration prometheus.Histogram
+	HTTPRequestErrors   *prometheus.CounterVec
+	// HTTPRouteDuration and HTTPRouteResponses add the bounded route pattern
+	// as a label, so latency and status can be attributed to one route without
+	// parsing logs. The legacy unlabelled metrics stay for compatibility.
+	HTTPRouteDuration     *prometheus.HistogramVec
+	HTTPRouteResponses    *prometheus.CounterVec
 	HostRequestDuration   prometheus.Histogram
 	HostRequestErrors     prometheus.Counter
 	MQTTRouteErrors       prometheus.Counter
@@ -111,6 +116,24 @@ type Metrics struct {
 	AttachmentReadyBytes    prometheus.Counter
 	AttachmentFetches       *prometheus.CounterVec
 	AttachmentVerifications *prometheus.CounterVec
+	// AttachmentPlans counts issued s3 direct-read plans separately from
+	// completed downloads, which AttachmentFetches now reports.
+	AttachmentPlans *prometheus.CounterVec
+	// RelayVerifyOutcomes counts every verify attempt by bounded result,
+	// including unauthorized, forbidden, missing, conflict and rate limited.
+	RelayVerifyOutcomes *prometheus.CounterVec
+
+	// S3-mode object storage gauges. The filesystem gauges above stay zero in
+	// s3 mode because no local payload volume exists; these are the documented
+	// S3 equivalents for ready/reserved/expired bytes, objects and backlog.
+	S3PayloadReadyBytes     prometheus.Gauge
+	S3PayloadReservedBytes  prometheus.Gauge
+	S3PayloadExpiredBytes   prometheus.Gauge
+	S3PayloadChargedBytes   prometheus.Gauge
+	S3PayloadObjects        *prometheus.GaugeVec
+	S3PayloadActiveUploads  prometheus.Gauge
+	S3PayloadPendingCleanup prometheus.Gauge
+	S3PayloadExpiredBacklog prometheus.Gauge
 
 	// Durable request-notice intent. Only aggregate counts and ages are
 	// exposed; no request, command or content metadata is attached.
@@ -143,6 +166,15 @@ func NewMetrics() *Metrics {
 			Name: "http_request_errors_total",
 			Help: "HTTP requests that failed, labelled by stable error code.",
 		}, []string{"code"}),
+		HTTPRouteDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "http_route_duration_ms",
+			Help:    "Public/internal HTTP request latency in milliseconds by route pattern.",
+			Buckets: latencyBuckets,
+		}, []string{"route"}),
+		HTTPRouteResponses: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "http_route_responses_total",
+			Help: "HTTP responses by bounded route pattern and status class.",
+		}, []string{"route", "status"}),
 		HostRequestDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:    "host_request_duration_ms",
 			Help:    "HostRequest acceptance latency in milliseconds.",
@@ -353,6 +385,46 @@ func NewMetrics() *Metrics {
 			Name: "whalerein_relay_attachment_verifications_total",
 			Help: "Attachment-part verification outcomes by bounded result.",
 		}, []string{"result"}),
+		AttachmentPlans: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "whalerein_relay_attachment_plans_total",
+			Help: "Direct-read download plans issued for attachment parts by bounded outcome.",
+		}, []string{"result"}),
+		RelayVerifyOutcomes: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "whalerein_relay_verify_outcomes_total",
+			Help: "Relay verify attempts by bounded result, including every failure class.",
+		}, []string{"result"}),
+		S3PayloadReadyBytes: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "s3_payload_ready_bytes",
+			Help: "Charged bytes of complete, readable objects in the S3 backend.",
+		}),
+		S3PayloadReservedBytes: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "s3_payload_reserved_bytes",
+			Help: "Charged bytes of partial S3 multipart uploads that are not readable.",
+		}),
+		S3PayloadExpiredBytes: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "s3_payload_expired_bytes",
+			Help: "Charged bytes of expired S3 objects still awaiting provider deletion.",
+		}),
+		S3PayloadChargedBytes: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "s3_payload_charged_bytes",
+			Help: "All charged bytes of the S3 backend, including tombstones.",
+		}),
+		S3PayloadObjects: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "s3_payload_objects",
+			Help: "S3 payload metadata rows by bounded lifecycle state.",
+		}, []string{"state"}),
+		S3PayloadActiveUploads: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "s3_payload_active_uploads",
+			Help: "S3 multipart reservations currently accepting parts.",
+		}),
+		S3PayloadPendingCleanup: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "s3_payload_pending_cleanup",
+			Help: "S3 objects fenced for cleanup but not yet confirmed deleted.",
+		}),
+		S3PayloadExpiredBacklog: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "s3_payload_expired_backlog_seconds",
+			Help: "Age in seconds of the oldest expired S3 object still occupying capacity.",
+		}),
 		NoticePending: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "request_notices_pending",
 			Help: "Durable request state notices waiting for publication.",
@@ -388,6 +460,8 @@ func NewMetrics() *Metrics {
 		m.HostResults,
 		m.HTTPRequestDuration,
 		m.HTTPRequestErrors,
+		m.HTTPRouteDuration,
+		m.HTTPRouteResponses,
 		m.HostRequestDuration,
 		m.HostRequestErrors,
 		m.MQTTRouteErrors,
@@ -440,6 +514,16 @@ func NewMetrics() *Metrics {
 		m.AttachmentReadyBytes,
 		m.AttachmentFetches,
 		m.AttachmentVerifications,
+		m.AttachmentPlans,
+		m.RelayVerifyOutcomes,
+		m.S3PayloadReadyBytes,
+		m.S3PayloadReservedBytes,
+		m.S3PayloadExpiredBytes,
+		m.S3PayloadChargedBytes,
+		m.S3PayloadObjects,
+		m.S3PayloadActiveUploads,
+		m.S3PayloadPendingCleanup,
+		m.S3PayloadExpiredBacklog,
 		m.NoticePending,
 		m.NoticeOldestAge,
 		m.NoticePublishRetries,
@@ -465,6 +549,34 @@ func (m *Metrics) ObserveHTTP(duration time.Duration, errorCode string) {
 	if errorCode != "" {
 		m.HTTPRequestErrors.WithLabelValues(errorCode).Inc()
 	}
+}
+
+// ObserveHTTPRoute records one HTTP request under its bounded route pattern.
+// An empty route (no match) is reported as "unmatched" so cardinality stays
+// fixed even when a caller probes unknown paths.
+func (m *Metrics) ObserveHTTPRoute(route string, status int, duration time.Duration) {
+	if m == nil || m.HTTPRouteDuration == nil {
+		return
+	}
+	if route == "" {
+		route = "unmatched"
+	}
+	m.HTTPRouteDuration.WithLabelValues(route).Observe(float64(duration.Milliseconds()))
+	if m.HTTPRouteResponses == nil {
+		return
+	}
+	class := "other"
+	switch {
+	case status >= 200 && status < 300:
+		class = "2xx"
+	case status >= 300 && status < 400:
+		class = "3xx"
+	case status >= 400 && status < 500:
+		class = "4xx"
+	case status >= 500 && status < 600:
+		class = "5xx"
+	}
+	m.HTTPRouteResponses.WithLabelValues(route, class).Inc()
 }
 
 // ObserveHostRequest records HostRequest acceptance latency and failure.
@@ -837,6 +949,61 @@ func (m *Metrics) AttachmentFetched(ok bool) {
 	m.AttachmentFetches.WithLabelValues(result).Inc()
 }
 
+// AttachmentPlanned records one direct-read plan outcome for an attachment
+// part. Plan issuance is not a completed download.
+func (m *Metrics) AttachmentPlanned(ok bool) {
+	if m == nil || m.AttachmentPlans == nil {
+		return
+	}
+	result := "error"
+	if ok {
+		result = "ok"
+	}
+	m.AttachmentPlans.WithLabelValues(result).Inc()
+}
+
+// RelayVerifyOutcome records every relay verify result by bounded class. It is
+// the error-outcome counterpart to the success-only verification counter.
+func (m *Metrics) RelayVerifyOutcome(result string) {
+	if m == nil || m.RelayVerifyOutcomes == nil {
+		return
+	}
+	switch result {
+	case "found", "unauthorized", "forbidden", "not_found", "conflict",
+		"mismatch", "rate_limited", "error":
+	default:
+		result = "error"
+	}
+	m.RelayVerifyOutcomes.WithLabelValues(result).Inc()
+}
+
+// S3PayloadStorage publishes one S3-mode operator snapshot. The filesystem
+// gauges stay untouched because s3 mode owns no local volume.
+func (m *Metrics) S3PayloadStorage(ready, reserved, expired, charged int64,
+	readyObjects, reservedObjects, activeUploads, pendingCleanup int, backlogSeconds float64) {
+	if m == nil || m.S3PayloadObjects == nil {
+		return
+	}
+	clamp := func(value int64) float64 {
+		if value < 0 {
+			return 0
+		}
+		return float64(value)
+	}
+	m.S3PayloadReadyBytes.Set(clamp(ready))
+	m.S3PayloadReservedBytes.Set(clamp(reserved))
+	m.S3PayloadExpiredBytes.Set(clamp(expired))
+	m.S3PayloadChargedBytes.Set(clamp(charged))
+	m.S3PayloadObjects.WithLabelValues("ready").Set(float64(readyObjects))
+	m.S3PayloadObjects.WithLabelValues("reserved").Set(float64(reservedObjects))
+	m.S3PayloadActiveUploads.Set(float64(activeUploads))
+	m.S3PayloadPendingCleanup.Set(float64(pendingCleanup))
+	if backlogSeconds < 0 {
+		backlogSeconds = 0
+	}
+	m.S3PayloadExpiredBacklog.Set(backlogSeconds)
+}
+
 // AttachmentVerified records one attachment-part verification result. A length
 // mismatch, provider error or authorization failure is an error; a row or
 // provider object that is no longer present is missing.
@@ -845,7 +1012,8 @@ func (m *Metrics) AttachmentVerified(result string) {
 		return
 	}
 	switch result {
-	case "found", "missing":
+	case "found", "missing", "unauthorized", "forbidden", "conflict",
+		"mismatch", "rate_limited", "unverifiable":
 	default:
 		result = "error"
 	}

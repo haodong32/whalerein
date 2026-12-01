@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/whalerein/whalerein/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/access/internal/payload"
 	"github.com/whalerein/whalerein/access/internal/s3payload"
 	"github.com/whalerein/whalerein/access/internal/store"
@@ -27,6 +28,7 @@ type s3Service interface {
 	Cancel(ctx context.Context, objectID string, now time.Time) error
 	Recover(ctx context.Context) error
 	Cleanup(ctx context.Context) (s3payload.CleanupResult, error)
+	Stats(ctx context.Context) (s3payload.Stats, error)
 }
 
 // S3Backend adapts access/internal/s3payload to the relay Backend seam. Access
@@ -39,6 +41,7 @@ type S3Backend struct {
 	ownerID string
 	now     func() time.Time
 	client  *http.Client
+	metrics *diagnostics.Metrics
 }
 
 // NewS3Backend opens the deployment-fixed S3 transport. NodeID and OwnerID are
@@ -47,7 +50,7 @@ type S3Backend struct {
 // satisfies Backend, so relay.New can take it as Dependencies.Backend while the
 // startup path can call Ready before serving traffic.
 func NewS3Backend(ctx context.Context, cfg s3payload.Config, st *store.Store, limits store.PayloadLimits,
-	nodeID, ownerID string, logger *slog.Logger) (*S3Backend, error) {
+	nodeID, ownerID string, metrics *diagnostics.Metrics, logger *slog.Logger) (*S3Backend, error) {
 	service, err := s3payload.New(ctx, cfg, st, logger)
 	if err != nil {
 		return nil, err
@@ -67,6 +70,7 @@ func NewS3Backend(ctx context.Context, cfg s3payload.Config, st *store.Store, li
 		ownerID: ownerID,
 		now:     now,
 		client:  &http.Client{Timeout: timeout},
+		metrics: metrics,
 	}, nil
 }
 
@@ -203,12 +207,35 @@ func (b *S3Backend) Cancel(ctx context.Context, ref payload.Ref) error {
 }
 
 func (b *S3Backend) Recover(ctx context.Context) error {
-	return translateS3Error(b.service.Recover(ctx))
+	err := translateS3Error(b.service.Recover(ctx))
+	b.publishStorage(ctx)
+	return err
 }
 
 func (b *S3Backend) Cleanup(ctx context.Context) error {
-	_, err := b.service.Cleanup(ctx)
+	result, err := b.service.Cleanup(ctx)
+	// Cleanup outcomes are metrics, not discarded evidence: a provider delete
+	// that failed stays charged and must be visible to an operator.
+	if b.metrics != nil {
+		b.metrics.PayloadCleanup(result.Deleted, result.ReclaimedBytes, result.Failed)
+	}
+	b.publishStorage(ctx)
 	return translateS3Error(err)
+}
+
+// publishStorage updates the S3-mode capacity gauges. A stats read failure
+// leaves the previous snapshot in place rather than publishing a false zero.
+func (b *S3Backend) publishStorage(ctx context.Context) {
+	if b.metrics == nil || b.service == nil {
+		return
+	}
+	stats, err := b.service.Stats(ctx)
+	if err != nil {
+		return
+	}
+	b.metrics.S3PayloadStorage(stats.ReadyBytes, stats.ReservedBytes, stats.ExpiredBytes,
+		stats.ChargedBytes, stats.ReadyObjects, stats.ReservedObjects, stats.ActiveUploads,
+		stats.PendingCleanup, stats.OldestExpiredBacklog.Seconds())
 }
 
 func s3PartIntents(parts []PartIntent) []s3payload.PartIntent {

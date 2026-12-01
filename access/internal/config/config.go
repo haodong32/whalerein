@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -272,7 +273,12 @@ type StorageConfig struct {
 	CleanupBatch          int      `yaml:"cleanup_batch"`
 	UploadTimeout         Duration `yaml:"upload_timeout"`
 	ReadTimeout           Duration `yaml:"read_timeout"`
-	S3                    S3Config `yaml:"s3"`
+	// VerifyRatePerSecond and VerifyBurst bound authenticated verify calls per
+	// Host. Zero selects the 20/s, burst 40 defaults; a negative rate disables
+	// the bound. The values are never client-selectable.
+	VerifyRatePerSecond float64  `yaml:"verify_rate_per_second"`
+	VerifyBurst         int      `yaml:"verify_burst"`
+	S3                  S3Config `yaml:"s3"`
 }
 
 // S3Config holds the S3-compatible object provider settings. Credentials are
@@ -757,16 +763,32 @@ func (c Config) Validate() error {
 // validateStorage selects exactly one deployment-fixed object backend and
 // checks only the settings that backend reads.
 func (c Config) validateStorage() []string {
+	problems := c.validateVerifyLimit()
 	switch c.Storage.Backend {
 	case StorageBackendAccessHTTP:
-		return c.validateHTTPStorage()
+		return append(problems, c.validateHTTPStorage()...)
 	case StorageBackendS3:
-		return c.validateS3Storage()
+		return append(problems, c.validateS3Storage()...)
 	case "":
-		return []string{`storage.backend is required and must be "access-http" or "s3"`}
+		return append(problems, `storage.backend is required and must be "access-http" or "s3"`)
 	default:
-		return []string{`storage.backend must be exactly "access-http" or "s3"`}
+		return append(problems, `storage.backend must be exactly "access-http" or "s3"`)
 	}
+}
+
+// validateVerifyLimit checks the Host verify budget shared by both backends. A
+// negative rate disables the bound; zero selects the defaults; a burst is only
+// meaningful together with an enabled rate.
+func (c Config) validateVerifyLimit() []string {
+	var problems []string
+	rate := c.Storage.VerifyRatePerSecond
+	if math.IsNaN(rate) || math.IsInf(rate, 0) {
+		problems = append(problems, "storage.verify_rate_per_second must be finite")
+	}
+	if c.Storage.VerifyBurst < 0 {
+		problems = append(problems, "storage.verify_burst must not be negative")
+	}
+	return problems
 }
 
 // validateHTTPStorage checks the temporary ciphertext quota settings and proves

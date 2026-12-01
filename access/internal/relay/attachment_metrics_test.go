@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/whalerein/whalerein/access/internal/store"
@@ -60,9 +62,25 @@ func TestAttachmentMetricsFollowObjectLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := io.ReadAll(fetched.Body); err != nil {
+		t.Fatal(err)
+	}
 	_ = fetched.Body.Close()
 	if got := testutil.ToFloat64(metrics.AttachmentFetches.WithLabelValues("ok")); got != 1 {
 		t.Fatalf("fetch ok = %v, want 1", got)
+	}
+
+	// Opening a stream and closing before EOF is not a successful download.
+	abandoned, err := service.Fetch(context.Background(), attachmentMetricsRequest(object.ObjectID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = abandoned.Body.Close()
+	if got := testutil.ToFloat64(metrics.AttachmentFetches.WithLabelValues("ok")); got != 1 {
+		t.Fatalf("abandoned fetch counted as ok: %v", got)
+	}
+	if got := testutil.ToFloat64(metrics.AttachmentFetches.WithLabelValues("error")); got != 1 {
+		t.Fatalf("fetch error = %v, want 1", got)
 	}
 
 	payloads.statLength = object.Length
@@ -73,6 +91,9 @@ func TestAttachmentMetricsFollowObjectLifecycle(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(metrics.AttachmentVerifications.WithLabelValues("found")); got != 1 {
 		t.Fatalf("verify found = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(metrics.RelayVerifyOutcomes.WithLabelValues("found")); got != 1 {
+		t.Fatalf("verify outcome found = %v, want 1", got)
 	}
 
 	if _, err := service.Delete(context.Background(), attachmentMetricsRequest(object.ObjectID)); err != nil {
@@ -87,13 +108,16 @@ func TestAttachmentMetricsFollowObjectLifecycle(t *testing.T) {
 	if got := testutil.ToFloat64(metrics.AttachmentVerifications.WithLabelValues("missing")); got != 1 {
 		t.Fatalf("verify missing = %v, want 1", got)
 	}
+	if got := testutil.ToFloat64(metrics.RelayVerifyOutcomes.WithLabelValues("not_found")); got != 1 {
+		t.Fatalf("verify outcome not_found = %v, want 1", got)
+	}
 
 	payloads.openErr = fmt.Errorf("%w: provider unavailable", ErrProviderUnavailable)
 	if _, err := service.Fetch(context.Background(), attachmentMetricsRequest(object.ObjectID)); !errors.Is(err, ErrProviderUnavailable) {
 		t.Fatalf("fetch backend failure = %v, want provider unavailable", err)
 	}
-	if got := testutil.ToFloat64(metrics.AttachmentFetches.WithLabelValues("error")); got != 1 {
-		t.Fatalf("fetch error = %v, want 1", got)
+	if got := testutil.ToFloat64(metrics.AttachmentFetches.WithLabelValues("error")); got != 2 {
+		t.Fatalf("fetch error = %v, want 2", got)
 	}
 
 	ready := metadata.objects[object.ObjectID]
@@ -105,6 +129,9 @@ func TestAttachmentMetricsFollowObjectLifecycle(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(metrics.AttachmentVerifications.WithLabelValues("error")); got != 1 {
 		t.Fatalf("verify error = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(metrics.RelayVerifyOutcomes.WithLabelValues("error")); got != 1 {
+		t.Fatalf("verify outcome error = %v, want 1", got)
 	}
 	if got := testutil.ToFloat64(metrics.AttachmentReadyBytes); got != 4 {
 		t.Fatalf("ready bytes changed after failures: %v", got)
@@ -201,5 +228,45 @@ func TestAttachmentReservationsRecordBackendMode(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(metrics.AttachmentReservations.WithLabelValues("s3", "ok")); got != 1 {
 		t.Fatalf("failed reserve changed the successful count: %v", got)
+	}
+}
+
+// TestS3PlanIsNotADownloadMetric proves direct-read plan issuance is counted as
+// a plan, not as a completed attachment download.
+func TestS3PlanIsNotADownloadMetric(t *testing.T) {
+	backend := &fakeBackend{
+		mode:       BackendS3,
+		plan:       DownloadPlan{URL: "https://provider/object", ExpiresAt: testNow.Add(time.Minute)},
+		statLength: 4, statFound: true,
+	}
+	service, _, metadata := newBackendService(t, backend)
+	metrics := service.metrics
+	metadata.grant = testGrant()
+	object := testObject()
+	object.Backend = string(BackendS3)
+	object.Purpose = whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_ATTACHMENT_PART.String()
+	object.PartID = "part-1"
+	metadata.objects[object.ObjectID] = object
+
+	result, err := service.Fetch(context.Background(), attachmentMetricsRequest(object.ObjectID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Plan == nil {
+		t.Fatal("s3 fetch returned no plan")
+	}
+	if got := testutil.ToFloat64(metrics.AttachmentPlans.WithLabelValues("ok")); got != 1 {
+		t.Fatalf("plans ok = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(metrics.AttachmentFetches.WithLabelValues("ok")); got != 0 {
+		t.Fatalf("plan issuance counted as a download: %v", got)
+	}
+
+	backend.planErr = fmt.Errorf("%w: provider unavailable", ErrProviderUnavailable)
+	if _, err := service.Fetch(context.Background(), attachmentMetricsRequest(object.ObjectID)); !errors.Is(err, ErrProviderUnavailable) {
+		t.Fatalf("plan failure = %v", err)
+	}
+	if got := testutil.ToFloat64(metrics.AttachmentPlans.WithLabelValues("error")); got != 1 {
+		t.Fatalf("plans error = %v, want 1", got)
 	}
 }

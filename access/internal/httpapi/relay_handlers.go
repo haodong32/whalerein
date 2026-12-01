@@ -509,6 +509,8 @@ func relayBackendErrorInfo(err error) (errorInfo, bool) {
 		return errorInfo{http.StatusConflict, whalereinv1.ErrorCode_conflict, "relay object backend mismatch", "backend_mismatch"}, true
 	case errors.Is(err, relay.ErrContractMismatch):
 		return errorInfo{http.StatusConflict, whalereinv1.ErrorCode_conflict, "relay object contract mismatch", "contract_mismatch"}, true
+	case errors.Is(err, relay.ErrRateLimited):
+		return errorInfo{http.StatusTooManyRequests, whalereinv1.ErrorCode_rate_limited, "relay verify rate limited", "verify_rate_limited"}, true
 	case errors.Is(err, relay.ErrProviderUnavailable):
 		return errorInfo{http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, "object provider unavailable", "provider_unavailable"}, true
 	case errors.Is(err, relay.ErrPendingVerification):

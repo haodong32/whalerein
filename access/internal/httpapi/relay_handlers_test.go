@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/whalerein/whalerein/access/internal/payload"
 	"github.com/whalerein/whalerein/access/internal/relay"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
@@ -642,4 +643,37 @@ func TestRelayAttachmentFenceRoute(t *testing.T) {
 	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost,
 		"/v1/relay/attachments/fence", []byte(`not-json`), map[string]string{RelayEpochHeader: "6"})
 	assertError(t, recorder, http.StatusBadRequest, whalereinv1.ErrorCode_invalid_argument)
+}
+
+// TestHTTPMetricsCarryRouteAndInboundTrace proves HTTP metrics are attributable
+// to a bounded route pattern and that the inbound x-whalerein-trace-id header is
+// reused instead of replaced.
+func TestHTTPMetricsCarryRouteAndInboundTrace(t *testing.T) {
+	f, _ := newRelayFixture(t)
+	metrics := f.server.deps.Metrics
+	headers := map[string]string{
+		RelayEpochHeader:         "6",
+		RelayHostSignedAtHeader:  "1700000000000",
+		RelayHostSignatureHeader: base64.RawURLEncoding.EncodeToString([]byte("signature")),
+		"x-whalerein-trace-id":   "inbound-trace-123",
+	}
+	recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost,
+		"/v1/relay/objects/"+relayTestObjectID+"/verify", nil, headers)
+	if recorder.Code != http.StatusNoContent {
+		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if got := recorder.Header().Get("X-Whalerein-Trace-Id"); got != "inbound-trace-123" {
+		t.Fatalf("trace id = %q, want the inbound value", got)
+	}
+	route := "/v1/relay/objects/{object_id}/verify"
+	if got := testutil.ToFloat64(metrics.HTTPRouteResponses.WithLabelValues(route, "2xx")); got != 1 {
+		t.Fatalf("route 2xx responses = %v, want 1", got)
+	}
+
+	// An unknown path is still labelled with a bounded token, never the raw
+	// caller-supplied path.
+	doRequest(t, f.server.PublicHandler(), http.MethodGet, "/no/such/path", nil, nil)
+	if got := testutil.ToFloat64(metrics.HTTPRouteResponses.WithLabelValues("unmatched", "4xx")); got != 1 {
+		t.Fatalf("unmatched requests = %v, want 1", got)
+	}
 }

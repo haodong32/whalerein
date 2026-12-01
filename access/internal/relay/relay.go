@@ -57,6 +57,9 @@ var (
 	ErrPressure       = errors.New("relay storage pressure")
 	ErrDigestMismatch = errors.New("relay payload digest mismatch")
 	ErrUnavailable    = errors.New("relay directory is unavailable")
+	// ErrRateLimited reports an authenticated Host that exceeded the bounded
+	// verify budget. It is applied only after authentication.
+	ErrRateLimited = errors.New("relay verify rate limited")
 	// ErrBackendMismatch reports a request shape or object row that belongs to
 	// the other deployment-fixed backend. There is no fallback.
 	ErrBackendMismatch = errors.New("relay object backend mismatch")
@@ -107,6 +110,11 @@ type Config struct {
 	Retention        time.Duration
 	UploadTimeout    time.Duration
 	ReadTimeout      time.Duration
+	// VerifyRatePerSecond and VerifyBurst bound authenticated verify calls per
+	// Host. Zero selects the 20/s, burst 40 defaults; a negative rate disables
+	// the bound. Values above zero must describe a finite token bucket.
+	VerifyRatePerSecond float64
+	VerifyBurst         int
 }
 
 func (c Config) owner() string {
@@ -179,15 +187,16 @@ type Dependencies struct {
 
 // Service implements the scoped ciphertext directory policy.
 type Service struct {
-	auth        AuthService
-	store       Store
-	backend     Backend
-	mode        BackendMode
-	queryScopes QueryScopes
-	config      Config
-	now         func() time.Time
-	metrics     *diagnostics.Metrics
-	observation *observation.Sink
+	auth          AuthService
+	store         Store
+	backend       Backend
+	mode          BackendMode
+	queryScopes   QueryScopes
+	config        Config
+	now           func() time.Time
+	metrics       *diagnostics.Metrics
+	observation   *observation.Sink
+	verifyLimiter *verifyLimiter
 }
 
 // New validates the seams. A disabled directory still returns a service so the
@@ -199,6 +208,7 @@ func New(deps Dependencies) (*Service, error) {
 	if deps.Metrics == nil {
 		deps.Metrics = diagnostics.NewMetrics()
 	}
+	var limiter *verifyLimiter
 	mode, err := parseBackendMode(deps.Config.Backend)
 	if err != nil {
 		return nil, err
@@ -230,6 +240,11 @@ func New(deps Dependencies) (*Service, error) {
 		if deps.Config.Retention <= 0 {
 			return nil, errors.New("relay: a positive retention is required when enabled")
 		}
+		rate, burst, err := verifyLimitConfig(deps.Config.VerifyRatePerSecond, deps.Config.VerifyBurst)
+		if err != nil {
+			return nil, err
+		}
+		limiter = newVerifyLimiter(rate, burst)
 	}
 	if deps.Backend == nil && deps.Payloads != nil {
 		// A disabled directory still exposes routes; keep the historical
@@ -237,16 +252,45 @@ func New(deps Dependencies) (*Service, error) {
 		deps.Backend = NewAccessHTTPBackend(deps.Payloads)
 	}
 	return &Service{
-		auth:        deps.Auth,
-		store:       deps.Store,
-		backend:     deps.Backend,
-		mode:        mode,
-		queryScopes: deps.QueryScopes,
-		config:      deps.Config,
-		now:         deps.Now,
-		metrics:     deps.Metrics,
-		observation: deps.Observation,
+		auth:          deps.Auth,
+		store:         deps.Store,
+		backend:       deps.Backend,
+		mode:          mode,
+		queryScopes:   deps.QueryScopes,
+		config:        deps.Config,
+		now:           deps.Now,
+		metrics:       deps.Metrics,
+		observation:   deps.Observation,
+		verifyLimiter: limiter,
 	}, nil
+}
+
+// verifyLimitConfig resolves the optional override into a concrete token
+// bucket. A negative rate disables the bound; a non-negative rate uses the
+// documented defaults for zero values.
+func verifyLimitConfig(rate float64, burst int) (float64, int, error) {
+	if burst < 0 {
+		return 0, 0, errors.New("relay: verify_burst must not be negative")
+	}
+	if math.IsNaN(rate) || math.IsInf(rate, 0) {
+		return 0, 0, errors.New("relay: verify rate must be finite")
+	}
+	if rate < 0 {
+		return 0, 0, nil
+	}
+	if rate == 0 {
+		rate = defaultVerifyRatePerSecond
+	}
+	if burst == 0 {
+		burst = defaultVerifyBurst
+	}
+	return rate, burst, nil
+}
+
+// allowVerify consumes one verify allowance for an authenticated Host. A nil
+// limiter (disabled, or a service built without enabled dependencies) allows.
+func (s *Service) allowVerify(hostID string) bool {
+	return s.verifyLimiter.allow(hostID)
 }
 
 // Enabled reports whether the directory may reserve or release objects.
@@ -752,7 +796,7 @@ func (s *Service) PrepareUpload(ctx context.Context, req UploadRequest) (UploadT
 			SHA256:          object.Digest,
 			SignedAtUnixMs:  req.SignedAtUnixMs,
 		})
-	}, true)
+	}, true, false)
 	if err != nil {
 		return UploadTarget{}, err
 	}
@@ -807,7 +851,7 @@ func (s *Service) Finish(ctx context.Context, req FinishRequest) (Object, error)
 			SHA256:          req.SHA256,
 			SignedAtUnixMs:  req.SignedAtUnixMs,
 		})
-	}, true)
+	}, true, false)
 	if err != nil {
 		s.observeRelay("", relayRequestID("", req.ObjectID), req.ObjectID, observation.RelayFinish, observation.OutcomeError, 0)
 		if s.metrics != nil {
@@ -894,8 +938,15 @@ func (s *Service) validateFinishParts(object store.PayloadObject, parts []PartRe
 // and still has its reserved length. It uses the same Host object signature and
 // object-loading path as Fetch but never opens a stream or issues a download
 // plan, so the response carries no provider URL.
-func (s *Service) Verify(ctx context.Context, req ObjectRequest) error {
+func (s *Service) Verify(ctx context.Context, req ObjectRequest) (err error) {
 	started := time.Now()
+	defer func() {
+		if s.metrics != nil {
+			// Every verify attempt, including authentication and rate-limit
+			// failures, contributes exactly one bounded outcome.
+			s.metrics.RelayVerifyOutcome(verifyOutcome(err))
+		}
+	}()
 	object, err := s.loadObject(ctx, req, func(object store.PayloadObject) error {
 		return s.verifyHost(ctx, auth.RelayAuthObject, req, auth.RelayFields{
 			RelayVersion:   req.RelayVersion,
@@ -903,7 +954,7 @@ func (s *Service) Verify(ctx context.Context, req ObjectRequest) error {
 			ObjectID:       object.ObjectID,
 			SignedAtUnixMs: req.SignedAtUnixMs,
 		})
-	}, true)
+	}, true, true)
 	if err != nil {
 		s.observeRelay("", relayRequestID("", req.ObjectID), req.ObjectID, observation.RelayVerify, observation.OutcomeError, 0)
 		if s.metrics != nil {
@@ -969,7 +1020,7 @@ func (s *Service) Fetch(ctx context.Context, req ObjectRequest) (FetchResult, er
 			ObjectID:       object.ObjectID,
 			SignedAtUnixMs: req.SignedAtUnixMs,
 		})
-	}, true)
+	}, true, false)
 	if err != nil {
 		s.observeRelay("", relayRequestID("", req.ObjectID), req.ObjectID, observation.RelayFetch, observation.OutcomeError, 0)
 		if s.metrics != nil {
@@ -981,6 +1032,11 @@ func (s *Service) Fetch(ctx context.Context, req ObjectRequest) (FetchResult, er
 	recordFetch := func(ok bool) {
 		if attachmentPartPurpose(object) {
 			s.metrics.AttachmentFetched(ok)
+		}
+	}
+	recordPlan := func(ok bool) {
+		if attachmentPartPurpose(object) {
+			s.metrics.AttachmentPlanned(ok)
 		}
 	}
 	// A query-scoped object is releasable only after its reply was issued.
@@ -995,7 +1051,7 @@ func (s *Service) Fetch(ctx context.Context, req ObjectRequest) (FetchResult, er
 	if s.mode == BackendS3 {
 		plan, err := s.backend.Plan(ctx, refFor(object))
 		if err != nil {
-			recordFetch(false)
+			recordPlan(false)
 			s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFetch, observation.OutcomeError, 0)
 			if s.metrics != nil {
 				s.metrics.ObserveAccessStage("relay_fetch", time.Since(started), string(observation.OutcomeError))
@@ -1003,14 +1059,16 @@ func (s *Service) Fetch(ctx context.Context, req ObjectRequest) (FetchResult, er
 			return FetchResult{}, translate(err)
 		}
 		if err := s.normalizePlan(&plan, object); err != nil {
-			recordFetch(false)
+			recordPlan(false)
 			s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFetch, observation.OutcomeError, 0)
 			if s.metrics != nil {
 				s.metrics.ObserveAccessStage("relay_fetch", time.Since(started), string(observation.OutcomeError))
 			}
 			return FetchResult{}, err
 		}
-		recordFetch(true)
+		// A direct-read plan is not a completed download: count it separately
+		// and let the caller's provider GET be the download signal.
+		recordPlan(true)
 		s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFetch, observation.OutcomeOK, int(object.Length))
 		if s.metrics != nil {
 			s.metrics.ObserveAccessStage("relay_fetch", time.Since(started), string(observation.OutcomeOK))
@@ -1034,20 +1092,86 @@ func (s *Service) Fetch(ctx context.Context, req ObjectRequest) (FetchResult, er
 		}
 		return FetchResult{}, translate(err)
 	}
-	recordFetch(true)
+	// Count the download only when the body is fully delivered. A plan or an
+	// opened stream is not yet a successful fetch.
+	body := s.trackDownload(object, reader)
 	s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFetch, observation.OutcomeOK, int(opened.Length))
 	if s.metrics != nil {
 		s.metrics.ObserveAccessStage("relay_fetch", time.Since(started), string(observation.OutcomeOK))
 		s.metrics.ObserveAccessStageBytes("relay_fetch", int64(opened.Length))
 	}
 	return FetchResult{
-		Body:            reader,
+		Body:            body,
 		Mode:            BackendAccessHTTP,
 		OwnerNodeID:     opened.OwnerID,
 		Length:          opened.Length,
 		Digest:          append([]byte(nil), opened.Digest...),
 		ExpiresAtUnixMs: opened.ExpiresAt.UnixMilli(),
 	}, nil
+}
+
+// verifyOutcome maps one verify error onto a bounded metric label.
+func verifyOutcome(err error) string {
+	switch {
+	case err == nil:
+		return "found"
+	case errors.Is(err, ErrUnauthorized):
+		return "unauthorized"
+	case errors.Is(err, ErrForbidden):
+		return "forbidden"
+	case errors.Is(err, ErrNotFound):
+		return "not_found"
+	case errors.Is(err, ErrRateLimited):
+		return "rate_limited"
+	case errors.Is(err, ErrDigestMismatch):
+		return "mismatch"
+	case errors.Is(err, ErrConflict), errors.Is(err, ErrContractMismatch):
+		return "conflict"
+	default:
+		return "error"
+	}
+}
+
+// downloadTracker reports one completed attachment download exactly once. A
+// reader closed before EOF is a failed download; the reservation metadata is
+// what makes the counting attachment-scoped.
+type downloadTracker struct {
+	io.ReadCloser
+	expected int64
+	read     int64
+	done     bool
+	metrics  *diagnostics.Metrics
+}
+
+func (d *downloadTracker) Read(buffer []byte) (int, error) {
+	n, err := d.ReadCloser.Read(buffer)
+	d.read += int64(n)
+	if errors.Is(err, io.EOF) {
+		d.finish(d.read == d.expected)
+	}
+	return n, err
+}
+
+func (d *downloadTracker) Close() error {
+	d.finish(false)
+	return d.ReadCloser.Close()
+}
+
+func (d *downloadTracker) finish(ok bool) {
+	if d.done {
+		return
+	}
+	d.done = true
+	d.metrics.AttachmentFetched(ok)
+}
+
+// trackDownload wraps a local ciphertext stream so the fetch counter measures
+// bytes actually delivered, not a plan or opened descriptor.
+func (s *Service) trackDownload(object store.PayloadObject, body io.ReadCloser) io.ReadCloser {
+	if !attachmentPartPurpose(object) || s.metrics == nil {
+		return body
+	}
+	return &downloadTracker{ReadCloser: body, expected: object.Length, metrics: s.metrics}
 }
 
 // normalizePlan validates the provider plan against the authoritative object
@@ -1085,7 +1209,7 @@ func (s *Service) Delete(ctx context.Context, req ObjectRequest) (DeleteResult, 
 			ObjectID:       object.ObjectID,
 			SignedAtUnixMs: req.SignedAtUnixMs,
 		})
-	}, false)
+	}, false, false)
 	if err != nil {
 		return DeleteResult{}, err
 	}
@@ -1125,7 +1249,7 @@ func (s *Service) Cleanup(ctx context.Context) error {
 // object id, authentication, expiry and (optionally) the bound grant
 // revisions. The verify callback runs only for Host-authority callers and
 // builds the operation-specific canonical text.
-func (s *Service) loadObject(ctx context.Context, req ObjectRequest, verify func(store.PayloadObject) error, requireGrant bool) (store.PayloadObject, error) {
+func (s *Service) loadObject(ctx context.Context, req ObjectRequest, verify func(store.PayloadObject) error, requireGrant, limitVerify bool) (store.PayloadObject, error) {
 	if !s.Enabled() {
 		return store.PayloadObject{}, ErrDisabled
 	}
@@ -1172,6 +1296,9 @@ func (s *Service) loadObject(ctx context.Context, req ObjectRequest, verify func
 				}); err != nil {
 					return store.PayloadObject{}, err
 				}
+				if limitVerify && !s.allowVerify(req.HostID) {
+					return store.PayloadObject{}, ErrRateLimited
+				}
 				return store.PayloadObject{}, ErrNotFound
 			}
 			// A Host proof is verified against the key of the Host stored on
@@ -1190,6 +1317,11 @@ func (s *Service) loadObject(ctx context.Context, req ObjectRequest, verify func
 		if err := verify(object); err != nil {
 			return store.PayloadObject{}, err
 		}
+	}
+	// The budget applies only after authentication and is shared by found and
+	// missing objects, so a drained budget never distinguishes existence.
+	if limitVerify && !s.allowVerify(object.HostID) {
+		return store.PayloadObject{}, ErrRateLimited
 	}
 	if !object.ExpiresAt.After(s.now()) {
 		return store.PayloadObject{}, ErrExpired
