@@ -13,6 +13,79 @@ use crate::protocol::{
     WirePendingQuestion, WireQuestionProjection, WireSessionEvent, WireSettledQuestion,
 };
 
+#[derive(Default)]
+struct RetryRecord {
+    turn: Option<u64>,
+    step: Option<u64>,
+    started: bool,
+}
+
+/// Stateful projection for retries, which need a cancellation notice when a
+/// step or turn ends before the scheduled retry starts.
+#[derive(Default)]
+pub struct Projection {
+    retries: std::collections::HashMap<String, RetryRecord>,
+}
+
+impl Projection {
+    pub fn messages(&mut self, event: &WireSessionEvent) -> Vec<HistoryMessage> {
+        let started_retry = event.kind == "llm/retry-started";
+        let scheduled_retry = event.kind == "llm/retry";
+        let mut out = project_one(event).into_iter().collect::<Vec<_>>();
+        if scheduled_retry {
+            let Some(id) = event.data.get("retryId").and_then(Value::as_str) else {
+                return out;
+            };
+            self.retries.insert(
+                id.to_string(),
+                RetryRecord {
+                    turn: event.data.get("turn").and_then(Value::as_u64),
+                    step: event.data.get("step").and_then(Value::as_u64),
+                    started: false,
+                },
+            );
+        }
+        if started_retry {
+            if let Some(id) = event.data.get("retryId").and_then(Value::as_str) {
+                if let Some(retry) = self.retries.get_mut(id) {
+                    retry.started = true;
+                }
+            }
+        }
+        if event.kind == "step/end" || event.kind == "turn/end" {
+            let turn = event.data.get("turn").and_then(Value::as_u64);
+            let step = event.data.get("step").and_then(Value::as_u64);
+            let cancelled: Vec<String> = self
+                .retries
+                .iter()
+                .filter(|(_, retry)| !retry.started && retry.turn == turn)
+                .filter(|(_, retry)| event.kind == "turn/end" || retry.step == step)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in cancelled {
+                self.retries.remove(&id);
+                out.push(HistoryMessage {
+                    message_id: format!("notice-retry-cancelled-{}", event.seq),
+                    role: "notice".into(),
+                    blocks: vec![whalerein_hub::HistoryBlock::Notice(
+                        whalerein_hub::NoticeContent {
+                            category: whalerein_hub::NoticeCategory::Retry,
+                            state: whalerein_hub::NoticeState::Cancelled,
+                            summary: Some("Model request retry cancelled".into()),
+                        },
+                    )],
+                    text: String::new(),
+                });
+            }
+        }
+        out
+    }
+}
+/// Project one durable Session event with no cross-event retry state.
+pub fn message_from_event(event: &WireSessionEvent) -> Option<HistoryMessage> {
+    Projection::default().messages(event).into_iter().next()
+}
+
 /// One transient assistant frame. The synthetic Host `SourceEvent` vocabulary
 /// has no provisional variant yet, so previews are exposed through
 /// [`crate::connection::DshConnection::previews`] and never published as
@@ -41,7 +114,7 @@ pub enum PreviewEvent {
 }
 
 /// Extract one normalized message from a durable Session event.
-pub fn message_from_event(event: &WireSessionEvent) -> Option<HistoryMessage> {
+fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
     let data = &event.data;
     match event.kind.as_str() {
         "user/message" => {
@@ -1145,5 +1218,50 @@ mod projection_tests {
                 if activity.outcome == whalerein_hub::ToolOutcome::Succeeded
                     && matches!(&activity.result[0], whalerein_hub::ToolResultPart::Text { text } if text == "found")
         ));
+    }
+
+    #[test]
+    fn a_scheduled_retry_is_cancelled_when_its_step_ends() {
+        let mut projection = Projection::default();
+        let scheduled = projection.messages(&event(
+            "llm/retry",
+            serde_json::json!({"retryId": "r1", "turn": 2, "step": 3, "retry": 1, "maxRetries": 3}),
+        ));
+        assert!(matches!(
+            &scheduled[0].blocks[0],
+            whalerein_hub::HistoryBlock::Notice(notice)
+                if notice.state == whalerein_hub::NoticeState::Scheduled
+        ));
+        let ended = projection.messages(&event(
+            "step/end",
+            serde_json::json!({"turn": 2, "step": 3}),
+        ));
+        assert!(ended.iter().any(|message| matches!(
+            &message.blocks[0],
+            whalerein_hub::HistoryBlock::Notice(notice)
+                if notice.state == whalerein_hub::NoticeState::Cancelled
+        )));
+    }
+
+    #[test]
+    fn a_started_retry_is_not_cancelled_by_step_end() {
+        let mut projection = Projection::default();
+        projection.messages(&event(
+            "llm/retry",
+            serde_json::json!({"retryId": "r1", "turn": 2, "step": 3}),
+        ));
+        projection.messages(&event(
+            "llm/retry-started",
+            serde_json::json!({"retryId": "r1", "turn": 2, "step": 3}),
+        ));
+        let ended = projection.messages(&event(
+            "step/end",
+            serde_json::json!({"turn": 2, "step": 3}),
+        ));
+        assert!(!ended.iter().any(|message| matches!(
+            &message.blocks[0],
+            whalerein_hub::HistoryBlock::Notice(notice)
+                if notice.state == whalerein_hub::NoticeState::Cancelled
+        )));
     }
 }

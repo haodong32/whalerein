@@ -23,8 +23,8 @@ use whalerein_hub::{
 use crate::announce::{list_announcements, Announcement};
 use crate::channel::{ChannelError, HelloOk, LocalChannel};
 use crate::events::{
-    committed_question_result, message_from_event, pending_by_call_id, preview_from_frame,
-    question_guard, question_requests, split_native_question_id, PreviewEvent,
+    committed_question_result, pending_by_call_id, preview_from_frame, question_guard,
+    question_requests, split_native_question_id, PreviewEvent, Projection,
 };
 use crate::paths::redact_path;
 use crate::protocol::{
@@ -538,13 +538,15 @@ impl AgentConnection for DshConnection {
         let cut = fixed_cut.unwrap_or(page.cursor);
         let mut messages: Vec<HistoryMessage> = Vec::new();
         let mut minimum_seq: Option<i64> = None;
+        let mut projection = Projection::default();
         for record in &page.records {
             let Some(event) = record.event.as_ref() else {
                 continue;
             };
-            if let Some(message) = message_from_event(event) {
+            let projected = projection.messages(event);
+            if !projected.is_empty() {
                 minimum_seq = Some(minimum_seq.map_or(event.seq, |seq| seq.min(event.seq)));
-                messages.push(message);
+                messages.extend(projected);
             }
         }
         let next_cursor = if page.has_more {
@@ -633,6 +635,7 @@ impl AgentConnection for DshConnection {
                 registration,
                 instance,
                 live_revisions: std::collections::HashMap::new(),
+                projection: Projection::default(),
             };
             loop {
                 tokio::select! {
@@ -1356,6 +1359,7 @@ struct LiveWatch {
     registration: String,
     instance: String,
     live_revisions: std::collections::HashMap<String, i64>,
+    projection: Projection,
 }
 
 impl LiveWatch {
@@ -1386,13 +1390,14 @@ impl LiveWatch {
                     } else if let Ok(event) =
                         serde_json::from_value::<WireSessionEvent>(event.clone())
                     {
-                        if let Some(message) = message_from_event(&event) {
+                        let messages = self.projection.messages(&event);
+                        if !messages.is_empty() {
                             let _ = self
                                 .tx
                                 .send(SourceEvent::HistoryBatch {
                                     session: NativeSessionId(self.session.clone()),
                                     from: None,
-                                    messages: vec![message],
+                                    messages,
                                     cursor: HistoryCursor(format!("seq:{}", event.seq)),
                                 })
                                 .await;
@@ -1462,20 +1467,21 @@ impl LiveWatch {
         }
     }
 
-    fn messages_from_records(&self, records: Option<&Value>) -> Vec<HistoryMessage> {
-        records
-            .and_then(Value::as_array)
-            .map(|records| {
-                records
-                    .iter()
-                    .filter_map(|record| {
-                        let event = record.get("event")?;
-                        let event: WireSessionEvent = serde_json::from_value(event.clone()).ok()?;
-                        message_from_event(&event)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+    fn messages_from_records(&mut self, records: Option<&Value>) -> Vec<HistoryMessage> {
+        let Some(records) = records.and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let mut messages = Vec::new();
+        for record in records {
+            let Some(event) = record.get("event") else {
+                continue;
+            };
+            let Ok(event) = serde_json::from_value::<WireSessionEvent>(event.clone()) else {
+                continue;
+            };
+            messages.extend(self.projection.messages(&event));
+        }
+        messages
     }
 
     async fn handle_approval(&mut self, event: crate::protocol::ChannelEvent) {
@@ -2124,6 +2130,7 @@ mod tests {
                 registration: "reg".into(),
                 instance: "inst".into(),
                 live_revisions: std::collections::HashMap::new(),
+                projection: Projection::default(),
             },
             rx,
         )
@@ -2192,7 +2199,7 @@ mod tests {
 
     #[test]
     fn live_watch_ignores_malformed_record_collections() {
-        let (watch, _rx) = watch_fixture();
+        let (mut watch, _rx) = watch_fixture();
         assert!(watch.messages_from_records(None).is_empty());
         assert!(watch.messages_from_records(Some(&json!("nope"))).is_empty());
         assert!(watch
