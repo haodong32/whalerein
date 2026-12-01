@@ -589,8 +589,8 @@ impl FakeHost {
             let mut nonce = [9u8; 7];
             nonce[0] = (self.attachment_counter & 0xff) as u8;
             let aad = format!(
-                "whalerein/attachment/v3|{}|{}",
-                open.attachment_ref,
+                "whalerein/attachment/v4|{}|{}",
+                hex::encode(nonce),
                 attachment.bytes.len()
             );
             (

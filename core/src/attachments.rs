@@ -806,8 +806,12 @@ fn decrypt_attachment_object(
     Ok(plaintext)
 }
 
-fn attachment_stream_aad(reference: &str, plaintext_bytes: u64) -> Vec<u8> {
-    format!("whalerein/attachment/v3|{reference}|{plaintext_bytes}").into_bytes()
+fn attachment_stream_aad(nonce: &[u8], plaintext_bytes: u64) -> Vec<u8> {
+    format!(
+        "whalerein/attachment/v4|{}|{plaintext_bytes}",
+        hex::encode(nonce)
+    )
+    .into_bytes()
 }
 
 fn attachment_object_aad(reference: &str, plaintext_bytes: u64) -> Vec<u8> {
@@ -1317,7 +1321,7 @@ impl Core {
         let expected_sha = object.plaintext_sha256.clone();
         let client = self.access_client().await?;
         let (received, parts, digest) = if object.nonce.len() == 7 {
-            let aad = attachment_stream_aad(&request.reference.attachment_ref, metadata.size);
+            let aad = attachment_stream_aad(&object.nonce, metadata.size);
             let mut reader = FrameReader::new(
                 &object.key,
                 &object.nonce,
