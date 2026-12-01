@@ -241,9 +241,10 @@ def write_svgs(m: dict) -> None:
     SVG_DIR.mkdir(parents=True, exist_ok=True)
     d_stub, d_main = m["d_stub"], m["d_main"]
 
-    # 1. Monochrome transparent marks (currentColor, dark #202020, light #FFFFFF)
+    # 1. Transparent marks (currentColor, brand #426DA8, dark #202020, light #FFFFFF)
     for name, fill in [
         ("whalerein-mark.svg", "currentColor"),
+        ("whalerein-mark-brand.svg", "#426DA8"),
         ("whalerein-mark-dark.svg", "#202020"),
         ("whalerein-mark-light.svg", "#FFFFFF"),
     ]:
@@ -557,6 +558,7 @@ def main() -> None:
 
     render_icon_png(g_1024, PNG_DIR / "whalerein-icon-1024.png", dark_mode=False)
     render_icon_png(g_1024, PNG_DIR / "whalerein-icon-dark-1024.png", dark_mode=True)
+    render_mark_rgba_png(g_1024, PNG_DIR / "whalerein-icon-tinted-1024.png", (255, 255, 255))
     render_icon_png(g_512, PNG_DIR / "whalerein-icon-512.png", dark_mode=False)
     render_icon_png(g_192, PNG_DIR / "whalerein-icon-192.png", dark_mode=False)
     render_mark_rgba_png(g_512, PNG_DIR / "whalerein-mark-dark-512.png", (32, 32, 32))

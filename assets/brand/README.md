@@ -21,6 +21,7 @@ render cleanly in Xcode, Apple Icon Composer, Figma, browsers, and print.
 | [`svg/whalerein-icon-dark.svg`](svg/whalerein-icon-dark.svg) | Full-bleed `1024×1024`, `#101010` dark background | Dark-mode App Icon (iOS Dark appearance, dark UIs) |
 | [`svg/whalerein-icon-rounded.svg`](svg/whalerein-icon-rounded.svg) | Rounded square with subtle border | README, documentation, slide decks |
 | [`svg/whalerein-mark.svg`](svg/whalerein-mark.svg) | Transparent, `fill="currentColor"` | Web/CSS icons, UI components |
+| [`svg/whalerein-mark-brand.svg`](svg/whalerein-mark-brand.svg) | Transparent, `#426DA8` | Apple Icon Composer foreground layer, iOS Dark transparent foreground |
 | [`svg/whalerein-mark-dark.svg`](svg/whalerein-mark-dark.svg) | Transparent, `#202020` | Light documents, print, light-surface watermarks |
 | [`svg/whalerein-mark-light.svg`](svg/whalerein-mark-light.svg) | Transparent, `#FFFFFF` | Dark surfaces, iOS Tinted foreground, macOS template |
 | [`svg/whalerein-blueprint.svg`](svg/whalerein-blueprint.svg) | Drafting overlay | Compass-and-straightedge geometry reference |
@@ -31,6 +32,7 @@ render cleanly in Xcode, Apple Icon Composer, Figma, browsers, and print.
 | --- | --- | --- | --- |
 | [`png/whalerein-icon-1024.png`](png/whalerein-icon-1024.png) | `1024×1024` | RGB (full-bleed) | Default App Icon master (Apple HIG ready) |
 | [`png/whalerein-icon-dark-1024.png`](png/whalerein-icon-dark-1024.png) | `1024×1024` | RGB (full-bleed) | Dark-mode App Icon master |
+| [`png/whalerein-icon-tinted-1024.png`](png/whalerein-icon-tinted-1024.png) | `1024×1024` | RGBA (transparent) | iOS 18+ Tinted App Icon slot (`#FFFFFF` foreground) |
 | [`png/whalerein-icon-512.png`](png/whalerein-icon-512.png) | `512×512` | RGB (full-bleed) | Desktop, PWA, profile avatars |
 | [`png/whalerein-icon-192.png`](png/whalerein-icon-192.png) | `192×192` | RGB (full-bleed) | Web app manifests, medium previews |
 | [`png/whalerein-mark-dark-512.png`](png/whalerein-mark-dark-512.png) | `512×512` | RGBA (transparent) | Light slides and documents |
@@ -60,7 +62,7 @@ Constructed on a `1024×1024` grid with base module `u = 34 px`:
 
 ## Usage guidelines
 
-- **Apple platforms (iOS / iPadOS / Mac Catalyst)**: Always supply full-bleed `1024×1024` assets (`whalerein-icon-1024.png` / `whalerein-icon-dark-1024.png`, or `whalerein-mark-light.svg` for Tinted / Icon Composer foreground layers). Never bake rounded corners or outer drop shadows into platform icons.
+- **Apple platforms (iOS / iPadOS / Mac Catalyst)**: Supply full-bleed opaque `1024×1024` RGB assets for Default/Dark (`whalerein-icon-1024.png`, `whalerein-icon-dark-1024.png`) and transparent foreground assets for Tinted or Icon Composer (`whalerein-icon-tinted-1024.png`, `whalerein-mark-brand.svg`, `whalerein-mark-light.svg`). Never bake rounded corners or outer drop shadows into platform icons.
 - **Preserve geometry**: Do not stretch, rotate, add outlines, or alter the overpass gap ratio.
 - **Clear space**: Keep at least `15%` margin around the standalone mark (`whalerein-mark-*.svg`).
 
