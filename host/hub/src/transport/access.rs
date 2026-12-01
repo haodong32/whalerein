@@ -153,8 +153,13 @@ impl AccessClient {
             .try_clone()
             .map_err(|error| AccessError::Transport(error.to_string()))?;
         let intents = tokio::task::spawn_blocking(move || {
-            use std::io::Read as _;
+            use std::io::{Read as _, Seek as _, SeekFrom};
             let mut file = intent_file;
+            // The clone shares the writer's offset, which sits at EOF after
+            // spooling. Rewind before the manifest pass or S3 receives an
+            // empty part list and rejects the reservation.
+            file.seek(SeekFrom::Start(0))
+                .map_err(|error| AccessError::Transport(error.to_string()))?;
             let mut intents = Vec::new();
             let mut index = 0u32;
             loop {
