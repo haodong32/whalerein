@@ -184,16 +184,22 @@ fn attachment_identity_digest(
     authority: &str,
     instance: &str,
     session_id: &str,
+    device_id: &str,
     native: &crate::NativeAttachmentRef,
     bytes: Option<u64>,
 ) -> String {
     let mut hasher = sha2::Sha256::new();
-    hasher.update(b"whalerein/hub/attachment-object/v2");
+    hasher.update(b"whalerein/hub/attachment-object/v3");
     for part in [
         host_id,
         authority,
         instance,
         session_id,
+        // Access binds every attachment object to the reserving device and
+        // answers a foreign device with 403. The Host cache must therefore be
+        // device-scoped too: device B re-materializes its own object instead of
+        // reusing a reference it is not allowed to read.
+        device_id,
         native.attachment_id.as_str(),
         native.media_type.as_str(),
     ] {
@@ -214,6 +220,7 @@ fn attachment_cache_key(
     authority: &str,
     instance: &str,
     session_id: &str,
+    device_id: &str,
     native: &crate::NativeAttachmentRef,
     size: u64,
 ) -> String {
@@ -222,6 +229,7 @@ fn attachment_cache_key(
         authority,
         instance,
         session_id,
+        device_id,
         native,
         Some(native.bytes.unwrap_or(size)),
     )
@@ -230,14 +238,26 @@ fn attachment_cache_key(
 /// Single-flight identity for one native attachment occurrence. Size is not
 /// part of the key so concurrent opens of the same attachment share one native
 /// read and one upload even when only some handles carry byte metadata.
+///
+/// The flight is device-scoped for the same reason as the cache key: one
+/// Access object belongs to exactly one device.
 fn attachment_flight_key(
     host_id: &str,
     authority: &str,
     instance: &str,
     session_id: &str,
+    device_id: &str,
     native: &crate::NativeAttachmentRef,
 ) -> String {
-    attachment_identity_digest(host_id, authority, instance, session_id, native, None)
+    attachment_identity_digest(
+        host_id,
+        authority,
+        instance,
+        session_id,
+        device_id,
+        native,
+        None,
+    )
 }
 
 /// One in-flight materialization of an attachment object. Waiters observe the
@@ -1399,7 +1419,7 @@ impl HostRouter {
                 };
                 match other {
                     request_payload::Payload::OpenAttachment(open) => {
-                        self.attachment_open(device, &request.channel_id, open)
+                        self.attachment_open(device, &request.channel_id, &request.trace_id, open)
                             .await
                     }
                     other => {
@@ -2146,6 +2166,7 @@ impl HostRouter {
         &self,
         device: &DeviceId,
         channel_id: &str,
+        trace_id: &str,
         open: whalerein_proto::OpenAttachment,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let session = open.session.clone().ok_or((
@@ -2186,11 +2207,19 @@ impl HostRouter {
                 &scope.authority,
                 &instance,
                 &session.session_id,
+                device.as_str(),
                 &native_ref,
                 native_ref.bytes.unwrap_or_default(),
             );
             if let Some(metadata) = self
-                .cached_attachment_for(&scope.authority, &cache_key, &session, &open.attachment_ref)
+                .cached_attachment_for(
+                    &scope.authority,
+                    &cache_key,
+                    &session,
+                    &open.attachment_ref,
+                    device,
+                    trace_id,
+                )
                 .await
             {
                 return Ok(attachment_open_response(metadata));
@@ -2205,6 +2234,7 @@ impl HostRouter {
             &scope.authority,
             &instance,
             &session.session_id,
+            device.as_str(),
             &native_ref,
         );
         let flight = {
@@ -2227,6 +2257,7 @@ impl HostRouter {
                     &session,
                     &open.attachment_ref,
                     &native_ref,
+                    trace_id,
                 )
                 .await
             })
@@ -2258,6 +2289,7 @@ impl HostRouter {
         session: &whalerein_proto::SessionKey,
         attachment_ref: &str,
         native_ref: &crate::NativeAttachmentRef,
+        trace_id: &str,
     ) -> Result<whalerein_proto::AttachmentMetadata, (ErrorCode, String)> {
         // The pre-flight lookup normally covers byte-bearing handles. Repeat it
         // inside the flight so a concurrent winner that populated the cache in
@@ -2268,11 +2300,19 @@ impl HostRouter {
                 authority,
                 instance,
                 &session.session_id,
+                device.as_str(),
                 native_ref,
                 native_ref.bytes.unwrap_or_default(),
             );
             if let Some(metadata) = self
-                .cached_attachment_for(authority, &cache_key, session, attachment_ref)
+                .cached_attachment_for(
+                    authority,
+                    &cache_key,
+                    session,
+                    attachment_ref,
+                    device,
+                    trace_id,
+                )
                 .await
             {
                 return Ok(metadata);
@@ -2289,6 +2329,7 @@ impl HostRouter {
             authority,
             instance,
             &session.session_id,
+            device.as_str(),
             native_ref,
             opened.size,
         );
@@ -2296,7 +2337,14 @@ impl HostRouter {
         // after the open. Close it immediately on a hit so no native handle
         // outlives the request.
         if let Some(metadata) = self
-            .cached_attachment_for(authority, &cache_key, session, attachment_ref)
+            .cached_attachment_for(
+                authority,
+                &cache_key,
+                session,
+                attachment_ref,
+                device,
+                trace_id,
+            )
             .await
         {
             self.close_opened_attachment(device, &opened.handle).await?;
@@ -2366,6 +2414,7 @@ impl HostRouter {
                 channel_id,
                 &part_id,
                 expires_at,
+                trace_id,
                 &self.identity,
             )
             .await
@@ -2424,6 +2473,8 @@ impl HostRouter {
         cache_key: &str,
         session: &whalerein_proto::SessionKey,
         attachment_ref: &str,
+        device: &DeviceId,
+        trace_id: &str,
     ) -> Option<whalerein_proto::AttachmentMetadata> {
         let mut metadata = self.cached_attachment(authority, cache_key)?;
         let object_id = metadata
@@ -2433,11 +2484,20 @@ impl HostRouter {
             .map(|reference| reference.object_id.clone());
         if let (Some(object_id), Some(access)) = (object_id, self.access()) {
             match access
-                .verify_attachment_object(&object_id, &self.identity)
+                .verify_attachment_object(
+                    &object_id,
+                    &self.host_id,
+                    device.as_str(),
+                    trace_id,
+                    &self.identity,
+                )
                 .await
             {
-                Ok(true) => {}
-                Ok(false) => {
+                Ok(crate::transport::access::VerifyOutcome::Found) => {}
+                Ok(
+                    crate::transport::access::VerifyOutcome::Missing
+                    | crate::transport::access::VerifyOutcome::Mismatch,
+                ) => {
                     self.invalidate_attachment_cache_at(authority, cache_key);
                     return None;
                 }

@@ -52,6 +52,16 @@ const MaxReadersPerObject = 32
 // Object is one persisted payload metadata row.
 type Object = store.PayloadObject
 
+// StatResult is the provider-backed existence, exact length and recorded
+// ciphertext digest of one stored object. SHA256 is empty when the provider
+// cannot prove the content of the object (an unverifiable object); callers must
+// treat that as a verification failure rather than a match.
+type StatResult struct {
+	Length int64
+	Found  bool
+	SHA256 []byte
+}
+
 var objectIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // Config bounds one node's temporary ciphertext store.

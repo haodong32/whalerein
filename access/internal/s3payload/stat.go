@@ -11,12 +11,12 @@ import (
 // Stat reports whether the provider object still exists and its exact length.
 // It reads only provider metadata through HeadObject: no download plan, no
 // presigned URL and no object body is created or returned.
-func (s *Service) Stat(ctx context.Context, objectID string, now time.Time) (int64, bool, error) {
+func (s *Service) Stat(ctx context.Context, objectID string, now time.Time) (ObjectStat, error) {
 	if s == nil || s.store == nil {
-		return 0, false, fmt.Errorf("%w: service is not initialized", ErrUnavailable)
+		return ObjectStat{}, fmt.Errorf("%w: service is not initialized", ErrUnavailable)
 	}
 	if err := validateObjectID(objectID); err != nil {
-		return 0, false, err
+		return ObjectStat{}, err
 	}
 	if now.IsZero() {
 		now = s.now().UTC()
@@ -25,15 +25,19 @@ func (s *Service) Stat(ctx context.Context, objectID string, now time.Time) (int
 	}
 	object, err := s.loadObject(ctx, objectID)
 	if err != nil {
-		return 0, false, err
+		return ObjectStat{}, err
 	}
 	// Only a published, unexpired row carries a readable reference. A reserved
 	// or expired row is a miss even if a racing provider object still exists.
 	if object.State != store.PayloadReady || !object.ExpiresAt.After(now) {
-		return 0, false, nil
+		return ObjectStat{}, nil
 	}
 	if object.UploadKey == "" {
-		return 0, false, fmt.Errorf("%w: object has no provider key", ErrConflict)
+		return ObjectStat{}, fmt.Errorf("%w: object has no provider key", ErrConflict)
 	}
-	return s.headObject(ctx, object.UploadKey)
+	head, found, err := s.headObject(ctx, object.UploadKey)
+	if err != nil || !found {
+		return ObjectStat{}, err
+	}
+	return ObjectStat{Length: head.Length, Found: true, SHA256: head.Digest}, nil
 }

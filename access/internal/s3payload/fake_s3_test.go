@@ -46,8 +46,12 @@ type fakeS3 struct {
 	uploads  map[string]*fakeUpload
 	objects  map[string][]byte
 	etags    map[string]string
-	nextID   int
-	failures int
+	metadata map[string]map[string]string
+	// omitMetadata hides recorded custom metadata from HeadObject, modelling a
+	// provider or object that was written before content digests were stored.
+	omitMetadata bool
+	nextID       int
+	failures     int
 
 	// Fault injection. Tests toggle these between calls.
 	failCreate         bool
@@ -92,6 +96,7 @@ func newFakeS3(t *testing.T) *fakeS3 {
 		uploads:   map[string]*fakeUpload{},
 		objects:   map[string][]byte{},
 		etags:     map[string]string{},
+		metadata:  map[string]map[string]string{},
 	}
 	fake.server = httptest.NewServer(fake)
 	t.Cleanup(fake.server.Close)
@@ -139,6 +144,23 @@ func (f *fakeS3) setHeadHook(hook func()) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.onHead = hook
+}
+
+func (f *fakeS3) setOmitMetadata(omit bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.omitMetadata = omit
+}
+
+// setMetadataDigest rewrites the recorded content digest for one key, modelling
+// a provider whose stored metadata no longer matches the reserved object.
+func (f *fakeS3) setMetadataDigest(key, value string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.metadata[key] == nil {
+		f.metadata[key] = map[string]string{}
+	}
+	f.metadata[key]["whalerein-sha256"] = value
 }
 
 func (f *fakeS3) setHideObject(hidden bool) {
@@ -239,6 +261,16 @@ func (f *fakeS3) create(w http.ResponseWriter, r *http.Request, key string) {
 	f.nextID++
 	id := fmt.Sprintf("upload-%d", f.nextID)
 	f.uploads[id] = &fakeUpload{key: key, parts: map[int32]fakePart{}}
+	recorded := map[string]string{}
+	for name, values := range r.Header {
+		lower := strings.ToLower(name)
+		if strings.HasPrefix(lower, "x-amz-meta-") && len(values) > 0 {
+			recorded[strings.TrimPrefix(lower, "x-amz-meta-")] = values[0]
+		}
+	}
+	if len(recorded) > 0 {
+		f.metadata[key] = recorded
+	}
 	f.createCalls++
 	callback := f.onCreate
 	f.mu.Unlock()
@@ -509,6 +541,11 @@ func (f *fakeS3) headObject(w http.ResponseWriter, r *http.Request, key string) 
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(length))
 	w.Header().Set("ETag", f.etags[key])
+	if !f.omitMetadata {
+		for name, value := range f.metadata[key] {
+			w.Header().Set("x-amz-meta-"+name, value)
+		}
+	}
 	w.WriteHeader(http.StatusOK)
 	f.mu.Unlock()
 	if callback != nil {

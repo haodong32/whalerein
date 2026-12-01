@@ -44,6 +44,7 @@ type fakeBackend struct {
 
 	statLength int64
 	statFound  bool
+	statDigest []byte
 	statErr    error
 	statCalls  int
 	statRef    payload.Ref
@@ -144,10 +145,10 @@ func (f *fakeBackend) Plan(_ context.Context, _ payload.Ref) (DownloadPlan, erro
 	return f.plan, f.planErr
 }
 
-func (f *fakeBackend) Stat(_ context.Context, ref payload.Ref) (int64, bool, error) {
+func (f *fakeBackend) Stat(_ context.Context, ref payload.Ref) (payload.StatResult, error) {
 	f.statCalls++
 	f.statRef = ref
-	return f.statLength, f.statFound, f.statErr
+	return payload.StatResult{Length: f.statLength, Found: f.statFound, SHA256: f.statDigest}, f.statErr
 }
 
 func (f *fakeBackend) Cancel(context.Context, payload.Ref) error {

@@ -147,7 +147,7 @@ type Payloads interface {
 	Write(ctx context.Context, ref payload.Ref, body io.Reader) error
 	Finish(ctx context.Context, ref payload.Ref) (payload.Object, error)
 	Open(ctx context.Context, ref payload.Ref) (io.ReadCloser, payload.Object, error)
-	Stat(ctx context.Context, ref payload.Ref) (length int64, found bool, err error)
+	Stat(ctx context.Context, ref payload.Ref) (payload.StatResult, error)
 	Cancel(ctx context.Context, ref payload.Ref) error
 }
 
@@ -299,10 +299,15 @@ type Reservation struct {
 // ObjectRequest is the shared path-header envelope for upload, finish, fetch
 // and delete. RelayVersion comes from WhaleRein-Relay-Epoch.
 type ObjectRequest struct {
-	ObjectID       string
-	RelayVersion   uint32
-	BearerToken    string
-	OwnerNode      string
+	ObjectID     string
+	RelayVersion uint32
+	BearerToken  string
+	OwnerNode    string
+	// HostID is the self-declared Host identity of a signed request. Object
+	// signatures don't bind a host id, so a row that is entirely gone cannot
+	// otherwise be attributed to a Host key. It is used only for that missing
+	// row case: an existing row always verifies against its owner.
+	HostID         string
 	SignedAtUnixMs int64
 	Signature      []byte
 }
@@ -882,20 +887,29 @@ func (s *Service) Verify(ctx context.Context, req ObjectRequest) error {
 	if object.State != store.PayloadReady {
 		return fail("missing", ErrNotFound)
 	}
-	length, found, err := s.backend.Stat(ctx, refFor(object))
+	stat, err := s.backend.Stat(ctx, refFor(object))
 	if err != nil {
 		return fail("error", translate(err))
 	}
-	if !found {
+	if !stat.Found {
 		return fail("missing", ErrNotFound)
 	}
-	if length != object.Length {
-		return fail("error", fmt.Errorf("%w: provider length does not match the object", ErrContractMismatch))
+	if stat.Length != object.Length {
+		return fail("conflict", fmt.Errorf("%w: provider length does not match the object", ErrContractMismatch))
 	}
-	s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayVerify, observation.OutcomeOK, int(length))
+	// Content, not only length, decides whether the stored object is still the
+	// object the Host reserved. A provider that cannot prove a digest is
+	// unverifiable, which is a conflict, never a success.
+	if len(stat.SHA256) == 0 {
+		return fail("unverifiable", fmt.Errorf("%w: provider has no content digest", ErrConflict))
+	}
+	if !bytes.Equal(stat.SHA256, object.Digest) {
+		return fail("mismatch", ErrDigestMismatch)
+	}
+	s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayVerify, observation.OutcomeOK, int(stat.Length))
 	if s.metrics != nil {
 		s.metrics.ObserveAccessStage("relay_verify", time.Since(started), string(observation.OutcomeOK))
-		s.metrics.ObserveAccessStageBytes("relay_verify", length)
+		s.metrics.ObserveAccessStageBytes("relay_verify", stat.Length)
 	}
 	if isAttachment {
 		s.metrics.AttachmentVerified("found")
@@ -1101,6 +1115,22 @@ func (s *Service) loadObject(ctx context.Context, req ObjectRequest, verify func
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			if useDevice {
+				return store.PayloadObject{}, ErrNotFound
+			}
+			if strings.TrimSpace(req.HostID) != "" {
+				// A Host that names itself can be authenticated before the row
+				// is known to exist. Only then does a completely missing row
+				// answer 404, which lets the Host repair a lost cache entry.
+				// An unauthenticated or anonymous Host keeps the uniform 401,
+				// so object existence never leaks to a caller without a key.
+				if err := s.verifyHost(ctx, auth.RelayAuthObject, req, auth.RelayFields{
+					RelayVersion:   req.RelayVersion,
+					HostID:         req.HostID,
+					ObjectID:       req.ObjectID,
+					SignedAtUnixMs: req.SignedAtUnixMs,
+				}); err != nil {
+					return store.PayloadObject{}, err
+				}
 				return store.PayloadObject{}, ErrNotFound
 			}
 			// A Host proof is verified against the key of the Host stored on

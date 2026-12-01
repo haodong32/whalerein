@@ -3525,6 +3525,7 @@ async fn attachment_queries_require_a_session_key() {
         .attachment_open(
             &device,
             "channel",
+            "trace-test",
             whalerein_proto::OpenAttachment {
                 session: None,
                 attachment_ref: "x".into()
@@ -4149,6 +4150,7 @@ async fn attachment_open_stages_one_encrypted_object() {
         .attachment_open(
             &device_id,
             "channel",
+            "trace-test",
             whalerein_proto::OpenAttachment {
                 session: Some(whalerein_proto::SessionKey {
                     host_id: "host-1".into(),
@@ -4172,6 +4174,7 @@ async fn attachment_open_stages_one_encrypted_object() {
         .attachment_open(
             &device_id,
             "channel",
+            "trace-test",
             whalerein_proto::OpenAttachment {
                 session: Some(whalerein_proto::SessionKey {
                     host_id: "host-1".into(),
@@ -4353,6 +4356,7 @@ async fn open_attachment_metadata(
         .attachment_open(
             device_id,
             "channel",
+            "trace-test",
             whalerein_proto::OpenAttachment {
                 session: Some(whalerein_proto::SessionKey {
                     host_id: "host-1".into(),
@@ -4589,44 +4593,14 @@ fn request_body_bytes(request: &[u8]) -> &[u8] {
 }
 
 /// Serve Access requests until aborted, recording every raw request. The
-/// recorded PUT body is the exact ciphertext a Device/Core would fetch.
+/// recorded PUT body is the exact ciphertext a Device/Core would fetch. The
+/// server binds each object to its reserving device like real Access.
 async fn serve_recording_attachment_access() -> (
     crate::transport::access::AccessClient,
     Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     tokio::task::JoinHandle<()>,
 ) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let recorded = requests.clone();
-    let server = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                return;
-            };
-            let Some(request) = read_http_request(&mut stream).await else {
-                return;
-            };
-            let index = {
-                let mut requests = recorded.lock().unwrap();
-                requests.push(request);
-                requests.len() - 1
-            };
-            if stream
-                .write_all(attachment_access_response(index).as_bytes())
-                .await
-                .is_err()
-            {
-                return;
-            }
-            let _ = stream.shutdown().await;
-        }
-    });
-    (
-        crate::transport::access::AccessClient::new(format!("http://{address}")),
-        requests,
-        server,
-    )
+    serve_owned_attachment_access(204).await
 }
 
 /// The request line of one raw recorded HTTP request.
@@ -4640,6 +4614,134 @@ fn recorded_request_path(request: &[u8]) -> &str {
         .split_whitespace()
         .nth(1)
         .unwrap_or_default()
+}
+
+
+/// One Host-origin request header from a raw HTTP/1.1 request.
+fn request_header(request: &[u8], name: &str) -> Option<String> {
+    let headers_end = find_bytes(request, b"\r\n\r\n")?;
+    let headers = String::from_utf8_lossy(&request[..headers_end]);
+    headers.lines().skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case(name)
+            .then(|| value.trim().to_string())
+    })
+}
+
+/// Device-bound object ownership as real Access enforces it: a reservation
+/// belongs to exactly one device and a foreign device gets 403.
+#[derive(Default)]
+struct FakeObjectOwners {
+    owners: std::collections::HashMap<String, String>,
+}
+
+impl FakeObjectOwners {
+    fn reserve(&mut self, object_id: &str, device_id: &str) {
+        self.owners.insert(object_id.to_string(), device_id.to_string());
+    }
+
+    fn allows(&self, request: &[u8]) -> bool {
+        let Some(object_id) = recorded_object_id(request) else {
+            return true;
+        };
+        let Some(owner) = self.owners.get(&object_id) else {
+            return true;
+        };
+        request_header(request, "WhaleRein-Device-Id").as_deref() == Some(owner.as_str())
+    }
+}
+
+/// Object id named by `/v1/relay/objects/{id}...` or `PUT {id}`.
+fn recorded_object_id(request: &[u8]) -> Option<String> {
+    let path = recorded_request_path(request);
+    let rest = path.strip_prefix("/v1/relay/objects/")?;
+    let id = rest.split('/').next()?;
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+/// Serve Access requests until aborted with device-bound reservations and a
+/// unique object id per reserve. Any request that names an object from a
+/// different device fails with 403 exactly like real Access.
+async fn serve_owned_attachment_access(
+    verify_status: u16,
+) -> (
+    crate::transport::access::AccessClient,
+    Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = requests.clone();
+    let server = tokio::spawn(async move {
+        let mut owners = FakeObjectOwners::default();
+        let mut next_object = 0u64;
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Some(request) = read_http_request(&mut stream).await else {
+                return;
+            };
+            recorded.lock().unwrap().push(request.clone());
+            let method = recorded_request_line(&request)
+                .split_whitespace()
+                .next()
+                .unwrap_or_default();
+            let path = recorded_request_path(&request);
+            let is_reserve = method == "POST" && path == "/v1/relay/objects";
+            let response = if is_reserve {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request_body_bytes(&request)).unwrap_or_default();
+                let device = body
+                    .get("deviceId")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                next_object += 1;
+                let object_id = format!("{next_object:032x}");
+                owners.reserve(&object_id, &device);
+                let body = format!(
+                    r#"{{"objectId":"{object_id}","ownerNodeId":"access","uploadPath":"/v1/relay/objects/{object_id}","maxBytes":5,"expiresAtUnixMs":"99"}}"#
+                );
+                format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+            } else if !owners.allows(&request) {
+                "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string()
+            } else if path.ends_with("/verify") {
+                let reason = match verify_status {
+                    204 => "No Content",
+                    404 => "Not Found",
+                    409 => "Conflict",
+                    _ => "Internal Server Error",
+                };
+                format!(
+                    "HTTP/1.1 {verify_status} {reason}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                )
+            } else if method == "PUT" {
+                "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string()
+            } else if path.ends_with("/finish") {
+                let object_id = recorded_object_id(&request).unwrap_or_default();
+                let body = format!(r#"{{"objectId":"{object_id}","state":"ready"}}"#);
+                format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+            } else if method == "DELETE" {
+                "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+            } else {
+                "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string()
+            };
+            if stream.write_all(response.as_bytes()).await.is_err() {
+                return;
+            }
+            let _ = stream.shutdown().await;
+        }
+    });
+    (
+        crate::transport::access::AccessClient::new(format!("http://{address}")),
+        requests,
+        server,
+    )
 }
 
 fn cache_hit_verify_requests(requests: &[Vec<u8>]) -> usize {
@@ -4942,13 +5044,24 @@ async fn expired_attachment_object_is_ignored_and_replaced() {
 }
 
 #[tokio::test]
-async fn a_second_device_reuses_the_first_devices_cached_object() {
+async fn a_second_device_never_reuses_the_first_devices_cached_object() {
     let fixture = attachment_fixture().await;
-    let (access, requests, server) = serve_recording_attachment_access().await;
+    // The fake enforces exactly what real Access enforces: an object belongs to
+    // the reserving device and every other device gets 403.
+    let (access, requests, server) = serve_owned_attachment_access(204).await;
     fixture.router.set_access(access);
 
-    // Device A materializes the object once.
+    // Device A materializes its own object.
     let first = fixture.open().await.unwrap();
+    let first_object = first
+        .object
+        .as_ref()
+        .unwrap()
+        .object
+        .as_ref()
+        .unwrap()
+        .object_id
+        .clone();
     let first_key = first.object.as_ref().unwrap().key.clone();
 
     // Device B is a different grant scope with its own fresh sealed handle for
@@ -4975,6 +5088,23 @@ async fn a_second_device_reuses_the_first_devices_cached_object() {
     let metadata = open_attachment_metadata(&fixture.router, &tablet, &fixture.session_id, &handle)
         .await
         .unwrap();
+    let second_object = metadata
+        .object
+        .as_ref()
+        .unwrap()
+        .object
+        .as_ref()
+        .unwrap()
+        .object_id
+        .clone();
+    assert_ne!(
+        second_object, first_object,
+        "device B must own a distinct Access object"
+    );
+    assert_ne!(
+        metadata.object.as_ref().unwrap().key, first_key,
+        "device B re-encrypts its own object"
+    );
     assert_eq!(
         metadata.attachment_ref, handle,
         "B's reference is restamped"
@@ -4983,26 +5113,24 @@ async fn a_second_device_reuses_the_first_devices_cached_object() {
         metadata.session.as_ref().unwrap().session_id,
         fixture.session_id
     );
-    assert_eq!(metadata.object.as_ref().unwrap().key, first_key);
-    // A opened and closed one native handle; B names the object from cached
-    // byte metadata and never touches the adapter.
-    assert_eq!(fixture.adapter.attachment_open_count("reg-a"), 1);
-    assert_eq!(fixture.adapter.attachment_close_count("reg-a"), 1);
+    // Each device performed its own native open and closed exactly once.
+    assert_eq!(fixture.adapter.attachment_open_count("reg-a"), 2);
+    assert_eq!(fixture.adapter.attachment_close_count("reg-a"), 2);
 
     let captured = requests.lock().unwrap();
     assert_eq!(
         captured.len(),
-        4,
-        "B verifies and reuses the object without an upload"
+        6,
+        "device B reserves, uploads and finishes its own object"
     );
-    assert_eq!(reserve_requests(&captured), 1, "one reserve");
+    assert_eq!(reserve_requests(&captured), 2, "one reserve per device");
     assert_eq!(
         cache_hit_verify_requests(&captured),
-        1,
-        "B's cache hit verifies the payload"
+        0,
+        "both opens were misses; no cross-device cache hit verified"
     );
     assert_eq!(
-        decrypt_like_core(&metadata, request_body_bytes(&captured[1])),
+        decrypt_like_core(&metadata, request_body_bytes(&captured[4])),
         b"hello"
     );
     drop(captured);
@@ -5223,6 +5351,7 @@ async fn attachment_open_rejects_a_malformed_session_or_handle() {
         .attachment_open(
             &fixture.device_id,
             "channel",
+            "trace-test",
             whalerein_proto::OpenAttachment {
                 session: Some(whalerein_proto::SessionKey {
                     host_id: "host-1".into(),
@@ -5240,6 +5369,7 @@ async fn attachment_open_rejects_a_malformed_session_or_handle() {
         .attachment_open(
             &fixture.device_id,
             "channel",
+            "trace-test",
             whalerein_proto::OpenAttachment {
                 session: Some(whalerein_proto::SessionKey {
                     host_id: "host-1".into(),
@@ -5362,6 +5492,7 @@ fn cached_key(
         &authority,
         &instance,
         &fixture.session_id,
+        fixture.device_id.as_str(),
         native,
         size,
     );
@@ -5539,6 +5670,7 @@ async fn an_unexpired_cached_object_survives_past_the_old_five_minute_cap() {
         &authority,
         &instance,
         &fixture.session_id,
+        fixture.device_id.as_str(),
         &native,
         5,
     );
@@ -5677,15 +5809,15 @@ async fn concurrent_opens_with_fresh_references_share_one_upload() {
 #[test]
 fn attachment_cache_key_is_stable_bounded_and_scope_sensitive() {
     let native = fixture_native(Some(5));
-    let key = super::attachment_cache_key("host", "authority", "instance", "session", &native, 99);
+    let key = super::attachment_cache_key("host", "authority", "instance", "session", "device", &native, 99);
     assert_eq!(key.len(), 64, "the cache key stays one bounded digest");
     assert_eq!(
         key,
-        super::attachment_cache_key("host", "authority", "instance", "session", &native, 99)
+        super::attachment_cache_key("host", "authority", "instance", "session", "device", &native, 99)
     );
     assert_eq!(
         key,
-        super::attachment_cache_key("host", "authority", "instance", "session", &native, 1234),
+        super::attachment_cache_key("host", "authority", "instance", "session", "device", &native, 1234),
         "native bytes win over the opened-size fallback"
     );
 
@@ -5693,37 +5825,37 @@ fn attachment_cache_key_is_stable_bounded_and_scope_sensitive() {
     other.attachment_id = "att-2".into();
     assert_ne!(
         key,
-        super::attachment_cache_key("host", "authority", "instance", "session", &other, 99)
+        super::attachment_cache_key("host", "authority", "instance", "session", "device", &other, 99)
     );
     let mut other = native.clone();
     other.media_type = "image/png".into();
     assert_ne!(
         key,
-        super::attachment_cache_key("host", "authority", "instance", "session", &other, 99)
+        super::attachment_cache_key("host", "authority", "instance", "session", "device", &other, 99)
     );
     let mut other = native.clone();
     other.bytes = Some(6);
     assert_ne!(
         key,
-        super::attachment_cache_key("host", "authority", "instance", "session", &other, 5)
+        super::attachment_cache_key("host", "authority", "instance", "session", "device", &other, 5)
     );
     assert_ne!(
         key,
-        super::attachment_cache_key("host", "authority", "other", "session", &native, 99)
+        super::attachment_cache_key("host", "authority", "other", "session", "device", &native, 99)
     );
     assert_ne!(
         key,
-        super::attachment_cache_key("host", "authority", "instance", "other", &native, 99)
+        super::attachment_cache_key("host", "authority", "instance", "other", "device", &native, 99)
     );
     assert_ne!(
         key,
-        super::attachment_cache_key("other", "authority", "instance", "session", &native, 99)
+        super::attachment_cache_key("other", "authority", "instance", "session", "device", &native, 99)
     );
 
     let no_bytes = fixture_native(None);
     assert_eq!(
-        super::attachment_cache_key("host", "authority", "instance", "session", &no_bytes, 5),
-        super::attachment_cache_key("host", "authority", "instance", "session", &native, 5),
+        super::attachment_cache_key("host", "authority", "instance", "session", "device", &no_bytes, 5),
+        super::attachment_cache_key("host", "authority", "instance", "session", "device", &native, 5),
         "an opened-size fallback matches the equivalent byte-bearing identity"
     );
 }

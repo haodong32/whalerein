@@ -78,7 +78,7 @@ func (s *Service) Reserve(ctx context.Context, in ReserveInput, parts []PartInte
 	}
 	object := admission.Object
 
-	uploadID, err := s.createUpload(ctx, uploadKey)
+	uploadID, err := s.createUpload(ctx, uploadKey, in.Digest)
 	if err != nil {
 		s.scheduleCleanup(object.ObjectID)
 		return store.PayloadObject{}, nil, err

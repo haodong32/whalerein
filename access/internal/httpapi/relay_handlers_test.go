@@ -318,6 +318,7 @@ func TestRelayVerifyRouteReturnsNoContentWithoutProviderDetails(t *testing.T) {
 		RelayEpochHeader:         "6",
 		RelayHostSignedAtHeader:  "1700000000000",
 		RelayHostSignatureHeader: base64.RawURLEncoding.EncodeToString([]byte("signature")),
+		RelayHostIDHeader:        "h1",
 		RelayOwnerNodeHeader:     "node-1",
 	}
 	recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost,
@@ -332,6 +333,7 @@ func TestRelayVerifyRouteReturnsNoContentWithoutProviderDetails(t *testing.T) {
 		fake.lastVerify.RelayVersion != relay.Epoch ||
 		fake.lastVerify.SignedAtUnixMs != 1_700_000_000_000 ||
 		string(fake.lastVerify.Signature) != "signature" ||
+		fake.lastVerify.HostID != "h1" ||
 		fake.lastVerify.OwnerNode != "node-1" {
 		t.Fatalf("verify request = %+v", fake.lastVerify)
 	}

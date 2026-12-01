@@ -20,8 +20,13 @@ const (
 	RelayEpochHeader         = "WhaleRein-Relay-Epoch"
 	RelayHostSignedAtHeader  = "WhaleRein-Host-Signed-At-Unix-Ms"
 	RelayHostSignatureHeader = "WhaleRein-Host-Signature"
-	RelayOwnerNodeHeader     = "WhaleRein-Owner-Node"
-	ObjectExpiresHeader      = "WhaleRein-Object-Expires-At-Unix-Ms"
+	// RelayHostIDHeader is the optional self-declared Host identity on verify.
+	// The object signature doesn't bind a host id, so this is the only way to
+	// authenticate a request whose object row is entirely gone: without it the
+	// response stays the uniform 401 instead of a 404 existence signal.
+	RelayHostIDHeader    = "WhaleRein-Host-Id"
+	RelayOwnerNodeHeader = "WhaleRein-Owner-Node"
+	ObjectExpiresHeader  = "WhaleRein-Object-Expires-At-Unix-Ms"
 )
 
 // RelayService is the ciphertext directory boundary used by HTTP. Handlers
@@ -251,6 +256,7 @@ func (s *Server) handleRelayVerify(w http.ResponseWriter, r *http.Request, param
 		RelayVersion:   epoch,
 		BearerToken:    token,
 		OwnerNode:      r.Header.Get(RelayOwnerNodeHeader),
+		HostID:         strings.TrimSpace(r.Header.Get(RelayHostIDHeader)),
 		SignedAtUnixMs: relaySignedAtHeader(r),
 		Signature:      relaySignatureHeader(r),
 	})

@@ -131,6 +131,21 @@ type DownloadPlan struct {
 	Digest    []byte
 }
 
+// ObjectStat is the provider-backed length and recorded ciphertext digest of
+// one object. SHA256 is empty when the provider exposes no digest metadata, so
+// the caller can distinguish "absent" from "unverifiable".
+type ObjectStat struct {
+	Length int64
+	Found  bool
+	SHA256 []byte
+}
+
+// digestMetadataKey is the provider metadata key that records the ciphertext
+// SHA-256 at multipart creation. AWS-style providers expose it as
+// x-amz-meta-whalerein-sha256 and COS as x-cos-meta-whalerein-sha256; the SDK
+// strips the provider prefix and hands the suffix back in Metadata.
+const digestMetadataKey = "whalerein-sha256"
+
 // ReserveInput is one S3 admission request. The identity fields are persisted
 // unchanged; expiry is the hard object lifetime.
 type ReserveInput struct {

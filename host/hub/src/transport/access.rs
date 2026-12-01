@@ -18,6 +18,19 @@ pub enum AccessError {
     InvalidBody,
 }
 
+/// Classification of one provider-backed attachment verify.
+///
+/// `Found` is the only outcome that may serve a cached object. `Missing` and
+/// `Mismatch` are definitive deaths: the Host deletes the old Access object and
+/// the local row, then re-materializes. Transport and 5xx failures are errors so
+/// the caller can fail closed after bounded retries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyOutcome {
+    Found,
+    Missing,
+    Mismatch,
+}
+
 /// One Host-issued pairing invitation.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Invitation {
@@ -114,6 +127,7 @@ impl AccessClient {
         channel_id: &str,
         part_id: &str,
         expires_at_unix_ms: i64,
+        trace_id: &str,
         identity: &HostIdentity,
     ) -> Result<whalerein_proto::PayloadReference, AccessError> {
         use md5::Digest as _;
@@ -284,7 +298,7 @@ impl AccessClient {
             let file = tokio::fs::File::open(path)
                 .await
                 .map_err(|error| AccessError::Transport(error.to_string()))?;
-            let response = self
+            let mut request = self
                 .http
                 .put(upload_url)
                 .header("WhaleRein-Relay-Epoch", "6")
@@ -293,7 +307,13 @@ impl AccessClient {
                     upload_signed_at.to_string(),
                 )
                 .header("WhaleRein-Host-Signature", signature)
-                .header(reqwest::header::CONTENT_LENGTH, bytes_len.to_string())
+                .header("WhaleRein-Host-Id", host_id)
+                .header("WhaleRein-Device-Id", device_id)
+                .header(reqwest::header::CONTENT_LENGTH, bytes_len.to_string());
+            if !trace_id.is_empty() {
+                request = request.header("x-whalerein-trace-id", trace_id);
+            }
+            let response = request
                 .body(reqwest::Body::from(file))
                 .send()
                 .await
@@ -311,13 +331,15 @@ impl AccessClient {
         );
         let finish_signature =
             URL_SAFE_NO_PAD.encode(identity.sign_authorization(finish_message.as_bytes()));
-        let response = self
+        let mut request = self
             .http
             .post(format!(
                 "{}/v1/relay/objects/{object_id}/finish",
                 self.base_url
             ))
             .header("content-type", "application/json")
+            .header("WhaleRein-Host-Id", host_id)
+            .header("WhaleRein-Device-Id", device_id)
             .json(&serde_json::json!({
                 "relayVersion": 6,
                 "ciphertextBytes": bytes_len,
@@ -325,7 +347,11 @@ impl AccessClient {
                 "completedParts": completed,
                 "signedAtUnixMs": finish_signed_at,
                 "signature": finish_signature,
-            }))
+            }));
+        if !trace_id.is_empty() {
+            request = request.header("x-whalerein-trace-id", trace_id);
+        }
+        let response = request
             .send()
             .await
             .map_err(|error| AccessError::Transport(error.to_string()))?;
@@ -733,12 +759,15 @@ impl AccessClient {
     pub async fn verify_attachment_object(
         &self,
         object_id: &str,
+        host_id: &str,
+        device_id: &str,
+        trace_id: &str,
         identity: &HostIdentity,
-    ) -> Result<bool, AccessError> {
+    ) -> Result<VerifyOutcome, AccessError> {
         let signed_at = crate::util::now_unix_ms();
         let message = format!("whalerein/v1/relay|object|6|{object_id}|{signed_at}");
         let signature = URL_SAFE_NO_PAD.encode(identity.sign_authorization(message.as_bytes()));
-        let response = self
+        let mut request = self
             .http
             .post(format!(
                 "{}/v1/relay/objects/{object_id}/verify",
@@ -747,17 +776,36 @@ impl AccessClient {
             .header("WhaleRein-Relay-Epoch", "6")
             .header("WhaleRein-Host-Signed-At-Unix-Ms", signed_at.to_string())
             .header("WhaleRein-Host-Signature", signature)
+            // A2: Access authenticates the Host before the row lookup so an
+            // authenticated missing row answers 404 instead of an
+            // anti-enumeration 401.
+            .header("WhaleRein-Host-Id", host_id)
+            // Access binds the reservation to one device. The Host passes the
+            // open's device so a mis-scoped cache hit is rejected here instead
+            // of handing the client an object it may not read.
+            .header("WhaleRein-Device-Id", device_id);
+        if !trace_id.is_empty() {
+            request = request.header("x-whalerein-trace-id", trace_id);
+        }
+        let response = request
             .send()
             .await
             .map_err(|error| AccessError::Transport(error.to_string()))?;
-        if response.status().is_success() {
-            return Ok(true);
+        let status = response.status();
+        if status.is_success() {
+            return Ok(VerifyOutcome::Found);
         }
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(false);
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(VerifyOutcome::Missing);
+        }
+        if status == reqwest::StatusCode::CONFLICT {
+            // A3: the provider object exists but its content digest or
+            // metadata no longer matches the reservation. Treat it as dead so
+            // the Host re-materializes instead of serving corrupt bytes.
+            return Ok(VerifyOutcome::Mismatch);
         }
         Err(AccessError::Rejected {
-            status: response.status().as_u16(),
+            status: status.as_u16(),
         })
     }
 

@@ -1,6 +1,7 @@
 package s3payload
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -90,7 +91,7 @@ func (s *Service) Finish(ctx context.Context, objectID string, parts []PartResul
 // completion from an upload that genuinely vanished. Only an exact provider
 // object can be published.
 func (s *Service) reconcileAfterMissingUpload(ctx context.Context, object store.PayloadObject, now time.Time) (store.PayloadObject, error) {
-	length, found, err := s.headObject(ctx, object.UploadKey)
+	head, found, err := s.headObject(ctx, object.UploadKey)
 	if err != nil {
 		return store.PayloadObject{}, ambiguousError("verify completed object")
 	}
@@ -98,9 +99,9 @@ func (s *Service) reconcileAfterMissingUpload(ctx context.Context, object store.
 		s.scheduleCleanup(object.ObjectID)
 		return store.PayloadObject{}, fmt.Errorf("%w: multipart upload no longer exists", ErrFailed)
 	}
-	if length != object.Length {
+	if err := verifyProviderContent(object, head); err != nil {
 		s.scheduleCleanup(object.ObjectID)
-		return store.PayloadObject{}, fmt.Errorf("%w: %w", ErrFailed, ErrLengthMismatch)
+		return store.PayloadObject{}, err
 	}
 	return s.confirmObject(ctx, object, now)
 }
@@ -108,17 +109,33 @@ func (s *Service) reconcileAfterMissingUpload(ctx context.Context, object store.
 // confirmCompleted verifies a successful completion before publication. The
 // provider receipt is not trusted for length: only HeadObject decides.
 func (s *Service) confirmCompleted(ctx context.Context, object store.PayloadObject, now time.Time) (store.PayloadObject, error) {
-	length, found, err := s.headObject(ctx, object.UploadKey)
+	head, found, err := s.headObject(ctx, object.UploadKey)
 	if err != nil || !found {
 		// The completion succeeded, so absence here is a consistency question,
 		// not a definitive failure. Preserve the reservation and reconcile.
 		return store.PayloadObject{}, ambiguousError("verify completed object")
 	}
-	if length != object.Length {
+	if err := verifyProviderContent(object, head); err != nil {
 		s.scheduleCleanup(object.ObjectID)
-		return store.PayloadObject{}, fmt.Errorf("%w: %w", ErrFailed, ErrLengthMismatch)
+		return store.PayloadObject{}, err
 	}
 	return s.confirmObject(ctx, object, now)
+}
+
+// verifyProviderContent requires the provider to prove both the reserved
+// length and the reserved ciphertext digest. A provider without digest
+// metadata cannot prove content and is rejected rather than published.
+func verifyProviderContent(object store.PayloadObject, head providerHead) error {
+	if head.Length != object.Length {
+		return fmt.Errorf("%w: %w", ErrFailed, ErrLengthMismatch)
+	}
+	if len(head.Digest) == 0 {
+		return fmt.Errorf("%w: provider has no content digest", ErrFailed)
+	}
+	if !bytes.Equal(head.Digest, object.Digest) {
+		return fmt.Errorf("%w: provider content digest does not match the reservation", ErrFailed)
+	}
+	return nil
 }
 
 // confirmObject durably publishes one verified object. A store error after the

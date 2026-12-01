@@ -191,11 +191,11 @@ async fn a_rejected_relay_fetch_is_typed() {
 async fn verify_attachment_object_uses_the_host_object_signature() {
     let identity = HostIdentity::generate();
     let (url, captured) = serve_once(204, "").await;
-    let exists = AccessClient::new(url)
-        .verify_attachment_object("0123456789abcdef0123456789abcdef", &identity)
+    let outcome = AccessClient::new(url)
+        .verify_attachment_object("0123456789abcdef0123456789abcdef", "host-1", "device-1", "trace-1", &identity)
         .await
         .unwrap();
-    assert!(exists);
+    assert_eq!(outcome, super::VerifyOutcome::Found);
     let request = captured.await.unwrap();
     assert!(request.starts_with("POST /v1/relay/objects/0123456789abcdef0123456789abcdef/verify "));
     let header = |name: &str| {
@@ -206,6 +206,9 @@ async fn verify_attachment_object_uses_the_host_object_signature() {
         })
     };
     assert_eq!(header("WhaleRein-Relay-Epoch").as_deref(), Some("6"));
+    assert_eq!(header("WhaleRein-Host-Id").as_deref(), Some("host-1"));
+    assert_eq!(header("WhaleRein-Device-Id").as_deref(), Some("device-1"));
+    assert_eq!(header("x-whalerein-trace-id").as_deref(), Some("trace-1"));
     let signed_at = header("WhaleRein-Host-Signed-At-Unix-Ms")
         .unwrap()
         .parse::<i64>()
@@ -229,20 +232,26 @@ async fn verify_attachment_object_uses_the_host_object_signature() {
 #[tokio::test]
 async fn verify_attachment_object_distinguishes_missing_and_rejected() {
     let (url, captured) = serve_once(404, "{}").await;
-    let exists = AccessClient::new(url)
+    let outcome = AccessClient::new(url)
         .verify_attachment_object(
             "0123456789abcdef0123456789abcdef",
+            "host-1",
+            "device-1",
+            "trace-1",
             &HostIdentity::generate(),
         )
         .await
         .unwrap();
-    assert!(!exists);
+    assert_eq!(outcome, super::VerifyOutcome::Missing);
     let _ = captured.await;
 
     let (url, captured) = serve_once(503, "{}").await;
     let error = AccessClient::new(url)
         .verify_attachment_object(
             "0123456789abcdef0123456789abcdef",
+            "host-1",
+            "device-1",
+            "trace-1",
             &HostIdentity::generate(),
         )
         .await

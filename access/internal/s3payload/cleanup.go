@@ -1,6 +1,7 @@
 package s3payload
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -289,13 +290,14 @@ func (s *Service) Recover(ctx context.Context) error {
 	}
 	repairs := 0
 	for _, object := range pending {
-		length, found, err := s.headObject(ctx, object.UploadKey)
+		head, found, err := s.headObject(ctx, object.UploadKey)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
 		if found {
-			if object.State == store.PayloadReserved && object.ExpiresAt.After(now) && length == object.Length {
+			if object.State == store.PayloadReserved && object.ExpiresAt.After(now) &&
+				head.Length == object.Length && len(head.Digest) > 0 && bytes.Equal(head.Digest, object.Digest) {
 				if _, err := s.confirmObject(ctx, object, now); err == nil {
 					repairs++
 					continue

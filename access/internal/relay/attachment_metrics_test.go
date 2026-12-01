@@ -67,6 +67,7 @@ func TestAttachmentMetricsFollowObjectLifecycle(t *testing.T) {
 
 	payloads.statLength = object.Length
 	payloads.statFound = true
+	payloads.statDigest = object.Digest
 	if err := service.Verify(context.Background(), attachmentMetricsRequest(object.ObjectID)); err != nil {
 		t.Fatal(err)
 	}
@@ -141,6 +142,7 @@ func TestNonAttachmentObjectsDoNotTouchAttachmentMetrics(t *testing.T) {
 	_ = fetched.Body.Close()
 	payloads.statLength = object.Length
 	payloads.statFound = true
+	payloads.statDigest = object.Digest
 	if err := service.Verify(context.Background(), attachmentMetricsRequest(object.ObjectID)); err != nil {
 		t.Fatal(err)
 	}

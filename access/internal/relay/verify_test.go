@@ -25,7 +25,7 @@ func verifyRequest(object store.PayloadObject) ObjectRequest {
 }
 
 func TestVerifyUsesObjectSignatureAndExactLength(t *testing.T) {
-	backend := &fakeBackend{statFound: true, statLength: 4}
+	backend := &fakeBackend{statFound: true, statLength: 4, statDigest: digestOf([]byte("body"))}
 	service, authority, metadata := newBackendService(t, backend)
 	object := testObject()
 	metadata.grant = testGrant()
@@ -91,7 +91,7 @@ func TestVerifyReportsMissingAndMismatchedObjects(t *testing.T) {
 }
 
 func TestVerifyRequiresHostSignatureAndLiveGrant(t *testing.T) {
-	backend := &fakeBackend{statFound: true, statLength: 4}
+	backend := &fakeBackend{statFound: true, statLength: 4, statDigest: digestOf([]byte("body"))}
 	service, _, metadata := newBackendService(t, backend)
 	object := testObject()
 	metadata.grant = testGrant()
@@ -122,7 +122,7 @@ func TestVerifyRequiresHostSignatureAndLiveGrant(t *testing.T) {
 func TestVerifyIsDisabledWhenTheDirectoryIsDisabled(t *testing.T) {
 	service, _, _, _ := newTestService(t, false)
 	object := testObject()
-	service.backend = &fakeBackend{statFound: true, statLength: 4}
+	service.backend = &fakeBackend{statFound: true, statLength: 4, statDigest: digestOf([]byte("body"))}
 	err := service.Verify(context.Background(), verifyRequest(object))
 	if !errors.Is(err, ErrDisabled) {
 		t.Fatalf("disabled verify = %v, want ErrDisabled", err)

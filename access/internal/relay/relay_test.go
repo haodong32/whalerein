@@ -896,6 +896,7 @@ type fakePayloads struct {
 	openErr    error
 	statLength int64
 	statFound  bool
+	statDigest []byte
 	statErr    error
 	statRef    payload.Ref
 	cancelled  int
@@ -948,7 +949,7 @@ func (f *fakePayloads) Cancel(context.Context, payload.Ref) error {
 	return f.cancelErr
 }
 
-func (f *fakePayloads) Stat(_ context.Context, ref payload.Ref) (int64, bool, error) {
+func (f *fakePayloads) Stat(_ context.Context, ref payload.Ref) (payload.StatResult, error) {
 	f.statRef = ref
-	return f.statLength, f.statFound, f.statErr
+	return payload.StatResult{Length: f.statLength, Found: f.statFound, SHA256: f.statDigest}, f.statErr
 }

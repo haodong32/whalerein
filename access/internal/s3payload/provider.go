@@ -3,9 +3,11 @@ package s3payload
 import (
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -87,13 +89,16 @@ func definitiveError(operation string, err error) error {
 	return fmt.Errorf("%w: %s rejected (%s)", ErrFailed, operation, providerCode(err))
 }
 
-// createUpload creates exactly one multipart upload for the reserved key.
-func (s *Service) createUpload(ctx context.Context, key string) (string, error) {
+// createUpload creates exactly one multipart upload for the reserved key. The
+// reserved ciphertext digest travels as provider metadata so verification can
+// later compare content, not just length, without reading the object body.
+func (s *Service) createUpload(ctx context.Context, key string, digest []byte) (string, error) {
 	callCtx, cancel := s.providerContext(ctx, s.config.UploadTimeout)
 	defer cancel()
 	out, err := s.client.CreateMultipartUpload(callCtx, &s3.CreateMultipartUploadInput{
-		Bucket: aws.String(s.config.Bucket),
-		Key:    aws.String(key),
+		Bucket:   aws.String(s.config.Bucket),
+		Key:      aws.String(key),
+		Metadata: map[string]string{digestMetadataKey: hex.EncodeToString(digest)},
 	})
 	if err != nil {
 		return "", unavailableError("create multipart upload", err)
@@ -161,9 +166,19 @@ func (s *Service) completeUpload(ctx context.Context, objectKey, uploadID string
 	return nil
 }
 
-// headObject reports the exact provider object length. found=false is a
-// definitive absence (404); an error is an unreadable/ambiguous outcome.
-func (s *Service) headObject(ctx context.Context, key string) (length int64, found bool, err error) {
+// providerHead is the metadata HeadObject can prove about one object.
+type providerHead struct {
+	Length int64
+	// Digest is the ciphertext SHA-256 recorded at upload. It is nil when the
+	// provider exposes no valid digest metadata, which makes content
+	// verification impossible for that object.
+	Digest []byte
+}
+
+// headObject reports the exact provider object length and recorded digest.
+// found=false is a definitive absence (404); an error is an unreadable or
+// ambiguous outcome.
+func (s *Service) headObject(ctx context.Context, key string) (providerHead, bool, error) {
 	callCtx, cancel := s.providerContext(ctx, s.config.ReadTimeout)
 	defer cancel()
 	out, err := s.client.HeadObject(callCtx, &s3.HeadObjectInput{
@@ -173,15 +188,33 @@ func (s *Service) headObject(ctx context.Context, key string) (length int64, fou
 	if err != nil {
 		switch classifyProviderError(err) {
 		case providerNotFound:
-			return 0, false, nil
+			return providerHead{}, false, nil
 		default:
-			return 0, false, unavailableError("head object", err)
+			return providerHead{}, false, unavailableError("head object", err)
 		}
 	}
 	if out == nil || out.ContentLength == nil {
-		return 0, false, fmt.Errorf("%w: head object returned no length", ErrUnavailable)
+		return providerHead{}, false, fmt.Errorf("%w: head object returned no length", ErrUnavailable)
 	}
-	return *out.ContentLength, true, nil
+	return providerHead{Length: *out.ContentLength, Digest: metadataDigest(out.Metadata)}, true, nil
+}
+
+// metadataDigest decodes the ciphertext digest from provider metadata. It
+// accepts every provider spelling of the same key and requires a full SHA-256;
+// anything malformed is treated as absent so verification fails closed.
+func metadataDigest(metadata map[string]string) []byte {
+	for name, value := range metadata {
+		lower := strings.ToLower(strings.TrimSpace(name))
+		if lower != digestMetadataKey && lower != "x-cos-meta-"+digestMetadataKey &&
+			lower != "x-amz-meta-"+digestMetadataKey {
+			continue
+		}
+		digest, err := hex.DecodeString(strings.TrimSpace(value))
+		if err == nil && len(digest) == 32 {
+			return digest
+		}
+	}
+	return nil
 }
 
 func (s *Service) presignGet(ctx context.Context, key string, ttl time.Duration) (string, error) {

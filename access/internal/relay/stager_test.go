@@ -85,8 +85,8 @@ func (p *stagerPayloads) Cancel(_ context.Context, ref payload.Ref) error {
 
 // Stat satisfies the local Payloads seam used by the shared backend adapter;
 // staging never verifies an object.
-func (p *stagerPayloads) Stat(context.Context, payload.Ref) (int64, bool, error) {
-	return 0, false, nil
+func (p *stagerPayloads) Stat(context.Context, payload.Ref) (payload.StatResult, error) {
+	return payload.StatResult{}, nil
 }
 
 // Open satisfies the local Payloads seam used by the shared backend adapter;

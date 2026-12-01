@@ -66,6 +66,7 @@ async fn upload_spooled_file(
             "channel-1",
             "part-1",
             whalerein_hub::util::now_unix_ms() + 60_000,
+            "trace-test",
             &HostIdentity::generate(),
         )
         .await
@@ -396,6 +397,7 @@ async fn attachment_uploads_keep_the_requested_expiry() {
             "channel-1",
             "part-1",
             expiry,
+            "trace-test",
             &identity,
         )
         .await
