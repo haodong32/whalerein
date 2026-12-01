@@ -8,6 +8,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/whalerein/whalerein/access/internal/store"
 )
 
 const (
@@ -86,7 +87,7 @@ func (s *Service) liveUploadIDs(ctx context.Context) (map[string]bool, error) {
 	now := s.now().UTC()
 	live := make(map[string]bool, len(rows))
 	for _, object := range rows {
-		if object.UploadID == "" || object.State != "reserved" || !object.ExpiresAt.After(now) {
+		if object.UploadID == "" || object.State != store.PayloadReserved || !object.ExpiresAt.After(now) {
 			continue
 		}
 		live[object.UploadID] = true
