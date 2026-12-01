@@ -1567,6 +1567,20 @@ mod tests {
     }
 
     #[test]
+    fn attachment_reference_accepts_host_scoped_handle_and_rejects_more() {
+        let session = || SessionKey::new("host-1", "session-1").unwrap();
+        // A Host-scoped opaque handle carries host/authority/instance/session/
+        // device scope plus the native reference, so the full bound must fit.
+        let reference = AttachmentReference::new(session(), "a".repeat(2048));
+        assert!(reference.validate().is_ok());
+        let oversized = AttachmentReference::new(session(), "a".repeat(2049));
+        assert!(oversized.validate().is_err());
+        // The wider occurrence identity still cannot carry the AAD separator.
+        let ambiguous = AttachmentReference::new(session(), format!("{}|x", "a".repeat(2000)));
+        assert!(ambiguous.validate().is_err());
+    }
+
+    #[test]
     fn save_error_codes_are_stable_and_path_free() {
         let cases = [
             (std::io::ErrorKind::PermissionDenied, "permission_denied"),

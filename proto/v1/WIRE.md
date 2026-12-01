@@ -122,16 +122,20 @@ AAD inputs ambiguous. The shared validator is `whalerein_proto::validate_id`.
 | `request_id`, `command_id`, `channel_id`, `claim_id`, `approval_id`, `delivery_id`, `message_id`, `block_id`, `batch_id`, `item_id`, `call_id`, `transfer_id`, `projection_id` | 128 | printable ASCII, no `|`; `command_id` may be empty |
 | `host_id`, `device_id` | 200 | printable ASCII, no `|` |
 | `trace_id`, `watch_id`, `wait_id` | 64 | printable ASCII, no `|` |
-| `session_id`, `attachment_ref`, `part_id` | 512 | UTF-8 without control characters or `|` |
+| `session_id`, `part_id` | 512 | UTF-8 without control characters or `|` |
+| `attachment_ref` | 2048 | UTF-8 without control characters or `|` |
 | `object_id` | 32 | exactly 32 lowercase hexadecimal characters |
 | `owner_node_id` | 128 | printable ASCII, no `|` |
 | History cursor, `source_locator`, `continuation` | 4096 | UTF-8 without control characters or `|`; a cursor may be empty at the origin |
 
 `attachment_ref` is an opaque Source occurrence identity, not a path or digest.
-`source_locator` and `continuation` are opaque Core/Source evidence and are never
-parsed by a client. An attachment object is additionally bound to the authenticated
-device, Host, session, channel and occurrence by the Host; the reference alone
-is never authority.
+A Host may use a Host-scoped handle that carries the Host, authority, instance,
+session and Device scope plus the native occurrence reference; that is why its
+bound is wider than a bare session id. It remains opaque evidence and never
+authority. `source_locator` and `continuation` are opaque Core/Source evidence
+and are never parsed by a client. An attachment object is additionally bound to
+the authenticated device, Host, session, channel and occurrence by the Host;
+the reference alone is never authority.
 
 `object_id`, `owner_node_id`, a digest and a length locate an object only. They
 never authorize a read, replace a grant, or extend an expiry. Access resolves

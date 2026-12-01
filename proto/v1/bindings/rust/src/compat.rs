@@ -428,9 +428,15 @@ impl IdKind {
 
     /// Maximum encoded length in bytes. The values bound logs, database rows
     /// and AAD inputs without constraining native session identifiers.
+    ///
+    /// An attachment reference may be a Host-scoped opaque handle carrying the
+    /// Host, authority, instance, session and device scope plus the native
+    /// occurrence reference. It is therefore wider than a bare session id; the
+    /// extra room never authorizes a read on its own.
     pub fn max_bytes(self) -> usize {
         match self {
-            Self::Session | Self::Attachment => 512,
+            Self::Session => 512,
+            Self::Attachment => 2048,
             Self::Cursor | Self::Locator | Self::Continuation => 4096,
             Self::Host | Self::Device => 200,
             Self::Trace | Self::Watch | Self::Wait => 64,
@@ -780,5 +786,27 @@ mod tests {
         }
         .message()
         .contains("request_id"));
+    }
+
+    #[test]
+    fn attachment_reference_accepts_a_host_scoped_handle_bound() {
+        assert_eq!(IdKind::Attachment.max_bytes(), 2048);
+        assert!(validate_id(IdKind::Attachment, &"a".repeat(2048)).is_ok());
+        assert_eq!(
+            validate_id(IdKind::Attachment, &"a".repeat(2049)),
+            Err(IdError {
+                kind: IdKind::Attachment,
+                problem: IdProblem::TooLong
+            })
+        );
+        // The wider occurrence identity does not relax the bare session bound.
+        assert_eq!(IdKind::Session.max_bytes(), 512);
+        assert_eq!(
+            validate_id(IdKind::Session, &"a".repeat(513)),
+            Err(IdError {
+                kind: IdKind::Session,
+                problem: IdProblem::TooLong
+            })
+        );
     }
 }

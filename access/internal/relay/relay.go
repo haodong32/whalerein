@@ -1060,17 +1060,34 @@ func (s *Service) verifyHost(ctx context.Context, purpose string, req ObjectRequ
 // checkDeviceScope binds a Device caller to the stored reservation. A Device
 // can never read another Device's object, and a session-bound object requires
 // the same managed session.
+//
+// An ATTACHMENT_PART is the one exception: the Host reserved the part under its
+// login session, but the CLI presents a Device bearer that is not session
+// scoped. The part stays bound to the same Host, Device and live grant
+// revisions, so the Device may read exactly that attachment part. Every other
+// purpose keeps the strict session equality, and no Host signature is needed on
+// the bearer path.
 func (s *Service) checkDeviceScope(ctx context.Context, identity auth.Identity, object store.PayloadObject) error {
 	if object.DeviceID == "" || identity.DeviceID != object.DeviceID {
 		return ErrForbidden
 	}
-	if (object.RequestID != "" || object.AppSession != "") && identity.SessionID != object.AppSession {
+	if (object.RequestID != "" || object.AppSession != "") &&
+		identity.SessionID != object.AppSession &&
+		!attachmentPartObject(object) {
 		return ErrForbidden
 	}
 	if err := s.auth.AuthorizeHost(ctx, identity, object.HostID); err != nil {
 		return translateAuth(err)
 	}
 	return nil
+}
+
+// attachmentPartObject recognizes a stored attachment-part occurrence. It never
+// has a query request id; a row that claims one keeps the strict session rule.
+func attachmentPartObject(object store.PayloadObject) bool {
+	return object.Purpose == whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_ATTACHMENT_PART.String() &&
+		object.PartID != "" &&
+		object.RequestID == ""
 }
 
 // activeGrant reads the authoritative grant row, requires it to be active and
