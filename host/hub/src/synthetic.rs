@@ -94,6 +94,8 @@ pub struct SyntheticAttachment {
     pub media_type: String,
     pub name: String,
     pub data: Vec<u8>,
+    /// Declared byte length. `None` reports the actual data length.
+    pub declared_size: Option<u64>,
 }
 
 /// One synthetic instance description.
@@ -190,6 +192,27 @@ impl SyntheticInstanceSpec {
             media_type: media_type.to_string(),
             name: name.to_string(),
             data,
+            declared_size: None,
+        });
+        self
+    }
+
+    /// Add one attachment whose open reports a size that may differ from the
+    /// bytes it later pulls. Used to prove the Host never caches a mismatch.
+    pub fn with_attachment_declared_size(
+        mut self,
+        reference: &str,
+        media_type: &str,
+        name: &str,
+        data: Vec<u8>,
+        declared_size: u64,
+    ) -> Self {
+        self.attachments.push(SyntheticAttachment {
+            reference: reference.to_string(),
+            media_type: media_type.to_string(),
+            name: name.to_string(),
+            data,
+            declared_size: Some(declared_size),
         });
         self
     }
@@ -716,7 +739,9 @@ impl AgentConnection for SyntheticConnection {
             native_handle: attachment.reference.clone(),
             media_type: attachment.media_type.clone(),
             name: attachment.name.clone(),
-            size: attachment.data.len() as u64,
+            size: attachment
+                .declared_size
+                .unwrap_or(attachment.data.len() as u64),
         })
     }
 

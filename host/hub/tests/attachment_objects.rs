@@ -55,9 +55,10 @@ async fn upload_spooled_file(
     bytes_len: u64,
     url: String,
 ) -> Result<whalerein_proto::PayloadReference, whalerein_hub::transport::access::AccessError> {
+    let file = std::fs::File::open(path).unwrap();
     AccessClient::new(url)
         .upload_attachment_file(
-            path,
+            &file,
             bytes_len,
             &[3u8; 32],
             "host-1",
@@ -399,9 +400,10 @@ async fn attachment_uploads_keep_the_requested_expiry() {
         ]
     })
     .await;
+    let file = std::fs::File::open(&path).unwrap();
     let reference = AccessClient::new(url)
         .upload_attachment_file(
-            &path,
+            &file,
             5,
             &[3u8; 32],
             "host-1",

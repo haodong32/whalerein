@@ -17,14 +17,17 @@ use sha2::{Digest as _, Sha256};
 
 use super::attachment_stream::{FrameEncryptor, FRAME_BYTES};
 
-fn remove_spool_file(path: &Path) {
+fn remove_spool_file(path: &Path) -> Option<()> {
     // A successful upload may have removed the file already; a retry after an
     // error may find it gone too. Only a real removal failure is ignored here,
     // because Drop cannot report it or retry safely.
-    let _ = std::fs::remove_file(path);
+    std::fs::remove_file(path).ok()
 }
 
 pub struct SpooledAttachment {
+    /// The exact file handle the spool wrote. Uploads reuse it instead of
+    /// reopening the path, which removes the symlink/rename TOCTOU window.
+    file: Option<File>,
     pub path: PathBuf,
     pub ciphertext_bytes: u64,
     pub ciphertext_sha256: [u8; 32],
@@ -32,8 +35,17 @@ pub struct SpooledAttachment {
     pub plaintext_sha256: [u8; 32],
 }
 
+impl SpooledAttachment {
+    /// The already-open spool file for an upload.
+    pub fn file(&self) -> &File {
+        self.file.as_ref().expect("spool file")
+    }
+}
+
 impl Drop for SpooledAttachment {
     fn drop(&mut self) {
+        // Close before unlinking; Windows refuses to remove an open file.
+        self.file.take();
         remove_spool_file(&self.path);
     }
 }
@@ -56,11 +68,16 @@ impl Spooler {
             "whalerein-attachment-{}",
             hex::encode(crate::util::random_bytes(16))
         ));
-        let file = File::options()
-            .create_new(true)
-            .write(true)
-            .read(true)
-            .open(&path)?;
+        let mut options = File::options();
+        options.create_new(true).write(true).read(true);
+        // SEC-8: a spool holds encrypted plaintext-derived frames, so it must
+        // not be world-readable even with a permissive umask.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = options.open(&path)?;
         Ok(Self {
             file: Some(file),
             path: Some(path),
@@ -97,7 +114,9 @@ impl Spooler {
         // Take the path only after every fallible step succeeded. Until then a
         // Drop removes the partial file.
         let path = self.path.take().expect("spool path");
+        let file = self.file.take().expect("spool file");
         Ok(SpooledAttachment {
+            file: Some(file),
             path,
             ciphertext_bytes: self.ciphertext_bytes,
             ciphertext_sha256,
@@ -131,12 +150,46 @@ impl Drop for Spooler {
     }
 }
 
-pub fn read_part(path: &Path, offset: u64, length: usize) -> std::io::Result<Vec<u8>> {
-    let mut file = File::open(path)?;
+/// Read one byte range from an already-open spool handle.
+pub fn read_part(file: &File, offset: u64, length: usize) -> std::io::Result<Vec<u8>> {
+    let mut file = file.try_clone()?;
     file.seek(SeekFrom::Start(offset))?;
     let mut buffer = vec![0u8; length];
     file.read_exact(&mut buffer)?;
     Ok(buffer)
+}
+
+/// Remove spool files left behind by a previous crash.
+///
+/// Only this Host's `whalerein-attachment-*` prefix is touched, and only files
+/// older than the cutoff. A live spool is always younger than the attachment
+/// object TTL, so the reaper can never delete an in-progress upload.
+pub fn cleanup_stale_spool_files(dir: &Path, older_than_unix_ms: i64) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("whalerein-attachment-") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        let modified_ms = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as i64)
+            .unwrap_or(i64::MAX);
+        if modified_ms <= older_than_unix_ms && remove_spool_file(&entry.path()).is_some() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 pub const SPOOL_FRAME_BYTES: usize = FRAME_BYTES;
@@ -190,6 +243,41 @@ mod tests {
         assert!(spooler.push(&vec![5u8; FRAME_BYTES + 1]).is_err());
         drop(spooler);
         assert!(!path.exists(), "a failed push must not leak the temp file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spool_files_are_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let spooler = Spooler::create(&[1u8; 32], &[2u8; 7], b"aad").unwrap();
+        let mode = std::fs::metadata(spooler.path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "spool files must not be group/world readable");
+    }
+
+    #[test]
+    fn stale_spool_cleanup_removes_only_old_host_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("whalerein-attachment-old");
+        let fresh = dir.path().join("whalerein-attachment-fresh");
+        let other = dir.path().join("unrelated.tmp");
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::write(&fresh, b"fresh").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        let now = crate::util::now_unix_ms();
+        // A cutoff in the future removes every prefixed file; the unrelated
+        // file and a fresh file past the cutoff survive.
+        assert_eq!(cleanup_stale_spool_files(dir.path(), now + 60_000), 2);
+        assert!(!old.exists());
+        assert!(!fresh.exists());
+        assert!(other.exists(), "only this Host's spool prefix is touched");
+
+        std::fs::write(&fresh, b"fresh").unwrap();
+        assert_eq!(cleanup_stale_spool_files(dir.path(), now - 60_000), 0);
+        assert!(fresh.exists(), "a live spool is never reaped");
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! the MQTT client so the same logic is exercised by in-process tests.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
@@ -143,6 +143,8 @@ const ATTACHMENT_VERIFY_POSITIVE_MS: i64 = 30_000;
 const ATTACHMENT_VERIFY_NEGATIVE_MS: i64 = 15_000;
 /// Bounded verify result cache size.
 const ATTACHMENT_VERIFY_CACHE_ENTRIES: usize = 4096;
+/// Local admission limit before any spool file is created.
+const ATTACHMENT_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Resolve the configured attachment object lifetime.
 ///
@@ -200,6 +202,33 @@ fn attachment_verify_negative_ms() -> i64 {
         .and_then(|value| value.trim().parse::<i64>().ok())
         .filter(|value| *value >= 0)
         .unwrap_or(ATTACHMENT_VERIFY_NEGATIVE_MS)
+}
+
+fn parse_attachment_max_bytes(raw: Option<&str>) -> Result<u64, String> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(ATTACHMENT_MAX_BYTES);
+    };
+    let value = raw
+        .parse::<u64>()
+        .map_err(|_| format!("attachment max bytes must be an integer: {raw}"))?;
+    if value == 0 {
+        return Err("attachment max bytes must be positive".into());
+    }
+    Ok(value)
+}
+
+fn attachment_max_bytes() -> u64 {
+    match parse_attachment_max_bytes(
+        std::env::var("WHALEREIN_ATTACHMENT_MAX_BYTES")
+            .ok()
+            .as_deref(),
+    ) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("attachment size configuration rejected; using default: {error}");
+            ATTACHMENT_MAX_BYTES
+        }
+    }
 }
 
 fn attachment_verify_capacity() -> usize {
@@ -404,6 +433,12 @@ async fn attachment_maintenance_once(hub: &Hub, now: i64) {
         }
     }
     let cutoff = now.saturating_sub(attachment_ttl_ms());
+    // Crash-left spool files are older than the object TTL by definition; a
+    // live spool is always younger than one upload.
+    crate::transport::attachment_spool::cleanup_stale_spool_files(
+        &std::env::temp_dir(),
+        cutoff,
+    );
     if let Ok(handles) = hub.store().stale_open_attachments(authority, cutoff) {
         for handle in handles {
             if hub
@@ -454,6 +489,7 @@ pub struct HostRouter {
     attachment_flights: Mutex<HashMap<String, Arc<AttachmentFlight>>>,
     attachment_ttl_ms: i64,
     attachment_min_remaining_ms: i64,
+    attachment_max_bytes: AtomicU64,
     verify_cache: Arc<crate::transport::attachment_verify_cache::AttachmentVerifyCache>,
     maintenance_started: AtomicBool,
     #[cfg(test)]
@@ -478,6 +514,7 @@ impl HostRouter {
             attachment_flights: Mutex::new(HashMap::new()),
             attachment_ttl_ms,
             attachment_min_remaining_ms: attachment_min_remaining_ms(attachment_ttl_ms),
+            attachment_max_bytes: AtomicU64::new(attachment_max_bytes()),
             verify_cache: Arc::new(
                 crate::transport::attachment_verify_cache::AttachmentVerifyCache::new(
                     attachment_verify_positive_ms(),
@@ -2383,6 +2420,12 @@ impl HostRouter {
         trace_id: &str,
         open: whalerein_proto::OpenAttachment,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        if open.attachment_ref.len() > whalerein_proto::IdKind::Attachment.max_bytes() {
+            return Err((
+                ErrorCode::InvalidArgument,
+                "attachment reference is too large".into(),
+            ));
+        }
         let session = open.session.clone().ok_or((
             ErrorCode::InvalidArgument,
             "attachment session is missing".into(),
@@ -2593,7 +2636,7 @@ impl HostRouter {
         let mut nonce = [0u8; 7];
         crate::util::fill_random(&mut key);
         crate::util::fill_random(&mut nonce);
-        let aad = attachment_aad(&nonce, opened.size);
+        let max_bytes = self.attachment_max_bytes.load(Ordering::Relaxed);
         // Every fallible step stays inside this block. The guard is closed once
         // after the block settles, on both the success and the error path.
         let spooled = async {
@@ -2601,6 +2644,37 @@ impl HostRouter {
                 ErrorCode::Unavailable,
                 "attachment object transport is not configured".into(),
             ))?;
+            // The declared size can come from the opened handle or the history
+            // entry. A zero value means unknown; the first pull's total size is
+            // the last trustworthy source before spooling starts.
+            let mut chunk = self
+                .hub
+                .attachment_pull(device, &opened.handle, 0, NATIVE_ATTACHMENT_PULL_BYTES)
+                .await
+                .map_err(hub_error)?;
+            let declared = if opened.size > 0 {
+                Some(opened.size)
+            } else {
+                native_ref.bytes.filter(|bytes| *bytes > 0)
+            };
+            let expected = declared.or_else(|| (chunk.total_size > 0).then_some(chunk.total_size));
+            if let Some(expected) = expected {
+                if expected > max_bytes {
+                    return Err((
+                        ErrorCode::PayloadTooLarge,
+                        "attachment exceeds the Host size limit".into(),
+                    ));
+                }
+            } else if !chunk.data.is_empty() {
+                return Err((
+                    ErrorCode::PayloadDigestMismatch,
+                    "attachment size is unknown".into(),
+                ));
+            }
+            // AAD is bound to the plaintext byte count Core will use. The
+            // expected count is verified against the spooled bytes below, so a
+            // wrong declaration can never produce a cacheable object.
+            let aad = attachment_aad(&nonce, expected.unwrap_or(0));
             let mut spooler =
                 crate::transport::attachment_spool::Spooler::create(&key, &nonce, &aad)
                     .map_err(|_| (ErrorCode::Internal, "attachment spool failed".into()))?;
@@ -2610,36 +2684,57 @@ impl HostRouter {
                     .fail_writes()
                     .map_err(|_| (ErrorCode::Internal, "attachment spool failed".into()))?;
             }
-            let mut offset = 0u64;
+            let mut plaintext_bytes = 0u64;
             loop {
-                let chunk = self
-                    .hub
-                    .attachment_pull(device, &opened.handle, offset, NATIVE_ATTACHMENT_PULL_BYTES)
-                    .await
-                    .map_err(hub_error)?;
+                plaintext_bytes = plaintext_bytes
+                    .checked_add(chunk.data.len() as u64)
+                    .ok_or((ErrorCode::Internal, "attachment size overflow".into()))?;
+                if plaintext_bytes > max_bytes {
+                    return Err((
+                        ErrorCode::PayloadTooLarge,
+                        "attachment exceeds the Host size limit".into(),
+                    ));
+                }
                 spooler
                     .push(&chunk.data)
                     .map_err(|_| (ErrorCode::Internal, "attachment spool write failed".into()))?;
-                offset = chunk
-                    .offset
-                    .checked_add(chunk.data.len() as u64)
-                    .ok_or((ErrorCode::Internal, "attachment offset overflow".into()))?;
                 if chunk.final_chunk {
                     break;
                 }
                 if chunk.data.is_empty() {
                     return Err((ErrorCode::Internal, "attachment made no progress".into()));
                 }
+                let offset = chunk
+                    .offset
+                    .checked_add(chunk.data.len() as u64)
+                    .ok_or((ErrorCode::Internal, "attachment offset overflow".into()))?;
+                chunk = self
+                    .hub
+                    .attachment_pull(
+                        device,
+                        &opened.handle,
+                        offset,
+                        NATIVE_ATTACHMENT_PULL_BYTES,
+                    )
+                    .await
+                    .map_err(hub_error)?;
             }
             let spooled = spooler
                 .finish()
                 .map_err(|_| (ErrorCode::Internal, "attachment spool finish failed".into()))?;
+            if let Some(expected) = expected {
+                if spooled.plaintext_bytes != expected {
+                    return Err((
+                        ErrorCode::PayloadDigestMismatch,
+                        "attachment size does not match its declaration".into(),
+                    ));
+                }
+            }
             Ok::<_, (ErrorCode, String)>((spooled, access))
         }
         .await;
         guard.close(false).await;
         let (spooled, access) = spooled?;
-        let spooled = spooled;
         // Access, the returned metadata and the durable cache row share one
         // effective expiry. Access rejects an expiry beyond its configured
         // retention instead of silently shortening it.
@@ -2647,7 +2742,7 @@ impl HostRouter {
         let part_id = hex::encode(sha256_bytes(attachment_ref.as_bytes()));
         let object = access
             .upload_attachment_file(
-                &spooled.path,
+                spooled.file(),
                 spooled.ciphertext_bytes,
                 &spooled.ciphertext_sha256,
                 &self.host_id,
@@ -2667,13 +2762,16 @@ impl HostRouter {
                 )
             })?;
         let _ = std::fs::remove_file(&spooled.path);
+        let plaintext_bytes = spooled.plaintext_bytes;
         let metadata = whalerein_proto::AttachmentMetadata {
             session: Some(session.clone()),
             attachment_ref: attachment_ref.to_string(),
-            media_type: opened.media_type,
+            media_type: crate::transport::attachment_media::normalize_media_type(
+                &opened.media_type,
+            ),
             name: opened.name,
-            size: opened.size,
-            policy: Some(attachment_policy(opened.size)),
+            size: plaintext_bytes,
+            policy: Some(attachment_policy(plaintext_bytes)),
             transfer_id: hex::encode(crate::util::random_bytes(16)),
             expires_at_unix_ms: expires_at,
             object: Some(whalerein_proto::AttachmentObject {
@@ -2787,6 +2885,11 @@ impl HostRouter {
         // reference.
         metadata.session = Some(session.clone());
         metadata.attachment_ref = attachment_ref.to_string();
+        // A row written by an older build may carry an empty or parameterized
+        // media type. Normalize on the way out too so a cache hit can never
+        // reproduce the permanent Core failure.
+        metadata.media_type =
+            crate::transport::attachment_media::normalize_media_type(&metadata.media_type);
         Ok(Some(metadata))
     }
 
@@ -3006,6 +3109,13 @@ impl HostRouter {
     #[cfg(test)]
     pub(crate) fn fail_next_spool_writes(&self) {
         self.spool_fail_next.store(true, Ordering::SeqCst);
+    }
+
+    /// Test-only: lower the local admission limit without touching the
+    /// process environment (which is shared by parallel tests).
+    #[cfg(test)]
+    pub(crate) fn set_attachment_max_bytes_for_test(&self, max_bytes: u64) {
+        self.attachment_max_bytes.store(max_bytes, Ordering::SeqCst);
     }
 
     /// Delete every cached object bound to one conversation and fence the

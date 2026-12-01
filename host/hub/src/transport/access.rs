@@ -115,10 +115,13 @@ impl AccessClient {
     /// Publish an already spooled attachment file. The file is streamed for
     /// access-http and read in bounded parts for s3; the caller never loads
     /// the whole object into memory.
+    ///
+    /// `file` is the handle the spool wrote through, not a path, so no upload
+    /// step reopens a replaceable path (SEC-8 TOCTOU).
     #[allow(clippy::too_many_arguments)]
     pub async fn upload_attachment_file(
         &self,
-        path: &std::path::Path,
+        file: &std::fs::File,
         bytes_len: u64,
         sha256: &[u8],
         host_id: &str,
@@ -142,11 +145,13 @@ impl AccessClient {
                 hex::encode(sha256)
             )
         };
-        let mut intents = Vec::new();
-        {
+        let intent_file = file
+            .try_clone()
+            .map_err(|error| AccessError::Transport(error.to_string()))?;
+        let intents = tokio::task::spawn_blocking(move || {
             use std::io::Read as _;
-            let mut file = std::fs::File::open(path)
-                .map_err(|error| AccessError::Transport(error.to_string()))?;
+            let mut file = intent_file;
+            let mut intents = Vec::new();
             let mut index = 0u32;
             loop {
                 let mut buffer = vec![0u8; PART_BYTES];
@@ -165,7 +170,10 @@ impl AccessClient {
                     "md5": STANDARD.encode(md5.finalize()),
                 }));
             }
-        }
+            Ok::<_, AccessError>(intents)
+        })
+        .await
+        .map_err(|error| AccessError::Transport(error.to_string()))??;
         let reserve = |signed_at: i64, intents: &[serde_json::Value]| {
             serde_json::json!({
                 "relayVersion": 6,
@@ -191,6 +199,7 @@ impl AccessClient {
             .http
             .post(format!("{}/v1/relay/objects", self.base_url))
             .header("content-type", "application/json")
+            .header("WhaleRein-Attachment-Scope", session_id)
             .json(&reserve(reserve_at, &intents))
             .send()
             .await
@@ -200,6 +209,7 @@ impl AccessClient {
                 .http
                 .post(format!("{}/v1/relay/objects", self.base_url))
                 .header("content-type", "application/json")
+                .header("WhaleRein-Attachment-Scope", session_id)
                 .json(&reserve(reserve_at, &[]))
                 .send()
                 .await
@@ -235,8 +245,15 @@ impl AccessClient {
                     .get("partBytes")
                     .and_then(json_u64)
                     .ok_or(AccessError::InvalidBody)? as usize;
-                let part = crate::transport::attachment_spool::read_part(path, offset, length)
+                let part_file = file
+                    .try_clone()
                     .map_err(|error| AccessError::Transport(error.to_string()))?;
+                let part = tokio::task::spawn_blocking(move || {
+                    crate::transport::attachment_spool::read_part(&part_file, offset, length)
+                })
+                .await
+                .map_err(|error| AccessError::Transport(error.to_string()))?
+                .map_err(|error| AccessError::Transport(error.to_string()))?;
                 let url = grant
                     .get("url")
                     .and_then(serde_json::Value::as_str)
@@ -298,9 +315,14 @@ impl AccessClient {
                 hex::encode(sha256)
             );
             let signature = URL_SAFE_NO_PAD.encode(identity.sign_authorization(message.as_bytes()));
-            let file = tokio::fs::File::open(path)
-                .await
+            let mut seekable = file
+                .try_clone()
                 .map_err(|error| AccessError::Transport(error.to_string()))?;
+            // The intent pass read through a shared offset; rewind before
+            // streaming the same handle as the request body.
+            std::io::Seek::seek(&mut seekable, std::io::SeekFrom::Start(0))
+                .map_err(|error| AccessError::Transport(error.to_string()))?;
+            let file = tokio::fs::File::from_std(seekable);
             let mut request = self
                 .http
                 .put(upload_url)
@@ -439,6 +461,7 @@ impl AccessClient {
             .http
             .post(format!("{}/v1/relay/objects", self.base_url))
             .header("content-type", "application/json")
+            .header("WhaleRein-Attachment-Scope", session_id)
             .json(&reserve(reserve_at, &intents))
             .send()
             .await
@@ -449,6 +472,7 @@ impl AccessClient {
                 .http
                 .post(format!("{}/v1/relay/objects", self.base_url))
                 .header("content-type", "application/json")
+                .header("WhaleRein-Attachment-Scope", session_id)
                 .json(&reserve(reserve_at, &[]))
                 .send()
                 .await
@@ -832,13 +856,12 @@ impl AccessClient {
             .http
             .post(format!("{}/v1/relay/attachments/fence", self.base_url))
             .header("content-type", "application/json")
+            .header("WhaleRein-Relay-Epoch", "6")
             .header("WhaleRein-Host-Id", host_id)
             .json(&serde_json::json!({
                 "host_id": host_id,
-                "hostId": host_id,
                 "scope": scope,
                 "signed_at_unix_ms": signed_at,
-                "signedAtUnixMs": signed_at,
                 "signature": signature,
             }))
             .send()

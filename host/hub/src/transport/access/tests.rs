@@ -261,6 +261,82 @@ async fn verify_attachment_object_distinguishes_missing_and_rejected() {
 }
 
 #[tokio::test]
+async fn attachment_reserve_sends_the_conversation_scope_header_and_field() {
+    use std::io::Write as _;
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(b"hello").unwrap();
+    let (url, captured) = serve_once(
+        200,
+        r#"{"objectId":"0123456789abcdef0123456789abcdef","ownerNodeId":"access","uploadPath":"/v1/relay/objects/0123456789abcdef0123456789abcdef","maxBytes":5,"expiresAtUnixMs":"99"}"#,
+    )
+    .await;
+    let _ = AccessClient::new(url)
+        .upload_attachment_file(
+            file.as_file(),
+            5,
+            &[3u8; 32],
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "part-1",
+            crate::util::now_unix_ms() + 60_000,
+            "trace-1",
+            &HostIdentity::generate(),
+        )
+        .await;
+    let request = captured.await.unwrap();
+    assert!(
+        request.lines().any(|line| line.eq_ignore_ascii_case(
+            "WhaleRein-Attachment-Scope: session-1"
+        )),
+        "reserve must carry the conversation scope header: {request}"
+    );
+    let body = request.split_once("\r\n\r\n").map(|(_, body)| body).unwrap();
+    let value: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(value["attachmentScope"], "session-1");
+}
+
+#[tokio::test]
+async fn fence_request_carries_epoch_scope_and_a_host_signature() {
+    let identity = HostIdentity::generate();
+    let (url, captured) = serve_once(200, "").await;
+    AccessClient::new(url)
+        .fence_attachment_scope("host-1", "session-1", &identity)
+        .await
+        .unwrap();
+    let request = captured.await.unwrap();
+    assert!(request.starts_with("POST /v1/relay/attachments/fence "));
+    let header = |name: &str| {
+        request.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_string())
+        })
+    };
+    assert_eq!(header("WhaleRein-Relay-Epoch").as_deref(), Some("6"));
+    assert_eq!(header("WhaleRein-Host-Id").as_deref(), Some("host-1"));
+    let body = request.split_once("\r\n\r\n").map(|(_, body)| body).unwrap();
+    let value: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(value["host_id"], "host-1");
+    assert_eq!(value["scope"], "session-1");
+    assert!(value.get("hostId").is_none());
+    let signed_at = value["signed_at_unix_ms"].as_i64().unwrap();
+    let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(value["signature"].as_str().unwrap())
+        .unwrap();
+    let message = format!("whalerein/v1/relay|fence|host-1|session-1|{signed_at}");
+    use ed25519_dalek::Verifier as _;
+    ed25519_dalek::VerifyingKey::from_bytes(&identity.authorization_public_key())
+        .unwrap()
+        .verify(
+            message.as_bytes(),
+            &ed25519_dalek::Signature::from_slice(&signature).unwrap(),
+        )
+        .unwrap();
+}
+
+#[tokio::test]
 async fn result_objects_are_reserved_uploaded_and_finished() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

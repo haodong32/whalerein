@@ -4306,7 +4306,18 @@ impl AttachmentFixture {
 }
 
 async fn attachment_fixture() -> AttachmentFixture {
-    attachment_fixture_with_store(crate::StoreKind::Isolated, true, None, false).await
+    attachment_fixture_with_media("text/plain").await
+}
+
+async fn attachment_fixture_with_media(media_type: &str) -> AttachmentFixture {
+    attachment_fixture_with_store(
+        crate::StoreKind::Isolated,
+        true,
+        None,
+        false,
+        media_type,
+    )
+    .await
 }
 
 async fn attachment_fixture_with_store(
@@ -4314,6 +4325,26 @@ async fn attachment_fixture_with_store(
     scope_proved: bool,
     scope_store: Option<&str>,
     consent: bool,
+    media_type: &str,
+) -> AttachmentFixture {
+    attachment_fixture_full(
+        store,
+        scope_proved,
+        scope_store,
+        consent,
+        media_type,
+        None,
+    )
+    .await
+}
+
+async fn attachment_fixture_full(
+    store: crate::StoreKind,
+    scope_proved: bool,
+    scope_store: Option<&str>,
+    consent: bool,
+    media_type: &str,
+    declared_size: Option<u64>,
 ) -> AttachmentFixture {
     use crate::synthetic::{session as synthetic_session, SyntheticAdapter, SyntheticInstanceSpec};
 
@@ -4331,18 +4362,26 @@ async fn attachment_fixture_with_store(
         Rights::FULL,
     )
     .unwrap();
-    let adapter = Arc::new(SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
-        "reg-a", "A", "fp-a", store,
-    )
-    .with_send()
-    .with_session(synthetic_session(
-        "native-1",
-        "One",
-        scope_proved,
-        true,
-        scope_store,
-    ))
-    .with_attachment("att-1", "text/plain", "note.txt", b"hello".to_vec())]));
+    let spec = SyntheticInstanceSpec::new("reg-a", "A", "fp-a", store)
+        .with_send()
+        .with_session(synthetic_session(
+            "native-1",
+            "One",
+            scope_proved,
+            true,
+            scope_store,
+        ));
+    let spec = match declared_size {
+        Some(declared) => spec.with_attachment_declared_size(
+            "att-1",
+            media_type,
+            "note.txt",
+            b"hello".to_vec(),
+            declared,
+        ),
+        None => spec.with_attachment("att-1", media_type, "note.txt", b"hello".to_vec()),
+    };
+    let adapter = Arc::new(SyntheticAdapter::new(vec![spec]));
     hub.register_adapter(adapter.clone()).unwrap();
     let instance = hub
         .attach_candidate("synthetic", &adapter.candidate("reg-a").unwrap())
@@ -5355,6 +5394,7 @@ async fn a_cached_attachment_is_rejected_after_shared_store_consent_is_revoked()
             false,
             Some("store-1"),
             true,
+            "text/plain",
         )
         .await;
     let (access, requests, server) = serve_owned_attachment_access(204).await;
@@ -5688,6 +5728,162 @@ async fn maintenance_purges_expired_cache_rows_with_an_injected_clock() {
         0,
         "periodic maintenance removes rows that expired without a lookup"
     );
+}
+
+#[tokio::test]
+async fn media_types_are_normalized_before_upload_and_on_cache_hits() {
+    for (source, expected) in [
+        ("", "application/octet-stream"),
+        ("image/png; charset=binary", "image/png"),
+        ("  IMAGE/PNG  ", "image/png"),
+        ("image/照片", "application/octet-stream"),
+    ] {
+        let fixture = attachment_fixture_with_media(source).await;
+        let (access, _requests, server) = serve_owned_attachment_access(204).await;
+        fixture.router.set_access(access);
+        let first = fixture.open().await.unwrap();
+        assert_eq!(first.media_type, expected, "source {source:?}");
+        let fresh = fixture.reseal(Some(5));
+        let second = open_attachment_metadata(
+            &fixture.router,
+            &fixture.device_id,
+            &fixture.session_id,
+            &fresh,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.media_type, expected, "cache hit for {source:?}");
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_declared_size_mismatch_is_rejected_and_never_cached() {
+    let fixture = attachment_fixture_full(
+        crate::StoreKind::Isolated,
+        true,
+        None,
+        false,
+        "text/plain",
+        Some(99),
+    )
+    .await;
+    let (access, requests, server) = serve_owned_attachment_access(204).await;
+    fixture.router.set_access(access);
+    let (code, detail) = fixture.open().await.unwrap_err();
+    assert_eq!(code, whalerein_proto::ErrorCode::PayloadDigestMismatch);
+    assert!(detail.contains("size"), "{detail}");
+    let captured = requests.lock().unwrap();
+    assert_eq!(
+        reserve_requests(&captured),
+        0,
+        "a mismatch must not upload the object"
+    );
+    drop(captured);
+    assert_eq!(open_attachments_in(&fixture), 0, "the native handle is closed");
+    let connection = rusqlite::Connection::open(fixture.database()).unwrap();
+    let rows: i64 = connection
+        .query_row("SELECT COUNT(*) FROM attachment_objects", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_unknown_declared_size_uses_the_actual_spooled_bytes() {
+    let fixture = attachment_fixture_full(
+        crate::StoreKind::Isolated,
+        true,
+        None,
+        false,
+        "text/plain",
+        Some(0),
+    )
+    .await;
+    let (access, _requests, server) = serve_owned_attachment_access(204).await;
+    fixture.router.set_access(access);
+    let metadata = fixture.open().await.unwrap();
+    assert_eq!(metadata.size, 5);
+    let object = metadata.object.as_ref().unwrap();
+    assert_eq!(object.plaintext_bytes, 5);
+    assert_eq!(object.plaintext_sha256.len(), 32);
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_attachment_over_the_local_size_limit_is_rejected_before_spooling() {
+    let fixture = attachment_fixture().await;
+    let (access, requests, server) = serve_owned_attachment_access(204).await;
+    fixture.router.set_access(access);
+    fixture.router.set_attachment_max_bytes_for_test(4);
+    let (code, detail) = fixture.open().await.unwrap_err();
+    assert_eq!(code, whalerein_proto::ErrorCode::PayloadTooLarge);
+    assert!(detail.contains("size limit"), "{detail}");
+    let captured = requests.lock().unwrap();
+    assert_eq!(reserve_requests(&captured), 0);
+    drop(captured);
+    let connection = rusqlite::Connection::open(fixture.database()).unwrap();
+    let rows: i64 = connection
+        .query_row("SELECT COUNT(*) FROM attachment_objects", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 0, "an over-limit attachment never creates a cache row");
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_oversized_sealed_reference_is_rejected_before_unsealing() {
+    let fixture = attachment_fixture().await;
+    let (code, detail) = fixture
+        .router
+        .attachment_open(
+            &fixture.device_id,
+            "channel",
+            "trace-test",
+            whalerein_proto::OpenAttachment {
+                session: Some(whalerein_proto::SessionKey {
+                    host_id: "host-1".into(),
+                    session_id: fixture.session_id.clone(),
+                }),
+                attachment_ref: "x".repeat(2049),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code, whalerein_proto::ErrorCode::InvalidArgument);
+    assert!(detail.contains("too large"), "{detail}");
+}
+
+#[tokio::test]
+async fn a_tampered_object_id_cannot_reuse_the_cached_metadata() {
+    let fixture = attachment_fixture().await;
+    let (access, requests, server) = serve_owned_attachment_access(204).await;
+    fixture.router.set_access(access);
+    let first = fixture.open().await.unwrap();
+    let first_key = first.object.as_ref().unwrap().key.clone();
+    {
+        let connection = rusqlite::Connection::open(fixture.database()).unwrap();
+        connection
+            .execute(
+                "UPDATE attachment_objects SET object_id = 'ffffffffffffffffffffffffffffffff'",
+                [],
+            )
+            .unwrap();
+    }
+    let second = fixture.open().await.unwrap();
+    assert_ne!(
+        second.object.as_ref().unwrap().key,
+        first_key,
+        "a tampered row is evicted and re-materialized"
+    );
+    let captured = requests.lock().unwrap();
+    assert_eq!(reserve_requests(&captured), 2);
+    assert_eq!(delete_requests(&captured), 1);
+    drop(captured);
+    server.abort();
 }
 
 #[tokio::test]
