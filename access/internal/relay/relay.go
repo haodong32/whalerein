@@ -369,6 +369,11 @@ type DeleteResult struct {
 func (s *Service) Reserve(ctx context.Context, req ReserveRequest) (reservation Reservation, err error) {
 	started := time.Now()
 	defer func() {
+		if req.Purpose == whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_ATTACHMENT_PART {
+			// One reservation attempt yields exactly one outcome; failures
+			// include validation, authorization and backend errors.
+			s.metrics.AttachmentReserved(string(s.mode), err == nil)
+		}
 		if err != nil {
 			// A failure before reservation has no object identity; the empty
 			// identity token is a stable sentinel, never a real object id.
@@ -813,6 +818,11 @@ func (s *Service) Finish(ctx context.Context, req FinishRequest) (Object, error)
 		s.metrics.ObserveAccessStage("relay_verify", time.Since(verifyStarted), string(observation.OutcomeOK))
 		s.metrics.ObserveAccessStageBytes("relay_verify", int64(finished.Length))
 	}
+	if attachmentPartPurpose(object) {
+		// Publish the exact ciphertext length the backend accepted, never the
+		// larger reservation bound.
+		s.metrics.AttachmentReady(int64(finished.Length))
+	}
 	return objectResult(finished), nil
 }
 
@@ -856,7 +866,11 @@ func (s *Service) Verify(ctx context.Context, req ObjectRequest) error {
 		return err
 	}
 	requestID := relayRequestID(object.RequestID, object.ObjectID)
-	fail := func(err error) error {
+	isAttachment := attachmentPartPurpose(object)
+	fail := func(result string, err error) error {
+		if isAttachment {
+			s.metrics.AttachmentVerified(result)
+		}
 		s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayVerify, observation.OutcomeError, 0)
 		if s.metrics != nil {
 			s.metrics.ObserveAccessStage("relay_verify", time.Since(started), string(observation.OutcomeError))
@@ -866,22 +880,25 @@ func (s *Service) Verify(ctx context.Context, req ObjectRequest) error {
 	// Only a published object can be named by a reference. A reserved, expired
 	// or deleted row is indistinguishable from a missing provider object here.
 	if object.State != store.PayloadReady {
-		return fail(ErrNotFound)
+		return fail("missing", ErrNotFound)
 	}
 	length, found, err := s.backend.Stat(ctx, refFor(object))
 	if err != nil {
-		return fail(translate(err))
+		return fail("error", translate(err))
 	}
 	if !found {
-		return fail(ErrNotFound)
+		return fail("missing", ErrNotFound)
 	}
 	if length != object.Length {
-		return fail(fmt.Errorf("%w: provider length does not match the object", ErrContractMismatch))
+		return fail("error", fmt.Errorf("%w: provider length does not match the object", ErrContractMismatch))
 	}
 	s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayVerify, observation.OutcomeOK, int(length))
 	if s.metrics != nil {
 		s.metrics.ObserveAccessStage("relay_verify", time.Since(started), string(observation.OutcomeOK))
 		s.metrics.ObserveAccessStageBytes("relay_verify", length)
+	}
+	if isAttachment {
+		s.metrics.AttachmentVerified("found")
 	}
 	return nil
 }
@@ -906,8 +923,14 @@ func (s *Service) Fetch(ctx context.Context, req ObjectRequest) (FetchResult, er
 		return FetchResult{}, err
 	}
 	requestID := relayRequestID(object.RequestID, object.ObjectID)
+	recordFetch := func(ok bool) {
+		if attachmentPartPurpose(object) {
+			s.metrics.AttachmentFetched(ok)
+		}
+	}
 	// A query-scoped object is releasable only after its reply was issued.
 	if object.RequestID != "" && object.ConnectionRef != "" && object.IssuedAt == nil {
+		recordFetch(false)
 		s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFetch, observation.OutcomeError, 0)
 		if s.metrics != nil {
 			s.metrics.ObserveAccessStage("relay_fetch", time.Since(started), string(observation.OutcomeError))
@@ -917,6 +940,7 @@ func (s *Service) Fetch(ctx context.Context, req ObjectRequest) (FetchResult, er
 	if s.mode == BackendS3 {
 		plan, err := s.backend.Plan(ctx, refFor(object))
 		if err != nil {
+			recordFetch(false)
 			s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFetch, observation.OutcomeError, 0)
 			if s.metrics != nil {
 				s.metrics.ObserveAccessStage("relay_fetch", time.Since(started), string(observation.OutcomeError))
@@ -924,12 +948,14 @@ func (s *Service) Fetch(ctx context.Context, req ObjectRequest) (FetchResult, er
 			return FetchResult{}, translate(err)
 		}
 		if err := s.normalizePlan(&plan, object); err != nil {
+			recordFetch(false)
 			s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFetch, observation.OutcomeError, 0)
 			if s.metrics != nil {
 				s.metrics.ObserveAccessStage("relay_fetch", time.Since(started), string(observation.OutcomeError))
 			}
 			return FetchResult{}, err
 		}
+		recordFetch(true)
 		s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFetch, observation.OutcomeOK, int(object.Length))
 		if s.metrics != nil {
 			s.metrics.ObserveAccessStage("relay_fetch", time.Since(started), string(observation.OutcomeOK))
@@ -946,12 +972,14 @@ func (s *Service) Fetch(ctx context.Context, req ObjectRequest) (FetchResult, er
 	}
 	reader, opened, err := s.backend.Open(ctx, refFor(object))
 	if err != nil {
+		recordFetch(false)
 		s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFetch, observation.OutcomeError, 0)
 		if s.metrics != nil {
 			s.metrics.ObserveAccessStage("relay_fetch", time.Since(started), string(observation.OutcomeError))
 		}
 		return FetchResult{}, translate(err)
 	}
+	recordFetch(true)
 	s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFetch, observation.OutcomeOK, int(opened.Length))
 	if s.metrics != nil {
 		s.metrics.ObserveAccessStage("relay_fetch", time.Since(started), string(observation.OutcomeOK))
@@ -1141,6 +1169,14 @@ func (s *Service) checkDeviceScope(ctx context.Context, identity auth.Identity, 
 		return translateAuth(err)
 	}
 	return nil
+}
+
+// attachmentPartPurpose recognizes an attachment-part occurrence by purpose
+// alone. Operational metrics use this broad test so a malformed attachment row
+// still contributes to the attachment counters; authorization keeps the
+// stricter attachmentPartObject rule below.
+func attachmentPartPurpose(object store.PayloadObject) bool {
+	return object.Purpose == whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_ATTACHMENT_PART.String()
 }
 
 // attachmentPartObject recognizes a stored attachment-part occurrence. It never

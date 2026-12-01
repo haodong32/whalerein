@@ -583,7 +583,15 @@ is stored verbatim while the row has not expired. A late result may still advanc
   `request_forward_retries_total`, and the bounded `payload_*` series for
   headroom, ready/reserved/expired bytes, object and upload counts, expiry
   backlog, admission refusals, cleanup reclaims/retries and reconciliation
-  actions.
+  actions. Attachment-part objects additionally export
+  `whalerein_relay_attachment_reservations_total{mode,result}` (mode is
+  `access-http` or `s3`; result is `ok` or `error`),
+  `whalerein_relay_attachment_ready_bytes_total` for exact published
+  ciphertext bytes, `whalerein_relay_attachment_fetches_total{result}` and
+  `whalerein_relay_attachment_verifications_total{result}` (result is `found`,
+  `missing` or `error`). Only `PAYLOAD_PURPOSE_ATTACHMENT_PART` objects are
+  counted, and no object, request, host, device or session identifier is a
+  label.
 - Logs are JSON with `trace_id`, request diagnostic id, status and duration.
   Host/device/request ids are masked with a per-process random HMAC salt,
   client addresses become `client_ref`/`client_ref_window`, and no plaintext

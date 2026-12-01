@@ -104,6 +104,14 @@ type Metrics struct {
 	PayloadCleanupRetries    prometheus.Counter
 	PayloadReconcileActions  *prometheus.CounterVec
 
+	// Attachment-part lifecycle. Only PAYLOAD_PURPOSE_ATTACHMENT_PART objects
+	// are counted. Labels are bounded enums and never carry object, request,
+	// host, device or session identifiers.
+	AttachmentReservations  *prometheus.CounterVec
+	AttachmentReadyBytes    prometheus.Counter
+	AttachmentFetches       *prometheus.CounterVec
+	AttachmentVerifications *prometheus.CounterVec
+
 	// Durable request-notice intent. Only aggregate counts and ages are
 	// exposed; no request, command or content metadata is attached.
 	NoticePending        prometheus.Gauge
@@ -329,6 +337,22 @@ func NewMetrics() *Metrics {
 			Name: "payload_reconcile_actions_total",
 			Help: "Temporary ciphertext reconciliation outcomes by bounded action.",
 		}, []string{"action"}),
+		AttachmentReservations: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "whalerein_relay_attachment_reservations_total",
+			Help: "Attachment-part reservation attempts by backend mode and bounded outcome.",
+		}, []string{"mode", "result"}),
+		AttachmentReadyBytes: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "whalerein_relay_attachment_ready_bytes_total",
+			Help: "Exact ciphertext bytes of attachment parts published after finish.",
+		}),
+		AttachmentFetches: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "whalerein_relay_attachment_fetches_total",
+			Help: "Attachment-part fetch attempts by bounded outcome.",
+		}, []string{"result"}),
+		AttachmentVerifications: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "whalerein_relay_attachment_verifications_total",
+			Help: "Attachment-part verification outcomes by bounded result.",
+		}, []string{"result"}),
 		NoticePending: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "request_notices_pending",
 			Help: "Durable request state notices waiting for publication.",
@@ -412,6 +436,10 @@ func NewMetrics() *Metrics {
 		m.PayloadCleanupReclaimed,
 		m.PayloadCleanupRetries,
 		m.PayloadReconcileActions,
+		m.AttachmentReservations,
+		m.AttachmentReadyBytes,
+		m.AttachmentFetches,
+		m.AttachmentVerifications,
 		m.NoticePending,
 		m.NoticeOldestAge,
 		m.NoticePublishRetries,
@@ -767,6 +795,61 @@ func (m *Metrics) PayloadReconcile(action string, count int) {
 		action = "repairs"
 	}
 	m.PayloadReconcileActions.WithLabelValues(action).Add(float64(count))
+}
+
+// AttachmentReserved records one attachment-part reservation attempt. mode is
+// the deployment backend and result is ok or error; both are bounded, so a
+// caller cannot grow the series cardinality.
+func (m *Metrics) AttachmentReserved(mode string, ok bool) {
+	if m == nil || m.AttachmentReservations == nil {
+		return
+	}
+	switch mode {
+	case "access-http", "s3":
+	default:
+		mode = "access-http"
+	}
+	result := "error"
+	if ok {
+		result = "ok"
+	}
+	m.AttachmentReservations.WithLabelValues(mode, result).Inc()
+}
+
+// AttachmentReady records the exact ciphertext bytes of one published
+// attachment part. Only the aggregate byte count is exposed.
+func (m *Metrics) AttachmentReady(bytes int64) {
+	if m == nil || m.AttachmentReadyBytes == nil || bytes <= 0 {
+		return
+	}
+	m.AttachmentReadyBytes.Add(float64(bytes))
+}
+
+// AttachmentFetched records one attachment-part fetch attempt outcome.
+func (m *Metrics) AttachmentFetched(ok bool) {
+	if m == nil || m.AttachmentFetches == nil {
+		return
+	}
+	result := "error"
+	if ok {
+		result = "ok"
+	}
+	m.AttachmentFetches.WithLabelValues(result).Inc()
+}
+
+// AttachmentVerified records one attachment-part verification result. A length
+// mismatch, provider error or authorization failure is an error; a row or
+// provider object that is no longer present is missing.
+func (m *Metrics) AttachmentVerified(result string) {
+	if m == nil || m.AttachmentVerifications == nil {
+		return
+	}
+	switch result {
+	case "found", "missing":
+	default:
+		result = "error"
+	}
+	m.AttachmentVerifications.WithLabelValues(result).Inc()
 }
 
 // NoticeBacklog publishes one aggregate snapshot of pending notice work.
