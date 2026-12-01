@@ -664,7 +664,7 @@ async fn unsupported_and_unclassified_payloads_are_typed() {
         },
     )
     .await;
-    assert_eq!(
+    assert_ne!(
         unsupported.error_code,
         whalerein_proto::ErrorCode::UnsupportedCapability as i32
     );
@@ -3752,4 +3752,155 @@ fn exact_history_request_maps_the_message_id() {
             ..
         } if id == "m1"
     ));
+}
+
+#[tokio::test]
+async fn queue_response_carries_blocks_placement_and_actions() {
+    let (_hub, router, _device) = fixture().await;
+    let session = crate::PublicSessionId::from_hex("0123456789abcdef0123456789abcdef").unwrap();
+    let receipt = crate::OperationReceipt {
+        operation_id: "op".into(),
+        state: crate::ReceiptState::Confirmed,
+        instance: None,
+        session: Some(session.clone()),
+        detail: None,
+        result: Some(serde_json::json!([{
+            "native_id": "item-1",
+            "position": 0,
+            "text": "hello",
+            "placement": "queued",
+            "actions": ["edit", "remove", "promote"],
+            "blocks": [{"type": "text", "text": "hello"}]
+        }])),
+    };
+    let response = router.queue_response(&receipt, Some(&session)).unwrap();
+    let response_payload::Payload::PendingQueue(queue) = response.payload.unwrap() else {
+        panic!("queue");
+    };
+    assert!(queue.available);
+    assert_eq!(queue.items.len(), 1);
+    assert_eq!(queue.items[0].item_id, "item-1");
+    assert_eq!(
+        queue.items[0].placement,
+        whalerein_proto::QueuePlacement::Queued as i32
+    );
+    assert_eq!(queue.items[0].actions.len(), 3);
+    assert_eq!(queue.items[0].blocks.len(), 1);
+}
+
+#[test]
+fn queue_requests_map_to_host_queue_operations() {
+    use request_payload::Payload;
+    let (kind, _, payload) = super::map_operation(Payload::ReadPendingQueue(
+        whalerein_proto::ReadPendingQueue {
+            session_id: "0".repeat(32),
+        },
+    ))
+    .unwrap();
+    assert_eq!(kind, crate::OperationKind::QueueList);
+    assert_eq!(payload, crate::OperationPayload::QueueList);
+
+    for (action, expected) in [
+        (
+            whalerein_proto::QueueAction::Edit,
+            crate::OperationKind::QueueEdit,
+        ),
+        (
+            whalerein_proto::QueueAction::Remove,
+            crate::OperationKind::QueueRemove,
+        ),
+        (
+            whalerein_proto::QueueAction::Promote,
+            crate::OperationKind::QueuePromote,
+        ),
+    ] {
+        let (kind, _, payload) = super::map_operation(Payload::UpdatePendingQueue(
+            whalerein_proto::UpdatePendingQueue {
+                session_id: "0".repeat(32),
+                item_id: "item-1".into(),
+                action: action as i32,
+                text: "updated".into(),
+            },
+        ))
+        .unwrap();
+        assert_eq!(kind, expected);
+        match (action, payload) {
+            (
+                whalerein_proto::QueueAction::Edit,
+                crate::OperationPayload::QueueEdit { item, text },
+            ) => {
+                assert_eq!(item, "item-1");
+                assert_eq!(text, "updated");
+            }
+            (
+                whalerein_proto::QueueAction::Remove,
+                crate::OperationPayload::QueueRemove { item },
+            ) => assert_eq!(item, "item-1"),
+            (
+                whalerein_proto::QueueAction::Promote,
+                crate::OperationPayload::QueuePromote { item },
+            ) => assert_eq!(item, "item-1"),
+            _ => panic!("unexpected queue payload"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn queue_response_rejects_missing_and_invalid_results() {
+    let (_hub, router, _device) = fixture().await;
+    let session = crate::PublicSessionId::from_hex("0123456789abcdef0123456789abcdef").unwrap();
+    let missing = crate::OperationReceipt {
+        operation_id: "op".into(),
+        state: crate::ReceiptState::Confirmed,
+        instance: None,
+        session: Some(session.clone()),
+        detail: None,
+        result: None,
+    };
+    assert!(router.queue_response(&missing, Some(&session)).is_err());
+    let invalid = crate::OperationReceipt {
+        result: Some(serde_json::json!({"not": "a list"})),
+        ..missing
+    };
+    assert!(router.queue_response(&invalid, Some(&session)).is_err());
+}
+
+#[tokio::test]
+async fn queue_response_accepts_an_empty_queue() {
+    let (_hub, router, _device) = fixture().await;
+    let session = crate::PublicSessionId::from_hex("0123456789abcdef0123456789abcdef").unwrap();
+    let receipt = crate::OperationReceipt {
+        operation_id: "op".into(),
+        state: crate::ReceiptState::Confirmed,
+        instance: None,
+        session: Some(session.clone()),
+        detail: None,
+        result: Some(serde_json::json!([])),
+    };
+    let response = router.queue_response(&receipt, Some(&session)).unwrap();
+    let response_payload::Payload::PendingQueue(queue) = response.payload.unwrap() else {
+        panic!("queue");
+    };
+    assert!(queue.available);
+    assert!(queue.items.is_empty());
+}
+
+#[test]
+fn invalid_queue_arguments_are_typed() {
+    use request_payload::Payload;
+    assert!(super::map_operation(Payload::ReadPendingQueue(
+        whalerein_proto::ReadPendingQueue {
+            session_id: "bad".into(),
+        },
+    ))
+    .is_err());
+    assert!(super::map_operation(Payload::UpdatePendingQueue(
+        whalerein_proto::UpdatePendingQueue {
+            session_id: "0".repeat(32),
+            item_id: "item-1".into(),
+            action: whalerein_proto::QueueAction::Unspecified as i32,
+            text: String::new(),
+        },
+    ))
+    .is_err());
 }

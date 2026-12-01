@@ -543,7 +543,7 @@ fn bound_text(text: String, truncated: &mut bool) -> String {
     text[..end].to_string()
 }
 
-fn content_blocks(content: &Value) -> Vec<whalerein_hub::HistoryBlock> {
+pub(crate) fn content_blocks(content: &Value) -> Vec<whalerein_hub::HistoryBlock> {
     use whalerein_hub::{HistoryBlock, ToolActivity, ToolOutcome, ToolStage};
     let Some(blocks) = content.as_array() else {
         return Vec::new();

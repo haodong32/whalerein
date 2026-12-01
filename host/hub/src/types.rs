@@ -502,6 +502,30 @@ pub struct QueueEntry {
     pub native_id: String,
     pub position: u32,
     pub text: String,
+    #[serde(default)]
+    pub placement: QueuePlacement,
+    #[serde(default)]
+    pub actions: Vec<QueueAction>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<HistoryBlock>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuePlacement {
+    #[default]
+    Unspecified,
+    Queued,
+    Steering,
+    Context,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueAction {
+    Edit,
+    Remove,
+    Promote,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

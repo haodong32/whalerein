@@ -1236,6 +1236,16 @@ impl HostRouter {
             request_payload::Payload::ReadMessageReply(reply) => {
                 self.read_message_reply(device, reply).await
             }
+            request_payload::Payload::ReadPendingQueue(read) => {
+                self.operation(
+                    request,
+                    device,
+                    request_payload::Payload::ReadPendingQueue(read),
+                    false,
+                    100,
+                )
+                .await
+            }
             request_payload::Payload::GetCommandResult(get) => self.get_command_result(device, get),
             request_payload::Payload::ReadSessionModel(read) => {
                 self.read_session_model(device, read).await
@@ -1573,6 +1583,75 @@ impl HostRouter {
                         projection_id: "whalerein/hub/v1".into(),
                     }),
                     pending_input: Vec::new(),
+                },
+            )),
+            ..Default::default()
+        })
+    }
+
+    fn queue_response(
+        &self,
+        receipt: &crate::OperationReceipt,
+        session: Option<&PublicSessionId>,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        let value = receipt
+            .result
+            .clone()
+            .ok_or((ErrorCode::Internal, "queue result missing".into()))?;
+        let entries: Vec<crate::QueueEntry> = serde_json::from_value(value)
+            .map_err(|_| (ErrorCode::Internal, "queue result invalid".into()))?;
+        let items = entries
+            .into_iter()
+            .map(|entry| {
+                let blocks = history_blocks(crate::HistoryMessage {
+                    message_id: entry.native_id.clone(),
+                    role: "user".into(),
+                    text: entry.text,
+                    blocks: entry.blocks,
+                });
+                whalerein_proto::PendingQueueItem {
+                    item_id: entry.native_id,
+                    placement: match entry.placement {
+                        crate::QueuePlacement::Queued => {
+                            whalerein_proto::QueuePlacement::Queued as i32
+                        }
+                        crate::QueuePlacement::Steering => {
+                            whalerein_proto::QueuePlacement::Steering as i32
+                        }
+                        crate::QueuePlacement::Context => {
+                            whalerein_proto::QueuePlacement::Context as i32
+                        }
+                        crate::QueuePlacement::Unspecified => {
+                            whalerein_proto::QueuePlacement::Unspecified as i32
+                        }
+                    },
+                    delivery_id: String::new(),
+                    blocks,
+                    actions: entry
+                        .actions
+                        .into_iter()
+                        .map(|action| match action {
+                            crate::QueueAction::Edit => whalerein_proto::QueueAction::Edit as i32,
+                            crate::QueueAction::Remove => {
+                                whalerein_proto::QueueAction::Remove as i32
+                            }
+                            crate::QueueAction::Promote => {
+                                whalerein_proto::QueueAction::Promote as i32
+                            }
+                        })
+                        .collect(),
+                }
+            })
+            .collect();
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::PendingQueue(
+                whalerein_proto::PendingQueue {
+                    session_id: session
+                        .map(|id| id.as_str().to_string())
+                        .unwrap_or_default(),
+                    available: true,
+                    running: false,
+                    items,
                 },
             )),
             ..Default::default()
@@ -1980,6 +2059,11 @@ impl HostRouter {
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let (kind, target, payload) = map_operation(payload)?;
         let is_history = kind == OperationKind::ReadHistory;
+        let is_queue_list = kind == OperationKind::QueueList;
+        let queue_session = match &target {
+            OperationTarget::Session(session) => Some(session.clone()),
+            _ => None,
+        };
         let exact = match &payload {
             OperationPayload::ReadHistory { exact, .. } => exact.clone(),
             _ => None,
@@ -2011,6 +2095,9 @@ impl HostRouter {
             .map_err(hub_error)?;
         match receipt.state {
             ReceiptState::Confirmed => {
+                if is_queue_list {
+                    return self.queue_response(&receipt, queue_session.as_ref());
+                }
                 if is_history {
                     return self.history_response(
                         &receipt,
@@ -2724,6 +2811,43 @@ fn map_operation(
                     version: resolve.expected_version,
                 },
             ))
+        }
+        P::ReadPendingQueue(read) => Ok((
+            OperationKind::QueueList,
+            session(&read.session_id)?,
+            OperationPayload::QueueList,
+        )),
+        P::UpdatePendingQueue(update) => {
+            let action = whalerein_proto::QueueAction::try_from(update.action)
+                .map_err(|_| (ErrorCode::InvalidArgument, "invalid queue action".into()))?;
+            match action {
+                whalerein_proto::QueueAction::Edit
+                | whalerein_proto::QueueAction::Remove
+                | whalerein_proto::QueueAction::Promote => {
+                    let target = session(&update.session_id)?;
+                    let payload = match action {
+                        whalerein_proto::QueueAction::Edit => OperationPayload::QueueEdit {
+                            item: update.item_id,
+                            text: update.text,
+                        },
+                        whalerein_proto::QueueAction::Remove => OperationPayload::QueueRemove {
+                            item: update.item_id,
+                        },
+                        whalerein_proto::QueueAction::Promote => OperationPayload::QueuePromote {
+                            item: update.item_id,
+                        },
+                        _ => unreachable!(),
+                    };
+                    let kind = match action {
+                        whalerein_proto::QueueAction::Edit => OperationKind::QueueEdit,
+                        whalerein_proto::QueueAction::Remove => OperationKind::QueueRemove,
+                        whalerein_proto::QueueAction::Promote => OperationKind::QueuePromote,
+                        _ => unreachable!(),
+                    };
+                    Ok((kind, target, payload))
+                }
+                _ => Err((ErrorCode::InvalidArgument, "invalid queue action".into())),
+            }
         }
         P::ReadHistory(read) => {
             let target = session(&read.session_id)?;

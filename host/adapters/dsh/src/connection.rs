@@ -1570,16 +1570,41 @@ fn queue_entries(items: Vec<crate::protocol::WireQueuedItem>) -> Vec<QueueEntry>
         .into_iter()
         .enumerate()
         .filter(|(_, item)| item.placement != "context")
-        .map(|(position, item)| QueueEntry {
-            native_id: item.id,
-            position: position as u32,
-            text: item
-                .content
-                .iter()
-                .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-                .filter_map(|block| block.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join(""),
+        .map(|(position, item)| {
+            let placement = match item.placement.as_str() {
+                "queued" => whalerein_hub::QueuePlacement::Queued,
+                "steering" => whalerein_hub::QueuePlacement::Steering,
+                "context" => whalerein_hub::QueuePlacement::Context,
+                _ => whalerein_hub::QueuePlacement::Unspecified,
+            };
+            let editable = item.rpc_id.as_deref().is_some_and(|id| !id.is_empty())
+                && matches!(
+                    placement,
+                    whalerein_hub::QueuePlacement::Queued | whalerein_hub::QueuePlacement::Steering
+                );
+            let blocks = crate::events::content_blocks(&Value::Array(item.content));
+            QueueEntry {
+                native_id: item.id,
+                position: position as u32,
+                text: blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        whalerein_hub::HistoryBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<String>(),
+                placement,
+                actions: if editable {
+                    vec![
+                        whalerein_hub::QueueAction::Edit,
+                        whalerein_hub::QueueAction::Remove,
+                        whalerein_hub::QueueAction::Promote,
+                    ]
+                } else {
+                    Vec::new()
+                },
+                blocks,
+            }
         })
         .collect()
 }
@@ -1818,10 +1843,14 @@ mod tests {
             crate::protocol::WireQueuedItem {
                 id: "1".into(),
                 placement: "queued".into(),
-                rpc_id: None,
+                rpc_id: Some("rpc-1".into()),
                 content: vec![
                     json!({"type": "text", "text": "a"}),
                     json!({"type": "text", "text": "b"}),
+                    json!({"type": "image", "attachment": {
+                        "attachmentId": "sha256:x", "mediaType": "image/png",
+                        "bytes": 3, "name": "q.png"
+                    }}),
                 ],
             },
             crate::protocol::WireQueuedItem {
@@ -1833,6 +1862,13 @@ mod tests {
         ]);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].text, "ab");
+        assert_eq!(entries[0].placement, whalerein_hub::QueuePlacement::Queued);
+        assert_eq!(entries[0].actions.len(), 3);
+        assert!(matches!(
+            &entries[0].blocks[2],
+            whalerein_hub::HistoryBlock::Attachment(attachment)
+                if attachment.name == "q.png" && attachment.available
+        ));
     }
 
     #[test]
