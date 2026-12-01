@@ -596,19 +596,16 @@ impl AgentConnection for DshConnection {
         let session_id = session.0.clone();
         let web = self.web().await?;
         let mux = web.mux().await.map_err(web_error)?;
-        let follow = mux
-            .open(
-                "session/follow",
-                json!({
-                    "args": {
-                        "request": {
-                            "address": {"kind": "session", "sessionId": session_id},
-                            "assistantStream": true,
-                        }
-                    }
-                }),
-                128,
-            )
+        let request = json!({
+            "args": {
+                "request": {
+                    "address": {"kind": "session", "sessionId": session_id},
+                    "assistantStream": true,
+                }
+            }
+        });
+        let first = mux
+            .open("session/follow", request.clone(), 128)
             .await
             .map_err(web_error)?;
 
@@ -623,7 +620,7 @@ impl AgentConnection for DshConnection {
         let registration = self.registration.clone();
         let instance = self.hello.instance_id.clone();
         tokio::spawn(async move {
-            let mut follow = follow;
+            let mut next_follow = Some(first);
             let mut approvals = approval_channel;
             let mut approvals_open = true;
             let mut live = LiveWatch {
@@ -636,39 +633,53 @@ impl AgentConnection for DshConnection {
                 projection: Projection::default(),
             };
             loop {
-                tokio::select! {
-                    frame = follow.next() => {
-                        match frame {
-                            Some(Ok(value)) => live.handle_follow(value).await,
-                            Some(Err(error)) => {
-                                live.gap(format!("follow failed: {}", error.code())).await;
-                                break;
-                            }
-                            None => {
-                                live.gap("follow stream ended".into()).await;
-                                break;
+                let mut follow = match next_follow.take() {
+                    Some(follow) => follow,
+                    None => match mux.open("session/follow", request.clone(), 128).await {
+                        Ok(follow) => follow,
+                        Err(error) => {
+                            live.gap(format!("follow reopen failed: {}", error.code()))
+                                .await;
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            continue;
+                        }
+                    },
+                };
+                loop {
+                    tokio::select! {
+                        frame = follow.next() => {
+                            match frame {
+                                Some(Ok(value)) => live.handle_follow(value).await,
+                                Some(Err(error)) => {
+                                    live.gap(format!("follow failed: {}", error.code())).await;
+                                    break;
+                                }
+                                None => {
+                                    live.gap("follow stream ended".into()).await;
+                                    break;
+                                }
                             }
                         }
-                    }
-                    event = approvals.next_event(), if approvals_open => {
-                        match event {
-                            Ok(Some(event)) => live.handle_approval(event).await,
-                            // Approval delivery is optional for live text and
-                            // history. Keep the follow stream alive when the
-                            // approval channel ends; otherwise a quiet approval
-                            // endpoint would tear down the whole watch.
-                            Ok(None) => approvals_open = false,
-                            Err(error) => {
-                                live.gap(format!(
-                                    "approval subscription failed: {}",
-                                    error.code()
-                                ))
-                                .await;
-                                approvals_open = false;
+                        event = approvals.next_event(), if approvals_open => {
+                            match event {
+                                Ok(Some(event)) => live.handle_approval(event).await,
+                                // Approval delivery is optional for live text and
+                                // history. Keep the follow stream alive when the
+                                // approval channel ends.
+                                Ok(None) => approvals_open = false,
+                                Err(error) => {
+                                    live.gap(format!(
+                                        "approval subscription failed: {}",
+                                        error.code()
+                                    ))
+                                    .await;
+                                    approvals_open = false;
+                                }
                             }
                         }
                     }
                 }
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
         });
         Ok(WatchStream { events: rx })
