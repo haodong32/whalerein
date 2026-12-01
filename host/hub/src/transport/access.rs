@@ -200,25 +200,34 @@ impl AccessClient {
             })
         };
         let reserve_at = crate::util::now_unix_ms();
-        let mut response = self
-            .http
-            .post(format!("{}/v1/relay/objects", self.base_url))
-            .header("content-type", "application/json")
-            .header("WhaleRein-Attachment-Scope", session_id)
-            .json(&reserve(reserve_at, &intents))
-            .send()
-            .await
-            .map_err(|error| AccessError::Transport(error.to_string()))?;
-        if !response.status().is_success() {
-            response = self
-                .http
+        let with_trace = |request: reqwest::RequestBuilder| {
+            if trace_id.is_empty() {
+                request
+            } else {
+                request.header("x-whalerein-trace-id", trace_id)
+            }
+        };
+        let mut response = with_trace(
+            self.http
                 .post(format!("{}/v1/relay/objects", self.base_url))
                 .header("content-type", "application/json")
                 .header("WhaleRein-Attachment-Scope", session_id)
-                .json(&reserve(reserve_at, &[]))
-                .send()
-                .await
-                .map_err(|error| AccessError::Transport(error.to_string()))?;
+                .json(&reserve(reserve_at, &intents)),
+        )
+        .send()
+        .await
+        .map_err(|error| AccessError::Transport(error.to_string()))?;
+        if !response.status().is_success() {
+            response = with_trace(
+                self.http
+                    .post(format!("{}/v1/relay/objects", self.base_url))
+                    .header("content-type", "application/json")
+                    .header("WhaleRein-Attachment-Scope", session_id)
+                    .json(&reserve(reserve_at, &[])),
+            )
+            .send()
+            .await
+            .map_err(|error| AccessError::Transport(error.to_string()))?;
         }
         if !response.status().is_success() {
             return Err(AccessError::Rejected {

@@ -440,6 +440,7 @@ async fn attachment_maintenance_once(
     hub: &Hub,
     now: i64,
     metrics: &AttachmentMetrics,
+    clean_spool: bool,
 ) {
     let Some(binding) = hub.authority() else {
         return;
@@ -453,11 +454,14 @@ async fn attachment_maintenance_once(
     }
     let cutoff = now.saturating_sub(attachment_ttl_ms());
     // Crash-left spool files are older than the object TTL by definition; a
-    // live spool is always younger than one upload.
-    crate::transport::attachment_spool::cleanup_stale_spool_files(
-        &std::env::temp_dir(),
-        cutoff,
-    );
+    // live spool is always younger than one upload. An injected test clock
+    // skips this scan so it cannot touch another test's live spool.
+    if clean_spool {
+        crate::transport::attachment_spool::cleanup_stale_spool_files(
+            &std::env::temp_dir(),
+            cutoff,
+        );
+    }
     if let Ok(handles) = hub.store().stale_open_attachments(authority, cutoff) {
         for handle in handles {
             if hub
@@ -471,6 +475,99 @@ async fn attachment_maintenance_once(
     }
 }
 
+/// Delete Access objects and local rows without needing a live router.
+///
+/// Shared by the router cleanup methods and the revocation handler so the
+/// latter never constructs a second router (which would also start a second
+/// metrics listener).
+async fn purge_attachment_rows_with(
+    hub: &Hub,
+    authority: &crate::types::AuthorityId,
+    access: Option<&crate::transport::access::AccessClient>,
+    identity: &HostIdentity,
+    host_id: &str,
+    rows: &[crate::store::AttachmentObjectRow],
+    verify_cache: &crate::transport::attachment_verify_cache::AttachmentVerifyCache,
+) -> usize {
+    let mut removed = 0;
+    for row in rows {
+        if !row.object_id.is_empty() {
+            verify_cache.invalidate(&row.object_id);
+            if let Some(access) = access {
+                if let Err(error) = access
+                    .delete_attachment_object(
+                        &row.object_id,
+                        host_id,
+                        &row.device_id,
+                        "",
+                        identity,
+                    )
+                    .await
+                {
+                    eprintln!(
+                        "attachment cleanup delete failed object={} class={}",
+                        row.object_id.chars().take(16).collect::<String>(),
+                        HostRouter::access_error_label(&error)
+                    );
+                }
+            }
+        }
+        if hub
+            .store()
+            .delete_attachment_object_versioned(authority.as_str(), &row.cache_key, &row.object_id)
+            .unwrap_or(false)
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+async fn fence_scope_with(
+    access: Option<&crate::transport::access::AccessClient>,
+    identity: &HostIdentity,
+    host_id: &str,
+    scope: &str,
+) {
+    let Some(access) = access else {
+        return;
+    };
+    if let Err(error) = access.fence_attachment_scope(host_id, scope, identity).await {
+        eprintln!(
+            "attachment fence failed scope={} class={}",
+            hex::encode(&sha256_bytes(scope.as_bytes())[..8]),
+            HostRouter::access_error_label(&error)
+        );
+    }
+}
+
+async fn purge_device_attachments_with(
+    hub: &Hub,
+    authority: &crate::types::AuthorityId,
+    access: Option<&crate::transport::access::AccessClient>,
+    identity: &HostIdentity,
+    host_id: &str,
+    device_id: &str,
+    verify_cache: &crate::transport::attachment_verify_cache::AttachmentVerifyCache,
+) -> usize {
+    let rows = hub
+        .store()
+        .attachment_objects_for_device(authority.as_str(), device_id)
+        .unwrap_or_default();
+    let mut scopes: Vec<String> = rows.iter().map(|row| row.session_id.clone()).collect();
+    scopes.sort();
+    scopes.dedup();
+    let removed =
+        purge_attachment_rows_with(hub, authority, access, identity, host_id, &rows, verify_cache)
+            .await;
+    for scope in scopes {
+        if !scope.is_empty() {
+            fence_scope_with(access, identity, host_id, &scope).await;
+        }
+    }
+    removed
+}
+
 async fn run_attachment_maintenance(
     hub: std::sync::Weak<Hub>,
     metrics: Arc<AttachmentMetrics>,
@@ -480,7 +577,7 @@ async fn run_attachment_maintenance(
         let Some(hub) = hub.upgrade() else {
             return;
         };
-        attachment_maintenance_once(&hub, crate::util::now_unix_ms(), &metrics).await;
+        attachment_maintenance_once(&hub, crate::util::now_unix_ms(), &metrics, true).await;
         drop(hub);
         tokio::time::sleep(interval).await;
     }
@@ -3078,7 +3175,20 @@ impl HostRouter {
                 }
             }
         }
-        let deleted = self.hub.store().delete_attachment_object(authority, cache_key).is_ok();
+        // Conditional on the exact object generation: a verify result for an
+        // old object must never delete a row another open just wrote.
+        let deleted = match object_id.filter(|object_id| !object_id.is_empty()) {
+            Some(object_id) => self
+                .hub
+                .store()
+                .delete_attachment_object_versioned(authority, cache_key, object_id)
+                .unwrap_or(false),
+            None => self
+                .hub
+                .store()
+                .delete_attachment_object(authority, cache_key)
+                .is_ok(),
+        };
         eprintln!(
             "attachment cache evicted key={} object={} reason={reason} deleted={deleted}",
             Self::cache_key_label(cache_key),
@@ -3192,7 +3302,7 @@ impl HostRouter {
     /// The background loop calls this hourly; tests and operational tooling can
     /// call it directly with a deterministic `now`.
     pub async fn run_attachment_maintenance_at(&self, now_unix_ms: i64) {
-        attachment_maintenance_once(&self.hub, now_unix_ms, &self.metrics).await;
+        attachment_maintenance_once(&self.hub, now_unix_ms, &self.metrics, false).await;
     }
 
     /// Test-only: make the next spool write fail like a full disk.
@@ -3242,21 +3352,16 @@ impl HostRouter {
         let Some(binding) = self.hub.authority() else {
             return 0;
         };
-        let authority = binding.authority.as_str();
-        let rows = self
-            .hub
-            .store()
-            .attachment_objects_for_device(authority, device_id)
-            .unwrap_or_default();
-        let mut scopes: Vec<String> = rows.iter().map(|row| row.session_id.clone()).collect();
-        scopes.sort();
-        scopes.dedup();
-        let removed = self.purge_attachment_rows(&rows).await;
-        for scope in scopes {
-            if !scope.is_empty() {
-                self.fence_attachment_scope(&scope).await;
-            }
-        }
+        let removed = purge_device_attachments_with(
+            &self.hub,
+            &binding.authority,
+            self.access().as_ref(),
+            &self.identity,
+            &self.host_id,
+            device_id,
+            &self.verify_cache,
+        )
+        .await;
         if removed > 0 {
             eprintln!(
                 "attachment device released device={} rows={removed}",
@@ -3273,41 +3378,16 @@ impl HostRouter {
         let Some(binding) = self.hub.authority() else {
             return 0;
         };
-        let authority = binding.authority.as_str();
-        let access = self.access();
-        let mut removed = 0;
-        for row in rows {
-            if !row.object_id.is_empty() {
-                self.verify_cache.invalidate(&row.object_id);
-                if let Some(access) = access.as_ref() {
-                    if let Err(error) = access
-                        .delete_attachment_object(
-                            &row.object_id,
-                            &self.host_id,
-                            &row.device_id,
-                            "",
-                            &self.identity,
-                        )
-                        .await
-                    {
-                        eprintln!(
-                            "attachment cleanup delete failed object={} class={}",
-                            Self::object_label(&row.object_id),
-                            Self::access_error_label(&error)
-                        );
-                    }
-                }
-            }
-            if self
-                .hub
-                .store()
-                .delete_attachment_object_versioned(authority, &row.cache_key, &row.object_id)
-                .unwrap_or(false)
-            {
-                removed += 1;
-            }
-        }
-        removed
+        purge_attachment_rows_with(
+            &self.hub,
+            &binding.authority,
+            self.access().as_ref(),
+            &self.identity,
+            &self.host_id,
+            rows,
+            &self.verify_cache,
+        )
+        .await
     }
 
     async fn fence_attachment_scope(&self, scope: &str) {
@@ -3619,13 +3699,22 @@ impl HostRouter {
                         let identity = self.identity.clone();
                         let host_id = self.host_id.clone();
                         let access = self.access();
+                        let verify_cache = Arc::clone(&self.verify_cache);
                         let device = device.clone();
                         runtime.spawn(async move {
-                            let router = HostRouter::new(hub, host_id, identity);
-                            if let Some(access) = access {
-                                router.set_access(access);
-                            }
-                            router.delete_device_attachments(&device).await;
+                            let Some(binding) = hub.authority() else {
+                                return;
+                            };
+                            purge_device_attachments_with(
+                                &hub,
+                                &binding.authority,
+                                access.as_ref(),
+                                &identity,
+                                &host_id,
+                                &device,
+                                &verify_cache,
+                            )
+                            .await;
                         });
                     }
                 }

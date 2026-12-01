@@ -292,6 +292,12 @@ async fn attachment_reserve_sends_the_conversation_scope_header_and_field() {
         )),
         "reserve must carry the conversation scope header: {request}"
     );
+    assert!(
+        request
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("x-whalerein-trace-id: trace-1")),
+        "reserve must propagate the Host trace id: {request}"
+    );
     let body = request.split_once("\r\n\r\n").map(|(_, body)| body).unwrap();
     let value: serde_json::Value = serde_json::from_str(body).unwrap();
     assert_eq!(value["attachmentScope"], "session-1");
@@ -334,6 +340,29 @@ async fn fence_request_carries_epoch_scope_and_a_host_signature() {
             &ed25519_dalek::Signature::from_slice(&signature).unwrap(),
         )
         .unwrap();
+}
+
+#[tokio::test]
+async fn delete_and_fence_tolerate_an_older_access_deployment() {
+    let (url, captured) = serve_once(404, "{}").await;
+    AccessClient::new(url)
+        .delete_attachment_object(
+            "0123456789abcdef0123456789abcdef",
+            "host-1",
+            "device-1",
+            "trace-1",
+            &HostIdentity::generate(),
+        )
+        .await
+        .unwrap();
+    let _ = captured.await;
+
+    let (url, captured) = serve_once(404, "{}").await;
+    AccessClient::new(url)
+        .fence_attachment_scope("host-1", "session-1", &HostIdentity::generate())
+        .await
+        .unwrap();
+    let _ = captured.await;
 }
 
 #[tokio::test]

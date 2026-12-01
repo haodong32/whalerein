@@ -266,6 +266,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_non_loopback_address_is_refused_without_binding() {
+        let metrics = Arc::new(AttachmentMetrics::default());
+        // Returns immediately instead of binding a public interface.
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            serve_metrics_at("0.0.0.0:0", metrics),
+        )
+        .await
+        .expect("non-loopback bind is refused");
+    }
+
+    #[tokio::test]
     async fn the_endpoint_serves_metrics_and_404s_other_paths() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

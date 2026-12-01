@@ -4514,10 +4514,7 @@ async fn serve_fixed_attachment_access(
             let response = if method == "POST" && path == "/v1/relay/objects" {
                 let body = r#"{"objectId":"0123456789abcdef0123456789abcdef","ownerNodeId":"access","uploadPath":"/v1/relay/objects/0123456789abcdef0123456789abcdef","maxBytes":5,"expiresAtUnixMs":"99"}"#;
                 format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
-            } else if path.ends_with("/verify") {
-                "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-                    .to_string()
-            } else if method == "PUT" {
+            } else if path.ends_with("/verify") || method == "PUT" {
                 "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
                     .to_string()
             } else if path.ends_with("/finish") {
@@ -4865,9 +4862,7 @@ async fn serve_owned_attachment_access(
                 let object_id = recorded_object_id(&request).unwrap_or_default();
                 let body = format!(r#"{{"objectId":"{object_id}","state":"ready"}}"#);
                 format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
-            } else if path == "/v1/relay/attachments/fence" {
-                "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
-            } else if method == "DELETE" {
+            } else if path == "/v1/relay/attachments/fence" || method == "DELETE" {
                 "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
             } else {
                 "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
