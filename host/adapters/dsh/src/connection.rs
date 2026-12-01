@@ -595,7 +595,6 @@ impl AgentConnection for DshConnection {
         self.current_announcement()?;
         let session_id = session.0.clone();
         let web = self.web().await?;
-        let mux = web.mux().await.map_err(web_error)?;
         let request = json!({
             "args": {
                 "request": {
@@ -615,9 +614,15 @@ impl AgentConnection for DshConnection {
         let registration = self.registration.clone();
         let instance = self.hello.instance_id.clone();
         tokio::spawn(async move {
-            // Open the follow stream from the task. Awaiting it here would
-            // hold the Host watch operation behind a stream that may still be
-            // released by a previous watch.
+            // Acquire the mux and open the follow stream from the task.
+            // Awaiting either here would hold WatchReady behind a previous
+            // watch's connection teardown.
+            let mux = match web.mux().await {
+                Ok(mux) => mux,
+                Err(_error) => {
+                    return;
+                }
+            };
             let mut next_follow: Option<_> = None;
             let mut approvals = approval_channel;
             let mut approvals_open = true;
