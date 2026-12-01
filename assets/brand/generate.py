@@ -271,11 +271,11 @@ def write_svgs(m: dict) -> None:
 '''
     (SVG_DIR / "whalerein-icon.svg").write_text(svg_light, encoding="utf-8")
 
-    # 3. Dark Mode full-bleed App Icon (Penpot ref.dark.canvas #101010, same #426DA8 mark)
+    # 3. Dark Mode full-bleed App Icon (Penpot ref.dark.canvas #101010 + ref.dark.accent #9EC5FF)
     svg_dark = f'''{COPYRIGHT_COMMENT}
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
   <rect width="1024" height="1024" fill="#101010"/>
-  <g fill="#426DA8">
+  <g fill="#9EC5FF">
     <path d="{d_stub}"/>
     <path d="{d_main}"/>
   </g>
@@ -408,7 +408,7 @@ def downsample_mask(hi_mask: list[list[int]], out_size: int) -> list[list[float]
 def render_icon_png(alpha_grid: list[list[float]], path: Path, dark_mode: bool) -> None:
     size = len(alpha_grid)
     bg = (16, 16, 16) if dark_mode else (255, 255, 255)
-    fg = (66, 109, 168)  # Penpot color.action.accent #426DA8 across both Light and Dark modes
+    fg = (158, 197, 255) if dark_mode else (66, 109, 168)  # Penpot ref.dark.accent #9EC5FF / color.action.accent #426DA8
     rows = []
     for y in range(size):
         row = bytearray(size * 3)

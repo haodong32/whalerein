@@ -46,7 +46,7 @@ Aligned with the WhaleRein Penpot design system tokens:
 | Role | Light (Default) | Dark | Penpot token |
 | --- | --- | --- | --- |
 | Background (flat) | `#FFFFFF` | `#101010` | `color.surface.solid` / `ref.dark.canvas` |
-| Icon mark (unified flat brand color) | `#426DA8` | `#426DA8` | `color.action.primary` (`color.action.accent`) |
+| Icon mark (flat brand color) | `#426DA8` | `#9EC5FF` | `color.action.primary` / `ref.dark.accent` |
 | Standalone monochrome mark | `#202020` | `#FFFFFF` | `color.text.primary` / `color.surface.solid` |
 
 ## Geometry specification
