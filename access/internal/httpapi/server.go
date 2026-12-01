@@ -190,6 +190,7 @@ func (s *Server) publicRoutes() []routeSpec {
 		{method: http.MethodPut, pattern: "/v1/relay/objects/{object_id}", handler: s.handleRelayUpload},
 		{method: http.MethodPost, pattern: "/v1/relay/objects/{object_id}/finish", handler: s.handleRelayFinish},
 		{method: http.MethodGet, pattern: "/v1/relay/objects/{object_id}", handler: s.handleRelayFetch},
+		{method: http.MethodPost, pattern: "/v1/relay/objects/{object_id}/verify", handler: s.handleRelayVerify},
 		{method: http.MethodDelete, pattern: "/v1/relay/objects/{object_id}", handler: s.handleRelayDelete},
 		{method: http.MethodGet, pattern: "/healthz", handler: s.handleHealth},
 		{method: http.MethodGet, pattern: "/readyz", handler: s.handleReady},

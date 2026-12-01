@@ -96,6 +96,9 @@ type Backend interface {
 	Finish(ctx context.Context, ref payload.Ref, parts []PartResult) (payload.Object, error)
 	// Open authorizes a local ciphertext stream. access-http only.
 	Open(ctx context.Context, ref payload.Ref) (io.ReadCloser, payload.Object, error)
+	// Stat reports the exact provider-backed length of one stored object
+	// without reading it. found=false is a definitive absence.
+	Stat(ctx context.Context, ref payload.Ref) (length int64, found bool, err error)
 	// Plan issues a short-lived direct read plan. s3 only.
 	Plan(ctx context.Context, ref payload.Ref) (DownloadPlan, error)
 	// Cancel aborts the attempt. It returns nil only when the bytes are
@@ -151,6 +154,10 @@ func (b *accessHTTPBackend) Finish(ctx context.Context, ref payload.Ref, parts [
 
 func (b *accessHTTPBackend) Open(ctx context.Context, ref payload.Ref) (io.ReadCloser, payload.Object, error) {
 	return b.payloads.Open(ctx, ref)
+}
+
+func (b *accessHTTPBackend) Stat(ctx context.Context, ref payload.Ref) (int64, bool, error) {
+	return b.payloads.Stat(ctx, ref)
 }
 
 func (b *accessHTTPBackend) Plan(context.Context, payload.Ref) (DownloadPlan, error) {

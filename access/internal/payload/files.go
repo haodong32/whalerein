@@ -196,6 +196,42 @@ func (s *Service) publishCommitted(ctx context.Context, object Object) (Object, 
 	return ready, nil
 }
 
+// Stat reports the exact committed length of one ready object without opening
+// a reader or taking a lease. A missing file is a non-destructive miss: the
+// caller decides whether the metadata row should be invalidated.
+func (s *Service) Stat(ctx context.Context, ref Ref) (int64, bool, error) {
+	if !s.Enabled() {
+		return 0, false, ErrDisabled
+	}
+	if err := validateRef(ref); err != nil {
+		return 0, false, err
+	}
+	object, err := s.store.GetPayload(ctx, ref.ObjectID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return 0, false, ErrNotFound
+		}
+		return 0, false, err
+	}
+	if !s.owns(object) {
+		return 0, false, ErrNotFound
+	}
+	if !refMatches(ref, object) {
+		return 0, false, ErrForbidden
+	}
+	if object.State != store.PayloadReady || !object.ExpiresAt.After(s.now().UTC()) {
+		return 0, false, nil
+	}
+	info, err := os.Stat(s.finalPath(object.ObjectID))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, false, nil
+		}
+		return 0, false, fmt.Errorf("verify payload: %w", sanitizeError(err))
+	}
+	return info.Size(), true, nil
+}
+
 // Open returns a lease-backed reader for one ready object. The lease is
 // released exactly once on Close, so a retry or double close cannot
 // double-release the charge.

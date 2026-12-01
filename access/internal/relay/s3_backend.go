@@ -23,6 +23,7 @@ type s3Service interface {
 	Reserve(ctx context.Context, in s3payload.ReserveInput, parts []s3payload.PartIntent, limits store.PayloadLimits) (store.PayloadObject, []s3payload.PartGrant, error)
 	Finish(ctx context.Context, objectID string, parts []s3payload.PartResult, now time.Time) (store.PayloadObject, error)
 	Plan(ctx context.Context, objectID string, now time.Time) (s3payload.DownloadPlan, error)
+	Stat(ctx context.Context, objectID string, now time.Time) (int64, bool, error)
 	Cancel(ctx context.Context, objectID string, now time.Time) error
 	Recover(ctx context.Context) error
 	Cleanup(ctx context.Context) (s3payload.CleanupResult, error)
@@ -171,6 +172,14 @@ func (b *S3Backend) Finish(ctx context.Context, ref payload.Ref, parts []PartRes
 
 func (b *S3Backend) Open(context.Context, payload.Ref) (io.ReadCloser, payload.Object, error) {
 	return nil, payload.Object{}, ErrBackendMismatch
+}
+
+func (b *S3Backend) Stat(ctx context.Context, ref payload.Ref) (int64, bool, error) {
+	length, found, err := b.service.Stat(ctx, ref.ObjectID, b.now())
+	if err != nil {
+		return 0, false, translateS3Error(err)
+	}
+	return length, found, nil
 }
 
 func (b *S3Backend) Plan(ctx context.Context, ref payload.Ref) (DownloadPlan, error) {

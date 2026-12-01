@@ -33,6 +33,7 @@ type RelayService interface {
 	Upload(ctx context.Context, target relay.UploadTarget, body io.Reader) error
 	Finish(ctx context.Context, request relay.FinishRequest) (relay.Object, error)
 	Fetch(ctx context.Context, request relay.ObjectRequest) (relay.FetchResult, error)
+	Verify(ctx context.Context, request relay.ObjectRequest) error
 	Delete(ctx context.Context, request relay.ObjectRequest) (relay.DeleteResult, error)
 }
 
@@ -58,6 +59,10 @@ func (disabledRelay) Finish(context.Context, relay.FinishRequest) (relay.Object,
 
 func (disabledRelay) Fetch(context.Context, relay.ObjectRequest) (relay.FetchResult, error) {
 	return relay.FetchResult{}, relay.ErrDisabled
+}
+
+func (disabledRelay) Verify(context.Context, relay.ObjectRequest) error {
+	return relay.ErrDisabled
 }
 
 func (disabledRelay) Delete(context.Context, relay.ObjectRequest) (relay.DeleteResult, error) {
@@ -232,6 +237,30 @@ func (s *Server) handleRelayFetch(w http.ResponseWriter, r *http.Request, params
 		// never a complete object, and the caller must verify the digest.
 		s.deps.Logger.Warn("relay object stream ended early", "trace_id", relayTraceID(r))
 	}
+}
+
+func (s *Server) handleRelayVerify(w http.ResponseWriter, r *http.Request, params map[string]string) {
+	epoch, err := relayEpochHeader(r)
+	if err != nil {
+		s.writeRelayError(w, r, err)
+		return
+	}
+	token, _ := bearerToken(r)
+	err = s.deps.Relay.Verify(r.Context(), relay.ObjectRequest{
+		ObjectID:       params["object_id"],
+		RelayVersion:   epoch,
+		BearerToken:    token,
+		OwnerNode:      r.Header.Get(RelayOwnerNodeHeader),
+		SignedAtUnixMs: relaySignedAtHeader(r),
+		Signature:      relaySignatureHeader(r),
+	})
+	if err != nil {
+		s.writeRelayError(w, r, err)
+		return
+	}
+	// The verification result is only success or absence. No provider URL,
+	// download plan or object bytes are ever part of this response.
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleRelayDelete(w http.ResponseWriter, r *http.Request, params map[string]string) {

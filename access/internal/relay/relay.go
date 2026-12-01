@@ -147,6 +147,7 @@ type Payloads interface {
 	Write(ctx context.Context, ref payload.Ref, body io.Reader) error
 	Finish(ctx context.Context, ref payload.Ref) (payload.Object, error)
 	Open(ctx context.Context, ref payload.Ref) (io.ReadCloser, payload.Object, error)
+	Stat(ctx context.Context, ref payload.Ref) (length int64, found bool, err error)
 	Cancel(ctx context.Context, ref payload.Ref) error
 }
 
@@ -831,6 +832,58 @@ func (s *Service) validateFinishParts(object store.PayloadObject, parts []PartRe
 		return err
 	}
 	return validateCompletedParts(parts, manifest)
+}
+
+// Verify proves a stored object is still readable at the deployment backend
+// and still has its reserved length. It uses the same Host object signature and
+// object-loading path as Fetch but never opens a stream or issues a download
+// plan, so the response carries no provider URL.
+func (s *Service) Verify(ctx context.Context, req ObjectRequest) error {
+	started := time.Now()
+	object, err := s.loadObject(ctx, req, func(object store.PayloadObject) error {
+		return s.verifyHost(ctx, auth.RelayAuthObject, req, auth.RelayFields{
+			RelayVersion:   req.RelayVersion,
+			HostID:         object.HostID,
+			ObjectID:       object.ObjectID,
+			SignedAtUnixMs: req.SignedAtUnixMs,
+		})
+	}, true)
+	if err != nil {
+		s.observeRelay("", relayRequestID("", req.ObjectID), req.ObjectID, observation.RelayVerify, observation.OutcomeError, 0)
+		if s.metrics != nil {
+			s.metrics.ObserveAccessStage("relay_verify", time.Since(started), string(observation.OutcomeError))
+		}
+		return err
+	}
+	requestID := relayRequestID(object.RequestID, object.ObjectID)
+	fail := func(err error) error {
+		s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayVerify, observation.OutcomeError, 0)
+		if s.metrics != nil {
+			s.metrics.ObserveAccessStage("relay_verify", time.Since(started), string(observation.OutcomeError))
+		}
+		return err
+	}
+	// Only a published object can be named by a reference. A reserved, expired
+	// or deleted row is indistinguishable from a missing provider object here.
+	if object.State != store.PayloadReady {
+		return fail(ErrNotFound)
+	}
+	length, found, err := s.backend.Stat(ctx, refFor(object))
+	if err != nil {
+		return fail(translate(err))
+	}
+	if !found {
+		return fail(ErrNotFound)
+	}
+	if length != object.Length {
+		return fail(fmt.Errorf("%w: provider length does not match the object", ErrContractMismatch))
+	}
+	s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayVerify, observation.OutcomeOK, int(length))
+	if s.metrics != nil {
+		s.metrics.ObserveAccessStage("relay_verify", time.Since(started), string(observation.OutcomeOK))
+		s.metrics.ObserveAccessStageBytes("relay_verify", length)
+	}
+	return nil
 }
 
 // Fetch rechecks authority and opens the exact ciphertext. The caller streams

@@ -97,6 +97,7 @@
     "PUT /v1/relay/objects/{object_id}",
     "POST /v1/relay/objects/{object_id}/finish",
     "GET /v1/relay/objects/{object_id}",
+    "POST /v1/relay/objects/{object_id}/verify",
     "DELETE /v1/relay/objects/{object_id}",
     "GET /healthz",
     "GET /readyz",

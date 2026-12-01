@@ -32,6 +32,7 @@ type fakeRelay struct {
 	finishErr    error
 	fetchResult  relay.FetchResult
 	fetchErr     error
+	verifyErr    error
 	deleteResult relay.DeleteResult
 	deleteErr    error
 
@@ -41,6 +42,7 @@ type fakeRelay struct {
 	uploadBody  []byte
 	lastFinish  relay.FinishRequest
 	lastFetch   relay.ObjectRequest
+	lastVerify  relay.ObjectRequest
 	lastDelete  relay.ObjectRequest
 }
 
@@ -80,6 +82,11 @@ func (f *fakeRelay) Fetch(_ context.Context, request relay.ObjectRequest) (relay
 func (f *fakeRelay) Delete(_ context.Context, request relay.ObjectRequest) (relay.DeleteResult, error) {
 	f.lastDelete = request
 	return f.deleteResult, f.deleteErr
+}
+
+func (f *fakeRelay) Verify(_ context.Context, request relay.ObjectRequest) error {
+	f.lastVerify = request
+	return f.verifyErr
 }
 
 func newRelayFixture(t *testing.T) (*apiFixture, *fakeRelay) {
@@ -302,6 +309,52 @@ func TestRelayFetchRequiresEpoch(t *testing.T) {
 	f, _ := newRelayFixture(t)
 	recorder := doRequest(t, f.server.PublicHandler(), http.MethodGet,
 		"/v1/relay/objects/"+relayTestObjectID, nil, nil)
+	assertError(t, recorder, http.StatusBadRequest, whalereinv1.ErrorCode_protocol_version_incompatible)
+}
+
+func TestRelayVerifyRouteReturnsNoContentWithoutProviderDetails(t *testing.T) {
+	f, fake := newRelayFixture(t)
+	headers := map[string]string{
+		RelayEpochHeader:         "6",
+		RelayHostSignedAtHeader:  "1700000000000",
+		RelayHostSignatureHeader: base64.RawURLEncoding.EncodeToString([]byte("signature")),
+		RelayOwnerNodeHeader:     "node-1",
+	}
+	recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost,
+		"/v1/relay/objects/"+relayTestObjectID+"/verify", nil, headers)
+	if recorder.Code != http.StatusNoContent {
+		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if recorder.Body.Len() != 0 {
+		t.Fatalf("verify response carried provider detail: %q", recorder.Body.String())
+	}
+	if fake.lastVerify.ObjectID != relayTestObjectID ||
+		fake.lastVerify.RelayVersion != relay.Epoch ||
+		fake.lastVerify.SignedAtUnixMs != 1_700_000_000_000 ||
+		string(fake.lastVerify.Signature) != "signature" ||
+		fake.lastVerify.OwnerNode != "node-1" {
+		t.Fatalf("verify request = %+v", fake.lastVerify)
+	}
+	if got := recorder.Header().Get("Location"); got != "" {
+		t.Fatalf("verify response exposed a location: %q", got)
+	}
+
+	// A missing provider object is the only absence status; the wire error
+	// carries no object id, URL or provider text.
+	fake.verifyErr = relay.ErrNotFound
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost,
+		"/v1/relay/objects/"+relayTestObjectID+"/verify", nil, headers)
+	assertError(t, recorder, http.StatusNotFound, whalereinv1.ErrorCode_not_found)
+	if strings.Contains(recorder.Body.String(), relayTestObjectID) || strings.Contains(recorder.Body.String(), "http") {
+		t.Fatalf("not-found response leaked provider detail: %s", recorder.Body.String())
+	}
+
+	// Every object route requires the epoch header before authentication.
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost,
+		"/v1/relay/objects/"+relayTestObjectID+"/verify", nil, map[string]string{
+			RelayHostSignedAtHeader:  "1700000000000",
+			RelayHostSignatureHeader: base64.RawURLEncoding.EncodeToString([]byte("signature")),
+		})
 	assertError(t, recorder, http.StatusBadRequest, whalereinv1.ErrorCode_protocol_version_incompatible)
 }
 

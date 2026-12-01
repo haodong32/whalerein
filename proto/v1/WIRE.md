@@ -896,6 +896,7 @@ POST   /v1/relay/objects               Host authority or Device bearer token
 PUT    /v1/relay/objects/{object_id}   Host authority or Device bearer token
 POST   /v1/relay/objects/{object_id}/finish  Host authority or Device bearer token
 GET    /v1/relay/objects/{object_id}   Host authority or Device bearer token
+POST   /v1/relay/objects/{object_id}/verify  Host authority
 DELETE /v1/relay/objects/{object_id}   Host authority or Device bearer token
 GET    /healthz
 GET    /readyz
@@ -917,10 +918,11 @@ the sealed ciphertext.
 | `PUT /v1/relay/objects/{object_id}` | raw ciphertext, exact `Content-Length` | `204` | `access-http` only: upload exactly the reserved length |
 | `POST /v1/relay/objects/{object_id}/finish` | `RelayObjectFinishRequest` | `RelayObject` | Publish the object only after complete validated upload; in `s3` mode Access completes the provider manifest |
 | `GET /v1/relay/objects/{object_id}` | no body | ciphertext stream (`access-http`) or `RelayObjectDownloadPlan` (`s3`) | Fetch the complete object |
+| `POST /v1/relay/objects/{object_id}/verify` | no body | `204` | Host-only provider-backed existence and exact-length check; never returns a download plan |
 | `DELETE /v1/relay/objects/{object_id}` | no body | `RelayObjectDeleteResult` | Bounded cancel and release |
 
 Every request carries the relay epoch. `POST`/`finish` carry it in the JSON
-body; `PUT`/`GET`/`DELETE` require `WhaleRein-Relay-Epoch: 6`. A missing or
+body; `PUT`/`GET`/`DELETE`/`verify` require `WhaleRein-Relay-Epoch: 6`. A missing or
 different value is `protocol_version_incompatible`; epoch-5 and older requests
 are rejected before any dispatch.
 

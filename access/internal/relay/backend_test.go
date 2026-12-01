@@ -42,6 +42,12 @@ type fakeBackend struct {
 	openErr error
 	openRef payload.Ref
 
+	statLength int64
+	statFound  bool
+	statErr    error
+	statCalls  int
+	statRef    payload.Ref
+
 	plan    DownloadPlan
 	planErr error
 
@@ -136,6 +142,12 @@ func (f *fakeBackend) Open(_ context.Context, ref payload.Ref) (io.ReadCloser, p
 
 func (f *fakeBackend) Plan(_ context.Context, _ payload.Ref) (DownloadPlan, error) {
 	return f.plan, f.planErr
+}
+
+func (f *fakeBackend) Stat(_ context.Context, ref payload.Ref) (int64, bool, error) {
+	f.statCalls++
+	f.statRef = ref
+	return f.statLength, f.statFound, f.statErr
 }
 
 func (f *fakeBackend) Cancel(context.Context, payload.Ref) error {

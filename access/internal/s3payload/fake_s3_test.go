@@ -78,6 +78,8 @@ type fakeS3 struct {
 	deleteCalls        int
 	deleteObjectsCalls int
 	partCalls          int
+	headCalls          int
+	getCalls           int
 }
 
 func newFakeS3(t *testing.T) *fakeS3 {
@@ -169,6 +171,14 @@ func (f *fakeS3) deleteCounts() (single, batch int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.deleteCalls, f.deleteObjectsCalls
+}
+
+// readCounts reports metadata-only HeadObject calls and object-body GET calls
+// separately so a verify path can prove it never downloads.
+func (f *fakeS3) readCounts() (head, get int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.headCalls, f.getCalls
 }
 
 func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -480,6 +490,7 @@ func (f *fakeS3) headObject(w http.ResponseWriter, r *http.Request, key string) 
 		writeS3Error(w, http.StatusInternalServerError, "InternalError")
 		return
 	}
+	f.headCalls++
 	body, ok := f.objects[key]
 	hidden := f.hideObject
 	forged := f.forgedLength
@@ -506,6 +517,9 @@ func (f *fakeS3) headObject(w http.ResponseWriter, r *http.Request, key string) 
 }
 
 func (f *fakeS3) getObject(w http.ResponseWriter, r *http.Request, key string) {
+	f.mu.Lock()
+	f.getCalls++
+	f.mu.Unlock()
 	if !f.verifyPresign(r) {
 		writeS3Error(w, http.StatusForbidden, "SignatureDoesNotMatch")
 		return

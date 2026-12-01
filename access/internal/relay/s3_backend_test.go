@@ -35,6 +35,12 @@ type fakeS3Service struct {
 	planErr error
 	planID  string
 
+	statLength int64
+	statFound  bool
+	statErr    error
+	statID     string
+	statNow    time.Time
+
 	cancelErr  error
 	cancelID   string
 	recoverErr error
@@ -62,6 +68,12 @@ func (f *fakeS3Service) Finish(_ context.Context, objectID string, parts []s3pay
 func (f *fakeS3Service) Plan(_ context.Context, objectID string, _ time.Time) (s3payload.DownloadPlan, error) {
 	f.planID = objectID
 	return f.plan, f.planErr
+}
+
+func (f *fakeS3Service) Stat(_ context.Context, objectID string, now time.Time) (int64, bool, error) {
+	f.statID = objectID
+	f.statNow = now
+	return f.statLength, f.statFound, f.statErr
 }
 
 func (f *fakeS3Service) Cancel(_ context.Context, objectID string, _ time.Time) error {
@@ -296,6 +308,28 @@ func TestS3PartConversionHelpers(t *testing.T) {
 	headers["a"] = "c"
 	if headers["a"] != "c" {
 		t.Fatal("clone must be independent")
+	}
+}
+
+func TestS3BackendStatUsesProviderMetadata(t *testing.T) {
+	now := testNow.Add(time.Minute)
+	fake := &fakeS3Service{statLength: 7, statFound: true}
+	backend := &S3Backend{service: fake, now: func() time.Time { return now }}
+	length, found, err := backend.Stat(context.Background(), payload.Ref{ObjectID: "0123456789abcdef0123456789abcdef"})
+	if err != nil || !found || length != 7 {
+		t.Fatalf("stat = %d %v %v", length, found, err)
+	}
+	if fake.statID != "0123456789abcdef0123456789abcdef" || !fake.statNow.Equal(now) {
+		t.Fatalf("stat delegation = %q %v", fake.statID, fake.statNow)
+	}
+
+	fake.statErr = s3payload.ErrNotFound
+	if _, _, err := backend.Stat(context.Background(), payload.Ref{ObjectID: "0123456789abcdef0123456789abcdef"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("not found stat = %v", err)
+	}
+	fake.statErr = s3payload.ErrUnavailable
+	if _, _, err := backend.Stat(context.Background(), payload.Ref{ObjectID: "0123456789abcdef0123456789abcdef"}); !errors.Is(err, ErrProviderUnavailable) {
+		t.Fatalf("unavailable stat = %v", err)
 	}
 }
 
