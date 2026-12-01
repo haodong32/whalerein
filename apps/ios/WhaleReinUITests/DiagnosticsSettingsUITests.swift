@@ -28,7 +28,10 @@ final class DiagnosticsSettingsUITests: WhaleReinUITestCase {
 
     func testOneShareTapOpensTheSystemSheetWithoutAnInAppConfirmation() {
         launchAndOpenConversation()
-        tap(waitFor("conversation.diagnostics"))
+        // Diagnostics lives under Settings since the conversation chrome was
+        // reorganised; there is no direct conversation.diagnostics control.
+        tap(waitFor("conversation.settings"))
+        tap(scrollTo("settings.diagnostics.open"))
 
         XCTAssertFalse(app.alerts.firstMatch.exists, "Share has no intervening confirmation")
         tap(waitFor("diagnostics.share"))

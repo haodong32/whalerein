@@ -90,7 +90,10 @@ final class StateGalleryUITests: WhaleReinUITestCase {
         XCTAssertTrue(search.waitForExistence(timeout: 10))
         tap(search)
         search.typeText("settings.baseline")
-        tap(waitFor("gallery.scenario.settings.baseline"))
+        // Filtering is asynchronous, and the matched row can land below the
+        // fold; wait for it, then reveal it before tapping.
+        XCTAssertTrue(waitFor("gallery.scenario.settings.baseline", timeout: 10).exists)
+        tap(scrollTo("gallery.scenario.settings.baseline"))
     }
 
     func testFixtureResetOpensAFreshScenario() {
@@ -100,6 +103,9 @@ final class StateGalleryUITests: WhaleReinUITestCase {
         tap(scrollTo("developer.resetFixture"))
         tap(waitFor("developer.resetFixture.confirm"))
         XCTAssertTrue(waitFor("conversation.settings", timeout: 20).exists)
+        // The rebuilt runtime shields the screen while it restores; the debug
+        // chip only returns after the shield clears.
+        XCTAssertTrue(waitForDisappearance("privacy.shield", timeout: 20))
         XCTAssertTrue(waitFor("developer.fixture").exists)
     }
 

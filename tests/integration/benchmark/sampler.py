@@ -16,11 +16,15 @@ logic can be unit-tested on any host.
 from __future__ import annotations
 
 import re
-import resource
 import shutil
 import subprocess
 import threading
 import time
+
+try:  # POSIX-only accounting; Windows hosts report it as unsupported.
+    import resource
+except ImportError:  # pragma: no cover - exercised on Windows only.
+    resource = None
 
 MQTT_PORT = 1883
 
@@ -160,6 +164,13 @@ def proc_peak_rss(pid="self"):
 
 
 def fixture_cpu_ms():
+    """Fixture CPU milliseconds, or ``None`` where the host cannot account it.
+
+    Windows has no ``resource`` module, so the measurement is reported as
+    unavailable instead of failing collection of the pure helpers.
+    """
+    if resource is None:
+        return None
     usage = resource.getrusage(resource.RUSAGE_SELF)
     children = resource.getrusage(resource.RUSAGE_CHILDREN)
     return round(

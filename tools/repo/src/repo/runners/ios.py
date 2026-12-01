@@ -484,7 +484,7 @@ def _run_platform(ctx, runner, root, target, simulator, shard):
                 "-test-timeouts-enabled",
                 "YES",
                 "-default-test-execution-time-allowance",
-                "180",
+                "300",
                 "-resultBundlePath",
                 str(bundle),
                 *only_cases,

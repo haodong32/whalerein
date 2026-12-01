@@ -188,30 +188,53 @@ platform.
 
 `tests/acceptance` is an opt-in Go suite with the `acceptance` build tag. It
 drives the Compose stack from [deploy/README.md](../deploy/README.md) over real
-MQTT, PostgreSQL and the Access HTTP API. Restart commands are **required**: a
-missing command fails the case with a configuration error instead of skipping
-the restart scenario. The CI `Deployment acceptance` job supplies the explicit
-commands and starts the stack before running the suite.
+MQTT and the Access HTTP API, and inspects the node-local SQLite file. Restart
+and stop/start commands are **required**: a missing command fails the case with
+a configuration error instead of skipping the restart scenario. The CI
+`Deployment acceptance` job supplies the explicit commands and starts the stack
+with the
+[acceptance override](../deploy/compose/acceptance.yaml) before running the
+suite.
+
+The override mounts a host directory as the node's data directory and runs
+Access as the invoking user. The suite never opens that SQLite file while
+Access is serving it: `withStoppedDatabase` stops Access, opens the database,
+runs the assertion or seed and starts Access again. Sharing a live WAL database
+across a container boundary is not portable — Docker Desktop's bind mount does
+not share the WAL index memory — so every host-side read or write happens with
+Access stopped. Read-only or full-disk write failures are covered by the store
+fault-injection tests, not by a deployment drill.
 
 | Variable | Required | Purpose |
 |---|---|---|
 | `WHALEREIN_ACCEPTANCE` | yes | Must be `1`; without it the suite skips as not requested. |
-| `WHALEREIN_ACCEPTANCE_RESTART_ACCESS` | yes | Restart command, for example `docker compose -f deploy/compose/stack.yaml restart access`. |
+| `WHALEREIN_ACCEPTANCE_RESTART_ACCESS` | yes | Restart command, for example `docker compose -f deploy/compose/stack.yaml -f deploy/compose/acceptance.yaml restart access`. |
 | `WHALEREIN_ACCEPTANCE_RESTART_BROKER` | yes | Restart command for `mosquitto`. |
-| `WHALEREIN_ACCEPTANCE_RESTART_POSTGRES` | deployment cases | PostgreSQL restart command. |
-| `WHALEREIN_ACCEPTANCE_STOP_ACCESS` | shutdown case | SIGTERM stop command, for example `docker stop --time 20 whalerein-access`. |
-| `WHALEREIN_ACCEPTANCE_START_ACCESS` | shutdown case | Start command paired with the stop command. |
+| `WHALEREIN_ACCEPTANCE_STOP_ACCESS` | yes | SIGTERM stop command, for example `docker stop --time 20 whalerein-access`. Every database read or write starts from this stopped state. |
+| `WHALEREIN_ACCEPTANCE_START_ACCESS` | yes | Start command paired with the stop command. |
+| `WHALEREIN_ACCEPTANCE_DATA_DIR` | yes | Host directory the acceptance override mounts as the node data directory. |
+| `WHALEREIN_ACCEPTANCE_UID` / `_GID` | yes | UID/GID the acceptance override runs Access as, normally `id -u`/`id -g`; also used for the one-off backup container. |
+| `WHALEREIN_ACCEPTANCE_DATABASE` | no | SQLite file path; defaults to `$WHALEREIN_ACCEPTANCE_DATA_DIR/access.db`. |
 | `WHALEREIN_ACCEPTANCE_ACCESS_CONTAINER` | no | Access container name for log/rotation inspection; defaults to `whalerein-access`. |
-| `WHALEREIN_ACCEPTANCE_POSTGRES_CONTAINER` | no | PostgreSQL container name for `pg_dump`/`pg_restore`; defaults to `whalerein-postgres`. |
-| `WHALEREIN_ACCEPTANCE_DATABASE_URL` | no | Database URL; defaults to the Compose loopback URL. |
+| `WHALEREIN_ACCEPTANCE_ACCESS_IMAGE` | no | Access image for the backup CLI; defaults to `whalerein-access:local`. |
+| `WHALEREIN_ACCEPTANCE_MOSQUITTO_IMAGE` | no | Broker image for the restored-runtime cases; defaults to `whalerein-mosquitto:local`. |
+| `WHALEREIN_ACCEPTANCE_ACCESS_BINARY` | no | Access binary for the restored-runtime cases; defaults to a local `go build`. |
 | `WHALEREIN_ACCEPTANCE_MQTT` / `_ACCESS` | no | Published endpoints; default to `127.0.0.1:1883` and `http://127.0.0.1:8080`. |
 | `WHALEREIN_HOST_PROVISIONING_TOKEN` / `WHALEREIN_ADMIN_TOKEN` | no | Compose development tokens; override for a non-default stack. |
 
 ```bash
+export WHALEREIN_ACCEPTANCE_DATA_DIR="$PWD/.data/acceptance/data"
+export WHALEREIN_ACCEPTANCE_UID="$(id -u)"
+export WHALEREIN_ACCEPTANCE_GID="$(id -g)"
+mkdir -p "$WHALEREIN_ACCEPTANCE_DATA_DIR/payloads"
+docker compose \
+  -f deploy/compose/stack.yaml \
+  -f deploy/compose/acceptance.yaml \
+  up -d --build
+
 WHALEREIN_ACCEPTANCE=1 \
-WHALEREIN_ACCEPTANCE_RESTART_ACCESS='docker compose -f deploy/compose/stack.yaml restart access' \
-WHALEREIN_ACCEPTANCE_RESTART_BROKER='docker compose -f deploy/compose/stack.yaml restart mosquitto' \
-WHALEREIN_ACCEPTANCE_RESTART_POSTGRES='docker compose -f deploy/compose/stack.yaml restart postgres' \
+WHALEREIN_ACCEPTANCE_RESTART_ACCESS='docker compose -f deploy/compose/stack.yaml -f deploy/compose/acceptance.yaml restart access' \
+WHALEREIN_ACCEPTANCE_RESTART_BROKER='docker compose -f deploy/compose/stack.yaml -f deploy/compose/acceptance.yaml restart mosquitto' \
 WHALEREIN_ACCEPTANCE_STOP_ACCESS='docker stop --time 20 whalerein-access' \
 WHALEREIN_ACCEPTANCE_START_ACCESS='docker start whalerein-access' \
   go test -tags acceptance ./tests/acceptance -v
@@ -222,9 +245,9 @@ not need the stack. CI runs it in the Linux Rust group after the CLI is built,
 with `WHALEREIN_ACCEPTANCE_CLI=target/debug/whalerein`; without that variable the
 case builds the CLI with Cargo and fails if the toolchain is unavailable.
 
-Deployment acceptance cases mutate restart state and some create temporary
-databases. Run them serially against the stack; do not run them concurrently
-with another agent's Compose run.
+Deployment acceptance cases restart the stack and some start one broker
+container per restored runtime. Run them serially against the stack; do not run
+them concurrently with another agent's Compose run.
 
 ## Choose checks for a change
 
