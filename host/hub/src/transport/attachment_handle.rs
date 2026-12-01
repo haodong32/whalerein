@@ -145,7 +145,44 @@ mod tests {
         NativeAttachmentRef {
             attachment_id: "private".into(),
             media_type: "image/png".into(),
+            width: None,
+            height: None,
+            bytes: None,
+            name: None,
         }
+    }
+
+    #[test]
+    fn richer_references_roundtrip_with_bounded_growth() {
+        let identity = HostIdentity::generate();
+        // Widest identifiers the Host may bind into one handle.
+        let wide = AttachmentScope {
+            host_id: "h".repeat(200),
+            authority: "a".repeat(128),
+            instance: "i".repeat(32),
+            session: "s".repeat(32),
+            device: "d".repeat(128),
+        };
+        let rich = NativeAttachmentRef {
+            attachment_id: format!("sha256:{}", "a".repeat(64)),
+            media_type: "image/png".into(),
+            width: Some(4096),
+            height: Some(2160),
+            bytes: Some(9_000_000),
+            // The parser caps a display name at 128 characters.
+            name: Some("n".repeat(128)),
+        };
+        let handle = seal(&identity, &wide, &rich, 10_000);
+        assert_eq!(open(&identity, &handle, &wide, 1_000).unwrap(), rich);
+        // Claims stay a bounded JSON document, so widening the native reference
+        // adds a fixed amount instead of an unbounded payload. Keep the sealed
+        // handle inside the opaque reference wire bound.
+        let limit = whalerein_proto::IdKind::Attachment.max_bytes();
+        assert!(
+            handle.len() <= limit,
+            "sealed attachment handle grew to {} bytes",
+            handle.len()
+        );
     }
 
     #[test]

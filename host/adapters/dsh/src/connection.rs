@@ -374,6 +374,32 @@ impl DshConnection {
     }
 }
 
+/// Native attachment reference accepted by DSH 0.2.2-rc.1.
+///
+/// `readImageFile` verifies that width, height and bytes match the stored
+/// object, and file reads verify the byte count and the leaf `name`. A
+/// reference carrying only an id and media type therefore fails even though
+/// the attachment is present, so every known field is forwarded.
+fn attachment_open_payload(reference: &whalerein_hub::NativeAttachmentRef) -> String {
+    let mut payload = json!({
+        "attachmentId": reference.attachment_id,
+        "mediaType": reference.media_type,
+    });
+    if let Some(width) = reference.width {
+        payload["width"] = json!(width);
+    }
+    if let Some(height) = reference.height {
+        payload["height"] = json!(height);
+    }
+    if let Some(bytes) = reference.bytes {
+        payload["bytes"] = json!(bytes);
+    }
+    if let Some(name) = &reference.name {
+        payload["name"] = json!(name);
+    }
+    payload.to_string()
+}
+
 #[async_trait]
 impl AgentConnection for DshConnection {
     fn identity(&self) -> &InstanceIdentity {
@@ -392,11 +418,7 @@ impl AgentConnection for DshConnection {
         let mut channel = self.channel().await?;
         let value = channel
             .request(ChannelOp::AttachmentOpen {
-                attachment: serde_json::json!({
-                    "attachmentId": reference.attachment_id,
-                    "mediaType": reference.media_type,
-                })
-                .to_string(),
+                attachment: attachment_open_payload(reference),
             })
             .await
             .map_err(channel_error)?;
@@ -1877,6 +1899,43 @@ mod tests {
         )
         .unwrap();
         assert!(bad.is_unknown());
+    }
+
+    #[test]
+    fn attachment_open_payload_carries_intrinsic_metadata() {
+        let image = whalerein_hub::NativeAttachmentRef {
+            attachment_id: "sha256:abc".into(),
+            media_type: "image/png".into(),
+            width: Some(640),
+            height: Some(480),
+            bytes: Some(2048),
+            name: Some("shot.png".into()),
+        };
+        let payload: Value =
+            serde_json::from_str(&attachment_open_payload(&image)).expect("image payload");
+        assert_eq!(payload["attachmentId"], "sha256:abc");
+        assert_eq!(payload["mediaType"], "image/png");
+        assert_eq!(payload["width"], 640);
+        assert_eq!(payload["height"], 480);
+        assert_eq!(payload["bytes"], 2048);
+        assert_eq!(payload["name"], "shot.png");
+
+        let file = whalerein_hub::NativeAttachmentRef {
+            attachment_id: "sha256:def".into(),
+            media_type: "text/plain".into(),
+            width: None,
+            height: None,
+            bytes: Some(5),
+            name: Some("note.txt".into()),
+        };
+        let payload: Value =
+            serde_json::from_str(&attachment_open_payload(&file)).expect("file payload");
+        assert_eq!(payload["attachmentId"], "sha256:def");
+        assert_eq!(payload["mediaType"], "text/plain");
+        assert_eq!(payload["bytes"], 5);
+        assert_eq!(payload["name"], "note.txt");
+        assert!(payload.get("width").is_none());
+        assert!(payload.get("height").is_none());
     }
 
     #[test]

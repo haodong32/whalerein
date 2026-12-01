@@ -574,6 +574,7 @@ pub struct FakePluginState {
     pub decided: Mutex<Vec<(String, String, i64, DecisionWire)>>,
     pub revoked: AtomicUsize,
     pub enrollments: Mutex<Vec<String>>,
+    pub attachment_opens: Mutex<Vec<Value>>,
 }
 
 pub struct FakePlugin {
@@ -614,6 +615,7 @@ impl FakePlugin {
             decided: Mutex::new(Vec::new()),
             revoked: AtomicUsize::new(0),
             enrollments: Mutex::new(Vec::new()),
+            attachment_opens: Mutex::new(Vec::new()),
         });
         let server_state = state.clone();
         let server_registration = registration.to_string();
@@ -704,6 +706,11 @@ impl FakePlugin {
 
     pub fn decided(&self) -> Vec<(String, String, i64, DecisionWire)> {
         self.state.decided.lock().unwrap().clone()
+    }
+
+    /// References forwarded to the plugin by `attachment_open`.
+    pub fn attachment_opens(&self) -> Vec<Value> {
+        self.state.attachment_opens.lock().unwrap().clone()
     }
 
     pub fn announcement_path(&self) -> PathBuf {
@@ -841,6 +848,27 @@ async fn serve_plugin(
                         json!({"type":"response","id":id,"ok":true,"result":result})
                     }
                     "subscribe_approvals" => json!({"type":"response","id":id,"ok":true,"result":{"subscribed":true}}),
+                    "attachment_open" => {
+                        let reference = request
+                            .get("attachment")
+                            .and_then(Value::as_str)
+                            .and_then(|encoded| serde_json::from_str::<Value>(encoded).ok())
+                            .unwrap_or(Value::Null);
+                        state
+                            .attachment_opens
+                            .lock()
+                            .unwrap()
+                            .push(reference.clone());
+                        json!({
+                            "type":"response","id":id,"ok":true,
+                            "result": {
+                                "handle": format!("handle-{id}"),
+                                "media_type": reference.get("mediaType").and_then(Value::as_str).unwrap_or_default(),
+                                "name": reference.get("name").and_then(Value::as_str).unwrap_or_default(),
+                                "size": reference.get("bytes").and_then(Value::as_u64).unwrap_or_default(),
+                            }
+                        })
+                    }
                     "revoke" => {
                         state.revoked.fetch_add(1, Ordering::SeqCst);
                         json!({"type":"response","id":id,"ok":true,"result":{"revoked":true}})

@@ -251,6 +251,7 @@ struct Runtime {
     resolve_count: AtomicUsize,
     answer_count: AtomicUsize,
     list_calls: AtomicUsize,
+    max_pull_bytes: AtomicUsize,
     watchers: Mutex<Vec<mpsc::Sender<SourceEvent>>>,
     sessions: Mutex<Vec<SessionSummary>>,
     inventory_mode: Mutex<InventoryMode>,
@@ -283,6 +284,7 @@ impl Runtime {
             resolve_count: AtomicUsize::new(0),
             answer_count: AtomicUsize::new(0),
             list_calls: AtomicUsize::new(0),
+            max_pull_bytes: AtomicUsize::new(0),
             watchers: Mutex::new(Vec::new()),
             resolved: Mutex::new(HashSet::new()),
             answered: Mutex::new(HashSet::new()),
@@ -348,6 +350,13 @@ impl SyntheticAdapter {
     pub fn execute_count(&self, registration: &str) -> usize {
         self.runtime(registration)
             .map(|runtime| runtime.execute_count.load(Ordering::SeqCst))
+            .unwrap_or(0)
+    }
+
+    /// Largest single chunk size the Host has requested so far.
+    pub fn max_pull_bytes(&self, registration: &str) -> usize {
+        self.runtime(registration)
+            .map(|runtime| runtime.max_pull_bytes.load(Ordering::SeqCst))
             .unwrap_or(0)
     }
 
@@ -697,6 +706,9 @@ impl AgentConnection for SyntheticConnection {
         max_bytes: u32,
     ) -> Result<crate::SourceAttachmentChunk, AdapterError> {
         use sha2::{Digest, Sha256};
+        self.runtime
+            .max_pull_bytes
+            .fetch_max(max_bytes as usize, Ordering::SeqCst);
         let attachment = self
             .runtime
             .spec
@@ -910,6 +922,10 @@ mod tests {
                 &crate::NativeAttachmentRef {
                     attachment_id: "att-1".into(),
                     media_type: "text/plain".into(),
+                    width: None,
+                    height: None,
+                    bytes: None,
+                    name: None,
                 },
             )
             .await
@@ -934,6 +950,10 @@ mod tests {
                 &crate::NativeAttachmentRef {
                     attachment_id: "missing".into(),
                     media_type: "text/plain".into(),
+                    width: None,
+                    height: None,
+                    bytes: None,
+                    name: None,
                 },
             )
             .await

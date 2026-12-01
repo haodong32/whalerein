@@ -127,6 +127,22 @@ const ATTACHMENT_HANDLE_TTL_MS: i64 = 15 * 60 * 1000;
 /// above the MQTT packet budget and below the envelope budget so Access stages
 /// the ciphertext as a relay object instead of inline MQTT traffic.
 const ATTACHMENT_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+/// Native pulls stay well below the 256 KiB DSH bridge frame cap: a 128 KiB
+/// chunk grows to roughly 171 KiB once base64-encoded inside the JSON frame.
+const NATIVE_ATTACHMENT_PULL_BYTES: u32 = 128 * 1024;
+
+fn attachment_policy(plaintext_bytes: u64) -> whalerein_proto::AttachmentPolicy {
+    // Core rejects a chunk budget above the total, so the policy mirrors the
+    // object it describes instead of always advertising the 8 MiB ceiling.
+    let max_total_bytes = plaintext_bytes.max(1);
+    whalerein_proto::AttachmentPolicy {
+        max_total_bytes,
+        max_chunk_bytes: max_total_bytes.min(ATTACHMENT_CHUNK_BYTES) as u32,
+        max_concurrent: 4,
+        idle_timeout_ms: 30_000,
+        overall_timeout_ms: 300_000,
+    }
+}
 
 fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = sha2::Sha256::new();
@@ -2186,7 +2202,7 @@ impl HostRouter {
         loop {
             let chunk = self
                 .hub
-                .attachment_pull(device, &opened.handle, offset, 1024 * 1024)
+                .attachment_pull(device, &opened.handle, offset, NATIVE_ATTACHMENT_PULL_BYTES)
                 .await
                 .map_err(hub_error)?;
             spooler
@@ -2243,13 +2259,7 @@ impl HostRouter {
             media_type: opened.media_type,
             name: opened.name,
             size: opened.size,
-            policy: Some(whalerein_proto::AttachmentPolicy {
-                max_total_bytes: opened.size.max(1),
-                max_chunk_bytes: ATTACHMENT_CHUNK_BYTES as u32,
-                max_concurrent: 4,
-                idle_timeout_ms: 30_000,
-                overall_timeout_ms: 300_000,
-            }),
+            policy: Some(attachment_policy(opened.size)),
             transfer_id: hex::encode(crate::util::random_bytes(16)),
             expires_at_unix_ms: expires_at,
             object: Some(whalerein_proto::AttachmentObject {

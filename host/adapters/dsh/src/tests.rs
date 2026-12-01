@@ -7,8 +7,9 @@ use tempfile::TempDir;
 
 use whalerein_hub::{
     AgentAdapter, AgentConnection, ApprovalRequest, CreateRequest, Decision, Decision::Approve,
-    ExecutionOutcome, HistoryCursor, Interests, NativeCommand, NativeSessionId, NativeTurnId,
-    OperationKind, QuestionAnswer, RejectCode, SourceEvent, TurnInput,
+    ExecutionOutcome, HistoryCursor, Interests, NativeAttachmentRef, NativeCommand,
+    NativeSessionId, NativeTurnId, OperationKind, QuestionAnswer, RejectCode, SourceEvent,
+    TurnInput,
 };
 
 use crate::adapter::{DshAdapter, DshConfig};
@@ -1063,6 +1064,61 @@ async fn commands_reject_invalid_inputs_before_dispatch() {
             .await,
         Err(whalerein_hub::AdapterError::Unsupported)
     ));
+}
+
+#[tokio::test]
+async fn attachment_open_forwards_the_full_native_reference() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    let (_attached, connection) = attach(&fixture).await;
+    let session = NativeSessionId("s1".into());
+
+    let image = connection
+        .open_attachment(
+            &session,
+            &NativeAttachmentRef {
+                attachment_id: "sha256:abc".into(),
+                media_type: "image/png".into(),
+                width: Some(640),
+                height: Some(480),
+                bytes: Some(2048),
+                name: Some("shot.png".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(image.size, 2048);
+    assert_eq!(image.media_type, "image/png");
+
+    let file = connection
+        .open_attachment(
+            &session,
+            &NativeAttachmentRef {
+                attachment_id: "sha256:def".into(),
+                media_type: "text/plain".into(),
+                width: None,
+                height: None,
+                bytes: Some(5),
+                name: Some("note.txt".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(file.size, 5);
+    assert_eq!(file.name, "note.txt");
+
+    let recorded = fixture.plugin.attachment_opens();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0]["attachmentId"], "sha256:abc");
+    assert_eq!(recorded[0]["mediaType"], "image/png");
+    assert_eq!(recorded[0]["width"], 640);
+    assert_eq!(recorded[0]["height"], 480);
+    assert_eq!(recorded[0]["bytes"], 2048);
+    assert_eq!(recorded[0]["name"], "shot.png");
+    assert_eq!(recorded[1]["attachmentId"], "sha256:def");
+    assert_eq!(recorded[1]["bytes"], 5);
+    assert_eq!(recorded[1]["name"], "note.txt");
+    assert!(recorded[1].get("width").is_none());
+    assert!(recorded[1].get("height").is_none());
 }
 
 #[tokio::test]

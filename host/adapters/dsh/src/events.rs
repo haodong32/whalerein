@@ -487,6 +487,23 @@ fn safe_attachment_name(value: &str) -> String {
         .to_string()
 }
 
+/// Native file references name the stored leaf object exactly, so this keeps
+/// DSH's own 255-byte filename bound instead of the shorter public label.
+fn native_attachment_name(value: &str) -> Option<String> {
+    let cleaned = value
+        .chars()
+        .filter(|character| !character.is_control())
+        .collect::<String>();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut end = cleaned.len().min(255);
+    while end > 0 && !cleaned.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(cleaned[..end].to_string())
+}
+
 fn attachment_block(block: &Value) -> Option<whalerein_hub::HistoryBlock> {
     // DSH normally nests the descriptor, but older projections also carried
     // it directly on the content block.
@@ -506,25 +523,34 @@ fn attachment_block(block: &Value) -> Option<whalerein_hub::HistoryBlock> {
             .and_then(Value::as_str)
             .unwrap_or_default(),
     );
+    let raw_name = attachment
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let name = safe_attachment_name(raw_name);
+    let native_name = native_attachment_name(raw_name);
+    let bytes = attachment.get("bytes").and_then(Value::as_u64);
     Some(whalerein_hub::HistoryBlock::Attachment(
         whalerein_hub::AttachmentContent {
             media_type: media_type.clone(),
-            name: safe_attachment_name(
-                attachment
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-            ),
-            size: attachment
-                .get("bytes")
-                .and_then(Value::as_u64)
-                .unwrap_or_default(),
+            name,
+            size: bytes.unwrap_or_default(),
             // A missing native id is metadata-only: it must stay visible, but
             // it cannot be opened.
             available: !id.is_empty(),
             native: (!id.is_empty()).then(|| whalerein_hub::NativeAttachmentRef {
                 attachment_id: id.to_string(),
                 media_type,
+                width: attachment
+                    .get("width")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| u32::try_from(value).ok()),
+                height: attachment
+                    .get("height")
+                    .and_then(Value::as_u64)
+                    .and_then(|value| u32::try_from(value).ok()),
+                bytes,
+                name: native_name,
             }),
         },
     ))
@@ -1073,7 +1099,32 @@ mod tests {
             whalerein_hub::HistoryBlock::Attachment(attachment)
                 if attachment.available
                     && attachment.native.as_ref().is_some_and(|native| {
-                        native.attachment_id == "att-1" && native.media_type == "text/plain"
+                        native.attachment_id == "att-1"
+                            && native.media_type == "text/plain"
+                            && native.width.is_none()
+                            && native.height.is_none()
+                            && native.bytes == Some(5)
+                            && native.name.as_deref() == Some("note.txt")
+                    })
+        ));
+    }
+
+    #[test]
+    fn native_file_names_keep_the_stored_leaf_bound() {
+        let long = "n".repeat(200);
+        let blocks = content_blocks(&serde_json::json!([
+            {"type": "file", "attachment": {
+                "attachmentId": "sha256:long", "mediaType": "application/pdf",
+                "name": long, "bytes": 9
+            }}
+        ]));
+        assert!(matches!(
+            &blocks[0],
+            whalerein_hub::HistoryBlock::Attachment(attachment)
+                if attachment.name == "n".repeat(128)
+                    && attachment.native.as_ref().is_some_and(|native| {
+                        native.name.as_deref() == Some(long.as_str())
+                            && native.bytes == Some(9)
                     })
         ));
     }
@@ -1109,7 +1160,14 @@ mod tests {
         assert!(matches!(
             &message.blocks[1],
             whalerein_hub::HistoryBlock::Attachment(attachment)
-                if attachment.name == "p.png" && attachment.size == 44
+                if attachment.name == "p.png"
+                    && attachment.size == 44
+                    && attachment.native.as_ref().is_some_and(|native| {
+                        native.width == Some(1)
+                            && native.height == Some(1)
+                            && native.bytes == Some(44)
+                            && native.name.as_deref() == Some("p.png")
+                    })
         ));
         let notice = WireSessionEvent {
             kind: "llm/retry".into(),
@@ -1393,6 +1451,13 @@ mod projection_tests {
             &message.blocks[1],
             whalerein_hub::HistoryBlock::Attachment(attachment)
                 if attachment.name == "a.png"
+                    && attachment.native.as_ref().is_some_and(|native| {
+                        native.attachment_id == "sha256:x"
+                            && native.width == Some(1)
+                            && native.height == Some(1)
+                            && native.bytes == Some(3)
+                            && native.name.as_deref() == Some("a.png")
+                    })
         ));
     }
 

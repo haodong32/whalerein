@@ -433,6 +433,18 @@ pub struct AttachmentContent {
 pub struct NativeAttachmentRef {
     pub attachment_id: String,
     pub media_type: String,
+    /// Intrinsic image width. Required by DSH `readImageFile`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    /// Intrinsic image height. Required by DSH `readImageFile`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    /// Exact stored byte length. Required by DSH image and file reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// Sanitized display name. Required by DSH file reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

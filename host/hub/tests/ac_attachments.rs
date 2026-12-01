@@ -6,6 +6,10 @@ fn native(id: &str) -> NativeAttachmentRef {
     NativeAttachmentRef {
         attachment_id: id.into(),
         media_type: "text/plain".into(),
+        width: None,
+        height: None,
+        bytes: None,
+        name: None,
     }
 }
 

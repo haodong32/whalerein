@@ -3488,6 +3488,10 @@ fn rich_history_blocks_map_to_the_wire() {
                 native: Some(crate::NativeAttachmentRef {
                     attachment_id: "private".into(),
                     media_type: "text/plain".into(),
+                    width: None,
+                    height: None,
+                    bytes: None,
+                    name: None,
                 }),
             }),
         ],
@@ -4104,6 +4108,10 @@ async fn attachment_open_stages_one_encrypted_object() {
         &crate::NativeAttachmentRef {
             attachment_id: "att-1".into(),
             media_type: "text/plain".into(),
+            width: None,
+            height: None,
+            bytes: None,
+            name: None,
         },
     );
 
@@ -4156,6 +4164,9 @@ async fn attachment_open_stages_one_encrypted_object() {
     let object = result.attachment.unwrap().object.unwrap();
     assert_eq!(object.plaintext_bytes, 5);
     assert_eq!(object.key.len(), 32);
+    // The native bridge frame budget is 256 KiB, so one pull stays at 128 KiB.
+    assert!(adapter.max_pull_bytes("reg-a") > 0);
+    assert!(adapter.max_pull_bytes("reg-a") <= 128 * 1024);
     let cached = router
         .attachment_open(
             &device_id,
@@ -4184,6 +4195,25 @@ fn attachment_aad_is_domain_separated() {
         b"whalerein/attachment/v3|handle|7".to_vec()
     );
     assert_eq!(super::sha256_bytes(b"x").len(), 32);
+}
+
+#[test]
+fn attachment_policy_keeps_chunks_within_the_object() {
+    for size in [0u64, 1, 5, 128 * 1024, 8 * 1024 * 1024, 9 * 1024 * 1024] {
+        let policy = super::attachment_policy(size);
+        assert_eq!(policy.max_total_bytes, size.max(1));
+        assert!(policy.max_chunk_bytes >= 1);
+        assert!(policy.max_chunk_bytes as u64 <= policy.max_total_bytes);
+        assert_eq!(
+            policy.max_chunk_bytes,
+            size.clamp(1, 8 * 1024 * 1024) as u32
+        );
+    }
+    assert_eq!(super::attachment_policy(5).max_chunk_bytes, 5);
+    assert_eq!(
+        super::attachment_policy(64 * 1024 * 1024).max_chunk_bytes,
+        8 * 1024 * 1024
+    );
 }
 
 struct AttachmentFixture {
@@ -4269,6 +4299,10 @@ async fn attachment_fixture() -> AttachmentFixture {
         &crate::NativeAttachmentRef {
             attachment_id: "att-1".into(),
             media_type: "text/plain".into(),
+            width: None,
+            height: None,
+            bytes: None,
+            name: None,
         },
     );
     AttachmentFixture {
