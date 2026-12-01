@@ -134,6 +134,12 @@ export function apply(ctx, config = {}) {
   }
 
   async function start() {
+    // Refuse an unsupported DSH before any registration or announcement state
+    // is touched, so a profile is never half-enrolled on an incompatible host.
+    const dshVersion = typeof config.dsh_version === 'string' && config.dsh_version !== ''
+      ? config.dsh_version
+      : detectDshVersion()
+    assertDshSupport({ version: dshVersion, ctx })
     const profile = await detectProfile({ home })
     const liveSlots = liveSlotNumbers(home, profile)
     const registration = await loadRegistration({
@@ -146,10 +152,6 @@ export function apply(ctx, config = {}) {
     registrationPath = registration.path
     paths = announcementPaths(home, profile, instanceId)
     const secret = randomBytes(32).toString('hex')
-    const dshVersion = typeof config.dsh_version === 'string' && config.dsh_version !== ''
-      ? config.dsh_version
-      : detectDshVersion()
-    assertDshSupport({ version: dshVersion, ctx })
     const features = Array.isArray(config.features) ? config.features : detectFeatures(ctx)
     const attachment = createAttachmentHandles(() => (
       typeof ctx.get === 'function' ? ctx.get('attachments') : null
