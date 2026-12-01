@@ -82,6 +82,12 @@ type PayloadObject struct {
 	UploadKey    string
 	Destination  string
 	PartManifest []byte
+	// AttachmentScope is the Host conversation/session scope that owns an
+	// attachment object, and AttachmentFenceGeneration is the fence counter
+	// observed at reservation. A non-empty scope whose generation is below the
+	// current fence is no longer readable.
+	AttachmentScope           string
+	AttachmentFenceGeneration int64
 }
 
 // PayloadReservation is one admission request. ReservedBytes is the charged
@@ -119,6 +125,12 @@ type PayloadReservation struct {
 	UploadKey    string
 	Destination  string
 	PartManifest []byte
+	// AttachmentScope is the Host conversation/session scope that owns an
+	// attachment object, and AttachmentFenceGeneration is the fence counter
+	// observed at reservation. A non-empty scope whose generation is below the
+	// current fence is no longer readable.
+	AttachmentScope           string
+	AttachmentFenceGeneration int64
 }
 
 // PayloadLimits bounds one reservation. The store compares every limit inside
@@ -173,7 +185,8 @@ const payloadColumns = `object_id, node_id, owner_id, host_id, device_id, app_se
 	ready_at, reader_count, cleanup_attempts, next_attempt_at,
 	grant_generation, revocation_generation, device_revocation_generation,
 	enrollment_generation, connection_ref, issued_at, backend, upload_id,
-	upload_key, destination, part_manifest`
+	upload_key, destination, part_manifest, attachment_scope,
+	attachment_fence_generation`
 
 func scanPayload(row pgx.Row) (PayloadObject, error) {
 	var object PayloadObject
@@ -191,6 +204,7 @@ func scanPayload(row pgx.Row) (PayloadObject, error) {
 		&enrollment, &object.ConnectionRef, &issuedAt,
 		&object.Backend, &object.UploadID, &object.UploadKey,
 		&object.Destination, &object.PartManifest,
+		&object.AttachmentScope, &object.AttachmentFenceGeneration,
 	)
 	if err != nil {
 		return PayloadObject{}, wrapRequestScan(err)
@@ -255,10 +269,11 @@ func (s *Store) ReservePayload(ctx context.Context, reservation PayloadReservati
 			state, reserved_bytes, length_bytes, digest, expires_at, created_at,
 			updated_at, grant_generation, revocation_generation,
 			device_revocation_generation, enrollment_generation, connection_ref,
-			backend, upload_id, upload_key, destination, part_manifest)
+			backend, upload_id, upload_key, destination, part_manifest,
+			attachment_scope, attachment_fence_generation)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
 			'reserved', $13, $14, $15, $16, $17, $17, $18, $19, $20, $21, $22,
-			$23, $24, $25, $26, $27)`,
+			$23, $24, $25, $26, $27, $28, $29)`,
 		reservation.ObjectID, reservation.NodeID, reservation.OwnerID, reservation.HostID,
 		reservation.DeviceID, reservation.AppSession, reservation.ChannelID,
 		reservation.RequestID, reservation.MessageID, reservation.EventID,
@@ -267,7 +282,8 @@ func (s *Store) ReservePayload(ctx context.Context, reservation PayloadReservati
 		reservation.GrantGeneration, reservation.RevocationGeneration,
 		reservation.DeviceRevocationGeneration, reservation.EnrollmentGeneration,
 		reservation.ConnectionRef, reservation.backendName(), reservation.UploadID,
-		reservation.UploadKey, reservation.Destination, reservation.PartManifest)
+		reservation.UploadKey, reservation.Destination, reservation.PartManifest,
+		reservation.AttachmentScope, reservation.AttachmentFenceGeneration)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return PayloadAdmission{}, ErrPayloadDuplicate
@@ -309,6 +325,10 @@ func (r PayloadReservation) validate(limits PayloadLimits) error {
 		return errors.New("payload reservation: digest must be a SHA-256 value")
 	case r.ExpiresAt.IsZero():
 		return errors.New("payload reservation: expiry is required")
+	case len(r.AttachmentScope) > 256:
+		return errors.New("payload reservation: attachment scope is too long")
+	case r.AttachmentFenceGeneration < 0:
+		return errors.New("payload reservation: attachment fence generation is negative")
 	case limits.MaxObjectBytes <= 0 || limits.MaxHostBytes <= 0 || limits.MaxNodeBytes <= 0 ||
 		limits.MaxObjects <= 0 || limits.MaxActiveUploads <= 0:
 		return errors.New("payload reservation: limits must be positive")

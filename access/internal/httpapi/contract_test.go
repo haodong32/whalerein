@@ -318,6 +318,7 @@ func TestRouteTableSnapshot(t *testing.T) {
 		"POST /v1/hosts/{host_id}/self-status",
 		"POST /v1/pairing/claims",
 		"POST /v1/pairing/invitations",
+		"POST /v1/relay/attachments/fence",
 		"POST /v1/relay/objects",
 		"POST /v1/relay/objects/{object_id}/finish",
 		"POST /v1/relay/objects/{object_id}/verify",

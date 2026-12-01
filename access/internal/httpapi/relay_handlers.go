@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"math"
@@ -40,6 +41,7 @@ type RelayService interface {
 	Fetch(ctx context.Context, request relay.ObjectRequest) (relay.FetchResult, error)
 	Verify(ctx context.Context, request relay.ObjectRequest) error
 	Delete(ctx context.Context, request relay.ObjectRequest) (relay.DeleteResult, error)
+	Fence(ctx context.Context, request relay.FenceRequest) error
 }
 
 // disabledRelay keeps every route present when the operator did not enable
@@ -72,6 +74,10 @@ func (disabledRelay) Verify(context.Context, relay.ObjectRequest) error {
 
 func (disabledRelay) Delete(context.Context, relay.ObjectRequest) (relay.DeleteResult, error) {
 	return relay.DeleteResult{}, relay.ErrDisabled
+}
+
+func (disabledRelay) Fence(context.Context, relay.FenceRequest) error {
+	return relay.ErrDisabled
 }
 
 func (s *Server) handleRelayReserve(w http.ResponseWriter, r *http.Request, _ map[string]string) {
@@ -289,6 +295,64 @@ func (s *Server) handleRelayDelete(w http.ResponseWriter, r *http.Request, param
 		return
 	}
 	s.writeProto(w, http.StatusOK, &whalereinv1.RelayObjectDeleteResult{Cancelled: result.Cancelled})
+}
+
+// fenceRequestBody is the small JSON envelope of the attachment fence route.
+// It is deliberately not a protobuf message: fencing is a Host-local session
+// operation and carries no provider metadata.
+type fenceRequestBody struct {
+	HostID         string `json:"host_id"`
+	Scope          string `json:"scope"`
+	SignedAtUnixMs int64  `json:"signed_at_unix_ms"`
+	Signature      string `json:"signature"`
+}
+
+// handleRelayAttachmentFence advances the Host-scoped attachment fence. The
+// signature is verified by the relay service against the Host relay key before
+// any generation is written. The response never carries the generation.
+func (s *Server) handleRelayAttachmentFence(w http.ResponseWriter, r *http.Request, _ map[string]string) {
+	epoch, err := relayEpochHeader(r)
+	if err != nil {
+		s.writeRelayError(w, r, err)
+		return
+	}
+	data, err := s.readJSONBody(w, r)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	var body fenceRequestBody
+	if err := json.Unmarshal(data, &body); err != nil {
+		s.writeError(w, r, errInvalidBody)
+		return
+	}
+	if err := s.deps.Relay.Fence(r.Context(), relay.FenceRequest{
+		RelayVersion:   epoch,
+		HostID:         strings.TrimSpace(body.HostID),
+		Scope:          body.Scope,
+		SignedAtUnixMs: body.SignedAtUnixMs,
+		Signature:      decodeRelaySignature(body.Signature),
+	}); err != nil {
+		s.writeRelayError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// decodeRelaySignature accepts the same base64url spellings as the signature
+// header. An undecodable value yields nil, which the relay treats as missing.
+func decodeRelaySignature(raw string) []byte {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	if decoded, err := base64.RawURLEncoding.DecodeString(raw); err == nil {
+		return decoded
+	}
+	if decoded, err := base64.URLEncoding.DecodeString(raw); err == nil {
+		return decoded
+	}
+	return nil
 }
 
 // relayPartIntents converts the wire manifest into the relay validation type.

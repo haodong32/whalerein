@@ -52,6 +52,8 @@ func (s *Service) Reserve(ctx context.Context, in ReserveInput, parts []PartInte
 		DeviceRevocationGeneration: in.DeviceRevocationGeneration,
 		EnrollmentGeneration:       in.EnrollmentGeneration,
 		ConnectionRef:              in.ConnectionRef,
+		AttachmentScope:            in.AttachmentScope,
+		AttachmentFenceGeneration:  in.AttachmentFenceGeneration,
 		Backend:                    store.ObjectBackendS3,
 		UploadKey:                  uploadKey,
 		Destination:                s.destination,

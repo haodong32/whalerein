@@ -35,6 +35,7 @@ type fakeRelay struct {
 	verifyErr    error
 	deleteResult relay.DeleteResult
 	deleteErr    error
+	fenceErr     error
 
 	lastReserve relay.ReserveRequest
 	lastUpload  relay.UploadRequest
@@ -44,6 +45,7 @@ type fakeRelay struct {
 	lastFetch   relay.ObjectRequest
 	lastVerify  relay.ObjectRequest
 	lastDelete  relay.ObjectRequest
+	lastFence   relay.FenceRequest
 }
 
 func (f *fakeRelay) Reserve(_ context.Context, request relay.ReserveRequest) (relay.Reservation, error) {
@@ -87,6 +89,11 @@ func (f *fakeRelay) Delete(_ context.Context, request relay.ObjectRequest) (rela
 func (f *fakeRelay) Verify(_ context.Context, request relay.ObjectRequest) error {
 	f.lastVerify = request
 	return f.verifyErr
+}
+
+func (f *fakeRelay) Fence(_ context.Context, request relay.FenceRequest) error {
+	f.lastFence = request
+	return f.fenceErr
 }
 
 func newRelayFixture(t *testing.T) (*apiFixture, *fakeRelay) {
@@ -595,4 +602,44 @@ func TestRelayFetchS3PlanJSONShape(t *testing.T) {
 	if first.Body.String() != second.Body.String() {
 		t.Fatalf("plan JSON is not deterministic: %s vs %s", first.Body.String(), second.Body.String())
 	}
+}
+
+// TestRelayAttachmentFenceRoute proves the fence route decodes its JSON body,
+// passes the signature through, and never echoes the new generation.
+func TestRelayAttachmentFenceRoute(t *testing.T) {
+	f, fake := newRelayFixture(t)
+	body := []byte(`{"host_id":"h1","scope":"session-a","signed_at_unix_ms":1700000000000,"signature":"` +
+		base64.RawURLEncoding.EncodeToString([]byte("signature")) + `"}`)
+	recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost,
+		"/v1/relay/attachments/fence", body, map[string]string{RelayEpochHeader: "6"})
+	if recorder.Code != http.StatusNoContent {
+		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if recorder.Body.Len() != 0 {
+		t.Fatalf("fence response carried a body: %q", recorder.Body.String())
+	}
+	if fake.lastFence.HostID != "h1" || fake.lastFence.Scope != "session-a" ||
+		fake.lastFence.RelayVersion != relay.Epoch ||
+		fake.lastFence.SignedAtUnixMs != 1_700_000_000_000 ||
+		string(fake.lastFence.Signature) != "signature" {
+		t.Fatalf("fence request = %+v", fake.lastFence)
+	}
+
+	fake.fenceErr = relay.ErrUnauthorized
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost,
+		"/v1/relay/attachments/fence", body, map[string]string{RelayEpochHeader: "6"})
+	assertError(t, recorder, http.StatusUnauthorized, whalereinv1.ErrorCode_unauthorized)
+
+	fake.fenceErr = relay.ErrForbidden
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost,
+		"/v1/relay/attachments/fence", body, map[string]string{RelayEpochHeader: "6"})
+	assertError(t, recorder, http.StatusForbidden, whalereinv1.ErrorCode_forbidden)
+
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost,
+		"/v1/relay/attachments/fence", body, nil)
+	assertError(t, recorder, http.StatusBadRequest, whalereinv1.ErrorCode_protocol_version_incompatible)
+
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost,
+		"/v1/relay/attachments/fence", []byte(`not-json`), map[string]string{RelayEpochHeader: "6"})
+	assertError(t, recorder, http.StatusBadRequest, whalereinv1.ErrorCode_invalid_argument)
 }

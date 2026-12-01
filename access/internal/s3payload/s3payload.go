@@ -170,6 +170,10 @@ type ReserveInput struct {
 	DeviceRevocationGeneration *int64
 	EnrollmentGeneration       *int64
 	ConnectionRef              string
+	// AttachmentScope and AttachmentFenceGeneration bind an attachment object
+	// to one Host conversation scope and the fence counter read at reserve.
+	AttachmentScope           string
+	AttachmentFenceGeneration int64
 }
 
 // CleanupResult reports one bounded cleanup pass. ReclaimedBytes counts charges

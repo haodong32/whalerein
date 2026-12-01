@@ -864,6 +864,24 @@ type fakeStore struct {
 	objects  map[string]store.PayloadObject
 	grant    store.AdmissionGrant
 	grantErr error
+	fences   map[string]int64
+}
+
+func (f *fakeStore) fenceKey(hostID, scope string) string { return hostID + "\x00" + scope }
+
+func (f *fakeStore) AttachmentFenceGeneration(_ context.Context, hostID, scope string) (int64, error) {
+	if f.fences == nil {
+		return 0, nil
+	}
+	return f.fences[f.fenceKey(hostID, scope)], nil
+}
+
+func (f *fakeStore) BumpAttachmentFence(_ context.Context, hostID, scope string, _ time.Time) (int64, error) {
+	if f.fences == nil {
+		f.fences = map[string]int64{}
+	}
+	f.fences[f.fenceKey(hostID, scope)]++
+	return f.fences[f.fenceKey(hostID, scope)], nil
 }
 
 func (f *fakeStore) GetRequest(_ context.Context, id string) (store.Request, error) {

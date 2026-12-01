@@ -115,6 +115,8 @@ func (b *S3Backend) Reserve(ctx context.Context, in payload.ReserveInput, parts 
 		DeviceRevocationGeneration: in.DeviceRevocationGeneration,
 		EnrollmentGeneration:       in.EnrollmentGeneration,
 		ConnectionRef:              in.ConnectionRef,
+		AttachmentScope:            in.AttachmentScope,
+		AttachmentFenceGeneration:  in.AttachmentFenceGeneration,
 	}
 	object, grants, err := b.service.Reserve(ctx, input, s3PartIntents(parts), b.limits)
 	if err != nil {

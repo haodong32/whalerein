@@ -192,6 +192,7 @@ func (s *Server) publicRoutes() []routeSpec {
 		{method: http.MethodGet, pattern: "/v1/relay/objects/{object_id}", handler: s.handleRelayFetch},
 		{method: http.MethodPost, pattern: "/v1/relay/objects/{object_id}/verify", handler: s.handleRelayVerify},
 		{method: http.MethodDelete, pattern: "/v1/relay/objects/{object_id}", handler: s.handleRelayDelete},
+		{method: http.MethodPost, pattern: "/v1/relay/attachments/fence", handler: s.handleRelayAttachmentFence},
 		{method: http.MethodGet, pattern: "/healthz", handler: s.handleHealth},
 		{method: http.MethodGet, pattern: "/readyz", handler: s.handleReady},
 		{method: http.MethodGet, pattern: "/metrics", handler: s.handleMetrics},

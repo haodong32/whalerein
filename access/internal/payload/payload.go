@@ -179,6 +179,11 @@ type ReserveInput struct {
 	DeviceRevocationGeneration *int64
 	EnrollmentGeneration       *int64
 	ConnectionRef              string
+	// AttachmentScope binds an attachment object to one Host conversation
+	// scope; AttachmentFenceGeneration is the fence counter read at
+	// reservation. Empty scope means the object is not fenceable.
+	AttachmentScope           string
+	AttachmentFenceGeneration int64
 }
 
 // Stats is one operator snapshot.
@@ -359,6 +364,8 @@ func (s *Service) Reserve(ctx context.Context, input ReserveInput) (Object, erro
 		DeviceRevocationGeneration: input.DeviceRevocationGeneration,
 		EnrollmentGeneration:       input.EnrollmentGeneration,
 		ConnectionRef:              input.ConnectionRef,
+		AttachmentScope:            input.AttachmentScope,
+		AttachmentFenceGeneration:  input.AttachmentFenceGeneration,
 	}, store.PayloadLimits{
 		MaxObjectBytes:   s.config.MaxObjectBytes,
 		MaxHostBytes:     s.config.MaxHostBytes,
@@ -405,6 +412,12 @@ func (s *Service) validateReserve(input ReserveInput) error {
 		return fmt.Errorf("%w: reserved bytes must cover the length", ErrInvalid)
 	case len(input.Digest) != sha256.Size:
 		return fmt.Errorf("%w: digest must be SHA-256", ErrInvalid)
+	case len(input.AttachmentScope) > 256:
+		return fmt.Errorf("%w: attachment scope is too long", ErrInvalid)
+	case strings.ContainsAny(input.AttachmentScope, "|\x00\r\n"):
+		return fmt.Errorf("%w: attachment scope contains an unsafe character", ErrInvalid)
+	case input.AttachmentFenceGeneration < 0:
+		return fmt.Errorf("%w: attachment fence generation is negative", ErrInvalid)
 	}
 	if input.Length > s.config.MaxObjectBytes {
 		s.refused("size")

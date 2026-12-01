@@ -25,6 +25,10 @@ const (
 	RelayAuthUpload  = "upload"
 	RelayAuthFinish  = "finish"
 	RelayAuthObject  = "object"
+	// RelayAuthFence advances the Host-scoped attachment fence. It is separate
+	// from RelayAuthObject so a captured object signature can never fence a
+	// conversation scope (and vice versa).
+	RelayAuthFence = "fence"
 
 	relayAuthPrefix = "whalerein/v1/relay"
 )
@@ -60,6 +64,9 @@ type RelayFields struct {
 	ExpiresAtUnixMs int64
 	ObjectID        string
 	SignedAtUnixMs  int64
+	// AttachmentScope participates only in the fence text. It is the Host
+	// conversation scope whose attachment objects are revoked.
+	AttachmentScope string
 }
 
 // RelaySignedText returns the exact UTF-8 text a Host signs for one relay
@@ -118,6 +125,16 @@ func RelaySignedText(purpose string, fields RelayFields) ([]byte, error) {
 		}
 		return []byte(fmt.Sprintf("%s|object|%d|%s|%d",
 			relayAuthPrefix, fields.RelayVersion, fields.ObjectID,
+			fields.SignedAtUnixMs)), nil
+	case RelayAuthFence:
+		if err := safeRelayComponent("attachment scope", fields.AttachmentScope, 256); err != nil {
+			return nil, err
+		}
+		if fields.AttachmentScope == "" {
+			return nil, fmt.Errorf("%w: attachment scope is required", ErrBadRequest)
+		}
+		return []byte(fmt.Sprintf("%s|fence|%s|%s|%d",
+			relayAuthPrefix, fields.HostID, fields.AttachmentScope,
 			fields.SignedAtUnixMs)), nil
 	default:
 		return nil, fmt.Errorf("%w: unknown relay signature purpose", ErrBadRequest)
@@ -194,6 +211,8 @@ func relayReplayBinding(purpose string, fields RelayFields) string {
 	switch purpose {
 	case RelayAuthReserve:
 		return fields.DeviceID + ":" + strconv.FormatUint(fields.CiphertextBytes, 10)
+	case RelayAuthFence:
+		return fields.AttachmentScope
 	default:
 		return fields.ObjectID
 	}

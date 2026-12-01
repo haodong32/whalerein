@@ -138,6 +138,12 @@ type Store interface {
 	GetRequest(context.Context, string) (store.Request, error)
 	GetPayload(ctx context.Context, objectID string) (store.PayloadObject, error)
 	AdmissionGrantFor(ctx context.Context, hostID, deviceID string) (store.AdmissionGrant, error)
+	// AttachmentFenceGeneration reads the current fence for one Host
+	// conversation scope; zero means the scope has never been fenced.
+	AttachmentFenceGeneration(ctx context.Context, hostID, scope string) (int64, error)
+	// BumpAttachmentFence advances one Host conversation scope atomically and
+	// returns the new generation.
+	BumpAttachmentFence(ctx context.Context, hostID, scope string, at time.Time) (int64, error)
 }
 
 // Payloads is the node-local ciphertext service. access/internal/payload owns
@@ -280,6 +286,22 @@ type ReserveRequest struct {
 	// PartIntents is the ordered direct-upload manifest. It must be empty in
 	// access-http mode and complete in s3 mode.
 	PartIntents []PartIntent
+	// AttachmentScope is the optional Host conversation scope that owns an
+	// attachment object. It is stored verbatim and fence-checked on every
+	// fetch, verify and delete; at most 256 bytes.
+	AttachmentScope string
+}
+
+// FenceRequest is one Host attachment-fence call. The Host signs
+// `whalerein/v1/relay|fence|{host_id}|{scope}|{signed_at_unix_ms}`; the
+// endpoint body carries no epoch, but the route still requires the standard
+// relay epoch header.
+type FenceRequest struct {
+	RelayVersion   uint32
+	HostID         string
+	Scope          string
+	SignedAtUnixMs int64
+	Signature      []byte
 }
 
 // Reservation is the accepted reservation returned to the caller.
@@ -426,6 +448,16 @@ func (s *Service) Reserve(ctx context.Context, req ReserveRequest) (reservation 
 	if err != nil {
 		return Reservation{}, err
 	}
+	// An attachment object records the fence generation observed at reserve.
+	// A later Host fence for the same (host, scope) advances the counter past
+	// this value and makes the object unreadable without touching its bytes.
+	var fenceGeneration int64
+	if req.AttachmentScope != "" {
+		fenceGeneration, err = s.store.AttachmentFenceGeneration(ctx, req.HostID, req.AttachmentScope)
+		if err != nil {
+			return Reservation{}, err
+		}
+	}
 	// Result objects have an admitted parent. A pre-admission command body or
 	// attachment part is identified by its own opaque message id.
 	messageID := objectID
@@ -452,6 +484,8 @@ func (s *Service) Reserve(ctx context.Context, req ReserveRequest) (reservation 
 		DeviceRevocationGeneration: int64Ptr(grant.DeviceRevocationGeneration),
 		EnrollmentGeneration:       enrollment,
 		ConnectionRef:              req.ConnectionRef,
+		AttachmentScope:            req.AttachmentScope,
+		AttachmentFenceGeneration:  fenceGeneration,
 	}, req.PartIntents)
 	if err != nil {
 		return Reservation{}, translate(err)
@@ -530,6 +564,13 @@ func (s *Service) validateReserve(req ReserveRequest) error {
 	}
 	if err := validUTF8Component("part id", req.PartID, 512); err != nil {
 		return err
+	}
+	if err := validUTF8Component("attachment scope", req.AttachmentScope, 256); err != nil {
+		return err
+	}
+	if req.AttachmentScope != "" &&
+		req.Purpose != whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_ATTACHMENT_PART {
+		return fmt.Errorf("%w: an attachment scope requires an attachment part", ErrInvalid)
 	}
 	if req.Purpose < whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_REQUEST ||
 		req.Purpose > whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_HISTORY_PAGE {
@@ -1153,6 +1194,9 @@ func (s *Service) loadObject(ctx context.Context, req ObjectRequest, verify func
 	if !object.ExpiresAt.After(s.now()) {
 		return store.PayloadObject{}, ErrExpired
 	}
+	if err := s.checkAttachmentFence(ctx, object); err != nil {
+		return store.PayloadObject{}, err
+	}
 	if requireGrant {
 		if err := s.checkGrant(ctx, object); err != nil {
 			return store.PayloadObject{}, err
@@ -1164,6 +1208,59 @@ func (s *Service) loadObject(ctx context.Context, req ObjectRequest, verify func
 		return store.PayloadObject{}, fmt.Errorf("%w: object belongs to the %s backend", ErrBackendMismatch, objectMode(object.Backend))
 	}
 	return object, nil
+}
+
+// checkAttachmentFence rejects an attachment object reserved under a Host
+// conversation scope that the Host has since fenced. The comparison is strictly
+// less-than: an object reserved after the fence observed the new generation and
+// stays readable. Objects with no scope are never fenced.
+func (s *Service) checkAttachmentFence(ctx context.Context, object store.PayloadObject) error {
+	if object.AttachmentScope == "" {
+		return nil
+	}
+	current, err := s.store.AttachmentFenceGeneration(ctx, object.HostID, object.AttachmentScope)
+	if err != nil {
+		return err
+	}
+	if object.AttachmentFenceGeneration < current {
+		return fmt.Errorf("%w: attachment scope was fenced", ErrForbidden)
+	}
+	return nil
+}
+
+// Fence advances the Host-scoped attachment fence. It authenticates the Host
+// relay signature before writing anything, so a caller without the Host key can
+// neither bump nor observe a generation.
+func (s *Service) Fence(ctx context.Context, req FenceRequest) error {
+	if !s.Enabled() {
+		return ErrDisabled
+	}
+	if req.RelayVersion != Epoch {
+		return ErrEpoch
+	}
+	if !hostIDPattern.MatchString(req.HostID) {
+		return fmt.Errorf("%w: host id is invalid", ErrInvalid)
+	}
+	if err := validUTF8Component("attachment scope", req.Scope, 256); err != nil {
+		return err
+	}
+	if req.Scope == "" {
+		return fmt.Errorf("%w: attachment scope is required", ErrInvalid)
+	}
+	if len(req.Signature) == 0 {
+		return ErrUnauthorized
+	}
+	if err := s.auth.AuthenticateRelayRequest(ctx, auth.RelayAuthFence, auth.RelayFields{
+		HostID:          req.HostID,
+		AttachmentScope: req.Scope,
+		SignedAtUnixMs:  req.SignedAtUnixMs,
+	}, req.Signature); err != nil {
+		return translateAuth(err)
+	}
+	if _, err := s.store.BumpAttachmentFence(ctx, req.HostID, req.Scope, s.now()); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (s *Service) verifyHost(ctx context.Context, purpose string, req ObjectRequest, fields auth.RelayFields) error {
