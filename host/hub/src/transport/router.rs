@@ -319,7 +319,7 @@ fn attachment_identity_digest(
     bytes: Option<u64>,
 ) -> String {
     let mut hasher = sha2::Sha256::new();
-    hasher.update(b"whalerein/hub/attachment-object/v3");
+    hasher.update(b"whalerein/hub/attachment-object/v4");
     for part in [
         host_id,
         authority,
@@ -332,6 +332,11 @@ fn attachment_identity_digest(
         device_id,
         native.attachment_id.as_str(),
         native.media_type.as_str(),
+        // DSH identifies an attachment by content digest, so two uploads with
+        // identical bytes can share one native id while carrying different
+        // display names. The name is part of the returned metadata, not the
+        // bytes, and must not be allowed to serve the first upload's name.
+        native.name.as_deref().unwrap_or(""),
     ] {
         hasher.update((part.len() as u64).to_be_bytes());
         hasher.update(part.as_bytes());

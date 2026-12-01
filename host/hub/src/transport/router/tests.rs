@@ -6928,6 +6928,15 @@ fn attachment_cache_key_is_stable_bounded_and_scope_sensitive() {
         key,
         super::attachment_cache_key("host", "authority", "instance", "session", "device", &other, 5)
     );
+    // Content-addressed Sources can reuse one native id and byte length while
+    // presenting a different display name; the cache must not return the
+    // first name for the second occurrence.
+    let mut renamed = native.clone();
+    renamed.name = Some("report.txt".into());
+    assert_ne!(
+        key,
+        super::attachment_cache_key("host", "authority", "instance", "session", "device", &renamed, 99)
+    );
     assert_ne!(
         key,
         super::attachment_cache_key("host", "authority", "other", "session", "device", &native, 99)
