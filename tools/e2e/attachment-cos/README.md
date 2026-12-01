@@ -10,6 +10,8 @@ native DSH file
   -> Access download plan
   -> CLI direct GET + local sha256 verification
   -> second download served from the Host durable object cache
+     (Access verifies the provider object on every cache hit)
+  -> provider 404 -> Host invalidates and re-uploads -> download verifies
 ```
 
 It is an acceptance harness only. The only repository artifacts are this
@@ -75,12 +77,29 @@ sha256 values, session identifiers, download checks and part counts. It exits
    the CLI-reported sha256 and the bytes on disk match the source fixtures.
 5. A second download of each attachment causes **no new**
    `POST /v1/relay/objects`; only `GET /v1/relay/objects/{object_id}` download
-   plans are issued. This is the Host cache hit.
+   plans are issued. Every cache hit also sends one host-signed
+   `POST /v1/relay/objects/{object_id}/verify`, which Access answers `204` from a
+   provider `HeadObject`. The verify POST is a separate route and is never
+   counted as a reserve.
 6. Access has exactly two ready COS objects: one ciphertext part for the small
    attachment and two parts for the 9 MiB attachment. COS lists exactly those
    two ciphertext objects and their byte total matches the Access rows.
-7. The trap stops every process and deletes every object under the run prefix;
-   cleanup verifies that zero objects remain.
+7. **Self-heal.** The script deletes only the small attachment's committed COS
+   key with the run-scoped cleanup helper. A new download of the **same sealed
+   reference** then gets a provider verify `404`; the Host drops its durable
+   cache row, reserves a new object, uploads/finishes it, and the CLI download
+   must still match the source sha256. The replacement has a different object
+   id, exactly one new reserve occurs, and the dead key is never read. A further
+   download of the same reference is a verified cache hit on the replacement
+   with no new reserve.
+8. Final accounting: Access holds three rows (the superseded small row, its
+   replacement and the large row), while COS holds exactly the two live
+   ciphertext objects and their bytes match the live rows. The superseded row
+   remains until Access retention; the Host has already invalidated its cache
+   reference to it.
+9. The trap stops every process, proves each recorded PID exited, and deletes
+   every object under the run prefix; cleanup verifies that zero objects
+   remain.
 
 On failure the script exits non-zero and keeps the work directory for
 inspection. `host.log` and `dsh.log` contain runtime tokens and pairing data;
@@ -155,9 +174,22 @@ both attachments are available and writes their opaque references to
   reserves `POST /v1/relay/objects`, uploads each signed part directly to COS,
   and calls `POST /v1/relay/objects/{id}/finish`. The CLI then fetches
   `GET /v1/relay/objects/{id}` and reads the presigned COS URL directly.
-- Second download: the Host durable cache returns the same object metadata
-  before touching the adapter, so no new `POST /v1/relay/objects` occurs. The
-  CLI still gets a fresh `GET /v1/relay/objects/{id}` download plan.
+- Cache hit: before reusing the durable cache row, the Host calls the
+  host-signed `POST /v1/relay/objects/{id}/verify`. Access stats the committed
+  file or COS object with `HeadObject` and answers `204` only when it is present
+  with the reserved length; the route never creates a download plan or returns
+  a provider URL. A `404` is a definitive absence: the Host deletes its cache
+  row and re-materializes the attachment, which adds one new reserve/PUT/finish
+  and a new object id. A verify `5xx` or transport failure fails open to the
+  cached metadata, so a transient Access problem cannot cause a download outage.
+- The superseded Access row from a self-heal stays `ready` until retention
+  cleanup; the Host invalidates only its own cache row and deliberately does not
+  delete the Access/COS object, because another Device may still be reading it.
+  The acceptance run therefore ends with three Access rows but only two live COS
+  objects.
+- The CLI still gets a fresh `GET /v1/relay/objects/{id}` download plan for
+  every cache hit; the verify route is separate and must not be counted as a
+  reserve.
 
 Expected default part counts and sizes (the script asserts them):
 
@@ -173,13 +205,29 @@ the Host's part split, not a COS limit.
 
 `cos_cleanup.go` uses the same AWS SDK virtual-hosted addressing as Access. It
 refuses an empty or non-run-scoped prefix and never prints credentials or
-signed URLs. It is used by the script and can be run manually:
+signed URLs. `-key` selects exactly one object and rejects any key outside the
+prefix, which the self-heal scenario uses for its out-of-band deletion. The
+helper honors `COS_BUCKET`, `COS_REGION` and `COS_ENDPOINT` like the main script.
+It is used by the script and can be run manually:
 
 ```bash
+# inspect one run prefix
 go run ./tools/e2e/attachment-cos/cos_cleanup.go \
-  -prefix whalerein-e2e/attachment-cos/<run-id> -delete=false   # inspect
+  -prefix whalerein-e2e/attachment-cos/<run-id> -delete=false
+
+# delete exactly one committed object inside that prefix
 go run ./tools/e2e/attachment-cos/cos_cleanup.go \
-  -prefix whalerein-e2e/attachment-cos/<run-id>                 # delete + verify
+  -prefix whalerein-e2e/attachment-cos/<run-id> \
+  -key whalerein-e2e/attachment-cos/<run-id>/<object-id> -delete=true
+
+# presence check: exits 0 only when the key exists, and deletes nothing
+go run ./tools/e2e/attachment-cos/cos_cleanup.go \
+  -prefix whalerein-e2e/attachment-cos/<run-id> \
+  -key whalerein-e2e/attachment-cos/<run-id>/<object-id> -delete=false
+
+# delete the whole run prefix and verify zero objects remain
+go run ./tools/e2e/attachment-cos/cos_cleanup.go \
+  -prefix whalerein-e2e/attachment-cos/<run-id>
 ```
 
 ## Manual prerequisites and limits
@@ -196,8 +244,8 @@ go run ./tools/e2e/attachment-cos/cos_cleanup.go \
 
 ## Verified run
 
-On 2026-12-01 (Asia/Shanghai) two consecutive runs against
-`whalerein-staging-1310819294` exited `0` with `E2E_RESULT=PASS`. The
+On 2026-12-01 (Asia/Shanghai) two consecutive runs of this extended script
+against `whalerein-staging-1310819294` exited `0` with `E2E_RESULT=PASS`. The
 deterministic fixtures produced:
 
 | Fixture | Bytes | sha256 |
@@ -205,14 +253,29 @@ deterministic fixtures produced:
 | `wr-e2e-small.txt` | 4096 | `697994798be0042e71802392d2cd21e20abf0f2112a6fc2bece1f76c071a74ad` |
 | `wr-e2e-large.txt` | 9437184 | `f69aeb019e9a1b1866839847d77a76dab974045d830912d85d93424df29e588f` |
 
-Observed object accounting (object ids vary per run):
+Observed accounting from the final run (object ids vary per run):
 
 ```text
-small: parts=1 ciphertext_bytes=4116
-large: parts=2 ciphertext_bytes=9437384 (8388608 + 1048776)
-POST /v1/relay/objects=2, GET /v1/relay/objects/{id}=4
-second small download: POSTS unchanged at 2
-second large download: POSTS unchanged at 2
-COS_OBJECTS=2, CIPHERTEXT_TOTAL=9441500
-COS_DELETED=2, COS_REMAINING=0
+run prefix: whalerein-e2e/attachment-cos/20261201T153956Z-959e219b
+small: id=d14a0d9833b412765fc21687fa7587af parts=1 ciphertext_bytes=4116
+large: id=f37f6ece6bf296c40186bea240ce1516 parts=2 ciphertext_bytes=9437384
+  (8388608 + 1048776)
+initial: POST /v1/relay/objects=2
+initial cache hits: verify 204=2, verify 404=0
+  second small download: POSTS unchanged at 2
+  second large download: POSTS unchanged at 2
+self-heal: deleted the small COS key out-of-band
+  verify 404=1, POST /v1/relay/objects=3
+  superseded small id=d14a0d9833b412765fc21687fa7587af
+  replacement small id=5ef466d2744e74c4c7ab8a1d5d4c6a85
+  downloaded sha256=697994798be0042e71802392d2cd21e20abf0f2112a6fc2bece1f76c071a74ad
+post-heal cache hit: POSTS unchanged at 3, verify 204=3
+GET /v1/relay/objects/{id}=6
+Access rows=3, live ciphertext bytes=9441500
+COS_OBJECTS=2, COS_REMAINING after cleanup=0
+E2E_RESULT=PASS
 ```
+
+The three Access rows are the superseded small row, its replacement and the
+unchanged large row. COS holds only the replacement and large ciphertext
+objects. Cleanup removes both live objects and verifies zero objects remain.

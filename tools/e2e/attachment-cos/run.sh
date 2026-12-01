@@ -56,6 +56,9 @@ stop_pid() {
             kill -KILL "$pid" 2>/dev/null || true
         fi
     fi
+    # Reap the child so a lingering zombie cannot make the final liveness check
+    # below report a stopped process as running.
+    wait "$pid" 2>/dev/null || true
 }
 
 cleanup() {
@@ -66,6 +69,14 @@ cleanup() {
     stop_pid "$DSH_PID"
     stop_pid "$ACCESS_PID"
     stop_pid "$MQTT_PID"
+    for entry in "Host:$HOST_PID" "DSH:$DSH_PID" "Access:$ACCESS_PID" "Mosquitto:$MQTT_PID"; do
+        name=${entry%%:*}
+        pid=${entry#*:}
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            echo "ERROR: $name process did not stop (pid $pid)" >&2
+            status=1
+        fi
+    done
     HOST_PID=""
     DSH_PID=""
     ACCESS_PID=""
@@ -723,6 +734,32 @@ print(count)
 PY
 }
 
+# The verify route is a separate pattern, so a plain route count must not fold
+# verify POSTs into the reserve count. This counter additionally filters the
+# response status, which is how the self-heal scenario proves a provider 404.
+count_route_status() {
+    method="$1"
+    route="$2"
+    status="$3"
+    python3 - "$ACCESS_LOG" "$method" "$route" "$status" <<'PY'
+import json, sys
+count = 0
+try:
+    lines = open(sys.argv[1], errors="replace")
+except FileNotFoundError:
+    lines = []
+for line in lines:
+    try:
+        record = json.loads(line)
+    except Exception:
+        continue
+    if (record.get("method") == sys.argv[2] and record.get("route") == sys.argv[3]
+            and str(record.get("status")) == sys.argv[4]):
+        count += 1
+print(count)
+PY
+}
+
 wait_post_count() {
     expected="$1"
     i=0
@@ -805,20 +842,28 @@ echo "CACHE_HIT large POSTS=$AFTER"
 
 POSTS=$(count_route POST /v1/relay/objects)
 GETS=$(count_route GET "/v1/relay/objects/{object_id}")
+VERIFY_POSTS=$(count_route POST "/v1/relay/objects/{object_id}/verify")
+VERIFY_OK=$(count_route_status POST "/v1/relay/objects/{object_id}/verify" 204)
+VERIFY_MISS=$(count_route_status POST "/v1/relay/objects/{object_id}/verify" 404)
 [ "$POSTS" -eq 2 ] || die "expected 2 object reservations, observed $POSTS"
 [ "$GETS" -ge 4 ] || die "expected at least 4 signed download plans, observed $GETS"
-echo "ACCESS_COUNTS posts=$POSTS download_plans=$GETS"
+# Every cache hit verifies the provider object through its own route. A verify
+# POST must never be counted as a reserve; the reserve count above stays 2.
+[ "$VERIFY_POSTS" -eq 2 ] || die "expected one verify request per cache hit, observed $VERIFY_POSTS"
+[ "$VERIFY_OK" -eq 2 ] || die "expected two successful provider verifies, observed $VERIFY_OK"
+[ "$VERIFY_MISS" -eq 0 ] || die "unexpected provider verify miss before self-heal: $VERIFY_MISS"
+echo "ACCESS_COUNTS posts=$POSTS verify_204=$VERIFY_OK verify_404=$VERIFY_MISS download_plans=$GETS"
 
 # ---------------------------------------------------------------------------
 # Inspect the Access rows for part counts and ciphertext totals.
 # ---------------------------------------------------------------------------
-python3 - "$WORK_DIR/data/access.db" "$WORK_DIR/run/ciphertext-bytes.txt" "$SMALL_BYTES" "$LARGE_BYTES" <<'PY'
+python3 - "$WORK_DIR/data/access.db" "$WORK_DIR/run/ciphertext-bytes.txt" "$SMALL_BYTES" "$LARGE_BYTES" "$RUN_DIR" <<'PY'
 import json
 import pathlib
 import sqlite3
 import sys
 
-database, byte_file, small_plain, large_plain = sys.argv[1:]
+database, byte_file, small_plain, large_plain, run_dir = sys.argv[1:]
 small_plain, large_plain = int(small_plain), int(large_plain)
 connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
 rows = list(connection.execute(
@@ -855,6 +900,18 @@ if int(large[2][0]["bytes"]) != 8 * 1024 * 1024:
 if total <= large_plain:
     raise SystemExit("ciphertext total is not larger than the large plaintext")
 pathlib.Path(byte_file).write_text(str(total))
+run = pathlib.Path(run_dir)
+for name, value, filename in (
+    ("small-object-id", small[0], "small-object-id.txt"),
+    ("small-upload-key", small[3], "small-upload-key.txt"),
+    ("small-ciphertext-bytes", small[1], "small-ciphertext-bytes.txt"),
+    ("large-object-id", large[0], "large-object-id.txt"),
+    ("large-upload-key", large[3], "large-upload-key.txt"),
+    ("large-ciphertext-bytes", large[1], "large-ciphertext-bytes.txt"),
+):
+    if not value:
+        raise SystemExit(f"{name} is empty")
+    (run / filename).write_text(str(value))
 print(f"OBJECT small id={small[0]} parts={len(small[2])} ciphertext_bytes={small[1]}")
 print(f"OBJECT large id={large[0]} parts={len(large[2])} ciphertext_bytes={large[1]}")
 print(f"CIPHERTEXT_TOTAL={total}")
@@ -878,5 +935,202 @@ if int(match.group(2)) != int(sys.argv[2]):
 PY
 echo "COS_OBJECTS=2"
 
-echo "E2E_ATTACHMENT_COS_OK small_sha256=$SMALL_SHA large_sha256=$LARGE_SHA"
-# EXIT trap stops the stack and deletes the run-scoped COS prefix.
+# ---------------------------------------------------------------------------
+# Self-heal: delete the small attachment's committed provider object key
+# out-of-band, then download the same sealed reference again. Access verifies
+# through HeadObject, answers 404, the Host invalidates its durable cache row
+# and re-materializes the attachment with a new reservation/PUT/finish.
+# ---------------------------------------------------------------------------
+SMALL_OID=$(cat "$RUN_DIR/small-object-id.txt")
+SMALL_KEY=$(cat "$RUN_DIR/small-upload-key.txt")
+SMALL_CT=$(cat "$RUN_DIR/small-ciphertext-bytes.txt")
+LARGE_CT=$(cat "$RUN_DIR/large-ciphertext-bytes.txt")
+
+VERIFY_404_BEFORE=$(count_route_status POST "/v1/relay/objects/{object_id}/verify" 404)
+VERIFY_204_BEFORE=$(count_route_status POST "/v1/relay/objects/{object_id}/verify" 204)
+POSTS_BEFORE_HEAL=$(count_route POST /v1/relay/objects)
+[ "$VERIFY_404_BEFORE" -eq 0 ] || die "unexpected verify miss before self-heal: $VERIFY_404_BEFORE"
+[ "$VERIFY_204_BEFORE" -eq 2 ] || die "expected two successful cache-hit verifies, observed $VERIFY_204_BEFORE"
+[ "$POSTS_BEFORE_HEAL" -eq 2 ] || die "expected 2 reservations before self-heal, observed $POSTS_BEFORE_HEAL"
+
+echo "== self-heal: deleting the small attachment COS key out-of-band =="
+"$COS_CLEANUP_BIN" -prefix "$COS_PREFIX" -key "$SMALL_KEY" -delete=true ||
+    die "could not delete the small attachment COS key"
+if "$COS_CLEANUP_BIN" -prefix "$COS_PREFIX" -key "$SMALL_KEY" -delete=false >/dev/null 2>&1; then
+    die "the deleted COS key is still listed"
+fi
+S3_AFTER_DELETE=$("$COS_CLEANUP_BIN" -prefix "$COS_PREFIX" -delete=false) ||
+    die "could not list COS objects after the out-of-band delete"
+echo "$S3_AFTER_DELETE"
+python3 - "$S3_AFTER_DELETE" "$LARGE_CT" <<'PY'
+import re
+import sys
+match = re.search(r"OBJECTS=(\d+) BYTES=(\d+)", sys.argv[1])
+if match is None:
+    raise SystemExit("could not parse COS object list after delete")
+if int(match.group(1)) != 1:
+    raise SystemExit(f"expected the large object to remain, found {match.group(1)} objects")
+if int(match.group(2)) != int(sys.argv[2]):
+    raise SystemExit("remaining COS bytes are not the large ciphertext object")
+PY
+echo "COS_OUT_OF_BAND_DELETE objects=1"
+
+mkdir -p "$WORK_DIR/downloads/small-heal" "$WORK_DIR/downloads/small-heal-2"
+download "$SMALL_NAME" "$SMALL_FILE" "$SMALL_BYTES" "$SMALL_SHA" \
+    "$WORK_DIR/downloads/small-heal" download-small-heal
+wait_post_count 3 || die "self-heal download did not create exactly one replacement relay object"
+sleep 1.5
+POSTS_AFTER_HEAL=$(count_route POST /v1/relay/objects)
+VERIFY_404_AFTER=$(count_route_status POST "/v1/relay/objects/{object_id}/verify" 404)
+VERIFY_204_AFTER=$(count_route_status POST "/v1/relay/objects/{object_id}/verify" 204)
+[ "$POSTS_AFTER_HEAL" -eq 3 ] || die "expected 3 reservations after self-heal, observed $POSTS_AFTER_HEAL"
+[ $((VERIFY_404_AFTER - VERIFY_404_BEFORE)) -eq 1 ] ||
+    die "expected exactly one new verify 404, observed $((VERIFY_404_AFTER - VERIFY_404_BEFORE))"
+[ "$VERIFY_204_AFTER" -eq "$VERIFY_204_BEFORE" ] ||
+    die "the self-heal download used a verified cache hit instead of a miss"
+
+NEW_OID=$(python3 - "$WORK_DIR/data/access.db" "$SMALL_OID" "$SMALL_CT" <<'PY'
+import sqlite3
+import sys
+
+database, old_id, small_len = sys.argv[1], sys.argv[2], int(sys.argv[3])
+connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+rows = list(connection.execute(
+    "SELECT object_id, state, length_bytes, upload_key "
+    "FROM temporary_ciphertext_objects WHERE length_bytes = ?", (small_len,)
+))
+if len(rows) != 2:
+    raise SystemExit(f"expected the superseded and replacement small rows, found {len(rows)}")
+old = [row for row in rows if row[0] == old_id]
+new = [row for row in rows if row[0] != old_id]
+if len(old) != 1 or len(new) != 1:
+    raise SystemExit("could not separate the superseded small row from its replacement")
+if new[0][1] != "ready" or not new[0][3]:
+    raise SystemExit("the replacement small object is not ready or has no provider key")
+print(new[0][0])
+PY
+) || die "could not identify the replacement object"
+[ "$NEW_OID" != "$SMALL_OID" ] || die "self-heal reused the dead object id"
+NEW_KEY=$(python3 - "$WORK_DIR/data/access.db" "$NEW_OID" <<'PY'
+import sqlite3
+import sys
+connection = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+row = connection.execute(
+    "SELECT upload_key FROM temporary_ciphertext_objects WHERE object_id = ?", (sys.argv[2],)
+).fetchone()
+if row is None or not row[0]:
+    raise SystemExit("the replacement object has no provider key")
+print(row[0])
+PY
+) || die "could not read the replacement provider key"
+echo "SELF_HEAL verify_404=1 new_posts=$POSTS_AFTER_HEAL old_object_id=$SMALL_OID new_object_id=$NEW_OID sha256=$SMALL_SHA"
+
+# The provider now holds the replacement ciphertext and never the dead key.
+"$COS_CLEANUP_BIN" -prefix "$COS_PREFIX" -key "$NEW_KEY" -delete=false >/dev/null ||
+    die "the replacement COS key is not present"
+if "$COS_CLEANUP_BIN" -prefix "$COS_PREFIX" -key "$SMALL_KEY" -delete=false >/dev/null 2>&1; then
+    die "the dead COS key reappeared after self-heal"
+fi
+
+# A further open with the same sealed reference must hit the replacement cache.
+BEFORE=$(count_route POST /v1/relay/objects)
+download "$SMALL_NAME" "$SMALL_FILE" "$SMALL_BYTES" "$SMALL_SHA" \
+    "$WORK_DIR/downloads/small-heal-2" download-small-heal-2
+sleep 1.5
+AFTER=$(count_route POST /v1/relay/objects)
+[ "$BEFORE" = "$AFTER" ] || die "the healed attachment was not cached (new reservation observed)"
+VERIFY_204_HIT=$(count_route_status POST "/v1/relay/objects/{object_id}/verify" 204)
+[ "$VERIFY_204_HIT" -eq $((VERIFY_204_BEFORE + 1)) ] ||
+    die "the healed cache hit did not verify the replacement object"
+echo "SELF_HEAL_CACHE_HIT posts=$AFTER verify_204=$VERIFY_204_HIT"
+
+# ---------------------------------------------------------------------------
+# Final accounting: three Access rows exist (the superseded small row and its
+# replacement plus the unchanged large row), while COS holds exactly the two
+# live ciphertext objects. The superseded row stays until Access retention and
+# is no longer referenced by the Host cache.
+# ---------------------------------------------------------------------------
+python3 - "$WORK_DIR/data/access.db" "$SMALL_OID" "$SMALL_KEY" "$NEW_OID" "$NEW_KEY" \
+    "$SMALL_CT" "$LARGE_CT" "$RUN_DIR/provider-ciphertext-bytes.txt" <<'PY'
+import json
+import pathlib
+import sqlite3
+import sys
+
+database, old_id, old_key, new_id, new_key, small_ct, large_ct, byte_file = sys.argv[1:]
+small_ct, large_ct = int(small_ct), int(large_ct)
+connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+rows = list(connection.execute(
+    "SELECT object_id, state, length_bytes, digest, upload_key, part_manifest "
+    "FROM temporary_ciphertext_objects ORDER BY created_at, rowid"
+))
+if len(rows) != 3:
+    raise SystemExit(f"expected 3 Access rows after self-heal, found {len(rows)}")
+if old_key == new_key:
+    raise SystemExit("the superseded and replacement provider keys are identical")
+by_id = {}
+for object_id, state, length_bytes, digest, upload_key, manifest in rows:
+    manifest = json.loads(manifest)
+    parts = manifest.get("parts") or []
+    if state != "ready":
+        raise SystemExit(f"object {object_id} is not ready")
+    if not digest or len(digest) != 32:
+        raise SystemExit(f"object {object_id} has no ciphertext digest")
+    if sum(int(part["bytes"]) for part in parts) != length_bytes:
+        raise SystemExit(f"object {object_id} part sizes do not sum to length")
+    by_id[object_id] = (length_bytes, parts, upload_key)
+if old_id not in by_id or new_id not in by_id:
+    raise SystemExit("a small object row is missing")
+if by_id[old_id][0] != small_ct or by_id[new_id][0] != small_ct:
+    raise SystemExit("small ciphertext lengths changed")
+if by_id[old_id][2] != old_key or by_id[new_id][2] != new_key:
+    raise SystemExit("provider keys do not match the expected object rows")
+if len(by_id[old_id][1]) != 1 or len(by_id[new_id][1]) != 1:
+    raise SystemExit("a small object did not use one part")
+large = [key for key, value in by_id.items() if value[0] >= 8 * 1024 * 1024]
+if len(large) != 1:
+    raise SystemExit(f"expected one large object row, found {len(large)}")
+large_id = large[0]
+large_parts = by_id[large_id][1]
+if len(large_parts) != 2 or int(large_parts[0]["bytes"]) != 8 * 1024 * 1024:
+    raise SystemExit("large object parts are not the expected 8 MiB split")
+if by_id[large_id][0] != large_ct:
+    raise SystemExit("large ciphertext length changed")
+provider_total = by_id[new_id][0] + by_id[large_id][0]
+pathlib.Path(byte_file).write_text(str(provider_total))
+print(f"OBJECT superseded id={old_id} ciphertext_bytes={by_id[old_id][0]}")
+print(f"OBJECT replacement id={new_id} ciphertext_bytes={by_id[new_id][0]}")
+print(f"OBJECT large id={large_id} ciphertext_bytes={by_id[large_id][0]}")
+print(f"ACCESS_ROWS=3 LIVE_CIPHERTEXT_TOTAL={provider_total}")
+PY
+
+EXPECTED_PROVIDER_CIPHERTEXT=$(cat "$RUN_DIR/provider-ciphertext-bytes.txt")
+S3_FINAL=$("$COS_CLEANUP_BIN" -prefix "$COS_PREFIX" -delete=false) ||
+    die "could not list COS objects after self-heal"
+echo "$S3_FINAL"
+python3 - "$S3_FINAL" "$EXPECTED_PROVIDER_CIPHERTEXT" <<'PY'
+import re
+import sys
+match = re.search(r"OBJECTS=(\d+) BYTES=(\d+)", sys.argv[1])
+if match is None:
+    raise SystemExit("could not parse the final COS object list")
+if int(match.group(1)) != 2:
+    raise SystemExit(f"expected 2 live COS objects, found {match.group(1)}")
+if int(match.group(2)) != int(sys.argv[2]):
+    raise SystemExit("COS ciphertext bytes do not match the live Access rows")
+PY
+echo "COS_OBJECTS_AFTER_HEAL=2"
+
+POSTS=$(count_route POST /v1/relay/objects)
+GETS=$(count_route GET "/v1/relay/objects/{object_id}")
+VERIFY_404=$(count_route_status POST "/v1/relay/objects/{object_id}/verify" 404)
+VERIFY_204=$(count_route_status POST "/v1/relay/objects/{object_id}/verify" 204)
+[ "$POSTS" -eq 3 ] || die "expected 3 object reservations after self-heal, observed $POSTS"
+[ "$GETS" -ge 6 ] || die "expected at least 6 signed download plans, observed $GETS"
+[ "$VERIFY_404" -eq 1 ] || die "expected exactly one verify 404, observed $VERIFY_404"
+[ "$VERIFY_204" -eq 3 ] || die "expected three successful verifies, observed $VERIFY_204"
+echo "ACCESS_COUNTS_FINAL posts=$POSTS verify_204=$VERIFY_204 verify_404=$VERIFY_404 download_plans=$GETS"
+
+echo "E2E_ATTACHMENT_COS_OK small_sha256=$SMALL_SHA large_sha256=$LARGE_SHA self_heal=1"
+# EXIT trap stops the stack, proves every process stopped and deletes the
+# run-scoped COS prefix.
