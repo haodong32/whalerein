@@ -2316,7 +2316,7 @@ async fn watch_returns_a_baseline_and_unwatch_clears_it() {
     let state = ready.state.unwrap();
     assert_eq!(state.session.as_ref().unwrap().session_id, session);
     assert!(!state.live_epoch.is_empty());
-    assert_eq!(state.projection_id, "whalerein/synthetic/v1");
+    assert_eq!(state.projection_id, "whalerein/hub/v1");
 
     let unwatch = query(
         &router,
@@ -2407,7 +2407,7 @@ async fn watch_events_are_sealed_for_the_device_channel() {
         panic!("history update");
     };
     assert_eq!(batch.to_cursor, "cursor-1");
-    assert_eq!(batch.projection_id, "whalerein/synthetic/v1");
+    assert_eq!(batch.projection_id, "whalerein/hub/v1");
     let message = batch.changes[0].message.as_ref().unwrap();
     assert_eq!(message.role, whalerein_proto::MessageRole::Assistant as i32);
     assert!(matches!(
@@ -2566,7 +2566,7 @@ async fn version_checks_follow_the_active_watch() {
     };
     let first = &versions.checks[0];
     assert_eq!(first.watch_id, ready.watch_id);
-    assert_eq!(first.projection_id, "whalerein/synthetic/v1");
+    assert_eq!(first.projection_id, "whalerein/hub/v1");
     assert!(!first.live_epoch.is_empty());
 }
 

@@ -44,7 +44,7 @@ pub const APPLICATION_PROTOCOL: u32 = 1;
 pub const ROUTING_VERSION: u32 = 1;
 
 const MAX_PENDING_HANDSHAKES: usize = 32;
-const WATCH_PROJECTION: &str = "whalerein/synthetic/v1";
+const WATCH_PROJECTION: &str = "whalerein/hub/v1";
 /// Sealed results above this size are uploaded and referenced.
 const RESULT_INLINE_LIMIT: usize = 32 * 1024;
 
@@ -1564,7 +1564,7 @@ impl HostRouter {
                         }),
                         message_id: request.submitted_message_id,
                         source_locator: format!("synthetic:{session}"),
-                        projection_id: "synthetic".into(),
+                        projection_id: "whalerein/hub/v1".into(),
                     }),
                     pending_input: Vec::new(),
                 },
@@ -1627,13 +1627,13 @@ impl HostRouter {
                         to_cursor: from.clone(),
                         batch_id: receipt.operation_id.clone(),
                         changes,
-                        projection_id: "whalerein/synthetic/v1".into(),
+                        projection_id: "whalerein/hub/v1".into(),
                     }),
                     cut_cursor: from.clone(),
                     complete: page.complete,
                     snapshot,
                     continuation: from,
-                    projection_id: "whalerein/synthetic/v1".into(),
+                    projection_id: "whalerein/hub/v1".into(),
                     source: whalerein_proto::HistorySource::Online as i32,
                 },
             )),
