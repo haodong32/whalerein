@@ -3746,6 +3746,10 @@ fn exact_history_request_maps_the_message_id() {
         .unwrap();
     assert!(matches!(
         payload,
-        crate::OperationPayload::ReadHistory { exact: Some(id), .. } if id == "m1"
+        crate::OperationPayload::ReadHistory {
+            exact: Some(id),
+            limit: 100,
+            ..
+        } if id == "m1"
     ));
 }

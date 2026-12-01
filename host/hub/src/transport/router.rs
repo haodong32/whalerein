@@ -2739,7 +2739,9 @@ fn map_operation(
                 target,
                 OperationPayload::ReadHistory {
                     cursor,
-                    limit: if read.max_messages == 0 {
+                    // An exact read needs a page wide enough to contain the
+                    // target; the response is filtered back to one message.
+                    limit: if read.exact.is_some() || read.max_messages == 0 {
                         100
                     } else {
                         read.max_messages as usize
