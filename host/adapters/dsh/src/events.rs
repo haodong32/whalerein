@@ -113,6 +113,32 @@ pub enum PreviewEvent {
     },
 }
 
+fn context_label(source_kind: &str) -> Option<&'static str> {
+    Some(match source_kind {
+        "runtime-context" => "Runtime context updated",
+        "skill-invocation" => "Skill catalog updated",
+        "system-prompt" => "System prompt context updated",
+        "model-selection" => "Model selection context updated",
+        "tool-registry" => "Tool catalog updated",
+        "action-cards" => "Action cards updated",
+        "working-directory" => "Working directory context updated",
+        "user-approval" => "Approval context updated",
+        "agent-message" => "Agent context updated",
+        "subagent-settled" => "Subagent context updated",
+        "plan-mode" => "Plan mode context updated",
+        "schedule" => "Schedule context updated",
+        "ptc-mode" => "Tool execution mode context updated",
+        "compact-checkpoint" => "Compaction checkpoint updated",
+        "cordis-host-runner" => "Host runner context updated",
+        "user-question-reply" => "Question reply context updated",
+        "team-message" => "Team context updated",
+        "goal" => "Goal context updated",
+        "session-reference" => "Session reference context updated",
+        "webhook" => "Webhook context updated",
+        _ => return None,
+    })
+}
+
 /// Extract one normalized message from a durable Session event.
 fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
     let data = &event.data;
@@ -126,39 +152,21 @@ fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
             if source_kind != "user" {
                 // Injected context is model-visible but not authored by the
                 // human. Expose only a fixed safe label, never its body.
-                let known = matches!(
-                    source_kind,
-                    "runtime-context"
-                        | "skill-invocation"
-                        | "system-prompt"
-                        | "model-selection"
-                        | "working-directory"
-                        | "user-approval"
-                        | "agent-message"
-                        | "subagent-settled"
-                        | "plan-mode"
-                        | "schedule"
-                        | "ptc-mode"
-                        | "user-question-reply"
-                        | "goal"
-                        | "session-reference"
-                );
+                let label = context_label(source_kind);
                 return Some(HistoryMessage {
                     message_id: format!("context-{}", event.seq),
                     role: "notice".into(),
                     blocks: vec![whalerein_hub::HistoryBlock::Notice(
                         whalerein_hub::NoticeContent {
-                            category: if known {
+                            category: if label.is_some() {
                                 whalerein_hub::NoticeCategory::Context
                             } else {
                                 whalerein_hub::NoticeCategory::Omission
                             },
                             state: whalerein_hub::NoticeState::Completed,
-                            summary: Some(if known {
-                                "Source context updated".into()
-                            } else {
-                                "Source context is unavailable".into()
-                            }),
+                            summary: Some(
+                                label.unwrap_or("Source context is unavailable").to_string(),
+                            ),
                         },
                     )],
                     text: String::new(),
@@ -453,32 +461,86 @@ fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
     }
 }
 
+fn safe_media_type(value: &str) -> String {
+    let valid = !value.is_empty()
+        && value.len() <= 128
+        && value.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '/' | '+' | '-' | '.' | '_')
+        });
+    if valid {
+        value.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn safe_attachment_name(value: &str) -> String {
+    if value.contains('/') || value.contains('\\') {
+        return String::new();
+    }
+    value
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(128)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 fn attachment_block(block: &Value) -> Option<whalerein_hub::HistoryBlock> {
-    let attachment = block.get("attachment")?;
-    let attachment_id = attachment.get("attachmentId").and_then(Value::as_str)?;
-    if attachment_id.is_empty() {
+    // DSH normally nests the descriptor, but older projections also carried
+    // it directly on the content block.
+    let kind = block.get("type").and_then(Value::as_str);
+    let nested = block.get("attachment");
+    if nested.is_none() && !matches!(kind, Some("image") | Some("file")) {
         return None;
     }
+    let attachment = nested.unwrap_or(block);
+    let id = attachment
+        .get("attachmentId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     Some(whalerein_hub::HistoryBlock::Attachment(
         whalerein_hub::AttachmentContent {
-            media_type: attachment
-                .get("mediaType")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            name: attachment
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
+            media_type: safe_media_type(
+                attachment
+                    .get("mediaType")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            ),
+            name: safe_attachment_name(
+                attachment
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            ),
             size: attachment
                 .get("bytes")
                 .and_then(Value::as_u64)
                 .unwrap_or_default(),
-            available: true,
-            reference: attachment.to_string(),
+            // A missing native id is metadata-only: it must stay visible, but
+            // it cannot be opened and no private reference is exposed.
+            available: !id.is_empty(),
+            reference: if id.is_empty() {
+                String::new()
+            } else {
+                attachment.to_string()
+            },
         },
     ))
+}
+
+fn bound_text(text: String, truncated: &mut bool) -> String {
+    const MAX_BLOCK_BYTES: usize = 64 * 1024;
+    if text.len() <= MAX_BLOCK_BYTES {
+        return text;
+    }
+    *truncated = true;
+    let mut end = MAX_BLOCK_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
 }
 
 fn content_blocks(content: &Value) -> Vec<whalerein_hub::HistoryBlock> {
@@ -487,19 +549,20 @@ fn content_blocks(content: &Value) -> Vec<whalerein_hub::HistoryBlock> {
         return Vec::new();
     };
     let mut out = Vec::new();
+    let mut truncated = false;
     for block in blocks {
         match block.get("type").and_then(Value::as_str) {
             Some("text") => {
                 if let Some(text) = block.get("text").and_then(Value::as_str) {
                     out.push(HistoryBlock::Text {
-                        text: text.to_string(),
+                        text: bound_text(text.to_string(), &mut truncated),
                     });
                 }
             }
             Some("reasoning") => {
                 if let Some(text) = block.get("text").and_then(Value::as_str) {
                     out.push(HistoryBlock::Reasoning {
-                        text: text.to_string(),
+                        text: bound_text(text.to_string(), &mut truncated),
                     });
                 }
             }
@@ -524,8 +587,25 @@ fn content_blocks(content: &Value) -> Vec<whalerein_hub::HistoryBlock> {
                     failure_code: None,
                 }));
             }
-            _ => {}
+            _ => {
+                let kind = block
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                out.push(HistoryBlock::Notice(whalerein_hub::NoticeContent {
+                    category: whalerein_hub::NoticeCategory::Omission,
+                    state: whalerein_hub::NoticeState::Completed,
+                    summary: Some(format!("Unsupported content block: {kind}")),
+                }));
+            }
         }
+    }
+    if truncated {
+        out.push(HistoryBlock::Notice(whalerein_hub::NoticeContent {
+            category: whalerein_hub::NoticeCategory::Omission,
+            state: whalerein_hub::NoticeState::Completed,
+            summary: Some("Content truncated to the history page budget".into()),
+        }));
     }
     out
 }
@@ -967,7 +1047,7 @@ mod tests {
             {"type": "tool-call", "id": "call-1", "name": "bash"},
             {"type": "image", "attachment": {"id": "ignored"}}
         ]));
-        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks.len(), 4);
         assert!(
             matches!(&blocks[0], whalerein_hub::HistoryBlock::Reasoning { text } if text == "why")
         );
@@ -978,6 +1058,11 @@ mod tests {
             &blocks[2],
             whalerein_hub::HistoryBlock::ToolActivity(activity)
                 if activity.call_id == "call-1" && activity.name == "bash"
+        ));
+        assert!(matches!(
+            &blocks[3],
+            whalerein_hub::HistoryBlock::Attachment(attachment)
+                if !attachment.available && attachment.reference.is_empty()
         ));
     }
 
@@ -1296,6 +1381,92 @@ mod projection_tests {
             &message.blocks[1],
             whalerein_hub::HistoryBlock::Attachment(attachment)
                 if attachment.name == "a.png"
+        ));
+    }
+
+    #[test]
+    fn context_sources_keep_specific_labels() {
+        let message = message_from_event(&event(
+            "user/message",
+            serde_json::json!({
+                "id": "ctx-1",
+                "source": {"kind": "tool-registry"},
+                "content": [{"type": "text", "text": "private catalog"}]
+            }),
+        ))
+        .expect("context");
+        assert!(matches!(
+            &message.blocks[0],
+            whalerein_hub::HistoryBlock::Notice(notice)
+                if notice.category == whalerein_hub::NoticeCategory::Context
+                    && notice.summary.as_deref() == Some("Tool catalog updated")
+        ));
+        assert!(!message.text.contains("private"));
+    }
+
+    #[test]
+    fn unknown_content_blocks_and_truncation_are_visible() {
+        let huge = "x".repeat(70 * 1024);
+        let message = message_from_event(&event(
+            "assistant/message",
+            serde_json::json!({
+                "message": {
+                    "id": "m1",
+                    "content": [
+                        {"type": "text", "text": huge},
+                        {"type": "future_block", "payload": "opaque"}
+                    ]
+                }
+            }),
+        ))
+        .expect("message");
+        assert!(matches!(
+            &message.blocks[0],
+            whalerein_hub::HistoryBlock::Text { text } if text.len() == 64 * 1024
+        ));
+        assert!(message.blocks.iter().any(|block| matches!(
+            block,
+            whalerein_hub::HistoryBlock::Notice(notice)
+                if notice.category == whalerein_hub::NoticeCategory::Omission
+                    && notice.summary.as_deref() == Some("Unsupported content block: future_block")
+        )));
+        assert!(message.blocks.iter().any(|block| matches!(
+            block,
+            whalerein_hub::HistoryBlock::Notice(notice)
+                if notice.summary.as_deref()
+                    == Some("Content truncated to the history page budget")
+        )));
+    }
+
+    #[test]
+    fn attachments_without_identity_stay_visible_but_unavailable() {
+        let message = message_from_event(&event(
+            "assistant/message",
+            serde_json::json!({
+                "message": {
+                    "id": "m2",
+                    "content": [
+                        {"type": "text", "text": "look"},
+                        {
+                            "type": "image",
+                            "attachment": {
+                                "mediaType": "image/png",
+                                "name": "../secret.png",
+                                "bytes": 9
+                            }
+                        }
+                    ]
+                }
+            }),
+        ))
+        .expect("message");
+        assert!(matches!(
+            &message.blocks[1],
+            whalerein_hub::HistoryBlock::Attachment(attachment)
+                if !attachment.available
+                    && attachment.reference.is_empty()
+                    && attachment.name.is_empty()
+                    && attachment.size == 9
         ));
     }
 }
