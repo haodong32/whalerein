@@ -545,7 +545,7 @@ export class HostRuntime {
     this.#commands?.closeWaits()
     this.#commands?.closeQuestionAnswers()
     this.#commands?.closeModelQueries()
-    this.#commands?.closeAttachments()
+    this.#commands?.disposeAttachments()
     try {
       await this.#access?.stop()
     } catch {

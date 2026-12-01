@@ -1229,7 +1229,7 @@ test('malformed request transport metadata is rejected before the source or encr
   }
 })
 
-test('typed send replies are scoped to the request and attachment transfers fail explicitly', async () => {
+test('typed send replies are scoped to the request and attachment opens fail explicitly', async () => {
   const ctx = setup()
   try {
     await ctx.host.start()
@@ -1279,9 +1279,9 @@ test('typed send replies are scoped to the request and attachment transfers fail
     assert.equal(secondReply.submitted_message_id, 'submitted-2')
 
     // The source fixture has no attachment support. Opening still resolves the
-    // occurrence through the Source seam and reports the capability explicitly;
-    // a pull or close for an unknown handle is scoped not_found. The retired
-    // flat `session_id` shape is a typed invalid_argument, never a crash.
+    // occurrence through the Source seam and reports the capability explicitly.
+    // The retired flat `session_id` shape is a typed invalid_argument, never a
+    // crash.
     const session = { host_id: 'host-1', session_id: 's1' }
     const legacy = encryptedQuery({
       security: ctx.host.security, store: ctx.store, channel,
@@ -1293,8 +1293,6 @@ test('typed send replies are scoped to the request and attachment transfers fail
     assert.equal(ctx.access.lastResult().error_code, 'invalid_argument')
     for (const [payload, code] of [
       [{ open_attachment: { session, attachment_ref: 'attachment-1' } }, 'unsupported_capability'],
-      [{ pull_attachment: { session, attachment_ref: 'attachment-1', transfer_id: 'f'.repeat(32), offset: 0, max_bytes: 1024 } }, 'not_found'],
-      [{ close_attachment: { session, attachment_ref: 'attachment-1', transfer_id: 'f'.repeat(32) } }, 'not_found'],
     ]) {
       const request = encryptedQuery({
         security: ctx.host.security, store: ctx.store, channel, payload,

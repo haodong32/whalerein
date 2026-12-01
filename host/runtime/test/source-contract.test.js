@@ -7,7 +7,6 @@ import {
   validateHistoryRead,
   validateMessageReply,
   validateAttachmentMetadata,
-  validateAttachmentPart,
 } from '../src/contracts/source.js'
 import {
   BROKER_PACKET_LIMIT_BYTES,
@@ -133,19 +132,9 @@ test('typed send replies separate pending, committed, input-required and uncerta
  ])assert.throws(()=>validateMessageReply(reply),e=>e.code==='invalid_argument')
 })
 
-test('attachment metadata and parts enforce bounded scope and terminal integrity',()=>{
+test('attachment metadata enforces bounded scope and policy',()=>{
  const metadata={session:{host_id:'h',session_id:'s'},attachment_ref:'occurrence-1',media_type:'text/plain',name:'note.txt',size:6,policy:{max_total_bytes:1048576,max_chunk_bytes:61440,max_concurrent:2,idle_timeout_ms:30000,overall_timeout_ms:120000},transfer_id:'transfer-1',expires_at_unix_ms:1700000000000}
  assert.equal(validateAttachmentMetadata(metadata).transfer_id,'transfer-1')
- const part=(fields)=>({session:{host_id:'h',session_id:'s'},attachment_ref:'occurrence-1',transfer_id:'transfer-1',offset:0,length:2,data:Uint8Array.of(1,2),final:false,...fields})
- assert.equal(validateAttachmentPart(part({}),metadata).length,2)
- assert.equal(validateAttachmentPart(part({offset:4,length:2,data:Uint8Array.of(5,6),final:true,total_size:6,sha256:new Uint8Array(32)}),metadata).final,true)
- for(const fields of [
-  {offset:0,length:2,data:Uint8Array.of(1)},
-  {offset:0,length:2,data:Uint8Array.of(1,2),final:true,total_size:3,sha256:new Uint8Array(32)},
-  {offset:0,length:2,data:Uint8Array.of(1,2),final:true,total_size:2,sha256:new Uint8Array(31)},
-  {offset:0,length:2,data:Uint8Array.of(1,2),final:false,total_size:2},
-  {offset:5,length:2,data:Uint8Array.of(1,2)},
- ])assert.throws(()=>validateAttachmentPart(part(fields),metadata),e=>['invalid_argument','payload_too_large'].includes(e.code))
  for(const bad of [
   {...metadata,attachment_ref:''},
   {...metadata,size:1048577},

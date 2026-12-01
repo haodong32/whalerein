@@ -391,7 +391,7 @@ export class CommandService {
     for (const wait of this.waits.values()) wait.controller.abort()
   }
 
-  closeAttachments() {
+  disposeAttachments() {
     return this.attachments.disposeAll('host_stop')
   }
 
@@ -638,40 +638,7 @@ export class CommandService {
         this.#assertScope(scope)
         return { status: 'succeeded', response: { open_attachment_result: { attachment: metadata } } }
       }
-      if (payload.pull_attachment) {
-        const pull = payload.pull_attachment
-        if (!request.device_id || !request.channel_id || !pull?.session) return failed('invalid_argument')
-        if (pull.session.host_id && pull.session.host_id !== this.hostId) return failed('forbidden')
-        const part = await this.attachments.pull({
-          request,
-          deviceId: request.device_id,
-          channelId: request.channel_id,
-          sessionId: pull.session.session_id,
-          attachmentRef: pull.attachment_ref,
-          transferId: pull.transfer_id,
-          offset: Number(pull.offset ?? 0),
-          maxBytes: pull.max_bytes === undefined ? undefined : Number(pull.max_bytes),
-          signal: scope.controller.signal,
-        })
-        this.#assertScope(scope)
-        return { status: 'succeeded', response: { attachment_part: part } }
-      }
-      if (payload.close_attachment) {
-        const close = payload.close_attachment
-        if (!request.device_id || !request.channel_id || !close?.session) return failed('invalid_argument')
-        if (close.session.host_id && close.session.host_id !== this.hostId) return failed('forbidden')
-        const result = await this.attachments.close({
-          request,
-          deviceId: request.device_id,
-          channelId: request.channel_id,
-          sessionId: close.session.session_id,
-          attachmentRef: close.attachment_ref,
-          transferId: close.transfer_id,
-          cancel: close.cancel === true,
-        })
-        this.#assertScope(scope)
-        return { status: 'succeeded', response: { close_attachment_result: result } }
-      }
+
       if (payload.watch_session) {
         const watch = payload.watch_session
         const interests = watch.interests

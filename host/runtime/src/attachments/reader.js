@@ -1,7 +1,5 @@
-// Bounded attachment reader helpers. The Host owns the iterator and the one
-// pending part; this module only normalizes adapter return values and derives
-// the raw-byte allowance from the encoded result geometry.
-import { AdapterError } from '../errors.js'
+// Bounded attachment policy helpers. The Host derives the raw-byte allowance
+// from the encoded result geometry; no part framing is retained here.
 
 // Access reserves a fixed protojson envelope around the encrypted result. The
 // Host sees the encoded HTTPS bound, so it derives the raw ciphertext it can
@@ -79,54 +77,4 @@ export function safeSuggestion(value) {
     suggestion += character
   }
   return suggestion
-}
-
-/** Normalize one adapter part read. */
-export function normalizeRead(result) {
-  if (!result || typeof result !== 'object' || Array.isArray(result)) {
-    throw new AdapterError('invalid_argument')
-  }
-  const value = result.bytes ?? result.data
-  let bytes
-  if (value instanceof Uint8Array) bytes = value
-  else if (Array.isArray(value)) bytes = Uint8Array.from(value)
-  else if (value instanceof ArrayBuffer) bytes = new Uint8Array(value)
-  else throw new AdapterError('invalid_argument')
-  const eof = result.eof === true || result.final === true
-  return { bytes, eof }
-}
-
-/** Wrap one Source reader with a stable, idempotent close. */
-export class AttachmentReader {
-  #read
-  #close
-  #closed = false
-  #cancel = false
-
-  constructor({ read, close }) {
-    if (typeof read !== 'function') throw new AdapterError('unsupported_capability')
-    this.#read = read
-    this.#close = typeof close === 'function' ? close : null
-  }
-
-  get closed() {
-    return this.#closed
-  }
-
-  async read(maxBytes, { signal, offset } = {}) {
-    if (this.#closed) throw new AdapterError('not_found')
-    if (signal?.aborted) throw new AdapterError('unavailable')
-    return this.#read(maxBytes, { signal, offset })
-  }
-
-  async close({ cancel = false } = {}) {
-    if (this.#closed) return
-    this.#closed = true
-    this.#cancel = Boolean(cancel)
-    try {
-      await this.#close?.({ cancel: Boolean(cancel) })
-    } catch {
-      // Cleanup is best effort and never changes the caller's outcome.
-    }
-  }
 }

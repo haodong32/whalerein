@@ -59,8 +59,6 @@ const OPERATION_RIGHTS = Object.freeze({
   list_questions: 'read',
   get_question: 'read',
   open_attachment: 'read',
-  pull_attachment: 'read',
-  close_attachment: 'read',
   // Mutating scope.
   send_message: 'write',
   interrupt: 'write',

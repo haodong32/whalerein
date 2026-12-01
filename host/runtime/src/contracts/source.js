@@ -113,13 +113,6 @@ export class SourceAdapter {
   // not supply them. Unsupported capabilities throw `unsupported_capability`;
   // an absent occurrence throws `not_found` before any native byte read.
   async openAttachment() { throw new AdapterError('unsupported_capability') }
-  // Optional fallback when a Source cannot return a reader from openAttachment:
-  // read the next contiguous part. `maxBytes` is a request bound; the adapter
-  // returns at most the effective chunk budget as { data, final }.
-  async pullAttachment() { throw new AdapterError('unsupported_capability') }
-  // Dispose a reader. `cancel: true` is an explicit cancellation; false closes
-  // a completed or idle transfer. Close is idempotent.
-  async closeAttachment() { throw new AdapterError('unsupported_capability') }
   // Resolve with a confirmed native receipt. Only DefinitiveExecutionError
   // establishes failure; any other exception can follow an executed action.
   // An optional third argument carries an opaque operationId stable for the
@@ -476,49 +469,6 @@ export function validateAttachmentMetadata(metadata) {
   requireId('transfer_id', metadata.transfer_id, 'attachment transfer invalid')
   safeInteger(metadata.expires_at_unix_ms, 'attachment expiry invalid', { min: 1 })
   return metadata
-}
-
-/** Verify a contiguous attachment part and its terminal integrity metadata. */
-export function validateAttachmentPart(part, metadata) {
-  if (!part || typeof part !== 'object' || Array.isArray(part)) {
-    throw new AdapterError('invalid_argument', 'attachment part missing')
-  }
-  if (!part.session || typeof part.session !== 'object') {
-    throw new AdapterError('invalid_argument', 'attachment part session missing')
-  }
-  requireId('host_id', part.session.host_id, 'attachment part host invalid')
-  requireId('session_id', part.session.session_id, 'attachment part session invalid')
-  requireId('attachment_ref', part.attachment_ref, 'attachment part occurrence invalid')
-  requireId('transfer_id', part.transfer_id, 'attachment part transfer invalid')
-  safeInteger(part.offset, 'attachment part offset invalid')
-  safeInteger(part.length, 'attachment part length invalid')
-  if (!(part.data instanceof Uint8Array) || part.data.length !== part.length) {
-    throw new AdapterError('invalid_argument', 'attachment part length mismatch')
-  }
-  if (typeof part.final !== 'boolean') throw new AdapterError('invalid_argument', 'attachment final flag missing')
-  if (part.final) {
-    safeInteger(part.total_size, 'attachment terminal size missing')
-    if (part.total_size !== part.offset + part.length) {
-      throw new AdapterError('invalid_argument', 'attachment terminal size mismatch')
-    }
-    if (!(part.sha256 instanceof Uint8Array) || part.sha256.length !== 32) {
-      throw new AdapterError('invalid_argument', 'attachment terminal digest missing')
-    }
-  } else if (part.total_size !== undefined || part.sha256 !== undefined) {
-    throw new AdapterError('invalid_argument', 'non-terminal part carries terminal integrity metadata')
-  }
-  if (metadata) {
-    if (part.session.host_id !== metadata.session.host_id || part.session.session_id !== metadata.session.session_id) {
-      throw new AdapterError('invalid_argument', 'attachment part scope mismatch')
-    }
-    if (part.attachment_ref !== metadata.attachment_ref || part.transfer_id !== metadata.transfer_id) {
-      throw new AdapterError('invalid_argument', 'attachment part transfer mismatch')
-    }
-    if (part.offset + part.length > metadata.size) {
-      throw new AdapterError('invalid_argument', 'attachment part exceeds declared size')
-    }
-  }
-  return part
 }
 
 // ---------------------------------------------------------------------------
