@@ -4122,7 +4122,6 @@ fn history_byte_fit_handles_missing_batches_and_multiple_blocks() {
                 }),
                 origin: None,
             }],
-            ..Default::default()
         }),
         ..Default::default()
     };
