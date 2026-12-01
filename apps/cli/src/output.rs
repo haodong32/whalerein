@@ -1957,6 +1957,7 @@ pub struct TailRenderer {
     attempt: Option<String>,
     block: Option<String>,
     kind: Option<BlockKind>,
+    block_text: String,
     last_state: Option<String>,
     show_reasoning: bool,
 }
@@ -1983,8 +1984,24 @@ impl TailRenderer {
                     // line, terminate a previous one, or complete `--once`.
                     return String::new();
                 }
-                // Each preview block is its own line. A block-level reset
-                // closes and reprints only that block, never the message.
+                let same_block = self.attempt.as_deref() == Some(&attempt.attempt_id)
+                    && self.block.as_deref() == Some(block_id.as_str())
+                    && self.kind == Some(*kind);
+                if *replace && same_block {
+                    // A reset carries the authoritative full block. When it
+                    // matches the deltas already printed, emitting it again
+                    // would duplicate the line. If it extends the prefix, print
+                    // only the suffix on the same line.
+                    if text == &self.block_text {
+                        self.line_open |= !text.is_empty();
+                        return String::new();
+                    }
+                    if let Some(suffix) = text.strip_prefix(self.block_text.as_str()) {
+                        self.block_text = text.clone();
+                        self.line_open |= !suffix.is_empty();
+                        return suffix.to_string();
+                    }
+                }
                 let new_block = self.block.as_deref() != Some(block_id) || self.kind != Some(*kind);
                 let prefix = if self.attempt.as_deref() != Some(&attempt.attempt_id)
                     || *replace
@@ -2002,6 +2019,14 @@ impl TailRenderer {
                 self.attempt = Some(attempt.attempt_id.clone());
                 self.block = Some(block_id.clone());
                 self.kind = Some(*kind);
+                if !same_block {
+                    self.block_text.clear();
+                }
+                if *replace {
+                    self.block_text.clone_from(text);
+                } else {
+                    self.block_text.push_str(text);
+                }
                 self.line_open |= !text.is_empty();
                 format!("{prefix}{marker}{text}")
             }
@@ -2020,6 +2045,7 @@ impl TailRenderer {
                         self.attempt = None;
                         self.block = None;
                         self.kind = None;
+                        self.block_text.clear();
                         let body =
                             render_message_blocks(message, Some(*prefix), self.show_reasoning);
                         if body.is_empty() {
@@ -2035,6 +2061,7 @@ impl TailRenderer {
                     self.attempt = None;
                     self.block = None;
                     self.kind = None;
+                    self.block_text.clear();
                     let body = render_message_blocks(message, Some(*prefix), self.show_reasoning);
                     if body.is_empty() {
                         return if closed.is_empty() {
@@ -2049,6 +2076,7 @@ impl TailRenderer {
                 self.attempt = None;
                 self.block = None;
                 self.kind = None;
+                self.block_text.clear();
                 let body = render_message_blocks(message, None, self.show_reasoning);
                 let role = message.role.as_str_name();
                 if body.is_empty() {
@@ -2086,12 +2114,14 @@ impl TailRenderer {
                 self.attempt = None;
                 self.block = None;
                 self.kind = None;
+                self.block_text.clear();
                 self.finish_line()
             }
             ViewUpdate::AttemptEnded { outcome, .. } if *outcome != AttemptOutcome::Committed => {
                 self.attempt = None;
                 self.block = None;
                 self.kind = None;
+                self.block_text.clear();
                 let prefix = self.finish_line();
                 let label = attempt_outcome_label(*outcome);
                 format!("{prefix}[attempt {label}]\n")
@@ -2807,7 +2837,7 @@ mod typed_output_tests {
         if let ViewUpdate::Preview { replace, .. } = &mut reset {
             *replace = true
         }
-        assert_eq!(renderer.render(&reset).len(), 2);
+        assert_eq!(renderer.render(&reset), "");
         assert_eq!(renderer.finish_line(), "\n");
         assert!(renderer
             .render(&ViewUpdate::Message {
@@ -2816,6 +2846,51 @@ mod typed_output_tests {
                 preview_prefix: None
             })
             .contains("ASSISTANT"));
+    }
+
+    #[test]
+    fn identical_reset_does_not_reprint_a_preview() {
+        let mut renderer = TailRenderer::new(true);
+        assert_eq!(
+            renderer.render(&reasoning_preview("hello")),
+            "[reasoning] hello"
+        );
+        let mut reset = reasoning_preview("hello");
+        if let ViewUpdate::Preview { replace, .. } = &mut reset {
+            *replace = true;
+        }
+        assert_eq!(renderer.render(&reset), "");
+        assert_eq!(renderer.finish_line(), "\n");
+    }
+
+    #[test]
+    fn reset_prints_only_the_suffix_it_extends() {
+        let mut renderer = TailRenderer::new(true);
+        assert_eq!(
+            renderer.render(&reasoning_preview("hello")),
+            "[reasoning] hello"
+        );
+        let mut reset = reasoning_preview("hello world");
+        if let ViewUpdate::Preview { replace, .. } = &mut reset {
+            *replace = true;
+        }
+        assert_eq!(renderer.render(&reset), " world");
+        assert_eq!(renderer.finish_line(), "\n");
+    }
+
+    #[test]
+    fn changed_reset_reprints_the_authoritative_block() {
+        let mut renderer = TailRenderer::new(true);
+        assert_eq!(
+            renderer.render(&reasoning_preview("old")),
+            "[reasoning] old"
+        );
+        let mut reset = reasoning_preview("new");
+        if let ViewUpdate::Preview { replace, .. } = &mut reset {
+            *replace = true;
+        }
+        assert_eq!(renderer.render(&reset), "\n[reasoning] new");
+        assert_eq!(renderer.finish_line(), "\n");
     }
 
     #[test]
