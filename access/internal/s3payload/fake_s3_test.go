@@ -51,6 +51,8 @@ type fakeS3 struct {
 
 	// Fault injection. Tests toggle these between calls.
 	failCreate         bool
+	failPart           bool
+	partHangup         bool
 	failDelete         bool
 	failHead           bool
 	failList           bool
@@ -70,11 +72,12 @@ type fakeS3 struct {
 	hideObject   bool
 	forgedLength *int64
 
-	createCalls  int
-	completeCall int
-	abortCalls   int
-	deleteCalls  int
-	partCalls    int
+	createCalls        int
+	completeCall       int
+	abortCalls         int
+	deleteCalls        int
+	deleteObjectsCalls int
+	partCalls          int
 }
 
 func newFakeS3(t *testing.T) *fakeS3 {
@@ -160,13 +163,27 @@ func (f *fakeS3) uploadCount() int {
 	return len(f.uploads)
 }
 
+// deleteCounts reports single-key DeleteObject calls separately from bucket
+// batch DeleteObjects calls, which the adapter must never use.
+func (f *fakeS3) deleteCounts() (single, batch int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.deleteCalls, f.deleteObjectsCalls
+}
+
 func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	// DeleteObjects is a bucket-level POST with a "delete" query parameter. It
+	// is counted (and accepted) so a test can prove the adapter never uses it.
+	if r.Method == http.MethodPost && query.Has("delete") {
+		f.deleteObjects(w)
+		return
+	}
 	bucket, key, ok := splitPath(r.URL.Path)
 	if !ok || bucket != f.bucket {
 		writeS3Error(w, http.StatusNotFound, "NoSuchBucket")
 		return
 	}
-	query := r.URL.Query()
 	switch {
 	case r.Method == http.MethodPost && query.Has("uploads"):
 		f.create(w, r, key)
@@ -225,6 +242,18 @@ func (f *fakeS3) create(w http.ResponseWriter, r *http.Request, key string) {
 func (f *fakeS3) uploadPart(w http.ResponseWriter, r *http.Request, key string, query url.Values) {
 	if !f.verifyPresign(r) {
 		writeS3Error(w, http.StatusForbidden, "SignatureDoesNotMatch")
+		return
+	}
+	f.mu.Lock()
+	failPart := f.failPart
+	partHangup := f.partHangup
+	f.mu.Unlock()
+	if failPart {
+		writeS3Error(w, http.StatusInternalServerError, "InternalError")
+		return
+	}
+	if partHangup {
+		closeConnection(w)
 		return
 	}
 	signed := strings.Split(query.Get("X-Amz-SignedHeaders"), ";")
@@ -513,6 +542,17 @@ func (f *fakeS3) delete(w http.ResponseWriter, r *http.Request, key string) {
 		callback()
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// deleteObjects models the bucket-batch API the adapter must avoid. A call is
+// recorded rather than rejected so a regression is visible in the counter.
+func (f *fakeS3) deleteObjects(w http.ResponseWriter) {
+	f.mu.Lock()
+	f.deleteObjectsCalls++
+	f.mu.Unlock()
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusOK)
+	fmt.Fprint(w, `<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"></DeleteResult>`)
 }
 
 func writeS3Error(w http.ResponseWriter, status int, code string) {

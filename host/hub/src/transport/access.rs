@@ -452,7 +452,7 @@ impl AccessClient {
             for grant in parts {
                 let length = grant
                     .get("partBytes")
-                    .and_then(serde_json::Value::as_u64)
+                    .and_then(json_u64)
                     .ok_or(AccessError::InvalidBody)? as usize;
                 let end = offset.checked_add(length).ok_or(AccessError::InvalidBody)?;
                 let part = bytes.get(offset..end).ok_or(AccessError::InvalidBody)?;
@@ -491,7 +491,7 @@ impl AccessClient {
                     .ok_or(AccessError::InvalidBody)?
                     .to_string();
                 completed.push(serde_json::json!({
-                    "partNumber": grant.get("partNumber").and_then(serde_json::Value::as_u64),
+                    "partNumber": grant.get("partNumber").and_then(json_u64),
                     "etag": etag,
                     "partBytes": length,
                 }));

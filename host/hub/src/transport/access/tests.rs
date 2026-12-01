@@ -379,6 +379,63 @@ async fn attachment_objects_upload_s3_parts() {
 }
 
 #[tokio::test]
+async fn attachment_objects_upload_s3_parts_with_protojson_string_fields() {
+    // protojson encodes uint64 fields as JSON strings. Access uses protojson, so
+    // the S3 manifest parser must accept string part numbers and part bytes; the
+    // provider ETag stays quoted end to end.
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let part_url = format!("http://{address}/part/1");
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for index in 0..3 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 65536];
+            let read = stream.read(&mut buffer).await.unwrap();
+            requests.push(String::from_utf8_lossy(&buffer[..read]).to_string());
+            let response = match index {
+                0 => {
+                    let body = format!(
+                        r#"{{"objectId":"0123456789abcdef0123456789abcdef","ownerNodeId":"access","maxBytes":"6","expiresAtUnixMs":"99","uploadParts":[{{"partNumber":"1","partBytes":"6","md5":"x","url":"{part_url}","headers":[{{"name":"content-md5","value":"x"}}]}}]}}"#
+                    );
+                    format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+                }
+                1 => "HTTP/1.1 200 OK\r\netag: \"etag-1\"\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
+                _ => {
+                    let body = r#"{"objectId":"0123456789abcdef0123456789abcdef","state":"ready"}"#;
+                    format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+                }
+            };
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+        requests
+    });
+    let identity = HostIdentity::generate();
+    let reference = AccessClient::new(format!("http://{address}"))
+        .upload_attachment_object(
+            b"sealed",
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "part-1",
+            crate::util::now_unix_ms() + 60_000,
+            &identity,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reference.ciphertext_bytes, 6);
+    let requests = server.await.unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[1].starts_with("PUT /part/1"));
+    assert!(requests[2].contains(r#""partNumber":1"#));
+    assert!(requests[2].contains(r#""partBytes":6"#));
+    assert!(requests[2].contains(r#""etag":"\"etag-1\"""#));
+}
+
+#[tokio::test]
 async fn attachment_object_upload_rejects_missing_routing() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
