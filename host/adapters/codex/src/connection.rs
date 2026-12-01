@@ -371,6 +371,11 @@ impl CodexConnection {
                 {
                     self.cache_active_turn(&params.thread_id, &params.turn.id)
                         .await;
+                    self.publish(SourceEvent::Live {
+                        session: NativeSessionId(params.thread_id.clone()),
+                        attempt: params.turn.id.clone(),
+                        update: crate::LiveUpdate::Started { turn: 0, step: 0 },
+                    });
                     self.publish_thread(&params.thread_id).await;
                 }
             }
@@ -379,6 +384,14 @@ impl CodexConnection {
                     serde_json::from_value::<TurnNotificationParams>(notification.params)
                 {
                     self.cache_active_turn(&params.thread_id, "").await;
+                    self.publish(SourceEvent::Live {
+                        session: NativeSessionId(params.thread_id.clone()),
+                        attempt: params.turn.id.clone(),
+                        update: crate::LiveUpdate::Ended {
+                            committed: params.turn.status == "completed",
+                            committed_seq: None,
+                        },
+                    });
                     self.emit_turn_items(&params.thread_id, &params.turn).await;
                     self.publish_thread(&params.thread_id).await;
                 }
@@ -402,8 +415,21 @@ impl CodexConnection {
                 if let Ok(params) =
                     serde_json::from_value::<AgentMessageDeltaParams>(notification.params)
                 {
-                    // Provisional text is deliberately not published as
-                    // committed history. It is only retained for diagnostics.
+                    if !params.thread_id.is_empty()
+                        && !params.item_id.is_empty()
+                        && !params.delta.is_empty()
+                    {
+                        self.publish(SourceEvent::Live {
+                            session: NativeSessionId(params.thread_id.clone()),
+                            attempt: params.turn_id.clone(),
+                            update: crate::LiveUpdate::Delta {
+                                block_id: params.item_id.clone(),
+                                kind: crate::LiveBlockKind::Text,
+                                text: params.delta.clone(),
+                            },
+                        });
+                    }
+                    // Provisional text is also retained for diagnostics.
                     let mut deltas = self.state.deltas.lock().await;
                     deltas
                         .entry(params.item_id.clone())

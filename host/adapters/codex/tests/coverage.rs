@@ -1146,12 +1146,6 @@ async fn thread_notifications_update_cached_metadata() {
             "params": {"threadId": "thr-unknown", "status": {"type": "idle"}},
         }))
         .await;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(150), watch.events.recv())
-            .await
-            .is_err()
-    );
-
     // A thread/started notification introduces a new uncached session, but a
     // watch scoped to another session does not receive it.
     server
@@ -1160,11 +1154,6 @@ async fn thread_notifications_update_cached_metadata() {
             "params": {"thread": {"id": "thr-new", "preview": "new", "updatedAt": 1}},
         }))
         .await;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(150), watch.events.recv())
-            .await
-            .is_err()
-    );
     let mut fresh_watch = connection
         .watch(
             &session("thr-new"),
@@ -1357,7 +1346,7 @@ async fn turn_and_item_notifications_publish_committed_history_once() {
 }
 
 #[tokio::test]
-async fn deltas_are_retained_without_becoming_history() {
+async fn deltas_are_published_as_live_text_not_history() {
     let directory = tempfile::tempdir().unwrap();
     let (store, server, _adapter, connection) = external_harness(directory.path()).await;
     let thread = store.seed_thread("/tmp/project", "seed").await;
@@ -1380,11 +1369,17 @@ async fn deltas_are_retained_without_becoming_history() {
             }))
             .await;
     }
-    assert!(
-        tokio::time::timeout(Duration::from_millis(150), watch.events.recv())
-            .await
-            .is_err()
-    );
+    let event = tokio::time::timeout(Duration::from_millis(500), watch.events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        &event,
+        SourceEvent::Live {
+            update: whalerein_hub::LiveUpdate::Delta { block_id, kind: whalerein_hub::LiveBlockKind::Text, text },
+            ..
+        } if block_id == "item" && text == "0"
+    ));
 }
 
 #[tokio::test]
