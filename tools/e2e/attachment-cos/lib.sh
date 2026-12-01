@@ -557,9 +557,9 @@ run_cos_cleanup() {
         extra+=(-force-path-style)
     fi
     env \
-        COS_SECRET_ID="${COS_SECRET_ID:-}" \
-        COS_SECRET_KEY="${COS_SECRET_KEY:-}" \
-        COS_SESSION_TOKEN="${COS_SESSION_TOKEN:-}" \
+        COS_SECRET_ID="${E2E_COS_SECRET_ID:-}" \
+        COS_SECRET_KEY="${E2E_COS_SECRET_KEY:-}" \
+        COS_SESSION_TOKEN="${E2E_COS_SESSION_TOKEN:-}" \
         COS_BUCKET="$COS_BUCKET" \
         COS_REGION="$COS_REGION" \
         COS_ENDPOINT="$COS_ENDPOINT" \

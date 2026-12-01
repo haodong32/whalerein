@@ -217,7 +217,7 @@ replacements = {
     'root_dir: "/var/lib/whalerein/payloads"': f'root_dir: "{work}/objects"',
     'endpoint: ""': f'endpoint: "{endpoint}"',
     'prefix: "whalerein-relay"': f'prefix: "{prefix}"',
-    'retention: 24h': f'retention: {retention}',
+    '  retention: 24h': f'  retention: {retention}',
     'cleanup_interval: 30s': f'cleanup_interval: {cleanup}',
     'presign_ttl: 10m': f'presign_ttl: {presign}',
     'upload_timeout: 2m': f'upload_timeout: {upload_timeout}',
@@ -329,9 +329,9 @@ access_env() {
         envs+=(
             "WHALEREIN_S3_BUCKET=$COS_BUCKET"
             "WHALEREIN_S3_REGION=$COS_REGION"
-            "WHALEREIN_S3_ACCESS_KEY_ID=${COS_SECRET_ID:-}"
-            "WHALEREIN_S3_SECRET_ACCESS_KEY=${COS_SECRET_KEY:-}"
-            "WHALEREIN_S3_SESSION_TOKEN=${COS_SESSION_TOKEN:-}"
+            "WHALEREIN_S3_ACCESS_KEY_ID=${E2E_COS_SECRET_ID:-}"
+            "WHALEREIN_S3_SECRET_ACCESS_KEY=${E2E_COS_SECRET_KEY:-}"
+            "WHALEREIN_S3_SESSION_TOKEN=${E2E_COS_SESSION_TOKEN:-}"
         )
     fi
     printf '%s\n' "${envs[@]}"
@@ -593,22 +593,6 @@ for path in sorted(root.iterdir()):
         print(value["device_id"])
         raise SystemExit(0)
 raise SystemExit(f"device identity not found in {root}")
-PY
-}
-
-device_token() {
-    local device="$1" id="$2"
-    python3 - "$WORK_DIR/secrets-$device" "$id" <<'PY'
-import hashlib
-import pathlib
-import sys
-
-root = pathlib.Path(sys.argv[1])
-key = f"whalerein:v1:device-token:{sys.argv[2]}"
-path = root / hashlib.sha256(key.encode()).hexdigest()
-if not path.is_file():
-    raise SystemExit(f"device token file not found: {path.name}")
-print(path.read_text().strip())
 PY
 }
 

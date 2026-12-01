@@ -78,7 +78,8 @@ gates so a partially implemented contract cannot be mistaken for green.
 | `retention` | files or COS | Waits for `storage.retention` to delete the object and for the Host TTL to expire, then proves re-materialization with a new object. Requires `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS`; otherwise `BLOCKED`. |
 | `enospc` | files or COS | Host `TMPDIR` on a full disk image: download fails cleanly, no spool leak, no Access row, Host stays alive, retry after freeing space succeeds. Automated on macOS; `DRILL` elsewhere. |
 
-`--scenario all` (default) runs every scenario in the order above.
+`--scenario all` (default) runs every scenario; `retention` runs last because it
+restarts Access with short lifetimes.
 
 ## What the harness asserts
 
@@ -165,6 +166,7 @@ Useful overrides:
 | `WHALEREIN_E2E_S3_FORCE_PATH_STYLE` | `0` | `1` uses path style for MinIO; refused for `myqcloud.com`. |
 | `WHALEREIN_E2E_LIMITS_S3` | `0` | `1` runs the 32/33 MiB scenario against COS too. |
 | `WHALEREIN_E2E_MULTIPART_BYTES` | `25165824` | Fixture size for the killed-upload scenario. |
+| `WHALEREIN_E2E_VERIFY_CACHE_WAIT_MS` | `31000` | Wait out a positive Host verify cache before deleting the provider object for self-heal. |
 | `WHALEREIN_HUB_METRICS_ADDR` | auto | Host metrics endpoint, for example `127.0.0.1:9464`. |
 
 `--no-build` is the CI fast path after a normal build. Default builds are
@@ -235,13 +237,13 @@ work directory private and delete it after diagnosis.
 
 ## Known dependencies (reported as BLOCKED, not hidden)
 
-| Dependency | Scenario | Gap |
+| Dependency | Scenario | State |
 | --- | --- | --- |
-| `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS` | `retention` | Host TTL override (B1/N11/D4). |
-| Device-scoped cache key | `devices` | N1/D1; device B currently receives device A's object and gets 403. |
-| Host `/metrics` at `WHALEREIN_HUB_METRICS_ADDR` | `host_metrics` | F1; endpoint and the families in `host-metrics-contract.md`. |
-| Stale-reservation sweep | `multipart` | Access must reconcile a killed upload before `expires_at` (uses `upload_timeout`/`Recover`). |
-| Empty-media normalization | `image` | N7/D9; Host must not cache an empty media type. |
+| `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS` | `retention` | Implemented in current Host; `BLOCKED` when `--no-build` reuses a binary without it. |
+| Device-scoped cache key | `devices` | Implemented in current Host; `BLOCKED` when an older Host reuses device A's object. |
+| Host `/metrics` at `WHALEREIN_HUB_METRICS_ADDR` | `host_metrics` | Open (F1): endpoint and the families in `host-metrics-contract.md`. Access metrics are still asserted. |
+| Stale-reservation sweep | `multipart` | Implemented via `upload_timeout`/`Recover`; COS-only and not yet exercised here without credentials. |
+| Empty-media normalization | `image` | Implemented (Host maps empty to `application/octet-stream`); verified with the files backend. |
 
 ## Not automated here
 

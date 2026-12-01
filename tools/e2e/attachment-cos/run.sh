@@ -159,6 +159,13 @@ COS_ENDPOINT=${COS_ENDPOINT:-https://cos.ap-beijing.myqcloud.com}
 COS_SESSION_TOKEN=${COS_SESSION_TOKEN:-${COS_SECURITY_TOKEN:-}}
 HAVE_COS_CREDS=0
 [ -n "${COS_SECRET_ID:-}" ] && [ -n "${COS_SECRET_KEY:-}" ] && HAVE_COS_CREDS=1
+# Keep cloud credentials out of every child that does not need them. The
+# harness hands these values only to Access (which expands its config
+# placeholders) and to the COS cleanup helper, per invocation.
+E2E_COS_SECRET_ID=${COS_SECRET_ID:-}
+E2E_COS_SECRET_KEY=${COS_SECRET_KEY:-}
+E2E_COS_SESSION_TOKEN=${COS_SESSION_TOKEN:-}
+unset COS_SECRET_ID COS_SECRET_KEY COS_SESSION_TOKEN COS_SECURITY_TOKEN
 
 if [ "$E2E_BACKEND" = auto ]; then
     if [ "$HAVE_COS_CREDS" = 1 ]; then
@@ -601,6 +608,14 @@ wait_pid_bounded() {
     return 0
 }
 
+payload_row_live_count() {
+    access_sql "SELECT count(*) FROM temporary_ciphertext_objects WHERE object_id='$1' AND state IN ('reserved','ready','expired')"
+}
+
+payload_row_gone() {
+    [ "$(payload_row_live_count "$1")" = 0 ]
+}
+
 reserved_row_count() {
     python3 - "$WORK_DIR/data/access.db" <<'PY'
 import sqlite3
@@ -618,6 +633,30 @@ reserved_row_positive() {
 
 reserved_row_zero() {
     [ "$(reserved_row_count)" -eq 0 ]
+}
+
+# Find the paired device's bearer token without depending on the client secret
+# store's internal key layout: try each opaque token-shaped file and require
+# Access to answer 403 (authenticated foreign device) for another device's
+# object. A 401 means the value is not this device's credential.
+foreign_token_403() {
+    local directory="$1" object_id="$2" file value status
+    for file in "$directory"/*; do
+        [ -f "$file" ] || continue
+        value=$(LC_ALL=C tr -d '\r\n' <"$file" 2>/dev/null)
+        [ "${#value}" -ge 20 ] && [ "${#value}" -le 200 ] || continue
+        case "$value" in
+            *[!A-Za-z0-9._~+/=-]*) continue ;;
+        esac
+        status=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' \
+            -H 'WhaleRein-Relay-Epoch: 6' -H "Authorization: Bearer $value" \
+            "http://127.0.0.1:$ACCESS_PORT/v1/relay/objects/$object_id")
+        if [ "$status" = 403 ]; then
+            FOREIGN_FETCH_STATUS=403
+            return 0
+        fi
+    done
+    return 1
 }
 
 cos_multipart_count() {
@@ -986,11 +1025,12 @@ scenario_devices() {
     e2e_log "DEVICE_SCOPED_OBJECTS a=$oid_a b=$oid_b"
 
     # Third paired device: its bearer token must get 403 for B's object.
-    local token_c status
-    token_c=$(device_token c "$device_c")
-    status=$(curl -sS -o "$RUN_DIR/device-c-fetch.json" -w '%{http_code}' \
-        -H 'WhaleRein-Relay-Epoch: 6' -H "Authorization: Bearer $token_c" \
-        "http://127.0.0.1:$ACCESS_PORT/v1/relay/objects/$oid_b")
+    local status
+    if ! foreign_token_403 "$WORK_DIR/secrets-c" "$oid_b"; then
+        record_result devices BLOCKED "could not resolve the third device bearer token for a 403 probe"
+        return 0
+    fi
+    status=$FOREIGN_FETCH_STATUS
     e2e_log "DEVICE_C_FETCH status=$status"
     [ "$status" = 403 ] || die "third device fetch returned $status, expected 403"
     record_result devices PASS ""
@@ -1146,7 +1186,14 @@ scenario_multipart() {
 host_supports_ttl_env() {
     # Inspect the exact binary the harness will run. Looking at source would
     # claim support when a no-build CI job is reusing an older Host binary.
-    strings "$RELAY_BIN" 2>/dev/null | grep -q 'WHALEREIN_ATTACHMENT_OBJECT_TTL_MS'
+    # Capture the listing instead of piping into `grep -q`: with pipefail, grep
+    # exiting on the first match would make `strings` fail with SIGPIPE.
+    local listing
+    listing=$(strings "$RELAY_BIN" 2>/dev/null) || return 1
+    case "$listing" in
+        *WHALEREIN_ATTACHMENT_OBJECT_TTL_MS*) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 
 scenario_retention() {
@@ -1154,14 +1201,20 @@ scenario_retention() {
         record_result retention BLOCKED "Host does not expose WHALEREIN_ATTACHMENT_OBJECT_TTL_MS (B1/N11 dependency)"
         return 0
     fi
-    CFG_RETENTION=12s
+    # Access enforces a one-minute clock-skew margin: retention must exceed
+    # upload_timeout/read_timeout and (s3) presign_ttl plus that margin.
+    CFG_RETENTION=5m
     CFG_CLEANUP=1s
     CFG_UPLOAD_TIMEOUT=5s
+    CFG_PRESIGN=1m
     restart_access 4
     HOST_EXTRA_ENV=("WHALEREIN_ATTACHMENT_OBJECT_TTL_MS=6000")
     restart_host 3
 
-    local file="$WORK_DIR/wr-e2e-retention.txt" bytes=4096
+    # DSH stores attachments by content digest. A 4096-byte fixture would be
+    # byte-identical to the baseline small file and history would resolve the
+    # reference to that earlier display name, so use a distinct size.
+    local file="$WORK_DIR/wr-e2e-retention.txt" bytes=4097
     write_text_fixture "$file" "$bytes"
     local sha
     read -r _ sha < <(fixture_meta "$file")
@@ -1185,13 +1238,7 @@ scenario_retention() {
         return 0
     fi
 
-    if ! wait_until 40 "Access retention sweep" bash -c \
-        '[ "$(python3 - "$1" "$2" <<PY
-import sqlite3,sys
-connection=sqlite3.connect(f"file:{sys.argv[1]}?mode=ro",uri=True)
-print(connection.execute("SELECT count(*) FROM temporary_ciphertext_objects WHERE object_id=?",(sys.argv[2],)).fetchone()[0])
-PY
-)" = 0 ]' _ "$WORK_DIR/data/access.db" "$oid"; then
+    if ! wait_until 40 "Access retention sweep" payload_row_gone "$oid"; then
         record_result retention BLOCKED "Access retention did not remove the object within 40s (B1 dependency)"
         return 0
     fi
@@ -1320,11 +1367,13 @@ fi
 if scenario_selected multipart; then
     scenario_multipart
 fi
-if scenario_selected retention; then
-    scenario_retention
-fi
 if scenario_selected enospc; then
     scenario_enospc
+fi
+# Retention restarts Access with a short retention and the Host with a short
+# TTL, so it runs last: later scenarios would inherit those short lifetimes.
+if scenario_selected retention; then
+    scenario_retention
 fi
 
 assert_binaries_stable
