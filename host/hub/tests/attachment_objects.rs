@@ -210,6 +210,13 @@ fn then_response(status: &str, headers: &str) -> String {
     format!("HTTP/1.1 {status}\r\n{headers}content-length: 0\r\nconnection: close\r\n\r\n")
 }
 
+fn request_body(request: &str) -> &str {
+    request
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body)
+        .unwrap_or_default()
+}
+
 fn multipart_reservation(address: std::net::SocketAddr, bytes: u64) -> String {
     let body = format!(
         r#"{{"objectId":"0123456789abcdef0123456789abcdef","ownerNodeId":"access","uploadParts":[{{"partNumber":1,"partBytes":{bytes},"md5":"x","url":"http://{address}/part/1"}}]}}"#
@@ -362,4 +369,71 @@ async fn in_memory_attachment_upload_accepts_an_absolute_object_url() {
         .unwrap();
     assert_eq!(reference.ciphertext_bytes, 6);
     assert_eq!(server.await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn attachment_uploads_keep_the_requested_expiry() {
+    let expiry = whalerein_hub::util::now_unix_ms() + 15 * 60 * 1000;
+    let identity = HostIdentity::generate();
+
+    let (_dir, path) = spooled_file(b"hello");
+    let (url, server) = serve_scripted(|address| {
+        vec![
+            multipart_reservation(address, 5),
+            then_response("200 OK", "etag: \"e\"\r\n"),
+            then_response("200 OK", ""),
+        ]
+    })
+    .await;
+    let reference = AccessClient::new(url)
+        .upload_attachment_file(
+            &path,
+            5,
+            &[3u8; 32],
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "part-1",
+            expiry,
+            &identity,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reference.expires_at_unix_ms, expiry,
+        "the file upload must not shorten the object lifetime"
+    );
+    let requests = server.await.unwrap();
+    let reserve: serde_json::Value = serde_json::from_str(request_body(&requests[0])).unwrap();
+    assert_eq!(reserve["expiresAtUnixMs"].as_i64(), Some(expiry));
+
+    let (url, server) = serve_scripted(|address| {
+        vec![
+            multipart_reservation(address, 6),
+            then_response("200 OK", "etag: \"e\"\r\n"),
+            then_response("200 OK", ""),
+        ]
+    })
+    .await;
+    let reference = AccessClient::new(url)
+        .upload_attachment_object(
+            b"sealed",
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "part-1",
+            expiry,
+            &identity,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reference.expires_at_unix_ms, expiry,
+        "the in-memory upload must not shorten the object lifetime"
+    );
+    let requests = server.await.unwrap();
+    let reserve: serde_json::Value = serde_json::from_str(request_body(&requests[0])).unwrap();
+    assert_eq!(reserve["expiresAtUnixMs"].as_i64(), Some(expiry));
 }

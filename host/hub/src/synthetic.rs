@@ -252,6 +252,8 @@ struct Runtime {
     answer_count: AtomicUsize,
     list_calls: AtomicUsize,
     max_pull_bytes: AtomicUsize,
+    attachment_open_count: AtomicUsize,
+    attachment_close_count: AtomicUsize,
     watchers: Mutex<Vec<mpsc::Sender<SourceEvent>>>,
     sessions: Mutex<Vec<SessionSummary>>,
     inventory_mode: Mutex<InventoryMode>,
@@ -285,6 +287,8 @@ impl Runtime {
             answer_count: AtomicUsize::new(0),
             list_calls: AtomicUsize::new(0),
             max_pull_bytes: AtomicUsize::new(0),
+            attachment_open_count: AtomicUsize::new(0),
+            attachment_close_count: AtomicUsize::new(0),
             watchers: Mutex::new(Vec::new()),
             resolved: Mutex::new(HashSet::new()),
             answered: Mutex::new(HashSet::new()),
@@ -350,6 +354,20 @@ impl SyntheticAdapter {
     pub fn execute_count(&self, registration: &str) -> usize {
         self.runtime(registration)
             .map(|runtime| runtime.execute_count.load(Ordering::SeqCst))
+            .unwrap_or(0)
+    }
+
+    /// Native attachment handles opened so far.
+    pub fn attachment_open_count(&self, registration: &str) -> usize {
+        self.runtime(registration)
+            .map(|runtime| runtime.attachment_open_count.load(Ordering::SeqCst))
+            .unwrap_or(0)
+    }
+
+    /// Native attachment handles closed so far.
+    pub fn attachment_close_count(&self, registration: &str) -> usize {
+        self.runtime(registration)
+            .map(|runtime| runtime.attachment_close_count.load(Ordering::SeqCst))
             .unwrap_or(0)
     }
 
@@ -684,6 +702,9 @@ impl AgentConnection for SyntheticConnection {
         _session: &NativeSessionId,
         reference: &crate::NativeAttachmentRef,
     ) -> Result<crate::SourceAttachment, AdapterError> {
+        self.runtime
+            .attachment_open_count
+            .fetch_add(1, Ordering::SeqCst);
         let attachment = self
             .runtime
             .spec
@@ -738,6 +759,9 @@ impl AgentConnection for SyntheticConnection {
     }
 
     async fn close_attachment(&self, _handle: &str, _cancel: bool) -> Result<(), AdapterError> {
+        self.runtime
+            .attachment_close_count
+            .fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 

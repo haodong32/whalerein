@@ -43,6 +43,12 @@ pub struct AccessClient {
     token: Option<String>,
 }
 
+fn json_u64(value: &serde_json::Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|text| text.parse::<u64>().ok()))
+}
+
 impl AccessClient {
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
@@ -112,8 +118,10 @@ impl AccessClient {
     ) -> Result<whalerein_proto::PayloadReference, AccessError> {
         use md5::Digest as _;
         const PART_BYTES: usize = 8 * 1024 * 1024;
-        let signed_at = crate::util::now_unix_ms();
-        let expires_at = expires_at_unix_ms.min(signed_at + 300_000);
+        // The caller owns the object lifetime. Access enforces its configured
+        // retention and rejects an expiry beyond it; the Host must never
+        // silently shorten a lifetime the metadata and cache row still carry.
+        let expires_at = expires_at_unix_ms;
         let signature_message = |signed_at: i64| {
             format!(
                 "whalerein/v1/relay|reserve|6|{host_id}|{device_id}|{session_id}|{channel_id}|PAYLOAD_PURPOSE_ATTACHMENT_PART|{part_id}|{bytes_len}|{}|{expires_at}|{signed_at}",
@@ -208,7 +216,7 @@ impl AccessClient {
             for grant in parts {
                 let length = grant
                     .get("partBytes")
-                    .and_then(serde_json::Value::as_u64)
+                    .and_then(json_u64)
                     .ok_or(AccessError::InvalidBody)? as usize;
                 let part = crate::transport::attachment_spool::read_part(path, offset, length)
                     .map_err(|error| AccessError::Transport(error.to_string()))?;
@@ -247,7 +255,7 @@ impl AccessClient {
                     .ok_or(AccessError::InvalidBody)?
                     .to_string();
                 completed.push(serde_json::json!({
-                    "partNumber": grant.get("partNumber").and_then(serde_json::Value::as_u64),
+                    "partNumber": grant.get("partNumber").and_then(json_u64),
                     "etag": etag,
                     "partBytes": length,
                 }));
@@ -356,8 +364,10 @@ impl AccessClient {
         let mut hasher = sha2::Sha256::new();
         hasher.update(bytes);
         let sha256 = hasher.finalize().to_vec();
-        let signed_at = crate::util::now_unix_ms();
-        let expires_at = expires_at_unix_ms.min(signed_at + 300_000);
+        // Access owns the retention check. Keeping the requested expiry lets its
+        // typed rejection surface instead of storing an object that expires
+        // before the metadata and cache row that name it.
+        let expires_at = expires_at_unix_ms;
         let signature_message = |signed_at: i64| {
             format!(
                 "whalerein/v1/relay|reserve|6|{host_id}|{device_id}|{session_id}|{channel_id}|PAYLOAD_PURPOSE_ATTACHMENT_PART|{part_id}|{}|{}|{expires_at}|{signed_at}",

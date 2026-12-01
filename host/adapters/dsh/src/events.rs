@@ -517,12 +517,15 @@ fn attachment_block(block: &Value) -> Option<whalerein_hub::HistoryBlock> {
         .get("attachmentId")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let media_type = safe_media_type(
+    let mut media_type = safe_media_type(
         attachment
             .get("mediaType")
             .and_then(Value::as_str)
             .unwrap_or_default(),
     );
+    if media_type.is_empty() && kind == Some("file") {
+        media_type = "application/octet-stream".into();
+    }
     let raw_name = attachment
         .get("name")
         .and_then(Value::as_str)
@@ -1105,6 +1108,23 @@ mod tests {
                             && native.height.is_none()
                             && native.bytes == Some(5)
                             && native.name.as_deref() == Some("note.txt")
+                    })
+        ));
+    }
+
+    #[test]
+    fn generic_files_default_to_octet_stream() {
+        let blocks = content_blocks(&serde_json::json!([
+            {"type": "file", "attachment": {
+                "attachmentId": "sha256:file", "name": "blob.bin", "bytes": 9
+            }}
+        ]));
+        assert!(matches!(
+            &blocks[0],
+            whalerein_hub::HistoryBlock::Attachment(attachment)
+                if attachment.media_type == "application/octet-stream"
+                    && attachment.native.as_ref().is_some_and(|native| {
+                        native.media_type == "application/octet-stream"
                     })
         ));
     }

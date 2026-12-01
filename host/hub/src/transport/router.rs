@@ -121,8 +121,12 @@ struct ChannelEntry {
     last_used_unix_ms: i64,
 }
 
-/// One Host transport endpoint.
-const ATTACHMENT_HANDLE_TTL_MS: i64 = 15 * 60 * 1000;
+/// One effective attachment object lifetime.
+///
+/// The native handle, the encrypted Access object, the metadata returned to the
+/// client and the durable cache row all derive their expiry from this single
+/// value. A cache hit therefore never outlives the Access object it names.
+const ATTACHMENT_OBJECT_TTL_MS: i64 = 15 * 60 * 1000;
 /// Attachment chunks are ordinary large relay messages. Keep one chunk well
 /// above the MQTT packet budget and below the envelope budget so Access stages
 /// the ciphertext as a relay object instead of inline MQTT traffic.
@@ -144,26 +148,96 @@ fn attachment_policy(plaintext_bytes: u64) -> whalerein_proto::AttachmentPolicy 
     }
 }
 
+fn attachment_open_response(metadata: whalerein_proto::AttachmentMetadata) -> ResponsePayload {
+    ResponsePayload {
+        payload: Some(response_payload::Payload::OpenAttachmentResult(
+            whalerein_proto::OpenAttachmentResult {
+                attachment: Some(metadata),
+            },
+        )),
+        ..Default::default()
+    }
+}
+
 fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = sha2::Sha256::new();
     hasher.update(bytes);
     hasher.finalize().into()
 }
 
-fn attachment_aad(reference: &str, plaintext_bytes: u64) -> Vec<u8> {
-    format!("whalerein/attachment/v3|{reference}|{plaintext_bytes}").into_bytes()
+fn attachment_aad(nonce: &[u8], plaintext_bytes: u64) -> Vec<u8> {
+    format!(
+        "whalerein/attachment/v4|{}|{plaintext_bytes}",
+        hex::encode(nonce)
+    )
+    .into_bytes()
 }
 
-/// Stable cache identity for one encrypted attachment object.
+/// Stable, bounded digest of one native attachment occurrence.
+///
+/// The sealed handle is deliberately excluded: a fresh history read mints a new
+/// handle for the same native occurrence and must still reuse the uploaded
+/// object. Every component is length-prefixed so concatenation stays
+/// unambiguous, and the result is always one SHA-256 hex string.
+fn attachment_identity_digest(
+    host_id: &str,
+    authority: &str,
+    instance: &str,
+    session_id: &str,
+    native: &crate::NativeAttachmentRef,
+    bytes: Option<u64>,
+) -> String {
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"whalerein/hub/attachment-object/v2");
+    for part in [
+        host_id,
+        authority,
+        instance,
+        session_id,
+        native.attachment_id.as_str(),
+        native.media_type.as_str(),
+    ] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    if let Some(bytes) = bytes {
+        hasher.update(bytes.to_be_bytes());
+    }
+    hex::encode(hasher.finalize())
+}
+
+/// Cache identity for one encrypted attachment object. Native bytes are
+/// authoritative; the opened size is only the fallback for history entries
+/// that predate byte metadata.
 fn attachment_cache_key(
     host_id: &str,
+    authority: &str,
+    instance: &str,
     session_id: &str,
-    attachment_ref: &str,
+    native: &crate::NativeAttachmentRef,
     size: u64,
 ) -> String {
-    hex::encode(sha256_bytes(
-        format!("{host_id}|{session_id}|{attachment_ref}|{size}").as_bytes(),
-    ))
+    attachment_identity_digest(
+        host_id,
+        authority,
+        instance,
+        session_id,
+        native,
+        Some(native.bytes.unwrap_or(size)),
+    )
+}
+
+/// Single-flight identity for one native attachment occurrence. Size is not
+/// part of the key so concurrent opens of the same attachment share one native
+/// read and one upload even when only some handles carry byte metadata.
+fn attachment_flight_key(
+    host_id: &str,
+    authority: &str,
+    instance: &str,
+    session_id: &str,
+    native: &crate::NativeAttachmentRef,
+) -> String {
+    attachment_identity_digest(host_id, authority, instance, session_id, native, None)
 }
 
 /// One in-flight materialization of an attachment object. Waiters observe the
@@ -1753,7 +1827,7 @@ impl HostRouter {
             &self.identity,
             scope,
             native,
-            crate::util::now_unix_ms() + ATTACHMENT_HANDLE_TTL_MS,
+            crate::util::now_unix_ms() + ATTACHMENT_OBJECT_TTL_MS,
         )
     }
 
@@ -2103,11 +2177,37 @@ impl HostRouter {
             )
         })?;
 
-        // One flight per attachment occurrence: concurrent opens for the same
-        // cache identity share one native open, spool and Access upload.
-        let flight_key = format!(
-            "{}|{}|{}",
-            self.host_id, session.session_id, open.attachment_ref
+        // A history entry that carries native byte metadata is enough to name
+        // the object. Look it up before opening a native handle so the common
+        // cache hit never touches the adapter at all.
+        if native_ref.bytes.is_some() {
+            let cache_key = attachment_cache_key(
+                &self.host_id,
+                &scope.authority,
+                &instance,
+                &session.session_id,
+                &native_ref,
+                native_ref.bytes.unwrap_or_default(),
+            );
+            if let Some(metadata) = self.cached_attachment_for(
+                &scope.authority,
+                &cache_key,
+                &session,
+                &open.attachment_ref,
+            ) {
+                return Ok(attachment_open_response(metadata));
+            }
+        }
+
+        // One flight per native attachment occurrence: concurrent opens for the
+        // same attachment share one native open, spool and Access upload even
+        // when each carries a freshly sealed handle.
+        let flight_key = attachment_flight_key(
+            &self.host_id,
+            &scope.authority,
+            &instance,
+            &session.session_id,
+            &native_ref,
         );
         let flight = {
             let mut flights = self
@@ -2125,6 +2225,7 @@ impl HostRouter {
                     device,
                     channel_id,
                     &scope.authority,
+                    &instance,
                     &session,
                     &open.attachment_ref,
                     &native_ref,
@@ -2145,15 +2246,7 @@ impl HostRouter {
                 flights.remove(&flight_key);
             }
         }
-        let metadata = result?;
-        Ok(ResponsePayload {
-            payload: Some(response_payload::Payload::OpenAttachmentResult(
-                whalerein_proto::OpenAttachmentResult {
-                    attachment: Some(metadata),
-                },
-            )),
-            ..Default::default()
-        })
+        Ok(attachment_open_response(result?))
     }
 
     /// Return one attachment object, using the durable cache when possible.
@@ -2163,10 +2256,30 @@ impl HostRouter {
         device: &DeviceId,
         channel_id: &str,
         authority: &str,
+        instance: &str,
         session: &whalerein_proto::SessionKey,
         attachment_ref: &str,
         native_ref: &crate::NativeAttachmentRef,
     ) -> Result<whalerein_proto::AttachmentMetadata, (ErrorCode, String)> {
+        // The pre-flight lookup normally covers byte-bearing handles. Repeat it
+        // inside the flight so a concurrent winner that populated the cache in
+        // between is reused instead of uploading a duplicate.
+        if native_ref.bytes.is_some() {
+            let cache_key = attachment_cache_key(
+                &self.host_id,
+                authority,
+                instance,
+                &session.session_id,
+                native_ref,
+                native_ref.bytes.unwrap_or_default(),
+            );
+            if let Some(metadata) =
+                self.cached_attachment_for(authority, &cache_key, session, attachment_ref)
+            {
+                return Ok(metadata);
+            }
+        }
+
         let opened = self
             .hub
             .attachment_open(device, &session.session_id, native_ref)
@@ -2174,12 +2287,19 @@ impl HostRouter {
             .map_err(hub_error)?;
         let cache_key = attachment_cache_key(
             &self.host_id,
+            authority,
+            instance,
             &session.session_id,
-            attachment_ref,
+            native_ref,
             opened.size,
         );
-        if let Some(mut metadata) = self.cached_attachment(authority, &cache_key) {
-            metadata.session = Some(session.clone());
+        // A handle without native byte metadata only reveals the cache identity
+        // after the open. Close it immediately on a hit so no native handle
+        // outlives the request.
+        if let Some(metadata) =
+            self.cached_attachment_for(authority, &cache_key, session, attachment_ref)
+        {
+            self.close_opened_attachment(device, &opened.handle).await?;
             return Ok(metadata);
         }
         let access = self
@@ -2195,7 +2315,7 @@ impl HostRouter {
         let mut nonce = [0u8; 7];
         crate::util::fill_random(&mut key);
         crate::util::fill_random(&mut nonce);
-        let aad = attachment_aad(attachment_ref, opened.size);
+        let aad = attachment_aad(&nonce, opened.size);
         let mut spooler = crate::transport::attachment_spool::Spooler::create(&key, &nonce, &aad)
             .map_err(|_| (ErrorCode::Internal, "attachment spool failed".into()))?;
         let mut offset = 0u64;
@@ -2230,7 +2350,10 @@ impl HostRouter {
             .hub
             .attachment_close(device, &opened.handle, false)
             .await;
-        let expires_at = crate::util::now_unix_ms() + ATTACHMENT_HANDLE_TTL_MS;
+        // Access, the returned metadata and the durable cache row share one
+        // effective expiry. Access rejects an expiry beyond its configured
+        // retention instead of silently shortening it.
+        let expires_at = crate::util::now_unix_ms() + ATTACHMENT_OBJECT_TTL_MS;
         let part_id = hex::encode(sha256_bytes(attachment_ref.as_bytes()));
         let object = access
             .upload_attachment_file(
@@ -2276,14 +2399,46 @@ impl HostRouter {
         Ok(metadata)
     }
 
+    /// Close one native handle opened for a failed or unnecessary transfer.
+    async fn close_opened_attachment(
+        &self,
+        device: &DeviceId,
+        handle: &str,
+    ) -> Result<(), (ErrorCode, String)> {
+        self.hub
+            .attachment_close(device, handle, false)
+            .await
+            .map_err(|_| (ErrorCode::Internal, "attachment close failed".into()))
+    }
+
+    /// Load one durable cache entry and restamp it for the current open.
+    fn cached_attachment_for(
+        &self,
+        authority: &str,
+        cache_key: &str,
+        session: &whalerein_proto::SessionKey,
+        attachment_ref: &str,
+    ) -> Option<whalerein_proto::AttachmentMetadata> {
+        self.cached_attachment(authority, cache_key)
+            .map(|mut metadata| {
+                // Core rejects metadata whose session or reference differs from
+                // the request, and a fresh history read always carries a fresh
+                // sealed reference.
+                metadata.session = Some(session.clone());
+                metadata.attachment_ref = attachment_ref.to_string();
+                metadata
+            })
+    }
+
     fn cached_attachment(
         &self,
         authority: &str,
         cache_key: &str,
     ) -> Option<whalerein_proto::AttachmentMetadata> {
         let store = self.hub.store();
+        let now = crate::util::now_unix_ms();
         let row = store
-            .attachment_object(authority, cache_key, crate::util::now_unix_ms())
+            .attachment_object(authority, cache_key, now)
             .ok()
             .flatten()?;
         let key = match crate::transport::attachment_object::open_key(
@@ -2297,13 +2452,27 @@ impl HostRouter {
                 return None;
             }
         };
-        match crate::transport::attachment_object::decode_metadata(&row.metadata, key) {
-            Ok(metadata) => Some(metadata),
-            Err(_) => {
-                let _ = store.delete_attachment_object(authority, cache_key);
-                None
-            }
+        let metadata =
+            match crate::transport::attachment_object::decode_metadata(&row.metadata, key) {
+                Ok(metadata) => metadata,
+                Err(_) => {
+                    let _ = store.delete_attachment_object(authority, cache_key);
+                    return None;
+                }
+            };
+        // The row lifetime and the referenced Access object lifetime are
+        // normally identical. Re-check the reference itself so a row written by
+        // an older version can never hand out an already expired object.
+        let payload_expired = metadata
+            .object
+            .as_ref()
+            .and_then(|object| object.object.as_ref())
+            .is_none_or(|reference| reference.expires_at_unix_ms <= now);
+        if metadata.expires_at_unix_ms <= now || payload_expired {
+            let _ = store.delete_attachment_object(authority, cache_key);
+            return None;
         }
+        Some(metadata)
     }
 
     fn persist_attachment_object(
@@ -2931,7 +3100,7 @@ async fn run_watch(
                                                 device: device_id.clone(),
                                             },
                                             native,
-                                            crate::util::now_unix_ms() + ATTACHMENT_HANDLE_TTL_MS,
+                                            crate::util::now_unix_ms() + ATTACHMENT_OBJECT_TTL_MS,
                                         )
                                     },
                                 ),

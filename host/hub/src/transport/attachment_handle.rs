@@ -88,12 +88,7 @@ pub fn seal(
     URL_SAFE_NO_PAD.encode(bytes)
 }
 
-pub fn open(
-    identity: &HostIdentity,
-    handle: &str,
-    scope: &AttachmentScope,
-    now_unix_ms: i64,
-) -> Result<NativeAttachmentRef, AttachmentHandleError> {
+fn decode_claims(identity: &HostIdentity, handle: &str) -> Result<Claims, AttachmentHandleError> {
     let bytes = URL_SAFE_NO_PAD
         .decode(handle)
         .map_err(|_| AttachmentHandleError::Malformed)?;
@@ -111,8 +106,16 @@ pub fn open(
             },
         )
         .map_err(|_| AttachmentHandleError::Authentication)?;
-    let claims: Claims =
-        serde_json::from_slice(&plaintext).map_err(|_| AttachmentHandleError::Malformed)?;
+    serde_json::from_slice(&plaintext).map_err(|_| AttachmentHandleError::Malformed)
+}
+
+pub fn open(
+    identity: &HostIdentity,
+    handle: &str,
+    scope: &AttachmentScope,
+    now_unix_ms: i64,
+) -> Result<NativeAttachmentRef, AttachmentHandleError> {
+    let claims = decode_claims(identity, handle)?;
     if claims.expires_at_unix_ms <= now_unix_ms {
         return Err(AttachmentHandleError::Expired);
     }
@@ -125,6 +128,14 @@ pub fn open(
         return Err(AttachmentHandleError::ScopeMismatch);
     }
     Ok(claims.native)
+}
+
+/// Decode one handle's expiry for the TTL consistency tests.
+#[cfg(test)]
+pub(crate) fn expiry_for_test(identity: &HostIdentity, handle: &str) -> Option<i64> {
+    decode_claims(identity, handle)
+        .ok()
+        .map(|claims| claims.expires_at_unix_ms)
 }
 
 #[cfg(test)]

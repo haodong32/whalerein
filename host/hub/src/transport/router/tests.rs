@@ -18,6 +18,7 @@ use whalerein_proto::{
 };
 
 use super::{HostRouter, APPLICATION_PROTOCOL, RELAY_VERSION, ROUTING_VERSION};
+use crate::synthetic::SyntheticAdapter;
 use crate::transport::crypto::{
     channel_prologue, decode_nonce, encode_nonce, request_aad, ChannelKeys, HostIdentity,
     RequestAad,
@@ -4191,8 +4192,8 @@ async fn attachment_open_stages_one_encrypted_object() {
 #[test]
 fn attachment_aad_is_domain_separated() {
     assert_eq!(
-        super::attachment_aad("handle", 7),
-        b"whalerein/attachment/v3|handle|7".to_vec()
+        super::attachment_aad(&[1, 2], 7),
+        b"whalerein/attachment/v4|0102|7".to_vec()
     );
     assert_eq!(super::sha256_bytes(b"x").len(), 32);
 }
@@ -4224,6 +4225,7 @@ struct AttachmentFixture {
     device_id: DeviceId,
     session_id: String,
     handle: String,
+    adapter: Arc<SyntheticAdapter>,
 }
 
 impl AttachmentFixture {
@@ -4241,6 +4243,30 @@ impl AttachmentFixture {
             &self.handle,
         )
         .await
+    }
+
+    /// Mint a fresh sealed handle for the same native attachment, as a fresh
+    /// history read does.
+    fn reseal(&self, bytes: Option<u64>) -> String {
+        let scope = self
+            .router
+            .attachment_scope(
+                self.device_id.as_str(),
+                Some(&crate::PublicSessionId::from_hex(&self.session_id).unwrap()),
+                None,
+            )
+            .unwrap();
+        self.router.seal_attachment(
+            &scope,
+            &crate::NativeAttachmentRef {
+                attachment_id: "att-1".into(),
+                media_type: "text/plain".into(),
+                width: None,
+                height: None,
+                bytes,
+                name: None,
+            },
+        )
     }
 }
 
@@ -4313,6 +4339,7 @@ async fn attachment_fixture() -> AttachmentFixture {
         device_id,
         session_id,
         handle,
+        adapter,
     }
 }
 
@@ -4386,6 +4413,89 @@ async fn serve_fixed_attachment_access(
         crate::transport::access::AccessClient::new(format!("http://{address}")),
         server,
     )
+}
+
+/// Serve exactly `count` Access requests and return every raw request so a
+/// test can inspect the signed expiry.
+async fn serve_recorded_attachment_access(
+    count: usize,
+) -> (
+    crate::transport::access::AccessClient,
+    tokio::task::JoinHandle<Vec<String>>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for index in 0..count {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 65536];
+            let read = stream.read(&mut buffer).await.unwrap();
+            requests.push(String::from_utf8_lossy(&buffer[..read]).to_string());
+            stream
+                .write_all(attachment_access_response(index).as_bytes())
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+        }
+        requests
+    });
+    (
+        crate::transport::access::AccessClient::new(format!("http://{address}")),
+        server,
+    )
+}
+
+fn request_body(request: &str) -> &str {
+    request
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body)
+        .unwrap_or_default()
+}
+
+/// Build one cacheable metadata value without uploading anything. The payload
+/// expiry is deliberately independent of the row expiry so a test can prove
+/// which one the cache checks.
+fn cached_attachment_metadata(
+    session: &whalerein_proto::SessionKey,
+    expires_at_unix_ms: i64,
+    payload_expires_at_unix_ms: i64,
+) -> whalerein_proto::AttachmentMetadata {
+    whalerein_proto::AttachmentMetadata {
+        session: Some(session.clone()),
+        attachment_ref: "stale-reference".into(),
+        media_type: "text/plain".into(),
+        name: "note.txt".into(),
+        size: 5,
+        policy: Some(super::attachment_policy(5)),
+        transfer_id: "0123456789abcdef0123456789abcdef".into(),
+        expires_at_unix_ms,
+        object: Some(whalerein_proto::AttachmentObject {
+            object: Some(whalerein_proto::PayloadReference {
+                object_id: "0123456789abcdef0123456789abcdef".into(),
+                owner_node_id: "access".into(),
+                ciphertext_bytes: 32,
+                sha256: vec![3; 32],
+                expires_at_unix_ms: payload_expires_at_unix_ms,
+                purpose: whalerein_proto::PayloadPurpose::AttachmentPart as i32,
+            }),
+            key: Vec::new(),
+            nonce: vec![7; 7],
+            plaintext_sha256: vec![8; 32],
+            plaintext_bytes: 5,
+        }),
+    }
+}
+
+fn fixture_native(bytes: Option<u64>) -> crate::NativeAttachmentRef {
+    crate::NativeAttachmentRef {
+        attachment_id: "att-1".into(),
+        media_type: "text/plain".into(),
+        width: None,
+        height: None,
+        bytes,
+        name: None,
+    }
 }
 
 /// Serve Access requests until aborted, delaying each reply so concurrent opens
@@ -4713,4 +4823,391 @@ async fn a_rejected_attachment_upload_is_unavailable() {
     assert_eq!(code, whalerein_proto::ErrorCode::Unavailable);
     assert!(detail.contains("upload failed"), "{detail}");
     server.await.unwrap();
+}
+
+fn cached_key(
+    fixture: &AttachmentFixture,
+    native: &crate::NativeAttachmentRef,
+    size: u64,
+) -> (String, String) {
+    let authority = fixture
+        .hub
+        .authority()
+        .expect("authority")
+        .authority
+        .as_str()
+        .to_string();
+    let instance = fixture
+        .hub
+        .session_instance(fixture.device_id.as_str(), &fixture.session_id)
+        .unwrap();
+    let key = super::attachment_cache_key(
+        &fixture.router.host_id,
+        &authority,
+        &instance,
+        &fixture.session_id,
+        native,
+        size,
+    );
+    (authority, key)
+}
+
+fn open_attachments_in(fixture: &AttachmentFixture) -> i64 {
+    let connection = rusqlite::Connection::open(fixture.database()).unwrap();
+    connection
+        .query_row(
+            "SELECT COUNT(*) FROM attachments WHERE open = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn attachment_object_cache_and_handle_expire_on_the_same_ttl() {
+    let fixture = attachment_fixture().await;
+    let (access, server) = serve_recorded_attachment_access(3).await;
+    fixture.router.set_access(access);
+
+    // Exercise both the pre-flight lookup and the in-flight lookup for a
+    // byte-bearing handle: this first open misses both and uploads.
+    let handle = fixture.reseal(Some(5));
+    let before = crate::util::now_unix_ms();
+    let metadata = open_attachment_metadata(
+        &fixture.router,
+        &fixture.device_id,
+        &fixture.session_id,
+        &handle,
+    )
+    .await
+    .unwrap();
+    let after = crate::util::now_unix_ms();
+    let ttl = super::ATTACHMENT_OBJECT_TTL_MS;
+    let payload = metadata.object.as_ref().unwrap().object.as_ref().unwrap();
+    assert_eq!(metadata.expires_at_unix_ms, payload.expires_at_unix_ms);
+    assert!(metadata.expires_at_unix_ms >= before + ttl);
+    assert!(metadata.expires_at_unix_ms <= after + ttl);
+    assert!(
+        metadata.expires_at_unix_ms > before + 300_000,
+        "the hidden five-minute cap must be gone"
+    );
+
+    let requests = server.await.unwrap();
+    assert_eq!(requests.len(), 3);
+    let reserve: serde_json::Value = serde_json::from_str(request_body(&requests[0])).unwrap();
+    assert_eq!(
+        reserve["expiresAtUnixMs"].as_i64(),
+        Some(metadata.expires_at_unix_ms)
+    );
+
+    let connection = rusqlite::Connection::open(fixture.database()).unwrap();
+    let row_expiry: i64 = connection
+        .query_row("SELECT expires_at FROM attachment_objects", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(row_expiry, metadata.expires_at_unix_ms);
+
+    let handle_before = crate::util::now_unix_ms();
+    let handle = fixture.reseal(None);
+    let handle_after = crate::util::now_unix_ms();
+    let handle_expiry =
+        crate::transport::attachment_handle::expiry_for_test(&fixture.identity, &handle).unwrap();
+    assert!(handle_expiry >= handle_before + ttl);
+    assert!(handle_expiry <= handle_after + ttl);
+}
+
+#[tokio::test]
+async fn a_fresh_sealed_reference_reuses_the_cached_object_and_closes_the_native_handle() {
+    let fixture = attachment_fixture().await;
+    let (access, server) = serve_fixed_attachment_access(3).await;
+    fixture.router.set_access(access);
+
+    let first = fixture.open().await.unwrap();
+    let first_key = first.object.as_ref().unwrap().key.clone();
+    assert_eq!(fixture.adapter.attachment_open_count("reg-a"), 1);
+    assert_eq!(fixture.adapter.attachment_close_count("reg-a"), 1);
+
+    // A fresh history read mints a different sealed handle for the same native
+    // attachment. It must hit the durable object and close the handle it had to
+    // open because the handle carried no byte count.
+    let fresh = fixture.reseal(None);
+    assert_ne!(fresh, fixture.handle);
+    let second = open_attachment_metadata(
+        &fixture.router,
+        &fixture.device_id,
+        &fixture.session_id,
+        &fresh,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        second.attachment_ref, fresh,
+        "the fresh reference is restamped"
+    );
+    assert_eq!(second.object.as_ref().unwrap().key, first_key);
+    assert_eq!(fixture.adapter.attachment_open_count("reg-a"), 2);
+    assert_eq!(fixture.adapter.attachment_close_count("reg-a"), 2);
+    assert_eq!(open_attachments_in(&fixture), 0, "no handle stays open");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("access server finished")
+            .unwrap(),
+        3,
+        "one upload only"
+    );
+}
+
+#[tokio::test]
+async fn a_cache_hit_with_byte_metadata_never_opens_a_native_handle() {
+    let fixture = attachment_fixture().await;
+    let (access, server) = serve_fixed_attachment_access(3).await;
+    fixture.router.set_access(access);
+
+    let first = fixture.open().await.unwrap();
+    let first_key = first.object.as_ref().unwrap().key.clone();
+    assert_eq!(fixture.adapter.attachment_open_count("reg-a"), 1);
+    assert_eq!(fixture.adapter.attachment_close_count("reg-a"), 1);
+
+    let fresh = fixture.reseal(Some(5));
+    assert_ne!(fresh, fixture.handle);
+    let second = open_attachment_metadata(
+        &fixture.router,
+        &fixture.device_id,
+        &fixture.session_id,
+        &fresh,
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.attachment_ref, fresh);
+    assert_eq!(second.object.as_ref().unwrap().key, first_key);
+    assert_eq!(
+        fixture.adapter.attachment_open_count("reg-a"),
+        1,
+        "byte metadata names the object before any native open"
+    );
+    assert_eq!(fixture.adapter.attachment_close_count("reg-a"), 1);
+    assert_eq!(open_attachments_in(&fixture), 0, "no handle stays open");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("access server finished")
+            .unwrap(),
+        3,
+        "one upload only"
+    );
+}
+
+#[tokio::test]
+async fn an_unexpired_cached_object_survives_past_the_old_five_minute_cap() {
+    let fixture = attachment_fixture().await;
+    let authority = fixture
+        .hub
+        .authority()
+        .expect("authority")
+        .authority
+        .as_str()
+        .to_string();
+    let instance = fixture
+        .hub
+        .session_instance(fixture.device_id.as_str(), &fixture.session_id)
+        .unwrap();
+    let session = whalerein_proto::SessionKey {
+        host_id: "host-1".into(),
+        session_id: fixture.session_id.clone(),
+    };
+    let native = fixture_native(Some(5));
+    let cache_key = super::attachment_cache_key(
+        &fixture.router.host_id,
+        &authority,
+        &instance,
+        &fixture.session_id,
+        &native,
+        5,
+    );
+    let now = crate::util::now_unix_ms();
+    let expires_at = now + 10 * 60 * 1000;
+    let key = [9u8; 32];
+    fixture.router.persist_attachment_object(
+        &authority,
+        &cache_key,
+        &cached_attachment_metadata(&session, expires_at, expires_at),
+        &key,
+        expires_at,
+    );
+
+    // No Access client is configured: only a cache hit can succeed.
+    let fresh = fixture.reseal(Some(5));
+    let metadata = open_attachment_metadata(
+        &fixture.router,
+        &fixture.device_id,
+        &fixture.session_id,
+        &fresh,
+    )
+    .await
+    .unwrap();
+    assert_eq!(metadata.attachment_ref, fresh);
+    assert_eq!(metadata.expires_at_unix_ms, expires_at);
+    assert_eq!(fixture.adapter.attachment_open_count("reg-a"), 0);
+    assert_eq!(fixture.adapter.attachment_close_count("reg-a"), 0);
+}
+
+#[tokio::test]
+async fn an_expired_payload_reference_is_evicted_and_reuploaded() {
+    let fixture = attachment_fixture().await;
+    let (access, server) = serve_fixed_attachment_access(6).await;
+    fixture.router.set_access(access);
+
+    let first = fixture.open().await.unwrap();
+    let first_key = first.object.as_ref().unwrap().key.clone();
+    let (authority, cache_key) = cached_key(&fixture, &fixture_native(None), 5);
+    let session = whalerein_proto::SessionKey {
+        host_id: "host-1".into(),
+        session_id: fixture.session_id.clone(),
+    };
+    let now = crate::util::now_unix_ms();
+    // The row claims a long lifetime but the Access reference has expired.
+    let metadata = cached_attachment_metadata(&session, now + 10 * 60 * 1000, now - 1);
+    fixture.router.persist_attachment_object(
+        &authority,
+        &cache_key,
+        &metadata,
+        &[4u8; 32],
+        now + 10 * 60 * 1000,
+    );
+
+    let second = fixture.open().await.unwrap();
+    assert_ne!(
+        second.object.as_ref().unwrap().key,
+        first_key,
+        "an expired payload reference must be re-uploaded"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("access server finished")
+            .unwrap(),
+        6
+    );
+    let connection = rusqlite::Connection::open(fixture.database()).unwrap();
+    let rows: i64 = connection
+        .query_row("SELECT COUNT(*) FROM attachment_objects", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 1, "the expired reference row is replaced");
+}
+
+#[tokio::test]
+async fn concurrent_opens_with_fresh_references_share_one_upload() {
+    let fixture = attachment_fixture().await;
+    let (access, counter, server) =
+        serve_counting_attachment_access(Duration::from_millis(80)).await;
+    fixture.router.set_access(access);
+    let handles = [
+        fixture.reseal(None),
+        fixture.reseal(None),
+        fixture.reseal(None),
+        fixture.reseal(None),
+    ];
+    let (first, second, third, fourth) = tokio::join!(
+        open_attachment_metadata(
+            &fixture.router,
+            &fixture.device_id,
+            &fixture.session_id,
+            &handles[0],
+        ),
+        open_attachment_metadata(
+            &fixture.router,
+            &fixture.device_id,
+            &fixture.session_id,
+            &handles[1],
+        ),
+        open_attachment_metadata(
+            &fixture.router,
+            &fixture.device_id,
+            &fixture.session_id,
+            &handles[2],
+        ),
+        open_attachment_metadata(
+            &fixture.router,
+            &fixture.device_id,
+            &fixture.session_id,
+            &handles[3],
+        ),
+    );
+    let keys: Vec<Vec<u8>> = [first, second, third, fourth]
+        .into_iter()
+        .map(|result| result.unwrap().object.unwrap().key)
+        .collect();
+    for key in &keys[1..] {
+        assert_eq!(key, &keys[0], "waiters reuse the leader's object");
+    }
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        3,
+        "one upload issues exactly reserve, put and ready"
+    );
+    assert_eq!(
+        fixture.adapter.attachment_open_count("reg-a"),
+        1,
+        "one native open for every fresh handle"
+    );
+    assert_eq!(fixture.adapter.attachment_close_count("reg-a"), 1);
+    server.abort();
+}
+
+#[test]
+fn attachment_cache_key_is_stable_bounded_and_scope_sensitive() {
+    let native = fixture_native(Some(5));
+    let key = super::attachment_cache_key("host", "authority", "instance", "session", &native, 99);
+    assert_eq!(key.len(), 64, "the cache key stays one bounded digest");
+    assert_eq!(
+        key,
+        super::attachment_cache_key("host", "authority", "instance", "session", &native, 99)
+    );
+    assert_eq!(
+        key,
+        super::attachment_cache_key("host", "authority", "instance", "session", &native, 1234),
+        "native bytes win over the opened-size fallback"
+    );
+
+    let mut other = native.clone();
+    other.attachment_id = "att-2".into();
+    assert_ne!(
+        key,
+        super::attachment_cache_key("host", "authority", "instance", "session", &other, 99)
+    );
+    let mut other = native.clone();
+    other.media_type = "image/png".into();
+    assert_ne!(
+        key,
+        super::attachment_cache_key("host", "authority", "instance", "session", &other, 99)
+    );
+    let mut other = native.clone();
+    other.bytes = Some(6);
+    assert_ne!(
+        key,
+        super::attachment_cache_key("host", "authority", "instance", "session", &other, 5)
+    );
+    assert_ne!(
+        key,
+        super::attachment_cache_key("host", "authority", "other", "session", &native, 99)
+    );
+    assert_ne!(
+        key,
+        super::attachment_cache_key("host", "authority", "instance", "other", &native, 99)
+    );
+    assert_ne!(
+        key,
+        super::attachment_cache_key("other", "authority", "instance", "session", &native, 99)
+    );
+
+    let no_bytes = fixture_native(None);
+    assert_eq!(
+        super::attachment_cache_key("host", "authority", "instance", "session", &no_bytes, 5),
+        super::attachment_cache_key("host", "authority", "instance", "session", &native, 5),
+        "an opened-size fallback matches the equivalent byte-bearing identity"
+    );
 }
