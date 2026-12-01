@@ -8,6 +8,7 @@ Construction summary (1024x1024 canvas, base module u = 34 px):
   - Main loop:       C0_out (R = 6.0u), C0_in (R = 3.5u)
   - Dorsal sweep:    C1_top (R = 6.5u), C1_bot (R = 7.0u), parallel -45 deg tangents
   - Ventral sweep:   C2_out (R = 9.5u), C2_in (R = 9.5u), equal-radius crescent
+  - Tip fillets:     F1, F2 (R = 0.25u = 8.5 px), tangent to both fluke tips
   - Overpass cutout: concentric to C2_in / C2_out with gap = 28 px (2.73%)
 """
 
@@ -72,6 +73,7 @@ def write_png(path: Path, width: int, height: int, rows: list[bytes], rgba: bool
 
 def build_geometry() -> dict:
     u = 34.0
+    rf = 0.25 * u  # 8.5 px tangent fillet radius at both fluke tips
     gap = 28.0
     rotate_deg = -10.0
 
@@ -118,6 +120,21 @@ def build_geometry() -> dict:
     cut_r_top = pick(circle_intersections(o1_top, r1_top, o2_out, rg_right), 500, 840, 280, 660)
     cut_r_bot = pick(circle_intersections(o1_bot, r1_bot, o2_out, rg_right), 500, 840, 280, 660)
 
+    # Exact compass-and-straightedge tangent fillet circles (R = 0.25u = 8.5 px) at both fluke tips
+    f1 = min(
+        circle_intersections(o1_top, r1_top + rf, o1_bot, r1_bot - rf),
+        key=lambda p: math.hypot(p[0] - p_tip1[0], p[1] - p_tip1[1]),
+    )
+    tf1_top = pt(o1_top[0], o1_top[1], r1_top, ang_deg(o1_top, f1))
+    tf1_bot = pt(o1_bot[0], o1_bot[1], r1_bot, ang_deg(o1_bot, f1))
+
+    f2 = min(
+        circle_intersections(o2_out, r2_out - rf, o2_in, r2_in + rf),
+        key=lambda p: math.hypot(p[0] - p_tip2[0], p[1] - p_tip2[1]),
+    )
+    tf2_out = pt(o2_out[0], o2_out[1], r2_out, ang_deg(o2_out, f2))
+    tf2_in = pt(o2_in[0], o2_in[1], r2_in, ang_deg(o2_in, f2))
+
     def sample_arc(
         c: tuple[float, float], r: float, p_a: tuple[float, float], p_b: tuple[float, float], sweep: int, n: int = 56
     ) -> list[tuple[float, float]]:
@@ -136,15 +153,17 @@ def build_geometry() -> dict:
         return 1 if span > 180.0 else 0
 
     arcs_stub = [
-        (p_tip1, cut_r_top, o1_top, r1_top, 1),
+        (tf1_top, cut_r_top, o1_top, r1_top, 1),
         (cut_r_top, cut_r_bot, o2_out, rg_right, 1),
-        (cut_r_bot, p_tip1, o1_bot, r1_bot, 0),
+        (cut_r_bot, tf1_bot, o1_bot, r1_bot, 0),
+        (tf1_bot, tf1_top, f1, rf, 0),
     ]
     arcs_main = [
         (cut_l_top, t1_out, o1_top, r1_top, 1),
         (t1_out, t2_out, o0_out, r0_out, 0),
-        (t2_out, p_tip2, o2_out, r2_out, 0),
-        (p_tip2, t2_in, o2_in, r2_in, 1),
+        (t2_out, tf2_out, o2_out, r2_out, 0),
+        (tf2_out, tf2_in, f2, rf, 0),
+        (tf2_in, t2_in, o2_in, r2_in, 1),
         (t2_in, t1_in, o0_in, r0_in, 1),
         (t1_in, cut_l_bot, o1_bot, r1_bot, 0),
         (cut_l_bot, cut_l_top, o2_in, rg_left, 0),
@@ -202,6 +221,8 @@ def build_geometry() -> dict:
             ("C2_in", xf(o2_in), r2_in),
             ("G_left", xf(o2_in), rg_left),
             ("G_right", xf(o2_out), rg_right),
+            ("F_tip1", xf(f1), rf),
+            ("F_tip2", xf(f2), rf),
         ],
         "tangents": [
             (xf(o0_out), xf(o1_top)),
@@ -211,7 +232,7 @@ def build_geometry() -> dict:
         ],
         "key_pts": [
             xf(p)
-            for p in (t1_out, t1_in, t2_out, t2_in, p_tip1, p_tip2, cut_l_top, cut_l_bot, cut_r_top, cut_r_bot)
+            for p in (t1_out, t1_in, t2_out, t2_in, tf1_top, tf1_bot, tf2_out, tf2_in, cut_l_top, cut_l_bot, cut_r_top, cut_r_bot)
         ],
     }
 

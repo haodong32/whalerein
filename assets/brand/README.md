@@ -54,6 +54,7 @@ Constructed on a `1024×1024` grid with base module `u = 34 px`:
 - **Main loop**: `C0_out` (`R = 6.0u = 204 px`) and `C0_in` (`R = 3.5u = 119 px`), center offset `(+0.35u, -0.10u)`.
 - **Dorsal sweep**: `C1_top` (`R = 6.5u = 221 px`) and `C1_bot` (`R = 7.0u = 238 px`), externally tangent to `C0_out` and `C0_in` along parallel `-45°` rays.
 - **Ventral sweep**: `C2_out` and `C2_in` (`R = 9.5u = 323 px` equal-radius crescent), internally tangent to `C0_out` (`96°`) and `C0_in` (`76°`).
+- **Tip fillets**: `F1` and `F2` (`R = 0.25u = 8.5 px`), tangent to both sides of each fluke tip for a softly rounded termination while remaining pure circular-arc geometry.
 - **Overpass cutout**: concentric circles at `C2_in` (`R - 28 px`) and `C2_out` (`R + 28 px`), giving a `28 px` (`2.73%`) negative-space separation that remains legible down to `29 pt`.
 - **Safe zone**: rotated `-10°` and optically centered; maximum radius from canvas center `(512, 512)` is `403.2 px` (inside Apple's `410 px` inner safe circle and `454 px` keyline circle).
 
