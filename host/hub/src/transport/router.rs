@@ -1245,6 +1245,7 @@ impl HostRouter {
                     request_payload::Payload::ReadPendingQueue(read),
                     false,
                     100,
+                    0,
                 )
                 .await
             }
@@ -1259,7 +1260,7 @@ impl HostRouter {
             request_payload::Payload::GetQuestion(get) => self.get_question(device, get),
             request_payload::Payload::GetApproval(get) => self.get_approval(device, get),
             other => {
-                let (snapshot, limit) = match &other {
+                let (snapshot, limit, max_bytes) = match &other {
                     request_payload::Payload::ReadHistory(read) => (
                         read.snapshot,
                         if read.max_messages == 0 {
@@ -1267,8 +1268,9 @@ impl HostRouter {
                         } else {
                             read.max_messages as usize
                         },
+                        read.max_bytes as usize,
                     ),
-                    _ => (false, 100),
+                    _ => (false, 100, 0),
                 };
                 match other {
                     request_payload::Payload::OpenAttachment(open) => {
@@ -1281,7 +1283,7 @@ impl HostRouter {
                         self.attachment_close(device, close).await
                     }
                     other => {
-                        self.operation(request, device, other, snapshot, limit)
+                        self.operation(request, device, other, snapshot, limit, max_bytes)
                             .await
                     }
                 }
@@ -1666,6 +1668,7 @@ impl HostRouter {
         receipt: &crate::OperationReceipt,
         snapshot: bool,
         history_limit: usize,
+        max_bytes: usize,
         exact: Option<&str>,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let value = receipt
@@ -1741,25 +1744,25 @@ impl HostRouter {
             .map(|cursor| cursor.0.clone())
             .unwrap_or_else(|| "history-end".to_string());
         let start = "history-start".to_string();
+        let mut response = whalerein_proto::HistoryPage {
+            session: Some(session),
+            batch: Some(whalerein_proto::HistoryBatch {
+                from_cursor: start,
+                to_cursor: from.clone(),
+                batch_id: receipt.operation_id.clone(),
+                changes,
+                projection_id: "whalerein/hub/v1".into(),
+            }),
+            cut_cursor: from.clone(),
+            complete: page.complete,
+            snapshot,
+            continuation: from,
+            projection_id: "whalerein/hub/v1".into(),
+            source: whalerein_proto::HistorySource::Online as i32,
+        };
+        fit_history_page(&mut response, max_bytes);
         Ok(ResponsePayload {
-            payload: Some(response_payload::Payload::HistoryPage(
-                whalerein_proto::HistoryPage {
-                    session: Some(session),
-                    batch: Some(whalerein_proto::HistoryBatch {
-                        from_cursor: start,
-                        to_cursor: from.clone(),
-                        batch_id: receipt.operation_id.clone(),
-                        changes,
-                        projection_id: "whalerein/hub/v1".into(),
-                    }),
-                    cut_cursor: from.clone(),
-                    complete: page.complete,
-                    snapshot,
-                    continuation: from,
-                    projection_id: "whalerein/hub/v1".into(),
-                    source: whalerein_proto::HistorySource::Online as i32,
-                },
-            )),
+            payload: Some(response_payload::Payload::HistoryPage(response)),
             ..Default::default()
         })
     }
@@ -2096,6 +2099,7 @@ impl HostRouter {
         payload: request_payload::Payload,
         snapshot: bool,
         history_limit: usize,
+        max_bytes: usize,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let (kind, target, payload) = map_operation(payload)?;
         let is_history = kind == OperationKind::ReadHistory;
@@ -2143,6 +2147,7 @@ impl HostRouter {
                         &receipt,
                         snapshot,
                         history_limit,
+                        max_bytes,
                         exact.as_deref(),
                     );
                 }
@@ -2462,6 +2467,45 @@ fn history_blocks(message: crate::HistoryMessage) -> Vec<whalerein_proto::Conten
             }),
         })
         .collect()
+}
+
+fn fit_history_page(page: &mut whalerein_proto::HistoryPage, max_bytes: usize) {
+    if max_bytes == 0 || page.encoded_len() <= max_bytes {
+        return;
+    }
+    let Some(batch) = page.batch.as_mut() else {
+        return;
+    };
+    // Keep the page valid while dropping the largest trailing content. The
+    // retained prefix is marked so clients know the page was bounded.
+    while batch.encoded_len() > max_bytes {
+        let Some(change) = batch.changes.last_mut() else {
+            break;
+        };
+        let Some(message) = change.message.as_mut() else {
+            batch.changes.pop();
+            continue;
+        };
+        if message.blocks.len() > 1 {
+            message.blocks.pop();
+        } else if !message.blocks.is_empty() {
+            message.blocks.clear();
+        } else {
+            batch.changes.pop();
+        }
+    }
+    if let Some(change) = batch.changes.last_mut() {
+        if let Some(message) = change.message.as_mut() {
+            message.blocks.push(whalerein_proto::ContentBlock {
+                block_id: "truncated".into(),
+                content: Some(whalerein_proto::content_block::Content::Text(
+                    whalerein_proto::TextContent {
+                        text: "Content truncated to the history page budget".into(),
+                    },
+                )),
+            });
+        }
+    }
 }
 
 fn event_batch(

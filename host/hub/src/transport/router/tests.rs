@@ -3729,10 +3729,10 @@ async fn exact_history_returns_one_matching_message_or_not_found() {
         })),
     };
     assert!(router
-        .history_response(&receipt, false, 10, Some("m1"))
+        .history_response(&receipt, false, 10, 0, Some("m1"))
         .is_ok());
     assert!(router
-        .history_response(&receipt, false, 10, Some("missing"))
+        .history_response(&receipt, false, 10, 0, Some("missing"))
         .is_err());
 }
 
@@ -4024,7 +4024,9 @@ async fn history_attachments_are_rewritten_to_opaque_tokens() {
             "complete": true
         })),
     };
-    let response = router.history_response(&receipt, true, 10, None).unwrap();
+    let response = router
+        .history_response(&receipt, true, 10, 0, None)
+        .unwrap();
     let response_payload::Payload::HistoryPage(page) = response.payload.unwrap() else {
         panic!("history");
     };
@@ -4041,4 +4043,43 @@ async fn history_attachments_are_rewritten_to_opaque_tokens() {
         .lock()
         .unwrap()
         .contains_key(&attachment.attachment_ref));
+}
+
+#[tokio::test]
+async fn history_response_honors_the_byte_budget() {
+    let (_hub, router, _device) = fixture().await;
+    let session = crate::PublicSessionId::from_hex("0123456789abcdef0123456789abcdef").unwrap();
+    let receipt = crate::OperationReceipt {
+        operation_id: "op".into(),
+        state: crate::ReceiptState::Confirmed,
+        instance: None,
+        session: Some(session),
+        detail: None,
+        result: Some(serde_json::json!({
+            "messages": [{
+                "message_id": "m1",
+                "role": "assistant",
+                "text": "x".repeat(4096),
+                "blocks": [{"type": "text", "text": "x".repeat(4096)}]
+            }],
+            "next_cursor": null,
+            "complete": true
+        })),
+    };
+    let response = router
+        .history_response(&receipt, true, 10, 128, None)
+        .unwrap();
+    let response_payload::Payload::HistoryPage(page) = response.payload.unwrap() else {
+        panic!("history");
+    };
+    let batch = page.batch.unwrap();
+    assert!(batch.encoded_len() <= 128);
+    let blocks = &batch.changes[0].message.as_ref().unwrap().blocks;
+    assert!(blocks.iter().any(|block| {
+        matches!(
+            block.content.as_ref(),
+            Some(whalerein_proto::content_block::Content::Text(text))
+                if text.text == "Content truncated to the history page budget"
+        )
+    }));
 }
