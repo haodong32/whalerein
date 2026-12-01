@@ -1410,6 +1410,7 @@ enum NoticeCategory {
   NOTICE_CATEGORY_COMMAND = 4;
   NOTICE_CATEGORY_CONTEXT = 5;
   NOTICE_CATEGORY_OMISSION = 6;
+  NOTICE_CATEGORY_UNSUPPORTED_CONTENT = 7;
 }
 // Known Source state. A state is present only when the Source established it.
 enum NoticeState {

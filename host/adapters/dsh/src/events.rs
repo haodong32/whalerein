@@ -593,7 +593,7 @@ pub(crate) fn content_blocks(content: &Value) -> Vec<whalerein_hub::HistoryBlock
                     .and_then(Value::as_str)
                     .unwrap_or("unknown");
                 out.push(HistoryBlock::Notice(whalerein_hub::NoticeContent {
-                    category: whalerein_hub::NoticeCategory::Omission,
+                    category: whalerein_hub::NoticeCategory::UnsupportedContent,
                     state: whalerein_hub::NoticeState::Completed,
                     summary: Some(format!("Unsupported content block: {kind}")),
                 }));
@@ -602,7 +602,7 @@ pub(crate) fn content_blocks(content: &Value) -> Vec<whalerein_hub::HistoryBlock
     }
     if truncated {
         out.push(HistoryBlock::Notice(whalerein_hub::NoticeContent {
-            category: whalerein_hub::NoticeCategory::Omission,
+            category: whalerein_hub::NoticeCategory::UnsupportedContent,
             state: whalerein_hub::NoticeState::Completed,
             summary: Some("Content truncated to the history page budget".into()),
         }));
@@ -1427,7 +1427,7 @@ mod projection_tests {
         assert!(message.blocks.iter().any(|block| matches!(
             block,
             whalerein_hub::HistoryBlock::Notice(notice)
-                if notice.category == whalerein_hub::NoticeCategory::Omission
+                if notice.category == whalerein_hub::NoticeCategory::UnsupportedContent
                     && notice.summary.as_deref() == Some("Unsupported content block: future_block")
         )));
         assert!(message.blocks.iter().any(|block| matches!(
