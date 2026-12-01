@@ -7,9 +7,12 @@
 //! durable Host identity, and the cache key is bound as AEAD associated data.
 //!
 //! The stored metadata is the protobuf `AttachmentMetadata` with the session
-//! cleared and the plaintext object key removed. Everything a cache hit needs
-//! (payload reference, nonce, frame sizes, plaintext digest and byte counts)
-//! travels in that blob; only the 32-byte key is sealed separately.
+//! cleared and the plaintext object key removed, then AEAD-sealed with the same
+//! identity-derived key and bound to the exact cache key and Access object id.
+//! A database writer can therefore neither read nor alter the media type, name,
+//! size, expiry or object id. The 32-byte object key has its own sealed
+//! envelope. Everything a cache hit needs (payload reference, nonce, frame
+//! sizes, plaintext digest and byte counts) travels in the metadata blob.
 
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
