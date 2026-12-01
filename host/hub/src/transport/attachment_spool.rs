@@ -64,7 +64,22 @@ pub struct Spooler {
 
 impl Spooler {
     pub fn create(key: &[u8; 32], nonce: &[u8; 7], aad: &[u8]) -> std::io::Result<Self> {
-        let path = std::env::temp_dir().join(format!(
+        Self::create_in(&std::env::temp_dir(), key, nonce, aad)
+    }
+
+    /// Create one spool in an explicit directory owned by this Host.
+    ///
+    /// A per-Host directory (under the state directory) makes crash recovery
+    /// deterministic: startup can remove every leftover because the state lock
+    /// proves no other live writer uses it. A shared `/tmp` cannot make that
+    /// guarantee.
+    pub fn create_in(
+        directory: &std::path::Path,
+        key: &[u8; 32],
+        nonce: &[u8; 7],
+        aad: &[u8],
+    ) -> std::io::Result<Self> {
+        let path = directory.join(format!(
             "whalerein-attachment-{}",
             hex::encode(crate::util::random_bytes(16))
         ));
@@ -157,6 +172,28 @@ pub fn read_part(file: &File, offset: u64, length: usize) -> std::io::Result<Vec
     let mut buffer = vec![0u8; length];
     file.read_exact(&mut buffer)?;
     Ok(buffer)
+}
+
+/// Remove every spool file in the Host-owned spool directory.
+///
+/// Only the Host that holds the state lock uses this directory, so at startup
+/// every matching file is a crash leftover. Deleting all of them avoids keeping
+/// plaintext-derived ciphertext for the full attachment TTL after a crash.
+pub fn cleanup_spool_directory(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("whalerein-attachment-") {
+            continue;
+        }
+        if std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Remove spool files left behind by a previous crash.

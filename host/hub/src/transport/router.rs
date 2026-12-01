@@ -467,10 +467,8 @@ async fn attachment_maintenance_once(
     // live spool is always younger than one upload. An injected test clock
     // skips this scan so it cannot touch another test's live spool.
     if clean_spool {
-        crate::transport::attachment_spool::cleanup_stale_spool_files(
-            &std::env::temp_dir(),
-            cutoff,
-        );
+        let spool_dir = attachment_spool_directory(hub);
+        crate::transport::attachment_spool::cleanup_stale_spool_files(&spool_dir, cutoff);
     }
     if let Ok(handles) = hub.store().stale_open_attachments(authority, cutoff) {
         for handle in handles {
@@ -603,6 +601,18 @@ enum AttachmentCacheLookup {
     Miss,
 }
 
+/// Stable per-Host spool directory under the process temporary directory.
+///
+/// The name is derived from the state directory, so two Hosts sharing /tmp
+/// never reap each other's live uploads. `TMPDIR` still selects the filesystem.
+fn attachment_spool_directory(hub: &Hub) -> std::path::PathBuf {
+    let digest = sha2::Sha256::digest(hub.config().state_dir.as_os_str().as_encoded_bytes());
+    std::env::temp_dir().join(format!(
+        "whalerein-attachment-spool-{}",
+        hex::encode(&digest[..8])
+    ))
+}
+
 pub struct HostRouter {
     hub: Arc<Hub>,
     host_id: String,
@@ -616,6 +626,7 @@ pub struct HostRouter {
     outbox: Mutex<Option<mpsc::UnboundedSender<Outbound>>>,
     access: Arc<Mutex<Option<crate::transport::access::AccessClient>>>,
     attachment_flights: Mutex<HashMap<String, Arc<AttachmentFlight>>>,
+    spool_dir: std::path::PathBuf,
     attachment_ttl_ms: i64,
     attachment_min_remaining_ms: i64,
     attachment_max_bytes: AtomicU64,
@@ -641,6 +652,23 @@ impl HostRouter {
             .ok()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
+        // Spool files live in a per-state-directory subdirectory of the Host
+        // temporary directory. TMPDIR still controls the disk used for spooling
+        // (so an ENOSPC drill is meaningful), while the state-dir-derived name
+        // gives startup an exact set of crash leftovers to reap.
+        let spool_dir = attachment_spool_directory(&hub);
+        if let Err(error) = std::fs::create_dir_all(&spool_dir) {
+            eprintln!("attachment spool directory could not be created: {error}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&spool_dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let removed = crate::transport::attachment_spool::cleanup_spool_directory(&spool_dir);
+        if removed > 0 {
+            eprintln!("attachment spool recovered files={removed}");
+        }
         let router = Self {
             hub,
             host_id: host_id.into(),
@@ -654,6 +682,7 @@ impl HostRouter {
             outbox: Mutex::new(None),
             access: Arc::new(Mutex::new(None)),
             attachment_flights: Mutex::new(HashMap::new()),
+            spool_dir,
             attachment_ttl_ms,
             attachment_min_remaining_ms: attachment_min_remaining_ms(attachment_ttl_ms),
             attachment_max_bytes: AtomicU64::new(attachment_max_bytes()),
@@ -2856,7 +2885,12 @@ impl HostRouter {
             // wrong declaration can never produce a cacheable object.
             let aad = attachment_aad(&nonce, expected.unwrap_or(0));
             let mut spooler =
-                crate::transport::attachment_spool::Spooler::create(&key, &nonce, &aad)
+                crate::transport::attachment_spool::Spooler::create_in(
+                    &self.spool_dir,
+                    &key,
+                    &nonce,
+                    &aad,
+                )
                     .map_err(|_| (ErrorCode::Internal, "attachment spool failed".into()))?;
             #[cfg(test)]
             if self.spool_fail_next.swap(false, Ordering::SeqCst) {
