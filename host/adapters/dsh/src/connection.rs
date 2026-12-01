@@ -510,10 +510,7 @@ impl AgentConnection for DshConnection {
         limit: usize,
     ) -> Result<HistoryPage, AdapterError> {
         let limit = limit.clamp(1, 500) as u64;
-        let parsed = cursor
-            .as_ref()
-            .map(|cursor| parse_history_cursor(&cursor.0))
-            .transpose()?;
+        let parsed = parse_read_cursor(cursor.as_ref())?;
         let mut request = serde_json::Map::new();
         request.insert(
             "address".into(),
@@ -1610,6 +1607,15 @@ fn verify_receipt(
     Ok(decision_outcome(result))
 }
 
+fn parse_read_cursor(cursor: Option<&HistoryCursor>) -> Result<Option<(i64, i64)>, AdapterError> {
+    // The transport's watch baseline uses this sentinel for "from the
+    // beginning"; it is not a native DSH sequence cursor.
+    cursor
+        .filter(|cursor| cursor.0 != "history-start")
+        .map(|cursor| parse_history_cursor(&cursor.0))
+        .transpose()
+}
+
 fn parse_history_cursor(cursor: &str) -> Result<(i64, i64), AdapterError> {
     let mut parts = cursor.split(':');
     let version = parts.next();
@@ -2265,5 +2271,17 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn watch_history_start_is_not_a_native_cursor() {
+        assert_eq!(
+            parse_read_cursor(Some(&HistoryCursor("history-start".into()))).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_read_cursor(Some(&HistoryCursor("v1:9:4".into()))).unwrap(),
+            Some((9, 4))
+        );
     }
 }
