@@ -2,5 +2,9 @@
   "name": "whalerein",
   "private": true,
   "packageManager": "pnpm@12.21.0",
-  "license": "AGPL-3.0-only"
+  "license": "AGPL-3.0-only",
+  "scripts": {
+    "test": "pnpm -r test && pnpm --dir host/adapters/dsh/plugin test",
+    "lint": "pnpm -r lint && pnpm --dir host/adapters/dsh/plugin lint"
+  }
 }

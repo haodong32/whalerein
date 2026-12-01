@@ -18,7 +18,7 @@
   },
   "scripts": {
     "test": "node --test --experimental-test-coverage --test-coverage-include=\"src/**\" --test-coverage-lines=90 --test-coverage-branches=85 --test-coverage-functions=90 test/*.test.js",
-    "lint": "node --check index.js && node --check src/arbiter.js && node --check src/channel.js && node --check src/state.js && node --check src/constants.js"
+    "lint": "node ../../../../tools/repo/js/check-node-syntax.mjs index.js src test"
   },
   "dsh": {
     "bundle": {
