@@ -11,14 +11,15 @@
 // Ordinary conversation never crosses this plugin: the Rust adapter uses DSH's
 // Web API directly. No launch token, cookie or agent content is logged.
 
-import { createHash, randomBytes } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import { readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 
 import { createArbiter } from './src/arbiter.js'
+import { createAttachmentHandles } from './src/attachments.js'
 import { createChannelServer } from './src/channel.js'
-import { BRIDGE_PROTOCOL, BRIDGE_VERSION, detectFeatures } from './src/constants.js'
+import { BRIDGE_PROTOCOL, BRIDGE_VERSION, assertDshSupport, detectFeatures } from './src/constants.js'
 import {
   announcementPaths,
   detectProfile,
@@ -145,114 +146,16 @@ export function apply(ctx, config = {}) {
     registrationPath = registration.path
     paths = announcementPaths(home, profile, instanceId)
     const secret = randomBytes(32).toString('hex')
-    const dshVersion = detectDshVersion()
+    const dshVersion = typeof config.dsh_version === 'string' && config.dsh_version !== ''
+      ? config.dsh_version
+      : detectDshVersion()
+    assertDshSupport({ version: dshVersion, ctx })
     const features = Array.isArray(config.features) ? config.features : detectFeatures(ctx)
-    const attachmentHandles = new Map()
+    const attachment = createAttachmentHandles(() => (
+      typeof ctx.get === 'function' ? ctx.get('attachments') : null
+    ))
 
-  function attachmentService() {
-    if (typeof ctx.get !== 'function') return null
-    const service = ctx.get('attachments')
-    return service && typeof service.readImage === 'function' ? service : null
-  }
-
-  async function openAttachment(encoded) {
-    const service = attachmentService()
-    if (!service) throw new Error('attachments unavailable')
-    let ref
-    try {
-      ref = JSON.parse(encoded)
-    } catch {
-      throw new Error('invalid attachment reference')
-    }
-    const handle = randomBytes(16).toString('hex')
-    const isImage = typeof ref?.mediaType === 'string' && ref.mediaType.startsWith('image/')
-    if (isImage) {
-      const stored = await service.readImage(ref)
-      const data = stored?.data
-      if (!(data instanceof Uint8Array)) throw new Error('attachment read failed')
-      attachmentHandles.set(handle, { data, offset: 0, total: data.length, hash: createHash('sha256') })
-      return {
-        handle,
-        media_type: ref.mediaType,
-        name: typeof ref.name === 'string' ? ref.name : '',
-        size: data.length,
-      }
-    }
-    if (typeof service.readFileStream !== 'function') throw new Error('file attachments unavailable')
-    const iterator = service.readFileStream(ref)[Symbol.asyncIterator]()
-    const total = Number.isSafeInteger(ref?.bytes) && ref.bytes >= 0 ? ref.bytes : 0
-    attachmentHandles.set(handle, { iterator, pending: null, offset: 0, total, hash: createHash('sha256') })
-    return {
-      handle,
-      media_type: ref?.mediaType ?? 'application/octet-stream',
-      name: typeof ref?.name === 'string' ? ref.name : '',
-      size: total,
-    }
-  }
-
-  async function pullAttachment(handle, offset, length) {
-    const entry = attachmentHandles.get(handle)
-    if (!entry) throw new Error('attachment handle is not open')
-    const limit = Math.max(1, Math.min(8 * 1024 * 1024, Number(length) || 8 * 1024 * 1024))
-    let chunk
-    if (entry.data) {
-      if (offset !== entry.offset) throw new Error('attachment offset mismatch')
-      chunk = entry.data.subarray(offset, Math.min(entry.data.length, offset + limit))
-      entry.offset += chunk.length
-      entry.hash.update(chunk)
-      const final = entry.offset >= entry.data.length
-      return {
-        data: Buffer.from(chunk).toString('base64'),
-        offset,
-        final,
-        total_size: entry.total,
-        ...(final ? { sha256: entry.hash.digest('hex') } : {}),
-      }
-    }
-    if (offset !== entry.offset) throw new Error('attachment offset mismatch')
-    const parts = []
-    let count = 0
-    while (count < limit) {
-      if (entry.pending === undefined) break
-      if (entry.pending === null) {
-        const next = await entry.iterator.next()
-        entry.pending = next.done ? undefined : next.value
-        if (entry.pending === undefined) break
-      }
-      const value = entry.pending
-      entry.pending = null
-      const take = value.subarray(0, limit - count)
-      parts.push(take)
-      count += take.length
-      if (take.length < value.length) {
-        entry.pending = value.subarray(take.length)
-        break
-      }
-    }
-    chunk = Buffer.concat(parts.map(part => Buffer.from(part)))
-    entry.offset += chunk.length
-    entry.hash.update(chunk)
-    const final = entry.pending === undefined
-    return {
-      data: chunk.toString('base64'),
-      offset,
-      final,
-      total_size: entry.total,
-      ...(final ? { sha256: entry.hash.digest('hex') } : {}),
-    }
-  }
-
-  async function closeAttachment(handle, cancel) {
-    const entry = attachmentHandles.get(handle)
-    if (!entry) return { closed: false, cancelled: false }
-    attachmentHandles.delete(handle)
-    if (entry.iterator && typeof entry.iterator.return === 'function') {
-      await entry.iterator.return()
-    }
-    return { closed: true, cancelled: cancel === true }
-  }
-
-  channel = await createChannelServer({
+    channel = await createChannelServer({
       registrationId: state.registration_id,
       instanceId,
       profile,
@@ -269,9 +172,9 @@ export function apply(ctx, config = {}) {
       onRevoke: async () => {
         state = await revokeRegistration(registrationPath, state)
       },
-      openAttachment,
-      pullAttachment,
-      closeAttachment,
+      openAttachment: attachment.openAttachment,
+      pullAttachment: attachment.pullAttachment,
+      closeAttachment: attachment.closeAttachment,
     })
     await publishAnnouncement(
       paths,
