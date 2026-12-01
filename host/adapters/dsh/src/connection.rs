@@ -1656,7 +1656,7 @@ fn parse_read_cursor(cursor: Option<&HistoryCursor>) -> Result<Option<(i64, i64)
     // The transport's watch baseline uses this sentinel for "from the
     // beginning"; it is not a native DSH sequence cursor.
     cursor
-        .filter(|cursor| cursor.0 != "history-start")
+        .filter(|cursor| !matches!(cursor.0.as_str(), "history-start" | "history-end"))
         .map(|cursor| parse_history_cursor(&cursor.0))
         .transpose()
 }
@@ -2333,6 +2333,10 @@ mod tests {
     fn watch_history_start_is_not_a_native_cursor() {
         assert_eq!(
             parse_read_cursor(Some(&HistoryCursor("history-start".into()))).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_read_cursor(Some(&HistoryCursor("history-end".into()))).unwrap(),
             None
         );
         assert_eq!(
