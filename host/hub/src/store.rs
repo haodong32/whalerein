@@ -630,24 +630,78 @@ CREATE INDEX IF NOT EXISTS attachment_objects_device
     ON attachment_objects(authority, device_id);
 ";
 
+/// Append a SQLite suffix without replacing the database extension.
+fn sqlite_sidecar(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut value = path.as_os_str().to_os_string();
+    value.push(suffix);
+    std::path::PathBuf::from(value)
+}
+
+/// Create (or tighten) the one directory that owns all Host state.
+#[cfg(unix)]
+fn secure_state_directory(path: &Path) -> StoreResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .map_err(|error| StoreError::Corrupt(format!("state directory is not private: {error}")))
+}
+
+#[cfg(not(unix))]
+fn secure_state_directory(_path: &Path) -> StoreResult<()> {
+    Ok(())
+}
+
+/// Tighten one SQLite file (main, WAL or SHM) to owner-only access.
+///
+/// Missing files are expected: SQLite creates WAL/SHM lazily. A permission
+/// failure on an existing file is an opening error, never ignored.
+#[cfg(unix)]
+fn secure_state_file(path: &Path) -> StoreResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(StoreError::Corrupt(format!(
+            "state file permissions could not be secured: {error}"
+        ))),
+    }
+}
+
+#[cfg(not(unix))]
+fn secure_state_file(_path: &Path) -> StoreResult<()> {
+    Ok(())
+}
+
 impl Store {
     /// Open the store, apply pragmas and migrate the schema.
+    ///
+    /// The state directory and every SQLite artifact are private to the current
+    /// user. The database holds plaintext conversation history plus the sealed
+    /// attachment keys, so default umask permissions are never acceptable.
     pub fn open(path: &Path) -> StoreResult<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| {
                 StoreError::Corrupt(format!("state directory is not writable: {error}"))
             })?;
+            secure_state_directory(parent)?;
         }
         let conn = Connection::open(path)?;
+        secure_state_file(path)?;
         conn.busy_timeout(Duration::from_millis(5_000))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "synchronous", "FULL")?;
         let _mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+        // WAL and SHM are created by the pragma above; tighten them before any
+        // history is written.
+        secure_state_file(&sqlite_sidecar(path, "-wal"))?;
+        secure_state_file(&sqlite_sidecar(path, "-shm"))?;
         let store = Self {
             conn: Mutex::new(conn),
             path: path.to_path_buf(),
         };
         store.migrate()?;
+        secure_state_file(path)?;
+        secure_state_file(&sqlite_sidecar(path, "-wal"))?;
+        secure_state_file(&sqlite_sidecar(path, "-shm"))?;
         // Cached attachment objects only outlive a restart to their upload TTL.
         store.purge_expired_attachment_objects(now_unix_ms())?;
         Ok(store)
@@ -2681,6 +2735,33 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = Store::open(&dir.path().join("hub.sqlite")).expect("open store");
         (dir, store)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_directory_and_database_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("temp dir");
+        let directory = root.path().join("hub-state");
+        let path = directory.join("hub.sqlite");
+        let store = Store::open(&path).expect("open store");
+        assert_eq!(
+            std::fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop(store);
+        let wal = super::sqlite_sidecar(&path, "-wal");
+        if wal.exists() {
+            assert_eq!(
+                std::fs::metadata(&wal).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
     }
 
     fn authority() -> &'static str {

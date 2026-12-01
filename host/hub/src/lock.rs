@@ -32,6 +32,11 @@ impl StateLock {
     /// [`HubError::StateLocked`].
     pub fn acquire(state_dir: &Path) -> HubResult<Self> {
         std::fs::create_dir_all(state_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700))?;
+        }
         let path = state_dir.join("hub.lock");
         let file = OpenOptions::new()
             .create(true)
@@ -39,6 +44,11 @@ impl StateLock {
             .read(true)
             .write(true)
             .open(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
         match Fs4FileExt::try_lock(&file) {
             Ok(()) => Ok(Self {
                 file: Mutex::new(Some(file)),
@@ -99,6 +109,28 @@ mod tests {
             let _first = StateLock::acquire(dir.path()).expect("lock");
         }
         let _second = StateLock::acquire(dir.path()).expect("reacquire after drop");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_and_state_directory_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("temp dir");
+        let dir = root.path().join("state");
+        let lock = StateLock::acquire(&dir).expect("lock");
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(lock.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
     }
 
     #[test]
