@@ -1,9 +1,9 @@
 # WhaleRein Brand Assets
 
 Canonical icon and mark assets for **WhaleRein**. All vector files are built
-from pure circular arcs (6 primary circles + 2 concentric gap circles, zero
-Bézier curves, zero `<mask>` or `<filter>` elements) so they render cleanly in
-Xcode, Apple Icon Composer, Figma, browsers, and print.
+from pure circular arcs (6 primary circles + 2 tip fillet circles + 2 concentric
+gap circles, zero Bézier curves, zero `<mask>` or `<filter>` elements) so they
+render cleanly in Xcode, Apple Icon Composer, Figma, browsers, and print.
 
 ## Preview
 
@@ -56,7 +56,7 @@ Constructed on a `1024×1024` grid with base module `u = 34 px`:
 - **Ventral sweep**: `C2_out` and `C2_in` (`R = 9.5u = 323 px` equal-radius crescent), internally tangent to `C0_out` (`96°`) and `C0_in` (`76°`).
 - **Tip fillets**: `F1` and `F2` (`R = 0.25u = 8.5 px`), tangent to both sides of each fluke tip for a softly rounded termination while remaining pure circular-arc geometry.
 - **Overpass cutout**: concentric circles at `C2_in` (`R - 28 px`) and `C2_out` (`R + 28 px`), giving a `28 px` (`2.73%`) negative-space separation that remains legible down to `29 pt`.
-- **Safe zone**: rotated `-10°` and optically centered; maximum radius from canvas center `(512, 512)` is `403.2 px` (inside Apple's `410 px` inner safe circle and `454 px` keyline circle).
+- **Safe zone**: rotated `-10°` and optically centered; maximum radius from canvas center `(512, 512)` is `375.7 px` (well inside Apple's `410 px` inner safe circle and `454 px` keyline circle).
 
 ## Usage guidelines
 
