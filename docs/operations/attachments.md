@@ -25,10 +25,12 @@ Every relay request carries `WhaleRein-Relay-Epoch: 6`.
 
 The verify route is intentionally separate from `GET` so a Host cache hit does
 not mint a download plan for an object that vanished. On `404` the Host drops
-its durable cache row and re-materializes the attachment. A transient verify
-failure is fail-closed after bounded retries (D6); it must not keep returning a
-reference the provider no longer serves. The provider check is `HeadObject` on
-S3/COS and `stat` on the local payload backend.
+its durable cache row and re-materializes the attachment. The provider check is
+`HeadObject` on S3/COS and `stat` on the local payload backend. A transient
+verify failure must not become a download outage; the intended policy (D6) is
+fail-closed after bounded retries, but until that lands the Host keeps the
+cached reference on a verify error and records the failure. Do not treat a
+transient verify error as proof that the object exists.
 
 ## Access settings
 
@@ -87,26 +89,31 @@ attachment at a time; the Host has no separate spool-directory setting today.
 
 ## Tencent COS permissions
 
-Use a dedicated bucket/prefix and a least-privilege policy. A single-node
-deployment needs these object actions on `whalerein-relay/*` (the configured
+Use a dedicated bucket/prefix and a least-privilege policy. The Access service
+needs these object actions on `whalerein-relay/*` (the configured
 `storage.s3.prefix`):
 
 ```text
 HeadObject
 GetObject
-PutObject
+PutObject                 # single-part and multipart part upload
 DeleteObject
 AbortMultipartUpload
-ListMultipartUploads
 ```
 
-`ListMultipartUploads` is required for cleanup verification and for proving a
-killed upload left no incomplete multipart. `ListBucket` on the same prefix is
-needed by the acceptance harness' cleanup helper (and by any operator tooling
-that lists the prefix); Access itself uses the exact object keys and does not
-rely on `ListBucket`. Multipart uploads also need `CreateMultipartUpload`,
-`UploadPart` and `CompleteMultipartUpload`; COS maps these to the `PutObject`
-family for a presigned part URL. The provider acceptance probe in
+Multipart also uses `CreateMultipartUpload` and `CompleteMultipartUpload`;
+COS exposes the multipart family through `PutObject`/`InitiateMultipartUpload`
+plus `CompleteMultipartUpload`. The acceptance harness and operator tooling
+additionally need:
+
+```text
+ListBucket             # list objects under the test prefix
+ListMultipartUploads   # prove a killed upload left no incomplete multipart
+```
+
+Grant the two list actions only to the test/operator principal if you want the
+runtime principal narrower. `ListObjectsV2` alone cannot see an unfinished
+multipart upload. The provider acceptance probe in
 `access/internal/s3payload` should be run once per target bucket.
 
 The bucket must allow the deployment's clock skew. An Access node with a clock
@@ -173,8 +180,9 @@ kubectl -n monitoring create configmap whalerein-attachment-alerts \
 ```
 
 The alerts cover verify failures, upload/reservation failures, a cache-miss
-storm, and cleanup/reconciliation failures. The Host rules evaluate to no data
-until the Host metrics endpoint exists; that is a missing signal, not a pass.
+storm, and cleanup/reconciliation failures. If a deployed Host does not enable
+`WHALEREIN_HUB_METRICS_ADDR`, the `whalerein_hub_*` rules evaluate to no data;
+treat that as a missing signal, not a healthy zero.
 
 ## Troubleshooting
 
@@ -188,7 +196,7 @@ until the Host metrics endpoint exists; that is a missing signal, not a pass.
 | `403` on a signed part URL | Part URL expired (`presign_ttl`) or clock skew | Re-open the attachment; check NTP. A retry should get a fresh plan without a new reservation. |
 | Incomplete multipart uploads accumulate | Host killed mid-upload, or cleanup/reconciliation not running | List multipart uploads under the prefix; confirm `AbortMultipartUpload` permission and `cleanup_interval`/`upload_timeout`. |
 | Downloads fail with `attachment spool failed` / ENOSPC | Host `TMPDIR` is full | Free space or move `TMPDIR`; retry. Partial spool files are removed by RAII. |
-| `503` around verify | Access/provider transient failure (fail-closed) | Check provider reachability and Access logs; retry. A sustained outage should page on verify failures, not be worked around by disabling verification. |
+| `503` around verify | Access/provider transient failure | Check provider reachability and Access logs; retry. Until D6 fail-closed handling lands a verify error keeps the cached reference, so a sustained outage needs the verify-failure alert rather than disabling verification. |
 | Download plan expired immediately | `presign_ttl` shorter than the transfer budget | Raise `presign_ttl`; the Host refreshes the plan on the next `GET`, but an already issued URL cannot be extended. |
 | Device B gets `403` for a device A attachment | An older Host reused device A's object; the current Host keys the cache by device and B materializes its own object | Confirm the deployed Host has the device-scoped cache key. A **third** device receiving `403` is the intended boundary, not a fault. Never enable cross-device object reuse as a workaround. |
 

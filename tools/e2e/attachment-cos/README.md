@@ -235,6 +235,30 @@ $WORK_DIR/logs/host-*.log, access-*.log, dsh.log, mosquitto.log
 `host.log` and `dsh.log` can contain runtime tokens/pairing material; keep the
 work directory private and delete it after diagnosis.
 
+## Verified runs
+
+`--backend files` was executed against binaries built from the current revision
+on 2026-12-02 (Asia/Shanghai). The run used an isolated source archive so the
+concurrent working-tree edits of other agents could not race the build.
+
+```text
+scenarios:  host_metrics, baseline, image, restart, devices, limits,
+            presign (SKIP: s3 only), multipart (SKIP: s3 only),
+            enospc, retention
+result:     8 PASS, 2 SKIP, 0 FAIL
+assertions: Access reservation/ready-byte/plan deltas; Host cache hit/miss,
+            verify and re-upload deltas; 32 MiB accepted; 33 MiB rejected with
+            no row and no spool leak; device A and B get distinct objects and a
+            third device gets 403; Host and Access restarts are cache hits;
+            ENOSPC leaves no spool and recovers; retention sweep removes the
+            object and re-materialization creates a new one.
+```
+
+The COS-only scenarios were not run in that check because no COS credentials
+were available. `--self-test`, `--dry-run --backend files` and
+`--dry-run --backend cos` (with dummy credentials, no network) also pass, and
+`shellcheck -x -S warning` is clean.
+
 ## Known dependencies (reported as BLOCKED, not hidden)
 
 | Dependency | Scenario | State |
