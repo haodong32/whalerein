@@ -3611,11 +3611,7 @@ async fn attachment_queries_flow_through_transport_without_the_journal() {
         panic!("history")
     };
     let batch = page.batch.unwrap();
-    let attachment = batch.changes[0]
-        .message
-        .as_ref()
-        .unwrap()
-        .blocks[0]
+    let attachment = batch.changes[0].message.as_ref().unwrap().blocks[0]
         .content
         .as_ref()
         .unwrap();
@@ -3872,7 +3868,9 @@ async fn queue_response_carries_blocks_placement_and_actions() {
             }]
         })),
     };
-    let response = router.queue_response(&receipt, "device", Some(&session)).unwrap();
+    let response = router
+        .queue_response(&receipt, "device", Some(&session))
+        .unwrap();
     let response_payload::Payload::PendingQueue(queue) = response.payload.unwrap() else {
         panic!("queue");
     };
@@ -3964,12 +3962,16 @@ async fn queue_response_rejects_missing_and_invalid_results() {
         detail: None,
         result: None,
     };
-    assert!(router.queue_response(&missing, "device", Some(&session)).is_err());
+    assert!(router
+        .queue_response(&missing, "device", Some(&session))
+        .is_err());
     let invalid = crate::OperationReceipt {
         result: Some(serde_json::json!({"not": "a list"})),
         ..missing
     };
-    assert!(router.queue_response(&invalid, "device", Some(&session)).is_err());
+    assert!(router
+        .queue_response(&invalid, "device", Some(&session))
+        .is_err());
 }
 
 #[tokio::test]
@@ -3988,7 +3990,9 @@ async fn queue_response_accepts_an_empty_queue() {
             "entries": []
         })),
     };
-    let response = router.queue_response(&receipt, "device", Some(&session)).unwrap();
+    let response = router
+        .queue_response(&receipt, "device", Some(&session))
+        .unwrap();
     let response_payload::Payload::PendingQueue(queue) = response.payload.unwrap() else {
         panic!("queue");
     };
@@ -4232,4 +4236,124 @@ fn history_byte_fit_handles_missing_batches_and_multiple_blocks() {
                 .as_ref()
                 .is_some_and(|message| message.blocks.len() <= 1)
     );
+}
+
+#[tokio::test]
+async fn attachment_open_stages_one_encrypted_object() {
+    use crate::synthetic::{session as synthetic_session, SyntheticAdapter, SyntheticInstanceSpec};
+    use crate::StoreKind;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(HubConfig::new(dir.path().join("hub"))).unwrap();
+    hub.set_authority(
+        AuthorityId::cloud("acct", "ws").unwrap(),
+        ServiceMode::Cloud,
+    )
+    .unwrap();
+    let device_id = DeviceId::parse(PHONE).unwrap();
+    hub.admit_cloud_device(
+        &device_id,
+        crate::PublicKeyRef::from_public_key(b"phone"),
+        Rights::FULL,
+    )
+    .unwrap();
+    let adapter = Arc::new(SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
+        "reg-a",
+        "A",
+        "fp-a",
+        StoreKind::Isolated,
+    )
+    .with_send()
+    .with_session(synthetic_session("native-1", "One", true, true, None))
+    .with_attachment("att-1", "text/plain", "note.txt", b"hello".to_vec())]));
+    hub.register_adapter(adapter.clone()).unwrap();
+    let instance = hub
+        .attach_candidate("synthetic", &adapter.candidate("reg-a").unwrap())
+        .await
+        .unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    let session_id = hub
+        .sessions(&device_id, &instance.public_id)
+        .unwrap()
+        .sessions[0]
+        .session_id
+        .as_str()
+        .to_string();
+    let router = HostRouter::new(hub, "host-1", HostIdentity::generate());
+    let scope = router
+        .attachment_scope(
+            device_id.as_str(),
+            Some(&crate::PublicSessionId::from_hex(&session_id).unwrap()),
+            Some(instance.public_id.as_str()),
+        )
+        .unwrap();
+    let handle = router.seal_attachment(
+        &scope,
+        &crate::NativeAttachmentRef {
+            attachment_id: "att-1".into(),
+            media_type: "text/plain".into(),
+        },
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for index in 0..3 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 65536];
+            let read = stream.read(&mut buffer).await.unwrap();
+            requests.push(String::from_utf8_lossy(&buffer[..read]).to_string());
+            let response = match index {
+                0 => {
+                    let body = r#"{"objectId":"0123456789abcdef0123456789abcdef","ownerNodeId":"access","uploadPath":"/v1/relay/objects/0123456789abcdef0123456789abcdef","maxBytes":5,"expiresAtUnixMs":"99"}"#;
+                    format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+                }
+                1 => "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string(),
+                _ => {
+                    let body = r#"{"objectId":"0123456789abcdef0123456789abcdef","state":"ready"}"#;
+                    format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+                }
+            };
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+        requests
+    });
+    router.set_access(crate::transport::access::AccessClient::new(format!(
+        "http://{address}"
+    )));
+    let response = router
+        .attachment_open(
+            &device_id,
+            "channel",
+            whalerein_proto::OpenAttachment {
+                session: Some(whalerein_proto::SessionKey {
+                    host_id: "host-1".into(),
+                    session_id,
+                }),
+                attachment_ref: handle,
+            },
+        )
+        .await
+        .unwrap();
+    let Some(response_payload::Payload::OpenAttachmentResult(result)) = response.payload else {
+        panic!("open")
+    };
+    let object = result.attachment.unwrap().object.unwrap();
+    assert_eq!(object.plaintext_bytes, 5);
+    assert_eq!(object.key.len(), 32);
+    assert_eq!(server.await.unwrap().len(), 3);
+}
+
+#[test]
+fn attachment_aad_is_domain_separated() {
+    assert_eq!(
+        super::attachment_aad("handle", 7),
+        b"whalerein/attachment/v2|handle|7".to_vec()
+    );
+    assert_eq!(super::sha256_bytes(b"x").len(), 32);
 }

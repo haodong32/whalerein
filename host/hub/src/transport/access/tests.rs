@@ -269,3 +269,324 @@ async fn access_invitation_uses_the_environment_token_when_present() {
     let request = captured.await.unwrap();
     assert!(request.to_ascii_lowercase().contains("bearer env-token"));
 }
+
+#[tokio::test]
+async fn attachment_objects_upload_over_http_after_manifest_refusal() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for index in 0..4 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 65536];
+            let read = stream.read(&mut buffer).await.unwrap();
+            requests.push(String::from_utf8_lossy(&buffer[..read]).to_string());
+            let response = match index {
+                0 => "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string(),
+                1 => {
+                    let body = r#"{"objectId":"0123456789abcdef0123456789abcdef","ownerNodeId":"access","uploadPath":"/v1/relay/objects/0123456789abcdef0123456789abcdef","maxBytes":1024,"expiresAtUnixMs":"99"}"#;
+                    format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+                }
+                2 => "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string(),
+                _ => {
+                    let body = r#"{"objectId":"0123456789abcdef0123456789abcdef","state":"ready"}"#;
+                    format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+                }
+            };
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+        requests
+    });
+    let identity = HostIdentity::generate();
+    let reference = AccessClient::new(format!("http://{address}"))
+        .upload_attachment_object(
+            b"sealed",
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "part-1",
+            crate::util::now_unix_ms() + 60_000,
+            &identity,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reference.purpose,
+        whalerein_proto::PayloadPurpose::AttachmentPart as i32
+    );
+    let requests = server.await.unwrap();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[0].contains("PAYLOAD_PURPOSE_ATTACHMENT_PART"));
+    assert!(requests[0].contains("part-1"));
+    assert!(requests[1].contains("PAYLOAD_PURPOSE_ATTACHMENT_PART"));
+}
+
+#[tokio::test]
+async fn attachment_objects_upload_s3_parts() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let part_url = format!("http://{address}/part/1");
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for index in 0..3 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 65536];
+            let read = stream.read(&mut buffer).await.unwrap();
+            requests.push(String::from_utf8_lossy(&buffer[..read]).to_string());
+            let response = match index {
+                0 => {
+                    let body = format!(
+                        r#"{{"objectId":"0123456789abcdef0123456789abcdef","ownerNodeId":"access","maxBytes":6,"expiresAtUnixMs":"99","uploadParts":[{{"partNumber":1,"partBytes":6,"md5":"x","url":"{part_url}","headers":[{{"name":"content-md5","value":"x"}}]}}]}}"#
+                    );
+                    format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+                }
+                1 => "HTTP/1.1 200 OK\r\netag: \"etag-1\"\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
+                _ => {
+                    let body = r#"{"objectId":"0123456789abcdef0123456789abcdef","state":"ready"}"#;
+                    format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+                }
+            };
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+        requests
+    });
+    let identity = HostIdentity::generate();
+    let reference = AccessClient::new(format!("http://{address}"))
+        .upload_attachment_object(
+            b"sealed",
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "part-1",
+            crate::util::now_unix_ms() + 60_000,
+            &identity,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reference.ciphertext_bytes, 6);
+    let requests = server.await.unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[1].starts_with("PUT /part/1"));
+    assert!(requests[2].contains("etag-1"));
+}
+
+#[tokio::test]
+async fn attachment_object_upload_rejects_missing_routing() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buffer = vec![0u8; 65536];
+        let _ = stream.read(&mut buffer).await.unwrap();
+        let body = r#"{"objectId":"0123456789abcdef0123456789abcdef","ownerNodeId":"access"}"#;
+        let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        stream.write_all(response.as_bytes()).await.unwrap();
+        stream.shutdown().await.unwrap();
+    });
+    let error = AccessClient::new(format!("http://{address}"))
+        .upload_attachment_object(
+            b"sealed",
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "part-1",
+            crate::util::now_unix_ms() + 60_000,
+            &HostIdentity::generate(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AccessError::InvalidBody));
+}
+
+#[tokio::test]
+async fn attachment_object_upload_reports_a_failed_upload() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for index in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 65536];
+            let _ = stream.read(&mut buffer).await.unwrap();
+            let response = if index == 0 {
+                let body = r#"{"objectId":"0123456789abcdef0123456789abcdef","ownerNodeId":"access","uploadPath":"/v1/relay/objects/0123456789abcdef0123456789abcdef"}"#;
+                format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+            } else {
+                "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+            };
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+    });
+    let error = AccessClient::new(format!("http://{address}"))
+        .upload_attachment_object(
+            b"sealed",
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "part-1",
+            crate::util::now_unix_ms() + 60_000,
+            &HostIdentity::generate(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AccessError::Rejected { status: 500 }));
+}
+
+#[tokio::test]
+async fn attachment_object_upload_reports_reserve_and_finish_failures() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 65536];
+            let _ = stream.read(&mut buffer).await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+        }
+    });
+    let error = AccessClient::new(format!("http://{address}"))
+        .upload_attachment_object(
+            b"sealed",
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "part-1",
+            crate::util::now_unix_ms() + 60_000,
+            &HostIdentity::generate(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AccessError::Rejected { status: 503 }));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for index in 0..3 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 65536];
+            let _ = stream.read(&mut buffer).await.unwrap();
+            let response = match index {
+                0 => {
+                    let body = r#"{"objectId":"0123456789abcdef0123456789abcdef","ownerNodeId":"access","uploadPath":"/v1/relay/objects/0123456789abcdef0123456789abcdef"}"#;
+                    format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+                }
+                1 => "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
+                _ => "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
+            };
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+    });
+    let error = AccessClient::new(format!("http://{address}"))
+        .upload_attachment_object(
+            b"sealed",
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "part-1",
+            crate::util::now_unix_ms() + 60_000,
+            &HostIdentity::generate(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AccessError::Rejected { status: 500 }));
+}
+
+#[tokio::test]
+async fn attachment_object_upload_requires_a_part_etag() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let part_url = format!("http://{address}/part/1");
+    tokio::spawn(async move {
+        for index in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 65536];
+            let _ = stream.read(&mut buffer).await.unwrap();
+            let response = if index == 0 {
+                let body = format!(
+                    r#"{{"objectId":"0123456789abcdef0123456789abcdef","ownerNodeId":"access","uploadParts":[{{"partNumber":1,"partBytes":6,"md5":"x","url":"{part_url}"}}]}}"#
+                );
+                format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+            } else {
+                "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+            };
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+    });
+    let error = AccessClient::new(format!("http://{address}"))
+        .upload_attachment_object(
+            b"sealed",
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "part-1",
+            crate::util::now_unix_ms() + 60_000,
+            &HostIdentity::generate(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AccessError::InvalidBody));
+}
+
+#[tokio::test]
+async fn attachment_object_upload_rejects_a_short_part_manifest() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let part_url = format!("http://{address}/part/1");
+    tokio::spawn(async move {
+        for index in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 65536];
+            let _ = stream.read(&mut buffer).await.unwrap();
+            let response = if index == 0 {
+                let body = format!(
+                    r#"{{"objectId":"0123456789abcdef0123456789abcdef","ownerNodeId":"access","uploadParts":[{{"partNumber":1,"partBytes":5,"md5":"x","url":"{part_url}"}}]}}"#
+                );
+                format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+            } else {
+                "HTTP/1.1 200 OK\r\netag: \"e\"\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string()
+            };
+            stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+    });
+    let error = AccessClient::new(format!("http://{address}"))
+        .upload_attachment_object(
+            b"sealed",
+            "host-1",
+            "device-1",
+            "session-1",
+            "channel-1",
+            "part-1",
+            crate::util::now_unix_ms() + 60_000,
+            &HostIdentity::generate(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, AccessError::InvalidBody));
+}
