@@ -178,7 +178,7 @@ build_binaries() {
 # re-renders this file and restarts Access.
 # ---------------------------------------------------------------------------
 CFG_BACKEND=""
-CFG_RETENTION="30m"
+CFG_RETENTION="24h"
 CFG_CLEANUP="1s"
 CFG_PRESIGN="10m"
 CFG_MAX_OBJECT="33558528"
@@ -322,6 +322,7 @@ access_env() {
         "WHALEREIN_HOST_PROVISIONING_TOKEN=$(read_token host-token)"
         "WHALEREIN_BROKER_PASSWORD=$(read_token mqtt-access-password)"
         "WHALEREIN_INTERNAL_TOKEN=$(read_token internal-token)"
+        "WHALEREIN_CLIENT_REF_KEY=$(read_token client-ref-key)"
         "WHALEREIN_DATABASE_PATH=$WORK_DIR/data/access.db"
     )
     if [ "${E2E_STORAGE_BACKEND:-}" = s3 ]; then
@@ -341,7 +342,7 @@ start_access_once() {
         "$CFG_MAX_OBJECT" "$CFG_UPLOAD_TIMEOUT" "$CFG_FORCE_PATH_STYLE"
     local -a envs=()
     while IFS= read -r line; do envs+=("$line"); done < <(access_env)
-    "$ACCESS_BIN" -config "$WORK_DIR/access.yaml" -check-config \
+    env "${envs[@]}" "$ACCESS_BIN" -config "$WORK_DIR/access.yaml" -check-config \
         >"$LOG_DIR/access-check.log" 2>&1 ||
         { cat "$LOG_DIR/access-check.log" >&2; die "Access config check failed"; }
     ACCESS_LOG="$LOG_DIR/access-$E2E_ACCESS_EPOCH.log"
@@ -353,7 +354,7 @@ wait_access_ready() {
     local timeout="$1"
     wait_until "$timeout" "Access /readyz" bash -c '
         curl -fsS --max-time 2 "http://127.0.0.1:$1/readyz" 2>/dev/null |
-            python3 -c "import json,sys; raise SystemExit(0 if json.load(sys.stdin).get(\"status\")==\"ready\" else 1)"
+            python3 -c "import json,sys; raise SystemExit(0 if json.load(sys.stdin).get(\"status\")==\"ready\" else 1)" 2>/dev/null
     ' _ "$ACCESS_PORT"
 }
 
@@ -370,6 +371,10 @@ start_access_checked() {
             e2e_note "Access lost the port race; reallocating public/internal ports (attempt $attempt)"
             stop_group "$ACCESS_PID" Access || true
             read -r ACCESS_PORT INTERNAL_PORT < <(allocate_ports 2 | paste -sd ' ' -)
+            if [ "$ACCESS_PORT" = "$MQTT_PORT" ] || [ "$ACCESS_PORT" = "$DSH_PORT" ] ||
+                [ "$INTERNAL_PORT" = "$MQTT_PORT" ] || [ "$INTERNAL_PORT" = "$DSH_PORT" ]; then
+                continue
+            fi
             assert_ports_free "$ACCESS_PORT" "$INTERNAL_PORT"
             continue
         fi
@@ -393,6 +398,10 @@ start_mosquitto() {
             e2e_note "Mosquitto lost the port race; reallocating MQTT port (attempt $attempt)"
             stop_group "$MQTT_PID" Mosquitto || true
             MQTT_PORT=$(pick_port)
+            if [ "$MQTT_PORT" = "$ACCESS_PORT" ] || [ "$MQTT_PORT" = "$INTERNAL_PORT" ] ||
+                [ "$MQTT_PORT" = "$DSH_PORT" ]; then
+                continue
+            fi
             assert_ports_free "$MQTT_PORT"
             continue
         fi
@@ -427,6 +436,10 @@ start_dsh() {
             stop_group "$DSH_PID" DSH || true
             rm -f "$LOG_DIR/dsh.log"
             DSH_PORT=$(pick_port)
+            if [ "$DSH_PORT" = "$ACCESS_PORT" ] || [ "$DSH_PORT" = "$INTERNAL_PORT" ] ||
+                [ "$DSH_PORT" = "$MQTT_PORT" ]; then
+                continue
+            fi
             assert_ports_free "$DSH_PORT"
             continue
         fi
@@ -546,7 +559,7 @@ PY
 pair_device() {
     local device="$1" index="$2"
     [ -s "$RUN_DIR/invitation-$index.txt" ] || die "missing invitation $index"
-    run_cli_as "$device" pair host connect --invite-stdin <"$RUN_DIR/invitation-$index.txt" ||
+    run_cli_as "$device" host connect --invite-stdin <"$RUN_DIR/invitation-$index.txt" ||
         { cat "$RUN_DIR/cli-$device.err" >&2; die "CLI pairing failed for $device"; }
     python3 - "$RUN_DIR/cli-$device.out" "$HOST_FINGERPRINT" <<'PY'
 import json
@@ -686,7 +699,7 @@ PY
 
 history_refresh() {
     local device="$1" max_messages="${2:-80}"
-    run_cli_as "$device" history session history "$SID" --host "$HOST_ID" \
+    run_cli_as "$device" session history "$SID" --host "$HOST_ID" \
         --max-messages "$max_messages" || return 1
     cp "$RUN_DIR/cli-$device.out" "$RUN_DIR/history-$device.json"
     python3 - "$RUN_DIR/history-$device.json" "$RUN_DIR" "$device" <<'PY'
@@ -703,7 +716,7 @@ for attachment in (value.get("data") or {}).get("attachments", []):
     name = attachment.get("name")
     if not name or not attachment.get("available"):
         continue
-    (run / f"ref-{device}-{name}.txt").write_text(attachment["reference"])
+    (run / f"ref-{device}-{name}").write_text(attachment["reference"])
     (run / f"meta-{device}-{name}.json").write_text(json.dumps(attachment, sort_keys=True))
 PY
 }
@@ -713,7 +726,7 @@ history_has_all_names() {
     shift
     local name
     for name in "$@"; do
-        [ -s "$RUN_DIR/ref-$device-$name.txt" ] || return 1
+        [ -s "$RUN_DIR/ref-$device-$name" ] || return 1
     done
 }
 
@@ -740,7 +753,7 @@ PY
 download_attachment() {
     local device="$1" name="$2" file="$3" bytes="$4" sha="$5" destination="$6" log="$7"
     local reference
-    reference=$(cat "$RUN_DIR/ref-$device-$name.txt")
+    reference=$(cat "$RUN_DIR/ref-$device-$name")
     mkdir -p "$destination"
     if ! run_cli_as "$device" session download "$reference" --host "$HOST_ID" --session "$SID" \
         --to "$destination"; then
@@ -768,7 +781,7 @@ PY
 download_attachment_maybe() {
     local device="$1" name="$2" file="$3" bytes="$4" sha="$5" destination="$6" log="$7"
     local reference
-    reference=$(cat "$RUN_DIR/ref-$device-$name.txt")
+    reference=$(cat "$RUN_DIR/ref-$device-$name")
     mkdir -p "$destination"
     if ! run_cli_as "$device" session download "$reference" --host "$HOST_ID" --session "$SID" \
         --to "$destination"; then
@@ -797,7 +810,7 @@ PY
 download_expect_failure() {
     local device="$1" name="$2" destination="$3" log="$4"
     local reference
-    reference=$(cat "$RUN_DIR/ref-$device-$name.txt")
+    reference=$(cat "$RUN_DIR/ref-$device-$name")
     mkdir -p "$destination"
     if run_cli_as "$device" session download "$reference" --host "$HOST_ID" --session "$SID" \
         --to "$destination"; then

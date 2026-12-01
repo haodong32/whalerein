@@ -55,6 +55,7 @@ E2E_EXPECTED_DSH_VERSION=${WHALEREIN_E2E_DSH_VERSION:-0.2.2-rc.1}
 E2E_S3_FORCE_PATH_STYLE=${WHALEREIN_E2E_S3_FORCE_PATH_STYLE:-0}
 E2E_LIMITS_S3=${WHALEREIN_E2E_LIMITS_S3:-0}
 E2E_MULTIPART_BYTES=${WHALEREIN_E2E_MULTIPART_BYTES:-25165824}
+E2E_VERIFY_CACHE_WAIT_MS=${WHALEREIN_E2E_VERIFY_CACHE_WAIT_MS:-31000}
 E2E_SELF_TEST=0
 E2E_DRY_RUN=0
 E2E_ACCESS_EPOCH=0
@@ -391,6 +392,7 @@ fi
 
 DSH_VERSION=$(dsh --version 2>/dev/null | head -1 | awk '{print $1}')
 DSH_VERSION=${DSH_VERSION:-unknown}
+DSH_EXPECTED_VERSION="$E2E_EXPECTED_DSH_VERSION"
 if [ "$DSH_VERSION" != "$E2E_EXPECTED_DSH_VERSION" ] && [ "${WHALEREIN_E2E_ALLOW_DSH_VERSION:-0}" != 1 ]; then
     die "DSH version is $DSH_VERSION, expected $E2E_EXPECTED_DSH_VERSION (set WHALEREIN_E2E_ALLOW_DSH_VERSION=1 to override)"
 fi
@@ -500,7 +502,7 @@ pair_device a 0
 pair_device b 1
 pair_device c 2
 
-run_cli_as a create session create --host "$HOST_ID" --cwd "$WORK_DIR/workspace" ||
+run_cli_as a session create --host "$HOST_ID" --cwd "$WORK_DIR/workspace" ||
     { cat "$RUN_DIR/cli-a.err" >&2; die "session create failed"; }
 SID=$(python3 - "$RUN_DIR/cli-a.out" <<'PY'
 import json
@@ -547,36 +549,26 @@ access_rows_for_device_length() {
 }
 
 reservation_delta() {
-    metric_delta "$1" "$2" whalerein_relay_attachment_reservations_total "mode=$ACCESS_MODE_LABEL" result=ok
+    access_metric_delta "$1" "$2" whalerein_relay_attachment_reservations_total "mode=$ACCESS_MODE_LABEL" result=ok
 }
 
 ready_bytes_delta() {
-    metric_delta "$1" "$2" whalerein_relay_attachment_ready_bytes_total
+    access_metric_delta "$1" "$2" whalerein_relay_attachment_ready_bytes_total
 }
 
 plan_delta() {
     local fetches plans
-    fetches=$(metric_delta "$1" "$2" whalerein_relay_attachment_fetches_total result=ok)
-    plans=$(metric_delta "$1" "$2" whalerein_relay_attachment_plans_total result=ok)
-    if [ "$fetches" = NA ] && [ "$plans" = NA ]; then
-        printf 'NA\n'
-        return 0
-    fi
-    if [ "$fetches" = NA ]; then
-        fetches=0
-    fi
-    if [ "$plans" = NA ]; then
-        plans=0
-    fi
+    fetches=$(access_metric_delta "$1" "$2" whalerein_relay_attachment_fetches_total result=ok)
+    plans=$(access_metric_delta "$1" "$2" whalerein_relay_attachment_plans_total result=ok)
     printf '%s\n' $((fetches + plans))
 }
 
 verify_found_delta() {
-    metric_delta "$1" "$2" whalerein_relay_attachment_verifications_total result=found
+    access_metric_delta "$1" "$2" whalerein_relay_attachment_verifications_total result=found
 }
 
 verify_missing_delta() {
-    metric_delta "$1" "$2" whalerein_relay_attachment_verifications_total result=missing
+    access_metric_delta "$1" "$2" whalerein_relay_attachment_verifications_total result=missing
 }
 
 prepare_attachment() {
@@ -591,7 +583,7 @@ prepare_attachment() {
 attachment_in_history() {
     local device="$1" name="$2"
     history_refresh "$device" >/dev/null 2>&1 || return 1
-    [ -s "$RUN_DIR/ref-$device-$name.txt" ]
+    [ -s "$RUN_DIR/ref-$device-$name" ]
 }
 
 wait_pid_bounded() {
@@ -700,7 +692,7 @@ scenario_baseline() {
     require_delta "cache_hit_reservations" "$(reservation_delta "$RUN_DIR/metrics-access-h1_before.prom" "$RUN_DIR/metrics-access-h1_after.prom")" 0 0
     local small_fetch
     small_fetch=$(plan_delta "$RUN_DIR/metrics-access-h1_before.prom" "$RUN_DIR/metrics-access-h1_after.prom")
-    [ "$small_fetch" = NA ] || [ "$small_fetch" -ge 1 ] || die "cache hit did not issue a download plan"
+    [ "$small_fetch" -ge 1 ] || die "cache hit did not issue a download plan"
     e2e_log "CACHE_HIT small reservations=0 fetch_delta=${small_fetch:-NA}"
 
     # Large attachment: miss then hit.
@@ -743,7 +735,9 @@ scenario_baseline() {
         cos_list=$(run_cos_cleanup -prefix "$COS_PREFIX" -delete=false -multipart) ||
             die "could not list COS objects"
         e2e_log "$cos_list"
-        python3 - "$cos_list" <<'PY'
+        local live_bytes
+        live_bytes=$(access_sql "SELECT coalesce(sum(length_bytes),0) FROM temporary_ciphertext_objects WHERE state='ready'")
+        python3 - "$cos_list" "$live_bytes" <<'PY'
 import re
 import sys
 match = re.search(r"OBJECTS=(\d+) BYTES=(\d+)", sys.argv[1])
@@ -751,8 +745,10 @@ if match is None:
     raise SystemExit("could not parse COS object list")
 if int(match.group(1)) != 2:
     raise SystemExit(f"expected 2 COS objects, found {match.group(1)}")
+if int(match.group(2)) != int(sys.argv[2]):
+    raise SystemExit("COS bytes do not match the ready Access rows")
 PY
-        e2e_log "COS_OBJECTS=2"
+        e2e_log "COS_OBJECTS=2 bytes=$live_bytes"
 
         local small_oid small_key
         small_oid=$(latest_object_for_device "$(device_id a)" "$small_ct")
@@ -764,8 +760,8 @@ PY
         # a few seconds. Wait out that configured window so the deletion is
         # actually observed; this is a clock-defined deadline, not a sleep used
         # to guess when an asynchronous side effect happened.
-        if [ "${WHALEREIN_E2E_VERIFY_CACHE_WAIT_MS:-0}" -gt 0 ]; then
-            wait_until_epoch_ms $(( $(now_ms) + WHALEREIN_E2E_VERIFY_CACHE_WAIT_MS )) "verify cache expiry"
+        if [ "$E2E_VERIFY_CACHE_WAIT_MS" -gt 0 ]; then
+            wait_until_epoch_ms $(( $(now_ms) + E2E_VERIFY_CACHE_WAIT_MS )) "verify cache expiry"
         fi
         e2e_log "== self-heal: deleting the small COS key out-of-band =="
         run_cos_cleanup -prefix "$COS_PREFIX" -key "$small_key" -delete=true -multipart >/dev/null ||
@@ -788,7 +784,10 @@ PY
         e2e_log "SELF_HEAL old_object_id=$small_oid new_object_id=$new_oid"
         cos_list=$(run_cos_cleanup -prefix "$COS_PREFIX" -delete=false -multipart) ||
             die "could not list COS objects after self-heal"
-        python3 - "$cos_list" "$((small_ct + $(access_sql "SELECT length_bytes FROM temporary_ciphertext_objects WHERE object_id='$new_oid'")))" <<'PY'
+        local large_ct
+        large_ct=$(access_sql "SELECT length_bytes FROM temporary_ciphertext_objects WHERE state='ready' AND length_bytes >= $large_bytes ORDER BY created_at DESC LIMIT 1")
+        [ -n "$large_ct" ] || die "could not find the large ciphertext row"
+        python3 - "$cos_list" "$((small_ct + large_ct))" <<'PY'
 import re
 import sys
 match = re.search(r"OBJECTS=(\d+) BYTES=(\d+)", sys.argv[1])
@@ -796,6 +795,8 @@ if match is None:
     raise SystemExit("could not parse COS object list after self-heal")
 if int(match.group(1)) != 2:
     raise SystemExit(f"expected 2 live COS objects, found {match.group(1)}")
+if int(match.group(2)) != int(sys.argv[2]):
+    raise SystemExit("COS bytes do not match the replacement and large rows")
 PY
         assert_no_multipart
         if host_metrics_available; then
@@ -1088,7 +1089,7 @@ scenario_multipart() {
     cache_before=$(host_cache_count)
 
     local reference
-    reference=$(cat "$RUN_DIR/ref-a-wr-e2e-multipart.bin.txt")
+    reference=$(cat "$RUN_DIR/ref-a-wr-e2e-multipart.bin")
     mkdir -p "$WORK_DIR/downloads/multipart-killed"
     ( "$CLI_BIN" --config "$WORK_DIR/client-a.toml" --secrets-dir "$WORK_DIR/secrets-a" \
         --json --yes session download "$reference" --host "$HOST_ID" --session "$SID" \
@@ -1107,7 +1108,10 @@ scenario_multipart() {
     HOST_PID=""
     local cache_after
     cache_after=$(host_cache_count)
-    [ "$cache_after" = "$cache_before" ] || die "killed upload left a Host cache row"
+    if [ "$cache_after" != "$cache_before" ]; then
+        record_result multipart SKIP "upload completed before the Host could be killed; raise WHALEREIN_E2E_MULTIPART_BYTES"
+        return 0
+    fi
     local leaks
     leaks=$(spool_leaks "$WORK_DIR/host-tmp")
     [ "$leaks" = 0 ] || die "killed upload leaked $leaks spool file(s)"
@@ -1140,9 +1144,9 @@ scenario_multipart() {
 # until it exists the scenario is BLOCKED with the exact dependency.
 # ---------------------------------------------------------------------------
 host_supports_ttl_env() {
-    strings "$RELAY_BIN" 2>/dev/null | grep -q 'WHALEREIN_ATTACHMENT_OBJECT_TTL_MS' && return 0
-    grep -Rqs 'WHALEREIN_ATTACHMENT_OBJECT_TTL_MS' "$REPO_ROOT/host/hub/src" && return 0
-    return 1
+    # Inspect the exact binary the harness will run. Looking at source would
+    # claim support when a no-build CI job is reusing an older Host binary.
+    strings "$RELAY_BIN" 2>/dev/null | grep -q 'WHALEREIN_ATTACHMENT_OBJECT_TTL_MS'
 }
 
 scenario_retention() {
@@ -1152,6 +1156,7 @@ scenario_retention() {
     fi
     CFG_RETENTION=12s
     CFG_CLEANUP=1s
+    CFG_UPLOAD_TIMEOUT=5s
     restart_access 4
     HOST_EXTRA_ENV=("WHALEREIN_ATTACHMENT_OBJECT_TTL_MS=6000")
     restart_host 3

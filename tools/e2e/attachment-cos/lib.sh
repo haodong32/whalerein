@@ -405,7 +405,14 @@ except FileNotFoundError:
     print("NA")
     raise SystemExit(0)
 for line in lines:
-    if not line or line.startswith("#"):
+    if not line:
+        continue
+    if line.startswith("# TYPE "):
+        parts = line.split()
+        if len(parts) >= 3 and parts[2] == metric:
+            family_seen = True
+        continue
+    if line.startswith("#"):
         continue
     match = re.match(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+(\S+)", line)
     if match is None or match.group(1) != metric:
@@ -447,6 +454,25 @@ metric_delta() {
     python3 -c 'import sys; print(int(float(sys.argv[2])-float(sys.argv[1])))' "$a" "$b"
 }
 
+# Access CounterVec families are created lazily: a label combination that has
+# never been observed is absent from the first scrape. Treat that as zero for
+# Access-owned counters. Host metrics use metric_delta so an absent endpoint or
+# family is still distinguishable from a zero counter.
+access_metric_delta() {
+    local before="$1" after="$2" metric="$3"
+    shift 3
+    local a b
+    a=$(metric_sum "$before" "$metric" "$@")
+    b=$(metric_sum "$after" "$metric" "$@")
+    if [ "$a" = "NA" ]; then
+        a=0
+    fi
+    if [ "$b" = "NA" ]; then
+        b=0
+    fi
+    python3 -c 'import sys; print(int(float(sys.argv[2])-float(sys.argv[1])))' "$a" "$b"
+}
+
 require_delta() {
     local label="$1" actual="$2" minimum="$3" maximum="${4:-}"
     [ "$actual" != "NA" ] || die "metric delta is absent: $label"
@@ -479,7 +505,7 @@ host_metrics_url() {
 host_metrics_available() {
     local url
     url=$(host_metrics_url) || return 1
-    curl -fsS --max-time 2 -o /dev/null "$url"
+    curl -fsS --max-time 2 -o /dev/null "$url" 2>/dev/null
 }
 
 host_metrics_snapshot() {
