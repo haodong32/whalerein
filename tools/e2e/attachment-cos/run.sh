@@ -1152,9 +1152,14 @@ scenario_multipart() {
         record_result multipart SKIP "upload completed before the Host could be killed; raise WHALEREIN_E2E_MULTIPART_BYTES"
         return 0
     fi
-    local leaks
+    # A SIGKILL cannot run the RAII unlink. The spool file must therefore be
+    # gone after the next Host start, which reaps its per-Host spool directory.
+    local crash_leaks leaks
+    crash_leaks=$(spool_leaks "$WORK_DIR/host-tmp")
+    [ "$crash_leaks" -le 1 ] || die "killed upload leaked $crash_leaks spool files"
+    restart_host 2
     leaks=$(spool_leaks "$WORK_DIR/host-tmp")
-    [ "$leaks" = 0 ] || die "killed upload leaked $leaks spool file(s)"
+    [ "$leaks" = 0 ] || die "Host restart did not reap $leaks crash spool file(s)"
 
     # Access must sweep the stale reservation and abort the provider multipart.
     if ! wait_until 60 "stale multipart cleanup" reserved_row_zero; then
@@ -1166,7 +1171,6 @@ scenario_multipart() {
     [ "$remaining" = 0 ] || die "provider still lists $remaining incomplete multipart upload(s)"
     e2e_log "MULTIPART_SWEPT remaining=0"
 
-    restart_host 2
     wait_until 60 "history after Host restart" attachment_in_history a wr-e2e-multipart.bin ||
         die "history did not recover after the killed upload"
     access_metrics_snapshot m0

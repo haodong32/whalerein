@@ -619,7 +619,7 @@ spool_leaks() {
         printf '0\n'
         return 0
     }
-    find "$root" -maxdepth 1 -name 'whalerein-attachment-*' -type f | wc -l | tr -d ' '
+    find "$root" -maxdepth 2 -name 'whalerein-attachment-*' -type f | wc -l | tr -d ' '
 }
 
 # ---------------------------------------------------------------------------
