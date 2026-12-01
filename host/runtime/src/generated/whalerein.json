@@ -3601,6 +3601,30 @@
                 }
               }
             },
+            "AttachmentObject": {
+              "fields": {
+                "object": {
+                  "type": "PayloadReference",
+                  "id": 1
+                },
+                "key": {
+                  "type": "bytes",
+                  "id": 2
+                },
+                "nonce": {
+                  "type": "bytes",
+                  "id": 3
+                },
+                "plaintext_sha256": {
+                  "type": "bytes",
+                  "id": 4
+                },
+                "plaintext_bytes": {
+                  "type": "uint64",
+                  "id": 5
+                }
+              }
+            },
             "AttachmentMetadata": {
               "fields": {
                 "session": {
@@ -3634,6 +3658,10 @@
                 "expires_at_unix_ms": {
                   "type": "int64",
                   "id": 8
+                },
+                "object": {
+                  "type": "AttachmentObject",
+                  "id": 9
                 }
               }
             },

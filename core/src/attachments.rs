@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chacha20poly1305::aead::{Aead as _, Payload as AeadPayload};
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit as _, Nonce};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
@@ -729,14 +731,16 @@ fn validate_metadata(
             "attachment display name from the Host is invalid".into(),
         ));
     }
-    if metadata.transfer_id.is_empty() {
-        return Err(CoreError::Security(
-            "attachment transfer handle is missing".into(),
-        ));
+    if metadata.object.is_none() {
+        if metadata.transfer_id.is_empty() {
+            return Err(CoreError::Security(
+                "attachment transfer handle is missing".into(),
+            ));
+        }
+        whalerein_proto::validate_id(IdKind::Transfer, &metadata.transfer_id).map_err(|_| {
+            CoreError::Security("attachment transfer handle from the Host is invalid".into())
+        })?;
     }
-    whalerein_proto::validate_id(IdKind::Transfer, &metadata.transfer_id).map_err(|_| {
-        CoreError::Security("attachment transfer handle from the Host is invalid".into())
-    })?;
     if metadata.expires_at_unix_ms <= 0 {
         return Err(CoreError::Security(
             "attachment transfer expiry is missing".into(),
@@ -762,6 +766,47 @@ fn validate_metadata(
         ));
     }
     Ok(())
+}
+
+fn decrypt_attachment_object(
+    reference: &str,
+    size: u64,
+    object: &whalerein_proto::AttachmentObject,
+    ciphertext: &[u8],
+) -> CoreResult<Vec<u8>> {
+    if object.key.len() != 32 || object.nonce.len() != 12 {
+        return Err(CoreError::Security(
+            "attachment object key material is invalid".into(),
+        ));
+    }
+    let aad = attachment_object_aad(reference, size);
+    let cipher = ChaCha20Poly1305::new_from_slice(&object.key)
+        .map_err(|_| CoreError::Security("attachment object key is invalid".into()))?;
+    let plaintext = cipher
+        .decrypt(
+            Nonce::from_slice(&object.nonce),
+            AeadPayload {
+                msg: ciphertext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| CoreError::Security("attachment object authentication failed".into()))?;
+    if plaintext.len() as u64 != size {
+        return Err(digest_mismatch(
+            "attachment object length does not match the declared size",
+        ));
+    }
+    let digest = Sha256::digest(&plaintext);
+    if digest.as_slice() != object.plaintext_sha256.as_slice() {
+        return Err(digest_mismatch(
+            "attachment object digest does not match the declared digest",
+        ));
+    }
+    Ok(plaintext)
+}
+
+fn attachment_object_aad(reference: &str, plaintext_bytes: u64) -> Vec<u8> {
+    format!("whalerein/attachment/v2|{reference}|{plaintext_bytes}").into_bytes()
 }
 
 fn validate_part(
@@ -999,7 +1044,10 @@ impl Core {
             );
             return Err(error);
         }
-        *transfer_id = Some(metadata.transfer_id.clone());
+        let object = metadata.object.clone();
+        if object.is_none() {
+            *transfer_id = Some(metadata.transfer_id.clone());
+        }
         self.attachment_diagnostic(
             "download_open",
             "succeeded",
@@ -1123,9 +1171,41 @@ impl Core {
         let mut hasher = Sha256::new();
         let mut received = 0u64;
         let mut parts = 0u32;
+        let expected_sha = if let Some(object) = object {
+            let reference = object
+                .object
+                .clone()
+                .ok_or_else(|| CoreError::Security("attachment object is missing".into()))?;
+            let ciphertext = self
+                .access_client()
+                .await?
+                .fetch_relay_object(&reference)
+                .await
+                .map_err(|_| CoreError::Unavailable("attachment object fetch failed".into()))?;
+            if object.key.len() != 32 || object.nonce.len() != 12 {
+                return Err(CoreError::Security(
+                    "attachment object key material is invalid".into(),
+                ));
+            }
+            let plaintext = decrypt_attachment_object(
+                &request.reference.attachment_ref,
+                metadata.size,
+                &object,
+                &ciphertext,
+            )?;
+            staging.write_all(&plaintext)?;
+            hasher.update(&plaintext);
+            received = plaintext.len() as u64;
+            parts = 1;
+            progress(DownloadProgress {
+                received,
+                total: metadata.size,
+            });
+            object.plaintext_sha256.clone()
+        } else {
         let mut last_part: Option<AttachmentPart> = None;
         let mut last_retried = false;
-        let expected_sha = loop {
+        loop {
             idle_deadline = Instant::now() + policy.idle;
             let pull_payload = RequestPayload {
                 payload: Some(request_payload::Payload::PullAttachment(PullAttachment {
@@ -1300,6 +1380,7 @@ impl Core {
                 );
                 return Err(error);
             }
+        }
         };
 
         let digest = hasher.finalize();
@@ -2329,5 +2410,45 @@ mod download_tests {
         assert_eq!(outcome.name, "attachment.png");
         assert_eq!(outcome.path, destination.join("attachment.png"));
         assert_eq!(std::fs::read(&outcome.path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn attachment_objects_decrypt_and_reject_tampering() {
+        let plaintext = b"sealed attachment".to_vec();
+        let key = [7u8; 32];
+        let nonce = [9u8; 12];
+        let reference = "handle";
+        let aad = attachment_object_aad(reference, plaintext.len() as u64);
+        let cipher = ChaCha20Poly1305::new((&key).into());
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                AeadPayload {
+                    msg: &plaintext,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        let object = whalerein_proto::AttachmentObject {
+            object: None,
+            key: key.to_vec(),
+            nonce: nonce.to_vec(),
+            plaintext_sha256: Sha256::digest(&plaintext).to_vec(),
+            plaintext_bytes: plaintext.len() as u64,
+        };
+        assert_eq!(
+            decrypt_attachment_object(reference, plaintext.len() as u64, &object, &ciphertext)
+                .unwrap(),
+            plaintext
+        );
+        let mut tampered = ciphertext.clone();
+        tampered[0] ^= 1;
+        assert!(decrypt_attachment_object(
+            reference,
+            plaintext.len() as u64,
+            &object,
+            &tampered
+        )
+        .is_err());
     }
 }

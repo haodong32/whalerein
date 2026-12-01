@@ -586,6 +586,7 @@ impl FakeHost {
                             policy: Some(attachment.policy),
                             transfer_id,
                             expires_at_unix_ms: crate::util::now_unix_ms() + 120_000,
+                            object: None,
                         }),
                     },
                 ),

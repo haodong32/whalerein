@@ -959,7 +959,7 @@ impl Core {
         .with_cloud_session(region.id, self.options.secrets.clone()))
     }
 
-    async fn access_client(&self) -> CoreResult<AccessClient> {
+    pub(crate) async fn access_client(&self) -> CoreResult<AccessClient> {
         let config = self.require_config()?;
         let base = Url::parse(&config.access_url)
             .map_err(|_| CoreError::Config("invalid Access URL".into()))?;

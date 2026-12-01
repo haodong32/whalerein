@@ -3566,6 +3566,7 @@ async fn attachment_queries_flow_through_transport_without_the_journal() {
     let opened = router
         .attachment_open(
             &device_id,
+            "channel",
             whalerein_proto::OpenAttachment {
                 session: Some(whalerein_proto::SessionKey {
                     host_id: "host-1".into(),
@@ -3624,6 +3625,7 @@ async fn attachment_queries_flow_through_transport_without_the_journal() {
     let reopened = router
         .attachment_open(
             &device_id,
+            "channel",
             whalerein_proto::OpenAttachment {
                 session: Some(whalerein_proto::SessionKey {
                     host_id: "host-1".into(),
@@ -3698,6 +3700,7 @@ async fn attachment_queries_require_a_session_key() {
     assert!(router
         .attachment_open(
             &device,
+            "channel",
             whalerein_proto::OpenAttachment {
                 session: None,
                 attachment_ref: "x".into()

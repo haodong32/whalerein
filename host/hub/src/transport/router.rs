@@ -9,7 +9,10 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
 
+use chacha20poly1305::aead::{Aead as _, Payload as AeadPayload};
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit as _, Nonce};
 use prost::Message as _;
+use sha2::Digest as _;
 use whalerein_proto::{
     request_payload, response_payload, ChannelHello, ChannelReady, EncryptedFrame, ErrorCode,
     HostRequest, HostResult, ListSessions, OnlineStatus, PairingFinish, Ping, Pong, RequestKind,
@@ -126,6 +129,16 @@ const ATTACHMENT_HANDLE_TTL_MS: i64 = 15 * 60 * 1000;
 /// above the MQTT packet budget and below the envelope budget so Access stages
 /// the ciphertext as a relay object instead of inline MQTT traffic.
 const ATTACHMENT_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+fn attachment_aad(reference: &str, plaintext_bytes: u64) -> Vec<u8> {
+    format!("whalerein/attachment/v2|{reference}|{plaintext_bytes}").into_bytes()
+}
 
 pub struct HostRouter {
     hub: Arc<Hub>,
@@ -1278,7 +1291,7 @@ impl HostRouter {
                 };
                 match other {
                     request_payload::Payload::OpenAttachment(open) => {
-                        self.attachment_open(device, open).await
+                        self.attachment_open(device, &request.channel_id, open).await
                     }
                     request_payload::Payload::PullAttachment(pull) => {
                         self.attachment_pull(device, pull).await
@@ -2032,6 +2045,7 @@ impl HostRouter {
     async fn attachment_open(
         &self,
         device: &DeviceId,
+        channel_id: &str,
         open: whalerein_proto::OpenAttachment,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let session = open.session.as_ref().ok_or((
@@ -2061,6 +2075,94 @@ impl HostRouter {
             .attachment_open(device, &session.session_id, &native_ref)
             .await
             .map_err(hub_error)?;
+        let Some(access) = self
+            .access
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        else {
+            return Ok(ResponsePayload {
+                payload: Some(response_payload::Payload::OpenAttachmentResult(
+                    whalerein_proto::OpenAttachmentResult {
+                        attachment: Some(whalerein_proto::AttachmentMetadata {
+                            session: Some(session.clone()),
+                            attachment_ref: open.attachment_ref,
+                            media_type: opened.media_type,
+                            name: opened.name,
+                            size: opened.size,
+                            policy: Some(whalerein_proto::AttachmentPolicy {
+                                max_total_bytes: opened.size.max(1),
+                                max_chunk_bytes: ATTACHMENT_CHUNK_BYTES as u32,
+                                max_concurrent: 4,
+                                idle_timeout_ms: 30_000,
+                                overall_timeout_ms: 300_000,
+                            }),
+                            transfer_id: opened.handle,
+                            expires_at_unix_ms: crate::util::now_unix_ms() + 300_000,
+                            object: None,
+                        }),
+                    },
+                )),
+                ..Default::default()
+            });
+        };
+        let mut plaintext = Vec::with_capacity(opened.size as usize);
+        let mut offset = 0u64;
+        loop {
+            let chunk = self
+                .hub
+                .attachment_pull(device, &opened.handle, offset, ATTACHMENT_CHUNK_BYTES as u32)
+                .await
+                .map_err(hub_error)?;
+            plaintext.extend_from_slice(&chunk.data);
+            offset = chunk
+                .offset
+                .checked_add(chunk.data.len() as u64)
+                .ok_or((ErrorCode::Internal, "attachment offset overflow".into()))?;
+            if chunk.final_chunk {
+                break;
+            }
+            if chunk.data.is_empty() {
+                let _ = self
+                    .hub
+                    .attachment_close(device, &opened.handle, true)
+                    .await;
+                return Err((ErrorCode::Internal, "attachment made no progress".into()));
+            }
+        }
+        let _ = self
+            .hub
+            .attachment_close(device, &opened.handle, false)
+            .await;
+        let mut key = [0u8; 32];
+        let mut nonce = [0u8; 12];
+        crate::util::fill_random(&mut key);
+        crate::util::fill_random(&mut nonce);
+        let aad = attachment_aad(&open.attachment_ref, plaintext.len() as u64);
+        let cipher = ChaCha20Poly1305::new((&key).into());
+        let ciphertext = cipher
+            .encrypt(Nonce::from_slice(&nonce), AeadPayload {
+                msg: &plaintext,
+                aad: &aad,
+            })
+            .map_err(|_| (ErrorCode::Internal, "attachment encryption failed".into()))?;
+        let expires_at = crate::util::now_unix_ms() + ATTACHMENT_HANDLE_TTL_MS;
+        let part_id = hex::encode(sha256_bytes(open.attachment_ref.as_bytes()));
+        let object = access
+            .upload_attachment_object(
+                &ciphertext,
+                &self.host_id,
+                device.as_str(),
+                &session.session_id,
+                channel_id,
+                &part_id,
+                expires_at,
+                &self.identity,
+            )
+            .await
+            .map_err(|_| (ErrorCode::Unavailable, "attachment object upload failed".into()))?;
+        let plaintext_sha256 = sha256_bytes(&plaintext).to_vec();
+        let transfer_id = hex::encode(crate::util::random_bytes(16));
         Ok(ResponsePayload {
             payload: Some(response_payload::Payload::OpenAttachmentResult(
                 whalerein_proto::OpenAttachmentResult {
@@ -2077,8 +2179,15 @@ impl HostRouter {
                             idle_timeout_ms: 30_000,
                             overall_timeout_ms: 300_000,
                         }),
-                        transfer_id: opened.handle,
-                        expires_at_unix_ms: crate::util::now_unix_ms() + 300_000,
+                        transfer_id,
+                        expires_at_unix_ms: expires_at,
+                        object: Some(whalerein_proto::AttachmentObject {
+                            object: Some(object),
+                            key: key.to_vec(),
+                            nonce: nonce.to_vec(),
+                            plaintext_sha256,
+                            plaintext_bytes: plaintext.len() as u64,
+                        }),
                     }),
                 },
             )),

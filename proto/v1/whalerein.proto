@@ -1537,6 +1537,16 @@ message AttachmentPolicy {
   uint32 overall_timeout_ms = 5;
 }
 
+message AttachmentObject {
+  // Complete encrypted attachment object stored by Access.
+  PayloadReference object = 1;
+  // Symmetric key/nonce returned over the encrypted control channel.
+  bytes key = 2;
+  bytes nonce = 3;
+  bytes plaintext_sha256 = 4;
+  uint64 plaintext_bytes = 5;
+}
+
 message AttachmentMetadata {
   SessionKey session = 1;
   string attachment_ref = 2;
@@ -1549,6 +1559,8 @@ message AttachmentMetadata {
   // Short-lived opaque transfer handle.
   string transfer_id = 7;
   int64 expires_at_unix_ms = 8;
+  // When present, the client reads this single object instead of pulling parts.
+  AttachmentObject object = 9;
 }
 
 message OpenAttachment {
