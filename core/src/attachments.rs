@@ -15,16 +15,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chacha20poly1305::aead::stream::DecryptorBE32;
 use chacha20poly1305::aead::{Aead as _, Payload as AeadPayload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit as _, Nonce};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 use whalerein_proto::{
-    request_payload, response_payload, ErrorCode, IdKind,
-    OpenAttachment, OpenAttachmentResult, RequestPayload, ResponsePayload,
+    request_payload, response_payload, ErrorCode, IdKind, OpenAttachment, OpenAttachmentResult,
+    RequestPayload, ResponsePayload,
 };
 
+use crate::access::RelayObjectStreamError;
 use crate::api::{Cancellation, Core, CoreError, CoreResult};
 use crate::diagnostics::journal::DiagnosticKind;
 use crate::session::SessionKey;
@@ -321,8 +323,6 @@ fn rate_limited(message: &str) -> CoreError {
         message: message.to_owned(),
     }
 }
-
-
 
 /// Process-local concurrency and byte reservation accounting. One instance is
 /// owned by a Core client and never persisted.
@@ -766,31 +766,19 @@ fn validate_metadata(
     Ok(())
 }
 
+/// Legacy one-shot object used before the Host adopted the fragmented
+/// STREAM profile. Its 12-byte nonce and whole-object AEAD remain supported so
+/// existing Hosts and fixtures keep working; new objects use [`FrameReader`].
 fn decrypt_attachment_object(
     reference: &str,
     size: u64,
     object: &whalerein_proto::AttachmentObject,
     ciphertext: &[u8],
 ) -> CoreResult<Vec<u8>> {
-    if object.key.len() != 32 || !matches!(object.nonce.len(), 7 | 12) {
+    if object.key.len() != 32 || object.nonce.len() != 12 {
         return Err(CoreError::Security(
             "attachment object key material is invalid".into(),
         ));
-    }
-    if object.nonce.len() == 7 {
-        let aad = attachment_stream_aad(reference, size);
-        let plaintext = decrypt_stream_frames(&object.key, &object.nonce, &aad, ciphertext)?;
-        if plaintext.len() as u64 != size {
-            return Err(digest_mismatch(
-                "attachment object length does not match the declared size",
-            ));
-        }
-        if Sha256::digest(&plaintext).as_slice() != object.plaintext_sha256.as_slice() {
-            return Err(digest_mismatch(
-                "attachment object digest does not match the declared digest",
-            ));
-        }
-        return Ok(plaintext);
     }
     let aad = attachment_object_aad(reference, size);
     let cipher = ChaCha20Poly1305::new_from_slice(&object.key)
@@ -822,43 +810,203 @@ fn attachment_stream_aad(reference: &str, plaintext_bytes: u64) -> Vec<u8> {
     format!("whalerein/attachment/v3|{reference}|{plaintext_bytes}").into_bytes()
 }
 
-fn decrypt_stream_frames(
-    key: &[u8],
-    nonce: &[u8],
-    aad: &[u8],
-    frames: &[u8],
-) -> CoreResult<Vec<u8>> {
-    use chacha20poly1305::aead::stream::DecryptorBE32;
-    let key: [u8; 32] = key.try_into().map_err(|_| CoreError::Security("key".into()))?;
-    let nonce: [u8; 7] = nonce.try_into().map_err(|_| CoreError::Security("nonce".into()))?;
-    let mut decryptor = DecryptorBE32::<ChaCha20Poly1305>::new(
-        chacha20poly1305::aead::generic_array::GenericArray::from_slice(&key),
-        chacha20poly1305::aead::generic_array::GenericArray::from_slice(&nonce),
-    );
-    let mut output = Vec::new();
-    let mut rest = frames;
-    loop {
-        if rest.len() < 4 { return Err(CoreError::Security("frame".into())); }
-        let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
-        rest = &rest[4..];
-        if len == 0 || len > rest.len() { return Err(CoreError::Security("frame".into())); }
-        let (frame, tail) = rest.split_at(len);
-        if tail.is_empty() {
-            let plain = decryptor.decrypt_last(AeadPayload { msg: frame, aad }).map_err(|_| CoreError::Security("frame".into()))?;
-            output.extend_from_slice(&plain);
-            return Ok(output);
-        }
-        let plain = decryptor.decrypt_next(AeadPayload { msg: frame, aad }).map_err(|_| CoreError::Security("frame".into()))?;
-        output.extend_from_slice(&plain);
-        rest = tail;
-    }
-}
-
 fn attachment_object_aad(reference: &str, plaintext_bytes: u64) -> Vec<u8> {
     format!("whalerein/attachment/v2|{reference}|{plaintext_bytes}").into_bytes()
 }
 
+/// STREAM AEAD tag bytes appended to every frame ciphertext.
+const STREAM_FRAME_TAG_BYTES: usize = 16;
+/// Host-side plaintext frame size. The last frame may be shorter or empty.
+const STREAM_FRAME_PLAINTEXT_BYTES: usize = 1024 * 1024;
+const STREAM_FRAME_MAX_CIPHERTEXT_BYTES: usize =
+    STREAM_FRAME_PLAINTEXT_BYTES + STREAM_FRAME_TAG_BYTES;
 
+/// What a fully consumed frame stream proved.
+struct StreamedFrameSummary {
+    plaintext_sha256: [u8; 32],
+    plaintext_bytes: u64,
+    frames: u32,
+}
+
+/// Incremental decoder for the Host's STREAM-framed attachment object.
+///
+/// Every frame is `u32 big-endian ciphertext_len || ciphertext`. The frame
+/// whose end equals the declared ciphertext length is the final frame, which
+/// lets the decoder select `decrypt_last` without buffering the object. At most
+/// one partial frame (one MiB plus its tag) is retained, and each completed
+/// frame is handed to the caller for immediate staging.
+struct FrameReader {
+    decryptor: Option<DecryptorBE32<ChaCha20Poly1305>>,
+    aad: Vec<u8>,
+    expected_ciphertext_bytes: u64,
+    expected_plaintext_bytes: u64,
+    processed_ciphertext_bytes: u64,
+    pending: Vec<u8>,
+    plaintext: Sha256,
+    plaintext_bytes: u64,
+    frames: u32,
+    finished: bool,
+}
+
+impl FrameReader {
+    fn new(
+        key: &[u8],
+        nonce: &[u8],
+        aad: Vec<u8>,
+        expected_ciphertext_bytes: u64,
+        expected_plaintext_bytes: u64,
+    ) -> CoreResult<Self> {
+        let key: [u8; 32] = key
+            .try_into()
+            .map_err(|_| CoreError::Security("attachment object key is invalid".into()))?;
+        let nonce: [u8; 7] = nonce
+            .try_into()
+            .map_err(|_| CoreError::Security("attachment object nonce is invalid".into()))?;
+        if expected_ciphertext_bytes == 0 {
+            return Err(digest_mismatch(
+                "attachment object length does not match the declared size",
+            ));
+        }
+        Ok(Self {
+            decryptor: Some(DecryptorBE32::new(
+                chacha20poly1305::aead::generic_array::GenericArray::from_slice(&key),
+                chacha20poly1305::aead::generic_array::GenericArray::from_slice(&nonce),
+            )),
+            aad,
+            expected_ciphertext_bytes,
+            expected_plaintext_bytes,
+            processed_ciphertext_bytes: 0,
+            pending: Vec::new(),
+            plaintext: Sha256::new(),
+            plaintext_bytes: 0,
+            frames: 0,
+            finished: false,
+        })
+    }
+
+    /// Append ciphertext bytes and emit each newly completed plaintext frame.
+    ///
+    /// A frame length outside the one-MiB STREAM profile, a frame that would
+    /// exceed the declared ciphertext length, an authentication failure, or a
+    /// byte after the final frame rejects the whole object immediately.
+    fn feed<F>(&mut self, chunk: &[u8], emit: &mut F) -> CoreResult<()>
+    where
+        F: FnMut(&[u8]) -> CoreResult<()>,
+    {
+        if self.finished {
+            return if chunk.is_empty() {
+                Ok(())
+            } else {
+                Err(digest_mismatch("attachment object has trailing ciphertext"))
+            };
+        }
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        self.pending.extend_from_slice(chunk);
+        let mut consumed = 0usize;
+        loop {
+            let remaining = &self.pending[consumed..];
+            if remaining.len() < 4 {
+                break;
+            }
+            let frame_bytes = u32::from_be_bytes(
+                remaining[..4]
+                    .try_into()
+                    .map_err(|_| CoreError::Security("attachment frame is invalid".into()))?,
+            ) as usize;
+            if !(STREAM_FRAME_TAG_BYTES..=STREAM_FRAME_MAX_CIPHERTEXT_BYTES).contains(&frame_bytes)
+            {
+                return Err(CoreError::Security(
+                    "attachment frame length is invalid".into(),
+                ));
+            }
+            let frame_total = 4usize + frame_bytes;
+            let frame_end = self
+                .processed_ciphertext_bytes
+                .checked_add(frame_total as u64)
+                .ok_or_else(|| {
+                    digest_mismatch("attachment object length does not match the declared size")
+                })?;
+            if frame_end > self.expected_ciphertext_bytes {
+                return Err(digest_mismatch(
+                    "attachment frame exceeds the declared ciphertext",
+                ));
+            }
+            if remaining.len() < frame_total {
+                break;
+            }
+            let frame = &remaining[4..frame_total];
+            let is_last = frame_end == self.expected_ciphertext_bytes;
+            let plaintext = if is_last {
+                self.decryptor
+                    .take()
+                    .ok_or_else(|| CoreError::Security("attachment frame is invalid".into()))?
+                    .decrypt_last(AeadPayload {
+                        msg: frame,
+                        aad: &self.aad,
+                    })
+            } else {
+                self.decryptor
+                    .as_mut()
+                    .ok_or_else(|| CoreError::Security("attachment frame is invalid".into()))?
+                    .decrypt_next(AeadPayload {
+                        msg: frame,
+                        aad: &self.aad,
+                    })
+            }
+            .map_err(|_| CoreError::Security("attachment object authentication failed".into()))?;
+            self.processed_ciphertext_bytes = frame_end;
+            self.frames = self
+                .frames
+                .checked_add(1)
+                .ok_or_else(|| CoreError::Security("attachment frame is invalid".into()))?;
+            self.plaintext.update(&plaintext);
+            self.plaintext_bytes = self
+                .plaintext_bytes
+                .checked_add(plaintext.len() as u64)
+                .ok_or_else(|| {
+                    digest_mismatch("attachment object length does not match the declared size")
+                })?;
+            if self.plaintext_bytes > self.expected_plaintext_bytes {
+                return Err(digest_mismatch(
+                    "attachment object length does not match the declared size",
+                ));
+            }
+            self.finished = is_last;
+            consumed += frame_total;
+            emit(&plaintext)?;
+            if self.finished {
+                if consumed != self.pending.len() {
+                    return Err(digest_mismatch("attachment object has trailing ciphertext"));
+                }
+                break;
+            }
+        }
+        self.pending.drain(..consumed);
+        Ok(())
+    }
+
+    /// Prove the stream ended exactly on a final frame and return its summary.
+    fn finish(self) -> CoreResult<StreamedFrameSummary> {
+        if !self.finished || self.processed_ciphertext_bytes != self.expected_ciphertext_bytes {
+            return Err(digest_mismatch("attachment object ciphertext is truncated"));
+        }
+        if !self.pending.is_empty() {
+            return Err(digest_mismatch("attachment object has trailing ciphertext"));
+        }
+        if self.plaintext_bytes != self.expected_plaintext_bytes {
+            return Err(digest_mismatch(
+                "attachment object length does not match the declared size",
+            ));
+        }
+        Ok(StreamedFrameSummary {
+            plaintext_sha256: self.plaintext.finalize().into(),
+            plaintext_bytes: self.plaintext_bytes,
+            frames: self.frames,
+        })
+    }
+}
 
 impl Core {
     /// Download one committed attachment to a local destination.
@@ -1144,25 +1292,77 @@ impl Core {
             total: metadata.size,
         });
 
-        let mut hasher = Sha256::new();
-        let received;
-        let parts;
-        let expected_sha = if let Some(object) = object {
-            let reference = object
-                .object
-                .clone()
-                .ok_or_else(|| CoreError::Security("attachment object is missing".into()))?;
-            let ciphertext = self
-                .access_client()
-                .await?
+        let object = object.ok_or_else(|| {
+            CoreError::InvalidInput("attachment source did not provide a relay object".into())
+        })?;
+        let reference = object
+            .object
+            .clone()
+            .ok_or_else(|| CoreError::Security("attachment object is missing".into()))?;
+        if object.key.len() != 32 || !matches!(object.nonce.len(), 7 | 12) {
+            return Err(CoreError::Security(
+                "attachment object key material is invalid".into(),
+            ));
+        }
+        if object.plaintext_bytes != metadata.size {
+            return Err(digest_mismatch(
+                "attachment object length does not match the declared size",
+            ));
+        }
+        if object.plaintext_sha256.len() != 32 {
+            return Err(digest_mismatch(
+                "attachment object digest does not match the declared digest",
+            ));
+        }
+        let expected_sha = object.plaintext_sha256.clone();
+        let client = self.access_client().await?;
+        let (received, parts, digest) = if object.nonce.len() == 7 {
+            let aad = attachment_stream_aad(&request.reference.attachment_ref, metadata.size);
+            let mut reader = FrameReader::new(
+                &object.key,
+                &object.nonce,
+                aad,
+                reference.ciphertext_bytes,
+                metadata.size,
+            )?;
+            let mut received = 0u64;
+            let stream = client.stream_relay_object(&reference, |chunk| {
+                if cancellation.is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
+                reader.feed(chunk, &mut |plaintext| {
+                    if plaintext.is_empty() {
+                        return Ok(());
+                    }
+                    staging.write_all(plaintext)?;
+                    received += plaintext.len() as u64;
+                    progress(DownloadProgress {
+                        received,
+                        total: metadata.size,
+                    });
+                    Ok(())
+                })
+            });
+            let outcome = tokio::select! {
+                _ = cancellation.cancelled() => return Err(CoreError::Cancelled),
+                result = stream => result,
+            };
+            match outcome {
+                Ok(()) => {}
+                Err(RelayObjectStreamError::Sink(error)) => return Err(error),
+                Err(RelayObjectStreamError::Access(error)) => return Err(error.into()),
+            }
+            let summary = reader.finish()?;
+            (
+                summary.plaintext_bytes,
+                summary.frames,
+                summary.plaintext_sha256,
+            )
+        } else {
+            let ciphertext = client
                 .fetch_relay_object(&reference)
                 .await
                 .map_err(|_| CoreError::Unavailable("attachment object fetch failed".into()))?;
-            if object.key.len() != 32 || object.nonce.len() != 12 {
-                return Err(CoreError::Security(
-                    "attachment object key material is invalid".into(),
-                ));
-            }
             let plaintext = decrypt_attachment_object(
                 &request.reference.attachment_ref,
                 metadata.size,
@@ -1170,21 +1370,16 @@ impl Core {
                 &ciphertext,
             )?;
             staging.write_all(&plaintext)?;
+            let mut hasher = Sha256::new();
             hasher.update(&plaintext);
-            received = plaintext.len() as u64;
-            parts = 1;
+            let received = plaintext.len() as u64;
             progress(DownloadProgress {
                 received,
                 total: metadata.size,
             });
-            object.plaintext_sha256.clone()
-        } else {
-            return Err(CoreError::InvalidInput(
-                "attachment source did not provide a relay object".into(),
-            ));
+            (received, 1, hasher.finalize().into())
         };
 
-        let digest = hasher.finalize();
         if expected_sha.len() != 32 || expected_sha != digest.as_slice() {
             let error =
                 digest_mismatch("attachment content digest does not match the declared digest");
@@ -1289,7 +1484,7 @@ impl Core {
         }
     }
 
-        fn attachment_diagnostic(
+    fn attachment_diagnostic(
         &self,
         stage: &'static str,
         outcome: &'static str,
@@ -1864,6 +2059,138 @@ mod download_tests {
         assert_eq!(std::fs::read(&outcome.path).unwrap(), bytes);
     }
 
+    #[tokio::test]
+    async fn streams_a_multi_frame_object_into_the_verified_final_file() {
+        let (directory, core, access) = paired().await;
+        let bytes = (0..(2 * 1024 * 1024 + 31))
+            .map(|index| (index % 253) as u8)
+            .collect::<Vec<_>>();
+        {
+            let mut host = access.host.lock().unwrap();
+            host.attachment_streaming = true;
+            host.put_attachment(attachment(
+                "session-1",
+                "attachment-1",
+                "stream.bin",
+                bytes.clone(),
+            ));
+        }
+        let destination = directory.path().join("downloads");
+        std::fs::create_dir(&destination).unwrap();
+        let mut progress_events = Vec::new();
+        let outcome = core
+            .download_attachment(request(&destination), &Cancellation::new(), |progress| {
+                progress_events.push(progress.received);
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome.bytes, bytes.len() as u64);
+        assert_eq!(outcome.sha256, crate::util::sha256_hex(&bytes));
+        assert_eq!(std::fs::read(&outcome.path).unwrap(), bytes);
+        assert!(progress_events.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!(progress_events
+            .iter()
+            .any(|received| *received > 0 && *received < outcome.bytes));
+        no_staging(&destination);
+        assert_eq!(access.host.lock().unwrap().attachment_pull_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_plaintext_digest_aborts_the_object_stream_and_cleans_up() {
+        let (directory, core, access) = paired().await;
+        let bytes = vec![3u8; 1024 * 1024 + 7];
+        {
+            let mut host = access.host.lock().unwrap();
+            host.attachment_streaming = true;
+            host.attachment_plaintext_sha256 = Some(vec![0u8; 32]);
+            host.put_attachment(attachment(
+                "session-1",
+                "attachment-1",
+                "wrong-digest.bin",
+                bytes.clone(),
+            ));
+        }
+        let destination = directory.path().join("downloads");
+        std::fs::create_dir(&destination).unwrap();
+        let error = core
+            .download_attachment(request(&destination), &Cancellation::new(), |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "payload_digest_mismatch");
+        assert!(files(&destination).is_empty());
+        no_staging(&destination);
+        assert_eq!(access.host.lock().unwrap().attachment_pull_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn a_frame_stream_truncated_after_its_reference_is_rejected_and_cleans_up() {
+        let (directory, core, access) = paired().await;
+        let bytes = vec![8u8; 4096];
+        {
+            let mut host = access.host.lock().unwrap();
+            host.attachment_streaming = true;
+            // The reference matches the short body, but the frame stream ends
+            // inside its first frame.
+            host.attachment_truncate_ciphertext = Some(10);
+            host.put_attachment(attachment(
+                "session-1",
+                "attachment-1",
+                "truncated.bin",
+                bytes.clone(),
+            ));
+        }
+        let destination = directory.path().join("downloads");
+        std::fs::create_dir(&destination).unwrap();
+        let error = core
+            .download_attachment(request(&destination), &Cancellation::new(), |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "payload_digest_mismatch");
+        assert!(files(&destination).is_empty());
+        no_staging(&destination);
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_the_object_stream_removes_staging() {
+        let (directory, core, access, sink) = paired_with_sink().await;
+        let bytes = vec![6u8; 1024 * 1024 + 5];
+        {
+            let mut host = access.host.lock().unwrap();
+            host.attachment_streaming = true;
+            host.attachment_relay_delay_ms = 200;
+            host.put_attachment(attachment(
+                "session-1",
+                "attachment-1",
+                "cancelled.bin",
+                bytes.clone(),
+            ));
+        }
+        let destination = directory.path().join("downloads");
+        std::fs::create_dir(&destination).unwrap();
+        let cancellation = Cancellation::new();
+        let download = core.download_attachment(request(&destination), &cancellation, |_| {});
+        let cancel_when_started = async {
+            for _ in 0..200 {
+                if access.host.lock().unwrap().relay_object_reads > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            cancellation.cancel();
+        };
+        let (result, ()) = tokio::join!(download, cancel_when_started);
+        assert_eq!(
+            result.unwrap_err().code(),
+            "cancelled",
+            "the object stream must observe cancellation"
+        );
+        assert!(files(&destination).is_empty());
+        no_staging(&destination);
+        let text = serde_json::to_string(&*sink.0.lock().unwrap()).unwrap();
+        assert!(text.contains("\"event\":\"attachment_transfer\""));
+        assert!(text.contains("download_cancel"));
+    }
+
     #[test]
     fn attachment_objects_decrypt_and_reject_tampering() {
         let plaintext = b"sealed attachment".to_vec();
@@ -1895,12 +2222,193 @@ mod download_tests {
         );
         let mut tampered = ciphertext.clone();
         tampered[0] ^= 1;
-        assert!(decrypt_attachment_object(
-            reference,
-            plaintext.len() as u64,
-            &object,
-            &tampered
+        assert!(
+            decrypt_attachment_object(reference, plaintext.len() as u64, &object, &tampered)
+                .is_err()
+        );
+    }
+
+    fn stream_frames(key: &[u8; 32], nonce: &[u8; 7], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+        use chacha20poly1305::aead::stream::EncryptorBE32;
+        let mut encryptor = EncryptorBE32::<ChaCha20Poly1305>::new(
+            chacha20poly1305::aead::generic_array::GenericArray::from_slice(key),
+            chacha20poly1305::aead::generic_array::GenericArray::from_slice(nonce),
+        );
+        let mut output = Vec::new();
+        let mut rest = plaintext;
+        while rest.len() > STREAM_FRAME_PLAINTEXT_BYTES {
+            let (frame, tail) = rest.split_at(STREAM_FRAME_PLAINTEXT_BYTES);
+            let sealed = encryptor
+                .encrypt_next(AeadPayload { msg: frame, aad })
+                .unwrap();
+            output.extend_from_slice(&(sealed.len() as u32).to_be_bytes());
+            output.extend_from_slice(&sealed);
+            rest = tail;
+        }
+        let sealed = encryptor
+            .encrypt_last(AeadPayload { msg: rest, aad })
+            .unwrap();
+        output.extend_from_slice(&(sealed.len() as u32).to_be_bytes());
+        output.extend_from_slice(&sealed);
+        output
+    }
+
+    fn stream_reader(
+        key: &[u8; 32],
+        nonce: &[u8; 7],
+        aad: &[u8],
+        frames: &[u8],
+        plaintext_bytes: u64,
+    ) -> FrameReader {
+        FrameReader::new(
+            key,
+            nonce,
+            aad.to_vec(),
+            frames.len() as u64,
+            plaintext_bytes,
         )
-        .is_err());
+        .unwrap()
+    }
+
+    #[test]
+    fn frame_reader_reassembles_multi_frame_streams_incrementally() {
+        let key = [3u8; 32];
+        let nonce = [4u8; 7];
+        let aad = b"attachment stream aad";
+        let plaintext = vec![7u8; STREAM_FRAME_PLAINTEXT_BYTES * 2 + 17];
+        let frames = stream_frames(&key, &nonce, aad, &plaintext);
+        let mut reader = stream_reader(&key, &nonce, aad, &frames, plaintext.len() as u64);
+        let mut emitted = Vec::new();
+        let mut emitted_frames = 0usize;
+        // Odd chunk sizes split frame headers and ciphertext across feeds.
+        for chunk in frames.chunks(12_345) {
+            reader
+                .feed(chunk, &mut |frame| {
+                    assert!(frame.len() <= STREAM_FRAME_PLAINTEXT_BYTES);
+                    emitted_frames += 1;
+                    emitted.extend_from_slice(frame);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let summary = reader.finish().unwrap();
+        assert_eq!(emitted, plaintext);
+        assert_eq!(emitted_frames, 3);
+        assert_eq!(summary.frames, 3);
+        assert_eq!(summary.plaintext_bytes, plaintext.len() as u64);
+        assert_eq!(
+            summary.plaintext_sha256.as_slice(),
+            Sha256::digest(&plaintext).as_slice()
+        );
+    }
+
+    #[test]
+    fn frame_reader_accepts_an_empty_final_frame() {
+        let key = [3u8; 32];
+        let nonce = [4u8; 7];
+        let aad = b"aad";
+        let frames = stream_frames(&key, &nonce, aad, b"");
+        assert_eq!(frames.len(), 4 + STREAM_FRAME_TAG_BYTES);
+        let mut reader = stream_reader(&key, &nonce, aad, &frames, 0);
+        reader.feed(&frames, &mut |_| Ok(())).unwrap();
+        let summary = reader.finish().unwrap();
+        assert_eq!(summary.plaintext_bytes, 0);
+        assert_eq!(summary.frames, 1);
+        assert_eq!(
+            summary.plaintext_sha256.as_slice(),
+            Sha256::digest(b"").as_slice()
+        );
+    }
+
+    #[test]
+    fn frame_reader_rejects_truncation_trailing_bytes_and_tampering() {
+        let key = [3u8; 32];
+        let nonce = [4u8; 7];
+        let aad = b"aad";
+        let plaintext = b"hello frame stream".to_vec();
+        let frames = stream_frames(&key, &nonce, aad, &plaintext);
+
+        // A cut final frame leaves the stream unterminated even when the
+        // reference declares the full ciphertext length.
+        let truncated = &frames[..frames.len() - 1];
+        let mut reader = FrameReader::new(
+            &key,
+            &nonce,
+            aad.to_vec(),
+            frames.len() as u64,
+            plaintext.len() as u64,
+        )
+        .unwrap();
+        reader.feed(truncated, &mut |_| Ok(())).unwrap();
+        assert!(reader.finish().is_err());
+
+        // Bytes after the final frame are refused even in the same feed.
+        let mut trailing = frames.clone();
+        trailing.push(0);
+        let mut reader = FrameReader::new(
+            &key,
+            &nonce,
+            aad.to_vec(),
+            frames.len() as u64,
+            plaintext.len() as u64,
+        )
+        .unwrap();
+        assert!(reader.feed(&trailing, &mut |_| Ok(())).is_err());
+
+        // A flipped tag byte fails authentication.
+        let mut tampered = frames.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        let mut reader = FrameReader::new(
+            &key,
+            &nonce,
+            aad.to_vec(),
+            tampered.len() as u64,
+            plaintext.len() as u64,
+        )
+        .unwrap();
+        assert!(reader.feed(&tampered, &mut |_| Ok(())).is_err());
+
+        // The declared ciphertext may not be shorter than the frame stream.
+        let mut reader = FrameReader::new(
+            &key,
+            &nonce,
+            aad.to_vec(),
+            frames.len() as u64 - 1,
+            plaintext.len() as u64,
+        )
+        .unwrap();
+        assert!(reader.feed(&frames, &mut |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn frame_reader_rejects_invalid_lengths_and_excess_plaintext() {
+        let key = [3u8; 32];
+        let nonce = [4u8; 7];
+        let aad = b"aad";
+        let plaintext = b"hello".to_vec();
+        let frames = stream_frames(&key, &nonce, aad, &plaintext);
+
+        // Zero and oversized frame lengths are outside the STREAM profile.
+        let mut reader = stream_reader(&key, &nonce, aad, &frames, plaintext.len() as u64);
+        assert!(reader.feed(&[0, 0, 0, 0], &mut |_| Ok(())).is_err());
+        let oversized = ((STREAM_FRAME_MAX_CIPHERTEXT_BYTES + 1) as u32)
+            .to_be_bytes()
+            .to_vec();
+        let mut reader = FrameReader::new(
+            &key,
+            &nonce,
+            aad.to_vec(),
+            oversized.len() as u64 + STREAM_FRAME_MAX_CIPHERTEXT_BYTES as u64,
+            plaintext.len() as u64,
+        )
+        .unwrap();
+        assert!(reader.feed(&oversized, &mut |_| Ok(())).is_err());
+
+        // A stream that decrypts to more plaintext than declared is refused
+        // before anything can be committed.
+        let mut reader =
+            FrameReader::new(&key, &nonce, aad.to_vec(), frames.len() as u64, 4).unwrap();
+        assert!(reader.feed(&frames, &mut |_| Ok(())).is_err());
     }
 }

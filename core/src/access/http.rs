@@ -12,6 +12,7 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Client, StatusCode};
 use ring::signature::Ed25519KeyPair;
 use serde::de::DeserializeOwned;
+use sha2::Sha256;
 use url::Url;
 use whalerein_proto::{
     ErrorCode, ErrorResponse, HostDirectory, HostInfo, HostList, HostRequest, OnlineStatus,
@@ -922,22 +923,7 @@ impl AccessClient {
         &self,
         reference: &PayloadReference,
     ) -> Result<Vec<u8>, AccessError> {
-        let url = self.endpoint(&["v1", "relay", "objects", &reference.object_id])?;
-        let mut request = self
-            .http
-            .get(url)
-            .header(RELAY_EPOCH_HEADER, RELAY_EPOCH_V6.to_string())
-            .header(
-                reqwest::header::ACCEPT,
-                "application/octet-stream, application/json",
-            )
-            .header(TRACE_HEADER, self.trace_id())
-            .timeout(self.transfer_timeout());
-        // The directory rechecks the authenticated Device principal on every
-        // ciphertext release, just like every other request route.
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
-        }
+        let request = self.relay_object_request(reference, self.transfer_timeout())?;
         let response = request
             .send()
             .await
@@ -964,15 +950,105 @@ impl AccessClient {
         }
     }
 
-    /// Read a direct download plan, verify it against the reference, then GET
-    /// the signed URL with exactly the headers the plan lists. The provider
-    /// never receives the WhaleRein bearer.
-    async fn fetch_relay_object_plan(
+    /// Stream one referenced ciphertext into `sink` without buffering it.
+    ///
+    /// The owning Access node chooses between a raw `application/octet-stream`
+    /// response and a short-lived signed download plan. Both representations
+    /// run through the same incremental checks: the reference must not be
+    /// expired, every received byte is counted and hashed, the stream must end
+    /// at exactly `ciphertext_bytes`, and the completed SHA-256 must match the
+    /// reference. A sink failure aborts the transfer and is returned verbatim.
+    pub async fn stream_relay_object<F>(
+        &self,
+        reference: &PayloadReference,
+        sink: F,
+    ) -> Result<(), RelayObjectStreamError>
+    where
+        F: FnMut(&[u8]) -> CoreResult<()>,
+    {
+        validate_stream_reference(reference)?;
+        let request = self.relay_object_request(reference, self.reference_timeout(reference))?;
+        let response = request
+            .send()
+            .await
+            .map_err(|_| AccessError::transport("relay ciphertext fetch failed"))?;
+        if !response.status().is_success() {
+            return Err(parse_error_response(response, MAX_ERROR_BODY_BYTES)
+                .await
+                .into());
+        }
+        match response_content_type(&response) {
+            Some(RelayObjectResponseType::Json) => {
+                let bytes = read_bounded(response, MAX_DOWNLOAD_PLAN_BYTES).await?;
+                let plan: RelayObjectDownloadPlan = crate::api::decode_json(&bytes)?;
+                self.stream_relay_object_plan(reference, plan, sink).await
+            }
+            Some(RelayObjectResponseType::Stream) => {
+                consume_relay_object_stream(response, reference, sink).await
+            }
+            None => {
+                Err(AccessError::protocol("unexpected relay object response representation").into())
+            }
+        }
+    }
+
+    /// Retrieve the direct download plan, validate it against the reference,
+    /// then stream the signed URL with exactly the headers the plan lists. The
+    /// provider never receives the WhaleRein bearer.
+    async fn stream_relay_object_plan<F>(
         &self,
         reference: &PayloadReference,
         plan: RelayObjectDownloadPlan,
-    ) -> Result<Vec<u8>, AccessError> {
-        validate_download_plan(reference, &plan)?;
+        sink: F,
+    ) -> Result<(), RelayObjectStreamError>
+    where
+        F: FnMut(&[u8]) -> CoreResult<()>,
+    {
+        let request = self.relay_object_plan_request(reference, &plan)?;
+        let response = request
+            .send()
+            .await
+            .map_err(|_| AccessError::transport("relay object download failed"))?;
+        if !response.status().is_success() {
+            return Err(parse_error_response(response, MAX_ERROR_BODY_BYTES)
+                .await
+                .into());
+        }
+        consume_relay_object_stream(response, reference, sink).await
+    }
+
+    /// Build the authorized single-object read request. The directory rechecks
+    /// the authenticated Device principal on every ciphertext release, just
+    /// like every other request route.
+    fn relay_object_request(
+        &self,
+        reference: &PayloadReference,
+        timeout: Duration,
+    ) -> Result<reqwest::RequestBuilder, AccessError> {
+        let url = self.endpoint(&["v1", "relay", "objects", &reference.object_id])?;
+        let mut request = self
+            .http
+            .get(url)
+            .header(RELAY_EPOCH_HEADER, RELAY_EPOCH_V6.to_string())
+            .header(
+                reqwest::header::ACCEPT,
+                "application/octet-stream, application/json",
+            )
+            .header(TRACE_HEADER, self.trace_id())
+            .timeout(timeout);
+        if let Some(token) = &self.token {
+            request = request.bearer_auth(token);
+        }
+        Ok(request)
+    }
+
+    /// Validate a direct download plan and build the signed provider request.
+    fn relay_object_plan_request(
+        &self,
+        reference: &PayloadReference,
+        plan: &RelayObjectDownloadPlan,
+    ) -> Result<reqwest::RequestBuilder, AccessError> {
+        validate_download_plan(reference, plan)?;
         let url = signed_url(&plan.url)?;
         let mut request = self
             .http
@@ -981,6 +1057,18 @@ impl AccessClient {
         for header in &plan.headers {
             request = apply_signed_header(request, header, None)?;
         }
+        Ok(request)
+    }
+
+    /// Read a direct download plan, verify it against the reference, then GET
+    /// the signed URL with exactly the headers the plan lists. The provider
+    /// never receives the WhaleRein bearer.
+    async fn fetch_relay_object_plan(
+        &self,
+        reference: &PayloadReference,
+        plan: RelayObjectDownloadPlan,
+    ) -> Result<Vec<u8>, AccessError> {
+        let request = self.relay_object_plan_request(reference, &plan)?;
         let response = request
             .send()
             .await
@@ -1009,6 +1097,12 @@ impl AccessClient {
         let remaining = expires_at_unix_ms.saturating_sub(now_unix_ms());
         let remaining = Duration::from_millis(u64::try_from(remaining).unwrap_or(0));
         self.transfer_timeout().min(remaining)
+    }
+
+    /// A reference is a short-lived capability. A plain HTTP stream is bounded
+    /// by the same deadline as a signed plan so it cannot outlive its grant.
+    fn reference_timeout(&self, reference: &PayloadReference) -> Duration {
+        self.plan_timeout(reference.expires_at_unix_ms)
     }
 
     fn part_timeout(&self, expires_at_unix_ms: i64) -> Duration {
@@ -1463,6 +1557,97 @@ fn response_content_type(response: &reqwest::Response) -> Option<RelayObjectResp
         "application/octet-stream" => Some(RelayObjectResponseType::Stream),
         _ => None,
     }
+}
+
+/// Why one streamed relay-object download stopped.
+///
+/// Transport, protocol and final digest failures stay in the [`AccessError`]
+/// space. A callback failure is returned verbatim so attachment decoding keeps
+/// its own frame or plaintext error instead of a generic transport failure.
+#[derive(Debug)]
+pub enum RelayObjectStreamError {
+    Access(AccessError),
+    Sink(CoreError),
+}
+
+impl From<AccessError> for RelayObjectStreamError {
+    fn from(error: AccessError) -> Self {
+        Self::Access(error)
+    }
+}
+
+impl From<CoreError> for RelayObjectStreamError {
+    fn from(error: CoreError) -> Self {
+        Self::Sink(error)
+    }
+}
+
+/// Reject a reference that cannot describe a complete, live relay object.
+fn validate_stream_reference(reference: &PayloadReference) -> Result<(), AccessError> {
+    if reference.object_id.len() != 32
+        || !reference
+            .object_id
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+        || reference.ciphertext_bytes == 0
+        || reference.sha256.len() != 32
+    {
+        return Err(AccessError::protocol("invalid relay object reference"));
+    }
+    if reference.expires_at_unix_ms <= 0 || reference.expires_at_unix_ms <= now_unix_ms() {
+        return Err(AccessError::protocol("relay object reference has expired"));
+    }
+    Ok(())
+}
+
+/// Deliver one raw ciphertext response to `sink` while checking the reference
+/// incrementally. No body bytes are retained by this function.
+async fn consume_relay_object_stream<F>(
+    mut response: reqwest::Response,
+    reference: &PayloadReference,
+    mut sink: F,
+) -> Result<(), RelayObjectStreamError>
+where
+    F: FnMut(&[u8]) -> CoreResult<()>,
+{
+    if response
+        .content_length()
+        .is_some_and(|length| length != reference.ciphertext_bytes)
+    {
+        return Err(AccessError::protocol(
+            "relay object download length does not match the reference",
+        )
+        .into());
+    }
+    let mut hasher = Sha256::new();
+    let mut received: u64 = 0;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| AccessError::transport("relay object download could not be read"))?
+    {
+        received = received
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(|| AccessError::protocol("relay object length is too large"))?;
+        if received > reference.ciphertext_bytes {
+            return Err(
+                AccessError::protocol("relay object length does not match the reference").into(),
+            );
+        }
+        hasher.update(&chunk);
+        sink(&chunk)?;
+    }
+    if received != reference.ciphertext_bytes {
+        return Err(
+            AccessError::protocol("relay object length does not match the reference").into(),
+        );
+    }
+    if hasher.finalize().as_slice() != reference.sha256.as_slice() {
+        return Err(
+            AccessError::protocol("relay object digest does not match the reference").into(),
+        );
+    }
+    Ok(())
 }
 
 /// Split the complete ciphertext into the ordered part manifest an `s3`
@@ -2324,6 +2509,12 @@ mod relay_tests {
         }
     }
 
+    fn live_reference(bytes: &[u8]) -> PayloadReference {
+        let mut reference = reference(bytes);
+        reference.expires_at_unix_ms = now_unix_ms() + 60_000;
+        reference
+    }
+
     fn reserve_request(body: &[u8]) -> RelayObjectReserveRequest {
         RelayObjectReserveRequest {
             relay_version: RELAY_EPOCH_V6,
@@ -2914,6 +3105,234 @@ mod relay_tests {
         assert!(resolve_reference(&client, &reference(b"payload"), 1024)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn streams_a_direct_object_and_verifies_the_reference() {
+        let body = (0..(3 * 1024 * 1024 + 17))
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
+        let served = body.clone();
+        let server = RawServer::start(move |mock| {
+            assert_eq!(mock.method, "GET");
+            assert!(mock
+                .headers
+                .get("accept")
+                .unwrap()
+                .contains("application/octet-stream"));
+            assert_eq!(
+                mock.headers.get("authorization").unwrap(),
+                "Bearer device-token"
+            );
+            assert_eq!(mock.headers.get("whalerein-relay-epoch").unwrap(), "6");
+            RawResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "application/octet-stream".into())],
+                body: served.clone(),
+            }
+        })
+        .await;
+        let client = AccessClient::new(server.url(), Some("device-token".into())).unwrap();
+        let reference = live_reference(&body);
+        let mut received = Vec::new();
+        let mut chunks = 0usize;
+        client
+            .stream_relay_object(&reference, |chunk| {
+                chunks += 1;
+                received.extend_from_slice(chunk);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(received, body);
+        assert!(chunks >= 1);
+    }
+
+    #[tokio::test]
+    async fn streams_a_signed_plan_object_without_forwarding_the_bearer() {
+        let base = shared_base();
+        let served_base = base.clone();
+        let body = b"plan-stream-object".to_vec();
+        let plan_body = body.clone();
+        let plan_sha = crate::util::sha256(&body).to_vec();
+        let object_id = "b".repeat(32);
+        let server =
+            RawServer::start(
+                move |mock| match (mock.method.as_str(), mock.path.as_str()) {
+                    ("GET", path) if path == format!("/v1/relay/objects/{object_id}") => {
+                        RawResponse::json(
+                            200,
+                            &RelayObjectDownloadPlan {
+                                url: format!("{}/signed/object", base_url(&served_base)),
+                                headers: vec![RelayObjectHeader {
+                                    name: "x-signed".into(),
+                                    value: "yes".into(),
+                                }],
+                                expires_at_unix_ms: now_unix_ms() + 60_000,
+                                ciphertext_bytes: plan_body.len() as u64,
+                                sha256: plan_sha.clone(),
+                                owner_node_id: "node-1".into(),
+                            },
+                        )
+                    }
+                    ("GET", "/signed/object") => {
+                        assert_eq!(mock.headers.get("x-signed").unwrap(), "yes");
+                        assert!(!mock.headers.contains_key("authorization"));
+                        RawResponse {
+                            status: 200,
+                            headers: vec![(
+                                "Content-Type".into(),
+                                "application/octet-stream".into(),
+                            )],
+                            body: plan_body.clone(),
+                        }
+                    }
+                    _ => RawResponse::empty(404),
+                },
+            )
+            .await;
+        *base.lock().unwrap() = Some(server.url().to_string());
+        let client = AccessClient::new(server.url(), Some("device-token".into())).unwrap();
+        let mut received = Vec::new();
+        client
+            .stream_relay_object(&live_reference(&body), |chunk| {
+                received.extend_from_slice(chunk);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(received, body);
+    }
+
+    #[tokio::test]
+    async fn streamed_objects_reject_truncation_extension_and_a_wrong_digest() {
+        for body in [
+            b"payloa".to_vec(),
+            b"payload-plus".to_vec(),
+            b"PAYLOAD".to_vec(),
+        ] {
+            let served = body.clone();
+            let server = RawServer::start(move |_| RawResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "application/octet-stream".into())],
+                body: served.clone(),
+            })
+            .await;
+            let client = AccessClient::new(server.url(), Some("device-token".into())).unwrap();
+            let error = client
+                .stream_relay_object(&live_reference(b"payload"), |_| Ok(()))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    RelayObjectStreamError::Access(ref error)
+                        if error.kind == AccessErrorKind::Protocol
+                ),
+                "{body:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_reference_is_rejected_before_the_request() {
+        let calls = Arc::new(Mutex::new(0u32));
+        let observed = calls.clone();
+        let server = RawServer::start(move |_| {
+            *observed.lock().unwrap() += 1;
+            RawResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "application/octet-stream".into())],
+                body: b"payload".to_vec(),
+            }
+        })
+        .await;
+        let client = AccessClient::new(server.url(), Some("device-token".into())).unwrap();
+        let mut reference = live_reference(b"payload");
+        reference.expires_at_unix_ms = now_unix_ms() - 1;
+        let error = client
+            .stream_relay_object(&reference, |_| Ok(()))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            RelayObjectStreamError::Access(ref error)
+                if error.kind == AccessErrorKind::Protocol
+        ));
+        assert_eq!(*calls.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_sink_failure_aborts_the_stream_and_is_returned_unchanged() {
+        let body = vec![7u8; 2 * 1024 * 1024];
+        let served = body.clone();
+        let server = RawServer::start(move |_| RawResponse {
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/octet-stream".into())],
+            body: served.clone(),
+        })
+        .await;
+        let client = AccessClient::new(server.url(), Some("device-token".into())).unwrap();
+        let error = client
+            .stream_relay_object(&live_reference(&body), |_| Err(CoreError::Cancelled))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            RelayObjectStreamError::Sink(CoreError::Cancelled)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_mismatched_plan_is_rejected_before_the_signed_url_for_streaming() {
+        let signed_calls = Arc::new(Mutex::new(0u32));
+        let observed_signed = signed_calls.clone();
+        let base = shared_base();
+        let served_base = base.clone();
+        let object_id = "b".repeat(32);
+        let server =
+            RawServer::start(
+                move |mock| match (mock.method.as_str(), mock.path.as_str()) {
+                    ("GET", path) if path == format!("/v1/relay/objects/{object_id}") => {
+                        RawResponse::json(
+                            200,
+                            &RelayObjectDownloadPlan {
+                                url: format!("{}/signed/object", base_url(&served_base)),
+                                headers: Vec::new(),
+                                expires_at_unix_ms: now_unix_ms() + 60_000,
+                                ciphertext_bytes: 8,
+                                sha256: crate::util::sha256(b"payload").to_vec(),
+                                owner_node_id: "node-1".into(),
+                            },
+                        )
+                    }
+                    ("GET", "/signed/object") => {
+                        *observed_signed.lock().unwrap() += 1;
+                        RawResponse {
+                            status: 200,
+                            headers: vec![(
+                                "Content-Type".into(),
+                                "application/octet-stream".into(),
+                            )],
+                            body: b"payload".to_vec(),
+                        }
+                    }
+                    _ => RawResponse::empty(404),
+                },
+            )
+            .await;
+        *base.lock().unwrap() = Some(server.url().to_string());
+        let client = AccessClient::new(server.url(), Some("device-token".into())).unwrap();
+        let error = client
+            .stream_relay_object(&live_reference(b"payload"), |_| Ok(()))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            RelayObjectStreamError::Access(ref error)
+                if error.kind == AccessErrorKind::Protocol
+        ));
+        assert_eq!(*signed_calls.lock().unwrap(), 0);
     }
 
     #[tokio::test]

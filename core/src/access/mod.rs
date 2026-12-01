@@ -5,7 +5,9 @@ pub mod mqtt;
 pub(crate) mod tls;
 pub(crate) mod transport;
 
-pub use http::{AccessClient, AccessError, AccessErrorKind, HostDirectoryPreview};
+pub use http::{
+    AccessClient, AccessError, AccessErrorKind, HostDirectoryPreview, RelayObjectStreamError,
+};
 pub use mqtt::{
     backoff_delay, DeliveryClass, DeviceMqttClient, MqttConnectionEvent, MqttSettings,
     PublisherSlot, QueryReply,

@@ -11,6 +11,7 @@ use crate::security::{
     channel_prologue, pairing_prologue, NoiseSession, SecureChannel, StaticIdentity,
 };
 use crate::util::{sha256, sha256_hex};
+use chacha20poly1305::aead::stream::EncryptorBE32;
 use chacha20poly1305::aead::{Aead as _, Payload as AeadPayload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit as _, Nonce};
 use prost::Message;
@@ -283,6 +284,39 @@ struct FakeAttachmentTransfer {
     last_part: Option<whalerein_proto::AttachmentPart>,
 }
 
+/// Host-side STREAM frame size for the segmented attachment object.
+const FAKE_ATTACHMENT_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Encrypt one attachment plaintext with the Host's fragmented STREAM profile.
+fn encrypt_attachment_frames(
+    key: &[u8; 32],
+    nonce: &[u8; 7],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Vec<u8> {
+    let mut encryptor = EncryptorBE32::<ChaCha20Poly1305>::new(
+        chacha20poly1305::aead::generic_array::GenericArray::from_slice(key),
+        chacha20poly1305::aead::generic_array::GenericArray::from_slice(nonce),
+    );
+    let mut output = Vec::new();
+    let mut rest = plaintext;
+    while rest.len() > FAKE_ATTACHMENT_FRAME_BYTES {
+        let (frame, tail) = rest.split_at(FAKE_ATTACHMENT_FRAME_BYTES);
+        let sealed = encryptor
+            .encrypt_next(AeadPayload { msg: frame, aad })
+            .unwrap();
+        output.extend_from_slice(&(sealed.len() as u32).to_be_bytes());
+        output.extend_from_slice(&sealed);
+        rest = tail;
+    }
+    let sealed = encryptor
+        .encrypt_last(AeadPayload { msg: rest, aad })
+        .unwrap();
+    output.extend_from_slice(&(sealed.len() as u32).to_be_bytes());
+    output.extend_from_slice(&sealed);
+    output
+}
+
 pub struct HistoryReadGate {
     pub entered: tokio::sync::oneshot::Sender<()>,
     pub release: tokio::sync::oneshot::Receiver<()>,
@@ -453,6 +487,16 @@ pub struct FakeHost {
     pub attachment_close_calls: usize,
     pub attachment_open_delay_ms: u64,
     pub attachment_pull_delay_ms: u64,
+    /// Emit the segmented STREAM object (7-byte nonce) instead of the legacy
+    /// one-shot object (12-byte nonce).
+    pub attachment_streaming: bool,
+    /// Replace the declared plaintext SHA-256 for verification tests.
+    pub attachment_plaintext_sha256: Option<Vec<u8>>,
+    /// Truncate the framed ciphertext before deriving the reference. The
+    /// reference then matches the short body while the frame stream is cut.
+    pub attachment_truncate_ciphertext: Option<usize>,
+    /// Delay before the relay object body is served.
+    pub attachment_relay_delay_ms: u64,
     pub attachment_duplicate_part_at: Option<usize>,
     pub attachment_gap_part_at: Option<usize>,
     pub attachment_overlap_part_at: Option<usize>,
@@ -564,29 +608,53 @@ impl FakeHost {
             return Err(ErrorCode::PayloadTooLarge);
         }
         let mut key = [7u8; 32];
-        let mut nonce = [9u8; 12];
         key[0] = (self.attachment_counter & 0xff) as u8;
-        nonce[0] = (self.attachment_counter & 0xff) as u8;
-        let aad = format!(
-            "whalerein/attachment/v2|{}|{}",
-            open.attachment_ref,
-            attachment.bytes.len()
-        );
-        let cipher = ChaCha20Poly1305::new((&key).into());
-        let ciphertext = cipher
-            .encrypt(
-                Nonce::from_slice(&nonce),
-                AeadPayload {
-                    msg: &attachment.bytes,
-                    aad: aad.as_bytes(),
-                },
+        let (nonce, mut ciphertext) = if self.attachment_streaming {
+            let mut nonce = [9u8; 7];
+            nonce[0] = (self.attachment_counter & 0xff) as u8;
+            let aad = format!(
+                "whalerein/attachment/v3|{}|{}",
+                open.attachment_ref,
+                attachment.bytes.len()
+            );
+            (
+                nonce.to_vec(),
+                encrypt_attachment_frames(&key, &nonce, aad.as_bytes(), &attachment.bytes),
             )
-            .unwrap();
+        } else {
+            let mut nonce = [9u8; 12];
+            nonce[0] = (self.attachment_counter & 0xff) as u8;
+            let aad = format!(
+                "whalerein/attachment/v2|{}|{}",
+                open.attachment_ref,
+                attachment.bytes.len()
+            );
+            let cipher = ChaCha20Poly1305::new((&key).into());
+            let ciphertext = cipher
+                .encrypt(
+                    Nonce::from_slice(&nonce),
+                    AeadPayload {
+                        msg: &attachment.bytes,
+                        aad: aad.as_bytes(),
+                    },
+                )
+                .unwrap();
+            (nonce.to_vec(), ciphertext)
+        };
+        if let Some(keep) = self.attachment_truncate_ciphertext {
+            ciphertext.truncate(keep.min(ciphertext.len()));
+        }
         let ciphertext_sha = Sha256::digest(&ciphertext).to_vec();
         let object_id = hex::encode(&ciphertext_sha[..16]);
-        self.relay_objects
-            .insert(object_id.clone(), (ciphertext.clone(), 0));
+        self.relay_objects.insert(
+            object_id.clone(),
+            (ciphertext.clone(), self.attachment_relay_delay_ms),
+        );
         self.attachment_counter += 1;
+        let plaintext_sha256 = self
+            .attachment_plaintext_sha256
+            .clone()
+            .unwrap_or_else(|| Sha256::digest(&attachment.bytes).to_vec());
         let transfer_id = String::new();
         self.attachment_transfers.insert(
             transfer_id.clone(),
@@ -623,7 +691,7 @@ impl FakeHost {
                                 }),
                                 key: key.to_vec(),
                                 nonce: nonce.to_vec(),
-                                plaintext_sha256: Sha256::digest(&attachment.bytes).to_vec(),
+                                plaintext_sha256,
                                 plaintext_bytes: attachment.bytes.len() as u64,
                             }),
                         }),
@@ -920,6 +988,10 @@ impl FakeHost {
             attachment_close_calls: 0,
             attachment_open_delay_ms: 0,
             attachment_pull_delay_ms: 0,
+            attachment_streaming: false,
+            attachment_plaintext_sha256: None,
+            attachment_truncate_ciphertext: None,
+            attachment_relay_delay_ms: 0,
             attachment_duplicate_part_at: None,
             attachment_gap_part_at: None,
             attachment_overlap_part_at: None,
