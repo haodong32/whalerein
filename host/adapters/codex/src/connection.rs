@@ -28,7 +28,7 @@ use crate::rpc::{RpcClient, RpcFailure, ServerRequest};
 use crate::types::{
     ApprovalRequest, CapabilitySet, Completeness, Decision, ExecutionOutcome, HistoryCursor,
     HistoryMessage, HistoryPage, InstanceIdentity, Interests, NativeCommand, NativeSessionId,
-    NativeTurnId, QuestionAnswer, QuestionOption, QuestionRequest, QueueEntry, Receipt, RejectCode,
+    NativeTurnId, QuestionAnswer, QuestionOption, QuestionRequest, Receipt, RejectCode,
     RuntimeState, ScopeProof, SessionPage, SessionSummary, SourceEvent, StoreKind, TurnInput,
 };
 use crate::WatchStream;
