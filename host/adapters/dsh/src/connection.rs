@@ -625,6 +625,7 @@ impl AgentConnection for DshConnection {
         tokio::spawn(async move {
             let mut follow = follow;
             let mut approvals = approval_channel;
+            let mut approvals_open = true;
             let mut live = LiveWatch {
                 tx,
                 session: session_id.clone(),
@@ -649,16 +650,21 @@ impl AgentConnection for DshConnection {
                             }
                         }
                     }
-                    event = approvals.next_event() => {
+                    event = approvals.next_event(), if approvals_open => {
                         match event {
                             Ok(Some(event)) => live.handle_approval(event).await,
-                            Ok(None) => {
-                                live.gap("approval subscription ended".into()).await;
-                                break;
-                            }
+                            // Approval delivery is optional for live text and
+                            // history. Keep the follow stream alive when the
+                            // approval channel ends; otherwise a quiet approval
+                            // endpoint would tear down the whole watch.
+                            Ok(None) => approvals_open = false,
                             Err(error) => {
-                                live.gap(format!("approval subscription failed: {}", error.code())).await;
-                                break;
+                                live.gap(format!(
+                                    "approval subscription failed: {}",
+                                    error.code()
+                                ))
+                                .await;
+                                approvals_open = false;
                             }
                         }
                     }
