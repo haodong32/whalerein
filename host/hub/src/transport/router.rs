@@ -3,6 +3,19 @@
 //! The router owns Noise channel state, opens encrypted query/command frames,
 //! dispatches into the Hub service and seals the response. It is independent of
 //! the MQTT client so the same logic is exercised by in-process tests.
+//!
+//! Attachment environment contract (all optional):
+//!
+//! * `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS`: object/cache lifetime, default 12 h.
+//! * `WHALEREIN_ATTACHMENT_MIN_REMAINING_MS`: cache-hit safety margin, default
+//!   5 min; a hit with less lifetime left is re-materialized.
+//! * `WHALEREIN_ATTACHMENT_MAX_BYTES`: local admission limit, default 32 MiB.
+//! * `WHALEREIN_ATTACHMENT_VERIFY_TTL_MS` / `..._NEGATIVE_TTL_MS`: verify result
+//!   cache lifetimes, default 30 s / 15 s.
+//! * `WHALEREIN_ATTACHMENT_VERIFY_CACHE_ENTRIES`: bounded verify cache, 4096.
+//! * `WHALEREIN_HUB_ATTACHMENT_CONCURRENCY`: request/upload task limit, 8.
+//! * `WHALEREIN_HUB_METRICS_ADDR`: loopback Prometheus listener, disabled
+//!   unless set.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -19,7 +32,8 @@ use whalerein_proto::{
     SourceInstance,
 };
 
-use super::access::VerifyOutcome;
+use super::access::{AccessError, VerifyOutcome};
+use super::attachment_metrics::{AttachmentMetrics, UploadFailureReason};
 use super::crypto::{
     channel_prologue, request_aad, CryptoError, HostIdentity, NoiseSession, RequestAad,
     SecureChannel,
@@ -244,7 +258,7 @@ fn attachment_verify_capacity() -> usize {
 const ATTACHMENT_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 /// Native pulls stay well below the 256 KiB DSH bridge frame cap: a 128 KiB
 /// chunk grows to roughly 171 KiB once base64-encoded inside the JSON frame.
-const NATIVE_ATTACHMENT_PULL_BYTES: u32 = 128 * 1024;
+const NATIVE_ATTACHMENT_CHUNK_BYTES: u32 = 128 * 1024;
 
 fn attachment_policy(plaintext_bytes: u64) -> whalerein_proto::AttachmentPolicy {
     // Core rejects a chunk budget above the total, so the policy mirrors the
@@ -422,13 +436,18 @@ impl Drop for OpenAttachmentGuard {
 }
 
 /// One startup and periodic attachment maintenance pass.
-async fn attachment_maintenance_once(hub: &Hub, now: i64) {
+async fn attachment_maintenance_once(
+    hub: &Hub,
+    now: i64,
+    metrics: &AttachmentMetrics,
+) {
     let Some(binding) = hub.authority() else {
         return;
     };
     let authority = binding.authority.as_str();
     if let Ok(purged) = hub.store().purge_expired_attachment_objects(now) {
         if purged > 0 {
+            metrics.ttl_evictions(purged as u64);
             eprintln!("attachment cache purge removed={purged}");
         }
     }
@@ -452,13 +471,16 @@ async fn attachment_maintenance_once(hub: &Hub, now: i64) {
     }
 }
 
-async fn run_attachment_maintenance(hub: std::sync::Weak<Hub>) {
+async fn run_attachment_maintenance(
+    hub: std::sync::Weak<Hub>,
+    metrics: Arc<AttachmentMetrics>,
+) {
     let interval = std::time::Duration::from_secs(60 * 60);
     loop {
         let Some(hub) = hub.upgrade() else {
             return;
         };
-        attachment_maintenance_once(&hub, crate::util::now_unix_ms()).await;
+        attachment_maintenance_once(&hub, crate::util::now_unix_ms(), &metrics).await;
         drop(hub);
         tokio::time::sleep(interval).await;
     }
@@ -491,6 +513,9 @@ pub struct HostRouter {
     attachment_min_remaining_ms: i64,
     attachment_max_bytes: AtomicU64,
     verify_cache: Arc<crate::transport::attachment_verify_cache::AttachmentVerifyCache>,
+    metrics: Arc<AttachmentMetrics>,
+    metrics_addr: Option<String>,
+    metrics_started: AtomicBool,
     maintenance_started: AtomicBool,
     #[cfg(test)]
     spool_fail_next: AtomicBool,
@@ -499,6 +524,16 @@ pub struct HostRouter {
 impl HostRouter {
     pub fn new(hub: Arc<Hub>, host_id: impl Into<String>, identity: HostIdentity) -> Self {
         let attachment_ttl_ms = attachment_ttl_ms();
+        if attachment_ttl_ms > 24 * 60 * 60 * 1000 {
+            eprintln!(
+                "attachment TTL {attachment_ttl_ms} ms exceeds the default Access retention; \n                 verify storage.retention is raised before serving"
+            );
+        }
+        let metrics = Arc::new(AttachmentMetrics::default());
+        let metrics_addr = std::env::var("WHALEREIN_HUB_METRICS_ADDR")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
         let router = Self {
             hub,
             host_id: host_id.into(),
@@ -522,12 +557,40 @@ impl HostRouter {
                     attachment_verify_capacity(),
                 ),
             ),
+            metrics,
+            metrics_addr,
+            metrics_started: AtomicBool::new(false),
             maintenance_started: AtomicBool::new(false),
             #[cfg(test)]
             spool_fail_next: AtomicBool::new(false),
         };
         router.ensure_maintenance();
+        router.ensure_metrics();
         router
+    }
+
+    /// Start the loopback metrics listener once when configured.
+    fn ensure_metrics(&self) {
+        let Some(addr) = self.metrics_addr.clone() else {
+            return;
+        };
+        if self.metrics_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            self.metrics_started.store(false, Ordering::SeqCst);
+            return;
+        };
+        let metrics = Arc::clone(&self.metrics);
+        runtime.spawn(async move {
+            super::attachment_metrics::serve_metrics_at(&addr, metrics).await;
+        });
+    }
+
+    /// Test seam for metrics produced by one router.
+    #[cfg(test)]
+    pub(crate) fn metrics_snapshot(&self) -> String {
+        self.metrics.render()
     }
 
     /// Start the attachment reaper once. Safe to call from synchronous and
@@ -543,8 +606,9 @@ impl HostRouter {
         // Hold only a weak reference: the maintenance loop must never keep the
         // Hub (and its single-writer state lock) alive after the router drops.
         let hub = Arc::downgrade(&self.hub);
+        let metrics = Arc::clone(&self.metrics);
         runtime.spawn(async move {
-            run_attachment_maintenance(hub).await;
+            run_attachment_maintenance(hub, metrics).await;
         });
     }
 
@@ -612,6 +676,7 @@ impl HostRouter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(access);
         self.ensure_maintenance();
+        self.ensure_metrics();
     }
 
     fn access(&self) -> Option<crate::transport::access::AccessClient> {
@@ -645,6 +710,7 @@ impl HostRouter {
     /// without a result (a malformed self-status or an unknown device).
     pub async fn handle(&self, request: HostRequest) -> Option<HostResult> {
         self.ensure_maintenance();
+        self.ensure_metrics();
         if request.request_id.is_empty() || request.request_id.len() > 128 {
             return None;
         }
@@ -2523,10 +2589,15 @@ impl HostRouter {
                 .attachment_flights
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            flights
-                .entry(flight_key.clone())
-                .or_insert_with(|| Arc::new(AttachmentFlight::new()))
-                .clone()
+            match flights.get(&flight_key) {
+                Some(existing) => Arc::clone(existing),
+                None => {
+                    let flight = Arc::new(AttachmentFlight::new());
+                    flights.insert(flight_key.clone(), Arc::clone(&flight));
+                    self.metrics.flight_started();
+                    flight
+                }
+            }
         };
         let result = flight
             .get_or_init(|| async {
@@ -2554,6 +2625,7 @@ impl HostRouter {
                 .is_some_and(|current| Arc::ptr_eq(current, &flight))
             {
                 flights.remove(&flight_key);
+                self.metrics.flight_finished();
             }
         }
         Ok(attachment_open_response(result?))
@@ -2632,6 +2704,7 @@ impl HostRouter {
             guard.close(false).await;
             return Ok(metadata);
         }
+        self.metrics.cache_miss();
         let mut key = [0u8; 32];
         let mut nonce = [0u8; 7];
         crate::util::fill_random(&mut key);
@@ -2649,7 +2722,7 @@ impl HostRouter {
             // the last trustworthy source before spooling starts.
             let mut chunk = self
                 .hub
-                .attachment_pull(device, &opened.handle, 0, NATIVE_ATTACHMENT_PULL_BYTES)
+                .attachment_pull(device, &opened.handle, 0, NATIVE_ATTACHMENT_CHUNK_BYTES)
                 .await
                 .map_err(hub_error)?;
             let declared = if opened.size > 0 {
@@ -2714,7 +2787,7 @@ impl HostRouter {
                         device,
                         &opened.handle,
                         offset,
-                        NATIVE_ATTACHMENT_PULL_BYTES,
+                        NATIVE_ATTACHMENT_CHUNK_BYTES,
                     )
                     .await
                     .map_err(hub_error)?;
@@ -2739,7 +2812,9 @@ impl HostRouter {
         // effective expiry. Access rejects an expiry beyond its configured
         // retention instead of silently shortening it.
         let expires_at = crate::util::now_unix_ms() + self.attachment_ttl_ms;
-        let part_id = hex::encode(sha256_bytes(attachment_ref.as_bytes()));
+        // One stable key per attachment object. Access's wire field still calls
+        // this `partId`, but the Host models one object rather than a part.
+        let attachment_object_key = hex::encode(sha256_bytes(attachment_ref.as_bytes()));
         let object = access
             .upload_attachment_file(
                 spooled.file(),
@@ -2749,13 +2824,19 @@ impl HostRouter {
                 device.as_str(),
                 &session.session_id,
                 channel_id,
-                &part_id,
+                &attachment_object_key,
                 expires_at,
                 trace_id,
                 &self.identity,
             )
             .await
-            .map_err(|_| {
+            .map_err(|error| {
+                self.metrics.upload_failure(match error {
+                    AccessError::Transport(_) => UploadFailureReason::Transport,
+                    AccessError::Rejected { .. } | AccessError::InvalidBody => {
+                        UploadFailureReason::Rejected
+                    }
+                });
                 (
                     ErrorCode::Unavailable,
                     "attachment object upload failed".into(),
@@ -2890,6 +2971,7 @@ impl HostRouter {
         // reproduce the permanent Core failure.
         metadata.media_type =
             crate::transport::attachment_media::normalize_media_type(&metadata.media_type);
+        self.metrics.cache_hit();
         Ok(Some(metadata))
     }
 
@@ -2919,6 +3001,12 @@ impl HostRouter {
                 .await
             {
                 Ok(outcome) => {
+                    match outcome {
+                        VerifyOutcome::Found => self.metrics.verify_found(),
+                        VerifyOutcome::Missing | VerifyOutcome::Mismatch => {
+                            self.metrics.verify_missing()
+                        }
+                    }
                     self.verify_cache.insert(object_id, outcome, crate::util::now_unix_ms());
                     return Ok(outcome);
                 }
@@ -2937,6 +3025,7 @@ impl HostRouter {
             .as_ref()
             .map(Self::access_error_label)
             .unwrap_or("unknown");
+        self.metrics.verify_error();
         eprintln!(
             "attachment verify failed closed object={} class={label}",
             Self::object_label(object_id)
@@ -2963,6 +3052,7 @@ impl HostRouter {
         reason: &str,
     ) {
         if let Some(object_id) = object_id.filter(|object_id| !object_id.is_empty()) {
+            self.metrics.reupload();
             // A verify-derived negative result is exactly what suppresses an
             // immediate second verify of a still-referenced dead object. Only
             // other evictions (corrupt row, explicit invalidation) forget it.
@@ -3102,7 +3192,7 @@ impl HostRouter {
     /// The background loop calls this hourly; tests and operational tooling can
     /// call it directly with a deterministic `now`.
     pub async fn run_attachment_maintenance_at(&self, now_unix_ms: i64) {
-        attachment_maintenance_once(&self.hub, now_unix_ms).await;
+        attachment_maintenance_once(&self.hub, now_unix_ms, &self.metrics).await;
     }
 
     /// Test-only: make the next spool write fail like a full disk.

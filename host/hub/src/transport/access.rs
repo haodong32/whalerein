@@ -8,6 +8,10 @@ use base64::Engine as _;
 
 use super::crypto::HostIdentity;
 
+/// Wire value fixed by `proto/v1/whalerein.proto`. It now names one complete
+/// attachment object, not one transfer part; the string must not change.
+const ATTACHMENT_OBJECT_PURPOSE: &str = "PAYLOAD_PURPOSE_ATTACHMENT_PART";
+
 #[derive(Debug, thiserror::Error)]
 pub enum AccessError {
     #[error("access request failed: {0}")]
@@ -128,20 +132,20 @@ impl AccessClient {
         device_id: &str,
         session_id: &str,
         channel_id: &str,
-        part_id: &str,
+        attachment_object_key: &str,
         expires_at_unix_ms: i64,
         trace_id: &str,
         identity: &HostIdentity,
     ) -> Result<whalerein_proto::PayloadReference, AccessError> {
         use md5::Digest as _;
-        const PART_BYTES: usize = 8 * 1024 * 1024;
+        const UPLOAD_PART_BYTES: usize = 8 * 1024 * 1024;
         // The caller owns the object lifetime. Access enforces its configured
         // retention and rejects an expiry beyond it; the Host must never
         // silently shorten a lifetime the metadata and cache row still carry.
         let expires_at = expires_at_unix_ms;
         let signature_message = |signed_at: i64| {
             format!(
-                "whalerein/v1/relay|reserve|6|{host_id}|{device_id}|{session_id}|{channel_id}|PAYLOAD_PURPOSE_ATTACHMENT_PART|{part_id}|{bytes_len}|{}|{expires_at}|{signed_at}",
+                "whalerein/v1/relay|reserve|6|{host_id}|{device_id}|{session_id}|{channel_id}|{ATTACHMENT_OBJECT_PURPOSE}|{attachment_object_key}|{bytes_len}|{}|{expires_at}|{signed_at}",
                 hex::encode(sha256)
             )
         };
@@ -154,7 +158,7 @@ impl AccessClient {
             let mut intents = Vec::new();
             let mut index = 0u32;
             loop {
-                let mut buffer = vec![0u8; PART_BYTES];
+                let mut buffer = vec![0u8; UPLOAD_PART_BYTES];
                 let read = file
                     .read(&mut buffer)
                     .map_err(|error| AccessError::Transport(error.to_string()))?;
@@ -181,8 +185,9 @@ impl AccessClient {
                 "deviceId": device_id,
                 "sessionId": session_id,
                 "channelId": channel_id,
-                "purpose": "PAYLOAD_PURPOSE_ATTACHMENT_PART",
-                "partId": part_id,
+                "purpose": ATTACHMENT_OBJECT_PURPOSE,
+                // `partId` is the legacy wire field name for the object key.
+                "partId": attachment_object_key,
                 // N6/D8: the conversation scope lets Access fence every object
                 // reserved for one session when that session is deleted.
                 "attachmentScope": session_id,
@@ -406,12 +411,12 @@ impl AccessClient {
         device_id: &str,
         session_id: &str,
         channel_id: &str,
-        part_id: &str,
+        attachment_object_key: &str,
         expires_at_unix_ms: i64,
         identity: &HostIdentity,
     ) -> Result<whalerein_proto::PayloadReference, AccessError> {
         use md5::Digest as _;
-        const PART_BYTES: usize = 8 * 1024 * 1024;
+        const UPLOAD_PART_BYTES: usize = 8 * 1024 * 1024;
         let mut hasher = sha2::Sha256::new();
         hasher.update(bytes);
         let sha256 = hasher.finalize().to_vec();
@@ -421,13 +426,13 @@ impl AccessClient {
         let expires_at = expires_at_unix_ms;
         let signature_message = |signed_at: i64| {
             format!(
-                "whalerein/v1/relay|reserve|6|{host_id}|{device_id}|{session_id}|{channel_id}|PAYLOAD_PURPOSE_ATTACHMENT_PART|{part_id}|{}|{}|{expires_at}|{signed_at}",
+                "whalerein/v1/relay|reserve|6|{host_id}|{device_id}|{session_id}|{channel_id}|{ATTACHMENT_OBJECT_PURPOSE}|{attachment_object_key}|{}|{}|{expires_at}|{signed_at}",
                 bytes.len(),
                 hex::encode(&sha256)
             )
         };
         let mut intents = Vec::new();
-        for (index, part) in bytes.chunks(PART_BYTES).enumerate() {
+        for (index, part) in bytes.chunks(UPLOAD_PART_BYTES).enumerate() {
             let mut md5 = md5::Md5::new();
             md5.update(part);
             intents.push(serde_json::json!({
@@ -443,8 +448,9 @@ impl AccessClient {
                 "deviceId": device_id,
                 "sessionId": session_id,
                 "channelId": channel_id,
-                "purpose": "PAYLOAD_PURPOSE_ATTACHMENT_PART",
-                "partId": part_id,
+                "purpose": ATTACHMENT_OBJECT_PURPOSE,
+                // `partId` is the legacy wire field name for the object key.
+                "partId": attachment_object_key,
                 "attachmentScope": session_id,
                 "ciphertextBytes": bytes.len(),
                 "sha256": STANDARD.encode(&sha256),

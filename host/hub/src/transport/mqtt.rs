@@ -12,13 +12,46 @@ use prost::Message as _;
 use rumqttc::v5::mqttbytes::QoS;
 use rumqttc::v5::{AsyncClient, Event, Incoming, MqttOptions};
 use rumqttc::Transport;
-use tokio::sync::watch;
+use std::sync::Arc;
+use tokio::sync::{watch, Semaphore};
 use whalerein_proto::{HostReady, HostRequest, HostResult, OnlineStatus};
 
 use super::router::HostRouter;
 
 fn outgoing_epoch() -> u32 {
     super::router::relay_version()
+}
+
+/// Default number of attachment (and other request) handlers that may run off
+/// the MQTT event loop at once.
+const DEFAULT_REQUEST_CONCURRENCY: usize = 8;
+
+fn parse_request_concurrency(raw: Option<&str>) -> usize {
+    raw.map(str::trim)
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_REQUEST_CONCURRENCY)
+}
+
+fn request_concurrency() -> usize {
+    parse_request_concurrency(
+        std::env::var("WHALEREIN_HUB_ATTACHMENT_CONCURRENCY")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Await one task while holding a concurrency permit.
+///
+/// The MQTT loop must keep polling keepalives and presence while a slow upload
+/// runs, so every inbound request is dispatched to its own task. The semaphore
+/// bounds how many run at once; excess requests wait instead of starving MQTT.
+async fn run_with_permit<T>(
+    permits: Arc<Semaphore>,
+    task: impl std::future::Future<Output = T>,
+) -> T {
+    let _permit = permits.acquire_owned().await;
+    task.await
 }
 
 /// One MQTT endpoint. Credentials stay in memory and never appear in logs.
@@ -121,6 +154,8 @@ pub async fn run(
     config: MqttConfig,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), MqttError> {
+    let router = Arc::new(router);
+    let permits = Arc::new(Semaphore::new(request_concurrency()));
     let topics = Topics::new(router.host_id());
     let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::unbounded_channel();
     router.set_outbox(outbound_tx);
@@ -219,12 +254,28 @@ pub async fn run(
                                 let Ok(request) = HostRequest::decode(publish.payload.as_ref()) else {
                                     continue;
                                 };
-                                let Some(result) = router.handle(request).await else {
-                                    continue;
-                                };
-                                let _ = client
-                                    .publish(&topics.result, QoS::AtLeastOnce, false, result.encode_to_vec())
-                                    .await;
+                                // Never run a request inline: a 16 MiB attachment
+                                // upload can take tens of seconds on a slow uplink
+                                // and would stop the keepalive/presence polling.
+                                let router = Arc::clone(&router);
+                                let client = client.clone();
+                                let permits = Arc::clone(&permits);
+                                let result_topic = topics.result.clone();
+                                tokio::spawn(async move {
+                                    let Some(result) =
+                                        run_with_permit(permits, router.handle(request)).await
+                                    else {
+                                        return;
+                                    };
+                                    let _ = client
+                                        .publish(
+                                            &result_topic,
+                                            QoS::AtLeastOnce,
+                                            false,
+                                            result.encode_to_vec(),
+                                        )
+                                        .await;
+                                });
                             }
                         }
                         Ok(_) => {}
@@ -309,6 +360,58 @@ mod tests {
 mod retry_tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn request_concurrency_defaults_to_eight_and_rejects_zero() {
+        assert_eq!(super::parse_request_concurrency(None), 8);
+        assert_eq!(super::parse_request_concurrency(Some("3")), 3);
+        assert_eq!(super::parse_request_concurrency(Some("0")), 8);
+        assert_eq!(super::parse_request_concurrency(Some("not-a-number")), 8);
+    }
+
+    #[tokio::test]
+    async fn a_slow_upload_does_not_block_another_request() {
+        let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+        let slow = tokio::spawn(super::run_with_permit(
+            std::sync::Arc::clone(&permits),
+            async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                "upload"
+            },
+        ));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let fast = tokio::spawn(super::run_with_permit(
+            std::sync::Arc::clone(&permits),
+            async { "keepalive" },
+        ));
+        let fast = tokio::time::timeout(Duration::from_millis(100), fast)
+            .await
+            .expect("a second request must be serviced while the upload runs")
+            .unwrap();
+        assert_eq!(fast, "keepalive");
+        assert_eq!(slow.await.unwrap(), "upload");
+    }
+
+    #[tokio::test]
+    async fn the_request_semaphore_bounds_concurrency() {
+        let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let first = tokio::spawn(super::run_with_permit(
+            std::sync::Arc::clone(&permits),
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                1
+            },
+        ));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let second = tokio::spawn(super::run_with_permit(
+            std::sync::Arc::clone(&permits),
+            async { 2 },
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!second.is_finished(), "the second task waits for the permit");
+        assert_eq!(first.await.unwrap(), 1);
+        assert_eq!(second.await.unwrap(), 2);
+    }
 
     #[tokio::test]
     async fn an_unreachable_broker_retries_until_shutdown() {

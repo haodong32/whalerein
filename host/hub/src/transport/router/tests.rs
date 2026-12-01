@@ -4221,6 +4221,17 @@ fn attachment_ttl_defaults_to_twelve_hours_and_is_env_overridable() {
     assert!(super::parse_attachment_ttl(Some("not-a-number")).is_err());
     assert!(super::parse_attachment_ttl(Some("999999999999")).is_err());
     assert_eq!(
+        super::parse_attachment_max_bytes(None).unwrap(),
+        32 * 1024 * 1024
+    );
+    assert_eq!(
+        super::parse_attachment_max_bytes(Some("1024")).unwrap(),
+        1024
+    );
+    assert!(super::parse_attachment_max_bytes(Some("0")).is_err());
+    assert!(super::parse_attachment_max_bytes(Some("-1")).is_err());
+    assert!(super::parse_attachment_max_bytes(Some("x")).is_err());
+    assert_eq!(
         super::attachment_min_remaining_ms(super::ATTACHMENT_OBJECT_TTL_MS),
         5 * 60 * 1000,
         "the default margin is five minutes"
@@ -5060,7 +5071,8 @@ async fn attachment_cache_hit_survives_a_new_router() {
 }
 
 #[tokio::test]
-async fn cached_attachment_object_survives_a_full_restart_and_still_decrypts() {
+/// C1: a real SQLite restart, a new sealed reference and a cache hit.
+async fn c1_restart_with_a_new_sealed_reference_hits_the_sqlite_cache_and_decrypts() {
     let fixture = attachment_fixture().await;
     let (access, requests, server) = serve_recording_attachment_access().await;
     fixture.router.set_access(access.clone());
@@ -5442,6 +5454,41 @@ async fn a_cached_attachment_is_rejected_after_shared_store_consent_is_revoked()
         .attachment_objects_for_session(&authority, &fixture.session_id)
         .unwrap()
         .is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn attachment_metrics_track_hits_misses_verify_and_flights() {
+    let fixture = attachment_fixture().await;
+    let (access, _requests, server) = serve_owned_attachment_access(204).await;
+    fixture.router.set_access(access);
+    fixture.open().await.unwrap();
+    let fresh = fixture.reseal(Some(5));
+    open_attachment_metadata(
+        &fixture.router,
+        &fixture.device_id,
+        &fixture.session_id,
+        &fresh,
+    )
+    .await
+    .unwrap();
+    let text = fixture.router.metrics_snapshot();
+    assert!(
+        text.contains("whalerein_hub_attachment_cache_hits_total 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("whalerein_hub_attachment_cache_misses_total 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("whalerein_hub_attachment_verify_total{result=\"found\"} 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("whalerein_hub_attachment_flights 0"),
+        "{text}"
+    );
     server.abort();
 }
 
