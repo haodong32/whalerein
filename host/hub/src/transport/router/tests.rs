@@ -3915,3 +3915,65 @@ fn delivery_modes_follow_the_native_queue_surface() {
         vec![whalerein_proto::DeliveryMode::StartIfIdle as i32]
     );
 }
+
+#[test]
+fn source_capabilities_project_queue_actions() {
+    let capabilities = super::source_capabilities(&[
+        "queue_list".into(),
+        "queue_edit".into(),
+        "queue_remove".into(),
+        "queue_promote".into(),
+    ]);
+    assert!(capabilities.pending_queue_read);
+    assert!(capabilities.pending_queue_edit);
+    assert!(capabilities.pending_queue_remove);
+    assert!(capabilities.pending_queue_steer);
+}
+
+#[tokio::test]
+async fn queue_response_covers_every_placement_and_action() {
+    let (_hub, router, _device) = fixture().await;
+    let session = crate::PublicSessionId::from_hex("0123456789abcdef0123456789abcdef").unwrap();
+    let receipt = crate::OperationReceipt {
+        operation_id: "op".into(),
+        state: crate::ReceiptState::Confirmed,
+        instance: None,
+        session: Some(session.clone()),
+        detail: None,
+        result: Some(serde_json::json!([
+            {
+                "native_id": "a", "position": 0, "text": "a",
+                "placement": "steering", "actions": ["remove"], "blocks": []
+            },
+            {
+                "native_id": "b", "position": 1, "text": "b",
+                "placement": "context", "actions": ["promote"], "blocks": []
+            },
+            {
+                "native_id": "c", "position": 2, "text": "c",
+                "placement": "unspecified", "actions": [], "blocks": []
+            }
+        ])),
+    };
+    let response = router.queue_response(&receipt, None).unwrap();
+    let response_payload::Payload::PendingQueue(queue) = response.payload.unwrap() else {
+        panic!("queue");
+    };
+    assert_eq!(queue.items.len(), 3);
+    assert_eq!(
+        queue.items[0].placement,
+        whalerein_proto::QueuePlacement::Steering as i32
+    );
+    assert_eq!(
+        queue.items[1].placement,
+        whalerein_proto::QueuePlacement::Context as i32
+    );
+    assert_eq!(
+        queue.items[2].placement,
+        whalerein_proto::QueuePlacement::Unspecified as i32
+    );
+    assert_eq!(
+        queue.items[1].actions,
+        vec![whalerein_proto::QueueAction::Promote as i32]
+    );
+}
