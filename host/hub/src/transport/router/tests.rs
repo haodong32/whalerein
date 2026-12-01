@@ -5612,7 +5612,70 @@ async fn a_rejected_attachment_upload_is_unavailable() {
     let (code, detail) = fixture.open().await.unwrap_err();
     assert_eq!(code, whalerein_proto::ErrorCode::Unavailable);
     assert!(detail.contains("upload failed"), "{detail}");
+    assert_eq!(
+        fixture.adapter.attachment_close_count("reg-a"),
+        1,
+        "a failed upload closes the native handle exactly once"
+    );
+    assert_eq!(open_attachments_in(&fixture), 0, "no handle stays open");
+    let connection = rusqlite::Connection::open(fixture.database()).unwrap();
+    let rows: i64 = connection
+        .query_row("SELECT COUNT(*) FROM attachment_objects", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 0, "a failed upload never persists a cache row");
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_spool_write_failure_closes_the_native_handle_and_caches_nothing() {
+    let fixture = attachment_fixture().await;
+    let (access, server) = serve_fixed_attachment_access(0).await;
+    fixture.router.set_access(access);
+    fixture.router.fail_next_spool_writes();
+    let (code, detail) = fixture.open().await.unwrap_err();
+    assert_eq!(code, whalerein_proto::ErrorCode::Internal);
+    assert!(detail.contains("spool"), "{detail}");
+    assert_eq!(
+        fixture.adapter.attachment_close_count("reg-a"),
+        1,
+        "a failed spool closes the native handle exactly once"
+    );
+    assert_eq!(fixture.adapter.attachment_open_count("reg-a"), 1);
+    assert_eq!(open_attachments_in(&fixture), 0, "no handle stays open");
+    let connection = rusqlite::Connection::open(fixture.database()).unwrap();
+    let rows: i64 = connection
+        .query_row("SELECT COUNT(*) FROM attachment_objects", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 0, "a failed spool never persists a cache row");
+    server.abort();
+}
+
+#[tokio::test]
+async fn the_maintenance_reaper_closes_handles_that_outlive_the_ttl() {
+    let fixture = attachment_fixture().await;
+    let opened = fixture
+        .hub
+        .attachment_open(&fixture.device_id, &fixture.session_id, &fixture_native(None))
+        .await
+        .unwrap();
+    assert_eq!(open_attachments_in(&fixture), 1);
+    fixture
+        .router
+        .run_attachment_maintenance_at(
+            crate::util::now_unix_ms() + super::ATTACHMENT_OBJECT_TTL_MS + 1,
+        )
+        .await;
+    assert_eq!(open_attachments_in(&fixture), 0, "the reaper closes the row");
+    assert_eq!(
+        fixture.adapter.attachment_close_count("reg-a"),
+        1,
+        "the reaper asks the adapter to close the leaked native reader"
+    );
+    let _ = opened;
 }
 
 fn cached_key(

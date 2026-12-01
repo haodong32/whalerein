@@ -114,7 +114,7 @@ impl Spooler {
     /// Replace the writable handle with a read-only one so `push` fails exactly
     /// like a full or unwritable disk would.
     #[cfg(test)]
-    fn fail_writes(&mut self) -> std::io::Result<()> {
+    pub(crate) fn fail_writes(&mut self) -> std::io::Result<()> {
         self.file = Some(File::open(self.path())?);
         Ok(())
     }

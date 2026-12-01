@@ -2258,6 +2258,47 @@ impl Store {
         }
     }
 
+    /// Handles whose native reader stayed open past the attachment TTL.
+    ///
+    /// A failed materialization must close its handle, but a process crash or
+    /// cancelled task cannot run that close. Startup and periodic maintenance
+    /// reaps these rows so a leaked native reader never survives indefinitely.
+    pub fn stale_open_attachments(
+        &self,
+        authority: &str,
+        older_than: i64,
+    ) -> StoreResult<Vec<String>> {
+        let connection = self.lock();
+        let mut statement = connection.prepare(
+            "SELECT handle FROM attachments
+             WHERE authority = ?1 AND open = 1 AND updated_at <= ?2
+             ORDER BY updated_at LIMIT 256",
+        )?;
+        let rows = statement
+            .query_map(params![authority, older_than], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Count native attachment handles still marked open for one authority.
+    pub fn count_open_attachments(&self, authority: &str) -> StoreResult<u64> {
+        Ok(self.lock().query_row(
+            "SELECT COUNT(*) FROM attachments WHERE authority = ?1 AND open = 1",
+            params![authority],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Count unexpired cached attachment objects for one authority.
+    pub fn count_attachment_objects(&self, authority: &str, now: i64) -> StoreResult<u64> {
+        Ok(self.lock().query_row(
+            "SELECT COUNT(*) FROM attachment_objects
+             WHERE authority = ?1 AND expires_at > ?2",
+            params![authority, now],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn delete_attachment_object(&self, authority: &str, cache_key: &str) -> StoreResult<()> {
         self.lock().execute(
             "DELETE FROM attachment_objects WHERE authority = ?1 AND cache_key = ?2",

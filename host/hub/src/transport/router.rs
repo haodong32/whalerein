@@ -5,6 +5,7 @@
 //! the MQTT client so the same logic is exercised by in-process tests.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
@@ -266,6 +267,87 @@ fn attachment_flight_key(
 type AttachmentFlight =
     tokio::sync::OnceCell<Result<whalerein_proto::AttachmentMetadata, (ErrorCode, String)>>;
 
+/// Owns one opened native attachment handle until it is closed exactly once.
+///
+/// Every fallible step after `attachment_open` may return early. The guard
+/// closes the native handle on the success path, and its `Drop` spawns the same
+/// close if the materialization future is cancelled or panics, so a failed
+/// pull, spool or upload never leaks a native reader or an `open=1` row.
+struct OpenAttachmentGuard {
+    hub: Arc<Hub>,
+    device: DeviceId,
+    handle: Option<String>,
+}
+
+impl OpenAttachmentGuard {
+    fn new(hub: Arc<Hub>, device: &DeviceId, handle: &str) -> Self {
+        Self {
+            hub,
+            device: device.clone(),
+            handle: Some(handle.to_string()),
+        }
+    }
+
+    async fn close(&mut self, cancel: bool) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        let _ = self.hub.attachment_close(&self.device, &handle, cancel).await;
+    }
+}
+
+impl Drop for OpenAttachmentGuard {
+    fn drop(&mut self) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        let hub = Arc::clone(&self.hub);
+        let device = self.device.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = hub.attachment_close(&device, &handle, true).await;
+            });
+        }
+    }
+}
+
+/// One startup and periodic attachment maintenance pass.
+async fn attachment_maintenance_once(hub: &Hub, now: i64) {
+    let Some(binding) = hub.authority() else {
+        return;
+    };
+    let authority = binding.authority.as_str();
+    if let Ok(purged) = hub.store().purge_expired_attachment_objects(now) {
+        if purged > 0 {
+            eprintln!("attachment cache purge removed={purged}");
+        }
+    }
+    let cutoff = now.saturating_sub(ATTACHMENT_OBJECT_TTL_MS);
+    if let Ok(handles) = hub.store().stale_open_attachments(authority, cutoff) {
+        for handle in handles {
+            if hub
+                .reap_attachment(&binding.authority, &handle)
+                .await
+                .is_ok()
+            {
+                eprintln!("attachment reaper closed one leaked native handle");
+            }
+        }
+    }
+}
+
+async fn run_attachment_maintenance(hub: std::sync::Weak<Hub>) {
+    let interval = std::time::Duration::from_secs(60 * 60);
+    loop {
+        let Some(hub) = hub.upgrade() else {
+            return;
+        };
+        attachment_maintenance_once(&hub, crate::util::now_unix_ms()).await;
+        drop(hub);
+        tokio::time::sleep(interval).await;
+    }
+}
+
 pub struct HostRouter {
     hub: Arc<Hub>,
     host_id: String,
@@ -277,13 +359,16 @@ pub struct HostRouter {
     watches: Mutex<HashMap<String, WatchEntry>>,
     cloud_route: Mutex<Option<CloudRoute>>,
     outbox: Mutex<Option<mpsc::UnboundedSender<Outbound>>>,
-    access: Mutex<Option<crate::transport::access::AccessClient>>,
+    access: Arc<Mutex<Option<crate::transport::access::AccessClient>>>,
     attachment_flights: Mutex<HashMap<String, Arc<AttachmentFlight>>>,
+    maintenance_started: AtomicBool,
+    #[cfg(test)]
+    spool_fail_next: AtomicBool,
 }
 
 impl HostRouter {
     pub fn new(hub: Arc<Hub>, host_id: impl Into<String>, identity: HostIdentity) -> Self {
-        Self {
+        let router = Self {
             hub,
             host_id: host_id.into(),
             identity,
@@ -294,9 +379,32 @@ impl HostRouter {
             watches: Mutex::new(HashMap::new()),
             cloud_route: Mutex::new(None),
             outbox: Mutex::new(None),
-            access: Mutex::new(None),
+            access: Arc::new(Mutex::new(None)),
             attachment_flights: Mutex::new(HashMap::new()),
+            maintenance_started: AtomicBool::new(false),
+            #[cfg(test)]
+            spool_fail_next: AtomicBool::new(false),
+        };
+        router.ensure_maintenance();
+        router
+    }
+
+    /// Start the attachment reaper once. Safe to call from synchronous and
+    /// asynchronous contexts; without a Tokio runtime it retries later.
+    fn ensure_maintenance(&self) {
+        if self.maintenance_started.swap(true, Ordering::SeqCst) {
+            return;
         }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            self.maintenance_started.store(false, Ordering::SeqCst);
+            return;
+        };
+        // Hold only a weak reference: the maintenance loop must never keep the
+        // Hub (and its single-writer state lock) alive after the router drops.
+        let hub = Arc::downgrade(&self.hub);
+        runtime.spawn(async move {
+            run_attachment_maintenance(hub).await;
+        });
     }
 
     pub fn set_cloud_route(&self, route: CloudRoute) {
@@ -362,6 +470,7 @@ impl HostRouter {
             .access
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(access);
+        self.ensure_maintenance();
     }
 
     fn access(&self) -> Option<crate::transport::access::AccessClient> {
@@ -394,6 +503,7 @@ impl HostRouter {
     /// Handle one inbound `HostRequest`. `None` means the request is dropped
     /// without a result (a malformed self-status or an unknown device).
     pub async fn handle(&self, request: HostRequest) -> Option<HostResult> {
+        self.ensure_maintenance();
         if request.request_id.is_empty() || request.request_id.len() > 128 {
             return None;
         }
@@ -2331,6 +2441,7 @@ impl HostRouter {
             .attachment_open(device, &session.session_id, native_ref)
             .await
             .map_err(hub_error)?;
+        let mut guard = OpenAttachmentGuard::new(Arc::clone(&self.hub), device, &opened.handle);
         let cache_key = attachment_cache_key(
             &self.host_id,
             authority,
@@ -2354,57 +2465,60 @@ impl HostRouter {
             )
             .await
         {
-            self.close_opened_attachment(device, &opened.handle).await?;
+            guard.close(false).await;
             return Ok(metadata);
         }
-        let access = self
-            .access
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-            .ok_or((
-                ErrorCode::Unavailable,
-                "attachment object transport is not configured".into(),
-            ))?;
         let mut key = [0u8; 32];
         let mut nonce = [0u8; 7];
         crate::util::fill_random(&mut key);
         crate::util::fill_random(&mut nonce);
         let aad = attachment_aad(&nonce, opened.size);
-        let mut spooler = crate::transport::attachment_spool::Spooler::create(&key, &nonce, &aad)
-            .map_err(|_| (ErrorCode::Internal, "attachment spool failed".into()))?;
-        let mut offset = 0u64;
-        loop {
-            let chunk = self
-                .hub
-                .attachment_pull(device, &opened.handle, offset, NATIVE_ATTACHMENT_PULL_BYTES)
-                .await
-                .map_err(hub_error)?;
-            spooler
-                .push(&chunk.data)
-                .map_err(|_| (ErrorCode::Internal, "attachment spool write failed".into()))?;
-            offset = chunk
-                .offset
-                .checked_add(chunk.data.len() as u64)
-                .ok_or((ErrorCode::Internal, "attachment offset overflow".into()))?;
-            if chunk.final_chunk {
-                break;
+        // Every fallible step stays inside this block. The guard is closed once
+        // after the block settles, on both the success and the error path.
+        let spooled = async {
+            let access = self.access().ok_or((
+                ErrorCode::Unavailable,
+                "attachment object transport is not configured".into(),
+            ))?;
+            let mut spooler =
+                crate::transport::attachment_spool::Spooler::create(&key, &nonce, &aad)
+                    .map_err(|_| (ErrorCode::Internal, "attachment spool failed".into()))?;
+            #[cfg(test)]
+            if self.spool_fail_next.swap(false, Ordering::SeqCst) {
+                spooler
+                    .fail_writes()
+                    .map_err(|_| (ErrorCode::Internal, "attachment spool failed".into()))?;
             }
-            if chunk.data.is_empty() {
-                let _ = self
+            let mut offset = 0u64;
+            loop {
+                let chunk = self
                     .hub
-                    .attachment_close(device, &opened.handle, true)
-                    .await;
-                return Err((ErrorCode::Internal, "attachment made no progress".into()));
+                    .attachment_pull(device, &opened.handle, offset, NATIVE_ATTACHMENT_PULL_BYTES)
+                    .await
+                    .map_err(hub_error)?;
+                spooler
+                    .push(&chunk.data)
+                    .map_err(|_| (ErrorCode::Internal, "attachment spool write failed".into()))?;
+                offset = chunk
+                    .offset
+                    .checked_add(chunk.data.len() as u64)
+                    .ok_or((ErrorCode::Internal, "attachment offset overflow".into()))?;
+                if chunk.final_chunk {
+                    break;
+                }
+                if chunk.data.is_empty() {
+                    return Err((ErrorCode::Internal, "attachment made no progress".into()));
+                }
             }
+            let spooled = spooler
+                .finish()
+                .map_err(|_| (ErrorCode::Internal, "attachment spool finish failed".into()))?;
+            Ok::<_, (ErrorCode, String)>((spooled, access))
         }
-        let spooled = spooler
-            .finish()
-            .map_err(|_| (ErrorCode::Internal, "attachment spool finish failed".into()))?;
-        let _ = self
-            .hub
-            .attachment_close(device, &opened.handle, false)
-            .await;
+        .await;
+        guard.close(false).await;
+        let (spooled, access) = spooled?;
+        let spooled = spooled;
         // Access, the returned metadata and the durable cache row share one
         // effective expiry. Access rejects an expiry beyond its configured
         // retention instead of silently shortening it.
@@ -2453,18 +2567,6 @@ impl HostRouter {
         // cache entry only costs one future re-upload.
         self.persist_attachment_object(authority, &cache_key, &metadata, &key, expires_at);
         Ok(metadata)
-    }
-
-    /// Close one native handle opened for a failed or unnecessary transfer.
-    async fn close_opened_attachment(
-        &self,
-        device: &DeviceId,
-        handle: &str,
-    ) -> Result<(), (ErrorCode, String)> {
-        self.hub
-            .attachment_close(device, handle, false)
-            .await
-            .map_err(|_| (ErrorCode::Internal, "attachment close failed".into()))
     }
 
     /// Load one durable cache entry, prove the Access object still exists and
@@ -2581,6 +2683,20 @@ impl HostRouter {
             AccessError::Rejected { .. } => "rejected",
             AccessError::InvalidBody => "invalid body",
         }
+    }
+
+    /// Run one attachment maintenance pass with an injected clock.
+    ///
+    /// The background loop calls this hourly; tests and operational tooling can
+    /// call it directly with a deterministic `now`.
+    pub async fn run_attachment_maintenance_at(&self, now_unix_ms: i64) {
+        attachment_maintenance_once(&self.hub, now_unix_ms).await;
+    }
+
+    /// Test-only: make the next spool write fail like a full disk.
+    #[cfg(test)]
+    pub(crate) fn fail_next_spool_writes(&self) {
+        self.spool_fail_next.store(true, Ordering::SeqCst);
     }
 
     /// Drop one durable attachment object cache entry.

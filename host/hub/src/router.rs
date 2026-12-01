@@ -934,6 +934,41 @@ impl Hub {
         })
     }
 
+    /// Close one leaked native attachment handle without a device grant.
+    ///
+    /// This is the maintenance seam for rows that a crash or cancelled task
+    /// left open past the attachment TTL. It still requires the same adapter
+    /// incarnation that opened the handle before calling the native close, and
+    /// always clears the local `open` flag.
+    pub(crate) async fn reap_attachment(
+        &self,
+        authority: &crate::types::AuthorityId,
+        handle: &str,
+    ) -> HubResult<()> {
+        self.ensure_open()?;
+        let Some(row) = self.store.attachment(authority.as_str(), handle)? else {
+            return Ok(());
+        };
+        if !row.open {
+            return Ok(());
+        }
+        if let Ok(Some(instance)) = self
+            .store
+            .instance_by_registration(authority.as_str(), &row.registration)
+        {
+            if instance.incarnation == row.incarnation {
+                if let Ok(Some(attached)) = self.registry.live(authority, &instance.public_id) {
+                    let _ = attached
+                        .connection
+                        .close_attachment(&row.native_handle, true)
+                        .await;
+                }
+            }
+        }
+        self.store.close_attachment(authority.as_str(), handle)?;
+        Ok(())
+    }
+
     pub async fn attachment_close(
         &self,
         device: &DeviceId,
