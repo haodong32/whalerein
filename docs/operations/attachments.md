@@ -1,0 +1,196 @@
+# Attachment object transport: deployment and operations
+
+This page covers the operator-facing contract for DSH attachment objects:
+the verify route, Access storage settings, Tencent COS permissions and
+addressing, Host/Access metrics, alert loading and troubleshooting. It is the
+runbook referenced by `deploy/prometheus/attachment-alerts.yaml` and by the
+end-to-end harness.
+
+Background: [attachment object design](../architecture/hub.md) and
+[deployment](../deploy.md). The executable evidence is
+`tools/e2e/attachment-cos/run.sh`; its README lists what each scenario proves.
+
+## Routes
+
+Every relay request carries `WhaleRein-Relay-Epoch: 6`.
+
+| Method | Route | Owner | Purpose |
+| --- | --- | --- | --- |
+| `POST` | `/v1/relay/objects` | Host (Ed25519-signed) | Reserve one ciphertext object and receive upload grants. |
+| `PUT` | signed provider URL (s3) or `/v1/relay/objects/{id}` (access-http) | Host | Upload one part/body. |
+| `POST` | `/v1/relay/objects/{id}/finish` | Host | Publish the exact ciphertext digest and length. |
+| `GET` | `/v1/relay/objects/{id}` | Device bearer | Issue a download plan (`s3`) or stream ciphertext (`access-http`). |
+| `POST` | `/v1/relay/objects/{id}/verify` | Host (Ed25519-signed) | Prove a cached object still exists at the provider. Returns `204` or `404`; never a plan, URL or body. |
+| `DELETE` | `/v1/relay/objects/{id}` | Host or owning device | Cancel/delete one object; idempotent. |
+
+The verify route is intentionally separate from `GET` so a Host cache hit does
+not mint a download plan for an object that vanished. On `404` the Host drops
+its durable cache row and re-materializes the attachment. A transient verify
+failure is fail-closed after bounded retries (D6); it must not keep returning a
+reference the provider no longer serves. The provider check is `HeadObject` on
+S3/COS and `stat` on the local payload backend.
+
+## Access settings
+
+The relevant `access/config.yaml` block:
+
+```yaml
+storage:
+  backend: "s3"                  # or "access-http"; deployment-fixed
+  retention: 24h                 # hard lifetime cap; a Host expiry beyond it is rejected
+  cleanup_interval: 30s
+  upload_timeout: 2m             # stale uploads are reconciled after this window
+  max_object_bytes: 16777216     # ciphertext bytes; keep at or below the profile envelope
+  max_host_bytes: 268435456
+  max_node_bytes: 1073741824
+  s3:
+    bucket: "${WHALEREIN_S3_BUCKET:-}"
+    region: "${WHALEREIN_S3_REGION:-}"
+    endpoint: ""                 # provider default, or an absolute S3-compatible URL
+    force_path_style: false      # must stay false for Tencent COS
+    prefix: "whalerein-relay"
+    presign_ttl: 10m
+    access_key_id: "${WHALEREIN_S3_ACCESS_KEY_ID:-}"
+    secret_access_key: "${WHALEREIN_S3_SECRET_ACCESS_KEY:-}"
+    session_token: "${WHALEREIN_S3_SESSION_TOKEN:-}"
+```
+
+`storage.retention` must be at least the Host attachment object TTL. The Host
+default TTL is short enough that Access retention should keep a margin; the
+planned override contract is `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS` (milliseconds,
+positive, at most the remaining Access retention). Until that override lands,
+do not shorten Access retention below the Host TTL or reservations will be
+rejected with `expiry exceeds the node retention`.
+
+`upload_timeout` bounds how long a reservation may stay without finishing
+before restart reconciliation can fence it. Set it well below `retention`.
+
+## Host settings
+
+| Variable | Purpose |
+| --- | --- |
+| `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS` | Object/cache lifetime override in milliseconds (contract; see gap ledger D4). |
+| `WHALEREIN_HUB_METRICS_ADDR` | Enables a localhost-only Prometheus `/metrics` endpoint, for example `127.0.0.1:9464`. |
+| `WHALEREIN_HUB_STATE_DIR` | Durable Host state; the attachment cache lives in `host/hub.sqlite`. |
+| `WHALEREIN_HUB_ACCESS` | Access public base URL used for reserve/verify/delete. |
+
+The Host writes spool files under its process `TMPDIR` and removes them on
+success, failure and drop. Point `TMPDIR` at a volume with headroom for one
+attachment at a time; the Host has no separate spool-directory setting today.
+
+## Tencent COS permissions
+
+Use a dedicated bucket/prefix and a least-privilege policy. A single-node
+deployment needs these object actions on `whalerein-relay/*` (the configured
+`storage.s3.prefix`):
+
+```text
+HeadObject
+GetObject
+PutObject
+DeleteObject
+AbortMultipartUpload
+ListMultipartUploads
+```
+
+`ListMultipartUploads` is required for cleanup verification and for proving a
+killed upload left no incomplete multipart. `ListBucket` on the same prefix is
+needed by the acceptance harness' cleanup helper (and by any operator tooling
+that lists the prefix); Access itself uses the exact object keys and does not
+rely on `ListBucket`. Multipart uploads also need `CreateMultipartUpload`,
+`UploadPart` and `CompleteMultipartUpload`; COS maps these to the `PutObject`
+family for a presigned part URL. The provider acceptance probe in
+`access/internal/s3payload` should be run once per target bucket.
+
+The bucket must allow the deployment's clock skew. An Access node with a clock
+more than the presign window ahead/behind the provider will fail signature
+validation; see the clock-skew drill.
+
+## Addressing constraint (H4)
+
+**Tencent COS requires virtual-hosted-style addressing.** Path-style requests
+fail with `PathStyleDomainForbidden`. Keep:
+
+```yaml
+storage:
+  s3:
+    endpoint: "https://cos.ap-beijing.myqcloud.com"
+    force_path_style: false
+```
+
+The bucket is selected by the endpoint/host, not by a `/bucket/key` path. Do
+not put a bucket name in `endpoint` for COS. Access validates the bucket,
+region, credentials and prefix before listening, but it cannot prove provider
+addressing policy from local config: `force_path_style: true` is accepted by
+`-check-config` and only fails at the provider. The acceptance harness refuses
+to run against a `myqcloud.com` endpoint with path style enabled; operators
+should apply the same gate before rollout.
+
+Path-style is supported only for S3-compatible providers that require it (for
+example MinIO). Set `force_path_style: true` and a base endpoint there, and run
+the compatibility drill in
+[attachment fault drills](attachment-drills.md#s3-compatible-provider-minio-or-aws).
+
+## Metrics and alerts
+
+Access exports:
+
+```text
+whalerein_relay_attachment_reservations_total{mode,result}
+whalerein_relay_attachment_ready_bytes_total
+whalerein_relay_attachment_fetches_total{result}
+whalerein_relay_attachment_plans_total{result}
+whalerein_relay_attachment_verifications_total{result}   # found | missing | error
+payload_cleanup_retries_total
+payload_reconcile_actions_total{action}
+```
+
+The Host contract (when `WHALEREIN_HUB_METRICS_ADDR` is enabled) is documented
+in `tools/e2e/attachment-cos/host-metrics-contract.md`: cache hits/misses,
+verify outcomes, re-uploads, upload failures and active flights.
+
+Load the alert rules:
+
+```bash
+# Validate first.
+promtool check rules deploy/prometheus/attachment-alerts.yaml
+
+# Prometheus server: add to prometheus.yml and reload.
+rule_files:
+  - /etc/whalerein/attachment-alerts.yaml
+curl -X POST http://127.0.0.1:9090/-/reload
+
+# Prometheus Operator: ship the file as a PrometheusRule instead.
+kubectl -n monitoring create configmap whalerein-attachment-alerts \
+  --from-file=attachment-alerts.yaml=deploy/prometheus/attachment-alerts.yaml
+```
+
+The alerts cover verify failures, upload/reservation failures, a cache-miss
+storm, and cleanup/reconciliation failures. The Host rules evaluate to no data
+until the Host metrics endpoint exists; that is a missing signal, not a pass.
+
+## Troubleshooting
+
+| Symptom | Likely cause | Action |
+| --- | --- | --- |
+| Downloads fail after a cache hit; verify logs `missing` | Provider object deleted/expired, lifecycle policy shorter than Access retention, or a wrong prefix | Check bucket lifecycle and prefix. The Host should re-upload automatically; if it does not, collect Host verify metrics/logs. |
+| Verify returns `403` | Wrong credentials, bucket policy, or a device requesting another device's object | Check the policy actions above. Device objects are device-scoped; a foreign device must get `403`, not a successful plan. |
+| Reserve returns `400 expiry exceeds the node retention` | Host TTL/expiry larger than `storage.retention` | Raise `storage.retention` or set the Host TTL override (contract: `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS`). |
+| Reserve returns `400` size/quota | `max_object_bytes`, `max_host_bytes`, `max_node_bytes`, `max_objects` | Compare ciphertext bytes (plaintext + 20-byte final frame) with the configured limit. |
+| `PathStyleDomainForbidden` | `force_path_style: true` against COS | Set it to `false` and use the regional COS endpoint. |
+| `403` on a signed part URL | Part URL expired (`presign_ttl`) or clock skew | Re-open the attachment; check NTP. A retry should get a fresh plan without a new reservation. |
+| Incomplete multipart uploads accumulate | Host killed mid-upload, or cleanup/reconciliation not running | List multipart uploads under the prefix; confirm `AbortMultipartUpload` permission and `cleanup_interval`/`upload_timeout`. |
+| Downloads fail with `attachment spool failed` / ENOSPC | Host `TMPDIR` is full | Free space or move `TMPDIR`; retry. Partial spool files are removed by RAII. |
+| `503` around verify | Access/provider transient failure (fail-closed) | Check provider reachability and Access logs; retry. A sustained outage should page on verify failures, not be worked around by disabling verification. |
+| Download plan expired immediately | `presign_ttl` shorter than the transfer budget | Raise `presign_ttl`; the Host refreshes the plan on the next `GET`, but an already issued URL cannot be extended. |
+| Device B gets `403` for a device A attachment | Cross-device object reuse; cache key is not device-scoped | Expected until the device-scoped cache key lands (gap-ledger D1/N1). Do not enable cross-device sharing as a workaround. |
+
+## Multi-node note
+
+Each reservation returns `owner_node_id` and `upload_path`; a caller resolves
+that owner to the configured base path. Do not route a wrong-node object
+through another node: Access returns `409 conflict` with
+`reason=wrong_owner_path` and the authoritative `WhaleRein-Owner-Node` header.
+The repository does not provide multi-node ingress, DNS or certificate
+automation. Keep `storage.node_id` unique per node and use one bucket prefix per
+deployment (a shared prefix across nodes is unsupported).

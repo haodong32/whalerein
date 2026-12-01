@@ -1,0 +1,183 @@
+# Prometheus alert rules for WhaleRein attachment object transport.
+#
+# Load with:
+#   promtool check rules deploy/prometheus/attachment-alerts.yaml
+#   # in prometheus.yml:
+#   rule_files:
+#     - /etc/whalerein/attachment-alerts.yaml
+#   # or, with the Prometheus Operator:
+#   kubectl -n monitoring create configmap whalerein-attachment-alerts \
+#     --from-file=attachment-alerts.yaml=deploy/prometheus/attachment-alerts.yaml
+#
+# Access metrics are always present at /metrics. Host cache/verify metrics are
+# optional until the Host exposes WHALEREIN_HUB_METRICS_ADDR; rules that use
+# whalerein_hub_* simply evaluate to no data while that endpoint is absent.
+# Metric names for the Host contract are documented in
+# tools/e2e/attachment-cos/host-metrics-contract.md.
+groups:
+  - name: whalerein-attachment-transport
+    rules:
+      - alert: WhaleReinAttachmentVerifyFailures
+        expr: |
+          sum(rate(whalerein_relay_attachment_verifications_total{result=~"missing|error"}[5m])) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+          component: access
+        annotations:
+          summary: Attachment provider verification is failing
+          description: >-
+            Access reports more than 0.05 attachment verify failures per second
+            for 10 minutes. A "missing" result means a committed provider object
+            disappeared; the Host should re-materialize it. Sustained failures
+            usually mean bucket policy, credentials, retention or provider
+            deletion outside WhaleRein.
+          runbook_url: docs/operations/attachments.md
+
+      - alert: WhaleReinAttachmentVerifyFailureRatio
+        expr: |
+          sum(rate(whalerein_relay_attachment_verifications_total{result=~"missing|error"}[10m]))
+          /
+          clamp_min(sum(rate(whalerein_relay_attachment_verifications_total[10m])), 1e-9)
+          > 0.2
+        for: 15m
+        labels:
+          severity: warning
+          component: access
+        annotations:
+          summary: More than 20% of attachment verifications fail
+          description: >-
+            A high verify failure ratio usually indicates a provider-side
+            deletion, an object lifecycle policy shorter than Access retention,
+            or an S3 endpoint/credential change. Check the Access cleanup and
+            reserve-error alerts together with provider bucket policy.
+          runbook_url: docs/operations/attachments.md
+
+      - alert: WhaleReinAttachmentUploadFailures
+        expr: |
+          sum(rate(whalerein_relay_attachment_reservations_total{result="error"}[5m])) > 0.01
+        for: 10m
+        labels:
+          severity: warning
+          component: access
+        annotations:
+          summary: Attachment reservations are failing
+          description: >-
+            Access is rejecting attachment reservations (quota, size, retention
+            or provider configuration). Check storage.max_object_bytes,
+            storage.max_host_bytes, storage.retention, free space in
+            access-http mode, and provider bucket permissions in s3 mode.
+          runbook_url: docs/operations/attachments.md
+
+      - alert: WhaleReinAttachmentCacheMissStorm
+        expr: |
+          sum(rate(whalerein_relay_attachment_reservations_total{mode="s3",result="ok"}[10m])) > 1
+          and
+          sum(rate(whalerein_relay_attachment_verifications_total{result="found"}[10m]))
+          <
+          sum(rate(whalerein_relay_attachment_reservations_total{mode="s3",result="ok"}[10m])) * 0.5
+        for: 15m
+        labels:
+          severity: warning
+          component: access
+        annotations:
+          summary: Attachment cache-miss storm (repeated re-uploads)
+          description: >-
+            The Host is reserving many new objects while successful provider
+            verifies are much rarer. Inspect Host cache TTL versus Access
+            retention, Host restart frequency, and the Host cache-miss/verify
+            metrics when WHALEREIN_HUB_METRICS_ADDR is enabled.
+          runbook_url: docs/operations/attachments.md
+
+      - alert: WhaleReinAttachmentCleanupFailures
+        expr: |
+          sum(increase(payload_cleanup_retries_total[10m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+          component: access
+        annotations:
+          summary: Attachment payload cleanup is retrying
+          description: >-
+            Access cleanup failed and kept bytes charged. In s3 mode an abort
+            failure can also leave an incomplete multipart upload; list
+            multipart uploads under the configured prefix and check provider
+            AbortMultipartUpload permission.
+          runbook_url: docs/operations/attachments.md
+
+      - alert: WhaleReinAttachmentS3ReconcileFailures
+        expr: |
+          sum(increase(payload_reconcile_actions_total{action=~".*(fail|error).*"}[15m])) > 0
+        for: 15m
+        labels:
+          severity: warning
+          component: access
+        annotations:
+          summary: S3 attachment reconciliation reports failures
+          description: >-
+            Restart reconciliation could not confirm or delete an object whose
+            provider outcome was unknown. Check provider reachability and the
+            s3 cleanup result logs. NOTE: S3 abort failures are not yet
+            exported as a dedicated metric (N12); this rule covers the generic
+            reconcile action label and payload cleanup retries.
+          runbook_url: docs/operations/attachments.md
+
+  - name: whalerein-attachment-host
+    rules:
+      - alert: WhaleReinHostAttachmentVerifyFailures
+        expr: |
+          sum(rate(whalerein_hub_attachment_verify_total{result=~"missing|error"}[5m])) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+          component: host
+        annotations:
+          summary: Host attachment verification is failing
+          description: >-
+            Requires WHALEREIN_HUB_METRICS_ADDR. The Host cannot confirm cached
+            objects with Access; a sustained missing rate means cached metadata
+            keeps pointing at absent provider objects.
+          runbook_url: docs/operations/attachments.md
+
+      - alert: WhaleReinHostAttachmentUploadFailures
+        expr: |
+          sum(rate(whalerein_hub_attachment_upload_failures_total[5m])) > 0.01
+        for: 10m
+        labels:
+          severity: warning
+          component: host
+        annotations:
+          summary: Host attachment uploads are failing
+          description: >-
+            Requires WHALEREIN_HUB_METRICS_ADDR. The Host could not spool,
+            reserve or upload an attachment object. Check Access reachability,
+            disk space and the Access reservation-error alert.
+          runbook_url: docs/operations/attachments.md
+
+      - alert: WhaleReinHostAttachmentCacheHitRate
+        expr: |
+          (
+            sum(rate(whalerein_hub_attachment_cache_hits_total[15m]))
+            /
+            clamp_min(
+              sum(rate(whalerein_hub_attachment_cache_hits_total[15m]))
+              + sum(rate(whalerein_hub_attachment_cache_misses_total[15m])),
+              1e-9
+            )
+          ) < 0.5
+          and
+          (
+            sum(rate(whalerein_hub_attachment_cache_hits_total[15m]))
+            + sum(rate(whalerein_hub_attachment_cache_misses_total[15m]))
+          ) > 0.1
+        for: 15m
+        labels:
+          severity: info
+          component: host
+        annotations:
+          summary: Host attachment cache hit rate below 50%
+          description: >-
+            Requires WHALEREIN_HUB_METRICS_ADDR. Repeated opens are re-uploading
+            objects; check the Host TTL override, Access retention, and whether
+            device-scoped cache keys are working as intended.
+          runbook_url: docs/operations/attachments.md

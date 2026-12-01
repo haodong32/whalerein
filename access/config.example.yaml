@@ -146,6 +146,9 @@ storage:
   max_active_uploads: 16
   free_space_reserve_bytes: 1073741824
   # Hard lifetime cap. A parent request/transfer deadline can only shorten it.
+  # Keep this at least the Host attachment object TTL (the planned override is
+  # WHALEREIN_ATTACHMENT_OBJECT_TTL_MS); Access rejects a reservation whose
+  # expiry exceeds this retention.
   retention: 24h
   cleanup_interval: 30s
   cleanup_batch: 100
@@ -168,6 +171,10 @@ storage:
     bucket: "${WHALEREIN_S3_BUCKET:-}"
     region: "${WHALEREIN_S3_REGION:-}"
     endpoint: ""
+    # Tencent COS requires virtual-hosted addressing. Path-style requests fail
+    # with PathStyleDomainForbidden: keep this false and use
+    # https://cos.<region>.myqcloud.com as the endpoint. Enable it only for an
+    # S3-compatible provider (for example MinIO) that requires path style.
     force_path_style: false
     prefix: "whalerein-relay"
     # Signed part and read URL lifetime. Must be positive and at most 7 days.
