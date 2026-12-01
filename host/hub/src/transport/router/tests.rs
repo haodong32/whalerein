@@ -4546,3 +4546,137 @@ async fn concurrent_attachment_opens_upload_once() {
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn attachment_open_without_object_transport_is_unavailable() {
+    let fixture = attachment_fixture().await;
+    let (code, detail) = fixture.open().await.unwrap_err();
+    assert_eq!(code, whalerein_proto::ErrorCode::Unavailable);
+    assert!(detail.contains("not configured"), "{detail}");
+}
+
+#[tokio::test]
+async fn attachment_open_rejects_a_malformed_session_or_handle() {
+    let fixture = attachment_fixture().await;
+    let (code, _) = fixture
+        .router
+        .attachment_open(
+            &fixture.device_id,
+            "channel",
+            whalerein_proto::OpenAttachment {
+                session: Some(whalerein_proto::SessionKey {
+                    host_id: "host-1".into(),
+                    session_id: "not-a-session".into(),
+                }),
+                attachment_ref: fixture.handle.clone(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code, whalerein_proto::ErrorCode::InvalidArgument);
+
+    let (code, _) = fixture
+        .router
+        .attachment_open(
+            &fixture.device_id,
+            "channel",
+            whalerein_proto::OpenAttachment {
+                session: Some(whalerein_proto::SessionKey {
+                    host_id: "host-1".into(),
+                    session_id: fixture.session_id.clone(),
+                }),
+                attachment_ref: "not-a-handle".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code, whalerein_proto::ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn an_undecryptable_cached_attachment_key_is_evicted_and_reuploaded() {
+    let fixture = attachment_fixture().await;
+    let (access, server) = serve_fixed_attachment_access(6).await;
+    fixture.router.set_access(access);
+    let first_key = fixture.open().await.unwrap().object.unwrap().key;
+    {
+        let connection = rusqlite::Connection::open(fixture.database()).unwrap();
+        connection
+            .execute("UPDATE attachment_objects SET key_sealed = X'00'", [])
+            .unwrap();
+    }
+    let second_key = fixture.open().await.unwrap().object.unwrap().key;
+    assert_ne!(second_key, first_key, "a corrupt key must be re-sealed");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("access server finished")
+            .unwrap(),
+        6
+    );
+    let connection = rusqlite::Connection::open(fixture.database()).unwrap();
+    let rows: i64 = connection
+        .query_row("SELECT COUNT(*) FROM attachment_objects", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 1, "the corrupt row is deleted before replacement");
+}
+
+#[tokio::test]
+async fn an_undecodable_cached_attachment_metadata_is_evicted_and_reuploaded() {
+    let fixture = attachment_fixture().await;
+    let (access, server) = serve_fixed_attachment_access(6).await;
+    fixture.router.set_access(access);
+    let first_key = fixture.open().await.unwrap().object.unwrap().key;
+    {
+        let connection = rusqlite::Connection::open(fixture.database()).unwrap();
+        connection
+            .execute("UPDATE attachment_objects SET metadata = X'00'", [])
+            .unwrap();
+    }
+    let second_key = fixture.open().await.unwrap().object.unwrap().key;
+    assert_ne!(
+        second_key, first_key,
+        "corrupt metadata must trigger a re-upload"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("access server finished")
+            .unwrap(),
+        6
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_attachment_upload_is_unavailable() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let fixture = attachment_fixture().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 65536];
+            let _ = stream.read(&mut buffer).await.unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+        }
+    });
+    fixture
+        .router
+        .set_access(crate::transport::access::AccessClient::new(format!(
+            "http://{address}"
+        )));
+    let (code, detail) = fixture.open().await.unwrap_err();
+    assert_eq!(code, whalerein_proto::ErrorCode::Unavailable);
+    assert!(detail.contains("upload failed"), "{detail}");
+    server.await.unwrap();
+}
