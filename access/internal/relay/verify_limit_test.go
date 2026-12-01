@@ -15,7 +15,7 @@ func newLimitedService(t *testing.T, rate float64, burst int) (*Service, *fakeAu
 	service, err := New(Dependencies{
 		Auth: authority, Store: metadata, Payloads: payloads,
 		Config: Config{
-			Enabled: true, NodeID: "node-1", Retention: time.Minute,
+			Enabled: true, NodeID: "node-1", Retention: 10 * time.Minute,
 			VerifyRatePerSecond: rate, VerifyBurst: burst,
 		},
 		Now: func() time.Time { return testNow },
@@ -113,7 +113,7 @@ func TestVerifyRateLimitConfiguration(t *testing.T) {
 	if _, err := New(Dependencies{
 		Auth: &fakeAuth{}, Store: &fakeStore{}, Payloads: &fakePayloads{},
 		Config: Config{
-			Enabled: true, NodeID: "node-1", Retention: time.Minute,
+			Enabled: true, NodeID: "node-1", Retention: 10 * time.Minute,
 			VerifyRatePerSecond: 5, VerifyBurst: -1,
 		},
 	}); err == nil {

@@ -183,7 +183,7 @@ func TestInlineRouteHasNoRelayObjectFacts(t *testing.T) {
 func TestNewRejectsEnabledConfigurationWithoutOwnerOrRetention(t *testing.T) {
 	base := Dependencies{Auth: &fakeAuth{}, Store: &fakeStore{}, Payloads: &fakePayloads{}, Metrics: diagnostics.NewMetrics()}
 	noOwner := base
-	noOwner.Config = Config{Enabled: true, Retention: time.Minute}
+	noOwner.Config = Config{Enabled: true, Retention: 10 * time.Minute}
 	if _, err := New(noOwner); err == nil {
 		t.Fatal("enabled directory without an owner was accepted")
 	}

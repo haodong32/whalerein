@@ -536,7 +536,7 @@ func TestDeleteRecoverAndCleanupDelegateToBackend(t *testing.T) {
 func TestNewValidatesBackendWiring(t *testing.T) {
 	_, err := New(Dependencies{
 		Auth: &fakeAuth{}, Store: &fakeStore{objects: map[string]store.PayloadObject{}},
-		Config: Config{Enabled: true, Backend: string(BackendS3), NodeID: "n", Retention: time.Minute},
+		Config: Config{Enabled: true, Backend: string(BackendS3), NodeID: "n", Retention: 10 * time.Minute},
 	})
 	if err == nil {
 		t.Fatal("s3 mode without an s3 backend must fail")
@@ -544,7 +544,7 @@ func TestNewValidatesBackendWiring(t *testing.T) {
 	_, err = New(Dependencies{
 		Auth: &fakeAuth{}, Store: &fakeStore{objects: map[string]store.PayloadObject{}},
 		Payloads: &fakePayloads{}, Backend: &fakeBackend{mode: BackendS3},
-		Config: Config{Enabled: true, Backend: string(BackendAccessHTTP), NodeID: "n", Retention: time.Minute},
+		Config: Config{Enabled: true, Backend: string(BackendAccessHTTP), NodeID: "n", Retention: 10 * time.Minute},
 	})
 	if err == nil {
 		t.Fatal("configured and injected backend mismatch must fail")
@@ -604,7 +604,7 @@ func TestRunObjectStorageDrivesBackendCleanup(t *testing.T) {
 	backend := &fakeBackend{mode: BackendS3}
 	service, _, metadata := newBackendService(t, backend)
 	stager, err := NewStagerWithBackend(metadata, backend, StagerConfig{
-		Enabled: true, Backend: string(BackendS3), NodeID: "node-1", Retention: time.Minute,
+		Enabled: true, Backend: string(BackendS3), NodeID: "node-1", Retention: 10 * time.Minute,
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -29,6 +29,14 @@ const (
 	hostAuthFuture = time.Minute
 )
 
+// HostSignatureReleaseStore is the optional inverse of the durable replay
+// guard. It exists only so a relay operation that failed before any durable
+// effect can release its signature for a bounded retry; a successful operation
+// never releases.
+type HostSignatureReleaseStore interface {
+	ReleaseHostSignature(ctx context.Context, signatureHash []byte) error
+}
+
 // HostSignatureReplayStore is the optional durable replay guard. A store that
 // implements it allows each verified Host signature exactly once across every
 // Access replica sharing the database. A store without it falls back to the
@@ -120,6 +128,28 @@ func (s *Service) rememberSignatureOnce(ctx context.Context, proof HostProof) er
 	if !s.rememberSignature(proof) {
 		return ErrUnauthorized
 	}
+	return nil
+}
+
+// ReleaseHostSignature forgets one consumed signature so the exact same signed
+// request can be retried after a transient failure. Callers must only release
+// when the operation provably produced no durable effect; the signature window
+// still bounds how long a released request is acceptable.
+func (s *Service) ReleaseHostSignature(ctx context.Context, proof HostProof) error {
+	if len(proof.Signature) != ed25519.SignatureSize {
+		return ErrUnauthorized
+	}
+	if guard, ok := s.store.(HostSignatureReleaseStore); ok {
+		digest := sha256.Sum256(proof.Signature)
+		if err := guard.ReleaseHostSignature(ctx, digest[:]); err != nil {
+			return fmt.Errorf("release host signature: %w", err)
+		}
+		return nil
+	}
+	key := proof.Purpose + "\n" + proof.HostID + "\n" + proof.DeviceID + "\n" + strconv.FormatInt(proof.SignedAtUnixMs, 10)
+	s.seenMu.Lock()
+	delete(s.seen, key)
+	s.seenMu.Unlock()
 	return nil
 }
 

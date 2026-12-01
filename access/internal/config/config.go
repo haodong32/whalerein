@@ -325,6 +325,14 @@ const (
 // MaxS3PresignTTL bounds how long an issued part or read URL can stay valid.
 const MaxS3PresignTTL = 7 * 24 * time.Hour
 
+// Relay clock-skew budgets. A retention shorter than a transfer window plus a
+// minute cannot distinguish a slow transfer from an expired object, and a
+// retained object must outlive the whole Host signature acceptance window.
+const (
+	RelayClockSkewMargin = time.Minute
+	RelaySignatureWindow = 3 * time.Minute
+)
+
 // tlsBrokerSchemes are the broker URL schemes that require TLS verification.
 func tlsBrokerScheme(scheme string) bool {
 	switch scheme {
@@ -824,8 +832,12 @@ func (c Config) validateHTTPStorage() []string {
 	add(c.Storage.CleanupBatch <= 0, "storage.cleanup_batch must be positive")
 	add(c.Storage.UploadTimeout <= 0, "storage.upload_timeout must be positive")
 	add(c.Storage.ReadTimeout <= 0, "storage.read_timeout must be positive")
-	add(c.Storage.UploadTimeout.D() > c.Storage.Retention.D(),
-		"storage.upload_timeout must not exceed storage.retention")
+	add(c.Storage.Retention.D() <= c.Storage.UploadTimeout.D()+RelayClockSkewMargin,
+		"storage.retention must exceed storage.upload_timeout by at least the clock-skew margin")
+	add(c.Storage.Retention.D() <= c.Storage.ReadTimeout.D()+RelayClockSkewMargin,
+		"storage.retention must exceed storage.read_timeout by at least the clock-skew margin")
+	add(c.Storage.Retention.D() <= RelaySignatureWindow+RelayClockSkewMargin,
+		"storage.retention must exceed the Host signature window by at least the clock-skew margin")
 	if len(problems) == 0 {
 		if err := ensureStorageRoot(c.Storage.RootDir); err != nil {
 			problems = append(problems, "storage.root_dir: "+err.Error())
@@ -855,6 +867,15 @@ func (c Config) validateS3Storage() []string {
 	add(s3.PresignTTL.D() > MaxS3PresignTTL, "storage.s3.presign_ttl must not exceed 7 days")
 	add(c.Storage.UploadTimeout <= 0, "storage.upload_timeout must be positive")
 	add(c.Storage.ReadTimeout <= 0, "storage.read_timeout must be positive")
+	add(c.Storage.Retention <= 0, "storage.retention must be positive")
+	add(c.Storage.Retention.D() <= c.Storage.UploadTimeout.D()+RelayClockSkewMargin,
+		"storage.retention must exceed storage.upload_timeout by at least the clock-skew margin")
+	add(c.Storage.Retention.D() <= c.Storage.ReadTimeout.D()+RelayClockSkewMargin,
+		"storage.retention must exceed storage.read_timeout by at least the clock-skew margin")
+	add(c.Storage.Retention.D() <= RelaySignatureWindow+RelayClockSkewMargin,
+		"storage.retention must exceed the Host signature window by at least the clock-skew margin")
+	add(s3.PresignTTL.D()+RelayClockSkewMargin > c.Storage.Retention.D(),
+		"storage.s3.presign_ttl must leave a positive clock-skew budget below storage.retention")
 	return problems
 }
 

@@ -460,6 +460,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			Retention:        cfg.Storage.Retention.D(),
 			UploadTimeout:    cfg.Storage.UploadTimeout.D(),
 			ReadTimeout:      cfg.Storage.ReadTimeout.D(),
+			PresignTTL:       cfg.Storage.S3.PresignTTL.D(),
 
 			VerifyRatePerSecond: cfg.Storage.VerifyRatePerSecond,
 			VerifyBurst:         cfg.Storage.VerifyBurst,

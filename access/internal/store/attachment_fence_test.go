@@ -84,3 +84,31 @@ func TestAttachmentFenceRejectsNegativeGeneration(t *testing.T) {
 		t.Fatal("negative fence generation was accepted")
 	}
 }
+
+// TestReleaseHostSignatureAllowsBoundedRetry proves the explicit release makes
+// one consumed signature usable again, which is the mechanism a relay retry
+// relies on after a transient store failure.
+func TestReleaseHostSignatureAllowsBoundedRetry(t *testing.T) {
+	data, ctx := openSQLite(t)
+	now := time.Now().UTC()
+	hash := make([]byte, 32)
+	hash[0] = 1
+	consumed, err := data.ConsumeHostSignature(ctx, hash, "host-1", "whalerein/v1/relay|reserve", "device-1", now.UnixMilli(), now)
+	if err != nil || !consumed {
+		t.Fatalf("first consume = %v, %v", consumed, err)
+	}
+	consumed, err = data.ConsumeHostSignature(ctx, hash, "host-1", "whalerein/v1/relay|reserve", "device-1", now.UnixMilli(), now)
+	if err != nil || consumed {
+		t.Fatalf("replayed consume = %v, %v", consumed, err)
+	}
+	if err := data.ReleaseHostSignature(ctx, hash); err != nil {
+		t.Fatal(err)
+	}
+	consumed, err = data.ConsumeHostSignature(ctx, hash, "host-1", "whalerein/v1/relay|reserve", "device-1", now.UnixMilli(), now)
+	if err != nil || !consumed {
+		t.Fatalf("consume after release = %v, %v", consumed, err)
+	}
+	if err := data.ReleaseHostSignature(ctx, []byte("short")); err == nil {
+		t.Fatal("short signature hash was accepted")
+	}
+}

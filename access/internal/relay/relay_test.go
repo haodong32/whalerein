@@ -86,7 +86,7 @@ func TestNewValidatesEnabledDependencies(t *testing.T) {
 	}
 	if _, err := New(Dependencies{
 		Auth: &fakeAuth{}, Store: &fakeStore{}, Payloads: &fakePayloads{},
-		Config: Config{Enabled: true, NodeID: "n", Retention: time.Minute},
+		Config: Config{Enabled: true, NodeID: "n", Retention: 10 * time.Minute},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -837,6 +837,13 @@ type fakeAuth struct {
 	proofErr     error
 	purposes     []string
 	fields       []auth.RelayFields
+	released     []auth.RelayFields
+	releaseErr   error
+}
+
+func (f *fakeAuth) ReleaseRelaySignature(_ context.Context, _ string, fields auth.RelayFields, _ []byte) error {
+	f.released = append(f.released, fields)
+	return f.releaseErr
 }
 
 func (f *fakeAuth) AuthenticateDeviceToken(context.Context, string) (auth.Identity, error) {

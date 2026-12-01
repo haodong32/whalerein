@@ -110,6 +110,9 @@ type Config struct {
 	Retention        time.Duration
 	UploadTimeout    time.Duration
 	ReadTimeout      time.Duration
+	// PresignTTL is the s3 direct-URL lifetime, used only to prove that a URL
+	// cannot outlive the retained object in the configured deployment.
+	PresignTTL time.Duration
 	// VerifyRatePerSecond and VerifyBurst bound authenticated verify calls per
 	// Host. Zero selects the 20/s, burst 40 defaults; a negative rate disables
 	// the bound. Values above zero must describe a finite token bucket.
@@ -139,6 +142,10 @@ type AuthService interface {
 	AuthenticateDeviceToken(ctx context.Context, token string) (auth.Identity, error)
 	AuthorizeHost(ctx context.Context, identity auth.Identity, hostID string) error
 	AuthenticateRelayRequest(ctx context.Context, purpose string, fields auth.RelayFields, signature []byte) error
+	// ReleaseRelaySignature forgets one consumed signature after a transient
+	// failure that produced no durable object, so the same signed request may
+	// be retried once more inside its clock window.
+	ReleaseRelaySignature(ctx context.Context, purpose string, fields auth.RelayFields, signature []byte) error
 }
 
 // Store supplies the durable authority and metadata used by the relay.
@@ -240,6 +247,9 @@ func New(deps Dependencies) (*Service, error) {
 		if deps.Config.Retention <= 0 {
 			return nil, errors.New("relay: a positive retention is required when enabled")
 		}
+		if err := validateWindows(deps.Config, mode); err != nil {
+			return nil, err
+		}
 		rate, burst, err := verifyLimitConfig(deps.Config.VerifyRatePerSecond, deps.Config.VerifyBurst)
 		if err != nil {
 			return nil, err
@@ -263,6 +273,38 @@ func New(deps Dependencies) (*Service, error) {
 		observation:   deps.Observation,
 		verifyLimiter: limiter,
 	}, nil
+}
+
+// relayClockSkewMargin and relaySignatureWindow mirror the configuration
+// budgets. They are duplicated here so a directly constructed relay.Config
+// cannot skip the check that protects a deployment without going through the
+// YAML loader.
+const (
+	relayClockSkewMargin = time.Minute
+	relaySignatureWindow = 3 * time.Minute
+)
+
+// validateWindows rejects TTL/retention/presign/signature combinations that
+// leave no positive skew budget. A zero optional window is treated as unset.
+func validateWindows(config Config, mode BackendMode) error {
+	retention := config.Retention
+	if retention <= relaySignatureWindow+relayClockSkewMargin {
+		return fmt.Errorf("relay: retention %s must exceed the Host signature window plus %s of clock skew",
+			retention, relayClockSkewMargin)
+	}
+	if config.UploadTimeout > 0 && retention <= config.UploadTimeout+relayClockSkewMargin {
+		return fmt.Errorf("relay: retention %s must exceed upload timeout %s plus %s of clock skew",
+			retention, config.UploadTimeout, relayClockSkewMargin)
+	}
+	if config.ReadTimeout > 0 && retention <= config.ReadTimeout+relayClockSkewMargin {
+		return fmt.Errorf("relay: retention %s must exceed read timeout %s plus %s of clock skew",
+			retention, config.ReadTimeout, relayClockSkewMargin)
+	}
+	if mode == BackendS3 && config.PresignTTL > 0 && config.PresignTTL+relayClockSkewMargin > retention {
+		return fmt.Errorf("relay: presign ttl %s must leave %s of clock skew below retention %s",
+			config.PresignTTL, relayClockSkewMargin, retention)
+	}
+	return nil
 }
 
 // verifyLimitConfig resolves the optional override into a concrete token
@@ -532,6 +574,14 @@ func (s *Service) Reserve(ctx context.Context, req ReserveRequest) (reservation 
 		AttachmentFenceGeneration:  fenceGeneration,
 	}, req.PartIntents)
 	if err != nil {
+		if strings.TrimSpace(req.BearerToken) == "" && retryableReserveFailure(err) {
+			// Authentication consumed the signature before the store work. A
+			// failure that provably produced no object releases it, so the
+			// Host's retry of the same signed request is not rejected as a
+			// replay. Definitive refusals keep the guard to prevent repeated
+			// unauthorized admissions.
+			s.releaseReserveSignature(ctx, req)
+		}
 		return Reservation{}, translate(err)
 	}
 	timeout := s.config.UploadTimeout
@@ -654,23 +704,52 @@ func (s *Service) authorizeReserve(ctx context.Context, req ReserveRequest) (sto
 		if len(req.Signature) == 0 {
 			return store.AdmissionGrant{}, ErrUnauthorized
 		}
-		if err := s.auth.AuthenticateRelayRequest(ctx, auth.RelayAuthReserve, auth.RelayFields{
-			RelayVersion:    req.RelayVersion,
-			HostID:          req.HostID,
-			DeviceID:        req.DeviceID,
-			SessionID:       req.SessionID,
-			ChannelID:       req.ChannelID,
-			Purpose:         req.Purpose,
-			PartID:          req.PartID,
-			CiphertextBytes: req.CiphertextBytes,
-			SHA256:          req.SHA256,
-			ExpiresAtUnixMs: req.ExpiresAtUnixMs,
-			SignedAtUnixMs:  req.SignedAtUnixMs,
-		}, req.Signature); err != nil {
+		if err := s.auth.AuthenticateRelayRequest(ctx, auth.RelayAuthReserve, reserveFields(req), req.Signature); err != nil {
 			return store.AdmissionGrant{}, translateAuth(err)
 		}
 	}
 	return s.activeGrant(ctx, req.HostID, req.DeviceID)
+}
+
+// reserveFields is the exact canonical-text input of a reserve signature. It is
+// shared by authentication and by the bounded release after a transient
+// failure so the two can never disagree.
+func reserveFields(req ReserveRequest) auth.RelayFields {
+	return auth.RelayFields{
+		RelayVersion:    req.RelayVersion,
+		HostID:          req.HostID,
+		DeviceID:        req.DeviceID,
+		SessionID:       req.SessionID,
+		ChannelID:       req.ChannelID,
+		Purpose:         req.Purpose,
+		PartID:          req.PartID,
+		CiphertextBytes: req.CiphertextBytes,
+		SHA256:          req.SHA256,
+		ExpiresAtUnixMs: req.ExpiresAtUnixMs,
+		SignedAtUnixMs:  req.SignedAtUnixMs,
+	}
+}
+
+// retryableReserveFailure reports a failure that left no durable reservation:
+// an unavailable store or a cancelled request before the commit. Any other
+// error may have produced state and must keep the replay guard.
+func retryableReserveFailure(err error) bool {
+	return errors.Is(err, store.ErrUnavailable) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded)
+}
+
+// releaseReserveSignature retries the release on an independent context so a
+// cancelled request can still free its own signature for the retry.
+func (s *Service) releaseReserveSignature(ctx context.Context, req ReserveRequest) {
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := s.auth.ReleaseRelaySignature(releaseCtx, auth.RelayAuthReserve, reserveFields(req), req.Signature); err != nil {
+		if s.observation != nil {
+			s.observeRelay(relayScope(req.HostID, req.DeviceID), relayRequestID(req.RequestID, ""), "",
+				observation.RelayReserve, observation.OutcomeError, 0)
+		}
+	}
 }
 
 // reservationSession derives the stored login-session scope from the verified

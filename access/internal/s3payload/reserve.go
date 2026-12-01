@@ -66,7 +66,7 @@ func (s *Service) Reserve(ctx context.Context, in ReserveInput, parts []PartInte
 		if errors.Is(err, store.ErrPayloadDuplicate) || errors.Is(err, store.ErrConflict) {
 			return store.PayloadObject{}, nil, fmt.Errorf("%w", ErrDuplicate)
 		}
-		return store.PayloadObject{}, nil, fmt.Errorf("%w: reservation failed", ErrUnavailable)
+		return store.PayloadObject{}, nil, fmt.Errorf("%w: reservation failed: %w", ErrUnavailable, err)
 	}
 	if admission.Reason != "" {
 		switch admission.Reason {

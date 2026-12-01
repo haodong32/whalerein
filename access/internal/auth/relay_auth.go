@@ -205,6 +205,20 @@ func (s *Service) AuthenticateRelayRequest(ctx context.Context, purpose string, 
 	})
 }
 
+// ReleaseRelaySignature forgets one consumed relay signature after a failure
+// that produced no durable object, so the same signed request can be retried
+// once inside its clock window. It rebuilds the exact replay binding used at
+// consumption time.
+func (s *Service) ReleaseRelaySignature(ctx context.Context, purpose string, fields RelayFields, signature []byte) error {
+	return s.ReleaseHostSignature(ctx, HostProof{
+		Purpose:        relayReplayPurpose(purpose),
+		HostID:         fields.HostID,
+		DeviceID:       relayReplayBinding(purpose, fields),
+		SignedAtUnixMs: fields.SignedAtUnixMs,
+		Signature:      signature,
+	})
+}
+
 // relayReplayBinding scopes a consumed signature to the exact object or device
 // it authorized, so the durable row is useful evidence during an audit.
 func relayReplayBinding(purpose string, fields RelayFields) string {
