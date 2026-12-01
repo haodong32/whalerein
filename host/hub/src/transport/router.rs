@@ -2993,11 +2993,15 @@ fn source_capabilities(operations: &[String]) -> whalerein_proto::SourceCapabili
         live_text: has("live_text"),
         interrupt: has("interrupt"),
         approvals: has("approve"),
-        delivery_modes: vec![
-            whalerein_proto::DeliveryMode::StartIfIdle as i32,
-            whalerein_proto::DeliveryMode::EnqueueAfterRun as i32,
-            whalerein_proto::DeliveryMode::Steer as i32,
-        ],
+        delivery_modes: if has("queue_list") {
+            vec![
+                whalerein_proto::DeliveryMode::StartIfIdle as i32,
+                whalerein_proto::DeliveryMode::EnqueueAfterRun as i32,
+                whalerein_proto::DeliveryMode::Steer as i32,
+            ]
+        } else {
+            vec![whalerein_proto::DeliveryMode::StartIfIdle as i32]
+        },
         live_reasoning: has("live_reasoning"),
         tool_activity: has("tool_activity"),
         conversation_notices: has("conversation_notices"),

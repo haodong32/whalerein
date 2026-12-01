@@ -3904,3 +3904,14 @@ fn invalid_queue_arguments_are_typed() {
     ))
     .is_err());
 }
+
+#[test]
+fn delivery_modes_follow_the_native_queue_surface() {
+    let with_queue = super::source_capabilities(&["read_history".into(), "queue_list".into()]);
+    assert_eq!(with_queue.delivery_modes.len(), 3);
+    let without_queue = super::source_capabilities(&["read_history".into()]);
+    assert_eq!(
+        without_queue.delivery_modes,
+        vec![whalerein_proto::DeliveryMode::StartIfIdle as i32]
+    );
+}
