@@ -243,3 +243,34 @@ func TestCleanupDeletesCompletedObjectWithSingleDeleteObject(t *testing.T) {
 		t.Fatalf("cleanup accounting: %+v", stats)
 	}
 }
+
+// TestFinishFailureAbortsMultipartPromptly proves a definitive completion
+// rejection and an ambiguous completion both abort the provider multipart
+// upload before the cleanup worker runs.
+func TestFinishFailureAbortsMultipartPromptly(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		definitive bool
+		hangup     bool
+	}{
+		{"definitive rejection", true, false},
+		{"ambiguous completion", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			body := []byte("abort-promptly")
+			object, grants := f.reserve(41, body)
+			results := f.results(grants, body)
+			f.fake.setFailure(&f.fake.completeDefinitive, tc.definitive)
+			f.fake.setFailure(&f.fake.completeHangup, tc.hangup)
+
+			if _, err := f.finish(41, results); err == nil {
+				t.Fatal("finish succeeded after a failed completion")
+			}
+			if _, ok := f.fake.upload(object.UploadID); ok {
+				t.Fatal("multipart upload survived the failed finish")
+			}
+			f.assertNoSignatureFailures()
+		})
+	}
+}

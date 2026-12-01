@@ -184,14 +184,14 @@ func TestOwnsObjectRejectsForeignBinding(t *testing.T) {
 
 func TestNormalizeConfigDefaultsAndRejects(t *testing.T) {
 	cfg, err := normalizeConfig(Config{
-		Bucket: " bucket ", Region: " region ", Endpoint: "http://host/",
+		Bucket: " bucket ", Region: " region ", Endpoint: "https://host/",
 		Prefix: "/prefix/", PresignTTL: time.Minute,
 		AccessKeyID: " key ", SecretAccessKey: " secret ",
 	})
 	if err != nil {
 		t.Fatalf("normalize: %v", err)
 	}
-	if cfg.Bucket != "bucket" || cfg.Endpoint != "http://host" || cfg.Prefix != "prefix" ||
+	if cfg.Bucket != "bucket" || cfg.Endpoint != "https://host" || cfg.Prefix != "prefix" ||
 		cfg.UploadTimeout != 2*time.Minute || cfg.ReadTimeout != 30*time.Second || cfg.Now == nil {
 		t.Fatalf("defaults: %+v", cfg)
 	}
@@ -206,5 +206,66 @@ func TestNormalizeConfigDefaultsAndRejects(t *testing.T) {
 	}
 	if service := (&Service{}); service.objectKey("abc") != "abc" {
 		t.Fatalf("empty prefix key: %q", service.objectKey("abc"))
+	}
+}
+
+// TestProviderURLsArePinnedToTheConfiguredOrigin proves signed provider URLs
+// cannot leave the configured origin and cannot downgrade to plaintext outside
+// a local test endpoint.
+func TestProviderURLsArePinnedToTheConfiguredOrigin(t *testing.T) {
+	base := Config{
+		Bucket: "bucket", Region: "region", AccessKeyID: "key", SecretAccessKey: "secret",
+		PresignTTL: time.Minute, Endpoint: "https://cos.example.com",
+	}
+	cfg, err := normalizeConfig(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{config: cfg}
+	for _, tc := range []struct {
+		name string
+		url  string
+		ok   bool
+	}{
+		{"same origin https", "https://cos.example.com/bucket/key?signature=x", true},
+		{"same host different port", "https://cos.example.com:8443/bucket/key", false},
+		{"cross origin https", "https://evil.example/bucket/key", false},
+		{"plaintext same origin", "http://cos.example.com/bucket/key", false},
+		{"suffix-confusion origin", "https://cos.example.com.evil.example/key", false},
+		{"relative url", "/bucket/key", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := service.validateProviderURL(tc.url)
+			if tc.ok && err != nil {
+				t.Fatalf("url rejected: %v", err)
+			}
+			if !tc.ok && err == nil {
+				t.Fatal("url accepted")
+			}
+		})
+	}
+
+	// A local test endpoint is the only allowed plaintext origin.
+	loopback, err := normalizeConfig(Config{
+		Bucket: "bucket", Region: "region", AccessKeyID: "key", SecretAccessKey: "secret",
+		PresignTTL: time.Minute, Endpoint: "http://127.0.0.1:9000",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := (&Service{config: loopback}).validateProviderURL("http://127.0.0.1:9000/bucket/key"); err != nil {
+		t.Fatalf("loopback url rejected: %v", err)
+	}
+	if _, err := normalizeConfig(Config{
+		Bucket: "bucket", Region: "region", AccessKeyID: "key", SecretAccessKey: "secret",
+		PresignTTL: time.Minute, Endpoint: "http://cos.example.com",
+	}); err == nil {
+		t.Fatal("plaintext non-loopback endpoint was accepted")
+	}
+	if _, err := normalizeConfig(Config{
+		Bucket: "bucket", Region: "region", AccessKeyID: "key", SecretAccessKey: "secret",
+		PresignTTL: time.Minute, Endpoint: "ftp://cos.example.com",
+	}); err == nil {
+		t.Fatal("non-http endpoint was accepted")
 	}
 }

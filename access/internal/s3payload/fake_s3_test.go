@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type fakePart struct {
@@ -30,8 +31,9 @@ type fakePart struct {
 }
 
 type fakeUpload struct {
-	key   string
-	parts map[int32]fakePart
+	key       string
+	parts     map[int32]fakePart
+	initiated time.Time
 }
 
 type fakeS3 struct {
@@ -181,6 +183,14 @@ func (f *fakeS3) counters() (create, complete, abort, part int) {
 	return f.createCalls, f.completeCall, f.abortCalls, f.partCalls
 }
 
+// upload returns one provider multipart upload by id.
+func (f *fakeS3) upload(uploadID string) (*fakeUpload, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	upload, ok := f.uploads[uploadID]
+	return upload, ok
+}
+
 func (f *fakeS3) uploadCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -209,6 +219,11 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// is counted (and accepted) so a test can prove the adapter never uses it.
 	if r.Method == http.MethodPost && query.Has("delete") {
 		f.deleteObjects(w)
+		return
+	}
+	// ListMultipartUploads is a bucket-level GET with "uploads".
+	if r.Method == http.MethodGet && query.Has("uploads") {
+		f.listUploads(w, r)
 		return
 	}
 	bucket, key, ok := splitPath(r.URL.Path)
@@ -260,7 +275,7 @@ func (f *fakeS3) create(w http.ResponseWriter, r *http.Request, key string) {
 	}
 	f.nextID++
 	id := fmt.Sprintf("upload-%d", f.nextID)
-	f.uploads[id] = &fakeUpload{key: key, parts: map[int32]fakePart{}}
+	f.uploads[id] = &fakeUpload{key: key, parts: map[int32]fakePart{}, initiated: time.Now()}
 	recorded := map[string]string{}
 	for name, values := range r.Header {
 		lower := strings.ToLower(name)
@@ -626,6 +641,56 @@ func closeConnection(w http.ResponseWriter) {
 // verifyAuth checks a header-signed management request. It verifies the
 // credential scope and signature shape; payload hashing is not reimplemented
 // because the presigned reads and writes above already prove SigV4 correctness.
+// setUploadInitiated backdates one provider upload so the age sweep can see it
+// as stale without sleeping.
+func (f *fakeS3) setUploadInitiated(uploadID string, initiated time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if upload, ok := f.uploads[uploadID]; ok {
+		upload.initiated = initiated
+	}
+}
+
+type listUploadsResult struct {
+	XMLName            xml.Name     `xml:"ListMultipartUploadsResult"`
+	Bucket             string       `xml:"Bucket"`
+	KeyMarker          string       `xml:"KeyMarker"`
+	UploadIDMarker     string       `xml:"UploadIdMarker"`
+	NextKeyMarker      string       `xml:"NextKeyMarker,omitempty"`
+	NextUploadIDMarker string       `xml:"NextUploadIdMarker,omitempty"`
+	IsTruncated        bool         `xml:"IsTruncated"`
+	Uploads            []listUpload `xml:"Upload"`
+}
+
+type listUpload struct {
+	Key       string `xml:"Key"`
+	UploadID  string `xml:"UploadId"`
+	Initiated string `xml:"Initiated"`
+}
+
+func (f *fakeS3) listUploads(w http.ResponseWriter, r *http.Request) {
+	if !f.verifyAuth(r) {
+		writeS3Error(w, http.StatusForbidden, "SignatureDoesNotMatch")
+		return
+	}
+	f.mu.Lock()
+	ids := make([]string, 0, len(f.uploads))
+	for id := range f.uploads {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	result := listUploadsResult{Bucket: f.bucket, IsTruncated: false}
+	for _, id := range ids {
+		upload := f.uploads[id]
+		result.Uploads = append(result.Uploads, listUpload{
+			Key: upload.key, UploadID: id, Initiated: upload.initiated.UTC().Format(time.RFC3339),
+		})
+	}
+	f.mu.Unlock()
+	w.Header().Set("Content-Type", "application/xml")
+	_ = xml.NewEncoder(w).Encode(result)
+}
+
 func (f *fakeS3) verifyAuth(r *http.Request) bool {
 	header := r.Header.Get("Authorization")
 	if !strings.HasPrefix(header, "AWS4-HMAC-SHA256 ") {

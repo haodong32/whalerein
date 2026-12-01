@@ -408,3 +408,38 @@ func TestS3BackendCleanupPublishesResultAndGauges(t *testing.T) {
 		t.Fatalf("s3 backlog = %v, want 90", got)
 	}
 }
+
+// TestS3BackendUploadPartPinsOriginAndRedirects proves a direct part PUT can
+// only reach the configured provider origin and cannot follow a redirect to a
+// foreign host.
+func TestS3BackendUploadPartPinsOriginAndRedirects(t *testing.T) {
+	backend := &S3Backend{
+		client:         newProviderHTTPClient(2 * time.Second),
+		providerOrigin: "https://provider.example",
+	}
+	if _, err := backend.UploadPart(context.Background(), PartGrant{
+		Number: 1, Bytes: 4, URL: "https://evil.example/part",
+	}, strings.NewReader("body")); !errors.Is(err, ErrProviderUnavailable) {
+		t.Fatalf("cross-origin grant = %v, want ErrProviderUnavailable", err)
+	}
+	if _, err := backend.UploadPart(context.Background(), PartGrant{
+		Number: 1, Bytes: 4, URL: "http://provider.example/part",
+	}, strings.NewReader("body")); !errors.Is(err, ErrProviderUnavailable) {
+		t.Fatalf("plaintext grant = %v, want ErrProviderUnavailable", err)
+	}
+
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("part PUT reached the redirect target")
+	}))
+	defer target.Close()
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/part", http.StatusTemporaryRedirect)
+	}))
+	defer redirect.Close()
+	origin := &S3Backend{client: newProviderHTTPClient(2 * time.Second), providerOrigin: redirect.URL}
+	if _, err := origin.UploadPart(context.Background(), PartGrant{
+		Number: 1, Bytes: 4, URL: redirect.URL + "/part",
+	}, strings.NewReader("body")); err == nil {
+		t.Fatal("cross-origin redirect was followed")
+	}
+}

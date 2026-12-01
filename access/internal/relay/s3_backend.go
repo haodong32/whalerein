@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -35,13 +37,14 @@ type s3Service interface {
 // validates and authorizes every request first; this adapter only performs the
 // physical multipart and direct-read work and translates its typed outcomes.
 type S3Backend struct {
-	service s3Service
-	limits  store.PayloadLimits
-	nodeID  string
-	ownerID string
-	now     func() time.Time
-	client  *http.Client
-	metrics *diagnostics.Metrics
+	service        s3Service
+	limits         store.PayloadLimits
+	nodeID         string
+	ownerID        string
+	now            func() time.Time
+	client         *http.Client
+	metrics        *diagnostics.Metrics
+	providerOrigin string
 }
 
 // NewS3Backend opens the deployment-fixed S3 transport. NodeID and OwnerID are
@@ -63,15 +66,74 @@ func NewS3Backend(ctx context.Context, cfg s3payload.Config, st *store.Store, li
 	if timeout <= 0 {
 		timeout = 2 * time.Minute
 	}
+	origin, err := s3payload.ProviderOrigin(cfg)
+	if err != nil {
+		return nil, err
+	}
 	return &S3Backend{
-		service: service,
-		limits:  limits,
-		nodeID:  nodeID,
-		ownerID: ownerID,
-		now:     now,
-		client:  &http.Client{Timeout: timeout},
-		metrics: metrics,
+		service:        service,
+		limits:         limits,
+		nodeID:         nodeID,
+		ownerID:        ownerID,
+		now:            now,
+		client:         newProviderHTTPClient(timeout),
+		metrics:        metrics,
+		providerOrigin: origin,
 	}, nil
+}
+
+// newProviderHTTPClient pins every redirect to the original provider origin and
+// refuses an https-to-http downgrade. A signed provider URL never needs to
+// leave its origin; following a foreign redirect would send signed headers and
+// ciphertext to another host.
+func newProviderHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(request *http.Request, via []*http.Request) error {
+			if len(via) == 0 {
+				return nil
+			}
+			if len(via) >= 5 {
+				return fmt.Errorf("provider redirect limit exceeded")
+			}
+			origin := via[0].URL
+			if request.URL.Scheme != origin.Scheme || request.URL.Host != origin.Host {
+				return fmt.Errorf("cross-origin provider redirect")
+			}
+			if origin.Scheme == "https" && request.URL.Scheme != "https" {
+				return fmt.Errorf("provider redirect downgraded https")
+			}
+			return nil
+		},
+	}
+}
+
+// validatePartURL applies the same origin and transport pin to a directly
+// issued part grant before any bytes or signed headers leave Access.
+func (b *S3Backend) validatePartURL(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return fmt.Errorf("%w: part grant url is invalid", ErrProviderUnavailable)
+	}
+	if b.providerOrigin != "" {
+		if parsed.Scheme+"://"+parsed.Host != b.providerOrigin {
+			return fmt.Errorf("%w: part grant left the configured provider origin", ErrProviderUnavailable)
+		}
+	}
+	if parsed.Scheme != "https" && !(parsed.Scheme == "http" && loopbackProviderHost(parsed.Hostname())) {
+		return fmt.Errorf("%w: part grant must use https", ErrProviderUnavailable)
+	}
+	return nil
+}
+
+// loopbackProviderHost mirrors the s3payload rule: a plaintext origin is only
+// acceptable for a local test endpoint.
+func loopbackProviderHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // Enabled reports that the provider adapter is wired, so readiness can include
@@ -138,6 +200,9 @@ func (b *S3Backend) Write(context.Context, payload.Ref, io.Reader) error {
 func (b *S3Backend) UploadPart(ctx context.Context, grant PartGrant, body io.Reader) (PartResult, error) {
 	if strings.TrimSpace(grant.URL) == "" {
 		return PartResult{}, fmt.Errorf("%w: part grant has no url", ErrProviderUnavailable)
+	}
+	if err := b.validatePartURL(grant.URL); err != nil {
+		return PartResult{}, err
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPut, grant.URL, body)
 	if err != nil {

@@ -20,7 +20,9 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"path"
 	"regexp"
 	"strconv"
@@ -93,6 +95,10 @@ type Config struct {
 	// HTTPClient is optional and exists so tests can point the SDK at an
 	// in-process fake. A nil client keeps the SDK default transport.
 	HTTPClient *http.Client
+	// providerOrigin is the pinned scheme://host of every signed URL and
+	// provider request. It is derived from Endpoint or the provider default and
+	// never comes from a caller.
+	providerOrigin string
 }
 
 // PartIntent is one declared multipart part. MD5 is the 16-byte MD5 of the
@@ -179,9 +185,11 @@ type ReserveInput struct {
 // CleanupResult reports one bounded cleanup pass. ReclaimedBytes counts charges
 // released in this pass; an uncertain provider outcome never increments it.
 type CleanupResult struct {
-	Expired        int
-	Deleted        int
-	Failed         int
+	Expired int
+	Deleted int
+	Failed  int
+	// Swept counts incomplete multipart uploads aborted by the age sweep.
+	Swept          int
 	ReclaimedBytes int64
 }
 
@@ -297,10 +305,63 @@ func normalizeConfig(cfg Config) (Config, error) {
 	if cfg.ReadTimeout <= 0 {
 		cfg.ReadTimeout = 30 * time.Second
 	}
+	if cfg.Endpoint != "" {
+		parsed, err := url.Parse(cfg.Endpoint)
+		if err != nil || parsed.Host == "" {
+			return Config{}, fmt.Errorf("%w: endpoint is not a valid url", ErrInvalid)
+		}
+		switch {
+		case parsed.Scheme == "https":
+		case parsed.Scheme == "http" && loopbackProviderHost(parsed.Hostname()):
+			// Loopback test endpoints are explicitly allowed; a plaintext
+			// provider URL anywhere else is a downgrade and rejected.
+		default:
+			return Config{}, fmt.Errorf("%w: endpoint must use https", ErrInvalid)
+		}
+		cfg.providerOrigin = parsed.Scheme + "://" + parsed.Host
+	} else {
+		host := "s3." + cfg.Region + ".amazonaws.com"
+		if !cfg.ForcePathStyle {
+			host = cfg.Bucket + "." + host
+		}
+		cfg.providerOrigin = "https://" + host
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
 	return cfg, nil
+}
+
+// loopbackProviderHost allows a plaintext provider origin only for a local test
+// endpoint. It never relaxes a production URL.
+func loopbackProviderHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// providerOriginOf returns the scheme://host of one URL.
+func providerOriginOf(parsed *url.URL) string {
+	return parsed.Scheme + "://" + parsed.Host
+}
+
+// validateProviderURL pins every issued provider URL to the configured origin
+// and refuses a plaintext non-loopback URL. It runs on both upload-part and
+// download URLs before they are returned to a caller.
+func (s *Service) validateProviderURL(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return fmt.Errorf("%w: provider url is invalid", ErrUnavailable)
+	}
+	if s.config.providerOrigin != "" && providerOriginOf(parsed) != s.config.providerOrigin {
+		return fmt.Errorf("%w: provider url left the configured origin", ErrUnavailable)
+	}
+	if parsed.Scheme != "https" && !(parsed.Scheme == "http" && loopbackProviderHost(parsed.Hostname())) {
+		return fmt.Errorf("%w: provider url must use https", ErrUnavailable)
+	}
+	return nil
 }
 
 func validPrefix(prefix string) bool {
@@ -486,3 +547,14 @@ func (s *Service) providerContext(ctx context.Context, timeout time.Duration) (c
 }
 
 func formatInt64(value int64) string { return strconv.FormatInt(value, 10) }
+
+// ProviderOrigin returns the pinned scheme://host a deployment signs and
+// requests. It is exported so the relay adapter can enforce the same origin on
+// direct part uploads; the value never comes from a request.
+func ProviderOrigin(cfg Config) (string, error) {
+	normalized, err := normalizeConfig(cfg)
+	if err != nil {
+		return "", err
+	}
+	return normalized.providerOrigin, nil
+}

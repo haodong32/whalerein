@@ -129,6 +129,9 @@ func (s *Service) presignPart(ctx context.Context, key, uploadID string, part Pa
 	if out == nil || out.URL == "" {
 		return PartGrant{}, fmt.Errorf("%w: presign upload part returned no url", ErrUnavailable)
 	}
+	if err := s.validateProviderURL(out.URL); err != nil {
+		return PartGrant{}, err
+	}
 	return PartGrant{
 		Number: part.Number,
 		Bytes:  part.Bytes,
@@ -229,6 +232,9 @@ func (s *Service) presignGet(ctx context.Context, key string, ttl time.Duration)
 	}
 	if out == nil || out.URL == "" {
 		return "", fmt.Errorf("%w: presign get object returned no url", ErrUnavailable)
+	}
+	if err := s.validateProviderURL(out.URL); err != nil {
+		return "", err
 	}
 	return out.URL, nil
 }

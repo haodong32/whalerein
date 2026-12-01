@@ -71,8 +71,12 @@ func (s *Service) Finish(ctx context.Context, objectID string, parts []PartResul
 	if completeErr != nil {
 		switch classifyProviderError(completeErr) {
 		case providerAmbiguous:
-			// Keep reserved and charged. Never publish from a guess and never
-			// abort: the provider may already hold a complete object.
+			// Keep reserved and charged and never publish from a guess. Abort
+			// promptly with an independent context: if the completion actually
+			// applied the abort answers NoSuchUpload, and if it did not, the
+			// multipart parts no longer linger. A later retry or Recover still
+			// reconciles the key.
+			s.abortBestEffort(object.UploadKey, object.UploadID)
 			return store.PayloadObject{}, ambiguousError("complete multipart upload")
 		case providerNotFound:
 			// A retry after a lost response commonly lands here: the first
@@ -80,6 +84,9 @@ func (s *Service) Finish(ctx context.Context, objectID string, parts []PartResul
 			// object is now visible; otherwise the attempt is definitively gone.
 			return s.reconcileAfterMissingUpload(ctx, object, now)
 		default:
+			// A definitive rejection has no readable object; abort now instead
+			// of waiting for the cleanup worker.
+			s.abortBestEffort(object.UploadKey, object.UploadID)
 			s.scheduleCleanup(object.ObjectID)
 			return store.PayloadObject{}, definitiveError("complete multipart upload", completeErr)
 		}
