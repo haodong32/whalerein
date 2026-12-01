@@ -611,21 +611,15 @@ async fn routed_approvals_verify_the_public_v2_digest_before_dispatch() {
         .unwrap_err();
     assert_eq!(error.code(), "approval_version_mismatch");
 
-    // A digest from the legacy reviewed-facts contract can never resolve a
-    // routed approval, even when the ids and version match.
-    let legacy = crate::security::approval_digest(
-        "approval-1",
-        "session-1",
-        "bash",
-        "call-1",
-        "fixture",
-        "",
-        "",
-        "",
-        "unavailable",
-        3,
-        10,
-    );
+    // A digest from the retired seven-field reviewed-facts contract can never
+    // resolve a routed approval, even when the ids and version match. That
+    // contract was removed when the review facts were folded into the routed
+    // v2 digest; reconstruct its canonical value here so the test still proves
+    // an old-form digest is not accepted. (Calling `approval_digest` with empty
+    // review facts would now produce the *current* digest, not the legacy one.)
+    let legacy =
+        crate::util::sha256(b"whalerein/v2/approval|approval-1|session-1|bash|call-1|fixture|3|10");
+    assert_ne!(legacy.as_slice(), digest.as_slice());
     let error = client
         .approve("host-1", "approval-1", &legacy, 3)
         .await

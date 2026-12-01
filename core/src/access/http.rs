@@ -1582,6 +1582,18 @@ impl From<CoreError> for RelayObjectStreamError {
     }
 }
 
+/// A protocol failure that carries a stable wire code, so `AccessError` ->
+/// `CoreError` keeps the contract code instead of collapsing to `internal`.
+fn protocol_with_code(message: impl Into<String>, code: ErrorCode) -> AccessError {
+    AccessError {
+        kind: AccessErrorKind::Protocol,
+        status: None,
+        code: Some(code),
+        message: message.into(),
+        reason: String::new(),
+    }
+}
+
 /// Reject a reference that cannot describe a complete, live relay object.
 fn validate_stream_reference(reference: &PayloadReference) -> Result<(), AccessError> {
     if reference.object_id.len() != 32
@@ -1595,7 +1607,10 @@ fn validate_stream_reference(reference: &PayloadReference) -> Result<(), AccessE
         return Err(AccessError::protocol("invalid relay object reference"));
     }
     if reference.expires_at_unix_ms <= 0 || reference.expires_at_unix_ms <= now_unix_ms() {
-        return Err(AccessError::protocol("relay object reference has expired"));
+        return Err(protocol_with_code(
+            "relay object reference has expired",
+            ErrorCode::Expired,
+        ));
     }
     Ok(())
 }
@@ -1614,8 +1629,9 @@ where
         .content_length()
         .is_some_and(|length| length != reference.ciphertext_bytes)
     {
-        return Err(AccessError::protocol(
+        return Err(protocol_with_code(
             "relay object download length does not match the reference",
+            ErrorCode::PayloadDigestMismatch,
         )
         .into());
     }
@@ -1630,22 +1646,28 @@ where
             .checked_add(chunk.len() as u64)
             .ok_or_else(|| AccessError::protocol("relay object length is too large"))?;
         if received > reference.ciphertext_bytes {
-            return Err(
-                AccessError::protocol("relay object length does not match the reference").into(),
-            );
+            return Err(protocol_with_code(
+                "relay object length does not match the reference",
+                ErrorCode::PayloadDigestMismatch,
+            )
+            .into());
         }
         hasher.update(&chunk);
         sink(&chunk)?;
     }
     if received != reference.ciphertext_bytes {
-        return Err(
-            AccessError::protocol("relay object length does not match the reference").into(),
-        );
+        return Err(protocol_with_code(
+            "relay object length does not match the reference",
+            ErrorCode::PayloadDigestMismatch,
+        )
+        .into());
     }
     if hasher.finalize().as_slice() != reference.sha256.as_slice() {
-        return Err(
-            AccessError::protocol("relay object digest does not match the reference").into(),
-        );
+        return Err(protocol_with_code(
+            "relay object digest does not match the reference",
+            ErrorCode::PayloadDigestMismatch,
+        )
+        .into());
     }
     Ok(())
 }
@@ -1771,13 +1793,15 @@ fn validate_download_plan(
 
 fn verify_reference_bytes(reference: &PayloadReference, bytes: &[u8]) -> Result<(), AccessError> {
     if bytes.len() as u64 != reference.ciphertext_bytes {
-        return Err(AccessError::protocol(
+        return Err(protocol_with_code(
             "relay object length does not match the reference",
+            ErrorCode::PayloadDigestMismatch,
         ));
     }
     if crate::util::sha256(bytes).as_slice() != reference.sha256.as_slice() {
-        return Err(AccessError::protocol(
+        return Err(protocol_with_code(
             "relay object digest does not match the reference",
+            ErrorCode::PayloadDigestMismatch,
         ));
     }
     Ok(())

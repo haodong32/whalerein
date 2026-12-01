@@ -324,6 +324,34 @@ fn rate_limited(message: &str) -> CoreError {
     }
 }
 
+/// Map one relay-object read failure onto the stable Core surface.
+///
+/// The transport layer already turns an expired reference and a relay
+/// integrity mismatch into `Expired` / `PayloadDigestMismatch`; a plain HTTP
+/// status is mapped here so every relay read keeps the same contract. In
+/// particular a relay 401/403 is an authorization loss, never a generic
+/// `Internal`, and the legacy one-shot read keeps the Access error code instead
+/// of collapsing to `Unavailable`.
+fn relay_error(error: crate::access::AccessError) -> CoreError {
+    match error.status {
+        Some(401 | 403) => CoreError::Unauthorized,
+        Some(404) => CoreError::NotFound(error.message),
+        Some(429) => rate_limited(&error.message),
+        _ => match error.code {
+            Some(ErrorCode::Expired) => CoreError::Api {
+                code: Some(ErrorCode::Expired),
+                message: error.message,
+            },
+            Some(ErrorCode::PayloadDigestMismatch) => digest_mismatch(&error.message),
+            Some(code) => CoreError::Api {
+                code: Some(code),
+                message: error.message,
+            },
+            None => error.into(),
+        },
+    }
+}
+
 /// Process-local concurrency and byte reservation accounting. One instance is
 /// owned by a Core client and never persisted.
 pub(crate) struct Downloads {
@@ -464,12 +492,33 @@ impl StagingFile {
         file.sync_all().map_err(|error| save_error(&error))
     }
 
-    fn commit(mut self, target: &Path, overwrite: bool) -> CoreResult<PathBuf> {
+    fn commit(self, target: &Path, overwrite: bool) -> CoreResult<PathBuf> {
+        self.commit_with(target, overwrite, link_file, sync_directory)
+    }
+
+    /// Commit with injectable link and directory-sync operations.
+    ///
+    /// `link` is the no-overwrite primitive. Filesystems such as exFAT and SMB
+    /// reject `hard_link`; a failed link therefore falls back to an exclusive
+    /// create plus a copy that preserves no-overwrite semantics. `sync`
+    /// flushes the parent directory and must not be ignored: a reported
+    /// success would otherwise not be durable.
+    fn commit_with<L, S>(
+        mut self,
+        target: &Path,
+        overwrite: bool,
+        link: L,
+        sync: S,
+    ) -> CoreResult<PathBuf>
+    where
+        L: FnOnce(&Path, &Path) -> std::io::Result<()>,
+        S: FnOnce(&Path) -> CoreResult<()>,
+    {
         self.file.take();
         if overwrite {
             replace_file(&self.path, target)?;
         } else {
-            match std::fs::hard_link(&self.path, target) {
+            match link(&self.path, target) {
                 Ok(()) => {
                     let _ = std::fs::remove_file(&self.path);
                 }
@@ -478,12 +527,51 @@ impl StagingFile {
                         "destination already exists; choose another name or replace it".into(),
                     ))
                 }
-                Err(error) => return Err(save_error(&error)),
+                Err(_) => {
+                    // exFAT and SMB do not implement hard links. Copy into a
+                    // freshly created target instead of overwriting an existing
+                    // file; any partial target is removed on failure.
+                    copy_no_overwrite(&self.path, target)?;
+                    let _ = std::fs::remove_file(&self.path);
+                }
             }
         }
-        sync_directory(target.parent().unwrap_or_else(|| Path::new(".")));
+        sync(target.parent().unwrap_or_else(|| Path::new(".")))?;
         Ok(target.to_path_buf())
     }
+}
+
+fn link_file(staging: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(staging, target)
+}
+
+/// Create `target` exclusively and copy the staging bytes into it. Never
+/// replaces an existing final file and removes the partial target on failure.
+fn copy_no_overwrite(staging: &Path, target: &Path) -> CoreResult<()> {
+    let mut source = std::fs::File::open(staging).map_err(|error| save_error(&error))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut destination = match options.open(target) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(CoreError::Conflict(
+                "destination already exists; choose another name or replace it".into(),
+            ))
+        }
+        Err(error) => return Err(save_error(&error)),
+    };
+    let result = std::io::copy(&mut source, &mut destination).and_then(|_| destination.sync_all());
+    if let Err(error) = result {
+        drop(destination);
+        let _ = std::fs::remove_file(target);
+        return Err(save_error(&error));
+    }
+    Ok(())
 }
 
 impl Drop for StagingFile {
@@ -522,17 +610,17 @@ fn replace_file(staging: &Path, target: &Path) -> CoreResult<()> {
     }
 }
 
-fn sync_directory(directory: &Path) {
+fn sync_directory(directory: &Path) -> CoreResult<()> {
     #[cfg(unix)]
     {
-        if let Ok(file) = std::fs::File::open(directory) {
-            let _ = file.sync_all();
-        }
+        let file = std::fs::File::open(directory).map_err(|error| save_error(&error))?;
+        file.sync_all().map_err(|error| save_error(&error))?;
     }
     #[cfg(not(unix))]
     {
         let _ = directory;
     }
+    Ok(())
 }
 
 /// Map a local save failure to a bounded diagnostic code and a stable error.
@@ -625,6 +713,11 @@ pub(crate) fn safe_file_name(value: &str, explicit: bool) -> CoreResult<String> 
             "attachment file name contains control characters".into(),
         ));
     }
+    if value.chars().any(is_bidi_or_zero_width) {
+        return Err(CoreError::InvalidInput(
+            "attachment file name contains invisible formatting characters".into(),
+        ));
+    }
     let normalized = value.replace('\\', "/");
     if normalized.starts_with('/')
         || normalized.split('/').any(|component| component == "..")
@@ -667,6 +760,20 @@ pub(crate) fn safe_file_name(value: &str, explicit: bool) -> CoreResult<String> 
         ));
     }
     Ok(candidate.to_owned())
+}
+
+/// Unicode bidirectional controls and zero-width format characters that can
+/// visually reorder or hide the real extension in a file name. They have no
+/// legitimate place in a downloaded attachment name.
+fn is_bidi_or_zero_width(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061c}' // ARABIC LETTER MARK
+            | '\u{200b}'..='\u{200f}' // ZWSP, ZWNJ, ZWJ, LRM, RLM
+            | '\u{202a}'..='\u{202e}' // LRE, RLE, PDF, LRO, RLO
+            | '\u{2066}'..='\u{2069}' // LRI, RLI, FSI, PDI
+            | '\u{feff}' // ZERO WIDTH NO-BREAK SPACE / BOM
+    )
 }
 
 fn is_reserved_name(name: &str) -> bool {
@@ -729,15 +836,27 @@ fn validate_metadata(
             "attachment display name from the Host is invalid".into(),
         ));
     }
-    if metadata.object.is_none() {
-        if metadata.transfer_id.is_empty() {
-            return Err(CoreError::Security(
-                "attachment transfer handle is missing".into(),
-            ));
-        }
-        whalerein_proto::validate_id(IdKind::Transfer, &metadata.transfer_id).map_err(|_| {
-            CoreError::Security("attachment transfer handle from the Host is invalid".into())
-        })?;
+    // The relay object is the only attachment byte source. The retired
+    // transfer-only metadata (a `transfer_id` with no object) is rejected so a
+    // pre-object Host can never reach a download path at all.
+    let object = metadata
+        .object
+        .as_ref()
+        .ok_or_else(|| CoreError::Security("attachment object from the Host is missing".into()))?;
+    if object.key.len() != 32 || !matches!(object.nonce.len(), 7 | 12) {
+        return Err(CoreError::Security(
+            "attachment object key material is invalid".into(),
+        ));
+    }
+    if object.plaintext_sha256.len() != 32 {
+        return Err(CoreError::Security(
+            "attachment object digest is invalid".into(),
+        ));
+    }
+    if object.object.is_none() {
+        return Err(CoreError::Security(
+            "attachment object reference is missing".into(),
+        ));
     }
     if metadata.expires_at_unix_ms <= 0 {
         return Err(CoreError::Security(
@@ -937,11 +1056,19 @@ impl FrameReader {
                     "attachment frame exceeds the declared ciphertext",
                 ));
             }
+            // STREAM profile: only the frame ending at the declared ciphertext
+            // may be shorter (including empty). Every earlier frame is exactly
+            // one MiB of plaintext plus the 16-byte tag.
+            let is_last = frame_end == self.expected_ciphertext_bytes;
+            if !is_last && frame_bytes != STREAM_FRAME_MAX_CIPHERTEXT_BYTES {
+                return Err(CoreError::Security(
+                    "attachment non-final frame is shorter than the STREAM profile".into(),
+                ));
+            }
             if remaining.len() < frame_total {
                 break;
             }
             let frame = &remaining[4..frame_total];
-            let is_last = frame_end == self.expected_ciphertext_bytes;
             let plaintext = if is_last {
                 self.decryptor
                     .take()
@@ -1010,6 +1137,12 @@ impl FrameReader {
             frames: self.frames,
         })
     }
+}
+
+/// How one bounded relay-object read ended.
+enum StreamEnd {
+    Done(Result<(), RelayObjectStreamError>),
+    TimedOut,
 }
 
 impl Core {
@@ -1175,12 +1308,36 @@ impl Core {
             );
             return Err(error);
         }
-        let object = metadata.object.clone();
+        // `validate_metadata` proved the object exists. The declared size may be
+        // zero only for old history rows, where the Host could not report a
+        // native byte count; in that case `plaintext_bytes` is authoritative.
+        let object = metadata
+            .object
+            .clone()
+            .ok_or_else(|| CoreError::Security("attachment object is missing".into()))?;
+        let effective_total = if metadata.size == 0 {
+            object.plaintext_bytes
+        } else {
+            if object.plaintext_bytes != metadata.size {
+                let error =
+                    digest_mismatch("attachment object length does not match the declared size");
+                self.attachment_diagnostic(
+                    "download_admission",
+                    "failed",
+                    Some(code_for(&error)),
+                    metadata.size,
+                    None,
+                    None,
+                );
+                return Err(error);
+            }
+            metadata.size
+        };
         self.attachment_diagnostic(
             "download_open",
             "succeeded",
             None,
-            metadata.size,
+            effective_total,
             None,
             None,
         );
@@ -1196,20 +1353,35 @@ impl Core {
                     "download_admission",
                     "failed",
                     Some(code_for(&error)),
-                    metadata.size,
+                    effective_total,
                     None,
                     None,
                 );
                 return Err(error);
             }
         };
-        if policy.total > 0 && metadata.size > policy.total {
+        // The Host policy bounds the whole object read. The open query above
+        // had to use the local limits because the policy is only known after
+        // it; a policy overall budget shorter than the elapsed open now wins.
+        let policy_overall_deadline = started + policy.overall;
+        if Instant::now() >= policy_overall_deadline {
+            self.attachment_diagnostic(
+                "download_admission",
+                "failed",
+                Some("timeout"),
+                effective_total,
+                Some(duration_ms(policy.overall)),
+                None,
+            );
+            return Err(CoreError::Timeout);
+        }
+        if policy.total > 0 && effective_total > policy.total {
             let error = payload_too_large("attachment exceeds the effective total policy");
             self.attachment_diagnostic(
                 "download_admission",
                 "failed",
                 Some(code_for(&error)),
-                metadata.size,
+                effective_total,
                 Some(policy.total),
                 None,
             );
@@ -1221,18 +1393,18 @@ impl Core {
                 "download_admission",
                 "failed",
                 Some(code_for(&error)),
-                metadata.size,
+                effective_total,
                 Some(policy.concurrent as u64),
                 None,
             );
             return Err(error);
         }
-        if let Err(error) = slot.reserve(metadata.size, limits.max_reserved_bytes) {
+        if let Err(error) = slot.reserve(effective_total, limits.max_reserved_bytes) {
             self.attachment_diagnostic(
                 "download_admission",
                 "failed",
                 Some(code_for(&error)),
-                metadata.size,
+                effective_total,
                 Some(limits.max_reserved_bytes),
                 None,
             );
@@ -1268,7 +1440,7 @@ impl Core {
             "download_admission",
             "succeeded",
             None,
-            metadata.size,
+            effective_total,
             if policy.total > 0 {
                 Some(policy.total)
             } else {
@@ -1293,68 +1465,108 @@ impl Core {
         };
         progress(DownloadProgress {
             received: 0,
-            total: metadata.size,
+            total: effective_total,
         });
 
-        let object = object.ok_or_else(|| {
-            CoreError::InvalidInput("attachment source did not provide a relay object".into())
-        })?;
         let reference = object
             .object
             .clone()
             .ok_or_else(|| CoreError::Security("attachment object is missing".into()))?;
-        if object.key.len() != 32 || !matches!(object.nonce.len(), 7 | 12) {
-            return Err(CoreError::Security(
-                "attachment object key material is invalid".into(),
-            ));
-        }
-        if object.plaintext_bytes != metadata.size {
-            return Err(digest_mismatch(
-                "attachment object length does not match the declared size",
-            ));
-        }
-        if object.plaintext_sha256.len() != 32 {
-            return Err(digest_mismatch(
-                "attachment object digest does not match the declared digest",
-            ));
-        }
         let expected_sha = object.plaintext_sha256.clone();
         let client = self.access_client().await?;
         let (received, parts, digest) = if object.nonce.len() == 7 {
-            let aad = attachment_stream_aad(&object.nonce, metadata.size);
+            let aad = attachment_stream_aad(&object.nonce, effective_total);
             let mut reader = FrameReader::new(
                 &object.key,
                 &object.nonce,
                 aad,
                 reference.ciphertext_bytes,
-                metadata.size,
+                effective_total,
             )?;
             let mut received = 0u64;
-            let stream = client.stream_relay_object(&reference, |chunk| {
-                if cancellation.is_cancelled() {
-                    return Err(CoreError::Cancelled);
-                }
-                reader.feed(chunk, &mut |plaintext| {
-                    if plaintext.is_empty() {
-                        return Ok(());
+            let last_activity = Arc::new(Mutex::new(Instant::now()));
+            // The HTTP relay has no server-side range contract, so the
+            // effective chunk is applied as the per-read bound: each network
+            // chunk is split before it reaches the frame decoder.
+            let chunk_bound = usize::try_from(policy.chunk).unwrap_or(usize::MAX).max(1);
+            let outcome = {
+                let activity = last_activity.clone();
+                let stream = client.stream_relay_object(&reference, |chunk| {
+                    if cancellation.is_cancelled() {
+                        return Err(CoreError::Cancelled);
                     }
-                    staging.write_all(plaintext)?;
-                    received += plaintext.len() as u64;
-                    progress(DownloadProgress {
-                        received,
-                        total: metadata.size,
-                    });
+                    for part in chunk.chunks(chunk_bound) {
+                        reader.feed(part, &mut |plaintext| {
+                            if plaintext.is_empty() {
+                                return Ok(());
+                            }
+                            staging.write_all(plaintext)?;
+                            received += plaintext.len() as u64;
+                            // The frame reader already bounds this, but the
+                            // staging offset must never exceed the declared
+                            // length even if a future decoder regressed.
+                            if received > effective_total {
+                                return Err(digest_mismatch(
+                                    "attachment content length does not match the declared size",
+                                ));
+                            }
+                            progress(DownloadProgress {
+                                received,
+                                total: effective_total,
+                            });
+                            Ok(())
+                        })?;
+                    }
+                    *activity.lock().expect("attachment activity mutex") = Instant::now();
                     Ok(())
-                })
-            });
-            let outcome = tokio::select! {
-                _ = cancellation.cancelled() => return Err(CoreError::Cancelled),
-                result = stream => result,
+                });
+                tokio::pin!(stream);
+                loop {
+                    let now = Instant::now();
+                    if now >= policy_overall_deadline {
+                        break StreamEnd::TimedOut;
+                    }
+                    let idle_at = (*last_activity.lock().expect("attachment activity mutex")
+                        + policy.idle)
+                        .min(policy_overall_deadline);
+                    tokio::select! {
+                        _ = cancellation.cancelled() => return Err(CoreError::Cancelled),
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(idle_at)) => {
+                            let now = Instant::now();
+                            if now >= policy_overall_deadline {
+                                break StreamEnd::TimedOut;
+                            }
+                            if now.duration_since(
+                                *last_activity.lock().expect("attachment activity mutex"),
+                            ) >= policy.idle
+                            {
+                                break StreamEnd::TimedOut;
+                            }
+                        }
+                        result = &mut stream => break StreamEnd::Done(result),
+                    }
+                }
             };
             match outcome {
-                Ok(()) => {}
-                Err(RelayObjectStreamError::Sink(error)) => return Err(error),
-                Err(RelayObjectStreamError::Access(error)) => return Err(error.into()),
+                StreamEnd::TimedOut => {
+                    // Dropping the response aborts the HTTP body read; the
+                    // relay has no application-level close route to send.
+                    let error = CoreError::Timeout;
+                    self.attachment_diagnostic(
+                        "download_verify",
+                        "failed",
+                        Some("timeout"),
+                        received,
+                        Some(duration_ms(policy.overall)),
+                        None,
+                    );
+                    return Err(error);
+                }
+                StreamEnd::Done(Ok(())) => {}
+                StreamEnd::Done(Err(RelayObjectStreamError::Sink(error))) => return Err(error),
+                StreamEnd::Done(Err(RelayObjectStreamError::Access(error))) => {
+                    return Err(relay_error(error))
+                }
             }
             let summary = reader.finish()?;
             (
@@ -1366,10 +1578,10 @@ impl Core {
             let ciphertext = client
                 .fetch_relay_object(&reference)
                 .await
-                .map_err(|_| CoreError::Unavailable("attachment object fetch failed".into()))?;
+                .map_err(relay_error)?;
             let plaintext = decrypt_attachment_object(
                 &request.reference.attachment_ref,
-                metadata.size,
+                effective_total,
                 &object,
                 &ciphertext,
             )?;
@@ -1379,7 +1591,7 @@ impl Core {
             let received = plaintext.len() as u64;
             progress(DownloadProgress {
                 received,
-                total: metadata.size,
+                total: effective_total,
             });
             (received, 1, hasher.finalize().into())
         };
@@ -1397,7 +1609,7 @@ impl Core {
             );
             return Err(error);
         }
-        if received != metadata.size {
+        if received != effective_total {
             let error =
                 digest_mismatch("attachment content length does not match the declared size");
             self.attachment_diagnostic(
@@ -1452,7 +1664,7 @@ impl Core {
         );
         progress(DownloadProgress {
             received,
-            total: metadata.size,
+            total: effective_total,
         });
         Ok(DownloadOutcome {
             path: committed,
@@ -1582,6 +1794,93 @@ mod tests {
         // The wider occurrence identity still cannot carry the AAD separator.
         let ambiguous = AttachmentReference::new(session(), format!("{}|x", "a".repeat(2000)));
         assert!(ambiguous.validate().is_err());
+    }
+
+    #[test]
+    fn safe_names_reject_bidi_and_zero_width_format_characters() {
+        // Every bidi control and zero-width format character in the contract's
+        // rejected set, in both the suggestion and explicit-name paths.
+        let mut rejected = vec![
+            '\u{061c}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{200e}', '\u{200f}', '\u{202a}',
+            '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}', '\u{2068}',
+            '\u{2069}', '\u{feff}',
+        ];
+        rejected.dedup();
+        for character in rejected {
+            let suggested = format!("report{character}.txt");
+            assert!(
+                safe_file_name(&suggested, false).is_err(),
+                "suggested name with U+{:04X} must be rejected",
+                character as u32
+            );
+            assert!(
+                safe_file_name(&suggested, true).is_err(),
+                "explicit name with U+{:04X} must be rejected",
+                character as u32
+            );
+        }
+        // Ordinary wide and combining characters stay valid.
+        assert_eq!(
+            safe_file_name("写真\u{301}.png", false).unwrap(),
+            "写真\u{301}.png"
+        );
+    }
+
+    #[test]
+    fn no_overwrite_commit_falls_back_when_hard_links_are_unsupported() {
+        let directory = tempfile::tempdir().unwrap();
+        let accept_sync = |_: &Path| Ok(());
+        let mut staging = StagingFile::create(directory.path()).unwrap();
+        staging.write_all(b"fallback bytes").unwrap();
+        let target = directory.path().join("final.bin");
+        let committed = staging
+            .commit_with(
+                &target,
+                false,
+                |_, _| Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+                accept_sync,
+            )
+            .unwrap();
+        assert_eq!(committed, target);
+        assert_eq!(std::fs::read(&target).unwrap(), b"fallback bytes");
+        assert!(!directory.path().read_dir().unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".whalerein-download-")));
+
+        // The fallback keeps no-overwrite semantics for an existing target.
+        std::fs::write(&target, b"existing").unwrap();
+        let mut staging = StagingFile::create(directory.path()).unwrap();
+        staging.write_all(b"new").unwrap();
+        let error = staging
+            .commit_with(
+                &target,
+                false,
+                |_, _| Err(std::io::Error::from(std::io::ErrorKind::Unsupported)),
+                accept_sync,
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), "conflict");
+        assert_eq!(std::fs::read(&target).unwrap(), b"existing");
+        assert!(!directory.path().join("new").exists());
+    }
+
+    #[test]
+    fn commit_propagates_a_directory_sync_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("final.bin");
+        let mut staging = StagingFile::create(directory.path()).unwrap();
+        staging.write_all(b"durable?").unwrap();
+        let error = staging
+            .commit_with(&target, false, link_file, |_| {
+                Err(CoreError::Internal(
+                    "attachment directory fsync failed".into(),
+                ))
+            })
+            .unwrap_err();
+        assert_eq!(error.code(), "internal");
+        assert!(error.to_string().contains("fsync"));
     }
 
     #[test]
@@ -2147,6 +2446,374 @@ mod download_tests {
         no_staging(&destination);
     }
 
+    #[test]
+    fn golden_stream_vector_decodes_with_the_independent_implementation() {
+        // Generated by an independent Python `cryptography` implementation of
+        // the STREAM BE32 nonce layout, never by this crate.
+        let raw = include_str!("../../proto/v1/testdata/attachment_stream_v4.json");
+        let document: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(document["profile"], "whalerein/attachment/v4");
+        assert_eq!(document["frame_plaintext_bytes"], 1024 * 1024);
+        assert_eq!(document["tag_bytes"], 16);
+        let vectors = document["vectors"].as_array().unwrap();
+        assert!(!vectors.is_empty());
+        for vector in vectors {
+            let key = hex::decode(vector["key_hex"].as_str().unwrap()).unwrap();
+            let nonce = hex::decode(vector["nonce_hex"].as_str().unwrap()).unwrap();
+            let plaintext_bytes = vector["plaintext_bytes"].as_u64().unwrap();
+            let aad = vector["aad_utf8"].as_str().unwrap().as_bytes().to_vec();
+            assert_eq!(
+                attachment_stream_aad(&nonce, plaintext_bytes),
+                aad,
+                "AAD construction must match the documented format"
+            );
+            let frames = vector["frames"].as_array().unwrap();
+            let mut ciphertext = Vec::new();
+            for (index, frame) in frames.iter().enumerate() {
+                let sealed = hex::decode(frame["ciphertext_hex"].as_str().unwrap()).unwrap();
+                let plaintext_frame = frame["plaintext_bytes"].as_u64().unwrap();
+                assert_eq!(
+                    frame["ciphertext_bytes"].as_u64().unwrap(),
+                    sealed.len() as u64
+                );
+                if index + 1 == frames.len() {
+                    assert!(plaintext_frame <= STREAM_FRAME_PLAINTEXT_BYTES as u64);
+                } else {
+                    assert_eq!(
+                        plaintext_frame, STREAM_FRAME_PLAINTEXT_BYTES as u64,
+                        "non-final frames are exactly one MiB of plaintext"
+                    );
+                }
+                ciphertext.extend_from_slice(&(sealed.len() as u32).to_be_bytes());
+                ciphertext.extend_from_slice(&sealed);
+            }
+            assert_eq!(
+                vector["ciphertext_bytes"].as_u64().unwrap(),
+                ciphertext.len() as u64
+            );
+            assert_eq!(
+                crate::util::sha256_hex(&ciphertext),
+                vector["ciphertext_sha256_hex"].as_str().unwrap()
+            );
+            let mut reader =
+                FrameReader::new(&key, &nonce, aad, ciphertext.len() as u64, plaintext_bytes)
+                    .unwrap();
+            let mut emitted = Vec::new();
+            reader
+                .feed(&ciphertext, &mut |frame| {
+                    emitted.extend_from_slice(frame);
+                    Ok(())
+                })
+                .unwrap();
+            let summary = reader.finish().unwrap();
+            let expected_plaintext =
+                hex::decode(vector["plaintext_hex"].as_str().unwrap()).unwrap();
+            assert_eq!(emitted, expected_plaintext);
+            assert_eq!(summary.plaintext_bytes, plaintext_bytes);
+            assert_eq!(summary.frames as usize, frames.len());
+            assert_eq!(
+                hex::encode(summary.plaintext_sha256),
+                vector["plaintext_sha256_hex"].as_str().unwrap()
+            );
+        }
+
+        // The legacy whole-object profile is still decodable, but only through
+        // an actual AttachmentObject.
+        let legacy = &document["legacy_v2"];
+        let key = hex::decode(legacy["key_hex"].as_str().unwrap()).unwrap();
+        let nonce = hex::decode(legacy["nonce_hex"].as_str().unwrap()).unwrap();
+        let plaintext_bytes = legacy["plaintext_bytes"].as_u64().unwrap();
+        let ciphertext = hex::decode(legacy["ciphertext_hex"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            crate::util::sha256_hex(&ciphertext),
+            legacy["ciphertext_sha256_hex"].as_str().unwrap()
+        );
+        let object = whalerein_proto::AttachmentObject {
+            object: None,
+            key,
+            nonce,
+            plaintext_sha256: hex::decode(legacy["plaintext_sha256_hex"].as_str().unwrap())
+                .unwrap(),
+            plaintext_bytes,
+        };
+        let plaintext = decrypt_attachment_object(
+            legacy["attachment_ref"].as_str().unwrap(),
+            plaintext_bytes,
+            &object,
+            &ciphertext,
+        )
+        .unwrap();
+        assert_eq!(
+            plaintext,
+            hex::decode(legacy["plaintext_hex"].as_str().unwrap()).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_attachment_reference_is_rejected_before_any_host_call() {
+        let (directory, core, access) = paired().await;
+        let destination = directory.path().join("downloads");
+        std::fs::create_dir(&destination).unwrap();
+        let oversized = AttachmentReference::new(
+            SessionKey::new("host-1", "session-1").unwrap(),
+            "a".repeat(2049),
+        );
+        let error = core
+            .download_attachment(
+                DownloadRequest::new(oversized, &destination),
+                &Cancellation::new(),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "invalid_argument");
+        assert_eq!(access.host.lock().unwrap().attachment_open_calls, 0);
+        assert!(files(&destination).is_empty());
+        no_staging(&destination);
+    }
+
+    #[tokio::test]
+    async fn transfer_only_metadata_is_rejected_before_any_object_read() {
+        let (directory, core, access) = paired().await;
+        let mut object = attachment("session-1", "attachment-1", "legacy.bin", b"bytes".to_vec());
+        object.transfer_only = true;
+        access.host.lock().unwrap().put_attachment(object);
+        let destination = directory.path().join("downloads");
+        std::fs::create_dir(&destination).unwrap();
+        let error = core
+            .download_attachment(request(&destination), &Cancellation::new(), |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "security_error");
+        assert_eq!(access.host.lock().unwrap().relay_object_reads, 0);
+        assert!(files(&destination).is_empty());
+        no_staging(&destination);
+    }
+
+    #[tokio::test]
+    async fn a_zero_declared_size_uses_the_object_plaintext_length() {
+        let (directory, core, access) = paired().await;
+        let bytes = vec![5u8; 4096];
+        let mut object = attachment(
+            "session-1",
+            "attachment-1",
+            "unknown-size.bin",
+            bytes.clone(),
+        );
+        object.metadata_size = Some(0);
+        {
+            let mut host = access.host.lock().unwrap();
+            host.attachment_streaming = true;
+            host.put_attachment(object);
+        }
+        let destination = directory.path().join("downloads");
+        std::fs::create_dir(&destination).unwrap();
+        let mut totals = Vec::new();
+        let outcome = core
+            .download_attachment(request(&destination), &Cancellation::new(), |progress| {
+                totals.push(progress.total);
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome.bytes, bytes.len() as u64);
+        assert_eq!(outcome.sha256, crate::util::sha256_hex(&bytes));
+        assert_eq!(std::fs::read(&outcome.path).unwrap(), bytes);
+        assert!(totals.iter().all(|total| *total == bytes.len() as u64));
+        no_staging(&destination);
+    }
+
+    #[tokio::test]
+    async fn a_nonzero_declared_size_must_match_the_object_length() {
+        let (directory, core, access) = paired().await;
+        let mut object = attachment("session-1", "attachment-1", "mismatch.bin", vec![9; 8]);
+        object.metadata_size = Some(7);
+        access.host.lock().unwrap().put_attachment(object);
+        let destination = directory.path().join("downloads");
+        std::fs::create_dir(&destination).unwrap();
+        let error = core
+            .download_attachment(request(&destination), &Cancellation::new(), |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "payload_digest_mismatch");
+        assert_eq!(access.host.lock().unwrap().relay_object_reads, 0);
+        assert!(files(&destination).is_empty());
+        no_staging(&destination);
+    }
+
+    #[tokio::test]
+    async fn relay_expiry_and_http_failures_map_to_stable_core_errors() {
+        let (directory, core, access) = paired().await;
+        let destination = directory.path().join("downloads");
+        std::fs::create_dir(&destination).unwrap();
+        {
+            let mut host = access.host.lock().unwrap();
+            host.attachment_streaming = true;
+            host.object_expires_at_unix_ms = Some(crate::util::now_unix_ms() - 1_000);
+            host.put_attachment(attachment(
+                "session-1",
+                "attachment-1",
+                "expired.bin",
+                b"payload".to_vec(),
+            ));
+        }
+        let error = core
+            .download_attachment(request(&destination), &Cancellation::new(), |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "expired");
+        assert!(error.to_string().contains("expired") || error.code() == "expired");
+
+        for (status, expected) in [
+            (401, "unauthorized"),
+            (403, "unauthorized"),
+            (404, "not_found"),
+            (429, "rate_limited"),
+        ] {
+            {
+                let mut host = access.host.lock().unwrap();
+                host.object_expires_at_unix_ms = None;
+                host.relay_status_override = Some((
+                    status,
+                    match status {
+                        401 => ErrorCode::Unauthorized,
+                        403 => ErrorCode::Forbidden,
+                        404 => ErrorCode::NotFound,
+                        _ => ErrorCode::RateLimited,
+                    },
+                ));
+            }
+            let error = core
+                .download_attachment(request(&destination), &Cancellation::new(), |_| {})
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), expected, "status {status}");
+        }
+        access.host.lock().unwrap().relay_status_override = None;
+        assert!(files(&destination).is_empty());
+        no_staging(&destination);
+    }
+
+    #[tokio::test]
+    async fn a_relay_length_mismatch_is_a_payload_digest_error_and_cleans_up() {
+        let (directory, core, access) = paired().await;
+        {
+            let mut host = access.host.lock().unwrap();
+            host.attachment_streaming = true;
+            // The reference declares the full object, but Access serves a
+            // shorter body.
+            host.relay_truncate_to = Some(4 + 1024 * 1024 + 16 + 10);
+            host.put_attachment(attachment(
+                "session-1",
+                "attachment-1",
+                "partial.bin",
+                vec![2u8; 2 * 1024 * 1024 + 17],
+            ));
+        }
+        let destination = directory.path().join("downloads");
+        std::fs::create_dir(&destination).unwrap();
+        let error = core
+            .download_attachment(request(&destination), &Cancellation::new(), |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "payload_digest_mismatch");
+        assert!(files(&destination).is_empty());
+        no_staging(&destination);
+    }
+
+    #[tokio::test]
+    async fn a_mid_stream_frame_failure_drops_staging_and_never_publishes() {
+        let (directory, core, access) = paired().await;
+        let bytes = vec![2u8; 2 * 1024 * 1024 + 17];
+        {
+            let mut host = access.host.lock().unwrap();
+            host.attachment_streaming = true;
+            // The last tag byte of the final frame fails authentication after
+            // at least one complete frame was already staged.
+            host.relay_tamper = true;
+            host.put_attachment(attachment(
+                "session-1",
+                "attachment-1",
+                "partial.bin",
+                bytes,
+            ));
+        }
+        let destination = directory.path().join("downloads");
+        std::fs::create_dir(&destination).unwrap();
+        let mut last_received = 0;
+        let error = core
+            .download_attachment(request(&destination), &Cancellation::new(), |progress| {
+                last_received = progress.received;
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "security_error");
+        assert!(last_received > 0, "the first frame must have been staged");
+        assert!(files(&destination).is_empty());
+        no_staging(&destination);
+    }
+
+    #[tokio::test]
+    async fn the_host_policy_deadline_overrides_a_longer_local_limit() {
+        let (directory, core, access) = paired().await;
+        let bytes = vec![1u8; 2 * 1024 * 1024 + 3];
+        {
+            let mut host = access.host.lock().unwrap();
+            host.attachment_streaming = true;
+            host.attachment_relay_delay_ms = 5_000;
+            let mut object = attachment("session-1", "attachment-1", "slow.bin", bytes);
+            object.policy.idle_timeout_ms = 50;
+            object.policy.overall_timeout_ms = 400;
+            host.put_attachment(object);
+        }
+        let destination = directory.path().join("downloads");
+        std::fs::create_dir(&destination).unwrap();
+        let started = Instant::now();
+        let error = core
+            .download_attachment_with_limits(
+                request(&destination),
+                // Local limits are far longer; the Host policy must win.
+                AttachmentLimits::default(),
+                &Cancellation::new(),
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "timeout");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the Host policy deadline must abort the stream, took {:?}",
+            started.elapsed()
+        );
+        assert!(files(&destination).is_empty());
+        no_staging(&destination);
+    }
+
+    #[tokio::test]
+    async fn the_legacy_one_shot_read_keeps_the_access_error_code() {
+        let (directory, core, access) = paired().await;
+        {
+            let mut host = access.host.lock().unwrap();
+            host.attachment_streaming = false;
+            host.relay_status_override = Some((404, ErrorCode::NotFound));
+            host.put_attachment(attachment(
+                "session-1",
+                "attachment-1",
+                "one-shot.bin",
+                b"payload".to_vec(),
+            ));
+        }
+        let destination = directory.path().join("downloads");
+        std::fs::create_dir(&destination).unwrap();
+        let error = core
+            .download_attachment(request(&destination), &Cancellation::new(), |_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "not_found");
+        assert!(!error.to_string().contains("fetch failed"));
+        assert!(files(&destination).is_empty());
+        no_staging(&destination);
+    }
+
     #[tokio::test]
     async fn cancellation_during_the_object_stream_removes_staging() {
         let (directory, core, access, sink) = paired_with_sink().await;
@@ -2315,6 +2982,43 @@ mod download_tests {
             summary.plaintext_sha256.as_slice(),
             Sha256::digest(b"").as_slice()
         );
+    }
+
+    #[test]
+    fn frame_reader_rejects_a_short_non_final_frame() {
+        use chacha20poly1305::aead::stream::EncryptorBE32;
+        let key = [3u8; 32];
+        let nonce = [4u8; 7];
+        let aad = b"aad";
+        let mut encryptor = EncryptorBE32::<ChaCha20Poly1305>::new(
+            chacha20poly1305::aead::generic_array::GenericArray::from_slice(&key),
+            chacha20poly1305::aead::generic_array::GenericArray::from_slice(&nonce),
+        );
+        let first = encryptor
+            .encrypt_next(AeadPayload {
+                msg: b"short first frame",
+                aad,
+            })
+            .unwrap();
+        let last = encryptor
+            .encrypt_last(AeadPayload { msg: b"tail", aad })
+            .unwrap();
+        let mut frames = Vec::new();
+        for frame in [&first, &last] {
+            frames.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+            frames.extend_from_slice(frame);
+        }
+        let mut reader = FrameReader::new(
+            &key,
+            &nonce,
+            aad.to_vec(),
+            frames.len() as u64,
+            (b"short first frame".len() + b"tail".len()) as u64,
+        )
+        .unwrap();
+        let error = reader.feed(&frames, &mut |_| Ok(())).unwrap_err();
+        assert_eq!(error.code(), "security_error");
+        assert!(reader.finish().is_err());
     }
 
     #[test]

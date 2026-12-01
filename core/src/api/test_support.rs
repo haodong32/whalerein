@@ -249,6 +249,12 @@ pub struct FakeAttachmentObject {
     pub name: String,
     pub bytes: Vec<u8>,
     pub policy: whalerein_proto::AttachmentPolicy,
+    /// Overrides `AttachmentMetadata.size` without changing the object's
+    /// `plaintext_bytes`. `Some(0)` reproduces an old history row whose declared
+    /// size is unknown.
+    pub metadata_size: Option<u64>,
+    /// Emits transfer-only metadata (no `object`) to exercise the retired path.
+    pub transfer_only: bool,
 }
 
 impl FakeAttachmentObject {
@@ -271,6 +277,8 @@ impl FakeAttachmentObject {
                 idle_timeout_ms: 30_000,
                 overall_timeout_ms: 120_000,
             },
+            metadata_size: None,
+            transfer_only: false,
         }
     }
 }
@@ -523,6 +531,14 @@ pub struct FakeHost {
     /// bulk transfer.
     pub relay_objects: HashMap<String, (Vec<u8>, u64)>,
     pub relay_object_reads: usize,
+    /// Force the object-read route to answer with this status/code.
+    pub relay_status_override: Option<(u16, ErrorCode)>,
+    /// Serve bytes that do not match the reference digest or length.
+    pub relay_tamper: bool,
+    /// Serve only a prefix of the stored object while keeping the reference.
+    pub relay_truncate_to: Option<usize>,
+    /// Override the object reference expiry.
+    pub object_expires_at_unix_ms: Option<i64>,
 }
 
 impl FakeHost {
@@ -631,7 +647,31 @@ impl FakeHost {
             .attachment_plaintext_sha256
             .clone()
             .unwrap_or_else(|| Sha256::digest(&attachment.bytes).to_vec());
-        let transfer_id = String::new();
+        let declared_size = attachment
+            .metadata_size
+            .unwrap_or(attachment.bytes.len() as u64);
+        let expires_at_unix_ms = self
+            .object_expires_at_unix_ms
+            .unwrap_or_else(|| crate::util::now_unix_ms() + 120_000);
+        let object = (!attachment.transfer_only).then(|| whalerein_proto::AttachmentObject {
+            object: Some(whalerein_proto::PayloadReference {
+                object_id,
+                owner_node_id: "access".into(),
+                ciphertext_bytes: ciphertext.len() as u64,
+                sha256: ciphertext_sha,
+                expires_at_unix_ms,
+                purpose: whalerein_proto::PayloadPurpose::AttachmentPart as i32,
+            }),
+            key: key.to_vec(),
+            nonce: nonce.to_vec(),
+            plaintext_sha256,
+            plaintext_bytes: attachment.bytes.len() as u64,
+        });
+        let transfer_id = if attachment.transfer_only {
+            "transfer-1".to_owned()
+        } else {
+            String::new()
+        };
         Ok(ResponsePayload {
             payload: Some(
                 whalerein_proto::response_payload::Payload::OpenAttachmentResult(
@@ -641,24 +681,11 @@ impl FakeHost {
                             attachment_ref: open.attachment_ref,
                             media_type: attachment.media_type,
                             name: attachment.name,
-                            size: attachment.bytes.len() as u64,
+                            size: declared_size,
                             policy: Some(attachment.policy),
                             transfer_id,
                             expires_at_unix_ms: crate::util::now_unix_ms() + 120_000,
-                            object: Some(whalerein_proto::AttachmentObject {
-                                object: Some(whalerein_proto::PayloadReference {
-                                    object_id,
-                                    owner_node_id: "access".into(),
-                                    ciphertext_bytes: ciphertext.len() as u64,
-                                    sha256: ciphertext_sha,
-                                    expires_at_unix_ms: crate::util::now_unix_ms() + 120_000,
-                                    purpose: whalerein_proto::PayloadPurpose::AttachmentPart as i32,
-                                }),
-                                key: key.to_vec(),
-                                nonce: nonce.to_vec(),
-                                plaintext_sha256,
-                                plaintext_bytes: attachment.bytes.len() as u64,
-                            }),
+                            object,
                         }),
                     },
                 ),
@@ -834,6 +861,10 @@ impl FakeHost {
             command_results: HashMap::new(),
             relay_objects: HashMap::new(),
             relay_object_reads: 0,
+            relay_status_override: None,
+            relay_tamper: false,
+            relay_truncate_to: None,
+            object_expires_at_unix_ms: None,
         }
     }
 
@@ -850,12 +881,31 @@ impl FakeHost {
                     return error_response(401, ErrorCode::Unauthorized, "unauthorized");
                 }
                 self.relay_object_reads += 1;
+                if let Some((status, code)) = self.relay_status_override {
+                    return error_response(status, code, "overridden");
+                }
                 match self.relay_objects.get(*object_id) {
-                    Some((body, delay_ms)) => MockResponse {
-                        status: 200,
-                        body: body.clone(),
-                        delay_ms: *delay_ms,
-                    },
+                    Some((body, delay_ms)) => {
+                        let body = if self.relay_tamper {
+                            let mut body = body.clone();
+                            match body.last_mut() {
+                                Some(last) => *last ^= 1,
+                                None => body.push(1),
+                            }
+                            body
+                        } else {
+                            body.clone()
+                        };
+                        let body = match self.relay_truncate_to {
+                            Some(keep) => body[..keep.min(body.len())].to_vec(),
+                            None => body,
+                        };
+                        MockResponse {
+                            status: 200,
+                            body,
+                            delay_ms: *delay_ms,
+                        }
+                    }
                     None => error_response(404, ErrorCode::NotFound, "not found"),
                 }
             }
