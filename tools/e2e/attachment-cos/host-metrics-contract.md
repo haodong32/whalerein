@@ -24,12 +24,12 @@ pins the final names.
 | `whalerein_hub_attachment_upload_failures_total` | counter | none (or a bounded `reason`) | A spool/reserve/upload/finish attempt failed. |
 | `whalerein_hub_attachment_flights` | gauge | none | Attachment materializations currently in flight. |
 
-Suggested optional additions (not asserted):
+Optional/diagnostic families currently exported by the Host (not asserted by
+the harness):
 
 ```text
+whalerein_hub_attachment_upload_failure_reasons_total{reason="transport"|"rejected"}
 whalerein_hub_attachment_ttl_evictions_total
-whalerein_hub_attachment_verify_duration_seconds
-whalerein_hub_attachment_spool_bytes
 ```
 
 ## Harness assertions
