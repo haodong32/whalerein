@@ -433,6 +433,8 @@ impl CodexConnection {
                 {
                     self.cache_active_turn(&params.thread_id, &params.turn_id)
                         .await;
+                    self.emit_tool_started(&params.thread_id, &params.item)
+                        .await;
                 }
             }
             notification::ITEM_COMPLETED => {
@@ -556,6 +558,34 @@ impl CodexConnection {
         if let Some(meta) = threads.get(thread) {
             self.publish(SourceEvent::SessionUpserted(meta.summary.clone()));
         }
+    }
+
+    async fn emit_tool_started(&self, thread: &str, item: &NativeItem) {
+        let NativeItem::CommandExecution { id, command, .. } = item else {
+            return;
+        };
+        self.publish(SourceEvent::HistoryBatch {
+            session: NativeSessionId(thread.to_string()),
+            from: None,
+            messages: vec![whalerein_hub::HistoryMessage {
+                message_id: format!("tool-start-{id}"),
+                role: "tool".into(),
+                blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
+                    whalerein_hub::ToolActivity {
+                        call_id: id.clone(),
+                        name: "Tool".into(),
+                        summary: Some(command.clone()),
+                        progress: None,
+                        stages: vec![whalerein_hub::ToolStage::Preparation],
+                        result: Vec::new(),
+                        outcome: whalerein_hub::ToolOutcome::Unspecified,
+                        failure_code: None,
+                    },
+                )],
+                text: String::new(),
+            }],
+            cursor: HistoryCursor(format!("tool-start:{id}")),
+        });
     }
 
     async fn emit_item(&self, thread: &str, item: &NativeItem) {

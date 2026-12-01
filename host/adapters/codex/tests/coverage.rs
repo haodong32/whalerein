@@ -2435,3 +2435,43 @@ async fn warning_notifications_become_display_safe_notices() {
         other => panic!("unexpected {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn item_started_publishes_tool_preparation() {
+    let directory = tempfile::tempdir().unwrap();
+    let (store, server, _adapter, connection) = external_harness(directory.path()).await;
+    let thread = store.seed_thread("/tmp/project", "seed").await;
+    let mut watch = connection
+        .watch(
+            &session(&thread),
+            Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        )
+        .await
+        .unwrap();
+    server
+        .notify(serde_json::json!({
+            "method": "item/started",
+            "params": {
+                "threadId": thread,
+                "turnId": "turn-1",
+                "item": {"type": "commandExecution", "id": "call-1", "command": "ls"}
+            },
+        }))
+        .await;
+    match next_event(&mut watch).await {
+        SourceEvent::HistoryBatch { messages, .. } => {
+            assert_eq!(messages[0].role, "tool");
+            assert!(matches!(
+                &messages[0].blocks[0],
+                whalerein_hub::HistoryBlock::ToolActivity(activity)
+                    if activity.call_id == "call-1"
+                        && activity.stages == vec![whalerein_hub::ToolStage::Preparation]
+            ));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
