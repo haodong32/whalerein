@@ -500,14 +500,15 @@ fn attachment_block(block: &Value) -> Option<whalerein_hub::HistoryBlock> {
         .get("attachmentId")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let media_type = safe_media_type(
+        attachment
+            .get("mediaType")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
     Some(whalerein_hub::HistoryBlock::Attachment(
         whalerein_hub::AttachmentContent {
-            media_type: safe_media_type(
-                attachment
-                    .get("mediaType")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-            ),
+            media_type: media_type.clone(),
             name: safe_attachment_name(
                 attachment
                     .get("name")
@@ -519,13 +520,12 @@ fn attachment_block(block: &Value) -> Option<whalerein_hub::HistoryBlock> {
                 .and_then(Value::as_u64)
                 .unwrap_or_default(),
             // A missing native id is metadata-only: it must stay visible, but
-            // it cannot be opened and no private reference is exposed.
+            // it cannot be opened.
             available: !id.is_empty(),
-            reference: if id.is_empty() {
-                String::new()
-            } else {
-                attachment.to_string()
-            },
+            native: (!id.is_empty()).then(|| whalerein_hub::NativeAttachmentRef {
+                attachment_id: id.to_string(),
+                media_type,
+            }),
         },
     ))
 }
@@ -1045,9 +1045,13 @@ mod tests {
             {"type": "reasoning", "text": "why"},
             {"type": "text", "text": "answer"},
             {"type": "tool-call", "id": "call-1", "name": "bash"},
-            {"type": "image", "attachment": {"id": "ignored"}}
+            {"type": "image", "attachment": {"id": "ignored"}},
+            {"type": "file", "attachment": {
+                "attachmentId": "att-1", "mediaType": "text/plain",
+                "name": "note.txt", "bytes": 5
+            }}
         ]));
-        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks.len(), 5);
         assert!(
             matches!(&blocks[0], whalerein_hub::HistoryBlock::Reasoning { text } if text == "why")
         );
@@ -1062,7 +1066,15 @@ mod tests {
         assert!(matches!(
             &blocks[3],
             whalerein_hub::HistoryBlock::Attachment(attachment)
-                if !attachment.available && attachment.reference.is_empty()
+                if !attachment.available && attachment.native.is_none()
+        ));
+        assert!(matches!(
+            &blocks[4],
+            whalerein_hub::HistoryBlock::Attachment(attachment)
+                if attachment.available
+                    && attachment.native.as_ref().is_some_and(|native| {
+                        native.attachment_id == "att-1" && native.media_type == "text/plain"
+                    })
         ));
     }
 
@@ -1464,7 +1476,7 @@ mod projection_tests {
             &message.blocks[1],
             whalerein_hub::HistoryBlock::Attachment(attachment)
                 if !attachment.available
-                    && attachment.reference.is_empty()
+                    && attachment.native.is_none()
                     && attachment.name.is_empty()
                     && attachment.size == 9
         ));

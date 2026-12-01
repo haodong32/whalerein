@@ -387,12 +387,16 @@ impl AgentConnection for DshConnection {
     async fn open_attachment(
         &self,
         _session: &NativeSessionId,
-        reference: &str,
+        reference: &whalerein_hub::NativeAttachmentRef,
     ) -> Result<whalerein_hub::SourceAttachment, AdapterError> {
         let mut channel = self.channel().await?;
         let value = channel
             .request(ChannelOp::AttachmentOpen {
-                attachment: reference.to_string(),
+                attachment: serde_json::json!({
+                    "attachmentId": reference.attachment_id,
+                    "mediaType": reference.media_type,
+                })
+                .to_string(),
             })
             .await
             .map_err(channel_error)?;

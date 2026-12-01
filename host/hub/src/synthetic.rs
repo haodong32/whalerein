@@ -673,14 +673,14 @@ impl AgentConnection for SyntheticConnection {
     async fn open_attachment(
         &self,
         _session: &NativeSessionId,
-        reference: &str,
+        reference: &crate::NativeAttachmentRef,
     ) -> Result<crate::SourceAttachment, AdapterError> {
         let attachment = self
             .runtime
             .spec
             .attachments
             .iter()
-            .find(|attachment| attachment.reference == reference)
+            .find(|attachment| attachment.reference == reference.attachment_id)
             .ok_or_else(|| AdapterError::AttachmentRejected("unknown attachment".into()))?;
         Ok(crate::SourceAttachment {
             native_handle: attachment.reference.clone(),
@@ -905,7 +905,13 @@ mod tests {
         );
         let opened = attached
             .connection
-            .open_attachment(&NativeSessionId("native-1".into()), "att-1")
+            .open_attachment(
+                &NativeSessionId("native-1".into()),
+                &crate::NativeAttachmentRef {
+                    attachment_id: "att-1".into(),
+                    media_type: "text/plain".into(),
+                },
+            )
             .await
             .expect("open attachment");
         assert_eq!(opened.size, 5);
@@ -923,7 +929,13 @@ mod tests {
             .is_err());
         assert!(attached
             .connection
-            .open_attachment(&NativeSessionId("native-1".into()), "missing")
+            .open_attachment(
+                &NativeSessionId("native-1".into()),
+                &crate::NativeAttachmentRef {
+                    attachment_id: "missing".into(),
+                    media_type: "text/plain".into(),
+                },
+            )
             .await
             .is_err());
         attached

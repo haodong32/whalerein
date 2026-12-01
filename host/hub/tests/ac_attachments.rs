@@ -1,6 +1,13 @@
 mod common;
 use common::*;
-use whalerein_hub::{synthetic::session, StoreKind, SyntheticInstanceSpec};
+use whalerein_hub::{synthetic::session, NativeAttachmentRef, StoreKind, SyntheticInstanceSpec};
+
+fn native(id: &str) -> NativeAttachmentRef {
+    NativeAttachmentRef {
+        attachment_id: id.into(),
+        media_type: "text/plain".into(),
+    }
+}
 
 #[tokio::test]
 async fn attachment_open_pull_and_close_are_scoped_queries() {
@@ -18,7 +25,7 @@ async fn attachment_open_pull_and_close_are_scoped_queries() {
     );
     let opened = fixture
         .hub
-        .attachment_open(&device(PHONE), session.as_str(), "att-1")
+        .attachment_open(&device(PHONE), session.as_str(), &native("att-1"))
         .await
         .unwrap();
     assert_eq!(opened.size, 5);
@@ -58,7 +65,7 @@ async fn attachment_capability_and_device_are_checked() {
     );
     assert!(fixture
         .hub
-        .attachment_open(&device(PHONE), session.as_str(), "att-1")
+        .attachment_open(&device(PHONE), session.as_str(), &native("att-1"))
         .await
         .is_err());
     assert!(fixture
@@ -84,7 +91,7 @@ async fn attachment_scope_is_rechecked_after_sharing_changes() {
     );
     let opened = fixture
         .hub
-        .attachment_open(&device(PHONE), session.as_str(), "att-1")
+        .attachment_open(&device(PHONE), session.as_str(), &native("att-1"))
         .await
         .unwrap();
     fixture.hub.set_checked(&instance.public_id, false).unwrap();
@@ -95,7 +102,7 @@ async fn attachment_scope_is_rechecked_after_sharing_changes() {
         .is_err());
     assert!(fixture
         .hub
-        .attachment_open(&device(PHONE), session.as_str(), "att-1")
+        .attachment_open(&device(PHONE), session.as_str(), &native("att-1"))
         .await
         .is_err());
 }

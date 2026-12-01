@@ -191,7 +191,7 @@ pub trait AgentConnection: Send + Sync {
     async fn open_attachment(
         &self,
         _session: &NativeSessionId,
-        _reference: &str,
+        _reference: &crate::NativeAttachmentRef,
     ) -> Result<SourceAttachment, AdapterError> {
         Err(AdapterError::Unsupported)
     }

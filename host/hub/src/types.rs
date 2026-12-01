@@ -426,7 +426,13 @@ pub struct AttachmentContent {
     pub name: String,
     pub size: u64,
     pub available: bool,
-    pub reference: String,
+    pub native: Option<NativeAttachmentRef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeAttachmentRef {
+    pub attachment_id: String,
+    pub media_type: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

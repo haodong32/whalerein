@@ -821,11 +821,27 @@ impl Hub {
         Ok((binding, grant, instance, session, attached))
     }
 
+    /// Public instance that owns one visible session.
+    pub fn session_instance(&self, device: &str, session_id: &str) -> HubResult<String> {
+        let device = DeviceId::parse(device)?;
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, &device)?;
+        if !grant.rights.allows(crate::types::Right::Read) {
+            return Err(HubError::RightDenied);
+        }
+        let session = self
+            .store
+            .session_by_public(binding.authority.as_str(), session_id)?
+            .ok_or(HubError::SessionNotFound)?;
+        let instance = self.instance_for_session(&binding.authority, &session)?;
+        Ok(instance.public_id)
+    }
+
     pub async fn attachment_open(
         &self,
         device: &DeviceId,
         session_id: &str,
-        reference: &str,
+        reference: &crate::NativeAttachmentRef,
     ) -> HubResult<AttachmentOpen> {
         let (binding, grant, instance, session, attached) =
             self.attachment_target(device, session_id).await?;

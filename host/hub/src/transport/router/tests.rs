@@ -2369,6 +2369,9 @@ async fn watch_events_are_sealed_for_the_device_channel() {
             device_id: PHONE.into(),
             watch_id: "watch-1".into(),
             session: key.clone(),
+            identity: HostIdentity::generate(),
+            authority: "authority".into(),
+            instance: "instance".into(),
         },
     ));
     events
@@ -3479,11 +3482,14 @@ fn rich_history_blocks_map_to_the_wire() {
                 name: "a.txt".into(),
                 size: 1,
                 available: true,
-                reference: "ref".into(),
+                native: Some(crate::NativeAttachmentRef {
+                    attachment_id: "private".into(),
+                    media_type: "text/plain".into(),
+                }),
             }),
         ],
     };
-    let blocks = history_blocks(message);
+    let blocks = history_blocks(message, &|_| "sealed".into());
     assert_eq!(blocks.len(), 4);
     assert!(matches!(
         blocks[0].content,
@@ -3541,11 +3547,22 @@ async fn attachment_queries_flow_through_transport_without_the_journal() {
     let sessions = hub.sessions(&device_id, &instance.public_id).unwrap();
     let session_id = sessions.sessions[0].session_id.as_str().to_string();
     let router = HostRouter::new(hub, "host-1", HostIdentity::generate());
-    router
-        .attachment_tokens
-        .lock()
-        .unwrap()
-        .insert("token-1".into(), "att-1".into());
+    let handle = {
+        let scope = router
+            .attachment_scope(
+                device_id.as_str(),
+                Some(&crate::PublicSessionId::from_hex(&session_id).unwrap()),
+                Some(instance.public_id.as_str()),
+            )
+            .unwrap();
+        router.seal_attachment(
+            &scope,
+            &crate::NativeAttachmentRef {
+                attachment_id: "att-1".into(),
+                media_type: "text/plain".into(),
+            },
+        )
+    };
     let opened = router
         .attachment_open(
             &device_id,
@@ -3554,11 +3571,73 @@ async fn attachment_queries_flow_through_transport_without_the_journal() {
                     host_id: "host-1".into(),
                     session_id: session_id.clone(),
                 }),
-                attachment_ref: "token-1".into(),
+                attachment_ref: handle.clone(),
             },
         )
         .await
         .unwrap();
+    let history_receipt = crate::OperationReceipt {
+        operation_id: "history-attachment".into(),
+        state: crate::ReceiptState::Confirmed,
+        instance: Some(instance.public_id.clone()),
+        session: Some(crate::PublicSessionId::from_hex(&session_id).unwrap()),
+        detail: None,
+        result: Some(serde_json::json!({
+            "messages": [{
+                "message_id": "m-attachment",
+                "role": "user",
+                "text": "see attachment",
+                "blocks": [{
+                    "type": "attachment",
+                    "media_type": "text/plain",
+                    "name": "note.txt",
+                    "size": 5,
+                    "available": true,
+                    "native": {
+                        "attachment_id": "att-1",
+                        "media_type": "text/plain"
+                    }
+                }]
+            }],
+            "next_cursor": null,
+            "complete": true
+        })),
+    };
+    let history = router
+        .history_response(&history_receipt, PHONE, true, 10, 0, None)
+        .unwrap();
+    let Some(response_payload::Payload::HistoryPage(page)) = history.payload else {
+        panic!("history")
+    };
+    let batch = page.batch.unwrap();
+    let attachment = batch.changes[0]
+        .message
+        .as_ref()
+        .unwrap()
+        .blocks[0]
+        .content
+        .as_ref()
+        .unwrap();
+    let whalerein_proto::content_block::Content::Attachment(attachment) = attachment else {
+        panic!("attachment")
+    };
+    let reopened = router
+        .attachment_open(
+            &device_id,
+            whalerein_proto::OpenAttachment {
+                session: Some(whalerein_proto::SessionKey {
+                    host_id: "host-1".into(),
+                    session_id: session_id.clone(),
+                }),
+                attachment_ref: attachment.attachment_ref.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    let Some(response_payload::Payload::OpenAttachmentResult(reopened)) = reopened.payload else {
+        panic!("open")
+    };
+    assert_eq!(reopened.attachment.unwrap().size, 5);
     let Some(response_payload::Payload::OpenAttachmentResult(opened)) = opened.payload else {
         panic!("open")
     };
@@ -3573,7 +3652,7 @@ async fn attachment_queries_flow_through_transport_without_the_journal() {
                     host_id: "host-1".into(),
                     session_id,
                 }),
-                attachment_ref: "token-1".into(),
+                attachment_ref: handle.clone(),
                 transfer_id: transfer_id.clone(),
                 offset: 0,
                 max_bytes: 64,
@@ -3595,7 +3674,7 @@ async fn attachment_queries_flow_through_transport_without_the_journal() {
                     host_id: "host-1".into(),
                     session_id: String::new(),
                 }),
-                attachment_ref: "token-1".into(),
+                attachment_ref: handle.clone(),
                 transfer_id,
                 cancel: false,
             },
@@ -3729,10 +3808,10 @@ async fn exact_history_returns_one_matching_message_or_not_found() {
         })),
     };
     assert!(router
-        .history_response(&receipt, false, 10, 0, Some("m1"))
+        .history_response(&receipt, "device", false, 10, 0, Some("m1"))
         .is_ok());
     assert!(router
-        .history_response(&receipt, false, 10, 0, Some("missing"))
+        .history_response(&receipt, "device", false, 10, 0, Some("missing"))
         .is_err());
 }
 
@@ -3778,11 +3857,16 @@ async fn queue_response_carries_blocks_placement_and_actions() {
                 "text": "hello",
                 "placement": "queued",
                 "actions": ["edit", "remove", "promote"],
-                "blocks": [{"type": "text", "text": "hello"}]
+                "blocks": [
+                    {"type": "text", "text": "hello"},
+                    {"type": "attachment", "media_type": "image/png", "name": "a.png",
+                     "size": 3, "available": true,
+                     "native": {"attachment_id": "private", "media_type": "image/png"}}
+                ]
             }]
         })),
     };
-    let response = router.queue_response(&receipt, Some(&session)).unwrap();
+    let response = router.queue_response(&receipt, "device", Some(&session)).unwrap();
     let response_payload::Payload::PendingQueue(queue) = response.payload.unwrap() else {
         panic!("queue");
     };
@@ -3795,7 +3879,14 @@ async fn queue_response_carries_blocks_placement_and_actions() {
         whalerein_proto::QueuePlacement::Queued as i32
     );
     assert_eq!(queue.items[0].actions.len(), 3);
-    assert_eq!(queue.items[0].blocks.len(), 1);
+    assert_eq!(queue.items[0].blocks.len(), 2);
+    let whalerein_proto::content_block::Content::Attachment(attachment) =
+        queue.items[0].blocks[1].content.as_ref().unwrap()
+    else {
+        panic!("attachment");
+    };
+    assert!(!attachment.attachment_ref.is_empty());
+    assert!(!attachment.attachment_ref.contains("private"));
 }
 
 #[test]
@@ -3867,12 +3958,12 @@ async fn queue_response_rejects_missing_and_invalid_results() {
         detail: None,
         result: None,
     };
-    assert!(router.queue_response(&missing, Some(&session)).is_err());
+    assert!(router.queue_response(&missing, "device", Some(&session)).is_err());
     let invalid = crate::OperationReceipt {
         result: Some(serde_json::json!({"not": "a list"})),
         ..missing
     };
-    assert!(router.queue_response(&invalid, Some(&session)).is_err());
+    assert!(router.queue_response(&invalid, "device", Some(&session)).is_err());
 }
 
 #[tokio::test]
@@ -3891,7 +3982,7 @@ async fn queue_response_accepts_an_empty_queue() {
             "entries": []
         })),
     };
-    let response = router.queue_response(&receipt, Some(&session)).unwrap();
+    let response = router.queue_response(&receipt, "device", Some(&session)).unwrap();
     let response_payload::Payload::PendingQueue(queue) = response.payload.unwrap() else {
         panic!("queue");
     };
@@ -3973,7 +4064,7 @@ async fn queue_response_covers_every_placement_and_action() {
             ]
         })),
     };
-    let response = router.queue_response(&receipt, None).unwrap();
+    let response = router.queue_response(&receipt, "device", None).unwrap();
     let response_payload::Payload::PendingQueue(queue) = response.payload.unwrap() else {
         panic!("queue");
     };
@@ -4017,7 +4108,10 @@ async fn history_attachments_are_rewritten_to_opaque_tokens() {
                     "name": "a.png",
                     "size": 3,
                     "available": true,
-                    "reference": "{\"attachmentId\":\"private\"}"
+                    "native": {
+                        "attachment_id": "private",
+                        "media_type": "image/png"
+                    }
                 }]
             }],
             "next_cursor": null,
@@ -4025,7 +4119,7 @@ async fn history_attachments_are_rewritten_to_opaque_tokens() {
         })),
     };
     let response = router
-        .history_response(&receipt, true, 10, 0, None)
+        .history_response(&receipt, "device", true, 10, 0, None)
         .unwrap();
     let response_payload::Payload::HistoryPage(page) = response.payload.unwrap() else {
         panic!("history");
@@ -4038,11 +4132,8 @@ async fn history_attachments_are_rewritten_to_opaque_tokens() {
         panic!("attachment");
     };
     assert_ne!(attachment.attachment_ref, "{\"attachmentId\":\"private\"}");
-    assert!(router
-        .attachment_tokens
-        .lock()
-        .unwrap()
-        .contains_key(&attachment.attachment_ref));
+    assert!(!attachment.attachment_ref.is_empty());
+    assert!(!attachment.attachment_ref.contains("private"));
 }
 
 #[tokio::test]
@@ -4067,7 +4158,7 @@ async fn history_response_honors_the_byte_budget() {
         })),
     };
     let response = router
-        .history_response(&receipt, true, 10, 128, None)
+        .history_response(&receipt, "device", true, 10, 128, None)
         .unwrap();
     let response_payload::Payload::HistoryPage(page) = response.payload.unwrap() else {
         panic!("history");

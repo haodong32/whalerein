@@ -121,6 +121,8 @@ struct ChannelEntry {
 }
 
 /// One Host transport endpoint.
+const ATTACHMENT_HANDLE_TTL_MS: i64 = 15 * 60 * 1000;
+
 pub struct HostRouter {
     hub: Arc<Hub>,
     host_id: String,
@@ -133,7 +135,6 @@ pub struct HostRouter {
     cloud_route: Mutex<Option<CloudRoute>>,
     outbox: Mutex<Option<mpsc::UnboundedSender<Outbound>>>,
     access: Mutex<Option<crate::transport::access::AccessClient>>,
-    attachment_tokens: Mutex<HashMap<String, String>>,
 }
 
 impl HostRouter {
@@ -150,7 +151,6 @@ impl HostRouter {
             cloud_route: Mutex::new(None),
             outbox: Mutex::new(None),
             access: Mutex::new(None),
-            attachment_tokens: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1596,6 +1596,7 @@ impl HostRouter {
     fn queue_response(
         &self,
         receipt: &crate::OperationReceipt,
+        device: &str,
         session: Option<&PublicSessionId>,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let value = receipt
@@ -1604,16 +1605,24 @@ impl HostRouter {
             .ok_or((ErrorCode::Internal, "queue result missing".into()))?;
         let snapshot: crate::QueueSnapshot = serde_json::from_value(value)
             .map_err(|_| (ErrorCode::Internal, "queue result invalid".into()))?;
+        let scope = self.attachment_scope(
+            device,
+            session,
+            receipt.instance.as_deref(),
+        )?;
         let items = snapshot
             .entries
             .into_iter()
             .map(|entry| {
-                let blocks = history_blocks(crate::HistoryMessage {
-                    message_id: entry.native_id.clone(),
-                    role: "user".into(),
-                    text: entry.text,
-                    blocks: entry.blocks,
-                });
+                let blocks = history_blocks(
+                    crate::HistoryMessage {
+                        message_id: entry.native_id.clone(),
+                        role: "user".into(),
+                        text: entry.text,
+                        blocks: entry.blocks,
+                    },
+                    &|native| self.seal_attachment(&scope, native),
+                );
                 whalerein_proto::PendingQueueItem {
                     item_id: entry.native_id,
                     placement: match entry.placement {
@@ -1663,9 +1672,53 @@ impl HostRouter {
         })
     }
 
+    fn attachment_scope(
+        &self,
+        device: &str,
+        session: Option<&PublicSessionId>,
+        instance: Option<&str>,
+    ) -> Result<crate::transport::attachment_handle::AttachmentScope, (ErrorCode, String)> {
+        let authority = self
+            .hub
+            .authority()
+            .ok_or((ErrorCode::Unavailable, "host authority is not ready".into()))?;
+        let instance = instance
+            .map(str::to_string)
+            .or_else(|| {
+                let device = DeviceId::parse(device).ok()?;
+                self.hub
+                    .session_instance(device.as_str(), session?.as_str())
+                    .ok()
+            })
+            .unwrap_or_default();
+        Ok(crate::transport::attachment_handle::AttachmentScope {
+            host_id: self.host_id.clone(),
+            authority: authority.authority.as_str().to_string(),
+            instance,
+            session: session
+                .map(|id| id.as_str().to_string())
+                .unwrap_or_default(),
+            device: device.to_string(),
+        })
+    }
+
+    fn seal_attachment(
+        &self,
+        scope: &crate::transport::attachment_handle::AttachmentScope,
+        native: &crate::NativeAttachmentRef,
+    ) -> String {
+        crate::transport::attachment_handle::seal(
+            &self.identity,
+            scope,
+            native,
+            crate::util::now_unix_ms() + ATTACHMENT_HANDLE_TTL_MS,
+        )
+    }
+
     fn history_response(
         &self,
         receipt: &crate::OperationReceipt,
+        device: &str,
         snapshot: bool,
         history_limit: usize,
         max_bytes: usize,
@@ -1694,11 +1747,17 @@ impl HostRouter {
             host_id: self.host_id.clone(),
             session_id,
         };
+        let scope = self.attachment_scope(
+            device,
+            receipt.session.as_ref(),
+            receipt.instance.as_deref(),
+        )?;
         let changes = page
             .messages
             .into_iter()
             .map(|message| {
-                let blocks = history_blocks(message.clone());
+                let blocks =
+                    history_blocks(message.clone(), &|native| self.seal_attachment(&scope, native));
                 whalerein_proto::MessageUpsert {
                     message: Some(whalerein_proto::ConversationMessage {
                         message_id: message.message_id,
@@ -1711,33 +1770,6 @@ impl HostRouter {
                 }
             })
             .collect::<Vec<_>>();
-        let mut changes = changes;
-        {
-            let mut tokens = self
-                .attachment_tokens
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if tokens.len() >= 4096 {
-                tokens.clear();
-            }
-            for change in &mut changes {
-                let Some(message) = change.message.as_mut() else {
-                    continue;
-                };
-                for block in &mut message.blocks {
-                    let Some(whalerein_proto::content_block::Content::Attachment(attachment)) =
-                        block.content.as_mut()
-                    else {
-                        continue;
-                    };
-                    if attachment.available && !attachment.attachment_ref.is_empty() {
-                        let token = hex::encode(crate::util::random_bytes(16));
-                        tokens.insert(token.clone(), attachment.attachment_ref.clone());
-                        attachment.attachment_ref = token;
-                    }
-                }
-            }
-        }
         let from = page
             .next_cursor
             .as_ref()
@@ -1827,6 +1859,16 @@ impl HostRouter {
                 device_id: request.device_id.clone(),
                 watch_id: watch_id.clone(),
                 session: key,
+                identity: self.identity.clone(),
+                authority: self
+                    .hub
+                    .authority()
+                    .map(|binding| binding.authority.as_str().to_string())
+                    .unwrap_or_default(),
+                instance: self
+                    .hub
+                    .session_instance(&request.device_id, session.as_str())
+                    .unwrap_or_default(),
             },
         ));
         let questions = watch
@@ -1992,16 +2034,24 @@ impl HostRouter {
             ErrorCode::InvalidArgument,
             "attachment session is missing".into(),
         ))?;
-        let native_ref = self
-            .attachment_tokens
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&open.attachment_ref)
-            .cloned()
-            .ok_or((
-                ErrorCode::NotFound,
-                "attachment reference is unknown".into(),
-            ))?;
+        let instance = self
+            .hub
+            .session_instance(device.as_str(), &session.session_id)
+            .map_err(hub_error)?;
+        let scope = self.attachment_scope(
+            device.as_str(),
+            Some(&PublicSessionId::from_hex(&session.session_id).map_err(|_| {
+                (ErrorCode::InvalidArgument, "attachment session is invalid".into())
+            })?),
+            Some(&instance),
+        )?;
+        let native_ref = crate::transport::attachment_handle::open(
+            &self.identity,
+            &open.attachment_ref,
+            &scope,
+            crate::util::now_unix_ms(),
+        )
+        .map_err(|_| (ErrorCode::NotFound, "attachment handle is invalid or expired".into()))?;
         let opened = self
             .hub
             .attachment_open(device, &session.session_id, &native_ref)
@@ -2140,11 +2190,12 @@ impl HostRouter {
         match receipt.state {
             ReceiptState::Confirmed => {
                 if is_queue_list {
-                    return self.queue_response(&receipt, queue_session.as_ref());
+                    return self.queue_response(&receipt, device.as_str(), queue_session.as_ref());
                 }
                 if is_history {
                     return self.history_response(
                         &receipt,
+                        device.as_str(),
                         snapshot,
                         history_limit,
                         max_bytes,
@@ -2376,7 +2427,10 @@ fn proto_session(
     }
 }
 
-fn history_blocks(message: crate::HistoryMessage) -> Vec<whalerein_proto::ContentBlock> {
+fn history_blocks(
+    message: crate::HistoryMessage,
+    seal: &dyn Fn(&crate::NativeAttachmentRef) -> String,
+) -> Vec<whalerein_proto::ContentBlock> {
     use whalerein_proto::content_block::Content;
     let fallback = crate::HistoryMessage {
         message_id: message.message_id.clone(),
@@ -2436,7 +2490,11 @@ fn history_blocks(message: crate::HistoryMessage) -> Vec<whalerein_proto::Conten
                                                 name: attachment.name,
                                                 size: attachment.size,
                                                 available: attachment.available,
-                                                attachment_ref: attachment.reference,
+                                                attachment_ref: attachment
+                                                    .native
+                                                    .as_ref()
+                                                    .map(seal)
+                                                    .unwrap_or_default(),
                                             },
                                         )
                                     }
@@ -2461,7 +2519,11 @@ fn history_blocks(message: crate::HistoryMessage) -> Vec<whalerein_proto::Conten
                         name: attachment.name,
                         size: attachment.size,
                         available: attachment.available,
-                        attachment_ref: attachment.reference,
+                        attachment_ref: attachment
+                            .native
+                            .as_ref()
+                            .map(seal)
+                            .unwrap_or_default(),
                     })
                 }
             }),
@@ -2512,11 +2574,12 @@ fn event_batch(
     from: Option<&crate::HistoryCursor>,
     messages: Vec<crate::HistoryMessage>,
     to: &crate::HistoryCursor,
+    seal: &dyn Fn(&crate::NativeAttachmentRef) -> String,
 ) -> whalerein_proto::HistoryBatch {
     let changes = messages
         .into_iter()
         .map(|message| {
-            let blocks = history_blocks(message.clone());
+            let blocks = history_blocks(message.clone(), seal);
             whalerein_proto::MessageUpsert {
                 message: Some(whalerein_proto::ConversationMessage {
                     message_id: message.message_id,
@@ -2547,6 +2610,9 @@ struct WatchContext {
     device_id: String,
     watch_id: String,
     session: whalerein_proto::SessionKey,
+    identity: HostIdentity,
+    authority: String,
+    instance: String,
 }
 
 fn live_frame_parts(update: crate::LiveUpdate) -> (String, whalerein_proto::live_frame::Payload) {
@@ -2615,6 +2681,9 @@ async fn run_watch(
         device_id,
         watch_id,
         session,
+        identity,
+        authority,
+        instance,
     } = context;
     let live_epoch = format!("watch:{watch_id}");
     let mut live_seq = 0u64;
@@ -2666,7 +2735,25 @@ async fn run_watch(
                             watch_id: watch_id.clone(),
                             session: Some(session.clone()),
                             payload: Some(whalerein_proto::session_update::Payload::History(
-                                event_batch(from.as_ref(), messages, &cursor),
+                                event_batch(
+                                    from.as_ref(),
+                                    messages,
+                                    &cursor,
+                                    &|native| {
+                                        crate::transport::attachment_handle::seal(
+                                            &identity,
+                                            &crate::transport::attachment_handle::AttachmentScope {
+                                                host_id: host_id.clone(),
+                                                authority: authority.clone(),
+                                                instance: instance.clone(),
+                                                session: session.session_id.clone(),
+                                                device: device_id.clone(),
+                                            },
+                                            native,
+                                            crate::util::now_unix_ms() + ATTACHMENT_HANDLE_TTL_MS,
+                                        )
+                                    },
+                                ),
                             )),
                         };
                         if !emit(whalerein_proto::EventPayload {
