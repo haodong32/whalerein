@@ -213,11 +213,14 @@ export class CommandService {
    * @param {object} [options.security] authenticated channel authority for attachments.
    * @param {object} [options.attachmentPolicy] Host attachment policy overrides.
    * @param {object} [options.attachments] injected transfer service (tests).
+   * @param {object} [options.relay] relay object client for attachment objects.
+   * @param {string} [options.spoolDir] encrypted attachment spool directory (tests).
    */
   constructor({
     store, adapter, events, hostId, logger, now = Date.now, onAccepted = async () => {},
     codec = defaultCodec, security = null, attachmentPolicy = null, attachments = null,
-    transportProfile = DEFAULT_TRANSPORT_PROFILE, observation = null,
+    transportProfile = DEFAULT_TRANSPORT_PROFILE, observation = null, relay = null,
+    spoolDir = null,
   }) {
     this.hostId = hostId
     this.store = store
@@ -256,6 +259,8 @@ export class CommandService {
       policy: attachmentPolicy,
       transportProfile,
       envelopeBytes,
+      relay,
+      spoolDir,
     })
   }
 

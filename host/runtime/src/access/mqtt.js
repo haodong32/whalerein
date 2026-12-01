@@ -222,6 +222,7 @@ export class MqttAccess {
         logger,
       })
     }
+    this.relayClient = relayClient ?? null
     this.#transport = new RelayTransport({
       codec: this.codec,
       relay: relayClient,
@@ -246,6 +247,16 @@ export class MqttAccess {
 
   get connected() {
     return this.#connected
+  }
+
+  /** Relay object client bound to this Host authority, when configured. */
+  get relayObjectClient() {
+    return this.relayClient
+  }
+
+  /** One relay object lifetime for attachment objects. */
+  get relayObjectTtlMs() {
+    return this.#transport.objectTtlMs
   }
 
   /**

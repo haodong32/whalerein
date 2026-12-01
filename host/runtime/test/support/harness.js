@@ -118,6 +118,7 @@ export async function startHarness(options = {}) {
     adapter,
     broker,
     access,
+    relay,
     codec,
     config,
     stateDir,

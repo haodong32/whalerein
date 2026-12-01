@@ -1,7 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { AttachmentService } from '../src/attachments/service.js'
 import { AttachmentTestSource } from './support/attachment-source.js'
+import { fakeAttachmentRelay } from './support/attachment-relay.js'
 
 // Branch-focused coverage for attachment declaration binding and terminal
 // failure paths. Every case asserts the externally visible wire code and that
@@ -16,6 +20,8 @@ function fixture({ adapterPolicy, policy = null, receiveEnvelope = 16 * 1024 * 1
     store: { isRevoked: () => false },
     logger: { info() {}, warn() {}, error() {} },
     now: () => now, policy, envelopeBytes: 16 * 1024 * 1024, timers: false,
+    relay: fakeAttachmentRelay(),
+    spoolDir: mkdtempSync(join(tmpdir(), 'whalerein-spool-')),
   })
   return { service, adapter, advance: ms => { now += ms } }
 }

@@ -1,6 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { startHarness, waitFor } from './support/harness.js'
+import { attachmentAad } from '../../runtime/src/attachments/stream.js'
+import { decryptFrames } from '../../runtime/test/support/attachment-crypto.js'
 
 const crashFree = { approvalOnFirstMessage: false }
 
@@ -353,7 +356,7 @@ test('a confirmed send resolves through Host to a canonical exact history messag
   }
 })
 
-test('a committed attachment occurrence opens, pulls and closes through the Host encrypted path', async () => {
+test('a committed attachment occurrence opens one encrypted relay object through the Host', async () => {
   const harness = await startHarness({ sessions: [{ sessionId: 's1', running: false }], behavior: crashFree })
   try {
     const device = await harness.newPairedDevice('attachment-device')
@@ -377,26 +380,24 @@ test('a committed attachment occurrence opens, pulls and closes through the Host
     assert.equal(metadata.size, 3)
     assert.equal(metadata.name, 'fixture.bin')
     assert.equal(metadata.attachment_ref, content.attachment_ref)
+    // The transfer-era pull/close path is gone: the only byte path is the
+    // object reference plus its key, nonce and plaintext proof.
+    assert.equal(metadata.transfer_id, undefined)
+    assert.match(metadata.object.object.object_id, /^[a-f0-9]{32}$/)
+    assert.equal(metadata.object.object.purpose, 'PAYLOAD_PURPOSE_ATTACHMENT_PART')
+    assert.equal(metadata.object.object.ciphertext_bytes > 3, true)
+    assert.equal(metadata.object.key.length, 32)
+    assert.equal(metadata.object.nonce.length, 7)
+    assert.equal(metadata.object.plaintext_bytes, 3)
+    assert.deepEqual(
+      [...metadata.object.plaintext_sha256],
+      [...createHash('sha256').update(Buffer.from([7, 8, 9])).digest()],
+    )
 
-    const first = await device.query({
-      pull_attachment: { session, attachment_ref: content.attachment_ref, transfer_id: metadata.transfer_id, offset: 0, max_bytes: 2 },
-    })
-    assert.equal(first.status, 'succeeded')
-    assert.deepEqual([...first.response.attachment_part.data], [7, 8])
-    assert.ok(!first.response.attachment_part.final)
-    const second = await device.query({
-      pull_attachment: { session, attachment_ref: content.attachment_ref, transfer_id: metadata.transfer_id, offset: 2, max_bytes: 2 },
-    })
-    assert.equal(second.status, 'succeeded')
-    assert.deepEqual([...second.response.attachment_part.data], [9])
-    assert.equal(second.response.attachment_part.final, true)
-    assert.equal(second.response.attachment_part.total_size, 3)
-
-    const closed = await device.query({
-      close_attachment: { session, attachment_ref: content.attachment_ref, transfer_id: metadata.transfer_id },
-    })
-    assert.equal(closed.status, 'succeeded')
-    assert.equal(closed.response.close_attachment_result.closed, true)
+    const ciphertext = await harness.relay.fetch({ reference: metadata.object.object })
+    const aad = attachmentAad(metadata.object.nonce, metadata.object.plaintext_bytes)
+    const plaintext = decryptFrames(metadata.object.key, metadata.object.nonce, aad, Buffer.from(ciphertext))
+    assert.deepEqual([...plaintext], [7, 8, 9])
   } finally {
     await harness.stop()
   }

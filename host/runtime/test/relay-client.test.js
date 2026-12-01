@@ -3,6 +3,9 @@ import assert from 'node:assert/strict'
 import { ed25519 } from '@noble/curves/ed25519.js'
 import { createHash, randomBytes } from 'node:crypto'
 import { createServer } from 'node:http'
+import { mkdtempSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   RELAY_PART_BYTES, RelayObjectClient, relayPartIntents, relaySignedText, validatePayloadReference,
 } from '../src/access/relay-client.js'
@@ -843,4 +846,175 @@ test('cancelling a stalled direct part upload aborts the provider request withou
     await access.close()
     await provider.close()
   }
+})
+
+// --- File-backed attachment object uploads ---------------------------------
+
+function spoolFile(bytes) {
+  const dir = mkdtempSync(join(tmpdir(), 'whalerein-relay-file-'))
+  const path = join(dir, 'attachment.spool')
+  writeFileSync(path, bytes)
+  return path
+}
+
+test('uploadFile streams an access-http spool after one manifest negotiation', async () => {
+  const NOW = 1_700_000_000_000
+  const objectId = 'e'.repeat(32)
+  const ciphertext = randomBytes(4096)
+  const path = spoolFile(ciphertext)
+  const digest = sha256Bytes(ciphertext)
+  const reserveBodies = []
+  let upload = null
+  let finish = null
+  const access = await serve(async (request, response) => {
+    const body = await requestBody(request)
+    if (request.method === 'POST' && request.url === '/v1/relay/objects') {
+      const parsed = JSON.parse(body.toString('utf8'))
+      reserveBodies.push(parsed)
+      if (reserveBodies.length === 1) {
+        sendJson(response, { code: 'conflict', reason: 'backend_mismatch' }, 409)
+        return
+      }
+      sendJson(response, {
+        object_id: objectId,
+        owner_node_id: 'node-1',
+        upload_path: `/v1/relay/objects/${objectId}`,
+        max_bytes: ciphertext.length,
+        expires_at_unix_ms: NOW + 60_000,
+        upload_timeout_ms: 30_000,
+      })
+      return
+    }
+    if (request.method === 'PUT' && request.url === `/v1/relay/objects/${objectId}`) {
+      upload = { headers: request.headers, body }
+      response.writeHead(204)
+      response.end()
+      return
+    }
+    if (request.method === 'POST' && request.url === `/v1/relay/objects/${objectId}/finish`) {
+      finish = JSON.parse(body.toString('utf8'))
+      sendJson(response, {
+        object_id: objectId,
+        owner_node_id: 'node-1',
+        purpose: 'PAYLOAD_PURPOSE_ATTACHMENT_PART',
+        ciphertext_bytes: ciphertext.length,
+        sha256: Buffer.from(digest).toString('base64'),
+        expires_at_unix_ms: NOW + 60_000,
+      })
+      return
+    }
+    response.writeHead(404)
+    response.end()
+  })
+  try {
+    const relay = loopbackClient(access.origin)
+    const object = await relay.uploadFile({
+      path, bytes: ciphertext.length, sha256: digest,
+      deviceId: 'device-1', sessionId: 'session-1', channelId: 'channel-1',
+      purpose: 'PAYLOAD_PURPOSE_ATTACHMENT_PART', partId: 'f'.repeat(64),
+      expiresAt: NOW + 60_000,
+    })
+    assert.equal(reserveBodies.length, 2)
+    assert.equal(reserveBodies[0].part_intents.length, 1)
+    assert.equal(reserveBodies[0].purpose, 'PAYLOAD_PURPOSE_ATTACHMENT_PART')
+    assert.equal(reserveBodies[1].part_intents?.length ?? 0, 0)
+    assert.equal(upload.headers['whalerein-relay-epoch'], '6')
+    assert.equal(upload.headers['content-length'], String(ciphertext.length))
+    assert.deepEqual(Buffer.from(upload.body), ciphertext)
+    assert.deepEqual(finish.completed_parts ?? [], [])
+    assert.equal(finish.sha256, Buffer.from(digest).toString('base64'))
+    assert.equal(object.object_id, objectId)
+    assert.equal(object.purpose, 'PAYLOAD_PURPOSE_ATTACHMENT_PART')
+  } finally {
+    await access.close()
+  }
+})
+
+test('uploadFile reads one direct part at a time from the spool', async () => {
+  const NOW = 1_700_000_000_000
+  const objectId = 'f'.repeat(32)
+  const ciphertext = randomBytes(RELAY_PART_BYTES + 7)
+  const path = spoolFile(ciphertext)
+  const digest = sha256Bytes(ciphertext)
+  const providerCalls = []
+  let finish = null
+  const provider = await serve(async (request, response) => {
+    providerCalls.push({ url: request.url, headers: request.headers, body: await requestBody(request) })
+    response.writeHead(200, { etag: `"etag-${providerCalls.length}"` })
+    response.end()
+  })
+  const access = await serve(async (request, response) => {
+    const body = await requestBody(request)
+    if (request.method === 'POST' && request.url === '/v1/relay/objects') {
+      const reservation = JSON.parse(body.toString('utf8'))
+      sendJson(response, {
+        object_id: objectId,
+        owner_node_id: 'node-1',
+        upload_path: '',
+        max_bytes: ciphertext.length,
+        expires_at_unix_ms: NOW + 60_000,
+        upload_timeout_ms: 30_000,
+        part_expires_at_unix_ms: NOW + 60_000,
+        upload_parts: reservation.part_intents.map((part) => ({
+          part_number: part.part_number,
+          part_bytes: part.part_bytes,
+          md5: part.md5,
+          url: `${provider.origin}/part/${part.part_number}`,
+          headers: [{ name: 'Content-MD5', value: part.md5 }],
+          expires_at_unix_ms: NOW + 60_000,
+        })),
+      })
+      return
+    }
+    if (request.method === 'POST' && request.url === `/v1/relay/objects/${objectId}/finish`) {
+      finish = JSON.parse(body.toString('utf8'))
+      sendJson(response, {
+        object_id: objectId,
+        owner_node_id: 'node-1',
+        purpose: 'PAYLOAD_PURPOSE_ATTACHMENT_PART',
+        ciphertext_bytes: ciphertext.length,
+        sha256: Buffer.from(digest).toString('base64'),
+        expires_at_unix_ms: NOW + 60_000,
+      })
+      return
+    }
+    response.writeHead(404)
+    response.end()
+  })
+  try {
+    const relay = loopbackClient(access.origin)
+    await relay.uploadFile({
+      path, bytes: ciphertext.length, sha256: digest,
+      deviceId: 'device-1', channelId: 'channel-1',
+      purpose: 'PAYLOAD_PURPOSE_ATTACHMENT_PART', expiresAt: NOW + 60_000,
+    })
+    assert.deepEqual(providerCalls.map((call) => call.body.length), [RELAY_PART_BYTES, 7])
+    assert.deepEqual(Buffer.from(providerCalls[0].body), ciphertext.subarray(0, RELAY_PART_BYTES))
+    assert.deepEqual(Buffer.from(providerCalls[1].body), ciphertext.subarray(RELAY_PART_BYTES))
+    assert.deepEqual(
+      finish.completed_parts.map((part) => [Number(part.part_number), part.etag, Number(part.part_bytes)]),
+      [[1, '"etag-1"', RELAY_PART_BYTES], [2, '"etag-2"', 7]],
+    )
+  } finally {
+    await access.close()
+    await provider.close()
+  }
+})
+
+test('uploadFile rejects a missing, truncated or wrongly declared spool before reserving', async () => {
+  const relay = loopbackClient('http://127.0.0.1:9')
+  const path = spoolFile(Buffer.from('abc'))
+  const digest = sha256Bytes(Buffer.from('abc'))
+  await assert.rejects(
+    relay.uploadFile({ path, bytes: 4, sha256: digest, deviceId: 'd', channelId: 'c', purpose: 'PAYLOAD_PURPOSE_ATTACHMENT_PART', expiresAt: Date.now() + 60_000 }),
+    (error) => error.code === 'invalid_argument',
+  )
+  await assert.rejects(
+    relay.uploadFile({ path, bytes: 3, sha256: new Uint8Array(31), deviceId: 'd', channelId: 'c', purpose: 'PAYLOAD_PURPOSE_ATTACHMENT_PART', expiresAt: Date.now() + 60_000 }),
+    (error) => error.code === 'invalid_argument',
+  )
+  await assert.rejects(
+    relay.uploadFile({ path: `${path}.missing`, bytes: 3, sha256: digest, deviceId: 'd', channelId: 'c', purpose: 'PAYLOAD_PURPOSE_ATTACHMENT_PART', expiresAt: Date.now() + 60_000 }),
+    (error) => error.code === 'invalid_argument',
+  )
 })

@@ -448,6 +448,55 @@ export function validateAttachmentPolicy(policy) {
   return policy
 }
 
+const ATTACHMENT_PURPOSE = 'PAYLOAD_PURPOSE_ATTACHMENT_PART'
+const OBJECT_ID = /^[a-f0-9]{32}$/
+
+/**
+ * One complete encrypted attachment object.
+ *
+ * `transfer_id` is retired: bytes are addressed only by this relay reference,
+ * its symmetric key/nonce and the plaintext digest. A missing object is a
+ * security failure, never a fallback to a pull path.
+ */
+function validateAttachmentObject(object, size) {
+  if (!object || typeof object !== 'object' || Array.isArray(object)) {
+    throw new AdapterError('invalid_argument', 'attachment object missing')
+  }
+  const reference = object.object
+  if (!reference || typeof reference !== 'object' || Array.isArray(reference)) {
+    throw new AdapterError('invalid_argument', 'attachment object reference missing')
+  }
+  if (typeof reference.object_id !== 'string' || !OBJECT_ID.test(reference.object_id)) {
+    throw new AdapterError('invalid_argument', 'attachment object id invalid')
+  }
+  requireString(reference.owner_node_id, 'attachment object owner missing')
+  if (Buffer.byteLength(reference.owner_node_id, 'utf8') > 256) {
+    throw new AdapterError('invalid_argument', 'attachment object owner invalid')
+  }
+  safeInteger(reference.ciphertext_bytes, 'attachment object length invalid', { min: 1 })
+  if (!(reference.sha256 instanceof Uint8Array) || reference.sha256.length !== 32) {
+    throw new AdapterError('invalid_argument', 'attachment object digest invalid')
+  }
+  safeInteger(reference.expires_at_unix_ms, 'attachment object expiry invalid', { min: 1 })
+  if (reference.purpose !== ATTACHMENT_PURPOSE) {
+    throw new AdapterError('invalid_argument', 'attachment object purpose invalid')
+  }
+  if (!(object.key instanceof Uint8Array) || object.key.length !== 32) {
+    throw new AdapterError('invalid_argument', 'attachment object key invalid')
+  }
+  if (!(object.nonce instanceof Uint8Array) || (object.nonce.length !== 7 && object.nonce.length !== 12)) {
+    throw new AdapterError('invalid_argument', 'attachment object nonce invalid')
+  }
+  if (!(object.plaintext_sha256 instanceof Uint8Array) || object.plaintext_sha256.length !== 32) {
+    throw new AdapterError('invalid_argument', 'attachment plaintext digest invalid')
+  }
+  safeInteger(object.plaintext_bytes, 'attachment plaintext length invalid')
+  if (object.plaintext_bytes !== size) {
+    throw new AdapterError('payload_digest_mismatch', 'attachment plaintext length does not match the declared size')
+  }
+  return object
+}
+
 export function validateAttachmentMetadata(metadata) {
   if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
     throw new AdapterError('invalid_argument', 'attachment metadata missing')
@@ -466,8 +515,11 @@ export function validateAttachmentMetadata(metadata) {
   if (metadata.size > metadata.policy.max_total_bytes && metadata.policy.max_total_bytes !== 0) {
     throw new AdapterError('payload_too_large', 'attachment exceeds the total policy')
   }
-  requireId('transfer_id', metadata.transfer_id, 'attachment transfer invalid')
+  // The retired transfer handle may still arrive from an older Host, but it is
+  // never the byte path. Only the relay object is authoritative.
+  optionalString(metadata.transfer_id, 'attachment transfer invalid', 256)
   safeInteger(metadata.expires_at_unix_ms, 'attachment expiry invalid', { min: 1 })
+  validateAttachmentObject(metadata.object, metadata.size)
   return metadata
 }
 

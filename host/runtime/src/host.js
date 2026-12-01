@@ -338,6 +338,7 @@ export class HostRuntime {
         attachmentPolicy: this.#config.attachmentPolicy ?? null,
         transportProfile: this.#config.transportProfile ?? 'default',
         observation: this.observation,
+        relay: this.#access?.relayObjectClient ?? null,
         onAccepted: (request) => this.#reply(request, { status: 'host_accepted' }),
       })
       // Crash recovery happens before any request is accepted. A reservation

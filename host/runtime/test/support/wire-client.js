@@ -3,6 +3,7 @@
 // queries/commands, result decryption, and per-device event delivery.
 
 import { randomBytes } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import {
   NoiseXX,
   channelPrologue,
@@ -31,6 +32,22 @@ export class MemoryRelayObjects {
       upload_timeout_ms: 5000,
     }
   }
+  async uploadFile({ path, bytes, sha256, ...scope }) {
+    this.calls.push('upload_file')
+    const ciphertext = readFileSync(path)
+    if (ciphertext.length !== bytes) throw Object.assign(new Error('length mismatch'), { code: 'invalid_argument' })
+    const objectId = randomId(16)
+    this.#objects.set(objectId, { ciphertext, scope })
+    return {
+      object_id: objectId,
+      owner_node_id: 'harness-node',
+      ciphertext_bytes: ciphertext.length,
+      sha256,
+      expires_at_unix_ms: scope.expiresAt,
+      purpose: scope.purpose,
+    }
+  }
+
   async upload({ reservation, ciphertext }) {
     this.calls.push('upload')
     const object = this.#objects.get(reservation.object_id)

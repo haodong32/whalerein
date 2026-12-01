@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, readdirSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { AttachmentService } from '../src/attachments/service.js'
 import {
   effectiveChunkBytes,
@@ -12,6 +15,7 @@ import { StateStore } from '../src/state/store.js'
 import { TestSource } from './support/source.js'
 import { codec } from '../src/protocol.js'
 import { startHarness } from './support/harness.js'
+import { fakeAttachmentRelay } from './support/attachment-relay.js'
 
 const proto = codec()
 
@@ -42,6 +46,8 @@ function makeService({
     getChannelReceive: () => ({ budget: { envelope_bytes: receiveEnvelope } }),
   }
   const store = { isRevoked: (deviceId) => revoked.has(deviceId) }
+  const relay = fakeAttachmentRelay()
+  const spoolDir = mkdtempSync(join(tmpdir(), 'whalerein-spool-'))
   const service = new AttachmentService({
     hostId: 'host-1',
     adapter,
@@ -52,9 +58,12 @@ function makeService({
     policy,
     envelopeBytes: 16 * 1024 * 1024,
     timers: false,
+    relay,
+    spoolDir,
   })
   return {
-    service, adapter, logs, channelMap, revoked,
+    service, adapter, logs, channelMap, revoked, relay, spoolDir,
+    spoolEntries: () => readdirSync(spoolDir),
     advance: (ms) => { now += ms },
     now: () => now,
   }
@@ -80,8 +89,8 @@ function openArgs(overrides = {}) {
   }
 }
 
-test('open resolves authoritative metadata without reading native bytes', async () => {
-  const { service, adapter } = makeService()
+test('open streams one encrypted relay object and returns its metadata', async () => {
+  const { service, adapter, relay, spoolEntries } = makeService()
   const bytes = Buffer.from('abcdefghij')
   adapter.attach({ ref: 'a1', bytes, name: '../secret/note.bin' })
   const opened = await service.open(openArgs())
@@ -92,16 +101,27 @@ test('open resolves authoritative metadata without reading native bytes', async 
   assert.equal(opened.name, 'note.bin')
   assert.equal(opened.policy.max_chunk_bytes, 3)
   assert.equal(opened.policy.max_total_bytes, 64)
-  assert.equal(opened.expires_at_unix_ms, 1000 + 120_000)
-  assert.match(opened.transfer_id, /^[a-f0-9]{32}$/)
-  assert.equal(adapter.nativeReads, 0)
-  assert.equal(service.activeTransfers, 1)
-  assert.equal(service.describe().reservedBytes, bytes.length)
-
-  assert.equal(service.disposeAll('host_stop'), 1)
+  assert.equal(opened.expires_at_unix_ms, 1000 + 12 * 60 * 60 * 1000)
+  assert.equal(opened.transfer_id, undefined)
+  assert.equal(adapter.nativeReads, 4)
+  // The object names ciphertext while the metadata keeps the plaintext proof.
+  assert.equal(opened.object.object.owner_node_id, 'node-1')
+  assert.match(opened.object.object.object_id, /^[a-f0-9]{32}$/)
+  assert.equal(opened.object.object.purpose, 'PAYLOAD_PURPOSE_ATTACHMENT_PART')
+  assert.equal(opened.object.object.ciphertext_bytes, relay.calls[0].bytes)
+  assert.equal(opened.object.key.length, 32)
+  assert.equal(opened.object.nonce.length, 7)
+  assert.equal(opened.object.plaintext_sha256.length, 32)
+  assert.equal(opened.object.plaintext_bytes, bytes.length)
+  assert.equal(relay.calls.length, 1)
+  assert.equal(relay.calls[0].purpose, 'PAYLOAD_PURPOSE_ATTACHMENT_PART')
+  assert.equal(relay.calls[0].deviceId, 'device-1')
+  assert.equal(relay.calls[0].channelId, 'channel-1')
+  assert.equal(relay.calls[0].sessionId, 's1')
   assert.equal(service.activeTransfers, 0)
   assert.equal(service.describe().reservedBytes, 0)
-  assert.equal(adapter.closeCalls.at(-1).cancel, true)
+  assert.equal(adapter.closeCalls.at(-1).cancel, false)
+  assert.deepEqual(spoolEntries(), [], 'the encrypted spool is unlinked after upload')
 })
 
 test('missing membership and absent or corrupt native objects fail closed before any read', async () => {
@@ -147,73 +167,79 @@ test('open rejects oversize declarations before any native byte read', async () 
   assert.equal(service.describe().reservedBytes, 0)
 })
 
-test('idle and overall expiry release reservations and open handles', async () => {
-  const idle = makeService({ policy: {
-    max_total_bytes: 64, max_chunk_bytes: 3, max_concurrent: 2, idle_timeout_ms: 100, overall_timeout_ms: 1000,
-  } })
-  idle.adapter.attach({ ref: 'a1', bytes: Buffer.from('abcdefghij') })
-  await idle.service.open(openArgs())
-  assert.equal(idle.service.describe().reservedBytes, 10)
-  idle.advance(150)
-  assert.equal(idle.service.sweep(), 1)
-  assert.equal(idle.service.activeTransfers, 0)
-  assert.equal(idle.service.describe().reservedBytes, 0)
-
+test('overall and idle expiry abort a slow spool and remove the temp file', async () => {
   const deadline = makeService({ policy: {
     max_total_bytes: 64, max_chunk_bytes: 3, max_concurrent: 2, idle_timeout_ms: 1000, overall_timeout_ms: 200,
   } })
   deadline.adapter.attach({ ref: 'a1', bytes: Buffer.from('abcdefghij') })
-  await deadline.service.open(openArgs())
-  deadline.advance(250)
-  assert.equal(deadline.service.sweep(), 1)
+  deadline.adapter.readHook = async ({ offset }) => {
+    if (offset >= 3) deadline.advance(250)
+  }
+  await assert.rejects(deadline.service.open(openArgs()), (error) => error.code === 'expired')
   assert.equal(deadline.service.activeTransfers, 0)
   assert.equal(deadline.service.describe().reservedBytes, 0)
+  assert.equal(deadline.adapter.closeCalls.at(-1).cancel, true)
+  assert.deepEqual(deadline.spoolEntries(), [])
 
-  const fresh = await deadline.service.open(openArgs())
-  assert.equal(fresh.attachment_ref, 'a1')
+  const idle = makeService({ policy: {
+    max_total_bytes: 64, max_chunk_bytes: 3, max_concurrent: 2, idle_timeout_ms: 100, overall_timeout_ms: 5000,
+  } })
+  idle.adapter.attach({ ref: 'a1', bytes: Buffer.from('abcdefghij') })
+  idle.adapter.readHook = async ({ offset }) => {
+    if (offset < 3) return
+    idle.advance(150)
+    assert.equal(idle.service.sweep(), 1)
+  }
+  await assert.rejects(idle.service.open(openArgs()), (error) => error.code === 'expired')
+  assert.equal(idle.service.activeTransfers, 0)
+  assert.deepEqual(idle.spoolEntries(), [])
 })
 
-test('host stop disposes every open iterator and releases its reservation', async () => {
-  const { service, adapter } = makeService()
+test('host stop aborts an in-flight spool and releases its reservation', async () => {
+  const { service, adapter, spoolEntries } = makeService()
   adapter.attach({ ref: 'a1', bytes: Buffer.from('abcdefghij') })
-  await service.open(openArgs())
+  let release
+  const blocked = new Promise((resolve) => { release = resolve })
+  let started
+  const reading = new Promise((resolve) => { started = resolve })
+  adapter.readHook = async ({ offset }) => {
+    if (offset !== 0) return
+    started()
+    await blocked
+  }
+  const opening = service.open(openArgs())
+  await reading
   assert.equal(service.activeTransfers, 1)
   assert.equal(service.describe().reservedBytes, 10)
   assert.equal(service.disposeAll('host_stop'), 1)
+  release()
+  await assert.rejects(opening, (error) => error.code === 'unavailable')
   assert.equal(service.activeTransfers, 0)
   assert.equal(service.describe().reservedBytes, 0)
   assert.equal(adapter.closeCalls.at(-1).cancel, true)
+  assert.deepEqual(spoolEntries(), [])
 })
 
-test('idle timers dispose an open handle without another request', async () => {
-  const adapter = new AttachmentTestSource({ sessions: [{ sessionId: 's1', running: false }] })
-  adapter.attach({ ref: 'a1', bytes: Buffer.from('abcdefghij') })
-  adapter.policy = {
-    max_total_bytes: 64, max_chunk_bytes: 3, max_concurrent: 2,
-    idle_timeout_ms: 10, overall_timeout_ms: 5000,
-  }
-  const service = new AttachmentService({
-    hostId: 'host-1', adapter, now: Date.now, timers: true, envelopeBytes: 16 * 1024 * 1024,
-  })
-  await service.open({
-    request: openRequest(), deviceId: 'device-1', channelId: 'channel-1',
-    sessionId: 's1', attachmentRef: 'a1',
-  })
-  await new Promise(resolve => setTimeout(resolve, 40))
-  assert.equal(service.activeTransfers, 0)
-  assert.equal(adapter.closeCalls.at(-1).cancel, true)
-})
-
-test('per-device concurrency and declared-byte reservations fail explicitly and release', async () => {
+test('per-device concurrency and declared-byte reservations fail explicitly while streaming', async () => {
   const concurrency = makeService({ policy: {
     max_total_bytes: 64, max_chunk_bytes: 3, max_concurrent: 1, idle_timeout_ms: 1000, overall_timeout_ms: 5000,
   } })
   concurrency.adapter.attach({ ref: 'a1', bytes: Buffer.from('abc') })
   concurrency.adapter.attach({ ref: 'a2', bytes: Buffer.from('def') })
-  await concurrency.service.open(openArgs())
+  let release
+  const blocked = new Promise((resolve) => { release = resolve })
+  let started
+  const reading = new Promise((resolve) => { started = resolve })
+  concurrency.adapter.readHook = async ({ offset }) => {
+    if (offset !== 0) return
+    started()
+    await blocked
+  }
+  const first = concurrency.service.open(openArgs())
+  await reading
   await assert.rejects(concurrency.service.open(openArgs({ attachmentRef: 'a2' })), (error) => error.code === 'rate_limited')
-  assert.equal(concurrency.adapter.closeCalls.at(-1).cancel, true)
-  concurrency.service.disposeAll()
+  release()
+  assert.equal((await first).size, 3)
   assert.equal((await concurrency.service.open(openArgs({ attachmentRef: 'a2' }))).size, 3)
 
   const reservation = makeService({ policy: {
@@ -222,10 +248,21 @@ test('per-device concurrency and declared-byte reservations fail explicitly and 
   reservation.adapter.policy.max_total_bytes = 10
   reservation.adapter.attach({ ref: 'a1', bytes: Buffer.alloc(8) })
   reservation.adapter.attach({ ref: 'a2', bytes: Buffer.alloc(8) })
-  await reservation.service.open(openArgs())
+  let releaseBytes
+  const blockedBytes = new Promise((resolve) => { releaseBytes = resolve })
+  let startedBytes
+  const readingBytes = new Promise((resolve) => { startedBytes = resolve })
+  reservation.adapter.readHook = async ({ offset }) => {
+    if (offset !== 0) return
+    startedBytes()
+    await blockedBytes
+  }
+  const held = reservation.service.open(openArgs())
+  await readingBytes
   assert.equal(reservation.service.describe().reservedBytes, 8)
   await assert.rejects(reservation.service.open(openArgs({ attachmentRef: 'a2' })), (error) => error.code === 'rate_limited')
-  reservation.service.disposeAll()
+  releaseBytes()
+  await held
   assert.equal(reservation.service.describe().reservedBytes, 0)
   assert.equal((await reservation.service.open(openArgs({ attachmentRef: 'a2' }))).size, 8)
 })
@@ -239,26 +276,52 @@ test('a shared blob opens independently from two authorized sessions', async () 
   adapter.attach({ sessionId: 's2', ref: 'a2', bytes })
   const one = await service.open(openArgs())
   const two = await service.open(openArgs({ sessionId: 's2', attachmentRef: 'a2' }))
-  assert.notEqual(one.transfer_id, two.transfer_id)
+  assert.notEqual(one.object.object.object_id, two.object.object.object_id)
+  assert.notDeepEqual(one.object.key, two.object.key)
   assert.equal(one.size, bytes.length)
   assert.equal(two.size, bytes.length)
-  assert.equal(service.activeTransfers, 2)
-  service.disposeAll()
   assert.equal(service.activeTransfers, 0)
 })
 
-test('channel loss and device revocation dispose open handles', async () => {
-  const { service, adapter } = makeService()
-  adapter.attach({ ref: 'a1', bytes: Buffer.from('abcdefghij') })
-  await service.open(openArgs())
-  assert.equal(service.cancelChannel('device-1', 'channel-1', 'channel_closed'), 1)
-  assert.equal(service.activeTransfers, 0)
-  assert.equal(adapter.closeCalls.at(-1).cancel, true)
+test('device revocation and channel loss abort an in-flight spool', async () => {
+  const revoked = makeService()
+  revoked.adapter.attach({ ref: 'a1', bytes: Buffer.from('abcdefghij') })
+  let releaseRevoke
+  const blockedRevoke = new Promise((resolve) => { releaseRevoke = resolve })
+  let startedRevoke
+  const readingRevoke = new Promise((resolve) => { startedRevoke = resolve })
+  revoked.adapter.readHook = async ({ offset }) => {
+    if (offset !== 0) return
+    startedRevoke()
+    await blockedRevoke
+  }
+  const openingRevoke = revoked.service.open(openArgs())
+  await readingRevoke
+  assert.equal(revoked.service.revokeDevice('device-1'), 1)
+  releaseRevoke()
+  await assert.rejects(openingRevoke, (error) => error.code === 'forbidden')
+  assert.equal(revoked.service.activeTransfers, 0)
+  assert.equal(revoked.adapter.closeCalls.at(-1).cancel, true)
+  assert.deepEqual(revoked.spoolEntries(), [])
 
-  await service.open(openArgs())
-  assert.equal(service.revokeDevice('device-1'), 1)
-  assert.equal(service.activeTransfers, 0)
-  assert.equal(adapter.closeCalls.at(-1).cancel, true)
+  const closed = makeService()
+  closed.adapter.attach({ ref: 'a1', bytes: Buffer.from('abcdefghij') })
+  let releaseChannel
+  const blockedChannel = new Promise((resolve) => { releaseChannel = resolve })
+  let startedChannel
+  const readingChannel = new Promise((resolve) => { startedChannel = resolve })
+  closed.adapter.readHook = async ({ offset }) => {
+    if (offset !== 0) return
+    startedChannel()
+    await blockedChannel
+  }
+  const openingChannel = closed.service.open(openArgs())
+  await readingChannel
+  assert.equal(closed.service.cancelChannel('device-1', 'channel-1', 'channel_closed'), 1)
+  releaseChannel()
+  await assert.rejects(openingChannel, (error) => error.code === 'unavailable')
+  assert.equal(closed.service.activeTransfers, 0)
+  assert.deepEqual(closed.spoolEntries(), [])
 })
 
 test('diagnostics use only safe correlation, count, limit and stage fields', async () => {
@@ -267,7 +330,6 @@ test('diagnostics use only safe correlation, count, limit and stage fields', asy
   const payload = 'TOP-SECRET-ATTACHMENT-BYTES'
   adapter.attach({ ref: 'a1', bytes: Buffer.from(payload), name, mediaType: 'application/octet-stream' })
   await service.open(openArgs())
-  service.disposeAll()
   assert.ok(logs.length > 0)
   const serialized = JSON.stringify(logs)
   assert.equal(serialized.includes(payload), false)
@@ -282,7 +344,7 @@ test('diagnostics use only safe correlation, count, limit and stage fields', asy
 })
 
 test('request routing exposes the open attachment typed result payload', async () => {
-  const { adapter } = makeService()
+  const { adapter, relay, spoolDir } = makeService()
   adapter.attach({ ref: 'a1', bytes: Buffer.from('abcdefghij') })
   const store = new StateStore({ path: ':memory:', now: () => 1000 })
   const service = new CommandService({
@@ -294,6 +356,8 @@ test('request routing exposes the open attachment typed result payload', async (
     codec: proto,
     attachments: undefined,
     security: null,
+    relay,
+    spoolDir,
   })
   const request = (overrides = {}) => ({
     request_id: `request-${Math.random().toString(16).slice(2)}`,
@@ -315,7 +379,9 @@ test('request routing exposes the open attachment typed result payload', async (
   const metadata = opened.response.open_attachment_result.attachment
   assert.equal(metadata.size, 10)
   assert.equal(metadata.attachment_ref, 'a1')
-  assert.match(metadata.transfer_id, /^[a-f0-9]{32}$/)
+  assert.equal(metadata.transfer_id, undefined)
+  assert.equal(metadata.object.plaintext_bytes, 10)
+  assert.equal(metadata.object.object.purpose, 'PAYLOAD_PURPOSE_ATTACHMENT_PART')
 
   // A device-declared HTTPS result bound lowers the effective chunk below the
   // source policy.
@@ -394,7 +460,9 @@ test('the Host request router carries attachment queries over the encrypted path
     assert.equal(metadata.size, 12)
     assert.equal(metadata.name, 'report.txt')
     assert.equal(metadata.policy.max_chunk_bytes, 4)
-    assert.match(metadata.transfer_id, /^[a-f0-9]{32}$/)
+    assert.equal(metadata.transfer_id, undefined)
+    assert.equal(metadata.object.plaintext_bytes, 12)
+    assert.equal(metadata.object.object.ciphertext_bytes > 12, true)
   } finally {
     await harness.stop()
   }
