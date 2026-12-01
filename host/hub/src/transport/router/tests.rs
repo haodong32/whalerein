@@ -4083,3 +4083,57 @@ async fn history_response_honors_the_byte_budget() {
         )
     }));
 }
+
+#[test]
+fn history_byte_fit_handles_missing_batches_and_multiple_blocks() {
+    let mut empty = whalerein_proto::HistoryPage::default();
+    super::fit_history_page(&mut empty, 1);
+    assert!(empty.batch.is_none());
+
+    let mut page = whalerein_proto::HistoryPage {
+        batch: Some(whalerein_proto::HistoryBatch {
+            from_cursor: "a".into(),
+            to_cursor: "b".into(),
+            batch_id: "batch".into(),
+            projection_id: "view".into(),
+            changes: vec![whalerein_proto::MessageUpsert {
+                message: Some(whalerein_proto::ConversationMessage {
+                    message_id: "m".into(),
+                    role: whalerein_proto::MessageRole::Assistant as i32,
+                    blocks: vec![
+                        whalerein_proto::ContentBlock {
+                            block_id: "one".into(),
+                            content: Some(whalerein_proto::content_block::Content::Text(
+                                whalerein_proto::TextContent {
+                                    text: "x".repeat(2048),
+                                },
+                            )),
+                        },
+                        whalerein_proto::ContentBlock {
+                            block_id: "two".into(),
+                            content: Some(whalerein_proto::content_block::Content::Text(
+                                whalerein_proto::TextContent {
+                                    text: "y".repeat(2048),
+                                },
+                            )),
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                origin: None,
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    super::fit_history_page(&mut page, 64);
+    let batch = page.batch.unwrap();
+    assert!(
+        batch.changes.is_empty()
+            || batch.encoded_len() <= 64
+            || batch.changes[0]
+                .message
+                .as_ref()
+                .is_some_and(|message| message.blocks.len() <= 1)
+    );
+}
