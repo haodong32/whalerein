@@ -611,3 +611,50 @@ async fn rights_and_lookup_errors_are_typed_before_native_dispatch() {
     assert_eq!(denied.state, ReceiptState::Denied);
     let _ = (Decision::Approve, DeviceId::parse("x").expect("x"));
 }
+
+#[tokio::test]
+async fn live_preview_events_route_to_the_session_watcher() {
+    let fixture = fixture(vec![SyntheticInstanceSpec::new(
+        "reg-live",
+        "Live",
+        "fp-live",
+        isolated_store(),
+    )
+    .with_send()
+    .with_session(session("native-live", "Live", true, true, None))])
+    .await;
+    let instance = attach_shared(&fixture, "reg-live").await;
+    let session = session_id(
+        &fixture
+            .hub
+            .sessions(&device(PHONE), &instance.public_id)
+            .expect("sessions"),
+    );
+    let mut events = watch_session(&fixture.hub, &device(PHONE), &session).await;
+    fixture.adapter.emit(
+        "reg-live",
+        SourceEvent::Live {
+            session: whalerein_hub::NativeSessionId("native-live".into()),
+            attempt: "attempt-1".into(),
+            update: whalerein_hub::LiveUpdate::Delta {
+                block_id: "reasoning-0".into(),
+                kind: whalerein_hub::LiveBlockKind::Reasoning,
+                text: "think".into(),
+            },
+        },
+    );
+    let event = next_event(&mut events, Duration::from_secs(2))
+        .await
+        .expect("live event");
+    assert!(matches!(
+        event,
+        RoutedEvent::Live { attempt, update, .. }
+            if attempt == "attempt-1"
+                && update
+                    == whalerein_hub::LiveUpdate::Delta {
+                        block_id: "reasoning-0".into(),
+                        kind: whalerein_hub::LiveBlockKind::Reasoning,
+                        text: "think".into(),
+                    }
+    ));
+}

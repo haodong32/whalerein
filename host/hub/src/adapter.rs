@@ -51,6 +51,7 @@ pub struct EndpointRef {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SourceFeatures {
+    pub live_text: bool,
     pub live_reasoning: bool,
     pub tool_activity: bool,
     pub conversation_notices: bool,
@@ -60,6 +61,7 @@ pub struct SourceFeatures {
 impl SourceFeatures {
     pub fn names(self) -> Vec<&'static str> {
         [
+            (self.live_text, "live_text"),
             (self.live_reasoning, "live_reasoning"),
             (self.tool_activity, "tool_activity"),
             (self.conversation_notices, "conversation_notices"),

@@ -1343,6 +1343,7 @@ fn event_matches(event: &SourceEvent, session: &NativeSessionId) -> bool {
         SourceEvent::SessionWithdrawn { native_id } => native_id == session,
         SourceEvent::HistoryBatch { session: event, .. } => event == session,
         SourceEvent::HistoryReset { session: event, .. } => event == session,
+        SourceEvent::Live { session: event, .. } => event == session,
         SourceEvent::ApprovalRequested(request) => &request.session == session,
         SourceEvent::QuestionRequested(request) => &request.session == session,
         // Resolved events only carry the native reference; the Host maps it

@@ -409,6 +409,7 @@ impl CodexAdapter {
                 identity,
                 capabilities: connection.capabilities().clone(),
                 features: whalerein_hub::SourceFeatures {
+                    live_text: false,
                     live_reasoning: false,
                     tool_activity: true,
                     conversation_notices: false,
@@ -588,6 +589,7 @@ impl CodexAdapter {
                 identity,
                 capabilities: connection.capabilities().clone(),
                 features: whalerein_hub::SourceFeatures {
+                    live_text: false,
                     live_reasoning: false,
                     tool_activity: true,
                     conversation_notices: false,

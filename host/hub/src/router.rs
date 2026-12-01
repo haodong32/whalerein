@@ -263,6 +263,11 @@ pub enum RoutedEvent {
         session: PublicSessionId,
         entries: Vec<QueueEntry>,
     },
+    Live {
+        session: PublicSessionId,
+        attempt: String,
+        update: crate::LiveUpdate,
+    },
     /// Committed events were missed for one instance only; resynchronize from
     /// that source's authoritative history.
     Gap {
@@ -2952,6 +2957,20 @@ fn map_event(context: &WatchContext, event: SourceEvent) -> Option<RoutedEvent> 
             Some(RoutedEvent::HistoryReset {
                 session: context.session.clone(),
                 reason: "source reset".into(),
+            })
+        }
+        SourceEvent::Live {
+            session,
+            attempt,
+            update,
+        } => {
+            if session.0 != context.native {
+                return None;
+            }
+            Some(RoutedEvent::Live {
+                session: context.session.clone(),
+                attempt,
+                update,
             })
         }
         SourceEvent::ApprovalRequested(request) => {

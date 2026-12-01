@@ -276,9 +276,11 @@ impl DshConnection {
             .open(
                 "session/follow",
                 json!({
-                    "request": {
-                        "address": {"kind": "session", "sessionId": session.0},
-                        "assistantStream": true,
+                    "args": {
+                        "request": {
+                            "address": {"kind": "session", "sessionId": session.0},
+                            "assistantStream": true,
+                        }
                     }
                 }),
                 64,
@@ -599,9 +601,11 @@ impl AgentConnection for DshConnection {
             .open(
                 "session/follow",
                 json!({
-                    "request": {
-                        "address": {"kind": "session", "sessionId": session_id},
-                        "assistantStream": true,
+                    "args": {
+                        "request": {
+                            "address": {"kind": "session", "sessionId": session_id},
+                            "assistantStream": true,
+                        }
                     }
                 }),
                 128,
@@ -628,6 +632,7 @@ impl AgentConnection for DshConnection {
                 home,
                 registration,
                 instance,
+                live_revisions: std::collections::HashMap::new(),
             };
             loop {
                 tokio::select! {
@@ -1339,6 +1344,7 @@ struct LiveWatch {
     home: PathBuf,
     registration: String,
     instance: String,
+    live_revisions: std::collections::HashMap<String, i64>,
 }
 
 impl LiveWatch {
@@ -1360,9 +1366,15 @@ impl LiveWatch {
                         .await;
                 }
             }
+            Some("assistant/preview") => self.handle_preview(&value).await,
+            Some("start") | Some("chunk") | Some("end") => self.handle_native_live(&value).await,
             Some("event") => {
                 if let Some(event) = value.get("event") {
-                    if let Ok(event) = serde_json::from_value::<WireSessionEvent>(event.clone()) {
+                    if event.get("type").and_then(Value::as_str) == Some("assistant/preview") {
+                        self.handle_preview(event).await;
+                    } else if let Ok(event) =
+                        serde_json::from_value::<WireSessionEvent>(event.clone())
+                    {
                         if let Some(message) = message_from_event(&event) {
                             let _ = self
                                 .tx
@@ -1377,7 +1389,65 @@ impl LiveWatch {
                     }
                 }
             }
+            Some("assistant-stream") => {
+                if let Some(frame) = value.get("frame") {
+                    self.handle_native_live(frame).await;
+                }
+            }
             _ => {}
+        }
+    }
+
+    async fn handle_native_live(&mut self, frame: &Value) {
+        let Some(attempt) = frame.get("attemptId").and_then(Value::as_str) else {
+            return;
+        };
+        let revision = frame.get("revision").and_then(Value::as_i64).unwrap_or(0);
+        if self
+            .live_revisions
+            .get(attempt)
+            .is_some_and(|previous| revision <= *previous)
+        {
+            return;
+        }
+        self.live_revisions.insert(attempt.to_string(), revision);
+        if let Some((attempt, update)) = crate::events::live_from_native_frame(frame) {
+            let _ = self
+                .tx
+                .send(SourceEvent::Live {
+                    session: NativeSessionId(self.session.clone()),
+                    attempt,
+                    update,
+                })
+                .await;
+        }
+    }
+
+    async fn handle_preview(&mut self, value: &Value) {
+        let Some(data) = value.get("data") else {
+            return;
+        };
+        let Some(attempt) = data.get("stream_id").and_then(Value::as_str) else {
+            return;
+        };
+        let revision = data.get("revision").and_then(Value::as_i64).unwrap_or(0);
+        if self
+            .live_revisions
+            .get(attempt)
+            .is_some_and(|previous| revision <= *previous)
+        {
+            return;
+        }
+        self.live_revisions.insert(attempt.to_string(), revision);
+        if let Some(update) = crate::events::live_from_preview(data) {
+            let _ = self
+                .tx
+                .send(SourceEvent::Live {
+                    session: NativeSessionId(self.session.clone()),
+                    attempt: attempt.to_string(),
+                    update,
+                })
+                .await;
         }
     }
 
@@ -2042,6 +2112,7 @@ mod tests {
                 home: PathBuf::from("/home/.dsh"),
                 registration: "reg".into(),
                 instance: "inst".into(),
+                live_revisions: std::collections::HashMap::new(),
             },
             rx,
         )

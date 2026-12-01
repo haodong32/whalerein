@@ -301,6 +301,136 @@ pub fn content_text(content: &Value) -> String {
     out
 }
 
+/// Normalize one native assistant stream frame (`start`/`chunk`/`end`).
+pub fn live_from_native_frame(frame: &Value) -> Option<(String, whalerein_hub::LiveUpdate)> {
+    use whalerein_hub::{LiveBlockKind, LiveUpdate};
+    let attempt = frame.get("attemptId").and_then(Value::as_str)?.to_string();
+    match frame.get("type").and_then(Value::as_str)? {
+        "start" => Some((
+            attempt,
+            LiveUpdate::Started {
+                turn: frame.get("turn").and_then(Value::as_u64).unwrap_or(0) as u32,
+                step: frame.get("step").and_then(Value::as_u64).unwrap_or(0) as u32,
+            },
+        )),
+        "chunk" => {
+            let chunk = frame.get("chunk")?;
+            let index = chunk
+                .get("index")
+                .and_then(Value::as_u64)
+                .or_else(|| frame.get("index").and_then(Value::as_u64))
+                .unwrap_or(0);
+            match chunk.get("type").and_then(Value::as_str)? {
+                "text-delta" => Some((
+                    attempt,
+                    LiveUpdate::Delta {
+                        block_id: format!("text-{index}"),
+                        kind: LiveBlockKind::Text,
+                        text: chunk.get("text").and_then(Value::as_str)?.to_string(),
+                    },
+                )),
+                "reasoning-delta" => Some((
+                    attempt,
+                    LiveUpdate::Delta {
+                        block_id: format!("reasoning-{index}"),
+                        kind: LiveBlockKind::Reasoning,
+                        text: chunk.get("text").and_then(Value::as_str)?.to_string(),
+                    },
+                )),
+                "block-end" => {
+                    let block = chunk.get("block")?;
+                    let (kind, text) = match block.get("type").and_then(Value::as_str)? {
+                        "text" => (LiveBlockKind::Text, block.get("text")?.as_str()?),
+                        "reasoning" => (LiveBlockKind::Reasoning, block.get("text")?.as_str()?),
+                        _ => return None,
+                    };
+                    Some((
+                        attempt,
+                        LiveUpdate::Reset {
+                            block_id: format!(
+                                "{}-{}",
+                                if kind == LiveBlockKind::Reasoning {
+                                    "reasoning"
+                                } else {
+                                    "text"
+                                },
+                                index
+                            ),
+                            kind,
+                            text: text.to_string(),
+                        },
+                    ))
+                }
+                _ => None,
+            }
+        }
+        "end" => {
+            let outcome = frame.get("outcome");
+            Some((
+                attempt,
+                LiveUpdate::Ended {
+                    committed: outcome.and_then(|v| v.get("kind")).and_then(Value::as_str)
+                        == Some("committed"),
+                    committed_seq: outcome.and_then(|v| v.get("seq")).and_then(Value::as_i64),
+                },
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Normalize one `assistant/preview` notification into the adapter-neutral
+/// live vocabulary. Only displayable text/reasoning crosses this seam.
+pub fn live_from_preview(data: &Value) -> Option<whalerein_hub::LiveUpdate> {
+    use whalerein_hub::{LiveBlockKind, LiveUpdate};
+    let phase = data.get("phase").and_then(Value::as_str)?;
+    match phase {
+        "start" => {
+            let reply = data
+                .get("reply_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let mut parts = reply.split(':');
+            let turn = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let step = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            Some(LiveUpdate::Started { turn, step })
+        }
+        "chunk" => {
+            let block_id = data
+                .get("block_id")
+                .and_then(Value::as_str)
+                .unwrap_or("text")
+                .to_string();
+            let kind = match data.get("block_kind").and_then(Value::as_str) {
+                Some("BLOCK_KIND_TEXT") => LiveBlockKind::Text,
+                Some("BLOCK_KIND_REASONING") => LiveBlockKind::Reasoning,
+                _ => return None,
+            };
+            if let Some(text) = data.get("block_text").and_then(Value::as_str) {
+                return Some(LiveUpdate::Reset {
+                    block_id,
+                    kind,
+                    text: text.to_string(),
+                });
+            }
+            let text = data.get("text").and_then(Value::as_str)?;
+            if text.is_empty() {
+                return None;
+            }
+            Some(LiveUpdate::Delta {
+                block_id,
+                kind,
+                text: text.to_string(),
+            })
+        }
+        "end" => Some(LiveUpdate::Ended {
+            committed: data.get("outcome").and_then(Value::as_str) == Some("committed"),
+            committed_seq: data.get("native_commit_seq").and_then(Value::as_i64),
+        }),
+        _ => None,
+    }
+}
+
 /// Map one live assistant-stream frame.
 pub fn preview_from_frame(frame: &Value) -> Option<PreviewEvent> {
     let kind = frame.get("type")?.as_str()?;
@@ -643,5 +773,124 @@ mod tests {
             whalerein_hub::HistoryBlock::Notice(notice)
                 if notice.category == whalerein_hub::NoticeCategory::Retry
         ));
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    #[test]
+    fn native_frames_keep_reasoning_and_text_blocks_separate() {
+        let reasoning = serde_json::json!({
+            "type": "chunk", "attemptId": "a1", "revision": 2, "index": 0,
+            "chunk": {"type": "reasoning-delta", "index": 0, "text": "think"}
+        });
+        assert_eq!(
+            live_from_native_frame(&reasoning),
+            Some((
+                "a1".into(),
+                whalerein_hub::LiveUpdate::Delta {
+                    block_id: "reasoning-0".into(),
+                    kind: whalerein_hub::LiveBlockKind::Reasoning,
+                    text: "think".into(),
+                }
+            ))
+        );
+        let text = serde_json::json!({
+            "type": "chunk", "attemptId": "a1", "revision": 3, "index": 1,
+            "chunk": {"type": "text-delta", "index": 1, "text": "answer"}
+        });
+        assert_eq!(
+            live_from_native_frame(&text),
+            Some((
+                "a1".into(),
+                whalerein_hub::LiveUpdate::Delta {
+                    block_id: "text-1".into(),
+                    kind: whalerein_hub::LiveBlockKind::Text,
+                    text: "answer".into(),
+                }
+            ))
+        );
+        let reset = serde_json::json!({
+            "type": "chunk", "attemptId": "a1", "revision": 4, "index": 0,
+            "chunk": {"type": "block-end", "index": 0, "block": {"type": "reasoning", "text": "full"}}
+        });
+        assert_eq!(
+            live_from_native_frame(&reset),
+            Some((
+                "a1".into(),
+                whalerein_hub::LiveUpdate::Reset {
+                    block_id: "reasoning-0".into(),
+                    kind: whalerein_hub::LiveBlockKind::Reasoning,
+                    text: "full".into(),
+                }
+            ))
+        );
+        let end = serde_json::json!({
+            "type": "end", "attemptId": "a1", "revision": 5,
+            "outcome": {"kind": "committed", "seq": 9}
+        });
+        assert_eq!(
+            live_from_native_frame(&end),
+            Some((
+                "a1".into(),
+                whalerein_hub::LiveUpdate::Ended {
+                    committed: true,
+                    committed_seq: Some(9),
+                }
+            ))
+        );
+    }
+    #[test]
+    fn reasoning_and_text_previews_keep_distinct_blocks_and_resets() {
+        let reasoning = serde_json::json!({
+            "phase": "chunk", "block_id": "reasoning-0",
+            "block_kind": "BLOCK_KIND_REASONING", "text": "think"
+        });
+        assert_eq!(
+            live_from_preview(&reasoning),
+            Some(whalerein_hub::LiveUpdate::Delta {
+                block_id: "reasoning-0".into(),
+                kind: whalerein_hub::LiveBlockKind::Reasoning,
+                text: "think".into(),
+            })
+        );
+        let reset = serde_json::json!({
+            "phase": "chunk", "block_id": "text-1",
+            "block_kind": "BLOCK_KIND_TEXT", "block_text": "full"
+        });
+        assert_eq!(
+            live_from_preview(&reset),
+            Some(whalerein_hub::LiveUpdate::Reset {
+                block_id: "text-1".into(),
+                kind: whalerein_hub::LiveBlockKind::Text,
+                text: "full".into(),
+            })
+        );
+        let end =
+            serde_json::json!({"phase": "end", "outcome": "committed", "native_commit_seq": 9});
+        assert_eq!(
+            live_from_preview(&end),
+            Some(whalerein_hub::LiveUpdate::Ended {
+                committed: true,
+                committed_seq: Some(9),
+            })
+        );
+        assert_eq!(
+            live_from_preview(&serde_json::json!({
+                "phase": "chunk", "block_kind": "BLOCK_KIND_TEXT",
+                "text": "x", "block_id": "text-0"
+            })),
+            Some(whalerein_hub::LiveUpdate::Delta {
+                block_id: "text-0".into(),
+                kind: whalerein_hub::LiveBlockKind::Text,
+                text: "x".into(),
+            })
+        );
+        assert!(live_from_preview(&serde_json::json!({
+            "phase": "chunk", "block_kind": "BLOCK_KIND_TOOL", "text": "x"
+        }))
+        .is_none());
     }
 }

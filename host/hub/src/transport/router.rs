@@ -2355,6 +2355,60 @@ struct WatchContext {
     session: whalerein_proto::SessionKey,
 }
 
+fn live_frame_parts(update: crate::LiveUpdate) -> (String, whalerein_proto::live_frame::Payload) {
+    use whalerein_proto::{
+        live_frame::Payload, AttemptEnded, AttemptOutcome, AttemptStarted, BlockKind,
+        LiveBlockDelta, LiveBlockReset,
+    };
+    match update {
+        crate::LiveUpdate::Started { .. } => (String::new(), Payload::Started(AttemptStarted {})),
+        crate::LiveUpdate::Delta {
+            block_id,
+            kind,
+            text,
+        } => {
+            let kind = match kind {
+                crate::LiveBlockKind::Text => BlockKind::Text,
+                crate::LiveBlockKind::Reasoning => BlockKind::Reasoning,
+            };
+            (
+                block_id,
+                Payload::Delta(LiveBlockDelta {
+                    kind: kind as i32,
+                    text,
+                }),
+            )
+        }
+        crate::LiveUpdate::Reset {
+            block_id,
+            kind,
+            text,
+        } => {
+            let kind = match kind {
+                crate::LiveBlockKind::Text => BlockKind::Text,
+                crate::LiveBlockKind::Reasoning => BlockKind::Reasoning,
+            };
+            (
+                block_id,
+                Payload::Reset(LiveBlockReset {
+                    kind: kind as i32,
+                    text,
+                }),
+            )
+        }
+        crate::LiveUpdate::Ended { committed, .. } => (
+            String::new(),
+            Payload::Ended(AttemptEnded {
+                outcome: if committed {
+                    AttemptOutcome::Committed as i32
+                } else {
+                    AttemptOutcome::Abandoned as i32
+                },
+            }),
+        ),
+    }
+}
+
 async fn run_watch(
     mut events: mpsc::Receiver<crate::RoutedEvent>,
     mut cancel: tokio::sync::oneshot::Receiver<()>,
@@ -2368,6 +2422,8 @@ async fn run_watch(
         watch_id,
         session,
     } = context;
+    let live_epoch = format!("watch:{watch_id}");
+    let mut live_seq = 0u64;
     let emit = |payload: whalerein_proto::EventPayload| {
         let created_at = crate::util::now_unix_ms();
         let aad = crate::transport::crypto::EventAad {
@@ -2410,6 +2466,33 @@ async fn run_watch(
                             session: Some(session.clone()),
                             payload: Some(whalerein_proto::session_update::Payload::History(
                                 event_batch(from.as_ref(), messages, &cursor),
+                            )),
+                        };
+                        if !emit(whalerein_proto::EventPayload {
+                            update: Some(update),
+                            watch_closed: None,
+                        }) {
+                            return;
+                        }
+                    }
+                    Some(crate::RoutedEvent::Live { attempt, update, .. }) => {
+                        live_seq += 1;
+                        let attempt = whalerein_proto::AttemptRef {
+                            live_epoch: live_epoch.clone(),
+                            attempt_id: attempt,
+                        };
+                        let (block_id, payload) = live_frame_parts(update);
+                        let update = whalerein_proto::SessionUpdate {
+                            watch_id: watch_id.clone(),
+                            session: Some(session.clone()),
+                            payload: Some(whalerein_proto::session_update::Payload::Live(
+                                whalerein_proto::LiveFrame {
+                                    attempt: Some(attempt),
+                                    block_id,
+                                    first_seq: live_seq,
+                                    last_seq: live_seq,
+                                    payload: Some(payload),
+                                },
                             )),
                         };
                         if !emit(whalerein_proto::EventPayload {
@@ -2718,7 +2801,7 @@ fn source_capabilities(operations: &[String]) -> whalerein_proto::SourceCapabili
     whalerein_proto::SourceCapabilities {
         history: has("read_history"),
         resumable_history: has("read_history"),
-        live_text: has("watch"),
+        live_text: has("live_text"),
         interrupt: has("interrupt"),
         approvals: has("approve"),
         delivery_modes: vec![

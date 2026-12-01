@@ -327,16 +327,15 @@ impl ApprovalSubscription {
 
     /// Next approval event, or `None` when the plugin closed the channel.
     pub async fn next_event(&mut self) -> Result<Option<ChannelEvent>, ChannelError> {
-        let frame = tokio::time::timeout(READ_TIMEOUT, read_frame(&mut self.reader)).await;
-        match frame {
-            Err(_) => Ok(None),
-            Ok(Err(ChannelError::Transport)) => Ok(None),
-            Ok(Err(error)) => Err(error),
-            Ok(Ok(ChannelMessage::Event { event })) => Ok(Some(event)),
-            Ok(Ok(ChannelMessage::Error { code, message })) => Err(ChannelError::Rejected(
-                format!("{code}: {}", sanitize(&message)),
-            )),
-            Ok(Ok(_)) => Ok(None),
+        match read_frame(&mut self.reader).await {
+            Err(ChannelError::Transport) => Ok(None),
+            Err(error) => Err(error),
+            Ok(ChannelMessage::Event { event }) => Ok(Some(event)),
+            Ok(ChannelMessage::Error { code, message }) => Err(ChannelError::Rejected(format!(
+                "{code}: {}",
+                sanitize(&message)
+            ))),
+            Ok(_) => Ok(None),
         }
     }
 }

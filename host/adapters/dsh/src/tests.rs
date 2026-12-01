@@ -896,6 +896,7 @@ async fn watch_delivers_committed_history_and_a_scoped_gap() {
                 gap = Some(reason);
                 break;
             }
+            SourceEvent::Live { .. } => {}
             other => panic!("unexpected {other:?}"),
         }
     }

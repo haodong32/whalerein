@@ -2429,6 +2429,48 @@ async fn watch_events_are_sealed_for_the_device_channel() {
         whalerein_proto::EventPayload::decode(plaintext.as_slice()).unwrap()
     };
 
+    let live = [
+        crate::LiveUpdate::Started { turn: 1, step: 1 },
+        crate::LiveUpdate::Delta {
+            block_id: "reasoning-0".into(),
+            kind: crate::LiveBlockKind::Reasoning,
+            text: "think".into(),
+        },
+        crate::LiveUpdate::Reset {
+            block_id: "reasoning-0".into(),
+            kind: crate::LiveBlockKind::Reasoning,
+            text: "thought".into(),
+        },
+        crate::LiveUpdate::Delta {
+            block_id: "text-1".into(),
+            kind: crate::LiveBlockKind::Text,
+            text: "answer".into(),
+        },
+        crate::LiveUpdate::Ended {
+            committed: true,
+            committed_seq: Some(4),
+        },
+    ];
+    for update in live {
+        events
+            .send(crate::RoutedEvent::Live {
+                session: session.clone(),
+                attempt: "attempt-1".into(),
+                update,
+            })
+            .await
+            .unwrap();
+        let super::Outbound::Event { envelope, .. } = published.recv().await.unwrap();
+        let payload = decrypt(&envelope);
+        let whalerein_proto::session_update::Payload::Live(frame) =
+            payload.update.unwrap().payload.unwrap()
+        else {
+            panic!("live update");
+        };
+        assert_eq!(frame.attempt.as_ref().unwrap().attempt_id, "attempt-1");
+        assert_eq!(frame.first_seq, frame.last_seq);
+    }
+
     events
         .send(crate::RoutedEvent::HistoryReset {
             session: session.clone(),
@@ -3573,4 +3615,39 @@ async fn attachment_queries_require_a_session_key() {
         )
         .await
         .is_err());
+}
+
+#[test]
+fn live_updates_map_to_typed_proto_payloads() {
+    use whalerein_proto::live_frame::Payload;
+    let (_, started) = super::live_frame_parts(crate::LiveUpdate::Started { turn: 1, step: 2 });
+    assert!(matches!(started, Payload::Started(_)));
+    let (block, delta) = super::live_frame_parts(crate::LiveUpdate::Delta {
+        block_id: "reasoning-0".into(),
+        kind: crate::LiveBlockKind::Reasoning,
+        text: "think".into(),
+    });
+    assert_eq!(block, "reasoning-0");
+    let Payload::Delta(delta) = delta else {
+        panic!("delta")
+    };
+    assert_eq!(delta.kind, whalerein_proto::BlockKind::Reasoning as i32);
+    assert_eq!(delta.text, "think");
+    let (_, reset) = super::live_frame_parts(crate::LiveUpdate::Reset {
+        block_id: "text-0".into(),
+        kind: crate::LiveBlockKind::Text,
+        text: "full".into(),
+    });
+    assert!(matches!(reset, Payload::Reset(_)));
+    let (_, ended) = super::live_frame_parts(crate::LiveUpdate::Ended {
+        committed: false,
+        committed_seq: None,
+    });
+    let Payload::Ended(ended) = ended else {
+        panic!("ended")
+    };
+    assert_eq!(
+        ended.outcome,
+        whalerein_proto::AttemptOutcome::Abandoned as i32
+    );
 }

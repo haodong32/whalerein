@@ -373,10 +373,11 @@ impl DshAdapter {
                 identity,
                 capabilities,
                 features: whalerein_hub::SourceFeatures {
+                    live_text: true,
+                    live_reasoning: true,
                     tool_activity: true,
                     conversation_notices: true,
                     attachments,
-                    ..Default::default()
                 },
                 connection: connection.clone(),
             },

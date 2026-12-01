@@ -620,6 +620,36 @@ impl RejectCode {
 }
 
 /// Typed source events consumed by the Host and reduced into routed updates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveBlockKind {
+    Text,
+    Reasoning,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveUpdate {
+    Started {
+        turn: u32,
+        step: u32,
+    },
+    Delta {
+        block_id: String,
+        kind: LiveBlockKind,
+        text: String,
+    },
+    Reset {
+        block_id: String,
+        kind: LiveBlockKind,
+        text: String,
+    },
+    Ended {
+        committed: bool,
+        committed_seq: Option<i64>,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SourceEvent {
     SessionUpserted(SessionSummary),
@@ -648,6 +678,12 @@ pub enum SourceEvent {
     QueueChanged {
         session: NativeSessionId,
         entries: Vec<QueueEntry>,
+    },
+    /// Provisional live output. It never advances committed history.
+    Live {
+        session: NativeSessionId,
+        attempt: String,
+        update: LiveUpdate,
     },
     /// A scoped gap: committed history was missed for this instance only.
     Gap {
