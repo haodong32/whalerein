@@ -604,11 +604,6 @@ impl AgentConnection for DshConnection {
                 }
             }
         });
-        let first = mux
-            .open("session/follow", request.clone(), 128)
-            .await
-            .map_err(web_error)?;
-
         // A separate short connection carries approval events. Keeping it off
         // the session follow stream preserves DSH's single-cookie rule for the
         // mux and keeps the approval path independent from history delivery.
@@ -620,7 +615,10 @@ impl AgentConnection for DshConnection {
         let registration = self.registration.clone();
         let instance = self.hello.instance_id.clone();
         tokio::spawn(async move {
-            let mut next_follow = Some(first);
+            // Open the follow stream from the task. Awaiting it here would
+            // hold the Host watch operation behind a stream that may still be
+            // released by a previous watch.
+            let mut next_follow: Option<_> = None;
             let mut approvals = approval_channel;
             let mut approvals_open = true;
             let mut live = LiveWatch {
