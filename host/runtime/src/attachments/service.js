@@ -51,13 +51,18 @@ function abortCode(signal, fallback = 'unavailable') {
   return fallback
 }
 
-function boundedBytes(value, limit) {
-  let result = ''
-  for (const character of value) {
-    if (Buffer.byteLength(result + character, 'utf8') > limit) break
-    result += character
+/**
+ * Normalize one source media type once, at the Host boundary.
+ *
+ * Core rejects an empty value and a cached invalid value would make the
+ * attachment permanently undownloadable, so anything outside the DSH token
+ * grammar falls back to octet-stream.
+ */
+function attachmentMediaType(value) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 128) {
+    return 'application/octet-stream'
   }
-  return result
+  return /^[A-Za-z0-9/+._-]+$/.test(value) ? value : 'application/octet-stream'
 }
 
 export class AttachmentService {
@@ -435,12 +440,7 @@ export class AttachmentService {
       }
       this.#admit({ deviceId: device, channelId: channel, size: attachment.size, policy })
       const now = this.now()
-      const mediaType = boundedBytes(
-        typeof attachment.media_type === 'string' && attachment.media_type !== ''
-          ? attachment.media_type
-          : 'application/octet-stream',
-        256,
-      )
+      const mediaType = attachmentMediaType(attachment.media_type)
       const name = safeSuggestion(attachment.name)
       transfer = {
         transferId: randomBytes(16).toString('hex'),

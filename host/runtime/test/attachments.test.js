@@ -125,6 +125,16 @@ test('open streams one encrypted relay object and returns its metadata', async (
   assert.deepEqual(spoolEntries(), [], 'the encrypted spool is unlinked after upload')
 })
 
+test('an invalid source media type is normalized at the Host boundary', async () => {
+  const { service, adapter } = makeService()
+  adapter.attach({ ref: 'a1', bytes: Buffer.from('abc'), mediaType: 'text/plain; charset=utf-8' })
+  assert.equal((await service.open(openArgs())).media_type, 'application/octet-stream')
+  adapter.attach({ ref: 'a2', bytes: Buffer.from('abc'), mediaType: '' })
+  assert.equal((await service.open(openArgs({ attachmentRef: 'a2' }))).media_type, 'application/octet-stream')
+  adapter.attach({ ref: 'a3', bytes: Buffer.from('abc'), mediaType: 'application/vnd.acme+json' })
+  assert.equal((await service.open(openArgs({ attachmentRef: 'a3' }))).media_type, 'application/vnd.acme+json')
+})
+
 test('missing membership and absent or corrupt native objects fail closed before any read', async () => {
   const { service, adapter } = makeService()
   adapter.attach({ ref: 'a1', bytes: Buffer.from('abcdefghij') })
