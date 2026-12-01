@@ -556,14 +556,27 @@ run_cos_cleanup() {
     if [ "${E2E_S3_FORCE_PATH_STYLE:-0}" = 1 ]; then
         extra+=(-force-path-style)
     fi
-    env \
-        COS_SECRET_ID="${E2E_COS_SECRET_ID:-}" \
-        COS_SECRET_KEY="${E2E_COS_SECRET_KEY:-}" \
-        COS_SESSION_TOKEN="${E2E_COS_SESSION_TOKEN:-}" \
-        COS_BUCKET="$COS_BUCKET" \
-        COS_REGION="$COS_REGION" \
-        COS_ENDPOINT="$COS_ENDPOINT" \
-        "$COS_CLEANUP_BIN" "${extra[@]}" "$@"
+    # Bash 3.2 (macOS) treats an empty array as unset under `set -u`; only
+    # expand the optional flag when it exists.
+    if [ "${#extra[@]}" -gt 0 ]; then
+        env \
+            COS_SECRET_ID="${E2E_COS_SECRET_ID:-}" \
+            COS_SECRET_KEY="${E2E_COS_SECRET_KEY:-}" \
+            COS_SESSION_TOKEN="${E2E_COS_SESSION_TOKEN:-}" \
+            COS_BUCKET="$COS_BUCKET" \
+            COS_REGION="$COS_REGION" \
+            COS_ENDPOINT="$COS_ENDPOINT" \
+            "$COS_CLEANUP_BIN" "${extra[@]}" "$@"
+    else
+        env \
+            COS_SECRET_ID="${E2E_COS_SECRET_ID:-}" \
+            COS_SECRET_KEY="${E2E_COS_SECRET_KEY:-}" \
+            COS_SESSION_TOKEN="${E2E_COS_SESSION_TOKEN:-}" \
+            COS_BUCKET="$COS_BUCKET" \
+            COS_REGION="$COS_REGION" \
+            COS_ENDPOINT="$COS_ENDPOINT" \
+            "$COS_CLEANUP_BIN" "$@"
+    fi
 }
 
 # ---------------------------------------------------------------------------
