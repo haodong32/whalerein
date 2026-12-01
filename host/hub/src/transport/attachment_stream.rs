@@ -67,6 +67,72 @@ pub fn decrypt_frames(
     }
 }
 
+
+/// Incremental STREAM encryptor. Full frames are emitted as soon as the
+/// 1 MiB plaintext buffer fills; the caller can write each returned chunk to a
+/// spool file without ever holding the whole plaintext.
+pub struct FrameEncryptor {
+    inner: Option<EncryptorBE32<chacha20poly1305::ChaCha20Poly1305>>,
+    aad: Vec<u8>,
+    buffer: Vec<u8>,
+}
+
+impl FrameEncryptor {
+    pub fn new(key: &[u8; 32], nonce: &[u8; 7], aad: &[u8]) -> Self {
+        Self {
+            inner: Some(EncryptorBE32::new(
+                GenericArray::from_slice(key),
+                GenericArray::from_slice(nonce),
+            )),
+            aad: aad.to_vec(),
+            buffer: Vec::with_capacity(FRAME_BYTES),
+        }
+    }
+
+    /// Append plaintext and return any complete encrypted frames.
+    pub fn push(&mut self, mut data: &[u8]) -> Vec<u8> {
+        let mut output = Vec::new();
+        while !data.is_empty() {
+            let take = (FRAME_BYTES - self.buffer.len()).min(data.len());
+            self.buffer.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.buffer.len() == FRAME_BYTES {
+                output.extend_from_slice(&self.flush_next());
+            }
+        }
+        output
+    }
+
+    fn flush_next(&mut self) -> Vec<u8> {
+        let encryptor = self.inner.as_mut().expect("encryptor");
+        let sealed = encryptor
+            .encrypt_next(Payload {
+                msg: &self.buffer,
+                aad: &self.aad,
+            })
+            .expect("attachment frame");
+        self.buffer.clear();
+        let mut frame = Vec::with_capacity(4 + sealed.len());
+        frame.extend_from_slice(&(sealed.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&sealed);
+        frame
+    }
+
+    /// Seal the final (possibly empty) frame.
+    pub fn finish(mut self) -> Vec<u8> {
+        let encryptor = self.inner.take().expect("encryptor");
+        let sealed = encryptor
+            .encrypt_last(Payload {
+                msg: &self.buffer,
+                aad: &self.aad,
+            })
+            .expect("attachment final frame");
+        let mut frame = Vec::with_capacity(4 + sealed.len());
+        frame.extend_from_slice(&(sealed.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&sealed);
+        frame
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,6 +146,22 @@ mod tests {
             let frames = encrypt_frames(&key, &nonce, b"aad", &plaintext);
             assert_eq!(decrypt_frames(&key, &nonce, b"aad", &frames).unwrap(), plaintext);
         }
+    }
+
+    #[test]
+    fn incremental_encryptor_matches_one_shot() {
+        let key = [3u8; 32];
+        let nonce = [4u8; 7];
+        let plaintext = vec![9u8; FRAME_BYTES * 2 + 17];
+        let expected = encrypt_frames(&key, &nonce, b"aad", &plaintext);
+        let mut encryptor = FrameEncryptor::new(&key, &nonce, b"aad");
+        let mut frames = Vec::new();
+        for part in plaintext.chunks(12345) {
+            frames.extend_from_slice(&encryptor.push(part));
+        }
+        frames.extend_from_slice(&encryptor.finish());
+        assert_eq!(frames, expected);
+        assert_eq!(decrypt_frames(&key, &nonce, b"aad", &frames).unwrap(), plaintext);
     }
 
     #[test]
