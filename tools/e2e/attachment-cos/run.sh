@@ -1208,8 +1208,14 @@ scenario_retention() {
     CFG_UPLOAD_TIMEOUT=5s
     CFG_PRESIGN=1m
     restart_access 4
-    HOST_EXTRA_ENV=("WHALEREIN_ATTACHMENT_OBJECT_TTL_MS=6000")
+    # The Host rejects a TTL below 60s (ATTACHMENT_MIN_TTL_MS) and otherwise
+    # falls back to 12h, which would exceed the short Access retention used by
+    # this scenario. 60s is the smallest supported lifetime.
+    HOST_EXTRA_ENV=("WHALEREIN_ATTACHMENT_OBJECT_TTL_MS=60000")
     restart_host 3
+    if grep -q 'attachment TTL configuration rejected' "$HOST_LOG" 2>/dev/null; then
+        die "Host rejected WHALEREIN_ATTACHMENT_OBJECT_TTL_MS=60000; see $HOST_LOG"
+    fi
 
     # DSH stores attachments by content digest. A 4096-byte fixture would be
     # byte-identical to the baseline small file and history would resolve the
@@ -1233,12 +1239,14 @@ scenario_retention() {
     # Prove the Host TTL was actually honoured rather than silently using 15m.
     local ttl_ms
     ttl_ms=$(access_sql "SELECT expires_at - created_at FROM temporary_ciphertext_objects WHERE object_id='$oid'")
-    if [ -n "$ttl_ms" ] && [ "$ttl_ms" -gt 60000 ]; then
-        record_result retention BLOCKED "Host ignored WHALEREIN_ATTACHMENT_OBJECT_TTL_MS (row ttl=${ttl_ms}ms)"
-        return 0
+    # Assert the effective TTL, not just the env presence: a Host that rejects
+    # the override silently falls back to 12h and must not be reported as
+    # testing the short lifetime.
+    if [ -z "$ttl_ms" ] || [ "$ttl_ms" -lt 55000 ] || [ "$ttl_ms" -gt 65000 ]; then
+        die "Host effective attachment TTL is not 60000ms (expires_at-created_at=${ttl_ms:-unknown}); check $HOST_LOG"
     fi
 
-    if ! wait_until 40 "Access retention sweep" payload_row_gone "$oid"; then
+    if ! wait_until 120 "Access retention sweep" payload_row_gone "$oid"; then
         record_result retention BLOCKED "Access retention did not remove the object within 40s (B1 dependency)"
         return 0
     fi

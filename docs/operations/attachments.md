@@ -56,11 +56,13 @@ storage:
 ```
 
 `storage.retention` must be at least the Host attachment object TTL. The Host
-default is 12h and `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS` (milliseconds, positive)
-overrides it; keep Access retention above the effective Host TTL or reservations
-are rejected with `expiry exceeds the node retention`. The acceptance harness
-reads the env from the exact Host binary before it attempts the retention
-scenario.
+default is 12h; `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS` accepts 60s through 7d and
+rejects anything outside that range (falling back to the default with a
+startup warning). Keep Access retention above the effective Host TTL plus the
+one-minute skew margin or reservations are rejected with `expiry exceeds the
+node retention`. The acceptance harness checks the exact Host binary, asserts
+the effective TTL from the Access row, and fails if the Host rejected the
+override.
 
 `upload_timeout` bounds how long a reservation may stay without finishing
 before restart reconciliation can fence it. Set it well below `retention`.
@@ -74,7 +76,7 @@ fast lifecycle drill: `retention: 5m`, `upload_timeout: 5s`, `presign_ttl: 1m`.
 
 | Variable | Purpose |
 | --- | --- |
-| `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS` | Object/cache lifetime override in milliseconds; must stay below Access `storage.retention`. |
+| `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS` | Object/cache lifetime override in milliseconds. Minimum 60s, maximum 7d; out-of-range values are rejected and the Host falls back to 12h. Must stay below Access `storage.retention` by the clock-skew margin. |
 | `WHALEREIN_HUB_METRICS_ADDR` | Enables a localhost-only Prometheus `/metrics` endpoint, for example `127.0.0.1:9464`. |
 | `WHALEREIN_HUB_STATE_DIR` | Durable Host state; the attachment cache lives in `host/hub.sqlite`. |
 | `WHALEREIN_HUB_ACCESS` | Access public base URL used for reserve/verify/delete. |

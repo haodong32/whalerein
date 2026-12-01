@@ -252,10 +252,14 @@ Automated by `--scenario retention` when the built Host exposes
 `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS`; a re-used older binary reports `BLOCKED`
 with that exact dependency. The operator drill is:
 
-1. Set Access `storage.retention: 12s`, `cleanup_interval: 1s`.
-2. Restart Access and the Host with `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS=6000`.
+1. Set Access `storage.retention: 5m`, `cleanup_interval: 1s`,
+   `upload_timeout: 5s` (Access enforces a one-minute skew margin).
+2. Restart Access and the Host with
+   `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS=60000` (the Host rejects anything below
+   60s and falls back to 12h).
 3. Upload and download a small attachment; capture `object_id` and provider key.
-4. Wait for the Access row to disappear (poll SQLite/provider, do not guess).
+4. Wait up to two minutes for the Access row to disappear (poll
+   SQLite/provider, do not guess).
 5. Confirm the provider object is gone; read history again and download.
 6. Expected: a new reservation/object is created and the SHA-256 still matches.
 
