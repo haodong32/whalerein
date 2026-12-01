@@ -4140,9 +4140,9 @@ async fn attachment_open_stages_one_encrypted_object() {
             whalerein_proto::OpenAttachment {
                 session: Some(whalerein_proto::SessionKey {
                     host_id: "host-1".into(),
-                    session_id,
+                    session_id: session_id.clone(),
                 }),
-                attachment_ref: handle,
+                attachment_ref: handle.clone(),
             },
         )
         .await
@@ -4153,6 +4153,24 @@ async fn attachment_open_stages_one_encrypted_object() {
     let object = result.attachment.unwrap().object.unwrap();
     assert_eq!(object.plaintext_bytes, 5);
     assert_eq!(object.key.len(), 32);
+    let cached = router
+        .attachment_open(
+            &device_id,
+            "channel",
+            whalerein_proto::OpenAttachment {
+                session: Some(whalerein_proto::SessionKey {
+                    host_id: "host-1".into(),
+                    session_id: session_id.clone(),
+                }),
+                attachment_ref: handle,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        cached.payload,
+        Some(response_payload::Payload::OpenAttachmentResult(_))
+    ));
     assert_eq!(server.await.unwrap().len(), 3);
 }
 

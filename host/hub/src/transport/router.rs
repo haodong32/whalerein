@@ -150,6 +150,12 @@ pub struct HostRouter {
     cloud_route: Mutex<Option<CloudRoute>>,
     outbox: Mutex<Option<mpsc::UnboundedSender<Outbound>>>,
     access: Mutex<Option<crate::transport::access::AccessClient>>,
+    attachment_cache: Mutex<HashMap<String, CachedAttachment>>,
+}
+
+struct CachedAttachment {
+    metadata: whalerein_proto::AttachmentMetadata,
+    expires_at_unix_ms: i64,
 }
 
 impl HostRouter {
@@ -166,6 +172,7 @@ impl HostRouter {
             cloud_route: Mutex::new(None),
             outbox: Mutex::new(None),
             access: Mutex::new(None),
+            attachment_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -2038,26 +2045,22 @@ impl HostRouter {
         channel_id: &str,
         open: whalerein_proto::OpenAttachment,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
-        let session = open.session.as_ref().ok_or((
+        let session = open.session.clone().ok_or((
             ErrorCode::InvalidArgument,
             "attachment session is missing".into(),
         ))?;
+        let public_session = PublicSessionId::from_hex(&session.session_id).map_err(|_| {
+            (
+                ErrorCode::InvalidArgument,
+                "attachment session is invalid".into(),
+            )
+        })?;
         let instance = self
             .hub
             .session_instance(device.as_str(), &session.session_id)
             .map_err(hub_error)?;
-        let scope = self.attachment_scope(
-            device.as_str(),
-            Some(
-                &PublicSessionId::from_hex(&session.session_id).map_err(|_| {
-                    (
-                        ErrorCode::InvalidArgument,
-                        "attachment session is invalid".into(),
-                    )
-                })?,
-            ),
-            Some(&instance),
-        )?;
+        let scope =
+            self.attachment_scope(device.as_str(), Some(&public_session), Some(&instance))?;
         let native_ref = crate::transport::attachment_handle::open(
             &self.identity,
             &open.attachment_ref,
@@ -2075,37 +2078,57 @@ impl HostRouter {
             .attachment_open(device, &session.session_id, &native_ref)
             .await
             .map_err(hub_error)?;
-        let Some(access) = self
-            .access
+        let mut metadata = whalerein_proto::AttachmentMetadata {
+            session: Some(session.clone()),
+            attachment_ref: open.attachment_ref.clone(),
+            media_type: opened.media_type,
+            name: opened.name,
+            size: opened.size,
+            policy: Some(whalerein_proto::AttachmentPolicy {
+                max_total_bytes: opened.size.max(1),
+                max_chunk_bytes: ATTACHMENT_CHUNK_BYTES as u32,
+                max_concurrent: 4,
+                idle_timeout_ms: 30_000,
+                overall_timeout_ms: 300_000,
+            }),
+            transfer_id: opened.handle.clone(),
+            expires_at_unix_ms: crate::util::now_unix_ms() + 300_000,
+            object: None,
+        };
+        let cache_key = hex::encode(sha256_bytes(
+            format!(
+                "{}|{}|{}|{}",
+                self.host_id, session.session_id, open.attachment_ref, opened.size
+            )
+            .as_bytes(),
+        ));
+        if let Some(cached) = self
+            .attachment_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-        else {
+            .get(&cache_key)
+            .filter(|cached| cached.expires_at_unix_ms > crate::util::now_unix_ms())
+        {
+            let mut cached = cached.metadata.clone();
+            cached.session = Some(session);
             return Ok(ResponsePayload {
                 payload: Some(response_payload::Payload::OpenAttachmentResult(
                     whalerein_proto::OpenAttachmentResult {
-                        attachment: Some(whalerein_proto::AttachmentMetadata {
-                            session: Some(session.clone()),
-                            attachment_ref: open.attachment_ref,
-                            media_type: opened.media_type,
-                            name: opened.name,
-                            size: opened.size,
-                            policy: Some(whalerein_proto::AttachmentPolicy {
-                                max_total_bytes: opened.size.max(1),
-                                max_chunk_bytes: ATTACHMENT_CHUNK_BYTES as u32,
-                                max_concurrent: 4,
-                                idle_timeout_ms: 30_000,
-                                overall_timeout_ms: 300_000,
-                            }),
-                            transfer_id: opened.handle,
-                            expires_at_unix_ms: crate::util::now_unix_ms() + 300_000,
-                            object: None,
-                        }),
+                        attachment: Some(cached),
                     },
                 )),
                 ..Default::default()
             });
-        };
+        }
+        let access = self
+            .access
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .ok_or((
+                ErrorCode::Unavailable,
+                "attachment object transport is not configured".into(),
+            ))?;
         let mut key = [0u8; 32];
         let mut nonce = [0u8; 7];
         crate::util::fill_random(&mut key);
@@ -2168,33 +2191,29 @@ impl HostRouter {
                 )
             })?;
         let _ = std::fs::remove_file(&spooled.path);
-        let transfer_id = hex::encode(crate::util::random_bytes(16));
+        metadata.transfer_id = hex::encode(crate::util::random_bytes(16));
+        metadata.expires_at_unix_ms = expires_at;
+        metadata.object = Some(whalerein_proto::AttachmentObject {
+            object: Some(object),
+            key: key.to_vec(),
+            nonce: nonce.to_vec(),
+            plaintext_sha256: spooled.plaintext_sha256.to_vec(),
+            plaintext_bytes: spooled.plaintext_bytes,
+        });
+        self.attachment_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                cache_key,
+                CachedAttachment {
+                    metadata: metadata.clone(),
+                    expires_at_unix_ms: expires_at,
+                },
+            );
         Ok(ResponsePayload {
             payload: Some(response_payload::Payload::OpenAttachmentResult(
                 whalerein_proto::OpenAttachmentResult {
-                    attachment: Some(whalerein_proto::AttachmentMetadata {
-                        session: Some(session.clone()),
-                        attachment_ref: open.attachment_ref,
-                        media_type: opened.media_type,
-                        name: opened.name,
-                        size: opened.size,
-                        policy: Some(whalerein_proto::AttachmentPolicy {
-                            max_total_bytes: opened.size.max(1),
-                            max_chunk_bytes: ATTACHMENT_CHUNK_BYTES as u32,
-                            max_concurrent: 4,
-                            idle_timeout_ms: 30_000,
-                            overall_timeout_ms: 300_000,
-                        }),
-                        transfer_id,
-                        expires_at_unix_ms: expires_at,
-                        object: Some(whalerein_proto::AttachmentObject {
-                            object: Some(object),
-                            key: key.to_vec(),
-                            nonce: nonce.to_vec(),
-                            plaintext_sha256: spooled.plaintext_sha256.to_vec(),
-                            plaintext_bytes: spooled.plaintext_bytes,
-                        }),
-                    }),
+                    attachment: Some(metadata),
                 },
             )),
             ..Default::default()
