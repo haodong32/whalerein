@@ -103,6 +103,7 @@ pub enum OperationPayload {
     ReadHistory {
         cursor: Option<HistoryCursor>,
         limit: usize,
+        exact: Option<String>,
     },
     SendText {
         text: String,
@@ -2708,7 +2709,7 @@ impl Hub {
         match &operation.kind {
             OperationKind::ReadHistory => {
                 let (cursor, limit) = match &operation.payload {
-                    OperationPayload::ReadHistory { cursor, limit } => (cursor.clone(), *limit),
+                    OperationPayload::ReadHistory { cursor, limit, .. } => (cursor.clone(), *limit),
                     _ => (None, 50),
                 };
                 let limit = limit.clamp(1, 200);

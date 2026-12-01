@@ -164,7 +164,14 @@ fn project_one(event: &WireSessionEvent) -> Option<HistoryMessage> {
                     text: String::new(),
                 });
             }
-            let id = data.get("id")?.as_str()?.to_string();
+            let native_id = data.get("id")?.as_str()?.to_string();
+            let id = data
+                .get("source")
+                .and_then(|source| source.get("rpcId"))
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(&native_id)
+                .to_string();
             let content = data.get("content")?;
             let text = content_text(content);
             let blocks = content_blocks(content);
@@ -846,11 +853,13 @@ mod tests {
             serde_json::json!({
                 "id": "m1",
                 "role": "user",
-                "source": {"kind": "user"},
+                "source": {"kind": "user", "rpcId": "request-1"},
                 "content": [{"type": "text", "text": "hello"}],
             }),
         );
-        assert_eq!(message_from_event(&human).unwrap().text, "hello");
+        let human = message_from_event(&human).unwrap();
+        assert_eq!(human.text, "hello");
+        assert_eq!(human.message_id, "request-1");
 
         let injected = event(
             "user/message",

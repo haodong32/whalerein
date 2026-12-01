@@ -1539,7 +1539,8 @@ impl HostRouter {
             kind: OperationKind::ReadHistory,
             payload: OperationPayload::ReadHistory {
                 cursor: None,
-                limit: 1,
+                limit: 100,
+                exact: Some(request.submitted_message_id.clone()),
             },
             deadline_ms: 30_000,
         };
@@ -1583,6 +1584,7 @@ impl HostRouter {
         receipt: &crate::OperationReceipt,
         snapshot: bool,
         history_limit: usize,
+        exact: Option<&str>,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let value = receipt
             .result
@@ -1590,7 +1592,14 @@ impl HostRouter {
             .ok_or((ErrorCode::Internal, "history result missing".into()))?;
         let mut page: crate::HistoryPage = serde_json::from_value(value)
             .map_err(|_| (ErrorCode::Internal, "history result invalid".into()))?;
-        page.messages.truncate(history_limit.max(1));
+        if let Some(exact) = exact {
+            page.messages.retain(|message| message.message_id == exact);
+            if page.messages.is_empty() {
+                return Err((ErrorCode::NotFound, "message is not committed".into()));
+            }
+        } else {
+            page.messages.truncate(history_limit.max(1));
+        }
         let session_id = receipt
             .session
             .as_ref()
@@ -1971,6 +1980,10 @@ impl HostRouter {
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let (kind, target, payload) = map_operation(payload)?;
         let is_history = kind == OperationKind::ReadHistory;
+        let exact = match &payload {
+            OperationPayload::ReadHistory { exact, .. } => exact.clone(),
+            _ => None,
+        };
         let is_answer = kind == OperationKind::AnswerQuestion;
         let is_models = kind == OperationKind::ListModels;
         let is_create = kind == OperationKind::CreateSession;
@@ -1999,7 +2012,12 @@ impl HostRouter {
         match receipt.state {
             ReceiptState::Confirmed => {
                 if is_history {
-                    return self.history_response(&receipt, snapshot, history_limit);
+                    return self.history_response(
+                        &receipt,
+                        snapshot,
+                        history_limit,
+                        exact.as_deref(),
+                    );
                 }
                 if is_answer {
                     if let Some(batch_id) = answer_batch {
@@ -2726,6 +2744,7 @@ fn map_operation(
                     } else {
                         read.max_messages as usize
                     },
+                    exact: read.exact.map(|exact| exact.message_id),
                 },
             ))
         }

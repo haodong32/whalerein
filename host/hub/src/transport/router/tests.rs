@@ -3701,3 +3701,51 @@ fn send_rejects_more_than_four_or_non_image_attachments() {
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn exact_history_returns_one_matching_message_or_not_found() {
+    let (_hub, router, _device) = fixture().await;
+    let session = crate::PublicSessionId::from_hex("0123456789abcdef0123456789abcdef").unwrap();
+    let receipt = crate::OperationReceipt {
+        operation_id: "op".into(),
+        state: crate::ReceiptState::Confirmed,
+        instance: None,
+        session: Some(session),
+        detail: None,
+        result: Some(serde_json::json!({
+            "messages": [{
+                "message_id": "m1",
+                "role": "user",
+                "text": "hello",
+                "blocks": []
+            }],
+            "next_cursor": null,
+            "complete": true
+        })),
+    };
+    assert!(router
+        .history_response(&receipt, false, 10, Some("m1"))
+        .is_ok());
+    assert!(router
+        .history_response(&receipt, false, 10, Some("missing"))
+        .is_err());
+}
+
+#[test]
+fn exact_history_request_maps_the_message_id() {
+    use request_payload::Payload;
+    let (_, _, payload) =
+        super::map_operation(Payload::ReadHistory(whalerein_proto::HistoryRead {
+            session_id: "0".repeat(32),
+            exact: Some(whalerein_proto::CommittedMessageRef {
+                message_id: "m1".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .unwrap();
+    assert!(matches!(
+        payload,
+        crate::OperationPayload::ReadHistory { exact: Some(id), .. } if id == "m1"
+    ));
+}
