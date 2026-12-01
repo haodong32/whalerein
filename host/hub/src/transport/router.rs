@@ -153,6 +153,7 @@ pub struct HostRouter {
     attachment_cache: Mutex<HashMap<String, CachedAttachment>>,
 }
 
+#[derive(Clone)]
 struct CachedAttachment {
     metadata: whalerein_proto::AttachmentMetadata,
     expires_at_unix_ms: i64,
@@ -2102,13 +2103,20 @@ impl HostRouter {
             )
             .as_bytes(),
         ));
-        if let Some(cached) = self
-            .attachment_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&cache_key)
-            .filter(|cached| cached.expires_at_unix_ms > crate::util::now_unix_ms())
-        {
+        let cached = {
+            let mut cache = self
+                .attachment_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if cache
+                .get(&cache_key)
+                .is_some_and(|cached| cached.expires_at_unix_ms <= crate::util::now_unix_ms())
+            {
+                cache.remove(&cache_key);
+            }
+            cache.get(&cache_key).cloned()
+        };
+        if let Some(cached) = cached {
             let mut cached = cached.metadata.clone();
             cached.session = Some(session);
             return Ok(ResponsePayload {
