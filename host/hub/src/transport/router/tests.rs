@@ -4345,6 +4345,7 @@ async fn attachment_fixture_with_store(
         consent,
         media_type,
         None,
+        false,
     )
     .await
 }
@@ -4356,6 +4357,7 @@ async fn attachment_fixture_full(
     consent: bool,
     media_type: &str,
     declared_size: Option<u64>,
+    pull_error: bool,
 ) -> AttachmentFixture {
     use crate::synthetic::{session as synthetic_session, SyntheticAdapter, SyntheticInstanceSpec};
 
@@ -4382,15 +4384,19 @@ async fn attachment_fixture_full(
             true,
             scope_store,
         ));
-    let spec = match declared_size {
-        Some(declared) => spec.with_attachment_declared_size(
-            "att-1",
-            media_type,
-            "note.txt",
-            b"hello".to_vec(),
-            declared,
-        ),
-        None => spec.with_attachment("att-1", media_type, "note.txt", b"hello".to_vec()),
+    let spec = if pull_error {
+        spec.with_attachment_pull_error("att-1", media_type, "note.txt", b"hello".to_vec())
+    } else {
+        match declared_size {
+            Some(declared) => spec.with_attachment_declared_size(
+                "att-1",
+                media_type,
+                "note.txt",
+                b"hello".to_vec(),
+                declared,
+            ),
+            None => spec.with_attachment("att-1", media_type, "note.txt", b"hello".to_vec()),
+        }
     };
     let adapter = Arc::new(SyntheticAdapter::new(vec![spec]));
     hub.register_adapter(adapter.clone()).unwrap();
@@ -5359,6 +5365,42 @@ async fn a_cached_attachment_is_rejected_after_the_instance_is_unchecked() {
 }
 
 #[tokio::test]
+async fn a_cached_attachment_is_rejected_after_the_session_is_deactivated() {
+    let fixture = attachment_fixture().await;
+    let (access, _requests, server) = serve_owned_attachment_access(204).await;
+    fixture.router.set_access(access);
+    fixture.open().await.unwrap();
+    let authority = fixture
+        .hub
+        .authority()
+        .expect("authority")
+        .authority
+        .as_str()
+        .to_string();
+    fixture
+        .hub
+        .store()
+        .deactivate_sessions(&authority, "reg-a")
+        .expect("delete sessions");
+    let fresh = fixture.reseal(Some(5));
+    let (code, _) = open_attachment_metadata(
+        &fixture.router,
+        &fixture.device_id,
+        &fixture.session_id,
+        &fresh,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code, whalerein_proto::ErrorCode::Conflict);
+    assert_eq!(
+        fixture.adapter.attachment_open_count("reg-a"),
+        1,
+        "a deleted session must not reopen a native handle"
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn a_cached_attachment_is_rejected_after_the_session_becomes_stale() {
     let fixture = attachment_fixture().await;
     let (access, _requests, server) = serve_owned_attachment_access(204).await;
@@ -5808,6 +5850,7 @@ async fn a_declared_size_mismatch_is_rejected_and_never_cached() {
         false,
         "text/plain",
         Some(99),
+        false,
     )
     .await;
     let (access, requests, server) = serve_owned_attachment_access(204).await;
@@ -5842,6 +5885,7 @@ async fn an_unknown_declared_size_uses_the_actual_spooled_bytes() {
         false,
         "text/plain",
         Some(0),
+        false,
     )
     .await;
     let (access, _requests, server) = serve_owned_attachment_access(204).await;
@@ -6448,6 +6492,38 @@ async fn a_spool_write_failure_closes_the_native_handle_and_caches_nothing() {
         })
         .unwrap();
     assert_eq!(rows, 0, "a failed spool never persists a cache row");
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_failed_pull_closes_the_native_handle_and_caches_nothing() {
+    let fixture = attachment_fixture_full(
+        crate::StoreKind::Isolated,
+        true,
+        None,
+        false,
+        "text/plain",
+        None,
+        true,
+    )
+    .await;
+    let (access, server) = serve_fixed_attachment_access(0).await;
+    fixture.router.set_access(access);
+    let (code, _) = fixture.open().await.unwrap_err();
+    assert_eq!(code, whalerein_proto::ErrorCode::Internal);
+    assert_eq!(
+        fixture.adapter.attachment_close_count("reg-a"),
+        1,
+        "a failed pull closes the native handle exactly once"
+    );
+    assert_eq!(open_attachments_in(&fixture), 0, "no handle stays open");
+    let connection = rusqlite::Connection::open(fixture.database()).unwrap();
+    let rows: i64 = connection
+        .query_row("SELECT COUNT(*) FROM attachment_objects", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 0, "a failed pull never persists a cache row");
     server.abort();
 }
 

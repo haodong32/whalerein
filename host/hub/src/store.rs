@@ -2284,7 +2284,9 @@ impl Store {
             .optional()?;
         match row {
             Some(row) if row.expires_at_unix_ms <= now => {
-                self.delete_attachment_object(authority, cache_key)?;
+                // Condition on the generation we just read: a concurrent
+                // re-materialization may already have replaced the row.
+                self.delete_attachment_object_versioned(authority, cache_key, &row.object_id)?;
                 Ok(None)
             }
             other => Ok(other),

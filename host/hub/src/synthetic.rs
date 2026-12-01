@@ -96,6 +96,8 @@ pub struct SyntheticAttachment {
     pub data: Vec<u8>,
     /// Declared byte length. `None` reports the actual data length.
     pub declared_size: Option<u64>,
+    /// Fail the first pull like a native reader that disappeared.
+    pub pull_error: bool,
 }
 
 /// One synthetic instance description.
@@ -193,6 +195,26 @@ impl SyntheticInstanceSpec {
             name: name.to_string(),
             data,
             declared_size: None,
+            pull_error: false,
+        });
+        self
+    }
+
+    /// Add one attachment whose pull fails after the handle is opened.
+    pub fn with_attachment_pull_error(
+        mut self,
+        reference: &str,
+        media_type: &str,
+        name: &str,
+        data: Vec<u8>,
+    ) -> Self {
+        self.attachments.push(SyntheticAttachment {
+            reference: reference.to_string(),
+            media_type: media_type.to_string(),
+            name: name.to_string(),
+            data,
+            declared_size: None,
+            pull_error: true,
         });
         self
     }
@@ -213,6 +235,7 @@ impl SyntheticInstanceSpec {
             name: name.to_string(),
             data,
             declared_size: Some(declared_size),
+            pull_error: false,
         });
         self
     }
@@ -762,6 +785,11 @@ impl AgentConnection for SyntheticConnection {
             .iter()
             .find(|attachment| attachment.reference == handle)
             .ok_or_else(|| AdapterError::AttachmentRejected("unknown attachment".into()))?;
+        if attachment.pull_error {
+            return Err(AdapterError::AttachmentRejected(
+                "synthetic pull failure".into(),
+            ));
+        }
         let start = usize::try_from(offset)
             .map_err(|_| AdapterError::AttachmentRejected("offset overflow".into()))?;
         if start > attachment.data.len() {
