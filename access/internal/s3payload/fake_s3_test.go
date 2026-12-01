@@ -51,9 +51,10 @@ type fakeS3 struct {
 	metadata map[string]map[string]string
 	// omitMetadata hides recorded custom metadata from HeadObject, modelling a
 	// provider or object that was written before content digests were stored.
-	omitMetadata bool
-	nextID       int
-	failures     int
+	omitMetadata    bool
+	cosOnlyMetadata bool
+	nextID          int
+	failures        int
 
 	// Fault injection. Tests toggle these between calls.
 	failCreate         bool
@@ -146,6 +147,14 @@ func (f *fakeS3) setHeadHook(hook func()) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.onHead = hook
+}
+
+// setCOSOnlyMetadata makes HeadObject expose custom metadata only through the
+// COS x-cos-meta-* spelling, which the AWS SDK does not deserialize natively.
+func (f *fakeS3) setCOSOnlyMetadata(cosOnly bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cosOnlyMetadata = cosOnly
 }
 
 func (f *fakeS3) setOmitMetadata(omit bool) {
@@ -557,8 +566,12 @@ func (f *fakeS3) headObject(w http.ResponseWriter, r *http.Request, key string) 
 	w.Header().Set("Content-Length", strconv.Itoa(length))
 	w.Header().Set("ETag", f.etags[key])
 	if !f.omitMetadata {
+		prefix := "x-amz-meta-"
+		if f.cosOnlyMetadata {
+			prefix = "x-cos-meta-"
+		}
 		for name, value := range f.metadata[key] {
-			w.Header().Set("x-amz-meta-"+name, value)
+			w.Header().Set(prefix+name, value)
 		}
 	}
 	w.WriteHeader(http.StatusOK)

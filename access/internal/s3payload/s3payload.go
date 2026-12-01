@@ -32,6 +32,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go/middleware"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/whalerein/whalerein/access/internal/store"
 )
 
@@ -254,6 +256,7 @@ func New(ctx context.Context, cfg Config, st *store.Store, logger *slog.Logger) 
 		Region:       normalized.Region,
 		Credentials:  credentials.NewStaticCredentialsProvider(normalized.AccessKeyID, normalized.SecretAccessKey, normalized.SessionToken),
 		UsePathStyle: normalized.ForcePathStyle,
+		APIOptions:   []func(*middleware.Stack) error{promoteCOSMetadata},
 	}
 	if normalized.Endpoint != "" {
 		options.BaseEndpoint = aws.String(normalized.Endpoint)
@@ -564,4 +567,39 @@ func ProviderOrigin(cfg Config) (string, error) {
 		return "", err
 	}
 	return normalized.providerOrigin, nil
+}
+
+// cosDigestHeader is the COS spelling of the custom digest metadata. A
+// compatible provider may echo x-amz-meta-* as x-cos-meta-*; the AWS SDK only
+// deserializes the former, so the middleware below promotes the raw header into
+// the typed Metadata map before the adapter reads it.
+const cosDigestHeader = "x-cos-meta-" + digestMetadataKey
+
+// promoteCOSMetadata copies a COS custom metadata digest into the HeadObject
+// Metadata map. It never invents a digest: a missing or malformed header leaves
+// the object unverifiable.
+func promoteCOSMetadata(stack *middleware.Stack) error {
+	return stack.Deserialize.Add(middleware.DeserializeMiddlewareFunc("PromoteCOSMetadata",
+		func(ctx context.Context, in middleware.DeserializeInput, next middleware.DeserializeHandler) (middleware.DeserializeOutput, middleware.Metadata, error) {
+			out, metadata, err := next.HandleDeserialize(ctx, in)
+			if err != nil {
+				return out, metadata, err
+			}
+			response, ok := out.RawResponse.(*smithyhttp.Response)
+			if !ok || response == nil {
+				return out, metadata, nil
+			}
+			value := strings.TrimSpace(response.Header.Get(cosDigestHeader))
+			head, ok := out.Result.(*s3.HeadObjectOutput)
+			if value == "" || !ok || head == nil {
+				return out, metadata, nil
+			}
+			if head.Metadata == nil {
+				head.Metadata = map[string]string{}
+			}
+			if _, exists := head.Metadata[digestMetadataKey]; !exists {
+				head.Metadata[digestMetadataKey] = value
+			}
+			return out, metadata, nil
+		}), middleware.Before)
 }

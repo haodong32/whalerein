@@ -60,6 +60,15 @@ func TestStatReportsAndRejectsProviderContentMetadata(t *testing.T) {
 		t.Fatalf("stat = %+v %v", stat, err)
 	}
 
+	// COS may echo custom metadata only as x-cos-meta-*, which the AWS SDK does
+	// not deserialize into Metadata; the adapter must still read it.
+	f.fake.setCOSOnlyMetadata(true)
+	stat, err = f.service.Stat(context.Background(), objectID(24), f.now)
+	if err != nil || !stat.Found || !bytes.Equal(stat.SHA256, payloadDigest(body)) {
+		t.Fatalf("cos metadata stat = %+v %v", stat, err)
+	}
+	f.fake.setCOSOnlyMetadata(false)
+
 	f.fake.setOmitMetadata(true)
 	stat, err = f.service.Stat(context.Background(), objectID(24), f.now)
 	if err != nil || !stat.Found || len(stat.SHA256) != 0 {
