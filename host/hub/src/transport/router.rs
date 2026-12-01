@@ -1291,8 +1291,7 @@ impl HostRouter {
                 };
                 match other {
                     request_payload::Payload::OpenAttachment(open) => {
-                        self.attachment_open(device, &request.channel_id, open)
-                            .await
+                        self.attachment_open(device, &request.channel_id, open).await
                     }
                     request_payload::Payload::PullAttachment(pull) => {
                         self.attachment_pull(device, pull).await
@@ -1623,7 +1622,11 @@ impl HostRouter {
             .ok_or((ErrorCode::Internal, "queue result missing".into()))?;
         let snapshot: crate::QueueSnapshot = serde_json::from_value(value)
             .map_err(|_| (ErrorCode::Internal, "queue result invalid".into()))?;
-        let scope = self.attachment_scope(device, session, receipt.instance.as_deref())?;
+        let scope = self.attachment_scope(
+            device,
+            session,
+            receipt.instance.as_deref(),
+        )?;
         let items = snapshot
             .entries
             .into_iter()
@@ -1770,9 +1773,8 @@ impl HostRouter {
             .messages
             .into_iter()
             .map(|message| {
-                let blocks = history_blocks(message.clone(), &|native| {
-                    self.seal_attachment(&scope, native)
-                });
+                let blocks =
+                    history_blocks(message.clone(), &|native| self.seal_attachment(&scope, native));
                 whalerein_proto::MessageUpsert {
                     message: Some(whalerein_proto::ConversationMessage {
                         message_id: message.message_id,
@@ -2056,14 +2058,9 @@ impl HostRouter {
             .map_err(hub_error)?;
         let scope = self.attachment_scope(
             device.as_str(),
-            Some(
-                &PublicSessionId::from_hex(&session.session_id).map_err(|_| {
-                    (
-                        ErrorCode::InvalidArgument,
-                        "attachment session is invalid".into(),
-                    )
-                })?,
-            ),
+            Some(&PublicSessionId::from_hex(&session.session_id).map_err(|_| {
+                (ErrorCode::InvalidArgument, "attachment session is invalid".into())
+            })?),
             Some(&instance),
         )?;
         let native_ref = crate::transport::attachment_handle::open(
@@ -2072,12 +2069,7 @@ impl HostRouter {
             &scope,
             crate::util::now_unix_ms(),
         )
-        .map_err(|_| {
-            (
-                ErrorCode::NotFound,
-                "attachment handle is invalid or expired".into(),
-            )
-        })?;
+        .map_err(|_| (ErrorCode::NotFound, "attachment handle is invalid or expired".into()))?;
         let opened = self
             .hub
             .attachment_open(device, &session.session_id, &native_ref)
@@ -2119,12 +2111,7 @@ impl HostRouter {
         loop {
             let chunk = self
                 .hub
-                .attachment_pull(
-                    device,
-                    &opened.handle,
-                    offset,
-                    ATTACHMENT_CHUNK_BYTES as u32,
-                )
+                .attachment_pull(device, &opened.handle, offset, ATTACHMENT_CHUNK_BYTES as u32)
                 .await
                 .map_err(hub_error)?;
             plaintext.extend_from_slice(&chunk.data);
@@ -2154,13 +2141,10 @@ impl HostRouter {
         let aad = attachment_aad(&open.attachment_ref, plaintext.len() as u64);
         let cipher = ChaCha20Poly1305::new((&key).into());
         let ciphertext = cipher
-            .encrypt(
-                Nonce::from_slice(&nonce),
-                AeadPayload {
-                    msg: &plaintext,
-                    aad: &aad,
-                },
-            )
+            .encrypt(Nonce::from_slice(&nonce), AeadPayload {
+                msg: &plaintext,
+                aad: &aad,
+            })
             .map_err(|_| (ErrorCode::Internal, "attachment encryption failed".into()))?;
         let expires_at = crate::util::now_unix_ms() + ATTACHMENT_HANDLE_TTL_MS;
         let part_id = hex::encode(sha256_bytes(open.attachment_ref.as_bytes()));
@@ -2176,12 +2160,7 @@ impl HostRouter {
                 &self.identity,
             )
             .await
-            .map_err(|_| {
-                (
-                    ErrorCode::Unavailable,
-                    "attachment object upload failed".into(),
-                )
-            })?;
+            .map_err(|_| (ErrorCode::Unavailable, "attachment object upload failed".into()))?;
         let plaintext_sha256 = sha256_bytes(&plaintext).to_vec();
         let transfer_id = hex::encode(crate::util::random_bytes(16));
         Ok(ResponsePayload {
@@ -2653,7 +2632,11 @@ fn history_blocks(
                         name: attachment.name,
                         size: attachment.size,
                         available: attachment.available,
-                        attachment_ref: attachment.native.as_ref().map(seal).unwrap_or_default(),
+                        attachment_ref: attachment
+                            .native
+                            .as_ref()
+                            .map(seal)
+                            .unwrap_or_default(),
                     })
                 }
             }),
