@@ -678,3 +678,39 @@ func TestHTTPMetricsCarryRouteAndInboundTrace(t *testing.T) {
 		t.Fatalf("unmatched requests = %v, want 1", got)
 	}
 }
+
+// TestRelayReserveCarriesAttachmentScopeHeader proves the reservation route
+// forwards the bounded Host conversation scope for attachment parts. The proto
+// message cannot carry the additive field, so the header is the transport.
+func TestRelayReserveCarriesAttachmentScopeHeader(t *testing.T) {
+	f, fake := newRelayFixture(t)
+	body := &whalereinv1.RelayObjectReserveRequest{
+		RelayVersion: relay.Epoch, HostId: "h1", DeviceId: "d1", SessionId: "s1",
+		ChannelId:       "c1",
+		Purpose:         whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_ATTACHMENT_PART,
+		PartId:          "part-1",
+		CiphertextBytes: 4, Sha256: []byte("digest"),
+		ExpiresAtUnixMs: 2, SignedAtUnixMs: 1, Signature: []byte("signature"),
+	}
+	data, err := protojson.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/relay/objects", data,
+		map[string]string{RelayAttachmentScopeHeader: "session-a"})
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if fake.lastReserve.AttachmentScope != "session-a" {
+		t.Fatalf("attachment scope = %q, want session-a", fake.lastReserve.AttachmentScope)
+	}
+
+	// An absent header stays empty instead of inventing a fenceable scope.
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/relay/objects", data, nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if fake.lastReserve.AttachmentScope != "" {
+		t.Fatalf("absent scope = %q, want empty", fake.lastReserve.AttachmentScope)
+	}
+}

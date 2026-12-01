@@ -318,7 +318,14 @@ func normalizeConfig(cfg Config) (Config, error) {
 		default:
 			return Config{}, fmt.Errorf("%w: endpoint must use https", ErrInvalid)
 		}
-		cfg.providerOrigin = parsed.Scheme + "://" + parsed.Host
+		host := parsed.Host
+		// Virtual-hosted addressing puts the bucket in front of the configured
+		// service endpoint, so the pinned origin must include it. Path-style
+		// keeps the service endpoint exactly.
+		if !cfg.ForcePathStyle && !strings.HasPrefix(strings.ToLower(host), strings.ToLower(cfg.Bucket)+".") {
+			host = cfg.Bucket + "." + host
+		}
+		cfg.providerOrigin = parsed.Scheme + "://" + host
 	} else {
 		host := "s3." + cfg.Region + ".amazonaws.com"
 		if !cfg.ForcePathStyle {

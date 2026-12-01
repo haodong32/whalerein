@@ -215,7 +215,7 @@ func TestNormalizeConfigDefaultsAndRejects(t *testing.T) {
 func TestProviderURLsArePinnedToTheConfiguredOrigin(t *testing.T) {
 	base := Config{
 		Bucket: "bucket", Region: "region", AccessKeyID: "key", SecretAccessKey: "secret",
-		PresignTTL: time.Minute, Endpoint: "https://cos.example.com",
+		PresignTTL: time.Minute, Endpoint: "https://cos.example.com", ForcePathStyle: true,
 	}
 	cfg, err := normalizeConfig(base)
 	if err != nil {
@@ -245,10 +245,30 @@ func TestProviderURLsArePinnedToTheConfiguredOrigin(t *testing.T) {
 		})
 	}
 
+	// Virtual-hosted addressing prefixes the bucket to the configured endpoint;
+	// the service endpoint itself is then not the pinned origin.
+	virtualHosted, err := normalizeConfig(Config{
+		Bucket: "bucket", Region: "region", AccessKeyID: "key", SecretAccessKey: "secret",
+		PresignTTL: time.Minute, Endpoint: "https://cos.example.com",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if virtualHosted.providerOrigin != "https://bucket.cos.example.com" {
+		t.Fatalf("virtual-hosted origin = %q", virtualHosted.providerOrigin)
+	}
+	virtualService := &Service{config: virtualHosted}
+	if err := virtualService.validateProviderURL("https://bucket.cos.example.com/key?signature=x"); err != nil {
+		t.Fatalf("virtual-hosted url rejected: %v", err)
+	}
+	if err := virtualService.validateProviderURL("https://cos.example.com/bucket/key"); err == nil {
+		t.Fatal("path-style url accepted for a virtual-hosted deployment")
+	}
+
 	// A local test endpoint is the only allowed plaintext origin.
 	loopback, err := normalizeConfig(Config{
 		Bucket: "bucket", Region: "region", AccessKeyID: "key", SecretAccessKey: "secret",
-		PresignTTL: time.Minute, Endpoint: "http://127.0.0.1:9000",
+		PresignTTL: time.Minute, Endpoint: "http://127.0.0.1:9000", ForcePathStyle: true,
 	})
 	if err != nil {
 		t.Fatal(err)

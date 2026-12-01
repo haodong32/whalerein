@@ -25,9 +25,14 @@ const (
 	// The object signature doesn't bind a host id, so this is the only way to
 	// authenticate a request whose object row is entirely gone: without it the
 	// response stays the uniform 401 instead of a 404 existence signal.
-	RelayHostIDHeader    = "WhaleRein-Host-Id"
-	RelayOwnerNodeHeader = "WhaleRein-Owner-Node"
-	ObjectExpiresHeader  = "WhaleRein-Object-Expires-At-Unix-Ms"
+	RelayHostIDHeader = "WhaleRein-Host-Id"
+	// RelayAttachmentScopeHeader carries the optional Host conversation scope
+	// of an attachment reservation. The proto message predates the field, so the
+	// value travels in a bounded header that the relay validates (at most 256
+	// bytes and only for an attachment part).
+	RelayAttachmentScopeHeader = "WhaleRein-Attachment-Scope"
+	RelayOwnerNodeHeader       = "WhaleRein-Owner-Node"
+	ObjectExpiresHeader        = "WhaleRein-Object-Expires-At-Unix-Ms"
 )
 
 // RelayService is the ciphertext directory boundary used by HTTP. Handlers
@@ -106,6 +111,7 @@ func (s *Server) handleRelayReserve(w http.ResponseWriter, r *http.Request, _ ma
 		ConnectionRef:        message.GetConnectionRef(),
 		EnrollmentGeneration: message.GetEnrollmentGeneration(),
 		PartIntents:          relayPartIntents(message.GetPartIntents()),
+		AttachmentScope:      r.Header.Get(RelayAttachmentScopeHeader),
 	})
 	if err != nil {
 		s.writeRelayError(w, r, err)
