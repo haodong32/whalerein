@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/whalerein/whalerein/access/internal/auth"
 )
 
@@ -46,6 +47,9 @@ func TestVerifyRateLimitAppliesAfterAuthentication(t *testing.T) {
 	}
 	if err := service.Verify(context.Background(), request); !errors.Is(err, ErrRateLimited) {
 		t.Fatalf("third verify = %v, want ErrRateLimited", err)
+	}
+	if got := testutil.ToFloat64(service.metrics.RelayVerifyOutcomes.WithLabelValues("rate_limited")); got != 1 {
+		t.Fatalf("rate_limited verify outcomes = %v, want 1", got)
 	}
 
 	// Authentication is checked before the budget: a missing or invalid

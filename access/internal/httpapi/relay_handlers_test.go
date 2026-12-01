@@ -432,6 +432,7 @@ func TestRelayErrorMappingAndDisabledCapability(t *testing.T) {
 		{"expired", relay.ErrExpired, http.StatusGone, whalereinv1.ErrorCode_expired, ""},
 		{"too large", relay.ErrTooLarge, http.StatusRequestEntityTooLarge, whalereinv1.ErrorCode_payload_too_large, ""},
 		{"quota", relay.ErrQuota, http.StatusTooManyRequests, whalereinv1.ErrorCode_rate_limited, "quota_exceeded"},
+		{"verify rate limited", relay.ErrRateLimited, http.StatusTooManyRequests, whalereinv1.ErrorCode_rate_limited, "verify_rate_limited"},
 		{"pressure", relay.ErrPressure, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, "storage_pressure"},
 		{"unavailable", relay.ErrUnavailable, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, ""},
 		{"backend mismatch", relay.ErrBackendMismatch, http.StatusConflict, whalereinv1.ErrorCode_conflict, "backend_mismatch"},
