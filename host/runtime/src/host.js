@@ -336,6 +336,7 @@ export class HostRuntime {
         codec: this.#codec,
         security: this.#security,
         attachmentPolicy: this.#config.attachmentPolicy ?? null,
+        attachmentTtlMs: this.#config.attachmentObjectTtlMs ?? null,
         transportProfile: this.#config.transportProfile ?? 'default',
         observation: this.observation,
         relay: this.#access?.relayObjectClient ?? null,
