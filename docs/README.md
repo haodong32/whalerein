@@ -11,6 +11,7 @@
 | Security | [Trust, credentials, revocation](security.md) |
 | Protocol | [Binding layout](../proto/README.md), [wire contract](../proto/v1/WIRE.md), [protocol integration cases](../tests/integration/README.md#protocol) |
 | Deployment | [Server](../deploy/README.md), [plugin](../host/dsh/README.md) |
+| Brand assets | [Logo, icons, and geometry spec](../assets/brand/README.md) |
 
 - [Live conversation streaming](streaming.md): preview ownership, history budgets and recovery.
 - [Access deployment and identity redesign](architecture/access-evolution.md): proposed self-hosting, managed identity, regional roles and implementation gates.
