@@ -188,8 +188,11 @@ fn parse_attachment_ttl(raw: Option<&str>) -> Result<i64, String> {
 }
 
 fn attachment_ttl_ms() -> i64 {
-    match parse_attachment_ttl(std::env::var("WHALEREIN_ATTACHMENT_OBJECT_TTL_MS").ok().as_deref())
-    {
+    match parse_attachment_ttl(
+        std::env::var("WHALEREIN_ATTACHMENT_OBJECT_TTL_MS")
+            .ok()
+            .as_deref(),
+    ) {
         Ok(ttl) => ttl,
         Err(error) => {
             eprintln!("attachment TTL configuration rejected; using default: {error}");
@@ -385,13 +388,7 @@ fn attachment_flight_key(
     native: &crate::NativeAttachmentRef,
 ) -> String {
     attachment_identity_digest(
-        host_id,
-        authority,
-        instance,
-        session_id,
-        device_id,
-        native,
-        None,
+        host_id, authority, instance, session_id, device_id, native, None,
     )
 }
 
@@ -426,7 +423,10 @@ impl OpenAttachmentGuard {
         let Some(handle) = self.handle.take() else {
             return;
         };
-        let _ = self.hub.attachment_close(&self.device, &handle, cancel).await;
+        let _ = self
+            .hub
+            .attachment_close(&self.device, &handle, cancel)
+            .await;
     }
 }
 
@@ -503,13 +503,7 @@ async fn purge_attachment_rows_with(
             verify_cache.invalidate(&row.object_id);
             if let Some(access) = access {
                 if let Err(error) = access
-                    .delete_attachment_object(
-                        &row.object_id,
-                        host_id,
-                        &row.device_id,
-                        "",
-                        identity,
-                    )
+                    .delete_attachment_object(&row.object_id, host_id, &row.device_id, "", identity)
                     .await
                 {
                     eprintln!(
@@ -540,7 +534,10 @@ async fn fence_scope_with(
     let Some(access) = access else {
         return;
     };
-    if let Err(error) = access.fence_attachment_scope(host_id, scope, identity).await {
+    if let Err(error) = access
+        .fence_attachment_scope(host_id, scope, identity)
+        .await
+    {
         eprintln!(
             "attachment fence failed scope={} class={}",
             hex::encode(&sha256_bytes(scope.as_bytes())[..8]),
@@ -565,9 +562,16 @@ async fn purge_device_attachments_with(
     let mut scopes: Vec<String> = rows.iter().map(|row| row.session_id.clone()).collect();
     scopes.sort();
     scopes.dedup();
-    let removed =
-        purge_attachment_rows_with(hub, authority, access, identity, host_id, &rows, verify_cache)
-            .await;
+    let removed = purge_attachment_rows_with(
+        hub,
+        authority,
+        access,
+        identity,
+        host_id,
+        &rows,
+        verify_cache,
+    )
+    .await;
     for scope in scopes {
         if !scope.is_empty() {
             fence_scope_with(access, identity, host_id, &scope).await;
@@ -576,10 +580,7 @@ async fn purge_device_attachments_with(
     removed
 }
 
-async fn run_attachment_maintenance(
-    hub: std::sync::Weak<Hub>,
-    metrics: Arc<AttachmentMetrics>,
-) {
+async fn run_attachment_maintenance(hub: std::sync::Weak<Hub>, metrics: Arc<AttachmentMetrics>) {
     let interval = std::time::Duration::from_secs(60 * 60);
     loop {
         let Some(hub) = hub.upgrade() else {
@@ -2642,28 +2643,31 @@ impl HostRouter {
         // cached object must never outlive a revoked grant, a deleted or stale
         // session, an unchecked instance, hidden inventory or withdrawn
         // shared-store consent.
-        let (binding, _grant, instance, _target_session, _attached) =
-            match self.hub.attachment_target(device, &session.session_id).await {
-                Ok(target) => target,
-                Err(error) => {
-                    // A cached object must not outlive the visibility that
-                    // authorized it. When the session, instance or shared
-                    // store consent is no longer valid, release the cached
-                    // objects and fence the conversation scope before
-                    // rejecting the open.
-                    if matches!(
-                        error,
-                        HubError::NotChecked
-                            | HubError::ScopeDenied
-                            | HubError::StaleTarget
-                            | HubError::SessionNotFound
-                            | HubError::InstanceUnavailable
-                    ) {
-                        self.delete_session_attachments(&session.session_id).await;
-                    }
-                    return Err(hub_error(error));
+        let (binding, _grant, instance, _target_session, _attached) = match self
+            .hub
+            .attachment_target(device, &session.session_id)
+            .await
+        {
+            Ok(target) => target,
+            Err(error) => {
+                // A cached object must not outlive the visibility that
+                // authorized it. When the session, instance or shared
+                // store consent is no longer valid, release the cached
+                // objects and fence the conversation scope before
+                // rejecting the open.
+                if matches!(
+                    error,
+                    HubError::NotChecked
+                        | HubError::ScopeDenied
+                        | HubError::StaleTarget
+                        | HubError::SessionNotFound
+                        | HubError::InstanceUnavailable
+                ) {
+                    self.delete_session_attachments(&session.session_id).await;
                 }
-            };
+                return Err(hub_error(error));
+            }
+        };
         let instance = instance.public_id;
         let scope =
             self.attachment_scope(device.as_str(), Some(&public_session), Some(&instance))?;
@@ -2884,14 +2888,13 @@ impl HostRouter {
             // expected count is verified against the spooled bytes below, so a
             // wrong declaration can never produce a cacheable object.
             let aad = attachment_aad(&nonce, expected.unwrap_or(0));
-            let mut spooler =
-                crate::transport::attachment_spool::Spooler::create_in(
-                    &self.spool_dir,
-                    &key,
-                    &nonce,
-                    &aad,
-                )
-                    .map_err(|_| (ErrorCode::Internal, "attachment spool failed".into()))?;
+            let mut spooler = crate::transport::attachment_spool::Spooler::create_in(
+                &self.spool_dir,
+                &key,
+                &nonce,
+                &aad,
+            )
+            .map_err(|_| (ErrorCode::Internal, "attachment spool failed".into()))?;
             #[cfg(test)]
             if self.spool_fail_next.swap(false, Ordering::SeqCst) {
                 spooler
@@ -3148,7 +3151,8 @@ impl HostRouter {
                             self.metrics.verify_missing()
                         }
                     }
-                    self.verify_cache.insert(object_id, outcome, crate::util::now_unix_ms());
+                    self.verify_cache
+                        .insert(object_id, outcome, crate::util::now_unix_ms());
                     return Ok(outcome);
                 }
                 Err(error) => {
@@ -3240,11 +3244,7 @@ impl HostRouter {
         );
     }
 
-    fn cached_attachment(
-        &self,
-        authority: &str,
-        cache_key: &str,
-    ) -> AttachmentCacheLookup {
+    fn cached_attachment(&self, authority: &str, cache_key: &str) -> AttachmentCacheLookup {
         let store = self.hub.store();
         let now = crate::util::now_unix_ms();
         let row = match store.attachment_object(authority, cache_key, now) {
@@ -3415,10 +3415,7 @@ impl HostRouter {
         removed
     }
 
-    async fn purge_attachment_rows(
-        &self,
-        rows: &[crate::store::AttachmentObjectRow],
-    ) -> usize {
+    async fn purge_attachment_rows(&self, rows: &[crate::store::AttachmentObjectRow]) -> usize {
         let Some(binding) = self.hub.authority() else {
             return 0;
         };
@@ -3470,11 +3467,11 @@ impl HostRouter {
             return false;
         };
         let authority = binding.authority.as_str();
-        if let Ok(Some(row)) = self.hub.store().attachment_object(
-            authority,
-            cache_key,
-            crate::util::now_unix_ms(),
-        ) {
+        if let Ok(Some(row)) =
+            self.hub
+                .store()
+                .attachment_object(authority, cache_key, crate::util::now_unix_ms())
+        {
             if !row.object_id.is_empty() {
                 self.verify_cache.invalidate(&row.object_id);
             }

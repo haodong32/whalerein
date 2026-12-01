@@ -408,7 +408,10 @@ mod retry_tests {
             async { 2 },
         ));
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!second.is_finished(), "the second task waits for the permit");
+        assert!(
+            !second.is_finished(),
+            "the second task waits for the permit"
+        );
         assert_eq!(first.await.unwrap(), 1);
         assert_eq!(second.await.unwrap(), 2);
     }

@@ -869,8 +869,7 @@ impl AccessClient {
         identity: &HostIdentity,
     ) -> Result<(), AccessError> {
         let signed_at = crate::util::now_unix_ms();
-        let message =
-            format!("whalerein/v1/relay|fence|{host_id}|{scope}|{signed_at}");
+        let message = format!("whalerein/v1/relay|fence|{host_id}|{scope}|{signed_at}");
         let signature = URL_SAFE_NO_PAD.encode(identity.sign_authorization(message.as_bytes()));
         let response = self
             .http
@@ -927,9 +926,7 @@ impl AccessClient {
             .send()
             .await
             .map_err(|error| AccessError::Transport(error.to_string()))?;
-        if response.status().is_success()
-            || response.status() == reqwest::StatusCode::NOT_FOUND
-        {
+        if response.status().is_success() || response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(());
         }
         Err(AccessError::Rejected {

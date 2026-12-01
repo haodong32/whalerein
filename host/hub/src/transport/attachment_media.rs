@@ -84,14 +84,20 @@ mod tests {
             "image/png"
         );
         assert_eq!(normalize_media_type("IMAGE/PNG"), "image/png");
-        assert_eq!(normalize_media_type("text/plain;charset=utf-8"), "text/plain");
+        assert_eq!(
+            normalize_media_type("text/plain;charset=utf-8"),
+            "text/plain"
+        );
     }
 
     #[test]
     fn rejects_non_ascii_control_overlong_and_malformed_values() {
         assert_eq!(normalize_media_type("image/照片"), FALLBACK_MEDIA_TYPE);
         assert_eq!(normalize_media_type("image/png\u{7}"), FALLBACK_MEDIA_TYPE);
-        assert_eq!(normalize_media_type("not-a-media-type"), FALLBACK_MEDIA_TYPE);
+        assert_eq!(
+            normalize_media_type("not-a-media-type"),
+            FALLBACK_MEDIA_TYPE
+        );
         assert_eq!(normalize_media_type("image/"), FALLBACK_MEDIA_TYPE);
         assert_eq!(normalize_media_type("/png"), FALLBACK_MEDIA_TYPE);
         assert_eq!(normalize_media_type("image/png/extra"), FALLBACK_MEDIA_TYPE);
@@ -99,6 +105,9 @@ mod tests {
         assert_eq!(normalize_media_type(&long), FALLBACK_MEDIA_TYPE);
         let parameter = format!("image/png; {}", "x".repeat(MAX_MEDIA_TYPE_BYTES));
         assert_eq!(normalize_media_type(&parameter), FALLBACK_MEDIA_TYPE);
-        assert_eq!(normalize_media_type("image/png; charset=照片"), FALLBACK_MEDIA_TYPE);
+        assert_eq!(
+            normalize_media_type("image/png; charset=照片"),
+            FALLBACK_MEDIA_TYPE
+        );
     }
 }

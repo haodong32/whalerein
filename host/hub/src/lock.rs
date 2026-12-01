@@ -124,11 +124,7 @@ mod tests {
             0o700
         );
         assert_eq!(
-            std::fs::metadata(lock.path())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
+            std::fs::metadata(lock.path()).unwrap().permissions().mode() & 0o777,
             0o600
         );
     }

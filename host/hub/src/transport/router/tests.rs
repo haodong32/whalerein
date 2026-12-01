@@ -4206,7 +4206,10 @@ fn attachment_aad_is_domain_separated() {
 #[test]
 fn attachment_ttl_defaults_to_twelve_hours_and_is_env_overridable() {
     assert_eq!(super::ATTACHMENT_OBJECT_TTL_MS, 12 * 60 * 60 * 1000);
-    assert_eq!(super::parse_attachment_ttl(None).unwrap(), 12 * 60 * 60 * 1000);
+    assert_eq!(
+        super::parse_attachment_ttl(None).unwrap(),
+        12 * 60 * 60 * 1000
+    );
     assert_eq!(
         super::parse_attachment_ttl(Some("60000")).unwrap(),
         60_000,
@@ -4326,14 +4329,7 @@ async fn attachment_fixture() -> AttachmentFixture {
 }
 
 async fn attachment_fixture_with_media(media_type: &str) -> AttachmentFixture {
-    attachment_fixture_with_store(
-        crate::StoreKind::Isolated,
-        true,
-        None,
-        false,
-        media_type,
-    )
-    .await
+    attachment_fixture_with_store(crate::StoreKind::Isolated, true, None, false, media_type).await
 }
 
 async fn attachment_fixture_with_store(
@@ -4532,8 +4528,7 @@ async fn serve_fixed_attachment_access(
                 let body = r#"{"objectId":"0123456789abcdef0123456789abcdef","state":"ready"}"#;
                 format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
             } else if method == "DELETE" {
-                "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-                    .to_string()
+                "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
             } else {
                 "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
                     .to_string()
@@ -4764,7 +4759,6 @@ fn recorded_request_path(request: &[u8]) -> &str {
         .unwrap_or_default()
 }
 
-
 /// One Host-origin request header from a raw HTTP/1.1 request.
 fn request_header(request: &[u8], name: &str) -> Option<String> {
     let headers_end = find_bytes(request, b"\r\n\r\n")?;
@@ -4785,7 +4779,8 @@ struct FakeObjectOwners {
 
 impl FakeObjectOwners {
     fn reserve(&mut self, object_id: &str, device_id: &str) {
-        self.owners.insert(object_id.to_string(), device_id.to_string());
+        self.owners
+            .insert(object_id.to_string(), device_id.to_string());
     }
 
     fn allows(&self, request: &[u8]) -> bool {
@@ -4903,8 +4898,7 @@ fn fence_requests(requests: &[Vec<u8>]) -> Vec<&Vec<u8>> {
     requests
         .iter()
         .filter(|request| {
-            recorded_request_line(request)
-                == "POST /v1/relay/attachments/fence HTTP/1.1"
+            recorded_request_line(request) == "POST /v1/relay/attachments/fence HTTP/1.1"
         })
         .collect()
 }
@@ -5299,7 +5293,8 @@ async fn a_second_device_never_reuses_the_first_devices_cached_object() {
         "device B must own a distinct Access object"
     );
     assert_ne!(
-        metadata.object.as_ref().unwrap().key, first_key,
+        metadata.object.as_ref().unwrap().key,
+        first_key,
         "device B re-encrypts its own object"
     );
     assert_eq!(
@@ -5439,18 +5434,17 @@ async fn a_cached_attachment_is_rejected_after_the_session_becomes_stale() {
 
 #[tokio::test]
 async fn a_cached_attachment_is_rejected_after_shared_store_consent_is_revoked() {
-    let fixture =
-        attachment_fixture_with_store(
-            crate::StoreKind::Shared {
-                store_id: "store-1".into(),
-                opt_in: false,
-            },
-            false,
-            Some("store-1"),
-            true,
-            "text/plain",
-        )
-        .await;
+    let fixture = attachment_fixture_with_store(
+        crate::StoreKind::Shared {
+            store_id: "store-1".into(),
+            opt_in: false,
+        },
+        false,
+        Some("store-1"),
+        true,
+        "text/plain",
+    )
+    .await;
     let (access, requests, server) = serve_owned_attachment_access(204).await;
     fixture.router.set_access(access);
     let first = fixture.open().await.unwrap();
@@ -5476,7 +5470,11 @@ async fn a_cached_attachment_is_rejected_after_shared_store_consent_is_revoked()
         "the cached object must not be served after consent is withdrawn"
     );
     let captured = requests.lock().unwrap();
-    assert_eq!(delete_requests(&captured), 1, "the cached object is released");
+    assert_eq!(
+        delete_requests(&captured),
+        1,
+        "the cached object is released"
+    );
     assert_eq!(
         fence_requests(&captured).len(),
         1,
@@ -5555,7 +5553,11 @@ async fn repeated_cache_hits_do_not_reverify_within_the_positive_ttl() {
         assert_eq!(metadata.object.as_ref().unwrap().key, first_key);
     }
     let captured = requests.lock().unwrap();
-    assert_eq!(reserve_requests(&captured), 1, "only the first open uploads");
+    assert_eq!(
+        reserve_requests(&captured),
+        1,
+        "only the first open uploads"
+    );
     assert_eq!(
         cache_hit_verify_requests(&captured),
         1,
@@ -5870,7 +5872,11 @@ async fn a_declared_size_mismatch_is_rejected_and_never_cached() {
         "a mismatch must not upload the object"
     );
     drop(captured);
-    assert_eq!(open_attachments_in(&fixture), 0, "the native handle is closed");
+    assert_eq!(
+        open_attachments_in(&fixture),
+        0,
+        "the native handle is closed"
+    );
     let connection = rusqlite::Connection::open(fixture.database()).unwrap();
     let rows: i64 = connection
         .query_row("SELECT COUNT(*) FROM attachment_objects", [], |row| {
@@ -5921,7 +5927,10 @@ async fn an_attachment_over_the_local_size_limit_is_rejected_before_spooling() {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(rows, 0, "an over-limit attachment never creates a cache row");
+    assert_eq!(
+        rows, 0,
+        "an over-limit attachment never creates a cache row"
+    );
     server.abort();
 }
 
@@ -6013,8 +6022,7 @@ async fn deleting_a_session_releases_objects_and_fences_the_scope() {
     assert_eq!(delete_requests(&captured), 1);
     let fences = fence_requests(&captured);
     assert_eq!(fences.len(), 1);
-    let body: serde_json::Value =
-        serde_json::from_slice(request_body_bytes(fences[0])).unwrap();
+    let body: serde_json::Value = serde_json::from_slice(request_body_bytes(fences[0])).unwrap();
     assert_eq!(body["host_id"], "host-1");
     assert_eq!(body["scope"], fixture.session_id);
     assert!(body["signed_at_unix_ms"].as_i64().is_some());
@@ -6085,7 +6093,8 @@ async fn invalidated_attachment_cache_is_reuploaded_on_the_next_open() {
 #[tokio::test]
 async fn a_verified_cache_hit_reuses_the_object_without_a_new_upload() {
     let fixture = attachment_fixture().await;
-    let (access, reserves, verifies, _deletes, server) = serve_verifying_attachment_access(204).await;
+    let (access, reserves, verifies, _deletes, server) =
+        serve_verifying_attachment_access(204).await;
     fixture.router.set_access(access);
     let first = fixture.open().await.unwrap();
     let first_key = first.object.as_ref().unwrap().key.clone();
@@ -6254,7 +6263,11 @@ async fn a_verify_server_error_fails_closed_without_serving_stale_metadata() {
         3,
         "a 5xx is retried a bounded number of times"
     );
-    assert_eq!(reserve_requests(&captured), 1, "no re-upload on verify errors");
+    assert_eq!(
+        reserve_requests(&captured),
+        1,
+        "no re-upload on verify errors"
+    );
     assert_eq!(delete_requests(&captured), 0);
     drop(captured);
     assert_eq!(fixture.adapter.attachment_open_count("reg-a"), 1);
@@ -6537,7 +6550,11 @@ async fn the_maintenance_reaper_closes_handles_that_outlive_the_ttl() {
     let fixture = attachment_fixture().await;
     let opened = fixture
         .hub
-        .attachment_open(&fixture.device_id, &fixture.session_id, &fixture_native(None))
+        .attachment_open(
+            &fixture.device_id,
+            &fixture.session_id,
+            &fixture_native(None),
+        )
         .await
         .unwrap();
     assert_eq!(open_attachments_in(&fixture), 1);
@@ -6547,7 +6564,11 @@ async fn the_maintenance_reaper_closes_handles_that_outlive_the_ttl() {
             crate::util::now_unix_ms() + super::ATTACHMENT_OBJECT_TTL_MS + 1,
         )
         .await;
-    assert_eq!(open_attachments_in(&fixture), 0, "the reaper closes the row");
+    assert_eq!(
+        open_attachments_in(&fixture),
+        0,
+        "the reaper closes the row"
+    );
     assert_eq!(
         fixture.adapter.attachment_close_count("reg-a"),
         1,
@@ -6898,15 +6919,39 @@ async fn concurrent_opens_with_fresh_references_share_one_upload() {
 #[test]
 fn attachment_cache_key_is_stable_bounded_and_scope_sensitive() {
     let native = fixture_native(Some(5));
-    let key = super::attachment_cache_key("host", "authority", "instance", "session", "device", &native, 99);
+    let key = super::attachment_cache_key(
+        "host",
+        "authority",
+        "instance",
+        "session",
+        "device",
+        &native,
+        99,
+    );
     assert_eq!(key.len(), 64, "the cache key stays one bounded digest");
     assert_eq!(
         key,
-        super::attachment_cache_key("host", "authority", "instance", "session", "device", &native, 99)
+        super::attachment_cache_key(
+            "host",
+            "authority",
+            "instance",
+            "session",
+            "device",
+            &native,
+            99
+        )
     );
     assert_eq!(
         key,
-        super::attachment_cache_key("host", "authority", "instance", "session", "device", &native, 1234),
+        super::attachment_cache_key(
+            "host",
+            "authority",
+            "instance",
+            "session",
+            "device",
+            &native,
+            1234
+        ),
         "native bytes win over the opened-size fallback"
     );
 
@@ -6914,19 +6959,43 @@ fn attachment_cache_key_is_stable_bounded_and_scope_sensitive() {
     other.attachment_id = "att-2".into();
     assert_ne!(
         key,
-        super::attachment_cache_key("host", "authority", "instance", "session", "device", &other, 99)
+        super::attachment_cache_key(
+            "host",
+            "authority",
+            "instance",
+            "session",
+            "device",
+            &other,
+            99
+        )
     );
     let mut other = native.clone();
     other.media_type = "image/png".into();
     assert_ne!(
         key,
-        super::attachment_cache_key("host", "authority", "instance", "session", "device", &other, 99)
+        super::attachment_cache_key(
+            "host",
+            "authority",
+            "instance",
+            "session",
+            "device",
+            &other,
+            99
+        )
     );
     let mut other = native.clone();
     other.bytes = Some(6);
     assert_ne!(
         key,
-        super::attachment_cache_key("host", "authority", "instance", "session", "device", &other, 5)
+        super::attachment_cache_key(
+            "host",
+            "authority",
+            "instance",
+            "session",
+            "device",
+            &other,
+            5
+        )
     );
     // Content-addressed Sources can reuse one native id and byte length while
     // presenting a different display name; the cache must not return the
@@ -6935,25 +7004,73 @@ fn attachment_cache_key_is_stable_bounded_and_scope_sensitive() {
     renamed.name = Some("report.txt".into());
     assert_ne!(
         key,
-        super::attachment_cache_key("host", "authority", "instance", "session", "device", &renamed, 99)
+        super::attachment_cache_key(
+            "host",
+            "authority",
+            "instance",
+            "session",
+            "device",
+            &renamed,
+            99
+        )
     );
     assert_ne!(
         key,
-        super::attachment_cache_key("host", "authority", "other", "session", "device", &native, 99)
+        super::attachment_cache_key(
+            "host",
+            "authority",
+            "other",
+            "session",
+            "device",
+            &native,
+            99
+        )
     );
     assert_ne!(
         key,
-        super::attachment_cache_key("host", "authority", "instance", "other", "device", &native, 99)
+        super::attachment_cache_key(
+            "host",
+            "authority",
+            "instance",
+            "other",
+            "device",
+            &native,
+            99
+        )
     );
     assert_ne!(
         key,
-        super::attachment_cache_key("other", "authority", "instance", "session", "device", &native, 99)
+        super::attachment_cache_key(
+            "other",
+            "authority",
+            "instance",
+            "session",
+            "device",
+            &native,
+            99
+        )
     );
 
     let no_bytes = fixture_native(None);
     assert_eq!(
-        super::attachment_cache_key("host", "authority", "instance", "session", "device", &no_bytes, 5),
-        super::attachment_cache_key("host", "authority", "instance", "session", "device", &native, 5),
+        super::attachment_cache_key(
+            "host",
+            "authority",
+            "instance",
+            "session",
+            "device",
+            &no_bytes,
+            5
+        ),
+        super::attachment_cache_key(
+            "host",
+            "authority",
+            "instance",
+            "session",
+            "device",
+            &native,
+            5
+        ),
         "an opened-size fallback matches the equivalent byte-bearing identity"
     );
 }

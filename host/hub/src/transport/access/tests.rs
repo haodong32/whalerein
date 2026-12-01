@@ -192,7 +192,13 @@ async fn verify_attachment_object_uses_the_host_object_signature() {
     let identity = HostIdentity::generate();
     let (url, captured) = serve_once(204, "").await;
     let outcome = AccessClient::new(url)
-        .verify_attachment_object("0123456789abcdef0123456789abcdef", "host-1", "device-1", "trace-1", &identity)
+        .verify_attachment_object(
+            "0123456789abcdef0123456789abcdef",
+            "host-1",
+            "device-1",
+            "trace-1",
+            &identity,
+        )
         .await
         .unwrap();
     assert_eq!(outcome, super::VerifyOutcome::Found);
@@ -287,9 +293,9 @@ async fn attachment_reserve_sends_the_conversation_scope_header_and_field() {
         .await;
     let request = captured.await.unwrap();
     assert!(
-        request.lines().any(|line| line.eq_ignore_ascii_case(
-            "WhaleRein-Attachment-Scope: session-1"
-        )),
+        request
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("WhaleRein-Attachment-Scope: session-1")),
         "reserve must carry the conversation scope header: {request}"
     );
     assert!(
@@ -298,7 +304,10 @@ async fn attachment_reserve_sends_the_conversation_scope_header_and_field() {
             .any(|line| line.eq_ignore_ascii_case("x-whalerein-trace-id: trace-1")),
         "reserve must propagate the Host trace id: {request}"
     );
-    let body = request.split_once("\r\n\r\n").map(|(_, body)| body).unwrap();
+    let body = request
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body)
+        .unwrap();
     let value: serde_json::Value = serde_json::from_str(body).unwrap();
     assert_eq!(value["attachmentScope"], "session-1");
 }
@@ -322,7 +331,10 @@ async fn fence_request_carries_epoch_scope_and_a_host_signature() {
     };
     assert_eq!(header("WhaleRein-Relay-Epoch").as_deref(), Some("6"));
     assert_eq!(header("WhaleRein-Host-Id").as_deref(), Some("host-1"));
-    let body = request.split_once("\r\n\r\n").map(|(_, body)| body).unwrap();
+    let body = request
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body)
+        .unwrap();
     let value: serde_json::Value = serde_json::from_str(body).unwrap();
     assert_eq!(value["host_id"], "host-1");
     assert_eq!(value["scope"], "session-1");

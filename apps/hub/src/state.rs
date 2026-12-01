@@ -488,10 +488,7 @@ mod tests {
     fn hub_state_is_private_to_the_current_user() {
         use std::os::unix::fs::PermissionsExt;
 
-        let root = std::env::temp_dir().join(format!(
-            "whalerein-hub-state-{}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("whalerein-hub-state-{}", std::process::id()));
         let dir = root.join("state");
         create_private_directory(&dir).unwrap();
         assert_eq!(
