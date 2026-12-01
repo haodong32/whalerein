@@ -2266,6 +2266,26 @@ impl Store {
         Ok(())
     }
 
+    /// Test-only: rewrite one cache row's expiry.
+    ///
+    /// Tests must be able to prove TTL cleanup without sleeping for the real
+    /// fifteen-minute lifetime. Production has no clock override; it only reads
+    /// the wall clock.
+    #[cfg(test)]
+    pub fn set_attachment_object_expiry(
+        &self,
+        authority: &str,
+        cache_key: &str,
+        expires_at_unix_ms: i64,
+    ) -> StoreResult<()> {
+        self.lock().execute(
+            "UPDATE attachment_objects SET expires_at = ?3
+             WHERE authority = ?1 AND cache_key = ?2",
+            params![authority, cache_key, expires_at_unix_ms],
+        )?;
+        Ok(())
+    }
+
     /// Delete every expired cached attachment object. Returns the row count.
     pub fn purge_expired_attachment_objects(&self, now: i64) -> StoreResult<usize> {
         Ok(self.lock().execute(

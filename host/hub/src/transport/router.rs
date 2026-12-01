@@ -2448,7 +2448,7 @@ impl HostRouter {
         ) {
             Ok(key) => key,
             Err(_) => {
-                let _ = store.delete_attachment_object(authority, cache_key);
+                self.invalidate_attachment_cache_at(authority, cache_key);
                 return None;
             }
         };
@@ -2456,7 +2456,7 @@ impl HostRouter {
             match crate::transport::attachment_object::decode_metadata(&row.metadata, key) {
                 Ok(metadata) => metadata,
                 Err(_) => {
-                    let _ = store.delete_attachment_object(authority, cache_key);
+                    self.invalidate_attachment_cache_at(authority, cache_key);
                     return None;
                 }
             };
@@ -2469,10 +2469,62 @@ impl HostRouter {
             .and_then(|object| object.object.as_ref())
             .is_none_or(|reference| reference.expires_at_unix_ms <= now);
         if metadata.expires_at_unix_ms <= now || payload_expired {
-            let _ = store.delete_attachment_object(authority, cache_key);
+            self.invalidate_attachment_cache_at(authority, cache_key);
             return None;
         }
         Some(metadata)
+    }
+
+    /// Drop one durable attachment object cache entry.
+    ///
+    /// This is the single invalidation path for a cache entry that may no
+    /// longer be trustworthy. It is deliberately narrow: it only removes the
+    /// Host's local row; it never deletes the Access/COS object, because a
+    /// second device may still be reading it or a retry may still be in
+    /// flight.
+    ///
+    /// The Host currently has no way to observe that an Access object has
+    /// disappeared. It only uploads attachment objects; the Device/Core fetches
+    /// them. The one host-side fetch, [`super::access::AccessClient::fetch_relay_object`],
+    /// downloads referenced request bodies and never attachment objects, so it
+    /// has no cache key and no attachment failure to report. Access does serve
+    /// host-signed `GET /v1/relay/objects/{id}` (and its router maps `HEAD` onto
+    /// that GET), but with the `s3` backend the Fetch response is a presigned
+    /// download plan and the provider object is never touched, so a `HEAD`
+    /// there cannot prove existence. A host-side probe would therefore need
+    /// either a new Access verify route that checks the provider, or a
+    /// Device-to-Host "attachment fetch failed" signal; neither exists today.
+    /// When one does, call this with the cache key of the failed object and the
+    /// next open re-materializes it.
+    ///
+    /// Returns `false` only when the Host has no active authority or the store
+    /// rejected the delete.
+    pub fn invalidate_attachment_cache(&self, cache_key: &str) -> bool {
+        let Some(binding) = self.hub.authority() else {
+            return false;
+        };
+        self.invalidate_attachment_cache_at(binding.authority.as_str(), cache_key)
+    }
+
+    fn invalidate_attachment_cache_at(&self, authority: &str, cache_key: &str) -> bool {
+        self.hub
+            .store()
+            .delete_attachment_object(authority, cache_key)
+            .is_ok()
+    }
+
+    /// Test-only: expire one cache row without waiting for its real TTL.
+    #[cfg(test)]
+    pub(crate) fn set_attachment_cache_expiry(
+        &self,
+        authority: &str,
+        cache_key: &str,
+        expires_at_unix_ms: i64,
+    ) {
+        let _ =
+            self.hub
+                .store()
+                .set_attachment_object_expiry(authority, cache_key, expires_at_unix_ms);
     }
 
     fn persist_attachment_object(

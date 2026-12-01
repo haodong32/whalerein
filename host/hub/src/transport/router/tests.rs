@@ -4544,6 +4544,138 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
             .any(|window| window == needle)
 }
 
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Read one complete HTTP/1.1 request, including its declared body bytes.
+///
+/// The attachment PUT carries binary ciphertext, so the fake Access server below
+/// must not round-trip the request through UTF-8.
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+    let mut request = Vec::new();
+    let mut chunk = vec![0u8; 16 * 1024];
+    loop {
+        let read = stream.read(&mut chunk).await.ok()?;
+        if read == 0 {
+            return None;
+        }
+        request.extend_from_slice(&chunk[..read]);
+        let Some(headers_end) = find_bytes(&request, b"\r\n\r\n") else {
+            continue;
+        };
+        let headers = String::from_utf8_lossy(&request[..headers_end]);
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if !name.eq_ignore_ascii_case("content-length") {
+                    return None;
+                }
+                value.trim().parse::<usize>().ok()
+            })
+            .unwrap_or(0);
+        if request.len() >= headers_end + 4 + content_length {
+            return Some(request);
+        }
+    }
+}
+
+fn request_body_bytes(request: &[u8]) -> &[u8] {
+    let body_start = find_bytes(request, b"\r\n\r\n").expect("request headers") + 4;
+    &request[body_start..]
+}
+
+/// Serve Access requests until aborted, recording every raw request. The
+/// recorded PUT body is the exact ciphertext a Device/Core would fetch.
+async fn serve_recording_attachment_access() -> (
+    crate::transport::access::AccessClient,
+    Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = requests.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Some(request) = read_http_request(&mut stream).await else {
+                return;
+            };
+            let index = {
+                let mut requests = recorded.lock().unwrap();
+                requests.push(request);
+                requests.len() - 1
+            };
+            if stream
+                .write_all(attachment_access_response(index).as_bytes())
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let _ = stream.shutdown().await;
+        }
+    });
+    (
+        crate::transport::access::AccessClient::new(format!("http://{address}")),
+        requests,
+        server,
+    )
+}
+
+/// Decrypt one captured attachment object exactly as Core's `FrameReader` does:
+/// STREAM frames keyed by the cached key and nonce, bound to the v4 AAD.
+fn decrypt_like_core(metadata: &whalerein_proto::AttachmentMetadata, ciphertext: &[u8]) -> Vec<u8> {
+    let object = metadata.object.as_ref().expect("attachment object");
+    assert_eq!(object.key.len(), 32, "Core requires a 32-byte key");
+    assert_eq!(
+        object.nonce.len(),
+        7,
+        "Core routes 7-byte nonces to FrameReader"
+    );
+    assert_eq!(object.plaintext_bytes, metadata.size);
+    assert_eq!(
+        object
+            .object
+            .as_ref()
+            .expect("payload reference")
+            .ciphertext_bytes,
+        ciphertext.len() as u64
+    );
+    let key: [u8; 32] = object.key.as_slice().try_into().unwrap();
+    let nonce: [u8; 7] = object.nonce.as_slice().try_into().unwrap();
+    let aad = super::attachment_aad(&nonce, metadata.size);
+    let plaintext =
+        crate::transport::attachment_stream::decrypt_frames(&key, &nonce, &aad, ciphertext)
+            .expect("cached metadata opens the captured object");
+    assert_eq!(plaintext.len() as u64, metadata.size);
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(&plaintext);
+    assert_eq!(
+        hasher.finalize().as_slice(),
+        object.plaintext_sha256.as_slice()
+    );
+    // A different nonce in the AAD is exactly the failure Core reports when the
+    // metadata does not belong to the object.
+    let mut wrong_nonce = nonce;
+    wrong_nonce[0] ^= 1;
+    assert!(crate::transport::attachment_stream::decrypt_frames(
+        &key,
+        &wrong_nonce,
+        &super::attachment_aad(&wrong_nonce, metadata.size),
+        ciphertext,
+    )
+    .is_err());
+    plaintext
+}
+
 #[tokio::test]
 async fn attachment_cache_hit_survives_a_new_router() {
     let fixture = attachment_fixture().await;
@@ -4573,6 +4705,73 @@ async fn attachment_cache_hit_survives_a_new_router() {
             .unwrap(),
         3
     );
+}
+
+#[tokio::test]
+async fn cached_attachment_object_survives_a_full_restart_and_still_decrypts() {
+    let fixture = attachment_fixture().await;
+    let (access, requests, server) = serve_recording_attachment_access().await;
+    fixture.router.set_access(access.clone());
+
+    let first = fixture.open().await.unwrap();
+    let first_key = first.object.as_ref().unwrap().key.clone();
+    // A fresh history read after the restart names the same native occurrence
+    // without needing a native open.
+    let fresh = fixture.reseal(Some(5));
+    assert_ne!(
+        fresh, fixture.handle,
+        "the restarted open uses a fresh handle"
+    );
+    let state_dir = fixture.dir.path().join("hub");
+    let identity = fixture.identity.clone();
+    let device_id = fixture.device_id.clone();
+    let session_id = fixture.session_id.clone();
+
+    // A real restart: release the single-writer state lock and open a brand-new
+    // Hub on the same SQLite store. Only the durable cache row and the Host
+    // identity carry over.
+    drop(fixture.router);
+    drop(fixture.hub);
+    drop(fixture.adapter);
+    let hub = Hub::open(HubConfig::new(&state_dir)).unwrap();
+    let router = HostRouter::new(hub.clone(), "host-1", identity);
+    router.set_access(access);
+
+    let second = open_attachment_metadata(&router, &device_id, &session_id, &fresh)
+        .await
+        .unwrap();
+    assert_eq!(
+        second.attachment_ref, fresh,
+        "the fresh reference is restamped"
+    );
+    assert_eq!(second.object.as_ref().unwrap().key, first_key);
+
+    // Exactly the first materialization reached Access: reserve, PUT and finish.
+    let captured = requests.lock().unwrap();
+    assert_eq!(
+        captured.len(),
+        3,
+        "a restart must not reserve or upload the object again"
+    );
+    assert!(
+        captured[1].starts_with(b"PUT "),
+        "the second recorded request is the ciphertext PUT"
+    );
+    assert_eq!(
+        decrypt_like_core(&second, request_body_bytes(&captured[1])),
+        b"hello"
+    );
+    drop(captured);
+
+    let connection =
+        rusqlite::Connection::open(fixture.dir.path().join("hub/hub-state.sqlite")).unwrap();
+    let rows: i64 = connection
+        .query_row("SELECT COUNT(*) FROM attachment_objects", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 1);
+    server.abort();
 }
 
 #[tokio::test]
@@ -4617,12 +4816,11 @@ async fn expired_attachment_object_is_ignored_and_replaced() {
     let first = fixture.open().await.unwrap();
     let first_key = first.object.unwrap().key;
 
-    {
-        let connection = rusqlite::Connection::open(fixture.database()).unwrap();
-        connection
-            .execute("UPDATE attachment_objects SET expires_at = 0", [])
-            .unwrap();
-    }
+    // Expire the row deterministically instead of sleeping for the real TTL.
+    let (authority, cache_key) = cached_key(&fixture, &fixture_native(None), 5);
+    fixture
+        .router
+        .set_attachment_cache_expiry(&authority, &cache_key, 0);
 
     let second = fixture.open().await.unwrap();
     let second_key = second.object.unwrap().key;
@@ -4642,6 +4840,100 @@ async fn expired_attachment_object_is_ignored_and_replaced() {
         })
         .unwrap();
     assert_eq!(rows, 1, "the expired row is deleted before replacement");
+}
+
+#[tokio::test]
+async fn a_second_device_reuses_the_first_devices_cached_object() {
+    let fixture = attachment_fixture().await;
+    let (access, requests, server) = serve_recording_attachment_access().await;
+    fixture.router.set_access(access);
+
+    // Device A materializes the object once.
+    let first = fixture.open().await.unwrap();
+    let first_key = first.object.as_ref().unwrap().key.clone();
+
+    // Device B is a different grant scope with its own fresh sealed handle for
+    // the same native occurrence.
+    let tablet = DeviceId::parse("tablet").unwrap();
+    fixture
+        .hub
+        .admit_cloud_device(
+            &tablet,
+            crate::PublicKeyRef::from_public_key(b"tablet"),
+            Rights::FULL,
+        )
+        .unwrap();
+    let session = crate::PublicSessionId::from_hex(&fixture.session_id).unwrap();
+    let scope = fixture
+        .router
+        .attachment_scope(tablet.as_str(), Some(&session), None)
+        .unwrap();
+    let handle = fixture
+        .router
+        .seal_attachment(&scope, &fixture_native(Some(5)));
+    assert_ne!(handle, fixture.handle, "device B mints its own handle");
+
+    let metadata = open_attachment_metadata(&fixture.router, &tablet, &fixture.session_id, &handle)
+        .await
+        .unwrap();
+    assert_eq!(
+        metadata.attachment_ref, handle,
+        "B's reference is restamped"
+    );
+    assert_eq!(
+        metadata.session.as_ref().unwrap().session_id,
+        fixture.session_id
+    );
+    assert_eq!(metadata.object.as_ref().unwrap().key, first_key);
+    // A opened and closed one native handle; B names the object from cached
+    // byte metadata and never touches the adapter.
+    assert_eq!(fixture.adapter.attachment_open_count("reg-a"), 1);
+    assert_eq!(fixture.adapter.attachment_close_count("reg-a"), 1);
+
+    let captured = requests.lock().unwrap();
+    assert_eq!(captured.len(), 3, "B reuses the object without an upload");
+    assert_eq!(
+        decrypt_like_core(&metadata, request_body_bytes(&captured[1])),
+        b"hello"
+    );
+    drop(captured);
+    server.abort();
+}
+
+#[tokio::test]
+async fn invalidated_attachment_cache_is_reuploaded_on_the_next_open() {
+    let fixture = attachment_fixture().await;
+    let (access, server) = serve_fixed_attachment_access(6).await;
+    fixture.router.set_access(access);
+    let first = fixture.open().await.unwrap();
+    let first_key = first.object.unwrap().key;
+
+    // The conservative self-heal seam: a caller that learned the object is gone
+    // drops the row by cache key. The next open must materialize a new object.
+    let (_authority, cache_key) = cached_key(&fixture, &fixture_native(None), 5);
+    assert!(fixture.router.invalidate_attachment_cache(&cache_key));
+
+    let second = fixture.open().await.unwrap();
+    assert_ne!(
+        second.object.unwrap().key,
+        first_key,
+        "an invalidated object is uploaded again"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("access server finished")
+            .unwrap(),
+        6
+    );
+}
+
+#[tokio::test]
+async fn invalidation_without_an_authority_is_a_noop() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(HubConfig::new(dir.path().join("hub"))).unwrap();
+    let router = HostRouter::new(hub, "host-1", HostIdentity::generate());
+    assert!(!router.invalidate_attachment_cache("attachment-cache-key"));
 }
 
 #[tokio::test]
