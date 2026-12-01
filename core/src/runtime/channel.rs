@@ -445,9 +445,7 @@ pub fn required_capability(payload: &RequestPayload) -> Option<Capability> {
         // mutation or approval right by itself.
         Payload::ListSources(_) => Some(Capability::Sessions),
         Payload::ReadMessageReply(_) => None,
-        Payload::OpenAttachment(_) | Payload::PullAttachment(_) | Payload::CloseAttachment(_) => {
-            Some(Capability::Messages)
-        }
+        Payload::OpenAttachment(_) => Some(Capability::Messages),
         Payload::Ping(_) | Payload::GetHostCapabilities(_) => None,
     }
 }

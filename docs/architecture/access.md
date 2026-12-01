@@ -289,7 +289,7 @@ independent and stronger than transport or lease liveness.
 ## Object transport
 
 Relay epoch 6 has exactly one deployment-fixed object backend for every relayed
-payload and attachment part: `access-http` or `s3`. `storage.backend` is
+payload and attachment object: `access-http` or `s3`. `storage.backend` is
 required and persisted in SQLite at startup. There is no client selector, no
 runtime fallback and no mixed-mode object. When any object row is live or
 pending cleanup, a different configured backend is rejected; with no rows, the

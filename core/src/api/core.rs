@@ -1764,10 +1764,6 @@ impl Core {
             }
             Some(whalerein_proto::request_payload::Payload::ForkSession(_)) => "fork_session",
             Some(whalerein_proto::request_payload::Payload::OpenAttachment(_)) => "open_attachment",
-            Some(whalerein_proto::request_payload::Payload::PullAttachment(_)) => "pull_attachment",
-            Some(whalerein_proto::request_payload::Payload::CloseAttachment(_)) => {
-                "close_attachment"
-            }
             None => "unspecified",
         }
     }

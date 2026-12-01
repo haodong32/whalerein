@@ -1,10 +1,10 @@
 //! Authorized, verified attachment downloads.
 //!
-//! One transfer opens a Host-owned attachment occurrence, pulls contiguous
-//! bounded parts through the existing encrypted query path, verifies the
-//! declared length and SHA-256 outside the transcript cache, then publishes a
-//! local file only after a successful atomic commit. A fresh transfer always
-//! starts at offset zero; a deliberate retry is a new transfer.
+//! One transfer opens a Host-owned attachment occurrence, fetches the single
+//! encrypted relay object through Access, verifies the declared length and
+//! SHA-256 outside the transcript cache, then publishes a local file only after
+//! a successful atomic commit. A fresh transfer always starts at offset zero; a
+//! deliberate retry is a new transfer.
 //!
 //! Nothing here reads or writes conversation history or the transcript cache.
 //! Byte reservations, concurrency slots and timeouts are process-local and are
@@ -1755,7 +1755,7 @@ mod download_tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), "forbidden");
-        assert_eq!(access.host.lock().unwrap().attachment_pull_calls, 0);
+        assert_eq!(access.host.lock().unwrap().relay_object_reads, 0);
 
         let missing = AttachmentReference::new(
             SessionKey::new("host-1", "session-1").unwrap(),
@@ -1791,7 +1791,7 @@ mod download_tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), "invalid_argument");
-        assert!(access.host.lock().unwrap().attachment_pull_calls == 0);
+        assert_eq!(access.host.lock().unwrap().relay_object_reads, 0);
         assert!(files(&destination).is_empty());
         no_staging(&destination);
 
@@ -1815,9 +1815,9 @@ mod download_tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), "payload_too_large");
-        assert_eq!(access.host.lock().unwrap().attachment_pull_calls, 0);
+        assert_eq!(access.host.lock().unwrap().relay_object_reads, 0);
 
-        // A local total policy rejects the declared size before any part read.
+        // A local total policy rejects the declared size before any object read.
         let mut object = attachment("session-1", "attachment-1", "local.bin", vec![7; 16]);
         object.policy.max_total_bytes = 1024;
         object.policy.max_chunk_bytes = 1024;
@@ -1836,7 +1836,7 @@ mod download_tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), "payload_too_large");
-        assert_eq!(access.host.lock().unwrap().attachment_pull_calls, 0);
+        assert_eq!(access.host.lock().unwrap().relay_object_reads, 0);
 
         // Unsupported storage is an explicit capability result.
         access.host.lock().unwrap().attachment_unsupported = true;
@@ -1847,27 +1847,6 @@ mod download_tests {
         assert_eq!(error.code(), "unsupported_capability");
         assert!(files(&destination).is_empty());
         no_staging(&destination);
-    }
-
-    #[tokio::test]
-    async fn a_single_duplicate_part_is_idempotent_without_duplicating_bytes() {
-        let (directory, core, access) = paired().await;
-        let bytes = vec![9u8; 48 * 1024];
-        let mut object = attachment("session-1", "attachment-1", "retry.bin", bytes.clone());
-        object.policy.max_chunk_bytes = 16 * 1024;
-        {
-            let mut host = access.host.lock().unwrap();
-            host.put_attachment(object);
-            host.attachment_duplicate_part_at = Some(1);
-        }
-        let destination = directory.path().join("downloads");
-        std::fs::create_dir(&destination).unwrap();
-        let outcome = core
-            .download_attachment(request(&destination), &Cancellation::new(), |_| {})
-            .await
-            .unwrap();
-        assert_eq!(outcome.sha256, crate::util::sha256_hex(&bytes));
-        assert_eq!(std::fs::read(outcome.path).unwrap(), bytes);
     }
 
     #[tokio::test]
@@ -2092,7 +2071,7 @@ mod download_tests {
             .iter()
             .any(|received| *received > 0 && *received < outcome.bytes));
         no_staging(&destination);
-        assert_eq!(access.host.lock().unwrap().attachment_pull_calls, 0);
+        assert!(access.host.lock().unwrap().relay_object_reads > 0);
     }
 
     #[tokio::test]
@@ -2119,7 +2098,7 @@ mod download_tests {
         assert_eq!(error.code(), "payload_digest_mismatch");
         assert!(files(&destination).is_empty());
         no_staging(&destination);
-        assert_eq!(access.host.lock().unwrap().attachment_pull_calls, 0);
+        assert!(access.host.lock().unwrap().relay_object_reads > 0);
     }
 
     #[tokio::test]

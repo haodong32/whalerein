@@ -84,3 +84,16 @@ Rationale: Coordinated relay epoch 5 hard cut: MQTT 5 query request/reply replac
 - removed message WatchStates
 - removed enum value RelayEpoch.RELAY_EPOCH_V4 (4)
 
+## Breaking change accepted
+
+Rationale: protocol v1 removes obsolete attachment Pull/Close messages; AttachmentOpen now returns one encrypted relay object
+
+- removed message AttachmentPart
+- removed message CloseAttachment
+- removed message CloseAttachmentResult
+- removed message PullAttachment
+- removed field RequestPayload.pull_attachment (tag 321)
+- removed field RequestPayload.close_attachment (tag 322)
+- removed field ResponsePayload.attachment_part (tag 321)
+- removed field ResponsePayload.close_attachment_result (tag 322)
+

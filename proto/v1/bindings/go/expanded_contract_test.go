@@ -43,8 +43,6 @@ func TestExpandedContractVectorsRoundTrip(t *testing.T) {
 		"typed-history-exact-read":           func() proto.Message { return &RequestPayload{} },
 		"typed-attachment-open":              func() proto.Message { return &RequestPayload{} },
 		"typed-attachment-metadata":          func() proto.Message { return &ResponsePayload{} },
-		"typed-attachment-part":              func() proto.Message { return &ResponsePayload{} },
-		"typed-attachment-close":             func() proto.Message { return &RequestPayload{} },
 		"typed-request-transport":            func() proto.Message { return &HostRequest{} },
 		"typed-receive-advertisement":        func() proto.Message { return &HostReady{} },
 		"typed-payload-reference":            func() proto.Message { return &PayloadReference{} },

@@ -1442,8 +1442,6 @@ fn safe_query_to_retry(payload: &RequestPayload) -> bool {
                 | Payload::ReadPendingQueue(_)
                 | Payload::ListQuestions(_)
                 | Payload::GetQuestion(_)
-                | Payload::PullAttachment(_)
-                | Payload::CloseAttachment(_)
         )
     )
 }

@@ -1451,8 +1451,6 @@
                     "cancel_question_answer",
                     "fork_session",
                     "open_attachment",
-                    "pull_attachment",
-                    "close_attachment",
                     "list_sources"
                   ]
                 }
@@ -1578,14 +1576,6 @@
                   "type": "OpenAttachment",
                   "id": 320
                 },
-                "pull_attachment": {
-                  "type": "PullAttachment",
-                  "id": 321
-                },
-                "close_attachment": {
-                  "type": "CloseAttachment",
-                  "id": 322
-                },
                 "list_sources": {
                   "type": "ListSources",
                   "id": 340
@@ -1620,8 +1610,6 @@
                     "question_receipt",
                     "question_cancel_receipt",
                     "open_attachment_result",
-                    "attachment_part",
-                    "close_attachment_result",
                     "source_catalog"
                   ]
                 }
@@ -1722,14 +1710,6 @@
                 "open_attachment_result": {
                   "type": "OpenAttachmentResult",
                   "id": 320
-                },
-                "attachment_part": {
-                  "type": "AttachmentPart",
-                  "id": 321
-                },
-                "close_attachment_result": {
-                  "type": "CloseAttachmentResult",
-                  "id": 322
                 },
                 "source_catalog": {
                   "type": "SourceCatalog",
@@ -3682,102 +3662,6 @@
                 "attachment": {
                   "type": "AttachmentMetadata",
                   "id": 1
-                }
-              }
-            },
-            "PullAttachment": {
-              "fields": {
-                "session": {
-                  "type": "SessionKey",
-                  "id": 1
-                },
-                "attachment_ref": {
-                  "type": "string",
-                  "id": 2
-                },
-                "transfer_id": {
-                  "type": "string",
-                  "id": 3
-                },
-                "offset": {
-                  "type": "uint64",
-                  "id": 4
-                },
-                "max_bytes": {
-                  "type": "uint32",
-                  "id": 5
-                }
-              }
-            },
-            "AttachmentPart": {
-              "fields": {
-                "session": {
-                  "type": "SessionKey",
-                  "id": 1
-                },
-                "attachment_ref": {
-                  "type": "string",
-                  "id": 2
-                },
-                "transfer_id": {
-                  "type": "string",
-                  "id": 3
-                },
-                "offset": {
-                  "type": "uint64",
-                  "id": 4
-                },
-                "length": {
-                  "type": "uint32",
-                  "id": 5
-                },
-                "data": {
-                  "type": "bytes",
-                  "id": 6
-                },
-                "final": {
-                  "type": "bool",
-                  "id": 7
-                },
-                "total_size": {
-                  "type": "uint64",
-                  "id": 8
-                },
-                "sha256": {
-                  "type": "bytes",
-                  "id": 9
-                }
-              }
-            },
-            "CloseAttachment": {
-              "fields": {
-                "session": {
-                  "type": "SessionKey",
-                  "id": 1
-                },
-                "attachment_ref": {
-                  "type": "string",
-                  "id": 2
-                },
-                "transfer_id": {
-                  "type": "string",
-                  "id": 3
-                },
-                "cancel": {
-                  "type": "bool",
-                  "id": 4
-                }
-              }
-            },
-            "CloseAttachmentResult": {
-              "fields": {
-                "closed": {
-                  "type": "bool",
-                  "id": 1
-                },
-                "cancelled": {
-                  "type": "bool",
-                  "id": 2
                 }
               }
             },

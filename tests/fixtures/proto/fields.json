@@ -416,6 +416,10 @@
       {
         "name": "NOTICE_CATEGORY_OMISSION",
         "number": 6
+      },
+      {
+        "name": "NOTICE_CATEGORY_UNSUPPORTED_CONTENT",
+        "number": 7
       }
     ],
     "NoticeState": [
@@ -1146,74 +1150,54 @@
           "number": 8,
           "repeated": false,
           "type": "TYPE_INT64"
+        },
+        {
+          "json_name": "object",
+          "name": "object",
+          "number": 9,
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.AttachmentObject"
         }
       ]
     },
-    "AttachmentPart": {
+    "AttachmentObject": {
       "fields": [
         {
-          "json_name": "session",
-          "name": "session",
+          "json_name": "object",
+          "name": "object",
           "number": 1,
           "repeated": false,
           "type": "TYPE_MESSAGE",
-          "type_name": "whalerein.v1.SessionKey"
+          "type_name": "whalerein.v1.PayloadReference"
         },
         {
-          "json_name": "attachmentRef",
-          "name": "attachment_ref",
+          "json_name": "key",
+          "name": "key",
           "number": 2,
           "repeated": false,
-          "type": "TYPE_STRING"
+          "type": "TYPE_BYTES"
         },
         {
-          "json_name": "transferId",
-          "name": "transfer_id",
+          "json_name": "nonce",
+          "name": "nonce",
           "number": 3,
           "repeated": false,
-          "type": "TYPE_STRING"
+          "type": "TYPE_BYTES"
         },
         {
-          "json_name": "offset",
-          "name": "offset",
+          "json_name": "plaintextSha256",
+          "name": "plaintext_sha256",
           "number": 4,
           "repeated": false,
-          "type": "TYPE_UINT64"
+          "type": "TYPE_BYTES"
         },
         {
-          "json_name": "length",
-          "name": "length",
+          "json_name": "plaintextBytes",
+          "name": "plaintext_bytes",
           "number": 5,
           "repeated": false,
-          "type": "TYPE_UINT32"
-        },
-        {
-          "json_name": "data",
-          "name": "data",
-          "number": 6,
-          "repeated": false,
-          "type": "TYPE_BYTES"
-        },
-        {
-          "json_name": "final",
-          "name": "final",
-          "number": 7,
-          "repeated": false,
-          "type": "TYPE_BOOL"
-        },
-        {
-          "json_name": "totalSize",
-          "name": "total_size",
-          "number": 8,
-          "repeated": false,
           "type": "TYPE_UINT64"
-        },
-        {
-          "json_name": "sha256",
-          "name": "sha256",
-          "number": 9,
-          "repeated": false,
-          "type": "TYPE_BYTES"
         }
       ]
     },
@@ -1630,57 +1614,6 @@
           "number": 1,
           "repeated": false,
           "type": "TYPE_STRING"
-        }
-      ]
-    },
-    "CloseAttachment": {
-      "fields": [
-        {
-          "json_name": "session",
-          "name": "session",
-          "number": 1,
-          "repeated": false,
-          "type": "TYPE_MESSAGE",
-          "type_name": "whalerein.v1.SessionKey"
-        },
-        {
-          "json_name": "attachmentRef",
-          "name": "attachment_ref",
-          "number": 2,
-          "repeated": false,
-          "type": "TYPE_STRING"
-        },
-        {
-          "json_name": "transferId",
-          "name": "transfer_id",
-          "number": 3,
-          "repeated": false,
-          "type": "TYPE_STRING"
-        },
-        {
-          "json_name": "cancel",
-          "name": "cancel",
-          "number": 4,
-          "repeated": false,
-          "type": "TYPE_BOOL"
-        }
-      ]
-    },
-    "CloseAttachmentResult": {
-      "fields": [
-        {
-          "json_name": "closed",
-          "name": "closed",
-          "number": 1,
-          "repeated": false,
-          "type": "TYPE_BOOL"
-        },
-        {
-          "json_name": "cancelled",
-          "name": "cancelled",
-          "number": 2,
-          "repeated": false,
-          "type": "TYPE_BOOL"
         }
       ]
     },
@@ -3496,6 +3429,31 @@
         }
       ]
     },
+    "ImageInput": {
+      "fields": [
+        {
+          "json_name": "mediaType",
+          "name": "media_type",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "name",
+          "name": "name",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "data",
+          "name": "data",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_BYTES"
+        }
+      ]
+    },
     "Interrupt": {
       "fields": [
         {
@@ -5026,46 +4984,6 @@
         }
       ]
     },
-    "PullAttachment": {
-      "fields": [
-        {
-          "json_name": "session",
-          "name": "session",
-          "number": 1,
-          "repeated": false,
-          "type": "TYPE_MESSAGE",
-          "type_name": "whalerein.v1.SessionKey"
-        },
-        {
-          "json_name": "attachmentRef",
-          "name": "attachment_ref",
-          "number": 2,
-          "repeated": false,
-          "type": "TYPE_STRING"
-        },
-        {
-          "json_name": "transferId",
-          "name": "transfer_id",
-          "number": 3,
-          "repeated": false,
-          "type": "TYPE_STRING"
-        },
-        {
-          "json_name": "offset",
-          "name": "offset",
-          "number": 4,
-          "repeated": false,
-          "type": "TYPE_UINT64"
-        },
-        {
-          "json_name": "maxBytes",
-          "name": "max_bytes",
-          "number": 5,
-          "repeated": false,
-          "type": "TYPE_UINT32"
-        }
-      ]
-    },
     "QuestionAnswerItem": {
       "fields": [
         {
@@ -6285,24 +6203,6 @@
           "type_name": "whalerein.v1.OpenAttachment"
         },
         {
-          "json_name": "pullAttachment",
-          "name": "pull_attachment",
-          "number": 321,
-          "oneof": "payload",
-          "repeated": false,
-          "type": "TYPE_MESSAGE",
-          "type_name": "whalerein.v1.PullAttachment"
-        },
-        {
-          "json_name": "closeAttachment",
-          "name": "close_attachment",
-          "number": 322,
-          "oneof": "payload",
-          "repeated": false,
-          "type": "TYPE_MESSAGE",
-          "type_name": "whalerein.v1.CloseAttachment"
-        },
-        {
           "json_name": "listSources",
           "name": "list_sources",
           "number": 340,
@@ -6805,24 +6705,6 @@
           "type_name": "whalerein.v1.OpenAttachmentResult"
         },
         {
-          "json_name": "attachmentPart",
-          "name": "attachment_part",
-          "number": 321,
-          "oneof": "payload",
-          "repeated": false,
-          "type": "TYPE_MESSAGE",
-          "type_name": "whalerein.v1.AttachmentPart"
-        },
-        {
-          "json_name": "closeAttachmentResult",
-          "name": "close_attachment_result",
-          "number": 322,
-          "oneof": "payload",
-          "repeated": false,
-          "type": "TYPE_MESSAGE",
-          "type_name": "whalerein.v1.CloseAttachmentResult"
-        },
-        {
           "json_name": "sourceCatalog",
           "name": "source_catalog",
           "number": 340,
@@ -7243,6 +7125,14 @@
           "repeated": false,
           "type": "TYPE_ENUM",
           "type_name": "whalerein.v1.DeliveryMode"
+        },
+        {
+          "json_name": "images",
+          "name": "images",
+          "number": 4,
+          "repeated": true,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.ImageInput"
         }
       ]
     },

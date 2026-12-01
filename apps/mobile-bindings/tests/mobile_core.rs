@@ -2224,7 +2224,7 @@ fn integrity_failure_unavailable_and_cancellation_leave_no_partial_file() {
     {
         let mut host = access.host.lock().unwrap();
         host.put_attachment(object);
-        host.attachment_wrong_digest = true;
+        host.attachment_plaintext_sha256 = Some(vec![0u8; 32]);
     }
     let id = core
         .begin_attachment_download(attachment_request(
@@ -2243,7 +2243,7 @@ fn integrity_failure_unavailable_and_cancellation_leave_no_partial_file() {
     assert!(no_staging_files(&destination));
 
     // Unavailable occurrence.
-    access.host.lock().unwrap().attachment_wrong_digest = false;
+    access.host.lock().unwrap().attachment_plaintext_sha256 = None;
     access.host.lock().unwrap().attachment_open_error = Some(whalerein_proto::ErrorCode::NotFound);
     let id = core
         .begin_attachment_download(attachment_request(
@@ -2261,7 +2261,7 @@ fn integrity_failure_unavailable_and_cancellation_leave_no_partial_file() {
 
     // Cancellation stops an in-flight transfer and cleans staging.
     access.host.lock().unwrap().attachment_open_error = None;
-    access.host.lock().unwrap().attachment_pull_delay_ms = 120;
+    access.host.lock().unwrap().attachment_open_delay_ms = 120;
     let mut object = FakeAttachmentObject::new(
         "session-1",
         "attachment-1",
@@ -2280,16 +2280,7 @@ fn integrity_failure_unavailable_and_cancellation_leave_no_partial_file() {
             false,
         ))
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while core
-        .attachment_download_progress(id.clone())
-        .map(|progress| progress.received)
-        .unwrap_or(0)
-        == 0
-    {
-        assert!(Instant::now() < deadline, "transfer never started");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    std::thread::sleep(Duration::from_millis(50));
     assert!(core.cancel_attachment_download(id.clone()));
     assert!(!core.cancel_attachment_download("attachment-ffffffff".into()));
     let cancelled = terminal_transfer(&core, &id);

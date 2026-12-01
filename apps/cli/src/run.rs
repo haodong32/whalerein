@@ -4777,7 +4777,7 @@ mod download_cli_tests {
             0,
             "staging data must be removed"
         );
-        assert_eq!(f.access.host.lock().unwrap().attachment_close_calls, 0);
+        assert_eq!(f.access.host.lock().unwrap().relay_object_reads, 0);
     }
 }
 

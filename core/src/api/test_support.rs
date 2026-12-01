@@ -275,15 +275,6 @@ impl FakeAttachmentObject {
     }
 }
 
-struct FakeAttachmentTransfer {
-    session_id: String,
-    attachment_ref: String,
-    attachment: FakeAttachmentObject,
-    next_offset: u64,
-    parts: usize,
-    last_part: Option<whalerein_proto::AttachmentPart>,
-}
-
 /// Host-side STREAM frame size for the segmented attachment object.
 const FAKE_ATTACHMENT_FRAME_BYTES: usize = 1024 * 1024;
 
@@ -480,13 +471,8 @@ pub struct FakeHost {
     pub attachment_objects: HashMap<(String, String), FakeAttachmentObject>,
     pub attachment_unsupported: bool,
     pub attachment_open_error: Option<ErrorCode>,
-    pub attachment_pull_error: Option<ErrorCode>,
-    pub attachment_pull_error_after: Option<(usize, ErrorCode)>,
     pub attachment_open_calls: usize,
-    pub attachment_pull_calls: usize,
-    pub attachment_close_calls: usize,
     pub attachment_open_delay_ms: u64,
-    pub attachment_pull_delay_ms: u64,
     /// Emit the segmented STREAM object (7-byte nonce) instead of the legacy
     /// one-shot object (12-byte nonce).
     pub attachment_streaming: bool,
@@ -497,16 +483,6 @@ pub struct FakeHost {
     pub attachment_truncate_ciphertext: Option<usize>,
     /// Delay before the relay object body is served.
     pub attachment_relay_delay_ms: u64,
-    pub attachment_duplicate_part_at: Option<usize>,
-    pub attachment_gap_part_at: Option<usize>,
-    pub attachment_overlap_part_at: Option<usize>,
-    pub attachment_wrong_length_part_at: Option<usize>,
-    pub attachment_stalled_part_at: Option<usize>,
-    pub attachment_wrong_digest: bool,
-    pub attachment_wrong_total: bool,
-    pub attachment_missing_final: bool,
-    pub attachment_pull_offsets: Vec<u64>,
-    attachment_transfers: HashMap<String, FakeAttachmentTransfer>,
     attachment_counter: usize,
     pub history_cut: String,
     /// Active content projection served with history pages.
@@ -656,17 +632,6 @@ impl FakeHost {
             .clone()
             .unwrap_or_else(|| Sha256::digest(&attachment.bytes).to_vec());
         let transfer_id = String::new();
-        self.attachment_transfers.insert(
-            transfer_id.clone(),
-            FakeAttachmentTransfer {
-                session_id: session.session_id.clone(),
-                attachment_ref: open.attachment_ref.clone(),
-                attachment: attachment.clone(),
-                next_offset: 0,
-                parts: 0,
-                last_part: None,
-            },
-        );
         Ok(ResponsePayload {
             payload: Some(
                 whalerein_proto::response_payload::Payload::OpenAttachmentResult(
@@ -695,155 +660,6 @@ impl FakeHost {
                                 plaintext_bytes: attachment.bytes.len() as u64,
                             }),
                         }),
-                    },
-                ),
-            ),
-            ..Default::default()
-        })
-    }
-
-    fn attachment_pull(
-        &mut self,
-        pull: whalerein_proto::PullAttachment,
-    ) -> Result<ResponsePayload, ErrorCode> {
-        self.attachment_pull_calls += 1;
-        self.attachment_pull_offsets.push(pull.offset);
-        if self.attachment_pull_delay_ms > 0 {
-            self.pending_wait_delay_ms = self
-                .pending_wait_delay_ms
-                .max(self.attachment_pull_delay_ms);
-        }
-        if let Some(code) = self.attachment_pull_error.take() {
-            return Ok(error_payload(code, "attachment part rejected"));
-        }
-        let session = pull.session.clone().ok_or(ErrorCode::InvalidArgument)?;
-        if session.host_id != "host-1" {
-            return Err(ErrorCode::Forbidden);
-        }
-        let transfer = match self.attachment_transfers.get(&pull.transfer_id) {
-            Some(transfer) => transfer,
-            None => return Err(ErrorCode::NotFound),
-        };
-        if transfer.session_id != session.session_id
-            || transfer.attachment_ref != pull.attachment_ref
-        {
-            return Err(ErrorCode::Forbidden);
-        }
-        if let Some((after, code)) = self.attachment_pull_error_after {
-            if transfer.parts >= after {
-                self.attachment_transfers.remove(&pull.transfer_id);
-                return Ok(error_payload(code, "attachment part rejected"));
-            }
-        }
-        if let Some(index) = self.attachment_duplicate_part_at {
-            if transfer.parts == index {
-                if let Some(last) = transfer.last_part.clone() {
-                    self.attachment_duplicate_part_at = None;
-                    return Ok(ResponsePayload {
-                        payload: Some(whalerein_proto::response_payload::Payload::AttachmentPart(
-                            last,
-                        )),
-                        ..Default::default()
-                    });
-                }
-            }
-        }
-        let transfer_id = pull.transfer_id.clone();
-        let attachment_ref = pull.attachment_ref.clone();
-        let session_id = session.session_id.clone();
-        let requested =
-            u64::from(pull.max_bytes).min(u64::from(transfer.attachment.policy.max_chunk_bytes));
-        let start = transfer.next_offset;
-        let end = start
-            .saturating_add(requested)
-            .min(transfer.attachment.bytes.len() as u64);
-        let stalled = self.attachment_stalled_part_at == Some(transfer.parts);
-        let data = if stalled {
-            self.attachment_stalled_part_at = None;
-            Vec::new()
-        } else {
-            transfer.attachment.bytes[start as usize..end as usize].to_vec()
-        };
-        let mut offset = start;
-        if self.attachment_gap_part_at == Some(transfer.parts) {
-            offset = start.saturating_add(1);
-            self.attachment_gap_part_at = None;
-        }
-        if self.attachment_overlap_part_at == Some(transfer.parts) {
-            offset = start.saturating_sub(1);
-            self.attachment_overlap_part_at = None;
-        }
-        let mut length = data.len() as u32;
-        if self.attachment_wrong_length_part_at == Some(transfer.parts) {
-            length = length.saturating_add(1);
-            self.attachment_wrong_length_part_at = None;
-        }
-        let final_part =
-            end == transfer.attachment.bytes.len() as u64 && !self.attachment_missing_final;
-        let mut total_size = if final_part { end } else { 0 };
-        if self.attachment_wrong_total && final_part {
-            total_size = total_size.saturating_add(1);
-            self.attachment_wrong_total = false;
-        }
-        let mut digest = if final_part {
-            crate::util::sha256(&transfer.attachment.bytes).to_vec()
-        } else {
-            Vec::new()
-        };
-        if self.attachment_wrong_digest && final_part {
-            if let Some(byte) = digest.first_mut() {
-                *byte ^= 1;
-            }
-            self.attachment_wrong_digest = false;
-        }
-        let part = whalerein_proto::AttachmentPart {
-            session: Some(session),
-            attachment_ref,
-            transfer_id: transfer_id.clone(),
-            offset,
-            length,
-            data,
-            r#final: final_part,
-            total_size,
-            sha256: digest,
-        };
-        if let Some(transfer) = self.attachment_transfers.get_mut(&transfer_id) {
-            transfer.next_offset = end;
-            transfer.parts += 1;
-            transfer.last_part = Some(part.clone());
-            let _ = session_id;
-        }
-        Ok(ResponsePayload {
-            payload: Some(whalerein_proto::response_payload::Payload::AttachmentPart(
-                part,
-            )),
-            ..Default::default()
-        })
-    }
-
-    fn attachment_close(
-        &mut self,
-        close: whalerein_proto::CloseAttachment,
-    ) -> Result<ResponsePayload, ErrorCode> {
-        self.attachment_close_calls += 1;
-        let session = close.session.ok_or(ErrorCode::InvalidArgument)?;
-        if session.host_id != "host-1" {
-            return Err(ErrorCode::Forbidden);
-        }
-        if let Some(transfer) = self.attachment_transfers.get(&close.transfer_id) {
-            if transfer.session_id != session.session_id
-                || transfer.attachment_ref != close.attachment_ref
-            {
-                return Err(ErrorCode::Forbidden);
-            }
-        }
-        self.attachment_transfers.remove(&close.transfer_id);
-        Ok(ResponsePayload {
-            payload: Some(
-                whalerein_proto::response_payload::Payload::CloseAttachmentResult(
-                    whalerein_proto::CloseAttachmentResult {
-                        closed: true,
-                        cancelled: close.cancel,
                     },
                 ),
             ),
@@ -981,27 +797,12 @@ impl FakeHost {
             attachment_objects: HashMap::new(),
             attachment_unsupported: false,
             attachment_open_error: None,
-            attachment_pull_error: None,
-            attachment_pull_error_after: None,
             attachment_open_calls: 0,
-            attachment_pull_calls: 0,
-            attachment_close_calls: 0,
             attachment_open_delay_ms: 0,
-            attachment_pull_delay_ms: 0,
             attachment_streaming: false,
             attachment_plaintext_sha256: None,
             attachment_truncate_ciphertext: None,
             attachment_relay_delay_ms: 0,
-            attachment_duplicate_part_at: None,
-            attachment_gap_part_at: None,
-            attachment_overlap_part_at: None,
-            attachment_wrong_length_part_at: None,
-            attachment_stalled_part_at: None,
-            attachment_wrong_digest: false,
-            attachment_wrong_total: false,
-            attachment_missing_final: false,
-            attachment_pull_offsets: Vec::new(),
-            attachment_transfers: HashMap::new(),
             attachment_counter: 0,
             history_cut: "bookmark:committed".into(),
             history_projection: "projection-1".into(),
@@ -1858,8 +1659,6 @@ impl FakeHost {
                 }
             }
             Some(Payload::OpenAttachment(open)) => return self.attachment_open(open),
-            Some(Payload::PullAttachment(pull)) => return self.attachment_pull(pull),
-            Some(Payload::CloseAttachment(close)) => return self.attachment_close(close),
             Some(Payload::ReadHistory(read)) => {
                 use whalerein_proto::*;
                 self.history_reads += 1;
@@ -3121,14 +2920,6 @@ pub fn history_message(message_id: &str, text: &str) -> whalerein_proto::Convers
                 whalerein_proto::TextContent { text: text.into() },
             )),
         }],
-        ..Default::default()
-    }
-}
-
-fn error_payload(code: ErrorCode, message: &str) -> ResponsePayload {
-    ResponsePayload {
-        error_code: code as i32,
-        error_detail: message.to_owned(),
         ..Default::default()
     }
 }

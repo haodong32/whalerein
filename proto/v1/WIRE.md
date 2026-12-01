@@ -129,9 +129,9 @@ AAD inputs ambiguous. The shared validator is `whalerein_proto::validate_id`.
 
 `attachment_ref` is an opaque Source occurrence identity, not a path or digest.
 `source_locator` and `continuation` are opaque Core/Source evidence and are never
-parsed by a client. A transfer is additionally bound to the authenticated
-device, Host, session, channel and occurrence by the Host; the transfer handle
-alone is never authority.
+parsed by a client. An attachment object is additionally bound to the authenticated
+device, Host, session, channel and occurrence by the Host; the reference alone
+is never authority.
 
 `object_id`, `owner_node_id`, a digest and a length locate an object only. They
 never authorize a read, replace a grant, or extend an expiry. Access resolves
@@ -946,7 +946,7 @@ Authentication is one of:
 
 The checked purposes are `REQUEST` (complete query/command body), `RESULT`
 (complete result body), `EVENT` (complete control event payload),
-`ATTACHMENT_PART` (one bounded attachment part) and `HISTORY_PAGE` (one
+`ATTACHMENT_PART` (one complete attachment object ciphertext) and `HISTORY_PAGE` (one
 complete history page). A fetch for a different purpose is denied.
 
 ### Deployment backend
@@ -989,7 +989,7 @@ The reservation binds the object to `host_id`, `device_id`, `session_id`,
 reservation additionally carries `request_id = 13`, `enrollment_generation =
 14` and `connection_ref = 15`; these bind a referenced query result to the
 original admitted waiter and Broker connection. They are empty for durable
-command objects and attachment parts. `sha256` and `ciphertext_bytes` describe
+command objects and attachment objects. `sha256` and `ciphertext_bytes` describe
 the ciphertext, never plaintext. `finish` requires the uploaded bytes (or the
 provider manifest) to equal the reserved length and digest; in `s3` mode Access
 re-HEADs the completed object and requires its exact length. On every ciphertext
@@ -1322,36 +1322,32 @@ query/result path:
 
 | Query | Result | Purpose |
 |---|---|---|
-| `OpenAttachment{session, attachment_ref}` | `OpenAttachmentResult{attachment}` | Authorize the exact occurrence and return authoritative metadata plus a short-lived transfer handle. |
-| `PullAttachment{session, attachment_ref, transfer_id, offset, max_bytes}` | `AttachmentPart` | Read one contiguous bounded part. |
-| `CloseAttachment{session, attachment_ref, transfer_id, cancel}` | `CloseAttachmentResult` | Dispose or cancel the transfer. |
+| `OpenAttachment{session, attachment_ref}` | `OpenAttachmentResult{attachment}` | Authorize the exact occurrence and return authoritative metadata plus one encrypted relay object. |
 
 `AttachmentMetadata` returns `SessionKey`, `attachment_ref`, `media_type`, a
 display-only `name`, authoritative `size`, the effective `AttachmentPolicy`
-(total bytes, chunk bytes, concurrent reads, idle and overall time) and the
-expires-at timestamp of the opaque `transfer_id`. The effective chunk is the
-smallest of attachment policy and the directional encoded transport, relay,
-HTTP representation and receiver limits. A declared size above the effective
-total fails with `payload_too_large` before any native byte read; unsupported or
-missing native storage is `unsupported_capability` or `not_found`.
+(total bytes, chunk bytes, concurrent reads, idle and overall time), the
+expires-at timestamp and an `AttachmentObject`. The object names its Access
+`PayloadReference` and carries the 32-byte symmetric key, the 7-byte
+fragmented-STREAM nonce (or the legacy 12-byte whole-object nonce), the
+plaintext SHA-256 and the plaintext length. The referenced ciphertext is fetched
+through the ordinary relay-object path; the reference's `ciphertext_bytes` and
+`sha256` describe ciphertext, never plaintext.
 
-Each `AttachmentPart` echoes the session, occurrence and transfer, and carries
-`offset`, declared `length` and `data`. Only one read is in flight per transfer.
-A duplicate of the last completed offset is the only idempotent retry; every
-other gap, overlap or conflicting part is `conflict`, and an offset or length
-outside the effective budget is `invalid_argument`. The final part carries
-terminal `total_size` and `sha256`; before final those fields are absent. A
-duplicate, gap, wrong length or wrong digest is `payload_digest_mismatch` and the
-client publishes no completed file. Cancel, channel loss, revocation, idle
-expiry or deadline disposes the iterator and releases reservations; an explicit
-fresh read starts again at offset zero.
+The client authenticates each frame with the attachment reference and declared
+plaintext length as associated data, verifies the declared plaintext length and
+SHA-256, and publishes no completed file when either differs
+(`payload_digest_mismatch`). A declared size above the effective total fails
+with `payload_too_large` before any native byte read; unsupported or missing
+native storage is `unsupported_capability` or `not_found`. A missing object is a
+security failure, not a fallback to another read path.
 
-The transfer is scoped to the authenticated device, Host, session, channel and
-occurrence. Substituting any of them fails with a stable scoped error and reaches
-no native byte read. The Host-verified occurrence is resolved in hot or cold
-session history before the reader opens. Filenames are display suggestions; the
-client validates a safe local name, stages data under its own temporary file and
-only publishes the final name after a successful save. A failed save preserves
+The object is scoped to the authenticated device, Host, session and occurrence.
+Substituting any of them fails with a stable scoped error and reaches no native
+byte read. The Host-verified occurrence is resolved in hot or cold session
+history before the reader opens. Filenames are display suggestions; the client
+validates a safe local name, stages data under its own temporary file and only
+publishes the final name after a successful save. A failed save preserves
 existing data and removes only the download's temporary data.
 
 ### Contract surface snapshot
@@ -1656,7 +1652,7 @@ a revoke stays fenced after that Host-scoped revoke, which bumps only
 and can release. No positive release decision is cached, and the comparison
 uses the two integer revisions rather than a packed or cached revision.
 
-A QUERY, including attachment parts, whose request metadata is missing either
+A QUERY, including attachment objects, whose request metadata is missing either
 revision fails closed and releases no ciphertext. A COMMAND applies the same
 no-body rule on a missing or unequal stamp but keeps metadata-only recovery:
 status, error code, command ID and payload digest stay readable so
