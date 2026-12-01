@@ -584,6 +584,14 @@ func (s *Service) reservationSession(ctx context.Context, req ReserveRequest, gr
 		if req.ConnectionRef != "" || req.EnrollmentGeneration != 0 {
 			return "", fmt.Errorf("%w: connection scope requires a request id", ErrInvalid)
 		}
+		// Attachment parts are device-grant scoped. A Host reserves them while
+		// publishing an occurrence that any authorized Device may later read,
+		// and the Host's own conversation session is not a managed login
+		// session. Recording it as one would let the login-session revocation
+		// sweep delete a durable attachment object that no Device session owns.
+		if req.Purpose == whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_ATTACHMENT_PART {
+			return "", nil
+		}
 		return req.SessionID, nil
 	}
 	if req.Purpose != whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT &&

@@ -117,7 +117,7 @@ func TestReserveHostBindsGrantAndExactScope(t *testing.T) {
 		t.Fatal("reserve was not admitted")
 	}
 	input := payloads.reserved[0]
-	if input.HostID != "host-1" || input.DeviceID != "device-1" || input.AppSession != "session-1" ||
+	if input.HostID != "host-1" || input.DeviceID != "device-1" || input.AppSession != "" ||
 		input.ChannelID != "channel-1" || input.Purpose != "PAYLOAD_PURPOSE_ATTACHMENT_PART" || input.PartID != "part-1" {
 		t.Fatalf("scope = %+v", input)
 	}
@@ -140,6 +140,50 @@ func TestReserveHostBindsGrantAndExactScope(t *testing.T) {
 	}
 	if len(authority.purposes) != 1 || authority.purposes[0] != auth.RelayAuthReserve {
 		t.Fatalf("proof purposes = %v", authority.purposes)
+	}
+}
+
+// TestAttachmentPartReservationDropsHostConversationSession proves a Host
+// conversation session never becomes the durable object's managed login
+// session. Otherwise the login-session revocation sweep would delete an
+// attachment part that remains readable by any authorized Device.
+func TestAttachmentPartReservationDropsHostConversationSession(t *testing.T) {
+	service, _, metadata, payloads := newTestService(t, true)
+	metadata.grant = testGrant()
+	request := validReserveRequest()
+	request.Purpose = whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_ATTACHMENT_PART
+	request.PartID = "part-1"
+	request.SessionID = "host-conversation-session"
+
+	if _, err := service.Reserve(context.Background(), request); err != nil {
+		t.Fatal(err)
+	}
+	if len(payloads.reserved) != 1 {
+		t.Fatal("reserve was not admitted")
+	}
+	if got := payloads.reserved[0].AppSession; got != "" {
+		t.Fatalf("attachment part login session = %q, want empty", got)
+	}
+}
+
+// TestPreAdmissionRequestBodyKeepsLoginSession keeps the explicit session
+// binding for every non-attachment durable purpose.
+func TestPreAdmissionRequestBodyKeepsLoginSession(t *testing.T) {
+	service, _, metadata, payloads := newTestService(t, true)
+	metadata.grant = testGrant()
+	request := validReserveRequest()
+	request.Purpose = whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_REQUEST
+	request.PartID = ""
+	request.SessionID = "session-1"
+
+	if _, err := service.Reserve(context.Background(), request); err != nil {
+		t.Fatal(err)
+	}
+	if len(payloads.reserved) != 1 {
+		t.Fatal("reserve was not admitted")
+	}
+	if got := payloads.reserved[0].AppSession; got != "session-1" {
+		t.Fatalf("request body login session = %q, want session-1", got)
 	}
 }
 
