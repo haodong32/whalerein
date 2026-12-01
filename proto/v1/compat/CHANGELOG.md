@@ -1,5 +1,24 @@
 # Protocol compatibility baseline changes
 
+## Compatible additions (attachment object profile v4)
+
+Rationale: the attachment object has one documented wire profile. STREAM frames
+are exactly 1 MiB of plaintext except for the final frame, the 7-byte nonce and
+AAD are pinned, and `AttachmentMetadata.object` is required. No enum value,
+tag or field type changes, and the compatibility baseline has no attachment
+profile version field, so profile v4 is recorded in `WIRE.md` and in the shared
+vector rather than as a numeric bump.
+
+- documented the STREAM BE32 frame profile, nonce layout and
+  `whalerein/attachment/v4|{nonce_hex}|{plaintext_bytes}` AAD in `WIRE.md`
+- documented that `AttachmentMetadata.object` is required and transfer-only
+  metadata is retired; `size == 0` means unknown and `plaintext_bytes` is the
+  effective total
+- added `proto/v1/testdata/attachment_stream_v4.json`, an independently
+  generated golden vector shared by Host and Core tests
+- kept the legacy 12-byte one-shot profile decodable, but only through an
+  `AttachmentObject`
+
 ## Compatible additions (relay epoch 6)
 
 Rationale: One deployment-fixed object backend for references. Relay epoch 6
