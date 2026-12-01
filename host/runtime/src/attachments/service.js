@@ -501,6 +501,11 @@ export class AttachmentService {
       if (spooled.plaintextBytes !== attachment.size) {
         throw new AdapterError('payload_digest_mismatch', 'attachment length does not match the declared size')
       }
+      // All native bytes are sealed. The upload is bounded by the overall
+      // deadline only: a slow uplink must not trip the native-read idle window
+      // after the Host has already consumed the source.
+      if (transfer.idleTimer) { clearTimeout(transfer.idleTimer); transfer.idleTimer = null }
+      transfer.idleAt = transfer.deadline
       const expiresAt = this.now() + this.ttlMs
       const remaining = transfer.deadline - this.now()
       if (remaining <= 0) throw new AdapterError('expired')

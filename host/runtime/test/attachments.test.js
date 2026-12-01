@@ -60,6 +60,7 @@ function makeService({
     timers: false,
     relay,
     spoolDir,
+    ttlMs: 12 * 60 * 60 * 1000,
   })
   return {
     service, adapter, logs, channelMap, revoked, relay, spoolDir,
@@ -358,6 +359,7 @@ test('request routing exposes the open attachment typed result payload', async (
     security: null,
     relay,
     spoolDir,
+    ttlMs: 12 * 60 * 60 * 1000,
   })
   const request = (overrides = {}) => ({
     request_id: `request-${Math.random().toString(16).slice(2)}`,
