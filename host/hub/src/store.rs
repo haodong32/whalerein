@@ -2,9 +2,11 @@
 //!
 //! The store keeps only operational metadata: device grants (public-key
 //! references and rights), instance registrations, session and approval
-//! aliases, the command journal, attachment bindings, store consent and
-//! operational timestamps. Conversation contents, private keys, pairing
-//! secrets and approval guards are never written here.
+//! aliases, the command journal, attachment bindings, the uploaded attachment
+//! object cache, store consent and operational timestamps. Cached attachment
+//! objects keep their metadata plus the object key sealed by the Host
+//! identity; the plaintext key is never written. Conversation contents,
+//! private keys, pairing secrets and approval guards are never written here.
 //!
 //! Durability rules:
 //!
@@ -35,7 +37,7 @@ use crate::types::{
 use crate::util::now_unix_ms;
 
 /// Latest schema understood by this build.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// Failure of the operational store.
 #[derive(Debug, thiserror::Error)]
@@ -348,6 +350,30 @@ impl fmt::Debug for AttachmentRow {
     }
 }
 
+/// One uploaded attachment object cached for later opens.
+///
+/// `key_sealed` is the object key sealed by the Host identity; the metadata is
+/// protobuf `AttachmentMetadata` with the plaintext key removed. Neither value
+/// is printed by [`std::fmt::Debug`].
+#[derive(Clone)]
+pub struct AttachmentObjectRow {
+    pub cache_key: String,
+    pub metadata: Vec<u8>,
+    pub key_sealed: Vec<u8>,
+    pub expires_at_unix_ms: i64,
+}
+
+impl fmt::Debug for AttachmentObjectRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AttachmentObjectRow")
+            .field("cache_key", &self.cache_key)
+            .field("metadata_bytes", &self.metadata.len())
+            .field("key_sealed_bytes", &self.key_sealed.len())
+            .field("expires_at_unix_ms", &self.expires_at_unix_ms)
+            .finish()
+    }
+}
+
 /// Values admitted for one operation.
 pub struct NewJournal<'a> {
     pub grant_id: &'a str,
@@ -563,6 +589,23 @@ CREATE TABLE IF NOT EXISTS transport_peers (
 );
 ";
 
+/// Uploaded attachment objects, keyed by the Host cache key. The key is sealed
+/// by the Host identity, so losing the identity makes cached objects unusable
+/// instead of exposing them.
+const SCHEMA_V3: &str = "
+CREATE TABLE IF NOT EXISTS attachment_objects (
+    authority TEXT NOT NULL,
+    cache_key TEXT NOT NULL,
+    metadata BLOB NOT NULL,
+    key_sealed BLOB NOT NULL,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (authority, cache_key)
+);
+CREATE INDEX IF NOT EXISTS attachment_objects_expiry
+    ON attachment_objects(authority, expires_at);
+";
+
 impl Store {
     /// Open the store, apply pragmas and migrate the schema.
     pub fn open(path: &Path) -> StoreResult<Self> {
@@ -581,6 +624,8 @@ impl Store {
             path: path.to_path_buf(),
         };
         store.migrate()?;
+        // Cached attachment objects only outlive a restart to their upload TTL.
+        store.purge_expired_attachment_objects(now_unix_ms())?;
         Ok(store)
     }
 
@@ -608,11 +653,18 @@ impl Store {
             let tx = conn.transaction()?;
             tx.execute_batch(SCHEMA_V1)?;
             tx.execute_batch(SCHEMA_V2)?;
+            tx.execute_batch(SCHEMA_V3)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         } else if found < 2 {
             let tx = conn.transaction()?;
             tx.execute_batch(SCHEMA_V2)?;
+            tx.execute_batch(SCHEMA_V3)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
+        } else if found < 3 {
+            let tx = conn.transaction()?;
+            tx.execute_batch(SCHEMA_V3)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -2139,6 +2191,88 @@ impl Store {
         )?;
         Ok(())
     }
+
+    // ------------------------------------------------------------------
+    // Attachment object cache
+    // ------------------------------------------------------------------
+
+    /// Insert or replace one uploaded attachment object.
+    pub fn upsert_attachment_object(
+        &self,
+        authority: &str,
+        object: &AttachmentObjectRow,
+    ) -> StoreResult<()> {
+        self.lock().execute(
+            "INSERT INTO attachment_objects(authority, cache_key, metadata, key_sealed,
+                                            expires_at, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(authority, cache_key) DO UPDATE SET
+                 metadata = excluded.metadata,
+                 key_sealed = excluded.key_sealed,
+                 expires_at = excluded.expires_at,
+                 created_at = excluded.created_at",
+            params![
+                authority,
+                object.cache_key,
+                object.metadata,
+                object.key_sealed,
+                object.expires_at_unix_ms,
+                now_unix_ms(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Load one unexpired cached attachment object.
+    ///
+    /// An expired row is deleted and reported as a miss, so a cache hit can
+    /// never return an Access object that has already expired.
+    pub fn attachment_object(
+        &self,
+        authority: &str,
+        cache_key: &str,
+        now: i64,
+    ) -> StoreResult<Option<AttachmentObjectRow>> {
+        let row = self
+            .lock()
+            .query_row(
+                "SELECT cache_key, metadata, key_sealed, expires_at
+                 FROM attachment_objects WHERE authority = ?1 AND cache_key = ?2",
+                params![authority, cache_key],
+                |row| {
+                    Ok(AttachmentObjectRow {
+                        cache_key: row.get(0)?,
+                        metadata: row.get(1)?,
+                        key_sealed: row.get(2)?,
+                        expires_at_unix_ms: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?;
+        match row {
+            Some(row) if row.expires_at_unix_ms <= now => {
+                self.delete_attachment_object(authority, cache_key)?;
+                Ok(None)
+            }
+            other => Ok(other),
+        }
+    }
+
+    pub fn delete_attachment_object(&self, authority: &str, cache_key: &str) -> StoreResult<()> {
+        self.lock().execute(
+            "DELETE FROM attachment_objects WHERE authority = ?1 AND cache_key = ?2",
+            params![authority, cache_key],
+        )?;
+        Ok(())
+    }
+
+    /// Delete every expired cached attachment object. Returns the row count.
+    pub fn purge_expired_attachment_objects(&self, now: i64) -> StoreResult<usize> {
+        Ok(self.lock().execute(
+            "DELETE FROM attachment_objects WHERE expires_at <= ?1",
+            params![now],
+        )?)
+    }
 }
 
 const INSTANCE_SELECT: &str = "SELECT public_id, registration, product_key, incarnation, label, \
@@ -2435,6 +2569,75 @@ mod tests {
         drop(store);
         let reopened = Store::open(&dir.path().join("hub.sqlite")).expect("reopen");
         assert_eq!(reopened.schema_version().expect("version"), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn attachment_objects_persist_expire_and_purge() {
+        let (dir, store) = store();
+        let now = now_unix_ms();
+        let live = AttachmentObjectRow {
+            cache_key: "live".into(),
+            metadata: vec![1, 2, 3],
+            key_sealed: vec![4, 5, 6],
+            expires_at_unix_ms: now + 60_000,
+        };
+        let expired = AttachmentObjectRow {
+            cache_key: "expired".into(),
+            metadata: vec![7],
+            key_sealed: vec![8],
+            expires_at_unix_ms: now - 1,
+        };
+        store
+            .upsert_attachment_object(authority(), &live)
+            .expect("insert live");
+        store
+            .upsert_attachment_object(authority(), &expired)
+            .expect("insert expired");
+
+        drop(store);
+        let store = Store::open(&dir.path().join("hub.sqlite")).expect("reopen");
+        // Startup cleanup removes the row that expired while the Host was down.
+        assert!(store
+            .attachment_object(authority(), "expired", now)
+            .expect("load expired")
+            .is_none());
+        let loaded = store
+            .attachment_object(authority(), "live", now)
+            .expect("load live")
+            .expect("live row");
+        assert_eq!(loaded.metadata, vec![1, 2, 3]);
+        assert_eq!(loaded.key_sealed, vec![4, 5, 6]);
+
+        // A row that expires after startup is deleted on lookup, not returned.
+        let stale = AttachmentObjectRow {
+            expires_at_unix_ms: now - 1,
+            ..live
+        };
+        store
+            .upsert_attachment_object(authority(), &stale)
+            .expect("insert stale");
+        assert!(store
+            .attachment_object(authority(), "live", now)
+            .expect("load stale")
+            .is_none());
+        assert!(store
+            .attachment_object(authority(), "live", now)
+            .expect("load deleted")
+            .is_none());
+
+        let purged = AttachmentObjectRow {
+            cache_key: "purged".into(),
+            metadata: vec![9],
+            key_sealed: vec![10],
+            expires_at_unix_ms: now - 1,
+        };
+        store
+            .upsert_attachment_object(authority(), &purged)
+            .expect("insert purged");
+        assert_eq!(
+            store.purge_expired_attachment_objects(now).expect("purge"),
+            1
+        );
     }
 
     #[test]

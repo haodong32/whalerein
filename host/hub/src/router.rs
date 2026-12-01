@@ -477,6 +477,11 @@ impl Hub {
         &self.config
     }
 
+    /// Durable operational store shared with the Host transport layer.
+    pub(crate) fn store(&self) -> Arc<Store> {
+        self.store.clone()
+    }
+
     /// The active authority, if configured.
     pub fn authority(&self) -> Option<AuthorityBinding> {
         self.authority.current()

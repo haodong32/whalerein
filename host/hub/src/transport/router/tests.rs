@@ -2,7 +2,10 @@
 //! exchanges encrypted frames with the Host router.
 
 use super::{history_blocks, source_capabilities};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
@@ -4181,4 +4184,365 @@ fn attachment_aad_is_domain_separated() {
         b"whalerein/attachment/v3|handle|7".to_vec()
     );
     assert_eq!(super::sha256_bytes(b"x").len(), 32);
+}
+
+struct AttachmentFixture {
+    dir: tempfile::TempDir,
+    hub: Arc<Hub>,
+    router: HostRouter,
+    identity: HostIdentity,
+    device_id: DeviceId,
+    session_id: String,
+    handle: String,
+}
+
+impl AttachmentFixture {
+    fn database(&self) -> std::path::PathBuf {
+        self.dir.path().join("hub").join("hub-state.sqlite")
+    }
+
+    async fn open(
+        &self,
+    ) -> Result<whalerein_proto::AttachmentMetadata, (whalerein_proto::ErrorCode, String)> {
+        open_attachment_metadata(
+            &self.router,
+            &self.device_id,
+            &self.session_id,
+            &self.handle,
+        )
+        .await
+    }
+}
+
+async fn attachment_fixture() -> AttachmentFixture {
+    use crate::synthetic::{session as synthetic_session, SyntheticAdapter, SyntheticInstanceSpec};
+    use crate::StoreKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(HubConfig::new(dir.path().join("hub"))).unwrap();
+    hub.set_authority(
+        AuthorityId::cloud("acct", "ws").unwrap(),
+        ServiceMode::Cloud,
+    )
+    .unwrap();
+    let device_id = DeviceId::parse(PHONE).unwrap();
+    hub.admit_cloud_device(
+        &device_id,
+        crate::PublicKeyRef::from_public_key(b"phone"),
+        Rights::FULL,
+    )
+    .unwrap();
+    let adapter = Arc::new(SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
+        "reg-a",
+        "A",
+        "fp-a",
+        StoreKind::Isolated,
+    )
+    .with_send()
+    .with_session(synthetic_session("native-1", "One", true, true, None))
+    .with_attachment("att-1", "text/plain", "note.txt", b"hello".to_vec())]));
+    hub.register_adapter(adapter.clone()).unwrap();
+    let instance = hub
+        .attach_candidate("synthetic", &adapter.candidate("reg-a").unwrap())
+        .await
+        .unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    let session_id = hub
+        .sessions(&device_id, &instance.public_id)
+        .unwrap()
+        .sessions[0]
+        .session_id
+        .as_str()
+        .to_string();
+    let identity = HostIdentity::generate();
+    let router = HostRouter::new(hub.clone(), "host-1", identity.clone());
+    let scope = router
+        .attachment_scope(
+            device_id.as_str(),
+            Some(&crate::PublicSessionId::from_hex(&session_id).unwrap()),
+            Some(instance.public_id.as_str()),
+        )
+        .unwrap();
+    let handle = router.seal_attachment(
+        &scope,
+        &crate::NativeAttachmentRef {
+            attachment_id: "att-1".into(),
+            media_type: "text/plain".into(),
+        },
+    );
+    AttachmentFixture {
+        dir,
+        hub,
+        router,
+        identity,
+        device_id,
+        session_id,
+        handle,
+    }
+}
+
+async fn open_attachment_metadata(
+    router: &HostRouter,
+    device_id: &DeviceId,
+    session_id: &str,
+    handle: &str,
+) -> Result<whalerein_proto::AttachmentMetadata, (whalerein_proto::ErrorCode, String)> {
+    let response = router
+        .attachment_open(
+            device_id,
+            "channel",
+            whalerein_proto::OpenAttachment {
+                session: Some(whalerein_proto::SessionKey {
+                    host_id: "host-1".into(),
+                    session_id: session_id.to_string(),
+                }),
+                attachment_ref: handle.to_string(),
+            },
+        )
+        .await?;
+    let Some(response_payload::Payload::OpenAttachmentResult(result)) = response.payload else {
+        panic!("open attachment response is missing")
+    };
+    result.attachment.ok_or((
+        whalerein_proto::ErrorCode::Internal,
+        "attachment metadata is missing".into(),
+    ))
+}
+
+fn attachment_access_response(index: usize) -> String {
+    match index % 3 {
+        0 => {
+            let body = r#"{"objectId":"0123456789abcdef0123456789abcdef","ownerNodeId":"access","uploadPath":"/v1/relay/objects/0123456789abcdef0123456789abcdef","maxBytes":5,"expiresAtUnixMs":"99"}"#;
+            format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+        }
+        1 => {
+            "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+        }
+        _ => {
+            let body = r#"{"objectId":"0123456789abcdef0123456789abcdef","state":"ready"}"#;
+            format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+        }
+    }
+}
+
+/// Serve exactly `count` Access requests: reserve, upload and ready per object.
+async fn serve_fixed_attachment_access(
+    count: usize,
+) -> (
+    crate::transport::access::AccessClient,
+    tokio::task::JoinHandle<usize>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for index in 0..count {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 65536];
+            let _ = stream.read(&mut buffer).await.unwrap();
+            stream
+                .write_all(attachment_access_response(index).as_bytes())
+                .await
+                .unwrap();
+            stream.shutdown().await.unwrap();
+        }
+        count
+    });
+    (
+        crate::transport::access::AccessClient::new(format!("http://{address}")),
+        server,
+    )
+}
+
+/// Serve Access requests until aborted, delaying each reply so concurrent opens
+/// overlap. Returns the accepted request count.
+async fn serve_counting_attachment_access(
+    delay: Duration,
+) -> (
+    crate::transport::access::AccessClient,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let counter = Arc::new(AtomicUsize::new(0));
+    let accepted = counter.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let index = accepted.fetch_add(1, Ordering::SeqCst);
+            let mut buffer = vec![0u8; 65536];
+            let _ = stream.read(&mut buffer).await;
+            tokio::time::sleep(delay).await;
+            if stream
+                .write_all(attachment_access_response(index).as_bytes())
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let _ = stream.shutdown().await;
+        }
+    });
+    (
+        crate::transport::access::AccessClient::new(format!("http://{address}")),
+        counter,
+        server,
+    )
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+#[tokio::test]
+async fn attachment_cache_hit_survives_a_new_router() {
+    let fixture = attachment_fixture().await;
+    let (access, server) = serve_fixed_attachment_access(3).await;
+    fixture.router.set_access(access.clone());
+    let first = fixture.open().await.unwrap();
+    let key = first.object.as_ref().unwrap().key.clone();
+    assert_eq!(first.object.as_ref().unwrap().plaintext_bytes, 5);
+
+    // A new router loses every in-memory cache entry; the durable store and the
+    // Host identity must still satisfy the second open without an upload.
+    let restarted = HostRouter::new(fixture.hub.clone(), "host-1", fixture.identity.clone());
+    restarted.set_access(access);
+    let second = open_attachment_metadata(
+        &restarted,
+        &fixture.device_id,
+        &fixture.session_id,
+        &fixture.handle,
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.object.as_ref().unwrap().key, key);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("access server finished")
+            .unwrap(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn attachment_object_key_is_sealed_in_the_store() {
+    let fixture = attachment_fixture().await;
+    let (access, server) = serve_fixed_attachment_access(3).await;
+    fixture.router.set_access(access);
+    let metadata = fixture.open().await.unwrap();
+    let key = metadata.object.as_ref().unwrap().key.clone();
+    assert_eq!(key.len(), 32);
+
+    let connection = rusqlite::Connection::open(fixture.database()).unwrap();
+    let (cache_key, stored, sealed): (String, Vec<u8>, Vec<u8>) = connection
+        .query_row(
+            "SELECT cache_key, metadata, key_sealed FROM attachment_objects",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert!(!contains_bytes(&stored, &key));
+    assert!(!contains_bytes(&sealed, &key));
+    assert_ne!(sealed, key);
+    let opened =
+        crate::transport::attachment_object::open_key(&fixture.identity, &cache_key, &sealed)
+            .unwrap();
+    assert_eq!(opened.to_vec(), key);
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("access server finished")
+            .unwrap(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn expired_attachment_object_is_ignored_and_replaced() {
+    let fixture = attachment_fixture().await;
+    let (access, server) = serve_fixed_attachment_access(6).await;
+    fixture.router.set_access(access);
+    let first = fixture.open().await.unwrap();
+    let first_key = first.object.unwrap().key;
+
+    {
+        let connection = rusqlite::Connection::open(fixture.database()).unwrap();
+        connection
+            .execute("UPDATE attachment_objects SET expires_at = 0", [])
+            .unwrap();
+    }
+
+    let second = fixture.open().await.unwrap();
+    let second_key = second.object.unwrap().key;
+    assert_ne!(second_key, first_key, "expired object must be re-uploaded");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("access server finished")
+            .unwrap(),
+        6
+    );
+
+    let connection = rusqlite::Connection::open(fixture.database()).unwrap();
+    let rows: i64 = connection
+        .query_row("SELECT COUNT(*) FROM attachment_objects", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 1, "the expired row is deleted before replacement");
+}
+
+#[tokio::test]
+async fn concurrent_attachment_opens_upload_once() {
+    let fixture = attachment_fixture().await;
+    let (access, counter, server) =
+        serve_counting_attachment_access(Duration::from_millis(80)).await;
+    fixture.router.set_access(access);
+    let (first, second, third, fourth) = tokio::join!(
+        open_attachment_metadata(
+            &fixture.router,
+            &fixture.device_id,
+            &fixture.session_id,
+            &fixture.handle,
+        ),
+        open_attachment_metadata(
+            &fixture.router,
+            &fixture.device_id,
+            &fixture.session_id,
+            &fixture.handle,
+        ),
+        open_attachment_metadata(
+            &fixture.router,
+            &fixture.device_id,
+            &fixture.session_id,
+            &fixture.handle,
+        ),
+        open_attachment_metadata(
+            &fixture.router,
+            &fixture.device_id,
+            &fixture.session_id,
+            &fixture.handle,
+        ),
+    );
+    let keys: Vec<Vec<u8>> = [first, second, third, fourth]
+        .into_iter()
+        .map(|result| result.unwrap().object.unwrap().key)
+        .collect();
+    for key in &keys[1..] {
+        assert_eq!(key, &keys[0], "waiters reuse the leader's object");
+    }
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        3,
+        "one upload issues exactly reserve, put and ready"
+    );
+    server.abort();
 }

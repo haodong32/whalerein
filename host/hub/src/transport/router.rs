@@ -138,6 +138,24 @@ fn attachment_aad(reference: &str, plaintext_bytes: u64) -> Vec<u8> {
     format!("whalerein/attachment/v3|{reference}|{plaintext_bytes}").into_bytes()
 }
 
+/// Stable cache identity for one encrypted attachment object.
+fn attachment_cache_key(
+    host_id: &str,
+    session_id: &str,
+    attachment_ref: &str,
+    size: u64,
+) -> String {
+    hex::encode(sha256_bytes(
+        format!("{host_id}|{session_id}|{attachment_ref}|{size}").as_bytes(),
+    ))
+}
+
+/// One in-flight materialization of an attachment object. Waiters observe the
+/// same `Ok` or `Err` result; the entry is removed once the flight settles so a
+/// failed flight is never cached.
+type AttachmentFlight =
+    tokio::sync::OnceCell<Result<whalerein_proto::AttachmentMetadata, (ErrorCode, String)>>;
+
 pub struct HostRouter {
     hub: Arc<Hub>,
     host_id: String,
@@ -150,13 +168,7 @@ pub struct HostRouter {
     cloud_route: Mutex<Option<CloudRoute>>,
     outbox: Mutex<Option<mpsc::UnboundedSender<Outbound>>>,
     access: Mutex<Option<crate::transport::access::AccessClient>>,
-    attachment_cache: Mutex<HashMap<String, CachedAttachment>>,
-}
-
-#[derive(Clone)]
-struct CachedAttachment {
-    metadata: whalerein_proto::AttachmentMetadata,
-    expires_at_unix_ms: i64,
+    attachment_flights: Mutex<HashMap<String, Arc<AttachmentFlight>>>,
 }
 
 impl HostRouter {
@@ -173,7 +185,7 @@ impl HostRouter {
             cloud_route: Mutex::new(None),
             outbox: Mutex::new(None),
             access: Mutex::new(None),
-            attachment_cache: Mutex::new(HashMap::new()),
+            attachment_flights: Mutex::new(HashMap::new()),
         }
     }
 
@@ -2074,59 +2086,85 @@ impl HostRouter {
                 "attachment handle is invalid or expired".into(),
             )
         })?;
-        let opened = self
-            .hub
-            .attachment_open(device, &session.session_id, &native_ref)
-            .await
-            .map_err(hub_error)?;
-        let mut metadata = whalerein_proto::AttachmentMetadata {
-            session: Some(session.clone()),
-            attachment_ref: open.attachment_ref.clone(),
-            media_type: opened.media_type,
-            name: opened.name,
-            size: opened.size,
-            policy: Some(whalerein_proto::AttachmentPolicy {
-                max_total_bytes: opened.size.max(1),
-                max_chunk_bytes: ATTACHMENT_CHUNK_BYTES as u32,
-                max_concurrent: 4,
-                idle_timeout_ms: 30_000,
-                overall_timeout_ms: 300_000,
-            }),
-            transfer_id: opened.handle.clone(),
-            expires_at_unix_ms: crate::util::now_unix_ms() + 300_000,
-            object: None,
-        };
-        let cache_key = hex::encode(sha256_bytes(
-            format!(
-                "{}|{}|{}|{}",
-                self.host_id, session.session_id, open.attachment_ref, opened.size
-            )
-            .as_bytes(),
-        ));
-        let cached = {
-            let mut cache = self
-                .attachment_cache
+
+        // One flight per attachment occurrence: concurrent opens for the same
+        // cache identity share one native open, spool and Access upload.
+        let flight_key = format!(
+            "{}|{}|{}",
+            self.host_id, session.session_id, open.attachment_ref
+        );
+        let flight = {
+            let mut flights = self
+                .attachment_flights
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if cache
-                .get(&cache_key)
-                .is_some_and(|cached| cached.expires_at_unix_ms <= crate::util::now_unix_ms())
-            {
-                cache.remove(&cache_key);
-            }
-            cache.get(&cache_key).cloned()
+            flights
+                .entry(flight_key.clone())
+                .or_insert_with(|| Arc::new(AttachmentFlight::new()))
+                .clone()
         };
-        if let Some(cached) = cached {
-            let mut cached = cached.metadata.clone();
-            cached.session = Some(session);
-            return Ok(ResponsePayload {
-                payload: Some(response_payload::Payload::OpenAttachmentResult(
-                    whalerein_proto::OpenAttachmentResult {
-                        attachment: Some(cached),
-                    },
-                )),
-                ..Default::default()
-            });
+        let result = flight
+            .get_or_init(|| async {
+                self.materialize_attachment(
+                    device,
+                    channel_id,
+                    &scope.authority,
+                    &session,
+                    &open.attachment_ref,
+                    &native_ref,
+                )
+                .await
+            })
+            .await
+            .clone();
+        {
+            let mut flights = self
+                .attachment_flights
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if flights
+                .get(&flight_key)
+                .is_some_and(|current| Arc::ptr_eq(current, &flight))
+            {
+                flights.remove(&flight_key);
+            }
+        }
+        let metadata = result?;
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::OpenAttachmentResult(
+                whalerein_proto::OpenAttachmentResult {
+                    attachment: Some(metadata),
+                },
+            )),
+            ..Default::default()
+        })
+    }
+
+    /// Return one attachment object, using the durable cache when possible.
+    #[allow(clippy::too_many_arguments)]
+    async fn materialize_attachment(
+        &self,
+        device: &DeviceId,
+        channel_id: &str,
+        authority: &str,
+        session: &whalerein_proto::SessionKey,
+        attachment_ref: &str,
+        native_ref: &crate::NativeAttachmentRef,
+    ) -> Result<whalerein_proto::AttachmentMetadata, (ErrorCode, String)> {
+        let opened = self
+            .hub
+            .attachment_open(device, &session.session_id, native_ref)
+            .await
+            .map_err(hub_error)?;
+        let cache_key = attachment_cache_key(
+            &self.host_id,
+            &session.session_id,
+            attachment_ref,
+            opened.size,
+        );
+        if let Some(mut metadata) = self.cached_attachment(authority, &cache_key) {
+            metadata.session = Some(session.clone());
+            return Ok(metadata);
         }
         let access = self
             .access
@@ -2141,7 +2179,7 @@ impl HostRouter {
         let mut nonce = [0u8; 7];
         crate::util::fill_random(&mut key);
         crate::util::fill_random(&mut nonce);
-        let aad = attachment_aad(&open.attachment_ref, opened.size);
+        let aad = attachment_aad(attachment_ref, opened.size);
         let mut spooler = crate::transport::attachment_spool::Spooler::create(&key, &nonce, &aad)
             .map_err(|_| (ErrorCode::Internal, "attachment spool failed".into()))?;
         let mut offset = 0u64;
@@ -2177,7 +2215,7 @@ impl HostRouter {
             .attachment_close(device, &opened.handle, false)
             .await;
         let expires_at = crate::util::now_unix_ms() + ATTACHMENT_HANDLE_TTL_MS;
-        let part_id = hex::encode(sha256_bytes(open.attachment_ref.as_bytes()));
+        let part_id = hex::encode(sha256_bytes(attachment_ref.as_bytes()));
         let object = access
             .upload_attachment_file(
                 &spooled.path,
@@ -2199,33 +2237,84 @@ impl HostRouter {
                 )
             })?;
         let _ = std::fs::remove_file(&spooled.path);
-        metadata.transfer_id = hex::encode(crate::util::random_bytes(16));
-        metadata.expires_at_unix_ms = expires_at;
-        metadata.object = Some(whalerein_proto::AttachmentObject {
-            object: Some(object),
-            key: key.to_vec(),
-            nonce: nonce.to_vec(),
-            plaintext_sha256: spooled.plaintext_sha256.to_vec(),
-            plaintext_bytes: spooled.plaintext_bytes,
-        });
-        self.attachment_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(
+        let metadata = whalerein_proto::AttachmentMetadata {
+            session: Some(session.clone()),
+            attachment_ref: attachment_ref.to_string(),
+            media_type: opened.media_type,
+            name: opened.name,
+            size: opened.size,
+            policy: Some(whalerein_proto::AttachmentPolicy {
+                max_total_bytes: opened.size.max(1),
+                max_chunk_bytes: ATTACHMENT_CHUNK_BYTES as u32,
+                max_concurrent: 4,
+                idle_timeout_ms: 30_000,
+                overall_timeout_ms: 300_000,
+            }),
+            transfer_id: hex::encode(crate::util::random_bytes(16)),
+            expires_at_unix_ms: expires_at,
+            object: Some(whalerein_proto::AttachmentObject {
+                object: Some(object),
+                key: key.to_vec(),
+                nonce: nonce.to_vec(),
+                plaintext_sha256: spooled.plaintext_sha256.to_vec(),
+                plaintext_bytes: spooled.plaintext_bytes,
+            }),
+        };
+        // The object is already uploaded and readable; failing to persist the
+        // cache entry only costs one future re-upload.
+        self.persist_attachment_object(authority, &cache_key, &metadata, &key, expires_at);
+        Ok(metadata)
+    }
+
+    fn cached_attachment(
+        &self,
+        authority: &str,
+        cache_key: &str,
+    ) -> Option<whalerein_proto::AttachmentMetadata> {
+        let store = self.hub.store();
+        let row = store
+            .attachment_object(authority, cache_key, crate::util::now_unix_ms())
+            .ok()
+            .flatten()?;
+        let key = match crate::transport::attachment_object::open_key(
+            &self.identity,
+            cache_key,
+            &row.key_sealed,
+        ) {
+            Ok(key) => key,
+            Err(_) => {
+                let _ = store.delete_attachment_object(authority, cache_key);
+                return None;
+            }
+        };
+        match crate::transport::attachment_object::decode_metadata(&row.metadata, key) {
+            Ok(metadata) => Some(metadata),
+            Err(_) => {
+                let _ = store.delete_attachment_object(authority, cache_key);
+                None
+            }
+        }
+    }
+
+    fn persist_attachment_object(
+        &self,
+        authority: &str,
+        cache_key: &str,
+        metadata: &whalerein_proto::AttachmentMetadata,
+        key: &[u8; 32],
+        expires_at_unix_ms: i64,
+    ) {
+        let row = crate::store::AttachmentObjectRow {
+            cache_key: cache_key.to_string(),
+            metadata: crate::transport::attachment_object::encode_metadata(metadata),
+            key_sealed: crate::transport::attachment_object::seal_key(
+                &self.identity,
                 cache_key,
-                CachedAttachment {
-                    metadata: metadata.clone(),
-                    expires_at_unix_ms: expires_at,
-                },
-            );
-        Ok(ResponsePayload {
-            payload: Some(response_payload::Payload::OpenAttachmentResult(
-                whalerein_proto::OpenAttachmentResult {
-                    attachment: Some(metadata),
-                },
-            )),
-            ..Default::default()
-        })
+                key,
+            ),
+            expires_at_unix_ms,
+        };
+        let _ = self.hub.store().upsert_attachment_object(authority, &row);
     }
 
     async fn operation(
