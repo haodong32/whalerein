@@ -1,281 +1,259 @@
-# Attachment E2E: real DSH -> Rust Host -> Access S3 (Tencent COS) -> CLI
+# Attachment object E2E harness
 
-This harness proves the full attachment path against a real S3-compatible
-provider instead of an in-process fake:
+Deterministic end-to-end evidence for the DSH -> Rust Host -> Access -> CLI
+attachment object path, on the local files backend or a real S3/COS provider.
 
 ```text
-native DSH file
-  -> DSH bridge / Host attachment stream
-  -> encrypted multipart object in Tencent COS
-  -> Access download plan
-  -> CLI direct GET + local sha256 verification
-  -> second download served from the Host durable object cache
-     (Access verifies the provider object on every cache hit)
-  -> provider 404 -> Host invalidates and re-uploads -> download verifies
+native DSH upload (no live model turn)
+  -> Host opens the native attachment and spools it
+  -> Access reserve / signed parts / finish
+  -> CLI fetches a download plan, reads the object and verifies SHA-256
+  -> second open proves the durable cache (no new reservation)
+  -> provider loss proves verify 404 -> invalidate -> re-upload self-heal
 ```
 
-It is an acceptance harness only. The only repository artifacts are this
-directory and `host/adapters/dsh/examples/relay_host.rs`; no production Rust or
-Go source is changed.
+The harness is intentionally conservative about evidence:
 
-## Prerequisites
+- No live model turn and no fixed sleep used to guess an asynchronous result.
+  Every wait polls a concrete condition under a run-wide deadline.
+- Counters are asserted as **relative deltas**, never absolute totals.
+- The run records git revision, dirty state, binary SHA-256, start time, total
+  timeout and the free-disk threshold before it starts a service.
+- Missing prerequisites produce `SKIP`; missing code contracts produce
+  `BLOCKED`; neither is silently reported as `PASS`.
+- COS credentials are passed only to Access and the cleanup helper, never
+  exported to DSH, the Host, the CLI or Mosquitto.
 
-- macOS or Linux with `bash`, `python3`, `curl`, `file`, `make`, and either
-  `shasum` or `sha256sum`.
-- Rust toolchain and Go 1.27.4. The script builds Access, the CLI, the Host
-  example and the COS cleanup helper from the current checkout.
-- `mosquitto` (2.1.x) plus the local WhaleRein plugin. If
-  `deploy/mosquitto/plugin/whalerein.so` is absent, the script tries to build it
-  with `make`; on macOS it uses `$(brew --prefix)/include`. On Linux install the
-  broker headers or set `MOSQUITTO_PLUGIN`.
-- `dsh` on `PATH` (validated with 0.2.2-rc.1). The script installs the local
-  bridge plugin into a disposable `DSH_HOME` and starts an isolated DSH Web.
-- COS credentials exported in the environment. They are never written to a
-  config file or printed:
-
-  ```bash
-  set -a
-  . /tmp/cos-credentials.env
-  set +a
-  ```
-
-  Delete that file after the run. The credentials need list, get, put and
-  multipart/delete permission on the test bucket.
-- The target bucket, region and endpoint are fixed by default:
-
-  | Setting | Value |
-  | --- | --- |
-  | Bucket | `whalerein-staging-1310819294` |
-  | Region | `ap-beijing` |
-  | Endpoint | `https://cos.ap-beijing.myqcloud.com` |
-  | Addressing | virtual-hosted (`force_path_style: false`) |
-
-  `COS_BUCKET`, `COS_REGION` and `COS_ENDPOINT` can override them for another
-  staging target.
-
-## Run
-
-From the repository root on the target branch:
+## Quick start
 
 ```bash
+# Fast, no stack, no credentials. Validates metrics parsing, relative deltas,
+# race-checked ports, process-group cleanup, deterministic fixtures and
+# provenance.
+tools/e2e/attachment-cos/run.sh --self-test
+
+# Validate every access/config.example.yaml replacement and fixture without
+# building or starting anything.
+tools/e2e/attachment-cos/run.sh --dry-run --backend files
+
+# Local lifecycle without cloud credentials (files backend).
+tools/e2e/attachment-cos/run.sh --backend files
+
+# Real COS acceptance.
 set -a; . /tmp/cos-credentials.env; set +a
-tools/e2e/attachment-cos/run.sh
+tools/e2e/attachment-cos/run.sh --backend cos
+
+# Fail (exit 2) instead of SKIP when COS credentials are absent.
+WHALEREIN_REQUIRE_COS_TESTS=1 tools/e2e/attachment-cos/run.sh --backend cos
 ```
 
-The script prints a disposable work directory, the fresh COS prefix, fixture
-sha256 values, session identifiers, download checks and part counts. It exits
-`0` only after all of these pass:
+`--backend auto` (default) selects COS only when `COS_SECRET_ID` and
+`COS_SECRET_KEY` are present.
 
-1. Access starts with `storage.backend: "s3"` and a fresh COS prefix, and
-   `/readyz` reports `ready`.
-2. Mosquitto, isolated DSH Web, the Rust Host example and the CLI all start and
-   the CLI pairs with the Host's fingerprint.
-3. Two deterministic non-image fixtures are uploaded through DSH's native
-   `uploadFileBinary` route and committed by a `session/prompt` that cites both
-   file receipts.
-4. The small (4096-byte) and large (9 MiB) attachments are downloaded and both
-   the CLI-reported sha256 and the bytes on disk match the source fixtures.
-5. A second download of each attachment causes **no new**
-   `POST /v1/relay/objects`; only `GET /v1/relay/objects/{object_id}` download
-   plans are issued. Every cache hit also sends one host-signed
-   `POST /v1/relay/objects/{object_id}/verify`, which Access answers `204` from a
-   provider `HeadObject`. The verify POST is a separate route and is never
-   counted as a reserve.
-6. Access has exactly two ready COS objects: one ciphertext part for the small
-   attachment and two parts for the 9 MiB attachment. COS lists exactly those
-   two ciphertext objects and their byte total matches the Access rows.
-7. **Self-heal.** The script deletes only the small attachment's committed COS
-   key with the run-scoped cleanup helper. A new download of the **same sealed
-   reference** then gets a provider verify `404`; the Host drops its durable
-   cache row, reserves a new object, uploads/finishes it, and the CLI download
-   must still match the source sha256. The replacement has a different object
-   id, exactly one new reserve occurs, and the dead key is never read. A further
-   download of the same reference is a verified cache hit on the replacement
-   with no new reserve.
-8. Final accounting: Access holds three rows (the superseded small row, its
-   replacement and the large row), while COS holds exactly the two live
-   ciphertext objects and their bytes match the live rows. The superseded row
-   remains until Access retention; the Host has already invalidated its cache
-   reference to it.
-9. The trap stops every process, proves each recorded PID exited, and deletes
-   every object under the run prefix; cleanup verifies that zero objects
-   remain.
+## Status vocabulary and exit codes
 
-On failure the script exits non-zero and keeps the work directory for
-inspection. `host.log` and `dsh.log` contain runtime tokens and pairing data;
-keep the work directory private and delete it after diagnosis.
+| Status | Meaning | Exit impact |
+| --- | --- | --- |
+| `PASS` | Assertion executed and passed. | 0 |
+| `SKIP` | Prerequisite absent (credentials, backend, provider container). Reason printed. | 0 unless `--strict` |
+| `BLOCKED` | A required code contract is not implemented. Exact dependency printed. | 0 by default; 3 with `--strict` |
+| `DRILL` | Only a documented manual procedure exists. | 0 |
+| `FAIL` | Assertion executed and failed. | 1 |
 
-## Deterministic native DSH fixture
+Commands exit `2` when COS tests are explicitly required but credentials are
+missing. `--strict` makes any `BLOCKED` scenario exit `3`; use it in release
+gates so a partially implemented contract cannot be mistaken for green.
 
-The fixtures are generated as deterministic text, not random bytes:
+## Scenarios
+
+| Name | Backend | What it proves |
+| --- | --- | --- |
+| `baseline` | files or COS | Small (4 KiB) and large (9 MiB) cache miss/hit; Access metric deltas; provider object/byte accounting; multipart cleanup; on COS, out-of-band object loss self-heals with exactly one replacement reservation. |
+| `image` | files or COS | Canonical `image/png` download; same bytes uploaded with an empty media type normalize to `application/octet-stream` and stay downloadable; parameterized media type is rejected by DSH 0.2.2 (documented legacy-history drill). |
+| `restart` | files or COS | Host restart plus a new sealed reference is a verified cache hit (no new reservation, same SHA); Access restart repeats the proof. |
+| `devices` | files or COS | Device A and device B each materialize their own device-scoped object; a third paired device's bearer token gets `403` for B's object. `BLOCKED` when device-scoped caching (D1/N1) is not implemented. |
+| `limits` | files (COS opt-in) | 32 MiB plaintext accepted at the configured boundary; 33 MiB rejected with no Access row, no Host cache row and no leaked spool file. |
+| `presign` | COS only | Short `presign_ttl`; after the URL lifetime a retry issues a fresh plan and downloads without a new reservation. |
+| `multipart` | COS only | Host is SIGKILLed while an upload reservation is in flight; restart reconciliation sweeps it, provider multipart count returns to zero, and a retry succeeds. `BLOCKED` if Access cannot sweep the stale reservation. |
+| `retention` | files or COS | Waits for `storage.retention` to delete the object and for the Host TTL to expire, then proves re-materialization with a new object. Requires `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS`; otherwise `BLOCKED`. |
+| `enospc` | files or COS | Host `TMPDIR` on a full disk image: download fails cleanly, no spool leak, no Access row, Host stays alive, retry after freeing space succeeds. Automated on macOS; `DRILL` elsewhere. |
+
+`--scenario all` (default) runs every scenario in the order above.
+
+## What the harness asserts
+
+### Provenance (N13)
+
+Before any service starts:
 
 ```text
-whalerein attachment e2e fixture line 0000000000 abcdefghijklmnopqrstuvwxyz 0123456789
+PROVENANCE revision=<40-hex> branch=<branch> dirty=<0|1> started_at=<UTC>
+           timeout_s=1800 min_free_bytes=2147483648
+PROVENANCE binary=access sha256=<64-hex> path=...
+PROVENANCE binary=cli sha256=... path=...
+PROVENANCE binary=relay sha256=... path=...
+PROVENANCE binary=broker_plugin sha256=... path=...
 ```
 
-- Small: exactly 4096 bytes.
-- Large: exactly 9 MiB (`9437184` bytes), non-image (`file` reports
-  `text/plain`).
+The same data is written to `$WORK_DIR/run/provenance.json`. A dirty tree is
+recorded and printed; set `WHALEREIN_E2E_REQUIRE_CLEAN=1` to fail on it. Binary
+digests are re-checked after the scenarios, so a replaced binary fails the run.
 
-The script uses the same raw HTTP route as DSH's own file-upload client:
+### Access metrics
+
+Snapshots of `http://127.0.0.1:<access>/metrics` are parsed with a small
+Prometheus-text reader. Per scenario the harness asserts deltas such as:
 
 ```text
-POST /api/session/uploadFileBinary?sessionId=<native-session>&name=<name>
-Content-Type: application/octet-stream
-<body = exact file bytes>
+whalerein_relay_attachment_reservations_total{mode="s3",result="ok"} +1   (cache miss)
+whalerein_relay_attachment_reservations_total{mode="s3",result="ok"} +0   (cache hit)
+whalerein_relay_attachment_ready_bytes_total                         +ciphertext
+whalerein_relay_attachment_plans_total|fetches_total{result="ok"}     >=1 (plan issued)
+whalerein_relay_attachment_verifications_total{result="missing"}     +1 (self-heal)
 ```
 
-No `mediaType` query parameter is sent. DSH's `FileUploadService.uploadStream`
-therefore stores the bytes verbatim instead of normalizing an image. The
-response contains a one-prompt `receiptId` and a content-addressed
-`attachmentId`; the script asserts `attachmentId == "sha256:<fixture sha256>"`.
+Verify caching (D7/A5) is tolerated: a cache hit may legitimately add zero
+verify calls. The harness never asserts `VERIFY_POSTS == 1` as an absolute
+number.
 
-The script then posts one `session/prompt` over the authenticated DSH Web
-cookie:
+### Host metrics (optional contract)
 
-```json
-{
-  "type": "client-request",
-  "rpcId": "<random hex>",
-  "method": "session/prompt",
-  "payload": {
-    "args": {
-      "request": {
-        "requestId": "<same hex>",
-        "sessionId": "session-...",
-        "mode": "queue",
-        "content": [
-          {"type": "text", "text": "Attachment e2e check. Reply OK only; do not read the attached files."},
-          {"type": "file", "receiptId": "<small receipt>"},
-          {"type": "file", "receiptId": "<large receipt>"}
-        ]
-      }
-    }
-  }
-}
+If `WHALEREIN_HUB_METRICS_ADDR` is set, the Host must expose a loopback
+Prometheus endpoint. The minimum family names and the assertions are in
+[`host-metrics-contract.md`](host-metrics-contract.md). Without an endpoint the
+harness records `host_metrics=SKIP`; with an endpoint that lacks the families it
+records `BLOCKED` (an empty endpoint is not evidence). Access metrics are always
+asserted.
+
+### Determinism and isolation
+
+- Random free ports are bound/checked before use; a service that loses a bind
+  race is restarted with a freshly checked port (bounded retries).
+- Each service runs in its own process group; cleanup signals the group, waits
+  and escalates to SIGKILL, then proves no member is alive.
+- The Mosquitto plugin is compiled/copied into the run directory, so concurrent
+  runs never share one mutable `.so`.
+- The DSH bridge bundle is copied into the run directory and installed into a
+  disposable `DSH_HOME`.
+- A single run-wide watchdog enforces `WHALEREIN_E2E_TOTAL_TIMEOUT` and marks a
+  timeout as a failure even if a wait is stuck.
+- A fresh `WORK_DIR` is required (the harness refuses an existing Access DB).
+
+## Credentials and environment
+
+COS variables (never written to tracked files or logs):
+
+```text
+COS_SECRET_ID, COS_SECRET_KEY, COS_SESSION_TOKEN (optional)
+COS_BUCKET, COS_REGION, COS_ENDPOINT
 ```
 
-The model is deliberately asked not to read the files. The acceptance point is
-the committed user message and its attachment refs in DSH history; a model
-response is not required. The script polls `whalerein session history` until
-both attachments are available and writes their opaque references to
-`$WORK_DIR/run/ref-*.txt`.
+They are handed to Access (`WHALEREIN_S3_*` placeholders expanded by Access) and
+to `cos_cleanup` per invocation. They are **not** exported to every child.
 
-## What the Host and Access do
+Useful overrides:
 
-- Access starts from `access/config.example.yaml`; the script changes only the
-  local listeners, database path, broker URLs, storage backend and COS prefix.
-  S3 credentials stay as `${WHALEREIN_S3_*}` placeholders in the YAML and are
-  expanded from the inherited environment.
-- The Host example (`host/adapters/dsh/examples/relay_host.rs`) attaches the
-  live DSH bridge, registers a Host identity, prints a pairing invitation and
-  runs the MQTT relay loop. The CLI pairs with the printed invitation.
-- First download: the Host opens the DSH attachment, spools and encrypts it,
-  reserves `POST /v1/relay/objects`, uploads each signed part directly to COS,
-  and calls `POST /v1/relay/objects/{id}/finish`. The CLI then fetches
-  `GET /v1/relay/objects/{id}` and reads the presigned COS URL directly.
-- Cache hit: before reusing the durable cache row, the Host calls the
-  host-signed `POST /v1/relay/objects/{id}/verify`. Access stats the committed
-  file or COS object with `HeadObject` and answers `204` only when it is present
-  with the reserved length; the route never creates a download plan or returns
-  a provider URL. A `404` is a definitive absence: the Host deletes its cache
-  row and re-materializes the attachment, which adds one new reserve/PUT/finish
-  and a new object id. A verify `5xx` or transport failure fails open to the
-  cached metadata, so a transient Access problem cannot cause a download outage.
-- The superseded Access row from a self-heal stays `ready` until retention
-  cleanup; the Host invalidates only its own cache row and deliberately does not
-  delete the Access/COS object, because another Device may still be reading it.
-  The acceptance run therefore ends with three Access rows but only two live COS
-  objects.
-- The CLI still gets a fresh `GET /v1/relay/objects/{id}` download plan for
-  every cache hit; the verify route is separate and must not be counted as a
-  reserve.
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `WHALEREIN_E2E_TOTAL_TIMEOUT` | `1800` | Whole-run deadline in seconds. |
+| `WHALEREIN_E2E_MIN_FREE_BYTES` | `2147483648` | Refuse to start below this free space on `WORK_DIR`, the repo and `TMPDIR`. |
+| `WHALEREIN_E2E_STRICT` | `0` | `1` makes `BLOCKED` exit 3. |
+| `WHALEREIN_E2E_NO_BUILD` | `0` | `1` reuses `ACCESS_BIN`, `CLI_BIN`, `RELAY_BIN`. |
+| `WHALEREIN_E2E_REQUIRE_CLEAN` | `0` | `1` fails on a dirty git tree. |
+| `WHALEREIN_E2E_DSH_VERSION` | `0.2.2-rc.1` | Exact expected `dsh --version`. |
+| `WHALEREIN_E2E_ALLOW_DSH_VERSION` | `0` | `1` accepts a different DSH version (recorded). |
+| `WHALEREIN_E2E_S3_FORCE_PATH_STYLE` | `0` | `1` uses path style for MinIO; refused for `myqcloud.com`. |
+| `WHALEREIN_E2E_LIMITS_S3` | `0` | `1` runs the 32/33 MiB scenario against COS too. |
+| `WHALEREIN_E2E_MULTIPART_BYTES` | `25165824` | Fixture size for the killed-upload scenario. |
+| `WHALEREIN_HUB_METRICS_ADDR` | auto | Host metrics endpoint, for example `127.0.0.1:9464`. |
 
-Expected default part counts and sizes (the script asserts them):
+`--no-build` is the CI fast path after a normal build. Default builds are
+`go build ./access/cmd/server`, `cargo build -p whalerein-cli`,
+`cargo build -p whalerein-hub-dsh --example relay_host` and the cleanup helper.
 
-| Attachment | Plaintext | Ciphertext | Parts |
-| --- | ---: | ---: | ---: |
-| `wr-e2e-small.txt` | 4096 | 4116 | 1 (`4116`) |
-| `wr-e2e-large.txt` | 9437184 | 9437384 | 2 (`8388608` + `1048776`) |
+## CI recipe
 
-Ciphertext sizes include the 20-byte STREAM final frame. The 8 MiB boundary is
-the Host's part split, not a COS limit.
+```bash
+# Build once, then run the local lifecycle without cloud credentials.
+cargo build -p whalerein-cli
+cargo build -p whalerein-hub-dsh --example relay_host
+go build -o /tmp/whalerein-access ./access/cmd/server
+ACCESS_BIN=/tmp/whalerein-access \
+CLI_BIN=target/debug/whalerein \
+RELAY_BIN=target/debug/examples/relay_host \
+WHALEREIN_E2E_NO_BUILD=1 \
+tools/e2e/attachment-cos/run.sh --backend files --strict
+
+# Optional nightly COS job (secrets injected by the CI secret store).
+WHALEREIN_REQUIRE_COS_TESTS=1 tools/e2e/attachment-cos/run.sh --backend cos --strict
+```
+
+The local run needs `mosquitto`, `dsh`, `python3`, `curl` and a C compiler for
+the broker plugin. It does not need COS credentials, MinIO, a browser or a model
+API key.
 
 ## Cleanup helper
 
-`cos_cleanup.go` uses the same AWS SDK virtual-hosted addressing as Access. It
-refuses an empty or non-run-scoped prefix and never prints credentials or
-signed URLs. `-key` selects exactly one object and rejects any key outside the
-prefix, which the self-heal scenario uses for its out-of-band deletion. The
-helper honors `COS_BUCKET`, `COS_REGION` and `COS_ENDPOINT` like the main script.
-It is used by the script and can be run manually:
+`cos_cleanup.go` lists objects and **incomplete multipart uploads** under one
+run-scoped prefix. ListObjectsV2 alone cannot see an unfinished multipart, so
+every invocation also lists multipart uploads; delete aborts them and fails if
+any object or upload remains.
 
 ```bash
-# inspect one run prefix
 go run ./tools/e2e/attachment-cos/cos_cleanup.go \
-  -prefix whalerein-e2e/attachment-cos/<run-id> -delete=false
+  -prefix whalerein-e2e/attachment-cos/<run-id> -delete=false -multipart
 
-# delete exactly one committed object inside that prefix
 go run ./tools/e2e/attachment-cos/cos_cleanup.go \
   -prefix whalerein-e2e/attachment-cos/<run-id> \
   -key whalerein-e2e/attachment-cos/<run-id>/<object-id> -delete=true
 
-# presence check: exits 0 only when the key exists, and deletes nothing
 go run ./tools/e2e/attachment-cos/cos_cleanup.go \
-  -prefix whalerein-e2e/attachment-cos/<run-id> \
-  -key whalerein-e2e/attachment-cos/<run-id>/<object-id> -delete=false
-
-# delete the whole run prefix and verify zero objects remain
-go run ./tools/e2e/attachment-cos/cos_cleanup.go \
-  -prefix whalerein-e2e/attachment-cos/<run-id>
+  -prefix whalerein-e2e/attachment-cos/<run-id> -delete=true -multipart
 ```
 
-## Manual prerequisites and limits
+The helper refuses an empty/non-run-scoped prefix or a key outside the prefix,
+uses virtual-hosted addressing by default and refuses path style against a
+`myqcloud.com` endpoint. `-force-path-style` (or `COS_FORCE_PATH_STYLE=1`) is
+only for S3-compatible providers such as MinIO.
 
-- The only unavoidable manual step is providing COS credentials and a working
-  local Mosquitto plugin/DSH installation. Everything else is built and
-  orchestrated by the script.
-- The script uses random free local ports and a fresh `DSH_HOME`, Host state,
-  SQLite database and COS prefix per run. It does not touch an existing
-  developer `~/.whalerein` or `DSH_HOME`.
-- This is a local standalone stack, not a Cloud deployment. It proves the real
-  S3/COS object transport and the CLI byte path, not production ingress, TLS
-  termination or multi-node Access.
+## Evidence produced
 
-## Verified run
-
-On 2026-12-01 (Asia/Shanghai) two consecutive runs of this extended script
-against `whalerein-staging-1310819294` exited `0` with `E2E_RESULT=PASS`. The
-deterministic fixtures produced:
-
-| Fixture | Bytes | sha256 |
-| --- | ---: | --- |
-| `wr-e2e-small.txt` | 4096 | `697994798be0042e71802392d2cd21e20abf0f2112a6fc2bece1f76c071a74ad` |
-| `wr-e2e-large.txt` | 9437184 | `f69aeb019e9a1b1866839847d77a76dab974045d830912d85d93424df29e588f` |
-
-Observed accounting from the final run (object ids vary per run):
+On success the script prints `E2E_RESULT=PASS` and `WORK_DIR=...`. On failure it
+prints `E2E_RESULT=FAIL`, keeps the work directory and prints its path. Always
+collect:
 
 ```text
-run prefix: whalerein-e2e/attachment-cos/20261201T153956Z-959e219b
-small: id=d14a0d9833b412765fc21687fa7587af parts=1 ciphertext_bytes=4116
-large: id=f37f6ece6bf296c40186bea240ce1516 parts=2 ciphertext_bytes=9437384
-  (8388608 + 1048776)
-initial: POST /v1/relay/objects=2
-initial cache hits: verify 204=2, verify 404=0
-  second small download: POSTS unchanged at 2
-  second large download: POSTS unchanged at 2
-self-heal: deleted the small COS key out-of-band
-  verify 404=1, POST /v1/relay/objects=3
-  superseded small id=d14a0d9833b412765fc21687fa7587af
-  replacement small id=5ef466d2744e74c4c7ab8a1d5d4c6a85
-  downloaded sha256=697994798be0042e71802392d2cd21e20abf0f2112a6fc2bece1f76c071a74ad
-post-heal cache hit: POSTS unchanged at 3, verify 204=3
-GET /v1/relay/objects/{id}=6
-Access rows=3, live ciphertext bytes=9441500
-COS_OBJECTS=2, COS_REMAINING after cleanup=0
-E2E_RESULT=PASS
+$WORK_DIR/run/provenance.json     revision, dirty state, binary SHAs, deadline, threshold
+$WORK_DIR/run/results.json        per-scenario PASS/SKIP/BLOCKED/DRILL/FAIL + reasons
+$WORK_DIR/run/metrics-access-*.prom
+$WORK_DIR/run/metrics-host-*.prom (when enabled)
+$WORK_DIR/logs/host-*.log, access-*.log, dsh.log, mosquitto.log
 ```
 
-The three Access rows are the superseded small row, its replacement and the
-unchanged large row. COS holds only the replacement and large ciphertext
-objects. Cleanup removes both live objects and verifies zero objects remain.
+`host.log` and `dsh.log` can contain runtime tokens/pairing material; keep the
+work directory private and delete it after diagnosis.
+
+## Known dependencies (reported as BLOCKED, not hidden)
+
+| Dependency | Scenario | Gap |
+| --- | --- | --- |
+| `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS` | `retention` | Host TTL override (B1/N11/D4). |
+| Device-scoped cache key | `devices` | N1/D1; device B currently receives device A's object and gets 403. |
+| Host `/metrics` at `WHALEREIN_HUB_METRICS_ADDR` | `host_metrics` | F1; endpoint and the families in `host-metrics-contract.md`. |
+| Stale-reservation sweep | `multipart` | Access must reconcile a killed upload before `expires_at` (uses `upload_timeout`/`Recover`). |
+| Empty-media normalization | `image` | N7/D9; Host must not cache an empty media type. |
+
+## Not automated here
+
+- Real browser drag/drop and live model turns (E1). The harness uses the same
+  DSH upload HTTP route; see the manual UI drill.
+- AWS S3 and MinIO provider runs (E2). The same script accepts their endpoint
+  and credentials; MinIO is documented in the drill page.
+- Production ingress, TLS, multi-node owner paths and broker HA.
+- Destructive provider policy changes (bucket lifecycle, IAM).
+
+See [`docs/operations/attachment-drills.md`](../../../docs/operations/attachment-drills.md)
+for manual drills (Access restart, DNS, partition, clock skew, ENOSPC,
+S3-compatible providers) and
+[`docs/operations/attachments.md`](../../../docs/operations/attachments.md)
+for the deployment runbook, COS permissions and troubleshooting.

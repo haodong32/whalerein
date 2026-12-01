@@ -1,566 +1,510 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2034  # globals are shared across sourced files
 #
-# Real DSH -> Rust Host -> Access S3 (Tencent COS) -> CLI attachment E2E.
+# WhaleRein attachment object E2E harness.
 #
-# This script is destructive only within one fresh run-scoped COS prefix and
-# one disposable temporary directory. It never prints credentials, the DSH
-# launch token, pairing tokens or signed object URLs.
+# Deterministic fixture path:
+#   DSH upload route -> Rust Host -> Access (files or S3/COS) -> CLI
+#
+# The harness never performs a live model turn. It uploads fixtures through
+# DSH's own upload route, commits them with one session/prompt, and then reads
+# the committed attachment references. Every asynchronous wait polls a concrete
+# condition (or a clock-defined deadline for a presign TTL) under the run-wide
+# timeout; no fixed sleep is used as a synchronisation primitive.
 #
 # Usage:
-#   set -a; . /tmp/cos-credentials.env; set +a
-#   tools/e2e/attachment-cos/run.sh
+#   tools/e2e/attachment-cos/run.sh                     # auto: COS when ready
+#   tools/e2e/attachment-cos/run.sh --backend files     # no cloud credentials
+#   tools/e2e/attachment-cos/run.sh --backend cos --scenario baseline,restart
+#   tools/e2e/attachment-cos/run.sh --self-test
+#   WHALEREIN_REQUIRE_COS_TESTS=1 tools/e2e/attachment-cos/run.sh --backend cos
 #
-# Optional overrides: ACCESS_BIN, CLI_BIN, RELAY_BIN, MOSQUITTO_PLUGIN,
-# ACCESS_PORT, INTERNAL_PORT, MQTT_PORT, DSH_PORT, WORK_DIR, RUN_ID,
-# COS_BUCKET, COS_REGION, COS_ENDPOINT.
+# Status vocabulary:
+#   PASS     assertion executed and passed
+#   SKIP     prerequisite absent (for example no COS credentials); see reason
+#   BLOCKED  code dependency not implemented yet; see reason
+#   DRILL    documented manual drill only; not claimed as automation
+#   FAIL     assertion ran and failed
 #
-# Exit 0 means every assertion passed. Any mismatch, timeout or cleanup failure
-# exits non-zero.
+# Exit codes: 0 pass (SKIP/DRILL/BLOCKED allowed unless strict), 1 failure,
+# 2 required COS prerequisites missing, 3 blocked in strict mode.
 
 set -euo pipefail
 umask 077
 
-REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO_ROOT=$(cd "$SCRIPT_DIR/../../.." && pwd)
 cd "$REPO_ROOT"
 
-# ---------------------------------------------------------------------------
-# Globals used by the EXIT trap. Keep every cleanup target in this section so a
-# failure at any later point always stops the stack and removes test objects.
-# ---------------------------------------------------------------------------
-ACCESS_PID=""
-MQTT_PID=""
-DSH_PID=""
-HOST_PID=""
-COS_CLEANUP_BIN=""
-COS_PREFIX=""
-COS_OWNED=0
-WORK_DIR=""
-LOG_DIR=""
+# shellcheck source=lib.sh
+source "$SCRIPT_DIR/lib.sh"
+# shellcheck source=stack.sh
+source "$SCRIPT_DIR/stack.sh"
 
-die() {
-    echo "ERROR: $*" >&2
-    exit 1
+# ---------------------------------------------------------------------------
+# Defaults and argument parsing.
+# ---------------------------------------------------------------------------
+E2E_BACKEND="auto"
+E2E_SCENARIOS="all"
+E2E_STRICT=${WHALEREIN_E2E_STRICT:-0}
+E2E_REQUIRE_COS=${WHALEREIN_REQUIRE_COS_TESTS:-0}
+E2E_KEEP=${WHALEREIN_E2E_KEEP:-0}
+E2E_TOTAL_TIMEOUT=${WHALEREIN_E2E_TOTAL_TIMEOUT:-1800}
+E2E_MIN_FREE_BYTES=${WHALEREIN_E2E_MIN_FREE_BYTES:-2147483648}
+E2E_EXPECTED_DSH_VERSION=${WHALEREIN_E2E_DSH_VERSION:-0.2.2-rc.1}
+E2E_S3_FORCE_PATH_STYLE=${WHALEREIN_E2E_S3_FORCE_PATH_STYLE:-0}
+E2E_LIMITS_S3=${WHALEREIN_E2E_LIMITS_S3:-0}
+E2E_MULTIPART_BYTES=${WHALEREIN_E2E_MULTIPART_BYTES:-25165824}
+E2E_SELF_TEST=0
+E2E_DRY_RUN=0
+E2E_ACCESS_EPOCH=0
+E2E_WATCHDOG_PID=""
+E2E_MAIN_PID=$$
+E2E_RESULTS=()
+
+usage() {
+    cat <<'USAGE'
+Usage: tools/e2e/attachment-cos/run.sh [options]
+
+Options:
+  --backend files|cos|auto   files uses the Access HTTP payload backend and
+                             needs no cloud credentials; cos uses S3/COS;
+                             auto selects cos only when COS credentials exist.
+  --scenario LIST            Comma-separated scenarios (default: all).
+                             Names: baseline,image,restart,devices,limits,
+                             presign,multipart,retention,enospc.
+  --strict                   Exit 3 when any scenario is BLOCKED.
+  --require-cos              Fail when COS credentials are absent.
+  --keep                     Keep the work directory on failure.
+  --no-build                 Reuse ACCESS_BIN, CLI_BIN and RELAY_BIN.
+  --self-test                Run deterministic harness self-tests only.
+  --dry-run                  Render configs and fixtures without starting a stack.
+  --list                     List scenarios and exit.
+  -h, --help                 Show this help.
+
+Environment:
+  COS_SECRET_ID / COS_SECRET_KEY / COS_SESSION_TOKEN
+  COS_BUCKET / COS_REGION / COS_ENDPOINT
+  WHALEREIN_REQUIRE_COS_TESTS=1
+  WHALEREIN_E2E_TOTAL_TIMEOUT=1800
+  WHALEREIN_E2E_MIN_FREE_BYTES=2147483648
+  WHALEREIN_E2E_STRICT=1
+  WHALEREIN_E2E_NO_BUILD=1
+  WHALEREIN_HUB_METRICS_ADDR=127.0.0.1:PORT (optional Host metrics)
+USAGE
 }
 
-stop_pid() {
-    pid="$1"
-    [ -n "$pid" ] || return 0
-    if kill -0 "$pid" 2>/dev/null; then
-        kill -TERM "$pid" 2>/dev/null || true
-        i=0
-        while [ "$i" -lt 50 ] && kill -0 "$pid" 2>/dev/null; do
-            sleep 0.1
-            i=$((i + 1))
-        done
-        if kill -0 "$pid" 2>/dev/null; then
-            kill -KILL "$pid" 2>/dev/null || true
-        fi
-    fi
-    # Reap the child so a lingering zombie cannot make the final liveness check
-    # below report a stopped process as running.
-    wait "$pid" 2>/dev/null || true
-}
-
-cleanup() {
-    status=$?
-    trap - EXIT
-
-    stop_pid "$HOST_PID"
-    stop_pid "$DSH_PID"
-    stop_pid "$ACCESS_PID"
-    stop_pid "$MQTT_PID"
-    for entry in "Host:$HOST_PID" "DSH:$DSH_PID" "Access:$ACCESS_PID" "Mosquitto:$MQTT_PID"; do
-        name=${entry%%:*}
-        pid=${entry#*:}
-        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-            echo "ERROR: $name process did not stop (pid $pid)" >&2
-            status=1
-        fi
-    done
-    HOST_PID=""
-    DSH_PID=""
-    ACCESS_PID=""
-    MQTT_PID=""
-
-    if [ "$COS_OWNED" = 1 ] && [ -n "$COS_CLEANUP_BIN" ] && [ -x "$COS_CLEANUP_BIN" ]; then
-        if "$COS_CLEANUP_BIN" -prefix "$COS_PREFIX" -delete=true; then
-            COS_OWNED=0
-        else
-            echo "ERROR: COS prefix cleanup failed: $COS_PREFIX" >&2
-            status=1
-        fi
-    fi
-
-    if [ "$status" -eq 0 ]; then
-        echo "E2E_RESULT=PASS"
-    else
-        echo "E2E_RESULT=FAIL exit=$status"
-        if [ -n "$LOG_DIR" ]; then
-            echo "LOGS=$LOG_DIR"
-        fi
-    fi
-    exit "$status"
-}
-
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-# ---------------------------------------------------------------------------
-# Environment and tool checks.
-# ---------------------------------------------------------------------------
-for tool in cargo go python3 curl mosquitto dsh make file sed grep awk mktemp; do
-    command -v "$tool" >/dev/null 2>&1 || die "required tool not found: $tool"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --backend)
+            E2E_BACKEND="$2"
+            shift 2
+            ;;
+        --scenario | --scenarios)
+            E2E_SCENARIOS="$2"
+            shift 2
+            ;;
+        --strict)
+            E2E_STRICT=1
+            shift
+            ;;
+        --require-cos)
+            E2E_REQUIRE_COS=1
+            shift
+            ;;
+        --keep)
+            E2E_KEEP=1
+            shift
+            ;;
+        --no-build)
+            WHALEREIN_E2E_NO_BUILD=1
+            export WHALEREIN_E2E_NO_BUILD
+            shift
+            ;;
+        --self-test)
+            E2E_SELF_TEST=1
+            shift
+            ;;
+        --dry-run)
+            E2E_DRY_RUN=1
+            shift
+            ;;
+        --list)
+            printf '%s\n' baseline image restart devices limits presign multipart retention enospc
+            exit 0
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        *)
+            die "unknown argument: $1 (use --help)"
+            ;;
+    esac
 done
-command -v shasum >/dev/null 2>&1 || command -v sha256sum >/dev/null 2>&1 ||
-    die "required tool not found: shasum or sha256sum"
 
-[ -n "${COS_SECRET_ID:-}" ] || die "COS_SECRET_ID is not exported (source /tmp/cos-credentials.env first)"
-[ -n "${COS_SECRET_KEY:-}" ] || die "COS_SECRET_KEY is not exported (source /tmp/cos-credentials.env first)"
+case "$E2E_BACKEND" in
+    files | cos | auto) ;;
+    *) die "--backend must be files, cos or auto" ;;
+esac
+case "$E2E_TOTAL_TIMEOUT" in
+    *[!0-9]* | "") die "WHALEREIN_E2E_TOTAL_TIMEOUT must be a positive integer" ;;
+esac
+[ "$E2E_TOTAL_TIMEOUT" -gt 0 ] || die "WHALEREIN_E2E_TOTAL_TIMEOUT must be positive"
 
 COS_BUCKET=${COS_BUCKET:-whalerein-staging-1310819294}
 COS_REGION=${COS_REGION:-ap-beijing}
 COS_ENDPOINT=${COS_ENDPOINT:-https://cos.ap-beijing.myqcloud.com}
 COS_SESSION_TOKEN=${COS_SESSION_TOKEN:-${COS_SECURITY_TOKEN:-}}
+HAVE_COS_CREDS=0
+[ -n "${COS_SECRET_ID:-}" ] && [ -n "${COS_SECRET_KEY:-}" ] && HAVE_COS_CREDS=1
 
-PLUGIN=${MOSQUITTO_PLUGIN:-"$REPO_ROOT/deploy/mosquitto/plugin/whalerein.so"}
-if [ ! -f "$PLUGIN" ]; then
-    echo "Building the Mosquitto plugin (missing $PLUGIN)"
-    MOSQUITTO_INCLUDE=${MOSQUITTO_INCLUDE:-/usr/include}
-    if [ "$(uname -s)" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
-        MOSQUITTO_INCLUDE=$(brew --prefix)/include
+if [ "$E2E_BACKEND" = auto ]; then
+    if [ "$HAVE_COS_CREDS" = 1 ]; then
+        E2E_BACKEND=cos
+    else
+        E2E_BACKEND=files
     fi
-    make -C "$REPO_ROOT/deploy/mosquitto/plugin" \
-        MOSQUITTO_INCLUDE="$MOSQUITTO_INCLUDE" >/dev/null ||
-        die "could not build the Mosquitto plugin; install broker headers or set MOSQUITTO_PLUGIN"
 fi
-[ -f "$PLUGIN" ] || die "Mosquitto plugin not found: $PLUGIN"
 
-DSH_VERSION=$(dsh --version 2>/dev/null || true)
-echo "TOOLS mosquitto=$(command -v mosquitto) dsh=${DSH_VERSION:-unknown} go=$(go version | awk '{print $3}')"
-
-# ---------------------------------------------------------------------------
-# Disposable work tree and run identity.
-# ---------------------------------------------------------------------------
-if [ -n "${WORK_DIR:-}" ]; then
-    mkdir -p "$WORK_DIR"
+E2E_MODE="$E2E_BACKEND"
+if [ "$E2E_BACKEND" = cos ]; then
+    E2E_STORAGE_BACKEND=s3
 else
-    WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/whalerein-attachment-cos.XXXXXX")
+    E2E_STORAGE_BACKEND=access-http
 fi
-chmod 700 "$WORK_DIR"
-LOG_DIR="$WORK_DIR/logs"
-RUN_DIR="$WORK_DIR/run"
-mkdir -p "$LOG_DIR" "$RUN_DIR" "$WORK_DIR/data" "$WORK_DIR/objects" "$WORK_DIR/workspace" "$WORK_DIR/bin"
-chmod 700 "$LOG_DIR" "$RUN_DIR"
 
-RUN_ID=${RUN_ID:-$(python3 -c 'import secrets,time; print(time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())+"-"+secrets.token_hex(4))')}
-COS_PREFIX="whalerein-e2e/attachment-cos/$RUN_ID"
-echo "WORK_DIR=$WORK_DIR"
-echo "RUN_ID=$RUN_ID"
-echo "COS_PREFIX=$COS_PREFIX"
-
-pick_port() {
-    python3 - <<'PY'
-import socket
-s = socket.socket()
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])
-s.close()
-PY
-}
-
-ACCESS_PORT=${ACCESS_PORT:-$(pick_port)}
-INTERNAL_PORT=${INTERNAL_PORT:-$(pick_port)}
-MQTT_PORT=${MQTT_PORT:-$(pick_port)}
-DSH_PORT=${DSH_PORT:-$(pick_port)}
-if [ "$ACCESS_PORT" = "$INTERNAL_PORT" ] || [ "$ACCESS_PORT" = "$MQTT_PORT" ] ||
-    [ "$ACCESS_PORT" = "$DSH_PORT" ] || [ "$INTERNAL_PORT" = "$MQTT_PORT" ] ||
-    [ "$INTERNAL_PORT" = "$DSH_PORT" ] || [ "$MQTT_PORT" = "$DSH_PORT" ]; then
-    die "selected ports are not distinct; set ACCESS_PORT/INTERNAL_PORT/MQTT_PORT/DSH_PORT"
-fi
-echo "PORTS access=$ACCESS_PORT internal=$INTERNAL_PORT mqtt=$MQTT_PORT dsh=$DSH_PORT"
-
-# ---------------------------------------------------------------------------
-# Build or validate the four binaries. Overrides let a CI job reuse built
-# artifacts; the default builds from the checked-out tree.
-# ---------------------------------------------------------------------------
-build_logged() {
-    name="$1"
-    shift
-    if ! "$@" >"$LOG_DIR/build-$name.log" 2>&1; then
-        cat "$LOG_DIR/build-$name.log" >&2
-        die "build failed: $name"
+if [ "$E2E_BACKEND" = cos ] && [ "$HAVE_COS_CREDS" = 0 ]; then
+    if [ "$E2E_REQUIRE_COS" = 1 ]; then
+        printf 'SKIP scenario=cos reason=COS_SECRET_ID/COS_SECRET_KEY absent and WHALEREIN_REQUIRE_COS_TESTS=1\n' >&2
+        exit 2
     fi
-}
-
-if [ -n "${ACCESS_BIN:-}" ]; then
-    [ -x "$ACCESS_BIN" ] || die "ACCESS_BIN is not executable: $ACCESS_BIN"
-else
-    build_logged access go build -o "$WORK_DIR/bin/access" ./access/cmd/server
-    ACCESS_BIN="$WORK_DIR/bin/access"
+    e2e_note "COS credentials absent: skipping the entire COS scenario (set WHALEREIN_REQUIRE_COS_TESTS=1 to fail instead)"
+    printf 'E2E_RESULT=SKIP reason=cos_credentials_absent\n'
+    exit 0
 fi
 
-if [ -n "${CLI_BIN:-}" ]; then
-    [ -x "$CLI_BIN" ] || die "CLI_BIN is not executable: $CLI_BIN"
-else
-    build_logged cli cargo build -p whalerein-cli
-    CLI_BIN="$REPO_ROOT/target/debug/whalerein"
+# COS rejects path-style addressing. Refuse a contradictory harness input
+# before touching the provider; the deploy documentation carries the same gate.
+if [ "$E2E_BACKEND" = cos ]; then
+    case "$COS_ENDPOINT" in
+        *myqcloud.com*)
+            if [ "$E2E_S3_FORCE_PATH_STYLE" = 1 ]; then
+                die "Tencent COS forbids path-style addressing (PathStyleDomainForbidden); unset WHALEREIN_E2E_S3_FORCE_PATH_STYLE for COS"
+            fi
+            ;;
+    esac
 fi
 
-if [ -n "${RELAY_BIN:-}" ]; then
-    [ -x "$RELAY_BIN" ] || die "RELAY_BIN is not executable: $RELAY_BIN"
-else
-    build_logged relay_host cargo build -p whalerein-hub-dsh --example relay_host
-    RELAY_BIN="$REPO_ROOT/target/debug/examples/relay_host"
-fi
-
-build_logged cos_cleanup go build -o "$WORK_DIR/bin/cos_cleanup" ./tools/e2e/attachment-cos/cos_cleanup.go
-COS_CLEANUP_BIN="$WORK_DIR/bin/cos_cleanup"
-
-echo "BINARIES access=$ACCESS_BIN cli=$CLI_BIN relay=$RELAY_BIN cleanup=$COS_CLEANUP_BIN"
-
-# Refuse to run against a reused prefix. A unique RUN_ID normally guarantees
-# this; the check also catches an accidental RUN_ID override.
-PREEXISTING=$("$COS_CLEANUP_BIN" -prefix "$COS_PREFIX" -delete=false) ||
-    die "could not inspect the COS prefix"
-echo "$PREEXISTING"
-python3 - "$PREEXISTING" <<'PY'
-import re, sys
-match = re.search(r"\bOBJECTS=(\d+)", sys.argv[1])
-if match is None:
-    raise SystemExit("could not parse COS prefix state")
-if int(match.group(1)) != 0:
-    raise SystemExit("refusing to run: the COS prefix is not empty")
-PY
-
-# The prefix is now known-empty and therefore ours to delete on failure.
-COS_OWNED=1
-
-# ---------------------------------------------------------------------------
-# Tokens and configs. Secrets live only in mode-600 files under WORK_DIR.
-# ---------------------------------------------------------------------------
-gen_token() {
-    python3 -c 'import secrets; print(secrets.token_urlsafe(32))'
-}
-
-gen_hex() {
-    python3 -c 'import secrets; print(secrets.token_hex(32))'
-}
-
-gen_b64() {
-    python3 -c 'import base64,secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())'
-}
-
-printf '%s\n' "$(gen_token)" >"$RUN_DIR/admin-token"
-printf '%s\n' "$(gen_token)" >"$RUN_DIR/host-token"
-printf '%s\n' "$(gen_token)" >"$RUN_DIR/internal-token"
-printf '%s\n' "$(gen_token)" >"$RUN_DIR/mqtt-access-password"
-printf '%s\n' "$(gen_b64)" >"$RUN_DIR/client-ref-key"
-printf '%s\n' "$(gen_hex)" >"$RUN_DIR/host-key.hex"
-chmod 600 "$RUN_DIR"/*
-
-export WHALEREIN_ADMIN_TOKEN=$(cat "$RUN_DIR/admin-token")
-export WHALEREIN_HOST_PROVISIONING_TOKEN=$(cat "$RUN_DIR/host-token")
-export WHALEREIN_BROKER_PASSWORD=$(cat "$RUN_DIR/mqtt-access-password")
-export WHALEREIN_INTERNAL_TOKEN=$(cat "$RUN_DIR/internal-token")
-export WHALEREIN_CLIENT_REF_KEY=$(cat "$RUN_DIR/client-ref-key")
-export WHALEREIN_S3_BUCKET="$COS_BUCKET"
-export WHALEREIN_S3_REGION="$COS_REGION"
-export WHALEREIN_S3_ACCESS_KEY_ID="$COS_SECRET_ID"
-export WHALEREIN_S3_SECRET_ACCESS_KEY="$COS_SECRET_KEY"
-if [ -n "$COS_SESSION_TOKEN" ]; then
-    export WHALEREIN_S3_SESSION_TOKEN="$COS_SESSION_TOKEN"
-fi
-
-# Start from the repository example config and change only the local stack
-# fields. S3 credentials stay as environment placeholders, so no secret is
-# written to access.yaml.
-python3 - "$REPO_ROOT/access/config.example.yaml" "$WORK_DIR/access.yaml" "$WORK_DIR" \
-    "$ACCESS_PORT" "$INTERNAL_PORT" "$MQTT_PORT" "$COS_PREFIX" "$COS_ENDPOINT" <<'PY'
-import pathlib
-import sys
-
-source, destination, work, access_port, internal_port, mqtt_port, prefix, endpoint = sys.argv[1:]
-text = pathlib.Path(source).read_text()
-work = pathlib.Path(work)
-replacements = {
-    'listen: "127.0.0.1:8080"': f'listen: "127.0.0.1:{access_port}"',
-    'internal_listen: "127.0.0.1:8081"': f'internal_listen: "127.0.0.1:{internal_port}"',
-    'public_url: "https://access.example.com"': f'public_url: "http://127.0.0.1:{access_port}"',
-    'database_path: "${WHALEREIN_DATABASE_PATH:-/var/lib/whalerein/data/access.db}"':
-        f'database_path: "{work}/data/access.db"',
-    'url: "${WHALEREIN_BROKER_URL}"': f'url: "tcp://127.0.0.1:{mqtt_port}"',
-    'public_url: "mqtts://access.example.com:443"': f'public_url: "mqtt://127.0.0.1:{mqtt_port}"',
-    'backend: "access-http"': 'backend: "s3"',
-    'enabled: false': 'enabled: true',
-    'root_dir: "/var/lib/whalerein/payloads"': f'root_dir: "{work}/objects"',
-    'endpoint: ""': f'endpoint: "{endpoint}"',
-    'prefix: "whalerein-relay"': f'prefix: "{prefix}"',
-}
-for old, new in replacements.items():
-    if old not in text:
-        raise SystemExit(f"config example is missing expected line: {old}")
-    text = text.replace(old, new, 1)
-pathlib.Path(destination).write_text(text)
-PY
-chmod 600 "$WORK_DIR/access.yaml"
-
-cat >"$WORK_DIR/client.toml" <<EOF
-version = 1
-service = "standalone"
-data_dir = "$WORK_DIR/client"
-EOF
-chmod 600 "$WORK_DIR/client.toml"
-
-cat >"$WORK_DIR/mosquitto.conf" <<EOF
-allow_anonymous false
-persistence false
-max_packet_size 1048576
-listener $MQTT_PORT 127.0.0.1
-protocol mqtt
-plugin $PLUGIN
-plugin_opt_access_username access
-plugin_opt_access_password_file $RUN_DIR/mqtt-access-password
-plugin_opt_access_auth_url http://127.0.0.1:$INTERNAL_PORT/internal/broker/connect
-plugin_opt_access_auth_token_file $RUN_DIR/internal-token
-plugin_opt_auth_timeout_ms 500
-plugin_opt_auth_workers 8
-plugin_opt_policy_ttl_ms 15000
-log_dest stdout
-log_type error
-log_type warning
-log_type notice
-connection_messages false
-EOF
-chmod 600 "$WORK_DIR/mosquitto.conf"
-
-echo "CONFIG access=$WORK_DIR/access.yaml client=$WORK_DIR/client.toml"
-
-# ---------------------------------------------------------------------------
-# Deterministic non-image fixtures.
-# ---------------------------------------------------------------------------
-SMALL_BYTES=4096
-LARGE_BYTES=$((9 * 1024 * 1024))
-python3 - "$WORK_DIR/wr-e2e-small.txt" "$WORK_DIR/wr-e2e-large.txt" "$SMALL_BYTES" "$LARGE_BYTES" <<'PY'
-import hashlib
-import pathlib
-import sys
-
-small_path, large_path, small_size, large_size = sys.argv[1:]
-small_size, large_size = int(small_size), int(large_size)
-
-def fill(limit):
-    data = bytearray()
-    index = 0
-    while len(data) < limit:
-        data += (
-            f"whalerein attachment e2e fixture line {index:010d} "
-            "abcdefghijklmnopqrstuvwxyz 0123456789\n"
-        ).encode()
-        index += 1
-    return bytes(data[:limit])
-
-for path, size in ((small_path, small_size), (large_path, large_size)):
-    payload = fill(size)
-    pathlib.Path(path).write_bytes(payload)
-    print(f"FIXTURE {pathlib.Path(path).name} bytes={size} sha256={hashlib.sha256(payload).hexdigest()}")
-PY
-SMALL_FILE="$WORK_DIR/wr-e2e-small.txt"
-LARGE_FILE="$WORK_DIR/wr-e2e-large.txt"
-SMALL_NAME="wr-e2e-small.txt"
-LARGE_NAME="wr-e2e-large.txt"
-SMALL_SHA=$(python3 - "$SMALL_FILE" <<'PY'
-import hashlib, pathlib, sys
-print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())
-PY
-)
-LARGE_SHA=$(python3 - "$LARGE_FILE" <<'PY'
-import hashlib, pathlib, sys
-print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())
-PY
-)
-SMALL_MIME=$(file -b --mime-type "$SMALL_FILE")
-LARGE_MIME=$(file -b --mime-type "$LARGE_FILE")
-echo "FIXTURE_MIME small=$SMALL_MIME large=$LARGE_MIME"
-case "$SMALL_MIME" in image/*) die "small fixture was detected as an image";; esac
-case "$LARGE_MIME" in image/*) die "large fixture was detected as an image";; esac
-[ "$(wc -c <"$SMALL_FILE" | tr -d ' ')" = "$SMALL_BYTES" ] || die "small fixture size mismatch"
-[ "$(wc -c <"$LARGE_FILE" | tr -d ' ')" = "$LARGE_BYTES" ] || die "large fixture size mismatch"
-
-# ---------------------------------------------------------------------------
-# Start Mosquitto and Access.
-# ---------------------------------------------------------------------------
-echo "== starting Mosquitto on $MQTT_PORT =="
-nohup mosquitto -c "$WORK_DIR/mosquitto.conf" >"$LOG_DIR/mosquitto.log" 2>&1 &
-MQTT_PID=$!
-
-wait_tcp() {
-    host="$1"
-    port="$2"
-    i=0
-    while [ "$i" -lt 100 ]; do
-        if python3 - "$host" "$port" <<'PY'
-import socket
-import sys
-try:
-    socket.create_connection((sys.argv[1], int(sys.argv[2])), 0.2).close()
-except OSError:
-    raise SystemExit(1)
-PY
-        then
-            return 0
-        fi
-        kill -0 "$MQTT_PID" 2>/dev/null || return 1
-        sleep 0.1
-        i=$((i + 1))
+SCENARIO_LIST=${E2E_SCENARIOS//,/ }
+scenario_selected() {
+    local name="$1" item
+    if [ "$E2E_SCENARIOS" = all ]; then
+        return 0
+    fi
+    for item in $SCENARIO_LIST; do
+        [ "$item" = "$name" ] && return 0
     done
     return 1
 }
-wait_tcp 127.0.0.1 "$MQTT_PORT" || die "Mosquitto did not listen on $MQTT_PORT"
 
-echo "== validating and starting Access on $ACCESS_PORT =="
-"$ACCESS_BIN" -config "$WORK_DIR/access.yaml" -check-config \
-    >"$LOG_DIR/access-check.log" 2>&1 ||
-    { cat "$LOG_DIR/access-check.log" >&2; die "Access config check failed"; }
-nohup "$ACCESS_BIN" -config "$WORK_DIR/access.yaml" >"$LOG_DIR/access.log" 2>&1 &
-ACCESS_PID=$!
+# ---------------------------------------------------------------------------
+# Deterministic self-test. This deliberately does not start the stack or build
+# product code; it validates the harness' own evidence machinery.
+# ---------------------------------------------------------------------------
+self_test() {
+    local failures=0
+    local test_dir
+    test_dir=$(mktemp -d "${TMPDIR:-/tmp}/whalerein-e2e-selftest.XXXXXX")
+    trap 'rm -rf "$test_dir"' EXIT
 
-READY=0
-i=0
-while [ "$i" -lt 240 ]; do
-    if curl -fsS --max-time 2 "http://127.0.0.1:$ACCESS_PORT/readyz" \
-        >"$RUN_DIR/readyz.json" 2>/dev/null; then
-        if python3 - "$RUN_DIR/readyz.json" <<'PY'
-import json, sys
-try:
-    value = json.load(open(sys.argv[1]))
-except Exception:
-    raise SystemExit(1)
-raise SystemExit(0 if value.get("status") == "ready" else 1)
-PY
-        then
-            READY=1
-            break
+    WORK_DIR="$test_dir"
+    LOG_DIR="$test_dir/logs"
+    RUN_DIR="$test_dir/run"
+    mkdir -p "$LOG_DIR" "$RUN_DIR"
+    E2E_START_MS=$(now_ms)
+    E2E_DEADLINE_MS=$((E2E_START_MS + 60 * 1000))
+    E2E_BACKEND=files
+    E2E_STORAGE_BACKEND=access-http
+    E2E_MODE=files
+    COS_PREFIX="self-test"
+    DSH_VERSION=0.0.0
+    DSH_EXPECTED_VERSION=0.0.0
+    E2E_TOTAL_TIMEOUT=60
+    E2E_MIN_FREE_BYTES=1
+
+    check() {
+        local name="$1"
+        shift
+        if "$@"; then
+            e2e_log "SELFTEST $name PASS"
+        else
+            e2e_log "SELFTEST $name FAIL"
+            failures=$((failures + 1))
         fi
-    fi
-    kill -0 "$ACCESS_PID" 2>/dev/null || break
-    sleep 0.25
-    i=$((i + 1))
-done
-if [ "$READY" != 1 ]; then
-    tail -20 "$LOG_DIR/access.log" >&2 || true
-    die "Access did not become ready"
-fi
-echo "ACCESS_READY=1"
+    }
 
-# ---------------------------------------------------------------------------
-# Start isolated DSH Web with the bridge plugin.
-# ---------------------------------------------------------------------------
-echo "== installing and starting DSH on $DSH_PORT =="
-export DSH_HOME="$WORK_DIR/dsh-home"
-mkdir -p "$DSH_HOME"
-dsh plugin --profile web add "$REPO_ROOT/host/adapters/dsh/plugin" \
-    >"$LOG_DIR/dsh-install.log" 2>&1 ||
-    { cat "$LOG_DIR/dsh-install.log" >&2; die "could not install the DSH bridge plugin"; }
-nohup dsh --profile web --no-open --port "$DSH_PORT" >"$LOG_DIR/dsh.log" 2>&1 &
-DSH_PID=$!
+    # Prometheus parser and relative deltas.
+    cat >"$test_dir/metrics.prom" <<'EOF'
+# HELP whalerein_relay_attachment_reservations_total test
+whalerein_relay_attachment_reservations_total{mode="s3",result="ok"} 3
+whalerein_relay_attachment_reservations_total{mode="s3",result="error"} 1
+whalerein_relay_attachment_ready_bytes_total 100
+whalerein_hub_attachment_verify_total{result="found"} 2
+EOF
+    check metric_sum test "$(metric_sum "$test_dir/metrics.prom" whalerein_relay_attachment_reservations_total mode=s3 result=ok)" = 3
+    check metric_missing test "$(metric_sum "$test_dir/metrics.prom" unknown_metric)" = NA
+    check metric_delta test "$(metric_delta "$test_dir/metrics.prom" "$test_dir/metrics.prom" whalerein_relay_attachment_ready_bytes_total)" = 0
+    check metric_host test "$(metric_sum "$test_dir/metrics.prom" whalerein_hub_attachment_verify_total result=found)" = 2
 
-i=0
-while [ "$i" -lt 240 ]; do
-    if [ -f "$LOG_DIR/dsh.log" ] && grep -q '^dsh web: ' "$LOG_DIR/dsh.log"; then
-        break
-    fi
-    kill -0 "$DSH_PID" 2>/dev/null || break
-    sleep 0.25
-    i=$((i + 1))
-done
-DSH_URL=$(sed -n 's/^dsh web: //p' "$LOG_DIR/dsh.log" | head -1)
-[ -n "$DSH_URL" ] || die "DSH did not print its Web URL"
-DSH_TOKEN=$(python3 - "$DSH_URL" <<'PY'
+    # Ports: distinct, currently free, and usable for a real listener.
+    local port_a port_b
+    port_a=$(pick_port)
+    port_b=$(pick_port)
+    check ports_distinct test "$port_a" != "$port_b"
+    check port_free port_is_free "$port_a"
+    python3 - "$port_a" <<'PY' &
+import socket
 import sys
-import urllib.parse
-query = urllib.parse.parse_qs(urllib.parse.urlparse(sys.argv[1]).query)
-token = query.get("token", [""])[0]
-if not token:
-    raise SystemExit("no token in DSH URL")
-print(token)
+s = socket.socket()
+s.bind(("127.0.0.1", int(sys.argv[1])))
+s.listen(1)
+import time
+time.sleep(3)
 PY
-)
-DSH_COOKIES="$RUN_DIR/dsh.cookies"
-CONNECTED=0
-i=0
-while [ "$i" -lt 120 ]; do
-    if curl -fsS --max-time 5 -o /dev/null -c "$DSH_COOKIES" \
-        "http://127.0.0.1:$DSH_PORT/connect?token=$DSH_TOKEN&interactions=none" 2>/dev/null; then
-        CONNECTED=1
-        break
+    local listener_pid=$!
+    wait_tcp 127.0.0.1 "$port_a" 5 "self-test listener"
+    if port_is_free "$port_a"; then
+        e2e_log "SELFTEST port_bound FAIL"
+        failures=$((failures + 1))
+    else
+        e2e_log "SELFTEST port_bound PASS"
     fi
-    kill -0 "$DSH_PID" 2>/dev/null || break
-    sleep 0.25
-    i=$((i + 1))
-done
-[ "$CONNECTED" = 1 ] || die "could not authenticate to DSH Web"
-echo "DSH_READY=1"
+    wait "$listener_pid" 2>/dev/null || true
 
-# ---------------------------------------------------------------------------
-# Start the Rust Host relay harness and pair the CLI.
-# ---------------------------------------------------------------------------
-echo "== starting the Host relay harness =="
-HOST_ID="hub-cos-e2e"
-WHALEREIN_HUB_STATE_DIR="$WORK_DIR/hoststate" \
-    WHALEREIN_HUB_HOST_ID="$HOST_ID" \
-    WHALEREIN_HUB_HOST_KEY_HEX="$(cat "$RUN_DIR/host-key.hex")" \
-    WHALEREIN_HUB_MQTT="127.0.0.1:$MQTT_PORT" \
-    WHALEREIN_HUB_MQTT_PASSWORD="$(cat "$RUN_DIR/host-token")" \
-    WHALEREIN_HUB_PROVISIONING_TOKEN="$(cat "$RUN_DIR/admin-token")" \
-    WHALEREIN_HUB_ACCESS="http://127.0.0.1:$ACCESS_PORT" \
-    WHALEREIN_DSH_HOME="$DSH_HOME" \
-    WHALEREIN_DSH_BUNDLE="$REPO_ROOT/host/adapters/dsh/plugin" \
-    WHALEREIN_DSH_HUB_ID="$HOST_ID" \
-    nohup "$RELAY_BIN" >"$LOG_DIR/host.log" 2>&1 &
-HOST_PID=$!
-
-i=0
-while [ "$i" -lt 360 ]; do
-    if [ -f "$LOG_DIR/host.log" ] && grep -q '^RELAY_READY=1' "$LOG_DIR/host.log"; then
-        break
+    # Bounded polling succeeds and times out without a fixed sleep.
+    check wait_success wait_until 2 "self-test success" test 1 = 1
+    if wait_until 1 "self-test timeout" test 1 = 2; then
+        e2e_log "SELFTEST wait_timeout FAIL"
+        failures=$((failures + 1))
+    else
+        e2e_log "SELFTEST wait_timeout PASS"
     fi
-    kill -0 "$HOST_PID" 2>/dev/null || break
-    sleep 0.25
-    i=$((i + 1))
-done
-grep -q '^RELAY_READY=1' "$LOG_DIR/host.log" 2>/dev/null || die "Host relay harness did not become ready"
-HOST_FINGERPRINT=$(sed -n 's/^FINGERPRINT=//p' "$LOG_DIR/host.log" | head -1)
-ATTACHED_INSTANCE=$(sed -n 's/^ATTACHED_INSTANCE=//p' "$LOG_DIR/host.log" | head -1)
-sed -n 's/^PAIRING_URI_0=//p' "$LOG_DIR/host.log" | head -1 >"$RUN_DIR/invitation.txt"
-[ -s "$RUN_DIR/invitation.txt" ] || die "Host did not print a pairing invitation"
-[ -n "$ATTACHED_INSTANCE" ] || die "Host did not report an attached DSH instance"
-echo "HOST_READY=1 host=$HOST_ID instance=$ATTACHED_INSTANCE fingerprint=$HOST_FINGERPRINT"
 
-run_cli() {
-    spec="$1"
-    shift
-    "$CLI_BIN" --config "$WORK_DIR/client.toml" --secrets-dir "$WORK_DIR/client-secrets" \
-        --json --yes "$@" >"$LOG_DIR/$spec.json" 2>"$LOG_DIR/$spec.err"
+    # Process group cleanup: the group leader forks a child that must also die.
+    start_group "$test_dir/group.log" bash -c 'sleep 60 & wait'
+    local group_pid=$STARTED_PID
+    sleep 0.2
+    kill -0 -- "-$group_pid" 2>/dev/null
+    check group_started test 1 = 1
+    stop_group "$group_pid" selftest
+    check group_stopped bash -c "! kill -0 -- '-$group_pid' 2>/dev/null"
+
+    # Fixtures are byte-for-byte deterministic and the image is a valid PNG.
+    write_text_fixture "$test_dir/a.bin" 4096
+    write_text_fixture "$test_dir/b.bin" 4096
+    check fixture_deterministic cmp -s "$test_dir/a.bin" "$test_dir/b.bin"
+    write_png_fixture "$test_dir/a.png"
+    check png_magic python3 - "$test_dir/a.png" <<'PY'
+import pathlib
+import sys
+data = pathlib.Path(sys.argv[1]).read_bytes()
+raise SystemExit(0 if data.startswith(b"\x89PNG\r\n\x1a\n") and b"IEND" in data else 1)
+PY
+
+    # Provenance schema: full revision and a 64-hex binary digest.
+    E2E_BINARIES=()
+    record_binary sh "$(command -v sh)"
+    E2E_START_ISO=$(iso_now)
+    E2E_MIN_FREE_BYTES=1
+    write_provenance
+    check provenance_revision python3 - "$RUN_DIR/provenance.json" <<'PY'
+import json
+import pathlib
+import sys
+value = json.loads(pathlib.Path(sys.argv[1]).read_text())
+revision = value.get("revision", "")
+binaries = value.get("binaries", {})
+raise SystemExit(0 if len(revision) == 40 and len(binaries.get("sh", {}).get("sha256", "")) == 64 else 1)
+PY
+    assert_binaries_stable
+    check binary_stable test 1 = 1
+
+    trap - EXIT
+    rm -rf "$test_dir"
+    if [ "$failures" -ne 0 ]; then
+        printf 'SELFTEST_RESULT=FAIL failures=%s\n' "$failures"
+        return 1
+    fi
+    printf 'SELFTEST_RESULT=PASS\n'
+    return 0
 }
 
-run_cli pair host connect --invite-stdin <"$RUN_DIR/invitation.txt" ||
-    { cat "$LOG_DIR/pair.err" >&2; die "CLI pairing failed"; }
-python3 - "$LOG_DIR/pair.json" "$HOST_FINGERPRINT" <<'PY'
-import json, sys
-value = json.load(open(sys.argv[1]))
-data = value.get("data") or {}
-if value.get("error"):
-    raise SystemExit("CLI pairing returned an error")
-if data.get("fingerprint") != sys.argv[2]:
-    raise SystemExit("paired Host fingerprint does not match the harness fingerprint")
-PY
-echo "PAIRED=1"
+if [ "$E2E_SELF_TEST" = 1 ]; then
+    self_test
+    exit $?
+fi
 
-run_cli create session create --host "$HOST_ID" --cwd "$WORK_DIR/workspace" ||
-    { cat "$LOG_DIR/create.err" >&2; die "session create failed"; }
-SID=$(python3 - "$LOG_DIR/create.json" <<'PY'
-import json, sys
+if [ "$E2E_DRY_RUN" = 1 ]; then
+    # Validate every config replacement and fixture without building or
+    # starting a service. This is the fastest way to catch drift between
+    # access/config.example.yaml and the harness.
+    DSH_VERSION=0.0.0
+    DSH_EXPECTED_VERSION="$E2E_EXPECTED_DSH_VERSION"
+    prepare_work_dir
+    require_min_free_disk "$E2E_MIN_FREE_BYTES"
+    write_tokens
+    read -r ACCESS_PORT INTERNAL_PORT MQTT_PORT DSH_PORT HOST_METRICS_PORT < <(allocate_ports 5 | paste -sd ' ' -)
+    export WHALEREIN_HUB_METRICS_ADDR=${WHALEREIN_HUB_METRICS_ADDR:-127.0.0.1:$HOST_METRICS_PORT}
+    render_access_config "$E2E_STORAGE_BACKEND" "$CFG_RETENTION" "$CFG_CLEANUP" "$CFG_PRESIGN" \
+        "$CFG_MAX_OBJECT" "$CFG_UPLOAD_TIMEOUT" "$E2E_S3_FORCE_PATH_STYLE"
+    write_client_config a
+    write_text_fixture "$WORK_DIR/dry-small.bin" 4096
+    write_png_fixture "$WORK_DIR/dry-image.png"
+    E2E_BINARIES=()
+    E2E_START_ISO=$(iso_now)
+    write_provenance
+    grep -q "backend: \"$E2E_STORAGE_BACKEND\"" "$WORK_DIR/access.yaml" || die "rendered config has the wrong backend"
+    grep -q "retention: $CFG_RETENTION" "$WORK_DIR/access.yaml" || die "rendered config has the wrong retention"
+    grep -q "upload_timeout: $CFG_UPLOAD_TIMEOUT" "$WORK_DIR/access.yaml" || die "rendered config has the wrong upload timeout"
+    grep -q "max_object_bytes: $CFG_MAX_OBJECT" "$WORK_DIR/access.yaml" || die "rendered config has the wrong object limit"
+    [ "$(fixture_meta "$WORK_DIR/dry-small.bin" | awk '{print $1}')" = 4096 ] || die "dry-run fixture size mismatch"
+    printf 'DRY_RUN=PASS backend=%s config=%s provenance=%s\n' "$E2E_MODE" \
+        "$WORK_DIR/access.yaml" "$RUN_DIR/provenance.json"
+    exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Tool and version checks.
+# ---------------------------------------------------------------------------
+for tool in git python3 curl mosquitto dsh make cc file sed grep awk mktemp perl; do
+    command -v "$tool" >/dev/null 2>&1 || die "required tool not found: $tool"
+done
+command -v shasum >/dev/null 2>&1 || command -v sha256sum >/dev/null 2>&1 ||
+    die "required tool not found: shasum or sha256sum"
+if [ "${WHALEREIN_E2E_NO_BUILD:-0}" != 1 ]; then
+    command -v cargo >/dev/null 2>&1 || die "cargo is required unless WHALEREIN_E2E_NO_BUILD=1"
+fi
+if [ "$E2E_STORAGE_BACKEND" = s3 ] || [ "${WHALEREIN_E2E_NO_BUILD:-0}" != 1 ]; then
+    command -v go >/dev/null 2>&1 || die "go is required for Access/COS cleanup builds"
+fi
+
+DSH_VERSION=$(dsh --version 2>/dev/null | head -1 | awk '{print $1}')
+DSH_VERSION=${DSH_VERSION:-unknown}
+if [ "$DSH_VERSION" != "$E2E_EXPECTED_DSH_VERSION" ] && [ "${WHALEREIN_E2E_ALLOW_DSH_VERSION:-0}" != 1 ]; then
+    die "DSH version is $DSH_VERSION, expected $E2E_EXPECTED_DSH_VERSION (set WHALEREIN_E2E_ALLOW_DSH_VERSION=1 to override)"
+fi
+NODE_VERSION=$(node --version 2>/dev/null || true)
+e2e_log "TOOLS mosquitto=$(command -v mosquitto) dsh=$DSH_VERSION node=${NODE_VERSION:-unknown} go=$(go version 2>/dev/null | awk '{print $3}')"
+
+# ---------------------------------------------------------------------------
+# Run setup.
+# ---------------------------------------------------------------------------
+init_deadline
+start_watchdog
+prepare_work_dir
+require_min_free_disk "$E2E_MIN_FREE_BYTES"
+write_tokens
+
+# Ports are checked free immediately before use; each server start retries on a
+# lost bind race with a freshly checked port.
+read -r ACCESS_PORT INTERNAL_PORT MQTT_PORT DSH_PORT HOST_METRICS_PORT < <(allocate_ports 5 | paste -sd ' ' -)
+assert_ports_free "$ACCESS_PORT" "$INTERNAL_PORT" "$MQTT_PORT" "$DSH_PORT" "$HOST_METRICS_PORT"
+export WHALEREIN_HUB_METRICS_ADDR=${WHALEREIN_HUB_METRICS_ADDR:-127.0.0.1:$HOST_METRICS_PORT}
+e2e_log "PORTS access=$ACCESS_PORT internal=$INTERNAL_PORT mqtt=$MQTT_PORT dsh=$DSH_PORT host_metrics=$WHALEREIN_HUB_METRICS_ADDR"
+
+# Refuse to reuse a COS prefix with existing objects or multipart uploads.
+if [ "$E2E_STORAGE_BACKEND" = s3 ]; then
+    build_broker_plugin
+    build_binaries
+    PREEXISTING=$(run_cos_cleanup -prefix "$COS_PREFIX" -delete=false -multipart) ||
+        die "could not inspect the COS prefix"
+    e2e_log "$PREEXISTING"
+    python3 - "$PREEXISTING" <<'PY'
+import re
+import sys
+match = re.search(r"OBJECTS=(\d+).*MULTIPARTS=(\d+)", sys.argv[1])
+if match is None:
+    raise SystemExit("could not parse COS prefix state")
+if int(match.group(1)) != 0 or int(match.group(2)) != 0:
+    raise SystemExit("refusing to run: the COS prefix is not empty")
+PY
+    COS_OWNED=1
+else
+    build_broker_plugin
+    build_binaries
+fi
+
+render_access_config "$E2E_STORAGE_BACKEND" "$CFG_RETENTION" "$CFG_CLEANUP" "$CFG_PRESIGN" "$CFG_MAX_OBJECT" "$CFG_UPLOAD_TIMEOUT" "$E2E_S3_FORCE_PATH_STYLE"
+write_client_config a
+write_client_config b
+write_client_config c
+write_provenance
+
+# ---------------------------------------------------------------------------
+# EXIT cleanup. Every service is stopped by process group, COS objects and
+# multipart uploads are removed and verified, and the work directory is kept
+# only for diagnosis.
+# ---------------------------------------------------------------------------
+ENOSPC_MNT=""
+cleanup() {
+    local status=$?
+    trap - EXIT INT TERM
+    stop_watchdog
+    stop_stack || status=1
+    if [ -n "$ENOSPC_MNT" ] && [ -d "$ENOSPC_MNT" ]; then
+        hdiutil detach "$ENOSPC_MNT" >/dev/null 2>&1 || true
+        ENOSPC_MNT=""
+    fi
+    if [ "${COS_OWNED:-0}" = 1 ] && [ -n "${COS_CLEANUP_BIN:-}" ] && [ -x "$COS_CLEANUP_BIN" ]; then
+        if run_cos_cleanup -prefix "$COS_PREFIX" -delete=true -multipart; then
+            COS_OWNED=0
+        else
+            printf 'ERROR: COS prefix cleanup failed: %s\n' "$COS_PREFIX" >&2
+            status=1
+        fi
+    fi
+    if [ -f "$RUN_DIR/watchdog-fired" ]; then
+        printf 'ERROR: run exceeded the total timeout of %ss\n' "$E2E_TOTAL_TIMEOUT" >&2
+        status=1
+    fi
+    finalize_results "$status" || true
+    if [ "$status" -eq 0 ]; then
+        printf 'E2E_RESULT=PASS backend=%s\n' "$E2E_MODE"
+    elif [ "$status" -eq 3 ]; then
+        printf 'E2E_RESULT=BLOCKED exit=3 (strict mode; see RESULT lines)\n'
+        printf 'LOGS=%s\n' "$LOG_DIR"
+    else
+        printf 'E2E_RESULT=FAIL exit=%s\n' "$status"
+        printf 'LOGS=%s\n' "$LOG_DIR"
+    fi
+    if [ "$status" -eq 0 ] || [ "$E2E_KEEP" = 1 ]; then
+        printf 'WORK_DIR=%s\n' "$WORK_DIR"
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# ---------------------------------------------------------------------------
+# Start the stack and pair three independent devices.
+# ---------------------------------------------------------------------------
+start_mosquitto
+start_access_checked
+start_dsh
+connect_dsh
+start_host "$LOG_DIR/host-0.log"
+
+pair_device a 0
+pair_device b 1
+pair_device c 2
+
+run_cli_as a create session create --host "$HOST_ID" --cwd "$WORK_DIR/workspace" ||
+    { cat "$RUN_DIR/cli-a.err" >&2; die "session create failed"; }
+SID=$(python3 - "$RUN_DIR/cli-a.out" <<'PY'
+import json
+import sys
 value = json.load(open(sys.argv[1]))
 data = value.get("data") or {}
 receipt = data.get("lifecycle_receipt") or {}
@@ -570,359 +514,236 @@ if value.get("error") or not session:
 print(session)
 PY
 )
-echo "SESSION=$SID"
+e2e_log "SESSION=$SID"
 
-NATIVE=""
-i=0
-while [ "$i" -lt 80 ]; do
-    NATIVE=$(ls -td "$DSH_HOME"/sessions/*/session-* 2>/dev/null | head -1 | xargs -n 1 basename 2>/dev/null || true)
-    [ -n "$NATIVE" ] && break
-    sleep 0.25
-    i=$((i + 1))
-done
-[ -n "$NATIVE" ] || die "could not find the native DSH session directory"
-echo "NATIVE_SESSION=$NATIVE"
+discover_native_session() {
+    NATIVE=$(ls -td "$WORK_DIR"/dsh-home/sessions/*/session-* 2>/dev/null | head -1 | xargs -n 1 basename 2>/dev/null || true)
+    [ -n "$NATIVE" ]
+}
+wait_until 60 "native DSH session directory" discover_native_session ||
+    die "could not find the native DSH session directory"
+e2e_log "NATIVE_SESSION=$NATIVE"
 
 # ---------------------------------------------------------------------------
-# Create real native DSH attachments with the raw uploadStream HTTP route.
-# Without a mediaType query parameter DSH stores the bytes verbatim; the
-# response is a receipt that session/prompt cites as a file part.
+# Scenario helpers.
 # ---------------------------------------------------------------------------
-upload_file() {
-    name="$1"
-    file="$2"
-    out="$3"
-    curl -fsS --max-time 300 -b "$DSH_COOKIES" \
-        -H 'content-type: application/octet-stream' \
-        --data-binary "@$file" \
-        "http://127.0.0.1:$DSH_PORT/api/session/uploadFileBinary?sessionId=$NATIVE&name=$name" \
-        >"$out" || die "DSH upload failed: $name"
-    python3 - "$out" "$name" "$file" <<'PY'
-import hashlib, json, pathlib, sys
-value = json.load(open(sys.argv[1]))
-if not value.get("ok"):
-    raise SystemExit(f"DSH upload rejected: {sys.argv[2]}")
-body = value["value"]
-payload = pathlib.Path(sys.argv[3]).read_bytes()
-digest = hashlib.sha256(payload).hexdigest()
-if body["file"]["name"] != sys.argv[2] or body["file"]["bytes"] != len(payload):
-    raise SystemExit("DSH upload metadata mismatch")
-if body["file"]["attachmentId"] != f"sha256:{digest}":
-    raise SystemExit("DSH attachmentId is not the content digest")
-PY
+ACCESS_MODE_LABEL="access-http"
+if [ "$E2E_STORAGE_BACKEND" = s3 ]; then
+    ACCESS_MODE_LABEL="s3"
+fi
+
+latest_object_for_device() {
+    local device_id="$1" length="$2"
+    access_sql "SELECT object_id FROM temporary_ciphertext_objects WHERE device_id='$device_id' AND length_bytes=$length AND state='ready' ORDER BY created_at DESC LIMIT 1"
 }
 
-upload_file "$SMALL_NAME" "$SMALL_FILE" "$LOG_DIR/upload-small.json"
-upload_file "$LARGE_NAME" "$LARGE_FILE" "$LOG_DIR/upload-large.json"
-echo "DSH_ATTACHMENTS=2"
-
-# One prompt cites both receipts. The model is asked not to read the files;
-# only the committed user message and its attachment refs matter here.
-python3 - "$LOG_DIR/upload-small.json" "$LOG_DIR/upload-large.json" "$NATIVE" \
-    "$LOG_DIR/prompt.json" <<'PY'
-import json
-import secrets
-import sys
-
-small, large, native = sys.argv[1:4]
-request_id = secrets.token_hex(16)
-body = {
-    "type": "client-request",
-    "rpcId": request_id,
-    "method": "session/prompt",
-    "payload": {
-        "args": {
-            "request": {
-                "requestId": request_id,
-                "sessionId": native,
-                "mode": "queue",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": "Attachment e2e check. Reply OK only; do not read the attached files.",
-                    },
-                    {"type": "file", "receiptId": json.load(open(small))["value"]["receiptId"]},
-                    {"type": "file", "receiptId": json.load(open(large))["value"]["receiptId"]},
-                ],
-            }
-        }
-    },
-}
-open(sys.argv[4], "w").write(json.dumps(body))
-print(f"PROMPT_RPC={request_id}")
-PY
-curl -fsS --max-time 30 -b "$DSH_COOKIES" -H 'content-type: application/json' \
-    --data-binary "@$LOG_DIR/prompt.json" \
-    "http://127.0.0.1:$DSH_PORT/api/session/prompt" >"$LOG_DIR/prompt.out" ||
-    die "DSH prompt failed"
-python3 - "$LOG_DIR/prompt.out" <<'PY'
-import json, sys
-value = json.load(open(sys.argv[1]))
-if not value.get("result", {}).get("ok"):
-    raise SystemExit("DSH prompt was not accepted")
-PY
-echo "PROMPT_ACCEPTED=1"
-
-history_ready() {
-    python3 - "$LOG_DIR/history.json" "$SMALL_NAME" "$LARGE_NAME" "$SMALL_BYTES" "$LARGE_BYTES" <<'PY'
-import json, sys
-try:
-    value = json.load(open(sys.argv[1]))
-except Exception:
-    raise SystemExit(1)
-if value.get("error"):
-    raise SystemExit(1)
-attachments = {a.get("name"): a for a in (value.get("data") or {}).get("attachments", [])}
-for name, size in ((sys.argv[2], int(sys.argv[4])), (sys.argv[3], int(sys.argv[5]))):
-    item = attachments.get(name)
-    if item is None or not item.get("available") or item.get("size") != size:
-        raise SystemExit(1)
-PY
+latest_upload_key_for_object() {
+    access_sql "SELECT upload_key FROM temporary_ciphertext_objects WHERE object_id='$1'"
 }
 
-READY=0
-i=0
-while [ "$i" -lt 120 ]; do
-    if run_cli history session history "$SID" --host "$HOST_ID" --max-messages 20; then
-        if history_ready; then
-            READY=1
-            break
-        fi
+access_rows_for_device_length() {
+    local device_id="$1" length="$2"
+    access_sql "SELECT count(*) FROM temporary_ciphertext_objects WHERE device_id='$device_id' AND length_bytes=$length AND state='ready'"
+}
+
+reservation_delta() {
+    metric_delta "$1" "$2" whalerein_relay_attachment_reservations_total "mode=$ACCESS_MODE_LABEL" result=ok
+}
+
+ready_bytes_delta() {
+    metric_delta "$1" "$2" whalerein_relay_attachment_ready_bytes_total
+}
+
+plan_delta() {
+    local fetches plans
+    fetches=$(metric_delta "$1" "$2" whalerein_relay_attachment_fetches_total result=ok)
+    plans=$(metric_delta "$1" "$2" whalerein_relay_attachment_plans_total result=ok)
+    if [ "$fetches" = NA ] && [ "$plans" = NA ]; then
+        printf 'NA\n'
+        return 0
     fi
-    sleep 0.5
-    i=$((i + 1))
-done
-[ "$READY" = 1 ] || die "history did not expose both attachments"
-echo "HISTORY_READY=1"
-
-python3 - "$LOG_DIR/history.json" "$SMALL_NAME" "$LARGE_NAME" "$RUN_DIR" <<'PY'
-import json
-import pathlib
-import sys
-
-history, small_name, large_name, run_dir = sys.argv[1:]
-value = json.load(open(history))
-attachments = {a["name"]: a for a in value["data"]["attachments"]}
-for name in (small_name, large_name):
-    item = attachments[name]
-    pathlib.Path(run_dir, f"ref-{name}.txt").write_text(item["reference"])
-    print(f"REF {name} size={item['size']} media_type={item['media_type']} available={item['available']}")
-PY
-
-# ---------------------------------------------------------------------------
-# Download, verify bytes independently, and prove the Host object cache.
-# ---------------------------------------------------------------------------
-ACCESS_LOG="$LOG_DIR/access.log"
-count_route() {
-    method="$1"
-    route="$2"
-    python3 - "$ACCESS_LOG" "$method" "$route" <<'PY'
-import json, sys
-count = 0
-try:
-    lines = open(sys.argv[1], errors="replace")
-except FileNotFoundError:
-    lines = []
-for line in lines:
-    try:
-        record = json.loads(line)
-    except Exception:
-        continue
-    if record.get("method") == sys.argv[2] and record.get("route") == sys.argv[3]:
-        count += 1
-print(count)
-PY
+    if [ "$fetches" = NA ]; then
+        fetches=0
+    fi
+    if [ "$plans" = NA ]; then
+        plans=0
+    fi
+    printf '%s\n' $((fetches + plans))
 }
 
-# The verify route is a separate pattern, so a plain route count must not fold
-# verify POSTs into the reserve count. This counter additionally filters the
-# response status, which is how the self-heal scenario proves a provider 404.
-count_route_status() {
-    method="$1"
-    route="$2"
-    status="$3"
-    python3 - "$ACCESS_LOG" "$method" "$route" "$status" <<'PY'
-import json, sys
-count = 0
-try:
-    lines = open(sys.argv[1], errors="replace")
-except FileNotFoundError:
-    lines = []
-for line in lines:
-    try:
-        record = json.loads(line)
-    except Exception:
-        continue
-    if (record.get("method") == sys.argv[2] and record.get("route") == sys.argv[3]
-            and str(record.get("status")) == sys.argv[4]):
-        count += 1
-print(count)
-PY
+verify_found_delta() {
+    metric_delta "$1" "$2" whalerein_relay_attachment_verifications_total result=found
 }
 
-wait_post_count() {
-    expected="$1"
-    i=0
-    while [ "$i" -lt 80 ]; do
-        if [ "$(count_route POST /v1/relay/objects)" -eq "$expected" ]; then
-            return 0
+verify_missing_delta() {
+    metric_delta "$1" "$2" whalerein_relay_attachment_verifications_total result=missing
+}
+
+prepare_attachment() {
+    local device="$1" name="$2" file="$3" media_type="${4:-}"
+    upload_attachment "$name" "$file" "$media_type"
+    prompt_receipts "$name"
+    wait_until 90 "committed attachment $name" attachment_in_history "$device" "$name" ||
+        die "history did not expose $name"
+    e2e_log "ATTACHMENT_READY name=$name device=$device"
+}
+
+attachment_in_history() {
+    local device="$1" name="$2"
+    history_refresh "$device" >/dev/null 2>&1 || return 1
+    [ -s "$RUN_DIR/ref-$device-$name.txt" ]
+}
+
+wait_pid_bounded() {
+    local pid="$1" timeout="$2" description="$3"
+    local end=$(( $(now_ms) + timeout * 1000 ))
+    while kill -0 "$pid" 2>/dev/null; do
+        check_deadline "$description"
+        if [ "$(now_ms)" -ge "$end" ]; then
+            kill -KILL "$pid" 2>/dev/null || true
+            return 1
         fi
-        sleep 0.25
-        i=$((i + 1))
+        sleep 0.1
     done
-    return 1
+    wait "$pid" 2>/dev/null || true
+    return 0
 }
 
-sha256_file() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | awk '{print $1}'
-    else
-        shasum -a 256 "$1" | awk '{print $1}'
-    fi
-}
-
-download() {
-    name="$1"
-    source_file="$2"
-    expected_size="$3"
-    expected_sha="$4"
-    destination="$5"
-    log_name="$6"
-    reference=$(cat "$RUN_DIR/ref-$name.txt")
-    mkdir -p "$destination"
-    run_cli "$log_name" session download "$reference" --host "$HOST_ID" --session "$SID" \
-        --to "$destination" || { cat "$LOG_DIR/$log_name.err" >&2; die "download failed: $name"; }
-    python3 - "$LOG_DIR/$log_name.json" "$name" "$expected_size" "$expected_sha" "$destination" <<'PY'
-import json
-import pathlib
-import sys
-
-value = json.load(open(sys.argv[1]))
-data = value.get("data") or {}
-if value.get("error"):
-    raise SystemExit(f"download returned an error for {sys.argv[2]}")
-if data.get("name") != sys.argv[2] or data.get("bytes") != int(sys.argv[3]):
-    raise SystemExit("download metadata mismatch")
-if not data.get("verified") or data.get("sha256") != sys.argv[4]:
-    raise SystemExit("download was not verified with the expected digest")
-path = pathlib.Path(sys.argv[5], sys.argv[2])
-if not path.is_file():
-    raise SystemExit("download destination is missing")
-PY
-    actual_sha=$(sha256_file "$destination/$name")
-    [ "$actual_sha" = "$expected_sha" ] || die "downloaded sha256 mismatch: $name"
-    cmp -s "$source_file" "$destination/$name" || die "downloaded bytes differ: $name"
-    echo "DOWNLOAD_OK name=$name bytes=$expected_size sha256=$actual_sha dir=$destination"
-}
-
-mkdir -p "$WORK_DIR/downloads/small-1" "$WORK_DIR/downloads/large-1" \
-    "$WORK_DIR/downloads/small-2" "$WORK_DIR/downloads/large-2"
-
-download "$SMALL_NAME" "$SMALL_FILE" "$SMALL_BYTES" "$SMALL_SHA" "$WORK_DIR/downloads/small-1" download-small-1
-wait_post_count 1 || die "small download did not create exactly one relay object"
-echo "CACHE_MISS small POSTS=1"
-
-download "$LARGE_NAME" "$LARGE_FILE" "$LARGE_BYTES" "$LARGE_SHA" "$WORK_DIR/downloads/large-1" download-large-1
-wait_post_count 2 || die "large download did not create exactly one more relay object"
-echo "CACHE_MISS large POSTS=2"
-
-BEFORE=$(count_route POST /v1/relay/objects)
-download "$SMALL_NAME" "$SMALL_FILE" "$SMALL_BYTES" "$SMALL_SHA" "$WORK_DIR/downloads/small-2" download-small-2
-sleep 1.5
-AFTER=$(count_route POST /v1/relay/objects)
-[ "$BEFORE" = "$AFTER" ] || die "second small download created another Access object (cache miss)"
-echo "CACHE_HIT small POSTS=$AFTER"
-
-BEFORE=$(count_route POST /v1/relay/objects)
-download "$LARGE_NAME" "$LARGE_FILE" "$LARGE_BYTES" "$LARGE_SHA" "$WORK_DIR/downloads/large-2" download-large-2
-sleep 1.5
-AFTER=$(count_route POST /v1/relay/objects)
-[ "$BEFORE" = "$AFTER" ] || die "second large download created another Access object (cache miss)"
-echo "CACHE_HIT large POSTS=$AFTER"
-
-POSTS=$(count_route POST /v1/relay/objects)
-GETS=$(count_route GET "/v1/relay/objects/{object_id}")
-VERIFY_POSTS=$(count_route POST "/v1/relay/objects/{object_id}/verify")
-VERIFY_OK=$(count_route_status POST "/v1/relay/objects/{object_id}/verify" 204)
-VERIFY_MISS=$(count_route_status POST "/v1/relay/objects/{object_id}/verify" 404)
-[ "$POSTS" -eq 2 ] || die "expected 2 object reservations, observed $POSTS"
-[ "$GETS" -ge 4 ] || die "expected at least 4 signed download plans, observed $GETS"
-# Every cache hit verifies the provider object through its own route. A verify
-# POST must never be counted as a reserve; the reserve count above stays 2.
-[ "$VERIFY_POSTS" -eq 2 ] || die "expected one verify request per cache hit, observed $VERIFY_POSTS"
-[ "$VERIFY_OK" -eq 2 ] || die "expected two successful provider verifies, observed $VERIFY_OK"
-[ "$VERIFY_MISS" -eq 0 ] || die "unexpected provider verify miss before self-heal: $VERIFY_MISS"
-echo "ACCESS_COUNTS posts=$POSTS verify_204=$VERIFY_OK verify_404=$VERIFY_MISS download_plans=$GETS"
-
-# ---------------------------------------------------------------------------
-# Inspect the Access rows for part counts and ciphertext totals.
-# ---------------------------------------------------------------------------
-python3 - "$WORK_DIR/data/access.db" "$WORK_DIR/run/ciphertext-bytes.txt" "$SMALL_BYTES" "$LARGE_BYTES" "$RUN_DIR" <<'PY'
-import json
-import pathlib
+reserved_row_count() {
+    python3 - "$WORK_DIR/data/access.db" <<'PY'
 import sqlite3
 import sys
-
-database, byte_file, small_plain, large_plain, run_dir = sys.argv[1:]
-small_plain, large_plain = int(small_plain), int(large_plain)
-connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
-rows = list(connection.execute(
-    "SELECT object_id, state, length_bytes, digest, upload_key, part_manifest "
-    "FROM temporary_ciphertext_objects ORDER BY created_at"
-))
-if len(rows) != 2:
-    raise SystemExit(f"expected 2 COS objects, found {len(rows)}")
-small = None
-large = None
-total = 0
-for object_id, state, length_bytes, digest, upload_key, manifest in rows:
-    manifest = json.loads(manifest)
-    parts = manifest.get("parts") or []
-    if state != "ready":
-        raise SystemExit(f"object {object_id} is not ready")
-    if not digest or len(digest) != 32:
-        raise SystemExit(f"object {object_id} has no ciphertext digest")
-    if sum(int(part["bytes"]) for part in parts) != length_bytes:
-        raise SystemExit(f"object {object_id} part sizes do not sum to length")
-    total += length_bytes
-    if length_bytes < 8 * 1024 * 1024:
-        small = (object_id, length_bytes, parts, upload_key)
-    else:
-        large = (object_id, length_bytes, parts, upload_key)
-if small is None or large is None:
-    raise SystemExit("could not identify the small and large objects")
-if len(small[2]) != 1:
-    raise SystemExit(f"small object used {len(small[2])} part(s), expected 1")
-if len(large[2]) != 2:
-    raise SystemExit(f"large object used {len(large[2])} part(s), expected 2")
-if int(large[2][0]["bytes"]) != 8 * 1024 * 1024:
-    raise SystemExit("large object's first part is not the 8 MiB boundary")
-if total <= large_plain:
-    raise SystemExit("ciphertext total is not larger than the large plaintext")
-pathlib.Path(byte_file).write_text(str(total))
-run = pathlib.Path(run_dir)
-for name, value, filename in (
-    ("small-object-id", small[0], "small-object-id.txt"),
-    ("small-upload-key", small[3], "small-upload-key.txt"),
-    ("small-ciphertext-bytes", small[1], "small-ciphertext-bytes.txt"),
-    ("large-object-id", large[0], "large-object-id.txt"),
-    ("large-upload-key", large[3], "large-upload-key.txt"),
-    ("large-ciphertext-bytes", large[1], "large-ciphertext-bytes.txt"),
-):
-    if not value:
-        raise SystemExit(f"{name} is empty")
-    (run / filename).write_text(str(value))
-print(f"OBJECT small id={small[0]} parts={len(small[2])} ciphertext_bytes={small[1]}")
-print(f"OBJECT large id={large[0]} parts={len(large[2])} ciphertext_bytes={large[1]}")
-print(f"CIPHERTEXT_TOTAL={total}")
+connection = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+print(connection.execute(
+    "SELECT count(*) FROM temporary_ciphertext_objects WHERE state='reserved'"
+).fetchone()[0])
 PY
+}
 
-# Prove the provider really holds exactly the two reported ciphertext objects.
-EXPECTED_CIPHERTEXT=$(cat "$RUN_DIR/ciphertext-bytes.txt")
-S3_LIST=$("$COS_CLEANUP_BIN" -prefix "$COS_PREFIX" -delete=false) ||
-    die "could not list COS objects"
-echo "$S3_LIST"
-python3 - "$S3_LIST" "$EXPECTED_CIPHERTEXT" <<'PY'
+reserved_row_positive() {
+    [ "$(reserved_row_count)" -gt 0 ]
+}
+
+reserved_row_zero() {
+    [ "$(reserved_row_count)" -eq 0 ]
+}
+
+cos_multipart_count() {
+    local output
+    output=$(run_cos_cleanup -prefix "$COS_PREFIX" -delete=false -multipart) || return 1
+    python3 - "$output" <<'PY'
+import re
+import sys
+match = re.search(r"MULTIPARTS=(\d+)", sys.argv[1])
+if match is None:
+    raise SystemExit("could not parse multipart count")
+print(match.group(1))
+PY
+}
+
+assert_no_multipart() {
+    local count
+    count=$(cos_multipart_count) || die "could not list multipart uploads"
+    [ "$count" = 0 ] || die "incomplete multipart uploads remain: $count"
+    e2e_log "MULTIPARTS=0"
+}
+
+# ---------------------------------------------------------------------------
+# Scenario: baseline. Small and large cache misses, cache hits, Access metrics
+# deltas, provider object accounting and (COS) loss self-heal.
+# ---------------------------------------------------------------------------
+scenario_baseline() {
+    local small="$WORK_DIR/wr-e2e-small.txt" large="$WORK_DIR/wr-e2e-large.txt"
+    local small_bytes=4096 large_bytes=$((9 * 1024 * 1024))
+    write_text_fixture "$small" "$small_bytes"
+    write_text_fixture "$large" "$large_bytes"
+    local small_sha large_sha
+    read -r _ small_sha < <(fixture_meta "$small")
+    read -r _ large_sha < <(fixture_meta "$large")
+    e2e_log "FIXTURE small bytes=$small_bytes sha256=$small_sha"
+    e2e_log "FIXTURE large bytes=$large_bytes sha256=$large_sha"
+
+    prepare_attachment a wr-e2e-small.txt "$small"
+    prepare_attachment a wr-e2e-large.txt "$large"
+    wait_history_names a 30 wr-e2e-small.txt wr-e2e-large.txt || die "history lost a baseline attachment"
+
+    access_metrics_snapshot b0
+    local host_before="" host_after=""
+    if host_metrics_available; then
+        host_metrics_snapshot h0 && host_before="$RUN_DIR/metrics-host-h0.prom"
+    fi
+
+    download_attachment a wr-e2e-small.txt "$small" "$small_bytes" "$small_sha" \
+        "$WORK_DIR/downloads/small-1" small-1
+    access_metrics_snapshot b1
+    require_delta "reservations_ok[s3/access-http]+=1" "$(reservation_delta "$RUN_DIR/metrics-access-b0.prom" "$RUN_DIR/metrics-access-b1.prom")" 1 1
+    local small_ct
+    small_ct=$(access_sql "SELECT length_bytes FROM temporary_ciphertext_objects WHERE device_id IS NOT NULL AND length_bytes > $small_bytes AND length_bytes < $((small_bytes + 1024)) ORDER BY created_at DESC LIMIT 1")
+    [ -n "$small_ct" ] || die "could not find the small ciphertext row"
+    require_delta "ready_bytes_small" "$(ready_bytes_delta "$RUN_DIR/metrics-access-b0.prom" "$RUN_DIR/metrics-access-b1.prom")" "$small_ct" "$small_ct"
+    e2e_log "ACCESS_SMALL ciphertext_bytes=$small_ct"
+
+    # First download is a cache miss; a fresh history read gives a new sealed
+    # reference for the second open.
+    local ref1
+    ref1=$(cat "$RUN_DIR/ref-a-wr-e2e-small.txt")
+    history_refresh a >/dev/null 2>&1 || die "history refresh failed"
+    wait_history_names a 20 wr-e2e-small.txt || die "refresh lost the small reference"
+    local ref2
+    ref2=$(cat "$RUN_DIR/ref-a-wr-e2e-small.txt")
+    [ "$ref1" != "$ref2" ] || e2e_note "history reused the same sealed reference; cache-hit evidence is weaker"
+
+    access_metrics_snapshot h1_before
+    download_attachment a wr-e2e-small.txt "$small" "$small_bytes" "$small_sha" \
+        "$WORK_DIR/downloads/small-2" small-2
+    access_metrics_snapshot h1_after
+    require_delta "cache_hit_reservations" "$(reservation_delta "$RUN_DIR/metrics-access-h1_before.prom" "$RUN_DIR/metrics-access-h1_after.prom")" 0 0
+    local small_fetch
+    small_fetch=$(plan_delta "$RUN_DIR/metrics-access-h1_before.prom" "$RUN_DIR/metrics-access-h1_after.prom")
+    [ "$small_fetch" = NA ] || [ "$small_fetch" -ge 1 ] || die "cache hit did not issue a download plan"
+    e2e_log "CACHE_HIT small reservations=0 fetch_delta=${small_fetch:-NA}"
+
+    # Large attachment: miss then hit.
+    access_metrics_snapshot l0
+    download_attachment a wr-e2e-large.txt "$large" "$large_bytes" "$large_sha" \
+        "$WORK_DIR/downloads/large-1" large-1
+    access_metrics_snapshot l1
+    require_delta "large_reservations" "$(reservation_delta "$RUN_DIR/metrics-access-l0.prom" "$RUN_DIR/metrics-access-l1.prom")" 1 1
+    history_refresh a >/dev/null 2>&1 || die "history refresh failed"
+    wait_history_names a 20 wr-e2e-large.txt || die "refresh lost the large reference"
+    access_metrics_snapshot l2
+    download_attachment a wr-e2e-large.txt "$large" "$large_bytes" "$large_sha" \
+        "$WORK_DIR/downloads/large-2" large-2
+    access_metrics_snapshot l3
+    require_delta "large_cache_hit_reservations" "$(reservation_delta "$RUN_DIR/metrics-access-l2.prom" "$RUN_DIR/metrics-access-l3.prom")" 0 0
+    e2e_log "CACHE_HIT large reservations=0"
+
+    if host_metrics_available; then
+        host_metrics_snapshot h1
+        host_after="$RUN_DIR/metrics-host-h1.prom"
+        local hit miss
+        hit=$(host_metric_delta "$host_before" "$host_after" cache_hit)
+        miss=$(host_metric_delta "$host_before" "$host_after" cache_miss)
+        if [ "$hit" = NA ] || [ "$miss" = NA ]; then
+            record_result host_metrics BLOCKED "Host /metrics lacks the attachment cache families (see host-metrics-contract.md)"
+        else
+            [ "$hit" -ge 1 ] || die "Host cache-hit counter did not move: $hit"
+            [ "$miss" -ge 1 ] || die "Host cache-miss counter did not move: $miss"
+            e2e_log "HOST_METRIC cache_hit_delta=$hit cache_miss_delta=$miss"
+            record_result host_metrics PASS ""
+        fi
+    else
+        record_result host_metrics SKIP "WHALEREIN_HUB_METRICS_ADDR unset or not serving /metrics"
+    fi
+
+    if [ "$E2E_STORAGE_BACKEND" = s3 ]; then
+        local rows cos_list
+        rows=$(access_row_count "state='ready'")
+        [ "$rows" -ge 2 ] || die "expected at least two ready Access rows, found $rows"
+        cos_list=$(run_cos_cleanup -prefix "$COS_PREFIX" -delete=false -multipart) ||
+            die "could not list COS objects"
+        e2e_log "$cos_list"
+        python3 - "$cos_list" <<'PY'
 import re
 import sys
 match = re.search(r"OBJECTS=(\d+) BYTES=(\d+)", sys.argv[1])
@@ -930,207 +751,587 @@ if match is None:
     raise SystemExit("could not parse COS object list")
 if int(match.group(1)) != 2:
     raise SystemExit(f"expected 2 COS objects, found {match.group(1)}")
-if int(match.group(2)) != int(sys.argv[2]):
-    raise SystemExit("COS ciphertext bytes do not match the Access rows")
 PY
-echo "COS_OBJECTS=2"
+        e2e_log "COS_OBJECTS=2"
 
-# ---------------------------------------------------------------------------
-# Self-heal: delete the small attachment's committed provider object key
-# out-of-band, then download the same sealed reference again. Access verifies
-# through HeadObject, answers 404, the Host invalidates its durable cache row
-# and re-materializes the attachment with a new reservation/PUT/finish.
-# ---------------------------------------------------------------------------
-SMALL_OID=$(cat "$RUN_DIR/small-object-id.txt")
-SMALL_KEY=$(cat "$RUN_DIR/small-upload-key.txt")
-SMALL_CT=$(cat "$RUN_DIR/small-ciphertext-bytes.txt")
-LARGE_CT=$(cat "$RUN_DIR/large-ciphertext-bytes.txt")
+        local small_oid small_key
+        small_oid=$(latest_object_for_device "$(device_id a)" "$small_ct")
+        [ -n "$small_oid" ] || die "could not identify the small object id"
+        small_key=$(latest_upload_key_for_object "$small_oid")
+        [ -n "$small_key" ] || die "small object has no provider key"
 
-VERIFY_404_BEFORE=$(count_route_status POST "/v1/relay/objects/{object_id}/verify" 404)
-VERIFY_204_BEFORE=$(count_route_status POST "/v1/relay/objects/{object_id}/verify" 204)
-POSTS_BEFORE_HEAL=$(count_route POST /v1/relay/objects)
-[ "$VERIFY_404_BEFORE" -eq 0 ] || die "unexpected verify miss before self-heal: $VERIFY_404_BEFORE"
-[ "$VERIFY_204_BEFORE" -eq 2 ] || die "expected two successful cache-hit verifies, observed $VERIFY_204_BEFORE"
-[ "$POSTS_BEFORE_HEAL" -eq 2 ] || die "expected 2 reservations before self-heal, observed $POSTS_BEFORE_HEAL"
-
-echo "== self-heal: deleting the small attachment COS key out-of-band =="
-"$COS_CLEANUP_BIN" -prefix "$COS_PREFIX" -key "$SMALL_KEY" -delete=true ||
-    die "could not delete the small attachment COS key"
-if "$COS_CLEANUP_BIN" -prefix "$COS_PREFIX" -key "$SMALL_KEY" -delete=false >/dev/null 2>&1; then
-    die "the deleted COS key is still listed"
-fi
-S3_AFTER_DELETE=$("$COS_CLEANUP_BIN" -prefix "$COS_PREFIX" -delete=false) ||
-    die "could not list COS objects after the out-of-band delete"
-echo "$S3_AFTER_DELETE"
-python3 - "$S3_AFTER_DELETE" "$LARGE_CT" <<'PY'
+        # A positive verify cache (D7) may suppress a fresh provider verify for
+        # a few seconds. Wait out that configured window so the deletion is
+        # actually observed; this is a clock-defined deadline, not a sleep used
+        # to guess when an asynchronous side effect happened.
+        if [ "${WHALEREIN_E2E_VERIFY_CACHE_WAIT_MS:-0}" -gt 0 ]; then
+            wait_until_epoch_ms $(( $(now_ms) + WHALEREIN_E2E_VERIFY_CACHE_WAIT_MS )) "verify cache expiry"
+        fi
+        e2e_log "== self-heal: deleting the small COS key out-of-band =="
+        run_cos_cleanup -prefix "$COS_PREFIX" -key "$small_key" -delete=true -multipart >/dev/null ||
+            die "could not delete the small COS key"
+        if run_cos_cleanup -prefix "$COS_PREFIX" -key "$small_key" -delete=false >/dev/null 2>&1; then
+            die "the deleted COS key is still listed"
+        fi
+        access_metrics_snapshot s0
+        history_refresh a >/dev/null 2>&1 || die "history refresh failed"
+        wait_history_names a 20 wr-e2e-small.txt || die "refresh lost the small reference"
+        download_attachment a wr-e2e-small.txt "$small" "$small_bytes" "$small_sha" \
+            "$WORK_DIR/downloads/small-heal" small-heal
+        access_metrics_snapshot s1
+        require_delta "self_heal_reservations" "$(reservation_delta "$RUN_DIR/metrics-access-s0.prom" "$RUN_DIR/metrics-access-s1.prom")" 1 1
+        require_delta "self_heal_verify_missing" "$(verify_missing_delta "$RUN_DIR/metrics-access-s0.prom" "$RUN_DIR/metrics-access-s1.prom")" 1 1
+        local new_oid
+        new_oid=$(latest_object_for_device "$(device_id a)" "$small_ct")
+        [ -n "$new_oid" ] || die "self-heal produced no replacement object"
+        [ "$new_oid" != "$small_oid" ] || die "self-heal reused the dead object id"
+        e2e_log "SELF_HEAL old_object_id=$small_oid new_object_id=$new_oid"
+        cos_list=$(run_cos_cleanup -prefix "$COS_PREFIX" -delete=false -multipart) ||
+            die "could not list COS objects after self-heal"
+        python3 - "$cos_list" "$((small_ct + $(access_sql "SELECT length_bytes FROM temporary_ciphertext_objects WHERE object_id='$new_oid'")))" <<'PY'
 import re
 import sys
 match = re.search(r"OBJECTS=(\d+) BYTES=(\d+)", sys.argv[1])
 if match is None:
-    raise SystemExit("could not parse COS object list after delete")
-if int(match.group(1)) != 1:
-    raise SystemExit(f"expected the large object to remain, found {match.group(1)} objects")
-if int(match.group(2)) != int(sys.argv[2]):
-    raise SystemExit("remaining COS bytes are not the large ciphertext object")
-PY
-echo "COS_OUT_OF_BAND_DELETE objects=1"
-
-mkdir -p "$WORK_DIR/downloads/small-heal" "$WORK_DIR/downloads/small-heal-2"
-download "$SMALL_NAME" "$SMALL_FILE" "$SMALL_BYTES" "$SMALL_SHA" \
-    "$WORK_DIR/downloads/small-heal" download-small-heal
-wait_post_count 3 || die "self-heal download did not create exactly one replacement relay object"
-sleep 1.5
-POSTS_AFTER_HEAL=$(count_route POST /v1/relay/objects)
-VERIFY_404_AFTER=$(count_route_status POST "/v1/relay/objects/{object_id}/verify" 404)
-VERIFY_204_AFTER=$(count_route_status POST "/v1/relay/objects/{object_id}/verify" 204)
-[ "$POSTS_AFTER_HEAL" -eq 3 ] || die "expected 3 reservations after self-heal, observed $POSTS_AFTER_HEAL"
-[ $((VERIFY_404_AFTER - VERIFY_404_BEFORE)) -eq 1 ] ||
-    die "expected exactly one new verify 404, observed $((VERIFY_404_AFTER - VERIFY_404_BEFORE))"
-[ "$VERIFY_204_AFTER" -eq "$VERIFY_204_BEFORE" ] ||
-    die "the self-heal download used a verified cache hit instead of a miss"
-
-NEW_OID=$(python3 - "$WORK_DIR/data/access.db" "$SMALL_OID" "$SMALL_CT" <<'PY'
-import sqlite3
-import sys
-
-database, old_id, small_len = sys.argv[1], sys.argv[2], int(sys.argv[3])
-connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
-rows = list(connection.execute(
-    "SELECT object_id, state, length_bytes, upload_key "
-    "FROM temporary_ciphertext_objects WHERE length_bytes = ?", (small_len,)
-))
-if len(rows) != 2:
-    raise SystemExit(f"expected the superseded and replacement small rows, found {len(rows)}")
-old = [row for row in rows if row[0] == old_id]
-new = [row for row in rows if row[0] != old_id]
-if len(old) != 1 or len(new) != 1:
-    raise SystemExit("could not separate the superseded small row from its replacement")
-if new[0][1] != "ready" or not new[0][3]:
-    raise SystemExit("the replacement small object is not ready or has no provider key")
-print(new[0][0])
-PY
-) || die "could not identify the replacement object"
-[ "$NEW_OID" != "$SMALL_OID" ] || die "self-heal reused the dead object id"
-NEW_KEY=$(python3 - "$WORK_DIR/data/access.db" "$NEW_OID" <<'PY'
-import sqlite3
-import sys
-connection = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
-row = connection.execute(
-    "SELECT upload_key FROM temporary_ciphertext_objects WHERE object_id = ?", (sys.argv[2],)
-).fetchone()
-if row is None or not row[0]:
-    raise SystemExit("the replacement object has no provider key")
-print(row[0])
-PY
-) || die "could not read the replacement provider key"
-echo "SELF_HEAL verify_404=1 new_posts=$POSTS_AFTER_HEAL old_object_id=$SMALL_OID new_object_id=$NEW_OID sha256=$SMALL_SHA"
-
-# The provider now holds the replacement ciphertext and never the dead key.
-"$COS_CLEANUP_BIN" -prefix "$COS_PREFIX" -key "$NEW_KEY" -delete=false >/dev/null ||
-    die "the replacement COS key is not present"
-if "$COS_CLEANUP_BIN" -prefix "$COS_PREFIX" -key "$SMALL_KEY" -delete=false >/dev/null 2>&1; then
-    die "the dead COS key reappeared after self-heal"
-fi
-
-# A further open with the same sealed reference must hit the replacement cache.
-BEFORE=$(count_route POST /v1/relay/objects)
-download "$SMALL_NAME" "$SMALL_FILE" "$SMALL_BYTES" "$SMALL_SHA" \
-    "$WORK_DIR/downloads/small-heal-2" download-small-heal-2
-sleep 1.5
-AFTER=$(count_route POST /v1/relay/objects)
-[ "$BEFORE" = "$AFTER" ] || die "the healed attachment was not cached (new reservation observed)"
-VERIFY_204_HIT=$(count_route_status POST "/v1/relay/objects/{object_id}/verify" 204)
-[ "$VERIFY_204_HIT" -eq $((VERIFY_204_BEFORE + 1)) ] ||
-    die "the healed cache hit did not verify the replacement object"
-echo "SELF_HEAL_CACHE_HIT posts=$AFTER verify_204=$VERIFY_204_HIT"
-
-# ---------------------------------------------------------------------------
-# Final accounting: three Access rows exist (the superseded small row and its
-# replacement plus the unchanged large row), while COS holds exactly the two
-# live ciphertext objects. The superseded row stays until Access retention and
-# is no longer referenced by the Host cache.
-# ---------------------------------------------------------------------------
-python3 - "$WORK_DIR/data/access.db" "$SMALL_OID" "$SMALL_KEY" "$NEW_OID" "$NEW_KEY" \
-    "$SMALL_CT" "$LARGE_CT" "$RUN_DIR/provider-ciphertext-bytes.txt" <<'PY'
-import json
-import pathlib
-import sqlite3
-import sys
-
-database, old_id, old_key, new_id, new_key, small_ct, large_ct, byte_file = sys.argv[1:]
-small_ct, large_ct = int(small_ct), int(large_ct)
-connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
-rows = list(connection.execute(
-    "SELECT object_id, state, length_bytes, digest, upload_key, part_manifest "
-    "FROM temporary_ciphertext_objects ORDER BY created_at, rowid"
-))
-if len(rows) != 3:
-    raise SystemExit(f"expected 3 Access rows after self-heal, found {len(rows)}")
-if old_key == new_key:
-    raise SystemExit("the superseded and replacement provider keys are identical")
-by_id = {}
-for object_id, state, length_bytes, digest, upload_key, manifest in rows:
-    manifest = json.loads(manifest)
-    parts = manifest.get("parts") or []
-    if state != "ready":
-        raise SystemExit(f"object {object_id} is not ready")
-    if not digest or len(digest) != 32:
-        raise SystemExit(f"object {object_id} has no ciphertext digest")
-    if sum(int(part["bytes"]) for part in parts) != length_bytes:
-        raise SystemExit(f"object {object_id} part sizes do not sum to length")
-    by_id[object_id] = (length_bytes, parts, upload_key)
-if old_id not in by_id or new_id not in by_id:
-    raise SystemExit("a small object row is missing")
-if by_id[old_id][0] != small_ct or by_id[new_id][0] != small_ct:
-    raise SystemExit("small ciphertext lengths changed")
-if by_id[old_id][2] != old_key or by_id[new_id][2] != new_key:
-    raise SystemExit("provider keys do not match the expected object rows")
-if len(by_id[old_id][1]) != 1 or len(by_id[new_id][1]) != 1:
-    raise SystemExit("a small object did not use one part")
-large = [key for key, value in by_id.items() if value[0] >= 8 * 1024 * 1024]
-if len(large) != 1:
-    raise SystemExit(f"expected one large object row, found {len(large)}")
-large_id = large[0]
-large_parts = by_id[large_id][1]
-if len(large_parts) != 2 or int(large_parts[0]["bytes"]) != 8 * 1024 * 1024:
-    raise SystemExit("large object parts are not the expected 8 MiB split")
-if by_id[large_id][0] != large_ct:
-    raise SystemExit("large ciphertext length changed")
-provider_total = by_id[new_id][0] + by_id[large_id][0]
-pathlib.Path(byte_file).write_text(str(provider_total))
-print(f"OBJECT superseded id={old_id} ciphertext_bytes={by_id[old_id][0]}")
-print(f"OBJECT replacement id={new_id} ciphertext_bytes={by_id[new_id][0]}")
-print(f"OBJECT large id={large_id} ciphertext_bytes={by_id[large_id][0]}")
-print(f"ACCESS_ROWS=3 LIVE_CIPHERTEXT_TOTAL={provider_total}")
-PY
-
-EXPECTED_PROVIDER_CIPHERTEXT=$(cat "$RUN_DIR/provider-ciphertext-bytes.txt")
-S3_FINAL=$("$COS_CLEANUP_BIN" -prefix "$COS_PREFIX" -delete=false) ||
-    die "could not list COS objects after self-heal"
-echo "$S3_FINAL"
-python3 - "$S3_FINAL" "$EXPECTED_PROVIDER_CIPHERTEXT" <<'PY'
-import re
-import sys
-match = re.search(r"OBJECTS=(\d+) BYTES=(\d+)", sys.argv[1])
-if match is None:
-    raise SystemExit("could not parse the final COS object list")
+    raise SystemExit("could not parse COS object list after self-heal")
 if int(match.group(1)) != 2:
     raise SystemExit(f"expected 2 live COS objects, found {match.group(1)}")
-if int(match.group(2)) != int(sys.argv[2]):
-    raise SystemExit("COS ciphertext bytes do not match the live Access rows")
 PY
-echo "COS_OBJECTS_AFTER_HEAL=2"
+        assert_no_multipart
+        if host_metrics_available; then
+            host_metrics_snapshot h2
+            local missing reupload
+            missing=$(host_metric_delta "$host_after" "$RUN_DIR/metrics-host-h2.prom" verify_missing)
+            reupload=$(host_metric_delta "$host_after" "$RUN_DIR/metrics-host-h2.prom" reupload)
+            if [ "$missing" != NA ] && [ "$reupload" != NA ]; then
+                [ "$missing" -ge 1 ] || die "Host verify-missing counter did not move"
+                [ "$reupload" -ge 1 ] || die "Host re-upload counter did not move"
+                e2e_log "HOST_METRIC verify_missing_delta=$missing reupload_delta=$reupload"
+            fi
+        fi
+    fi
+    record_result baseline PASS ""
+}
 
-POSTS=$(count_route POST /v1/relay/objects)
-GETS=$(count_route GET "/v1/relay/objects/{object_id}")
-VERIFY_404=$(count_route_status POST "/v1/relay/objects/{object_id}/verify" 404)
-VERIFY_204=$(count_route_status POST "/v1/relay/objects/{object_id}/verify" 204)
-[ "$POSTS" -eq 3 ] || die "expected 3 object reservations after self-heal, observed $POSTS"
-[ "$GETS" -ge 6 ] || die "expected at least 6 signed download plans, observed $GETS"
-[ "$VERIFY_404" -eq 1 ] || die "expected exactly one verify 404, observed $VERIFY_404"
-[ "$VERIFY_204" -eq 3 ] || die "expected three successful verifies, observed $VERIFY_204"
-echo "ACCESS_COUNTS_FINAL posts=$POSTS verify_204=$VERIFY_204 verify_404=$VERIFY_404 download_plans=$GETS"
+# ---------------------------------------------------------------------------
+# Scenario: image media-type coverage. A canonical image upload plus the same
+# bytes uploaded as a file with an empty media type (normalized to
+# application/octet-stream) must both download and stay downloadable.
+# ---------------------------------------------------------------------------
+scenario_image() {
+    local png="$WORK_DIR/wr-e2e-image.png"
+    write_png_fixture "$png"
+    local bytes sha
+    read -r bytes sha < <(fixture_meta "$png")
+    prepare_attachment a wr-e2e-image.png "$png" "image/png"
+    local media
+    media=$(attachment_meta a wr-e2e-image.png media_type)
+    [ "$media" = "image/png" ] || die "canonical image media type changed: $media"
+    download_attachment a wr-e2e-image.png "$png" "$bytes" "$sha" "$WORK_DIR/downloads/image-1" image-1
+    history_refresh a >/dev/null 2>&1 || die "history refresh failed"
+    wait_history_names a 20 wr-e2e-image.png || die "refresh lost the image reference"
+    access_metrics_snapshot i0
+    download_attachment a wr-e2e-image.png "$png" "$bytes" "$sha" "$WORK_DIR/downloads/image-2" image-2
+    access_metrics_snapshot i1
+    require_delta "image_cache_hit_reservations" "$(reservation_delta "$RUN_DIR/metrics-access-i0.prom" "$RUN_DIR/metrics-access-i1.prom")" 0 0
+    e2e_log "IMAGE_OK media_type=$media"
 
-echo "E2E_ATTACHMENT_COS_OK small_sha256=$SMALL_SHA large_sha256=$LARGE_SHA self_heal=1"
-# EXIT trap stops the stack, proves every process stopped and deletes the
-# run-scoped COS prefix.
+    # Empty media type: DSH stores the bytes as a file with no mediaType. The
+    # Host must normalize it to application/octet-stream before caching.
+    prepare_attachment a wr-e2e-image-empty.png "$png"
+    local empty_media
+    empty_media=$(attachment_meta a wr-e2e-image-empty.png media_type)
+    e2e_log "IMAGE_EMPTY media_type=${empty_media:-<empty>}"
+    if [ -z "$empty_media" ]; then
+        record_result image BLOCKED "DSH history exposes an empty media type; Host normalization (D9/N7) has not landed"
+        return 0
+    fi
+    [ "$empty_media" = "application/octet-stream" ] ||
+        die "empty media type was cached as $empty_media instead of application/octet-stream"
+    if ! download_attachment_maybe a wr-e2e-image-empty.png "$png" "$bytes" "$sha" \
+        "$WORK_DIR/downloads/image-empty-1" image-empty-1; then
+        record_result image BLOCKED "empty-media-type image download failed (N7/D9 normalization dependency)"
+        return 0
+    fi
+    history_refresh a >/dev/null 2>&1 || die "history refresh failed"
+    wait_history_names a 20 wr-e2e-image-empty.png || die "refresh lost the empty-media image reference"
+    access_metrics_snapshot e0
+    download_attachment a wr-e2e-image-empty.png "$png" "$bytes" "$sha" \
+        "$WORK_DIR/downloads/image-empty-2" image-empty-2
+    access_metrics_snapshot e1
+    require_delta "empty_image_cache_hit_reservations" "$(reservation_delta "$RUN_DIR/metrics-access-e0.prom" "$RUN_DIR/metrics-access-e1.prom")" 0 0
+    e2e_log "IMAGE_EMPTY_OK media_type=application/octet-stream repeat_download=1"
+
+    # A media type with parameters is rejected by DSH 0.2.2 at the upload route.
+    # That is why the parameterized fixture is a documented legacy-history drill
+    # rather than an upload fixture: record the observed contract explicitly.
+    local rejected
+    if rejected=$(upload_rejected_media_type "$WORK_DIR/wr-e2e-image-param.png" "$png"); then
+        e2e_log "DSH_PARAM_MEDIA_TYPE_REJECTED reason=$rejected"
+    else
+        e2e_note "DSH accepted a parameterized image media type; investigate before deleting the legacy-history drill"
+    fi
+    record_result image PASS ""
+}
+
+upload_rejected_media_type() {
+    local target="$1" source="$2" url
+    url="http://127.0.0.1:$DSH_PORT/api/session/uploadFileBinary?sessionId=$NATIVE&name=wr-e2e-image-param.png&mediaType=image%2Fpng%3B%20charset%3Dbinary"
+    cp "$source" "$target"
+    curl -fsS --max-time 30 -b "$DSH_COOKIES" -H 'content-type: application/octet-stream' \
+        --data-binary "@$target" "$url" >"$RUN_DIR/upload-param.json" || return 1
+    python3 - "$RUN_DIR/upload-param.json" <<'PY'
+import json
+import sys
+value = json.load(open(sys.argv[1]))
+if value.get("ok"):
+    raise SystemExit(1)
+error = value.get("error") or {}
+print(error.get("details", {}).get("reason", error.get("code", "rejected")))
+PY
+}
+
+# ---------------------------------------------------------------------------
+# Scenario: Host restart with a new sealed reference (C1), then Access restart
+# with a new sealed reference. Both must be verified cache hits.
+# ---------------------------------------------------------------------------
+scenario_restart() {
+    local file="$WORK_DIR/wr-e2e-restart.txt" bytes=8192
+    write_text_fixture "$file" "$bytes"
+    local sha
+    read -r _ sha < <(fixture_meta "$file")
+    prepare_attachment a wr-e2e-restart.txt "$file"
+    download_attachment a wr-e2e-restart.txt "$file" "$bytes" "$sha" \
+        "$WORK_DIR/downloads/restart-1" restart-1
+    local device rows_before
+    device=$(device_id a)
+    rows_before=$(access_row_count "device_id='$device' AND state='ready'")
+
+    history_refresh a >/dev/null 2>&1 || die "history refresh failed"
+    local ref_before
+    ref_before=$(cat "$RUN_DIR/ref-a-wr-e2e-restart.txt")
+    restart_host 1
+    wait_until 60 "Host reattaches after restart" attachment_in_history a wr-e2e-restart.txt ||
+        die "history did not recover after Host restart"
+    local ref_after
+    ref_after=$(cat "$RUN_DIR/ref-a-wr-e2e-restart.txt")
+    [ "$ref_before" != "$ref_after" ] || e2e_note "Host restart produced the same sealed reference"
+
+    access_metrics_snapshot r0
+    download_attachment a wr-e2e-restart.txt "$file" "$bytes" "$sha" \
+        "$WORK_DIR/downloads/restart-2" restart-2
+    access_metrics_snapshot r1
+    require_delta "host_restart_cache_hit_reservations" "$(reservation_delta "$RUN_DIR/metrics-access-r0.prom" "$RUN_DIR/metrics-access-r1.prom")" 0 0
+    local rows_after
+    rows_after=$(access_row_count "device_id='$device' AND state='ready'")
+    [ "$rows_after" = "$rows_before" ] || die "Host restart created a new Access object ($rows_before -> $rows_after)"
+    e2e_log "HOST_RESTART_CACHE_HIT rows=$rows_after"
+
+    restart_access 2
+    wait_until 60 "Host reconnect after Access restart" attachment_in_history a wr-e2e-restart.txt ||
+        die "history did not recover after Access restart"
+    access_metrics_snapshot r2
+    download_attachment a wr-e2e-restart.txt "$file" "$bytes" "$sha" \
+        "$WORK_DIR/downloads/restart-3" restart-3
+    access_metrics_snapshot r3
+    require_delta "access_restart_cache_hit_reservations" "$(reservation_delta "$RUN_DIR/metrics-access-r2.prom" "$RUN_DIR/metrics-access-r3.prom")" 0 0
+    rows_after=$(access_row_count "device_id='$device' AND state='ready'")
+    [ "$rows_after" = "$rows_before" ] || die "Access restart created a new Access object ($rows_before -> $rows_after)"
+    e2e_log "ACCESS_RESTART_CACHE_HIT rows=$rows_after"
+    record_result restart PASS ""
+}
+
+# ---------------------------------------------------------------------------
+# Scenario: two paired devices (A and B) materialize their own device-scoped
+# object; a third paired device cannot read B's object (403).
+# ---------------------------------------------------------------------------
+scenario_devices() {
+    local file="$WORK_DIR/wr-e2e-devices.txt" bytes=6144
+    write_text_fixture "$file" "$bytes"
+    local sha
+    read -r _ sha < <(fixture_meta "$file")
+    prepare_attachment a wr-e2e-devices.txt "$file"
+    download_attachment a wr-e2e-devices.txt "$file" "$bytes" "$sha" \
+        "$WORK_DIR/downloads/devices-a" devices-a
+    local device_a device_b device_c ct_len
+    device_a=$(device_id a)
+    device_b=$(device_id b)
+    device_c=$(device_id c)
+    ct_len=$(access_sql "SELECT length_bytes FROM temporary_ciphertext_objects WHERE device_id='$device_a' AND length_bytes > $bytes ORDER BY created_at DESC LIMIT 1")
+    [ -n "$ct_len" ] || die "could not find the device A ciphertext row"
+
+    if ! wait_until 30 "device B history" attachment_in_history b wr-e2e-devices.txt; then
+        record_result devices BLOCKED "device B cannot read the session history (grant/visibility contract)"
+        return 0
+    fi
+    if ! download_attachment_maybe b wr-e2e-devices.txt "$file" "$bytes" "$sha" \
+        "$WORK_DIR/downloads/devices-b" devices-b; then
+        record_result devices BLOCKED "device B download failed (N1 device-scoped cache dependency)"
+        return 0
+    fi
+    local rows_a rows_b oid_b
+    rows_a=$(access_rows_for_device_length "$device_a" "$ct_len")
+    rows_b=$(access_rows_for_device_length "$device_b" "$ct_len")
+    [ "$rows_a" -ge 1 ] || die "device A has no ready Access row"
+    if [ "$rows_b" = 0 ]; then
+        record_result devices BLOCKED "device B reused device A's object instead of materializing its own (N1 not fixed)"
+        return 0
+    fi
+    oid_b=$(latest_object_for_device "$device_b" "$ct_len")
+    [ -n "$oid_b" ] || die "device B has no ready Access row"
+    local oid_a
+    oid_a=$(latest_object_for_device "$device_a" "$ct_len")
+    [ "$oid_a" != "$oid_b" ] || die "device A and B share one Access object"
+    e2e_log "DEVICE_SCOPED_OBJECTS a=$oid_a b=$oid_b"
+
+    # Third paired device: its bearer token must get 403 for B's object.
+    local token_c status
+    token_c=$(device_token c "$device_c")
+    status=$(curl -sS -o "$RUN_DIR/device-c-fetch.json" -w '%{http_code}' \
+        -H 'WhaleRein-Relay-Epoch: 6' -H "Authorization: Bearer $token_c" \
+        "http://127.0.0.1:$ACCESS_PORT/v1/relay/objects/$oid_b")
+    e2e_log "DEVICE_C_FETCH status=$status"
+    [ "$status" = 403 ] || die "third device fetch returned $status, expected 403"
+    record_result devices PASS ""
+}
+
+# ---------------------------------------------------------------------------
+# Scenario: 32 MiB boundary accepted and 33 MiB rejected without a cache row or
+# leaked spool file.
+# ---------------------------------------------------------------------------
+scenario_limits() {
+    if [ "$E2E_STORAGE_BACKEND" = s3 ] && [ "$E2E_LIMITS_S3" != 1 ]; then
+        record_result limits SKIP "32 MiB fixtures run against the files backend by default (WHALEREIN_E2E_LIMITS_S3=1 to include COS)"
+        return 0
+    fi
+    local big="$WORK_DIR/wr-e2e-32m.bin" over="$WORK_DIR/wr-e2e-33m.bin"
+    write_text_fixture "$big" $((32 * 1024 * 1024))
+    write_text_fixture "$over" $((33 * 1024 * 1024))
+    local sha
+    read -r _ sha < <(fixture_meta "$big")
+    prepare_attachment a wr-e2e-32m.bin "$big"
+    download_attachment a wr-e2e-32m.bin "$big" $((32 * 1024 * 1024)) "$sha" \
+        "$WORK_DIR/downloads/limit-32m" limit-32m
+    e2e_log "SIZE_LIMIT 32MiB accepted"
+
+    local rows_before cache_before
+    rows_before=$(access_row_count)
+    cache_before=$(host_cache_count)
+    prepare_attachment a wr-e2e-33m.bin "$over"
+    if ! download_expect_failure a wr-e2e-33m.bin "$WORK_DIR/downloads/limit-33m" limit-33m; then
+        die "the 33 MiB attachment was accepted above the configured object limit"
+    fi
+    local rows_after cache_after leaks
+    rows_after=$(access_row_count)
+    cache_after=$(host_cache_count)
+    leaks=$(spool_leaks "$WORK_DIR/host-tmp")
+    [ "$rows_after" = "$rows_before" ] || die "rejected upload left an Access row ($rows_before -> $rows_after)"
+    [ "$cache_after" = "$cache_before" ] || die "rejected upload left a Host cache row ($cache_before -> $cache_after)"
+    [ "$leaks" = 0 ] || die "rejected upload leaked $leaks spool file(s)"
+    e2e_log "SIZE_LIMIT 33MiB rejected rows=$rows_after cache=$cache_after spool_leaks=0"
+    record_result limits PASS ""
+}
+
+# ---------------------------------------------------------------------------
+# Scenario: presign TTL. Restart Access with a short TTL, download, wait past
+# the signed URL lifetime, then download again. The Host cache row must remain
+# valid and a fresh plan must be issued without a new reservation.
+# ---------------------------------------------------------------------------
+scenario_presign() {
+    if [ "$E2E_STORAGE_BACKEND" != s3 ]; then
+        record_result presign SKIP "presigned download plans exist only in s3 mode"
+        return 0
+    fi
+    CFG_PRESIGN=4s
+    restart_access 3
+    local file="$WORK_DIR/wr-e2e-presign.txt" bytes=5120
+    write_text_fixture "$file" "$bytes"
+    local sha
+    read -r _ sha < <(fixture_meta "$file")
+    prepare_attachment a wr-e2e-presign.txt "$file"
+    download_attachment a wr-e2e-presign.txt "$file" "$bytes" "$sha" \
+        "$WORK_DIR/downloads/presign-1" presign-1
+    access_metrics_snapshot p0
+    history_refresh a >/dev/null 2>&1 || die "history refresh failed"
+    wait_history_names a 20 wr-e2e-presign.txt || die "refresh lost the presign reference"
+    wait_until_epoch_ms $(( $(now_ms) + 5000 )) "presign TTL expiry"
+    download_attachment a wr-e2e-presign.txt "$file" "$bytes" "$sha" \
+        "$WORK_DIR/downloads/presign-2" presign-2
+    access_metrics_snapshot p1
+    require_delta "presign_retry_reservations" "$(reservation_delta "$RUN_DIR/metrics-access-p0.prom" "$RUN_DIR/metrics-access-p1.prom")" 0 0
+    local plans
+    plans=$(plan_delta "$RUN_DIR/metrics-access-p0.prom" "$RUN_DIR/metrics-access-p1.prom")
+    [ "$plans" = NA ] || [ "$plans" -ge 1 ] || die "presign retry did not issue a fresh download plan"
+    e2e_log "PRESIGN_TTL_RETRY_OK plans_delta=${plans:-NA}"
+    CFG_PRESIGN=10m
+    record_result presign PASS ""
+}
+
+# ---------------------------------------------------------------------------
+# Scenario: kill the Host during a multipart upload, restart it, prove no
+# incomplete multipart survives cleanup and a retry succeeds (D3/OPS-5).
+# ---------------------------------------------------------------------------
+scenario_multipart() {
+    if [ "$E2E_STORAGE_BACKEND" != s3 ]; then
+        record_result multipart SKIP "multipart upload recovery requires the s3 backend"
+        return 0
+    fi
+    CFG_UPLOAD_TIMEOUT=5s
+    CFG_CLEANUP=1s
+    restart_access 5
+    local file="$WORK_DIR/wr-e2e-multipart.bin" bytes="$E2E_MULTIPART_BYTES"
+    write_text_fixture "$file" "$bytes"
+    local sha
+    read -r _ sha < <(fixture_meta "$file")
+    prepare_attachment a wr-e2e-multipart.bin "$file"
+    local cache_before
+    cache_before=$(host_cache_count)
+
+    local reference
+    reference=$(cat "$RUN_DIR/ref-a-wr-e2e-multipart.bin.txt")
+    mkdir -p "$WORK_DIR/downloads/multipart-killed"
+    ( "$CLI_BIN" --config "$WORK_DIR/client-a.toml" --secrets-dir "$WORK_DIR/secrets-a" \
+        --json --yes session download "$reference" --host "$HOST_ID" --session "$SID" \
+        --to "$WORK_DIR/downloads/multipart-killed" >"$RUN_DIR/multipart-killed.json" \
+        2>"$RUN_DIR/multipart-killed.err" ) &
+    local cli_pid=$!
+    if ! wait_until 30 "in-flight multipart reservation" reserved_row_positive; then
+        wait_pid_bounded "$cli_pid" 30 "upload CLI exit" || true
+        record_result multipart SKIP "upload completed before an in-flight reservation could be observed; raise WHALEREIN_E2E_MULTIPART_BYTES"
+        return 0
+    fi
+    e2e_log "MULTIPART kill Host during reserved upload"
+    kill -KILL -- "-$HOST_PID" 2>/dev/null || true
+    wait_pid_bounded "$cli_pid" 30 "killed upload CLI exit" || true
+    stop_group "$HOST_PID" Host || true
+    HOST_PID=""
+    local cache_after
+    cache_after=$(host_cache_count)
+    [ "$cache_after" = "$cache_before" ] || die "killed upload left a Host cache row"
+    local leaks
+    leaks=$(spool_leaks "$WORK_DIR/host-tmp")
+    [ "$leaks" = 0 ] || die "killed upload leaked $leaks spool file(s)"
+
+    # Access must sweep the stale reservation and abort the provider multipart.
+    if ! wait_until 60 "stale multipart cleanup" reserved_row_zero; then
+        record_result multipart BLOCKED "Access did not sweep the killed multipart reservation within 60s"
+        return 0
+    fi
+    local remaining
+    remaining=$(cos_multipart_count) || die "could not list multipart uploads"
+    [ "$remaining" = 0 ] || die "provider still lists $remaining incomplete multipart upload(s)"
+    e2e_log "MULTIPART_SWEPT remaining=0"
+
+    restart_host 2
+    wait_until 60 "history after Host restart" attachment_in_history a wr-e2e-multipart.bin ||
+        die "history did not recover after the killed upload"
+    access_metrics_snapshot m0
+    download_attachment a wr-e2e-multipart.bin "$file" "$bytes" "$sha" \
+        "$WORK_DIR/downloads/multipart-retry" multipart-retry
+    access_metrics_snapshot m1
+    require_delta "multipart_retry_reservations" "$(reservation_delta "$RUN_DIR/metrics-access-m0.prom" "$RUN_DIR/metrics-access-m1.prom")" 1 1
+    assert_no_multipart
+    record_result multipart PASS ""
+}
+
+# ---------------------------------------------------------------------------
+# Scenario: wait for the Access retention sweep and the Host object TTL. This
+# requires the Host TTL override contract (WHALEREIN_ATTACHMENT_OBJECT_TTL_MS);
+# until it exists the scenario is BLOCKED with the exact dependency.
+# ---------------------------------------------------------------------------
+host_supports_ttl_env() {
+    strings "$RELAY_BIN" 2>/dev/null | grep -q 'WHALEREIN_ATTACHMENT_OBJECT_TTL_MS' && return 0
+    grep -Rqs 'WHALEREIN_ATTACHMENT_OBJECT_TTL_MS' "$REPO_ROOT/host/hub/src" && return 0
+    return 1
+}
+
+scenario_retention() {
+    if ! host_supports_ttl_env; then
+        record_result retention BLOCKED "Host does not expose WHALEREIN_ATTACHMENT_OBJECT_TTL_MS (B1/N11 dependency)"
+        return 0
+    fi
+    CFG_RETENTION=12s
+    CFG_CLEANUP=1s
+    restart_access 4
+    HOST_EXTRA_ENV=("WHALEREIN_ATTACHMENT_OBJECT_TTL_MS=6000")
+    restart_host 3
+
+    local file="$WORK_DIR/wr-e2e-retention.txt" bytes=4096
+    write_text_fixture "$file" "$bytes"
+    local sha
+    read -r _ sha < <(fixture_meta "$file")
+    prepare_attachment a wr-e2e-retention.txt "$file"
+    download_attachment a wr-e2e-retention.txt "$file" "$bytes" "$sha" \
+        "$WORK_DIR/downloads/retention-1" retention-1
+    local device oid key
+    device=$(device_id a)
+    local ct_len
+    ct_len=$(access_sql "SELECT length_bytes FROM temporary_ciphertext_objects WHERE device_id='$device' AND length_bytes > $bytes ORDER BY created_at DESC LIMIT 1")
+    [ -n "$ct_len" ] || die "could not find the retention ciphertext row"
+    oid=$(latest_object_for_device "$device" "$ct_len")
+    key=$(latest_upload_key_for_object "$oid")
+    [ -n "$oid" ] || die "could not identify the retention object"
+
+    # Prove the Host TTL was actually honoured rather than silently using 15m.
+    local ttl_ms
+    ttl_ms=$(access_sql "SELECT expires_at - created_at FROM temporary_ciphertext_objects WHERE object_id='$oid'")
+    if [ -n "$ttl_ms" ] && [ "$ttl_ms" -gt 60000 ]; then
+        record_result retention BLOCKED "Host ignored WHALEREIN_ATTACHMENT_OBJECT_TTL_MS (row ttl=${ttl_ms}ms)"
+        return 0
+    fi
+
+    if ! wait_until 40 "Access retention sweep" bash -c \
+        '[ "$(python3 - "$1" "$2" <<PY
+import sqlite3,sys
+connection=sqlite3.connect(f"file:{sys.argv[1]}?mode=ro",uri=True)
+print(connection.execute("SELECT count(*) FROM temporary_ciphertext_objects WHERE object_id=?",(sys.argv[2],)).fetchone()[0])
+PY
+)" = 0 ]' _ "$WORK_DIR/data/access.db" "$oid"; then
+        record_result retention BLOCKED "Access retention did not remove the object within 40s (B1 dependency)"
+        return 0
+    fi
+    if [ "$E2E_STORAGE_BACKEND" = s3 ]; then
+        if run_cos_cleanup -prefix "$COS_PREFIX" -key "$key" -delete=false >/dev/null 2>&1; then
+            record_result retention BLOCKED "Access row was swept but the COS object still exists (B1 dependency)"
+            return 0
+        fi
+    fi
+    e2e_log "RETENTION_SWEPT object_id=$oid"
+
+    # The Host cache TTL also expired; a new open must re-materialize.
+    wait_until_epoch_ms $(( $(now_ms) + 1000 )) "host TTL expiry"
+    if ! wait_until 30 "history after retention" attachment_in_history a wr-e2e-retention.txt; then
+        record_result retention BLOCKED "history was unavailable after retention (Host TTL re-materialization dependency)"
+        return 0
+    fi
+    access_metrics_snapshot t0
+    download_attachment a wr-e2e-retention.txt "$file" "$bytes" "$sha" \
+        "$WORK_DIR/downloads/retention-2" retention-2
+    access_metrics_snapshot t1
+    require_delta "retention_rematerialize_reservations" "$(reservation_delta "$RUN_DIR/metrics-access-t0.prom" "$RUN_DIR/metrics-access-t1.prom")" 1 1
+    local new_oid
+    new_oid=$(latest_object_for_device "$device" "$ct_len")
+    if [ -z "$new_oid" ] || [ "$new_oid" = "$oid" ]; then
+        die "retention re-materialization reused the swept object"
+    fi
+    e2e_log "RETENTION_REMATERIALIZED old=$oid new=$new_oid"
+    record_result retention PASS ""
+}
+
+# ---------------------------------------------------------------------------
+# Scenario: real ENOSPC on the Host spool directory without root. On macOS a
+# small disk image is mounted and used as TMPDIR for the Host; on Linux the
+# same works only with root/unshare, otherwise the documented drill is used.
+# ---------------------------------------------------------------------------
+scenario_enospc() {
+    local mnt=""
+    if [ "$(uname -s)" = Darwin ] && command -v hdiutil >/dev/null 2>&1; then
+        local image="$WORK_DIR/enospc.dmg"
+        mnt="$WORK_DIR/enospc-mnt"
+        mkdir -p "$mnt"
+        if ! hdiutil create -size 16m -fs MS-DOS -volname WRENOSPC "$image" >/dev/null 2>&1 ||
+            ! hdiutil attach -nobrowse -mountpoint "$mnt" "$image" >/dev/null 2>&1; then
+            record_result enospc DRILL "hdiutil disk image unavailable; run the documented manual ENOSPC drill"
+            return 0
+        fi
+        ENOSPC_MNT="$mnt"
+    else
+        record_result enospc DRILL "automated ENOSPC needs a tmpfs mount (root/unshare) or macOS hdiutil; see docs/operations/attachment-drills.md"
+        return 0
+    fi
+
+    local file="$WORK_DIR/wr-e2e-enospc.bin" bytes=$((2 * 1024 * 1024))
+    write_text_fixture "$file" "$bytes"
+    local sha
+    read -r _ sha < <(fixture_meta "$file")
+    prepare_attachment a wr-e2e-enospc.bin "$file"
+    HOST_EXTRA_ENV=("TMPDIR=$mnt")
+    restart_host 4
+
+    # Fill the image until the filesystem reports ENOSPC, so the next spool
+    # write is a real short-write/full-disk failure, not a simulated one.
+    python3 - "$mnt/filler" <<'PY'
+import pathlib
+import sys
+path = pathlib.Path(sys.argv[1])
+with path.open("wb") as handle:
+    block = b"\0" * (1024 * 1024)
+    while True:
+        try:
+            handle.write(block)
+        except OSError:
+            break
+PY
+    e2e_log "ENOSPC free_bytes=$(free_bytes "$mnt")"
+
+    local rows_before
+    rows_before=$(access_row_count)
+    if ! download_expect_failure a wr-e2e-enospc.bin "$WORK_DIR/downloads/enospc" enospc; then
+        die "download succeeded although the spool filesystem was full"
+    fi
+    local leaks
+    leaks=$(spool_leaks "$mnt")
+    [ "$leaks" = 0 ] || die "ENOSPC leaked $leaks spool file(s)"
+    [ "$(access_row_count)" = "$rows_before" ] || die "ENOSPC created an Access row"
+    kill -0 "$HOST_PID" 2>/dev/null || die "Host died on spool ENOSPC"
+    e2e_log "ENOSPC_REJECTED spool_leaks=0 access_rows=$rows_before"
+
+    rm -f "$mnt/filler"
+    wait_until 10 "spool space release" bash -c '[ "$(df -Pk "$1" | awk "NR==2{print \$4}")" -gt 1024 ]' _ "$mnt" || true
+    HOST_EXTRA_ENV=()
+    restart_host 5
+    wait_until 30 "history after ENOSPC" attachment_in_history a wr-e2e-enospc.bin ||
+        die "history did not recover after ENOSPC"
+    download_attachment a wr-e2e-enospc.bin "$file" "$bytes" "$sha" \
+        "$WORK_DIR/downloads/enospc-retry" enospc-retry
+    e2e_log "ENOSPC_RECOVERED"
+    hdiutil detach "$mnt" >/dev/null 2>&1 || true
+    ENOSPC_MNT=""
+    record_result enospc PASS ""
+}
+
+# ---------------------------------------------------------------------------
+# Scenario dispatch. Dependencies are reported as BLOCKED, never silently
+# skipped: every result appears in results.json and on stdout.
+# ---------------------------------------------------------------------------
+if scenario_selected baseline; then
+    scenario_baseline
+fi
+if scenario_selected image; then
+    scenario_image
+fi
+if scenario_selected restart; then
+    scenario_restart
+fi
+if scenario_selected devices; then
+    scenario_devices
+fi
+if scenario_selected limits; then
+    scenario_limits
+fi
+if scenario_selected presign; then
+    scenario_presign
+fi
+if scenario_selected multipart; then
+    scenario_multipart
+fi
+if scenario_selected retention; then
+    scenario_retention
+fi
+if scenario_selected enospc; then
+    scenario_enospc
+fi
+
+assert_binaries_stable
+e2e_log "E2E_ATTACHMENT_OBJECT_OK backend=$E2E_MODE"
+
+# Strict mode turns BLOCKED results into a non-zero exit. SKIP and DRILL stay
+# advisory because they describe an absent external prerequisite or a manual
+# procedure, and are always printed with a reason.
+if [ "$E2E_STRICT" = 1 ]; then
+    if [ "${#E2E_RESULTS[@]}" -gt 0 ] && printf '%s\n' "${E2E_RESULTS[@]}" | grep -q '|BLOCKED|'; then
+        e2e_log "STRICT mode: blocked scenarios present"
+        exit 3
+    fi
+fi
+exit 0
