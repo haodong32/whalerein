@@ -4737,6 +4737,46 @@ mod download_cli_tests {
     }
 
     #[tokio::test]
+    async fn timeout_bounds_the_object_stream_and_leaves_no_partial_file() {
+        let f = Fixture::paired().await;
+        let directory = f.directory.path().join("downloads");
+        std::fs::create_dir(&directory).unwrap();
+        {
+            let mut host = f.access.host.lock().unwrap();
+            host.attachment_streaming = true;
+            // The open query is fast; the object stream itself stalls, so only
+            // a stream-level deadline can stop it.
+            host.attachment_relay_delay_ms = 5_000;
+            host.put_attachment(attachment(
+                "attachment-slow",
+                "slow.bin",
+                &vec![7u8; 2 * 1024 * 1024 + 1],
+            ));
+        }
+        let started = std::time::Instant::now();
+        let timed_out =
+            run_download(&f, "attachment-slow", &directory, &["--timeout", "0.1"]).await;
+        assert_eq!(timed_out.exit, 7, "{timed_out:?}");
+        assert_eq!(timed_out.to_json()["error"]["code"], "timeout");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the stream deadline must stop the download, took {:?}",
+            started.elapsed()
+        );
+        let names = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.starts_with(".whalerein-download-")),
+            "staging must be removed: {names:?}"
+        );
+        assert!(!names.iter().any(|name| name == "slow.bin"), "{names:?}");
+    }
+
+    #[tokio::test]
     async fn interrupted_download_cancels_core_and_removes_staging() {
         let f = Fixture::paired().await;
         let directory = f.directory.path().join("downloads");
