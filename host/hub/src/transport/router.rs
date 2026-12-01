@@ -1294,13 +1294,6 @@ impl HostRouter {
                         self.attachment_open(device, &request.channel_id, open)
                             .await
                     }
-                    request_payload::Payload::PullAttachment(_) => Err((
-                        ErrorCode::UnsupportedCapability,
-                        "attachment parts are not a transport".into(),
-                    )),
-                    request_payload::Payload::CloseAttachment(close) => {
-                        self.attachment_close(device, close).await
-                    }
                     other => {
                         self.operation(request, device, other, snapshot, limit, max_bytes)
                             .await
@@ -2211,26 +2204,6 @@ impl HostRouter {
                             plaintext_bytes: plaintext.len() as u64,
                         }),
                     }),
-                },
-            )),
-            ..Default::default()
-        })
-    }
-
-    async fn attachment_close(
-        &self,
-        device: &DeviceId,
-        close: whalerein_proto::CloseAttachment,
-    ) -> Result<ResponsePayload, (ErrorCode, String)> {
-        self.hub
-            .attachment_close(device, &close.transfer_id, close.cancel)
-            .await
-            .map_err(hub_error)?;
-        Ok(ResponsePayload {
-            payload: Some(response_payload::Payload::CloseAttachmentResult(
-                whalerein_proto::CloseAttachmentResult {
-                    closed: true,
-                    cancelled: close.cancel,
                 },
             )),
             ..Default::default()

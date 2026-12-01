@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 use whalerein_proto::{
-    request_payload, response_payload, AttachmentPart, CloseAttachment, ErrorCode, IdKind,
+    request_payload, response_payload, AttachmentPart, ErrorCode, IdKind,
     OpenAttachment, OpenAttachmentResult, RequestPayload, ResponsePayload,
 };
 
@@ -939,7 +939,6 @@ impl Core {
             .attachments
             .acquire(limits.max_concurrent, cancellation)
             .await?;
-        let mut transfer_id: Option<String> = None;
         let result = self
             .download_inner(
                 &request,
@@ -947,15 +946,9 @@ impl Core {
                 explicit_name,
                 cancellation,
                 &mut slot,
-                &mut transfer_id,
                 &mut progress,
             )
             .await;
-        if let Some(transfer_id) = transfer_id {
-            let cancel = result.is_err();
-            self.close_transfer(&request.reference, &transfer_id, cancel, cancellation)
-                .await;
-        }
         if let Err(CoreError::Cancelled) = &result {
             self.attachment_diagnostic(
                 "download_cancel",
@@ -977,7 +970,6 @@ impl Core {
         explicit_name: Option<String>,
         cancellation: &Cancellation,
         slot: &mut DownloadSlot,
-        transfer_id: &mut Option<String>,
         progress: &mut F,
     ) -> CoreResult<DownloadOutcome>
     where
@@ -1047,9 +1039,6 @@ impl Core {
             return Err(error);
         }
         let object = metadata.object.clone();
-        if object.is_none() {
-            *transfer_id = Some(metadata.transfer_id.clone());
-        }
         self.attachment_diagnostic(
             "download_open",
             "succeeded",
@@ -1315,33 +1304,7 @@ impl Core {
         }
     }
 
-    async fn close_transfer(
-        &self,
-        reference: &AttachmentReference,
-        transfer_id: &str,
-        cancel: bool,
-        cancellation: &Cancellation,
-    ) {
-        let payload = RequestPayload {
-            payload: Some(request_payload::Payload::CloseAttachment(CloseAttachment {
-                session: Some((&reference.session).into()),
-                attachment_ref: reference.attachment_ref.clone(),
-                transfer_id: transfer_id.to_owned(),
-                cancel,
-            })),
-        };
-        let close = self.query(&reference.session.host_id, payload);
-        // Best effort: a cancelled caller must not wait for Host cleanup.
-        let allowance = if cancellation.is_cancelled() && cancel {
-            Duration::from_millis(50)
-        } else {
-            Duration::from_secs(5)
-        };
-        let _ = tokio::time::timeout(allowance, close).await;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn attachment_diagnostic(
+        fn attachment_diagnostic(
         &self,
         stage: &'static str,
         outcome: &'static str,

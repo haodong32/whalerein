@@ -4166,25 +4166,6 @@ fn attachment_aad_is_domain_separated() {
 }
 
 #[tokio::test]
-async fn attachment_close_requires_a_transfer() {
-    let (_hub, router, device) = fixture().await;
-    let error = router
-        .attachment_close(
-            &DeviceId::parse(PHONE).unwrap(),
-            whalerein_proto::CloseAttachment {
-                session: None,
-                attachment_ref: "handle".into(),
-                transfer_id: "0".repeat(32),
-                cancel: false,
-            },
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error.0, whalerein_proto::ErrorCode::Internal);
-    let _ = device;
-}
-
-#[tokio::test]
 async fn attachment_open_rejects_an_unsealed_reference() {
     let (_hub, router, _device) = fixture().await;
     let device = DeviceId::parse(PHONE).unwrap();
