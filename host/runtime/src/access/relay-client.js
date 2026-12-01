@@ -506,7 +506,7 @@ export class RelayObjectClient {
 
   async #reserveOnce({
     deviceId, sessionId, channelId, purpose, partId, ciphertextBytes, digest, expiresAt,
-    requestId, connectionRef, enrollmentGeneration, partIntents, signal,
+    requestId, connectionRef, enrollmentGeneration, partIntents, signal, attachmentScope = '',
   }) {
     if (!Number.isSafeInteger(ciphertextBytes) || ciphertextBytes <= 0
       || !(digest instanceof Uint8Array) || digest.length !== 32) {
@@ -546,7 +546,13 @@ export class RelayObjectClient {
     })
     const response = await this.#request('/v1/relay/objects', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: {
+        'content-type': 'application/json',
+        // Access fences attachment objects by the owning conversation. The
+        // proto field is not recoverable from proto3 JSON, so the scope rides
+        // in this header for attachment uploads only.
+        ...(attachmentScope === '' ? {} : { 'WhaleRein-Attachment-Scope': attachmentScope }),
+      },
       body,
       signal,
       expected: [200],
@@ -663,6 +669,7 @@ export class RelayObjectClient {
       reservation = await this.#reserveOnce({
         deviceId, sessionId, channelId, purpose, partId, ciphertextBytes: bytes, digest: sha256,
         expiresAt, requestId, connectionRef, enrollmentGeneration, partIntents, signal,
+        attachmentScope: sessionId,
       })
     } catch (error) {
       const refusedForHttpMode = error instanceof PluginError
@@ -674,6 +681,7 @@ export class RelayObjectClient {
       reservation = await this.#reserveOnce({
         deviceId, sessionId, channelId, purpose, partId, ciphertextBytes: bytes, digest: sha256,
         expiresAt, requestId, connectionRef, enrollmentGeneration, partIntents: [], signal,
+        attachmentScope: sessionId,
       })
       reservation.part_intents = []
     }

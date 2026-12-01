@@ -864,6 +864,7 @@ test('uploadFile streams an access-http spool after one manifest negotiation', a
   const path = spoolFile(ciphertext)
   const digest = sha256Bytes(ciphertext)
   const reserveBodies = []
+  let reserveHeaders = null
   let upload = null
   let finish = null
   const access = await serve(async (request, response) => {
@@ -871,6 +872,7 @@ test('uploadFile streams an access-http spool after one manifest negotiation', a
     if (request.method === 'POST' && request.url === '/v1/relay/objects') {
       const parsed = JSON.parse(body.toString('utf8'))
       reserveBodies.push(parsed)
+      reserveHeaders = request.headers
       if (reserveBodies.length === 1) {
         sendJson(response, { code: 'conflict', reason: 'backend_mismatch' }, 409)
         return
@@ -918,6 +920,7 @@ test('uploadFile streams an access-http spool after one manifest negotiation', a
     assert.equal(reserveBodies[0].part_intents.length, 1)
     assert.equal(reserveBodies[0].purpose, 'PAYLOAD_PURPOSE_ATTACHMENT_PART')
     assert.equal(reserveBodies[1].part_intents?.length ?? 0, 0)
+    assert.equal(reserveHeaders['whalerein-attachment-scope'], 'session-1')
     assert.equal(upload.headers['whalerein-relay-epoch'], '6')
     assert.equal(upload.headers['content-length'], String(ciphertext.length))
     assert.deepEqual(Buffer.from(upload.body), ciphertext)
