@@ -4160,7 +4160,7 @@ async fn attachment_open_stages_one_encrypted_object() {
 fn attachment_aad_is_domain_separated() {
     assert_eq!(
         super::attachment_aad("handle", 7),
-        b"whalerein/attachment/v2|handle|7".to_vec()
+        b"whalerein/attachment/v3|handle|7".to_vec()
     );
     assert_eq!(super::sha256_bytes(b"x").len(), 32);
 }

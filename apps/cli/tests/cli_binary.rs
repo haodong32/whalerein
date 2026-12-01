@@ -653,7 +653,6 @@ fn verbose_download_reports_core_stages_without_changing_stdout() {
     for stage in [
         "download_open",
         "download_admission",
-        "download_part",
         "download_verify",
         "download_commit",
     ] {

@@ -772,10 +772,25 @@ fn decrypt_attachment_object(
     object: &whalerein_proto::AttachmentObject,
     ciphertext: &[u8],
 ) -> CoreResult<Vec<u8>> {
-    if object.key.len() != 32 || object.nonce.len() != 12 {
+    if object.key.len() != 32 || !matches!(object.nonce.len(), 7 | 12) {
         return Err(CoreError::Security(
             "attachment object key material is invalid".into(),
         ));
+    }
+    if object.nonce.len() == 7 {
+        let aad = attachment_stream_aad(reference, size);
+        let plaintext = decrypt_stream_frames(&object.key, &object.nonce, &aad, ciphertext)?;
+        if plaintext.len() as u64 != size {
+            return Err(digest_mismatch(
+                "attachment object length does not match the declared size",
+            ));
+        }
+        if Sha256::digest(&plaintext).as_slice() != object.plaintext_sha256.as_slice() {
+            return Err(digest_mismatch(
+                "attachment object digest does not match the declared digest",
+            ));
+        }
+        return Ok(plaintext);
     }
     let aad = attachment_object_aad(reference, size);
     let cipher = ChaCha20Poly1305::new_from_slice(&object.key)
@@ -801,6 +816,42 @@ fn decrypt_attachment_object(
         ));
     }
     Ok(plaintext)
+}
+
+fn attachment_stream_aad(reference: &str, plaintext_bytes: u64) -> Vec<u8> {
+    format!("whalerein/attachment/v3|{reference}|{plaintext_bytes}").into_bytes()
+}
+
+fn decrypt_stream_frames(
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    frames: &[u8],
+) -> CoreResult<Vec<u8>> {
+    use chacha20poly1305::aead::stream::DecryptorBE32;
+    let key: [u8; 32] = key.try_into().map_err(|_| CoreError::Security("key".into()))?;
+    let nonce: [u8; 7] = nonce.try_into().map_err(|_| CoreError::Security("nonce".into()))?;
+    let mut decryptor = DecryptorBE32::<ChaCha20Poly1305>::new(
+        chacha20poly1305::aead::generic_array::GenericArray::from_slice(&key),
+        chacha20poly1305::aead::generic_array::GenericArray::from_slice(&nonce),
+    );
+    let mut output = Vec::new();
+    let mut rest = frames;
+    loop {
+        if rest.len() < 4 { return Err(CoreError::Security("frame".into())); }
+        let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+        rest = &rest[4..];
+        if len == 0 || len > rest.len() { return Err(CoreError::Security("frame".into())); }
+        let (frame, tail) = rest.split_at(len);
+        if tail.is_empty() {
+            let plain = decryptor.decrypt_last(AeadPayload { msg: frame, aad }).map_err(|_| CoreError::Security("frame".into()))?;
+            output.extend_from_slice(&plain);
+            return Ok(output);
+        }
+        let plain = decryptor.decrypt_next(AeadPayload { msg: frame, aad }).map_err(|_| CoreError::Security("frame".into()))?;
+        output.extend_from_slice(&plain);
+        rest = tail;
+    }
 }
 
 fn attachment_object_aad(reference: &str, plaintext_bytes: u64) -> Vec<u8> {

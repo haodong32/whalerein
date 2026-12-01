@@ -1,7 +1,7 @@
 //! STREAM AEAD framing for attachment relay objects.
 
 use chacha20poly1305::aead::generic_array::GenericArray;
-use chacha20poly1305::aead::stream::{DecryptorBE32, EncryptorBE32, NewStream as _};
+use chacha20poly1305::aead::stream::{DecryptorBE32, EncryptorBE32};
 use chacha20poly1305::aead::Payload;
 
 pub const FRAME_BYTES: usize = 1024 * 1024;
@@ -30,6 +30,7 @@ pub fn encrypt_frames(key: &[u8; 32], nonce: &[u8; 7], aad: &[u8], plaintext: &[
     output
 }
 
+#[allow(clippy::result_unit_err)]
 pub fn decrypt_frames(
     key: &[u8; 32],
     nonce: &[u8; 7],

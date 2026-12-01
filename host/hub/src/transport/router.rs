@@ -9,8 +9,6 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
 
-use chacha20poly1305::aead::{Aead as _, Payload as AeadPayload};
-use chacha20poly1305::{ChaCha20Poly1305, KeyInit as _, Nonce};
 use prost::Message as _;
 use sha2::Digest as _;
 use whalerein_proto::{
@@ -137,7 +135,7 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
 }
 
 fn attachment_aad(reference: &str, plaintext_bytes: u64) -> Vec<u8> {
-    format!("whalerein/attachment/v2|{reference}|{plaintext_bytes}").into_bytes()
+    format!("whalerein/attachment/v3|{reference}|{plaintext_bytes}").into_bytes()
 }
 
 pub struct HostRouter {
@@ -2108,20 +2106,23 @@ impl HostRouter {
                 ..Default::default()
             });
         };
-        let mut plaintext = Vec::with_capacity(opened.size as usize);
+        let mut key = [0u8; 32];
+        let mut nonce = [0u8; 7];
+        crate::util::fill_random(&mut key);
+        crate::util::fill_random(&mut nonce);
+        let aad = attachment_aad(&open.attachment_ref, opened.size);
+        let mut spooler = crate::transport::attachment_spool::Spooler::create(&key, &nonce, &aad)
+            .map_err(|_| (ErrorCode::Internal, "attachment spool failed".into()))?;
         let mut offset = 0u64;
         loop {
             let chunk = self
                 .hub
-                .attachment_pull(
-                    device,
-                    &opened.handle,
-                    offset,
-                    ATTACHMENT_CHUNK_BYTES as u32,
-                )
+                .attachment_pull(device, &opened.handle, offset, 1024 * 1024)
                 .await
                 .map_err(hub_error)?;
-            plaintext.extend_from_slice(&chunk.data);
+            spooler
+                .push(&chunk.data)
+                .map_err(|_| (ErrorCode::Internal, "attachment spool write failed".into()))?;
             offset = chunk
                 .offset
                 .checked_add(chunk.data.len() as u64)
@@ -2137,30 +2138,20 @@ impl HostRouter {
                 return Err((ErrorCode::Internal, "attachment made no progress".into()));
             }
         }
+        let spooled = spooler
+            .finish()
+            .map_err(|_| (ErrorCode::Internal, "attachment spool finish failed".into()))?;
         let _ = self
             .hub
             .attachment_close(device, &opened.handle, false)
             .await;
-        let mut key = [0u8; 32];
-        let mut nonce = [0u8; 12];
-        crate::util::fill_random(&mut key);
-        crate::util::fill_random(&mut nonce);
-        let aad = attachment_aad(&open.attachment_ref, plaintext.len() as u64);
-        let cipher = ChaCha20Poly1305::new((&key).into());
-        let ciphertext = cipher
-            .encrypt(
-                Nonce::from_slice(&nonce),
-                AeadPayload {
-                    msg: &plaintext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| (ErrorCode::Internal, "attachment encryption failed".into()))?;
         let expires_at = crate::util::now_unix_ms() + ATTACHMENT_HANDLE_TTL_MS;
         let part_id = hex::encode(sha256_bytes(open.attachment_ref.as_bytes()));
         let object = access
-            .upload_attachment_object(
-                &ciphertext,
+            .upload_attachment_file(
+                &spooled.path,
+                spooled.ciphertext_bytes,
+                &spooled.ciphertext_sha256,
                 &self.host_id,
                 device.as_str(),
                 &session.session_id,
@@ -2176,7 +2167,7 @@ impl HostRouter {
                     "attachment object upload failed".into(),
                 )
             })?;
-        let plaintext_sha256 = sha256_bytes(&plaintext).to_vec();
+        let _ = std::fs::remove_file(&spooled.path);
         let transfer_id = hex::encode(crate::util::random_bytes(16));
         Ok(ResponsePayload {
             payload: Some(response_payload::Payload::OpenAttachmentResult(
@@ -2200,8 +2191,8 @@ impl HostRouter {
                             object: Some(object),
                             key: key.to_vec(),
                             nonce: nonce.to_vec(),
-                            plaintext_sha256,
-                            plaintext_bytes: plaintext.len() as u64,
+                            plaintext_sha256: spooled.plaintext_sha256.to_vec(),
+                            plaintext_bytes: spooled.plaintext_bytes,
                         }),
                     }),
                 },

@@ -54,11 +54,7 @@ impl Spooler {
     pub fn push(&mut self, data: &[u8]) -> std::io::Result<()> {
         self.plaintext.update(data);
         self.plaintext_bytes += data.len() as u64;
-        let frames = self
-            .encryptor
-            .as_mut()
-            .expect("spool encryptor")
-            .push(data);
+        let frames = self.encryptor.as_mut().expect("spool encryptor").push(data);
         self.write_frames(&frames)
     }
 
@@ -111,9 +107,15 @@ mod tests {
         }
         let spooled = spooler.finish().unwrap();
         assert_eq!(spooled.plaintext_bytes, plaintext.len() as u64);
-        assert_eq!(spooled.ciphertext_bytes, std::fs::metadata(&spooled.path).unwrap().len());
+        assert_eq!(
+            spooled.ciphertext_bytes,
+            std::fs::metadata(&spooled.path).unwrap().len()
+        );
         let frames = std::fs::read(&spooled.path).unwrap();
-        assert_eq!(decrypt_frames(&key, &nonce, b"aad", &frames).unwrap(), plaintext);
+        assert_eq!(
+            decrypt_frames(&key, &nonce, b"aad", &frames).unwrap(),
+            plaintext
+        );
         let path = spooled.path.clone();
         drop(spooled);
         // SpooledAttachment intentionally owns the path; caller removes it.

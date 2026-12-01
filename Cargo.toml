@@ -34,7 +34,7 @@ hkdf = "0.12"
 md-5 = "0.10"
 prost = "0.14"
 rand = "0.9"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 snow = { version = "0.9", features = ["default-resolver", "risky-raw-split"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
