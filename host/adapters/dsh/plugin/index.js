@@ -193,7 +193,7 @@ export function apply(ctx, config = {}) {
   async function pullAttachment(handle, offset, length) {
     const entry = attachmentHandles.get(handle)
     if (!entry) throw new Error('attachment handle is not open')
-    const limit = Math.max(1, Math.min(64 * 1024, Number(length) || 64 * 1024))
+    const limit = Math.max(1, Math.min(8 * 1024 * 1024, Number(length) || 8 * 1024 * 1024))
     let chunk
     if (entry.data) {
       if (offset !== entry.offset) throw new Error('attachment offset mismatch')

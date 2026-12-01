@@ -122,6 +122,10 @@ struct ChannelEntry {
 
 /// One Host transport endpoint.
 const ATTACHMENT_HANDLE_TTL_MS: i64 = 15 * 60 * 1000;
+/// Attachment chunks are ordinary large relay messages. Keep one chunk well
+/// above the MQTT packet budget and below the envelope budget so Access stages
+/// the ciphertext as a relay object instead of inline MQTT traffic.
+const ATTACHMENT_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 
 pub struct HostRouter {
     hub: Arc<Hub>,
@@ -2067,8 +2071,8 @@ impl HostRouter {
                         name: opened.name,
                         size: opened.size,
                         policy: Some(whalerein_proto::AttachmentPolicy {
-                            max_total_bytes: opened.size.clamp(1, 64 * 1024 * 1024),
-                            max_chunk_bytes: 64 * 1024,
+                            max_total_bytes: opened.size.max(1),
+                            max_chunk_bytes: ATTACHMENT_CHUNK_BYTES as u32,
                             max_concurrent: 4,
                             idle_timeout_ms: 30_000,
                             overall_timeout_ms: 300_000,

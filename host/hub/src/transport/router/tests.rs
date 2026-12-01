@@ -3643,6 +3643,9 @@ async fn attachment_queries_flow_through_transport_without_the_journal() {
     };
     let metadata = opened.attachment.unwrap();
     assert_eq!(metadata.size, 5);
+    let policy = metadata.policy.as_ref().unwrap();
+    assert_eq!(policy.max_total_bytes, 5);
+    assert_eq!(policy.max_chunk_bytes, 8 * 1024 * 1024);
     let transfer_id = metadata.transfer_id;
     let pulled = router
         .attachment_pull(
