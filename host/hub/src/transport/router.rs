@@ -55,6 +55,11 @@ pub enum Outbound {
         device_id: String,
         envelope: whalerein_proto::EventEnvelope,
     },
+    /// Lossy preview frame; Access routes it on the device live topic.
+    Live {
+        device_id: String,
+        envelope: whalerein_proto::EventEnvelope,
+    },
 }
 
 struct Pending {
@@ -2424,7 +2429,7 @@ async fn run_watch(
     } = context;
     let live_epoch = format!("watch:{watch_id}");
     let mut live_seq = 0u64;
-    let emit = |payload: whalerein_proto::EventPayload| {
+    let emit = |payload: whalerein_proto::EventPayload, live: bool| {
         let created_at = crate::util::now_unix_ms();
         let aad = crate::transport::crypto::EventAad {
             host_id: &host_id,
@@ -2438,22 +2443,29 @@ async fn run_watch(
         ) else {
             return false;
         };
-        outbox
-            .send(Outbound::Event {
+        let envelope = whalerein_proto::EventEnvelope {
+            host_id: host_id.clone(),
+            device_id: device_id.clone(),
+            channel_id: channel.channel_id().to_string(),
+            nonce: frame.nonce,
+            ciphertext: frame.ciphertext,
+            created_at_unix_ms: created_at,
+            trace_id: String::new(),
+            relay_version: relay_version(),
+            payload_reference: None,
+        };
+        let outbound = if live {
+            Outbound::Live {
                 device_id: device_id.clone(),
-                envelope: whalerein_proto::EventEnvelope {
-                    host_id: host_id.clone(),
-                    device_id: device_id.clone(),
-                    channel_id: channel.channel_id().to_string(),
-                    nonce: frame.nonce,
-                    ciphertext: frame.ciphertext,
-                    created_at_unix_ms: created_at,
-                    trace_id: String::new(),
-                    relay_version: relay_version(),
-                    payload_reference: None,
-                },
-            })
-            .is_ok()
+                envelope,
+            }
+        } else {
+            Outbound::Event {
+                device_id: device_id.clone(),
+                envelope,
+            }
+        };
+        outbox.send(outbound).is_ok()
     };
     loop {
         tokio::select! {
@@ -2471,7 +2483,7 @@ async fn run_watch(
                         if !emit(whalerein_proto::EventPayload {
                             update: Some(update),
                             watch_closed: None,
-                        }) {
+                        }, false) {
                             return;
                         }
                     }
@@ -2495,10 +2507,13 @@ async fn run_watch(
                                 },
                             )),
                         };
-                        if !emit(whalerein_proto::EventPayload {
-                            update: Some(update),
-                            watch_closed: None,
-                        }) {
+                        if !emit(
+                            whalerein_proto::EventPayload {
+                                update: Some(update),
+                                watch_closed: None,
+                            },
+                            true,
+                        ) {
                             return;
                         }
                     }
@@ -2513,7 +2528,7 @@ async fn run_watch(
                         if !emit(whalerein_proto::EventPayload {
                             update: Some(update),
                             watch_closed: None,
-                        }) {
+                        }, false) {
                             return;
                         }
                     }
@@ -2525,7 +2540,7 @@ async fn run_watch(
                                 session: Some(session.clone()),
                                 reason: "session_withdrawn".into(),
                             }),
-                        });
+                        }, false);
                         return;
                     }
                     Some(_) => {}

@@ -23,6 +23,14 @@ use crate::{AuthorityId, DeviceId, Hub, HubConfig, Rights, ServiceMode};
 
 const PHONE: &str = "phone";
 
+fn take_envelope(outbound: super::Outbound) -> whalerein_proto::EventEnvelope {
+    match outbound {
+        super::Outbound::Event { envelope, .. } | super::Outbound::Live { envelope, .. } => {
+            envelope
+        }
+    }
+}
+
 struct Device {
     id: String,
     private: [u8; 32],
@@ -2378,11 +2386,12 @@ async fn watch_events_are_sealed_for_the_device_channel() {
         .await
         .unwrap();
 
-    let super::Outbound::Event { envelope, .. } =
+    let envelope = take_envelope(
         tokio::time::timeout(std::time::Duration::from_secs(2), published.recv())
             .await
             .unwrap()
-            .unwrap();
+            .unwrap(),
+    );
     let aad = crate::transport::crypto::event_aad(&crate::transport::crypto::EventAad {
         host_id: "host-1",
         device_id: PHONE,
@@ -2466,7 +2475,7 @@ async fn watch_events_are_sealed_for_the_device_channel() {
             })
             .await
             .unwrap();
-        let super::Outbound::Event { envelope, .. } = published.recv().await.unwrap();
+        let envelope = take_envelope(published.recv().await.unwrap());
         let payload = decrypt(&envelope);
         let whalerein_proto::session_update::Payload::Live(frame) =
             payload.update.unwrap().payload.unwrap()
@@ -2484,7 +2493,7 @@ async fn watch_events_are_sealed_for_the_device_channel() {
         })
         .await
         .unwrap();
-    let super::Outbound::Event { envelope, .. } = published.recv().await.unwrap();
+    let envelope = take_envelope(published.recv().await.unwrap());
     let payload = decrypt(&envelope);
     let whalerein_proto::session_update::Payload::Reset(reset) =
         payload.update.unwrap().payload.unwrap()
@@ -2500,7 +2509,7 @@ async fn watch_events_are_sealed_for_the_device_channel() {
         })
         .await
         .unwrap();
-    let super::Outbound::Event { envelope, .. } = published.recv().await.unwrap();
+    let envelope = take_envelope(published.recv().await.unwrap());
     let payload = decrypt(&envelope);
     let closed = payload.watch_closed.unwrap();
     assert_eq!(closed.watch_id, "watch-1");

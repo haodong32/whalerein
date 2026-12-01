@@ -92,6 +92,29 @@ impl Topics {
     }
 }
 
+fn outbound_message(
+    outbound: super::router::Outbound,
+    host_id: &str,
+    event_topic: &str,
+) -> (String, QoS, Vec<u8>) {
+    match outbound {
+        super::router::Outbound::Event { envelope, .. } => (
+            event_topic.to_string(),
+            QoS::AtLeastOnce,
+            envelope.encode_to_vec(),
+        ),
+        super::router::Outbound::Live {
+            device_id,
+            envelope,
+            ..
+        } => (
+            format!("whalerein/v1/h/{host_id}/d/{device_id}/live"),
+            QoS::AtMostOnce,
+            envelope.encode_to_vec(),
+        ),
+    }
+}
+
 /// Run the MQTT transport until `shutdown` changes.
 pub async fn run(
     router: HostRouter,
@@ -122,10 +145,8 @@ pub async fn run(
             tokio::select! {
                 Some(outbound) = outbound_rx.recv() => {
                     if ready {
-                        let super::router::Outbound::Event { envelope, .. } = outbound;
-                        let _ = client
-                            .publish(&topics.event, QoS::AtLeastOnce, false, envelope.encode_to_vec())
-                            .await;
+                        let (topic, qos, body) = outbound_message(outbound, router.host_id(), &topics.event);
+                        let _ = client.publish(&topic, qos, false, body).await;
                     }
                 }
                 _ = shutdown.changed() => {
@@ -320,5 +341,30 @@ mod retry_tests {
         let _ = sender.send(true);
         let result = tokio::time::timeout(Duration::from_secs(5), task).await;
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn live_outbound_uses_the_device_live_topic_and_qos_zero() {
+        let envelope = whalerein_proto::EventEnvelope::default();
+        let (topic, qos, _) = outbound_message(
+            super::super::router::Outbound::Live {
+                device_id: "d1".into(),
+                envelope: envelope.clone(),
+            },
+            "h1",
+            "whalerein/v1/h/h1/event",
+        );
+        assert_eq!(topic, "whalerein/v1/h/h1/d/d1/live");
+        assert_eq!(qos, QoS::AtMostOnce);
+        let (topic, qos, _) = outbound_message(
+            super::super::router::Outbound::Event {
+                device_id: "d1".into(),
+                envelope,
+            },
+            "h1",
+            "whalerein/v1/h/h1/event",
+        );
+        assert_eq!(topic, "whalerein/v1/h/h1/event");
+        assert_eq!(qos, QoS::AtLeastOnce);
     }
 }
