@@ -1084,6 +1084,11 @@ impl Conversation {
                 return Err(CoreError::Security("invalid live block kind".into()));
             }
         }
+        if self.epoch.is_empty() {
+            // A WatchReady state may omit the epoch; adopt the first
+            // authenticated live frame instead of discarding every preview.
+            self.epoch = reference.live_epoch.clone();
+        }
         if reference.live_epoch != self.epoch {
             return Ok((None, LiveDisposition::Stale));
         }
@@ -2242,5 +2247,21 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_first_live_frame_adopts_a_missing_epoch() {
+        let mut conversation = Conversation::default();
+        let frame = frame(
+            1,
+            Payload::Started(AttemptStarted {}),
+        );
+        let (_, disposition) = conversation.live_decided(&frame).unwrap();
+        assert_eq!(disposition, LiveDisposition::Applied);
+        assert_eq!(conversation.epoch, "epoch");
+        let (view, _) = conversation
+            .live_decided(&delta(2, WireBlockKind::Text, "hi"))
+            .unwrap();
+        assert!(matches!(view, Some(ViewUpdate::Preview { .. })));
     }
 }

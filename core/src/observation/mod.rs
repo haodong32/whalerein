@@ -2297,7 +2297,7 @@ async fn handle_update(
             if let Some(paged) = paged {
                 paged.invalidate();
             } else {
-                conversation.reset("");
+                conversation.reset(epoch);
                 core.sync_service()?.discard_stage(key)?;
             }
             Ok(Handling {
