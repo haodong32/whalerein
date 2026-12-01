@@ -150,6 +150,9 @@ const ATTACHMENT_OBJECT_TTL_MS: i64 = 12 * 60 * 60 * 1000;
 /// A cache hit with less than this much lifetime left is treated as stale: the
 /// client must have enough budget to fetch the object before Access expires it.
 const ATTACHMENT_MIN_REMAINING_MS: i64 = 5 * 60 * 1000;
+/// Lower bound for an operator-provided object lifetime. A sub-minute TTL
+/// cannot survive one upload plus one download.
+const ATTACHMENT_MIN_TTL_MS: i64 = 60 * 1000;
 /// Upper bound for an operator-provided object lifetime.
 const ATTACHMENT_MAX_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// Default positive/negative verify result lifetimes.
@@ -171,8 +174,10 @@ fn parse_attachment_ttl(raw: Option<&str>) -> Result<i64, String> {
     let value = raw
         .parse::<i64>()
         .map_err(|_| format!("attachment TTL must be an integer number of milliseconds: {raw}"))?;
-    if value <= 0 {
-        return Err("attachment TTL must be positive".into());
+    if value < ATTACHMENT_MIN_TTL_MS {
+        return Err(format!(
+            "attachment TTL {value} ms is below the supported minimum {ATTACHMENT_MIN_TTL_MS} ms"
+        ));
     }
     if value > ATTACHMENT_MAX_TTL_MS {
         return Err(format!(

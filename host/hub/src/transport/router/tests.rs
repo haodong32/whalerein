@@ -4218,6 +4218,11 @@ fn attachment_ttl_defaults_to_twelve_hours_and_is_env_overridable() {
     );
     assert!(super::parse_attachment_ttl(Some("0")).is_err());
     assert!(super::parse_attachment_ttl(Some("-1")).is_err());
+    assert!(
+        super::parse_attachment_ttl(Some("1")).is_err(),
+        "a one-millisecond lifetime is rejected as absurd"
+    );
+    assert!(super::parse_attachment_ttl(Some("1000")).is_err());
     assert!(super::parse_attachment_ttl(Some("not-a-number")).is_err());
     assert!(super::parse_attachment_ttl(Some("999999999999")).is_err());
     assert_eq!(
