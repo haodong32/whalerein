@@ -133,6 +133,7 @@ pub struct HostRouter {
     cloud_route: Mutex<Option<CloudRoute>>,
     outbox: Mutex<Option<mpsc::UnboundedSender<Outbound>>>,
     access: Mutex<Option<crate::transport::access::AccessClient>>,
+    attachment_tokens: Mutex<HashMap<String, String>>,
 }
 
 impl HostRouter {
@@ -149,6 +150,7 @@ impl HostRouter {
             cloud_route: Mutex::new(None),
             outbox: Mutex::new(None),
             access: Mutex::new(None),
+            attachment_tokens: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1705,7 +1707,34 @@ impl HostRouter {
                     origin: None,
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let mut changes = changes;
+        {
+            let mut tokens = self
+                .attachment_tokens
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if tokens.len() >= 4096 {
+                tokens.clear();
+            }
+            for change in &mut changes {
+                let Some(message) = change.message.as_mut() else {
+                    continue;
+                };
+                for block in &mut message.blocks {
+                    let Some(whalerein_proto::content_block::Content::Attachment(attachment)) =
+                        block.content.as_mut()
+                    else {
+                        continue;
+                    };
+                    if attachment.available && !attachment.attachment_ref.is_empty() {
+                        let token = hex::encode(crate::util::random_bytes(16));
+                        tokens.insert(token.clone(), attachment.attachment_ref.clone());
+                        attachment.attachment_ref = token;
+                    }
+                }
+            }
+        }
         let from = page
             .next_cursor
             .as_ref()
@@ -1960,9 +1989,19 @@ impl HostRouter {
             ErrorCode::InvalidArgument,
             "attachment session is missing".into(),
         ))?;
+        let native_ref = self
+            .attachment_tokens
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&open.attachment_ref)
+            .cloned()
+            .ok_or((
+                ErrorCode::NotFound,
+                "attachment reference is unknown".into(),
+            ))?;
         let opened = self
             .hub
-            .attachment_open(device, &session.session_id, &open.attachment_ref)
+            .attachment_open(device, &session.session_id, &native_ref)
             .await
             .map_err(hub_error)?;
         Ok(ResponsePayload {

@@ -3541,6 +3541,11 @@ async fn attachment_queries_flow_through_transport_without_the_journal() {
     let sessions = hub.sessions(&device_id, &instance.public_id).unwrap();
     let session_id = sessions.sessions[0].session_id.as_str().to_string();
     let router = HostRouter::new(hub, "host-1", HostIdentity::generate());
+    router
+        .attachment_tokens
+        .lock()
+        .unwrap()
+        .insert("token-1".into(), "att-1".into());
     let opened = router
         .attachment_open(
             &device_id,
@@ -3549,7 +3554,7 @@ async fn attachment_queries_flow_through_transport_without_the_journal() {
                     host_id: "host-1".into(),
                     session_id: session_id.clone(),
                 }),
-                attachment_ref: "att-1".into(),
+                attachment_ref: "token-1".into(),
             },
         )
         .await
@@ -3568,7 +3573,7 @@ async fn attachment_queries_flow_through_transport_without_the_journal() {
                     host_id: "host-1".into(),
                     session_id,
                 }),
-                attachment_ref: "att-1".into(),
+                attachment_ref: "token-1".into(),
                 transfer_id: transfer_id.clone(),
                 offset: 0,
                 max_bytes: 64,
@@ -3590,7 +3595,7 @@ async fn attachment_queries_flow_through_transport_without_the_journal() {
                     host_id: "host-1".into(),
                     session_id: String::new(),
                 }),
-                attachment_ref: "att-1".into(),
+                attachment_ref: "token-1".into(),
                 transfer_id,
                 cancel: false,
             },
@@ -3989,4 +3994,51 @@ async fn queue_response_covers_every_placement_and_action() {
         queue.items[1].actions,
         vec![whalerein_proto::QueueAction::Promote as i32]
     );
+}
+
+#[tokio::test]
+async fn history_attachments_are_rewritten_to_opaque_tokens() {
+    let (_hub, router, _device) = fixture().await;
+    let session = crate::PublicSessionId::from_hex("0123456789abcdef0123456789abcdef").unwrap();
+    let receipt = crate::OperationReceipt {
+        operation_id: "op".into(),
+        state: crate::ReceiptState::Confirmed,
+        instance: None,
+        session: Some(session),
+        detail: None,
+        result: Some(serde_json::json!({
+            "messages": [{
+                "message_id": "m1",
+                "role": "user",
+                "text": "look",
+                "blocks": [{
+                    "type": "attachment",
+                    "media_type": "image/png",
+                    "name": "a.png",
+                    "size": 3,
+                    "available": true,
+                    "reference": "{\"attachmentId\":\"private\"}"
+                }]
+            }],
+            "next_cursor": null,
+            "complete": true
+        })),
+    };
+    let response = router.history_response(&receipt, true, 10, None).unwrap();
+    let response_payload::Payload::HistoryPage(page) = response.payload.unwrap() else {
+        panic!("history");
+    };
+    let batch = page.batch.unwrap();
+    let block = &batch.changes[0].message.as_ref().unwrap().blocks[0];
+    let whalerein_proto::content_block::Content::Attachment(attachment) =
+        block.content.as_ref().unwrap()
+    else {
+        panic!("attachment");
+    };
+    assert_ne!(attachment.attachment_ref, "{\"attachmentId\":\"private\"}");
+    assert!(router
+        .attachment_tokens
+        .lock()
+        .unwrap()
+        .contains_key(&attachment.attachment_ref));
 }
