@@ -13,8 +13,8 @@ use crate::security::{
 use crate::util::{sha256, sha256_hex};
 use chacha20poly1305::aead::{Aead as _, Payload as AeadPayload};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit as _, Nonce};
-use sha2::{Digest as _, Sha256};
 use prost::Message;
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use whalerein_proto::{

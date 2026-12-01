@@ -2252,10 +2252,7 @@ mod tests {
     #[test]
     fn a_first_live_frame_adopts_a_missing_epoch() {
         let mut conversation = Conversation::default();
-        let frame = frame(
-            1,
-            Payload::Started(AttemptStarted {}),
-        );
+        let frame = frame(1, Payload::Started(AttemptStarted {}));
         let (_, disposition) = conversation.live_decided(&frame).unwrap();
         assert_eq!(disposition, LiveDisposition::Applied);
         assert_eq!(conversation.epoch, "epoch");
