@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 use whalerein_proto::{
-    request_payload, response_payload, AttachmentPart, ErrorCode, IdKind,
+    request_payload, response_payload, ErrorCode, IdKind,
     OpenAttachment, OpenAttachmentResult, RequestPayload, ResponsePayload,
 };
 
@@ -322,10 +322,7 @@ fn rate_limited(message: &str) -> CoreError {
     }
 }
 
-#[allow(dead_code)]
-fn invalid_part(message: &str) -> CoreError {
-    CoreError::InvalidInput(message.to_owned())
-}
+
 
 /// Process-local concurrency and byte reservation accounting. One instance is
 /// owned by a Core client and never persisted.
@@ -810,70 +807,7 @@ fn attachment_object_aad(reference: &str, plaintext_bytes: u64) -> Vec<u8> {
     format!("whalerein/attachment/v2|{reference}|{plaintext_bytes}").into_bytes()
 }
 
-#[allow(dead_code)]
-fn validate_part(
-    part: &AttachmentPart,
-    reference: &AttachmentReference,
-    transfer_id: &str,
-    expected_offset: u64,
-    declared_size: u64,
-    requested: u32,
-) -> CoreResult<()> {
-    let session = part
-        .session
-        .as_ref()
-        .ok_or_else(|| invalid_part("attachment part is missing its session"))?;
-    if session.host_id != reference.session.host_id
-        || session.session_id != reference.session.session_id
-        || part.attachment_ref != reference.attachment_ref
-        || part.transfer_id != transfer_id
-    {
-        return Err(CoreError::Security(
-            "attachment part does not match the transfer scope".into(),
-        ));
-    }
-    if part.length as usize != part.data.len() {
-        return Err(invalid_part(
-            "attachment part length does not match its data",
-        ));
-    }
-    if part.data.len() > requested as usize {
-        return Err(payload_too_large(
-            "attachment part exceeds the requested chunk budget",
-        ));
-    }
-    if part.offset != expected_offset {
-        return Err(CoreError::Conflict(
-            "attachment part is not the contiguous next offset".into(),
-        ));
-    }
-    let end = part
-        .offset
-        .checked_add(u64::from(part.length))
-        .ok_or_else(|| invalid_part("attachment part offset overflows"))?;
-    if end > declared_size {
-        return Err(digest_mismatch(
-            "attachment part exceeds the declared attachment size",
-        ));
-    }
-    if part.r#final {
-        if part.total_size != declared_size || end != declared_size {
-            return Err(digest_mismatch(
-                "attachment terminal size does not match the declared size",
-            ));
-        }
-        if part.sha256.len() != 32 {
-            return Err(digest_mismatch(
-                "attachment terminal digest is missing or malformed",
-            ));
-        }
-    } else if part.total_size != 0 || !part.sha256.is_empty() {
-        return Err(invalid_part(
-            "non-terminal attachment part carries terminal integrity metadata",
-        ));
-    }
-    Ok(())
-}
+
 
 impl Core {
     /// Download one committed attachment to a local destination.
