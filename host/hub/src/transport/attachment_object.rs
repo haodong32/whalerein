@@ -23,6 +23,9 @@ const KEY_DOMAIN: &[u8] = b"whalerein/hub/attachment-object/v1";
 /// Domain and version of one sealed key envelope.
 const SEAL_AAD_PREFIX: &str = "whalerein/hub/attachment-object/v1";
 const SEAL_VERSION: u8 = 1;
+/// Domain of the sealed metadata envelope. The cache key and object id are
+/// bound as associated data so a database writer cannot swap either.
+const METADATA_AAD_PREFIX: &str = "whalerein/hub/attachment-object-metadata/v2";
 const NONCE_LEN: usize = 12;
 
 /// A sealed key could not be opened or decoded.
@@ -92,22 +95,77 @@ pub fn open_key(
         .map_err(|_| ObjectCacheError::Malformed)
 }
 
-/// Encode metadata for durable storage without the plaintext object key.
-pub fn encode_metadata(metadata: &whalerein_proto::AttachmentMetadata) -> Vec<u8> {
+fn metadata_aad(cache_key: &str, object_id: &str) -> Vec<u8> {
+    format!("{METADATA_AAD_PREFIX}|{cache_key}|{object_id}").into_bytes()
+}
+
+fn stored_plaintext(
+    metadata: &whalerein_proto::AttachmentMetadata,
+) -> Result<Vec<u8>, ObjectCacheError> {
     let mut stored = metadata.clone();
     stored.session = None;
     if let Some(object) = stored.object.as_mut() {
         object.key.clear();
+    } else {
+        return Err(ObjectCacheError::Malformed);
     }
-    stored.encode_to_vec()
+    Ok(stored.encode_to_vec())
 }
 
-/// Decode stored metadata and restore the unsealed object key.
-pub fn decode_metadata(
-    stored: &[u8],
+/// Seal the complete metadata blob for durable storage.
+///
+/// A database writer can neither read the media type, name, size or object id
+/// nor alter them: every field is authenticated with the Host identity and
+/// bound to the exact cache key and Access object id. The plaintext object key
+/// stays in its separate `key_sealed` envelope.
+pub fn seal_metadata(
+    identity: &HostIdentity,
+    cache_key: &str,
+    object_id: &str,
+    metadata: &whalerein_proto::AttachmentMetadata,
+) -> Result<Vec<u8>, ObjectCacheError> {
+    let plaintext = stored_plaintext(metadata)?;
+    let cipher = ChaCha20Poly1305::new((&sealing_key(identity)).into());
+    let mut nonce = [0u8; NONCE_LEN];
+    crate::util::fill_random(&mut nonce);
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: &plaintext,
+                aad: &metadata_aad(cache_key, object_id),
+            },
+        )
+        .map_err(|_| ObjectCacheError::Authentication)?;
+    let mut sealed = Vec::with_capacity(1 + NONCE_LEN + ciphertext.len());
+    sealed.push(SEAL_VERSION);
+    sealed.extend_from_slice(&nonce);
+    sealed.extend_from_slice(&ciphertext);
+    Ok(sealed)
+}
+
+/// Open one sealed metadata blob and restore the unsealed object key.
+pub fn open_metadata(
+    identity: &HostIdentity,
+    cache_key: &str,
+    object_id: &str,
+    sealed: &[u8],
     key: [u8; 32],
 ) -> Result<whalerein_proto::AttachmentMetadata, ObjectCacheError> {
-    let mut metadata = whalerein_proto::AttachmentMetadata::decode(stored)
+    if sealed.len() <= 1 + NONCE_LEN || sealed[0] != SEAL_VERSION {
+        return Err(ObjectCacheError::Malformed);
+    }
+    let cipher = ChaCha20Poly1305::new((&sealing_key(identity)).into());
+    let plaintext = cipher
+        .decrypt(
+            Nonce::from_slice(&sealed[1..1 + NONCE_LEN]),
+            Payload {
+                msg: &sealed[1 + NONCE_LEN..],
+                aad: &metadata_aad(cache_key, object_id),
+            },
+        )
+        .map_err(|_| ObjectCacheError::Authentication)?;
+    let mut metadata = whalerein_proto::AttachmentMetadata::decode(plaintext.as_slice())
         .map_err(|_| ObjectCacheError::Malformed)?;
     let object = metadata
         .object
@@ -191,11 +249,51 @@ mod tests {
 
     #[test]
     fn stored_metadata_never_contains_the_plaintext_key_or_session() {
+        let identity = HostIdentity::from_private([3u8; 32]).unwrap();
         let key = [4u8; 32];
-        let stored = encode_metadata(&metadata(&key));
-        assert!(!stored.windows(key.len()).any(|window| window == key));
-        let decoded = decode_metadata(&stored, key).expect("decode");
+        let object_id = "0123456789abcdef0123456789abcdef";
+        let sealed = seal_metadata(&identity, "cache-a", object_id, &metadata(&key)).unwrap();
+        assert!(!sealed.windows(key.len()).any(|window| window == key));
+        let decoded = open_metadata(&identity, "cache-a", object_id, &sealed, key).expect("decode");
         assert!(decoded.session.is_none());
         assert_eq!(decoded.object.unwrap().key, key.to_vec());
+    }
+
+    #[test]
+    fn sealed_metadata_rejects_tampering_and_rebinding() {
+        let identity = HostIdentity::from_private([3u8; 32]).unwrap();
+        let key = [4u8; 32];
+        let object_id = "0123456789abcdef0123456789abcdef";
+        let sealed = seal_metadata(&identity, "cache-a", object_id, &metadata(&key)).unwrap();
+        let mut tampered = sealed.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert_eq!(
+            open_metadata(&identity, "cache-a", object_id, &tampered, key),
+            Err(ObjectCacheError::Authentication)
+        );
+        assert_eq!(
+            open_metadata(&identity, "cache-b", object_id, &sealed, key),
+            Err(ObjectCacheError::Authentication)
+        );
+        assert_eq!(
+            open_metadata(
+                &identity,
+                "cache-a",
+                "ffffffffffffffffffffffffffffffff",
+                &sealed,
+                key,
+            ),
+            Err(ObjectCacheError::Authentication)
+        );
+        let other = HostIdentity::from_private([5u8; 32]).unwrap();
+        assert_eq!(
+            open_metadata(&other, "cache-a", object_id, &sealed, key),
+            Err(ObjectCacheError::Authentication)
+        );
+        assert_eq!(
+            open_metadata(&identity, "cache-a", object_id, &[0u8; 3], key),
+            Err(ObjectCacheError::Malformed)
+        );
     }
 }

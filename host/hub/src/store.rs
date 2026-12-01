@@ -37,7 +37,7 @@ use crate::types::{
 use crate::util::now_unix_ms;
 
 /// Latest schema understood by this build.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// Failure of the operational store.
 #[derive(Debug, thiserror::Error)]
@@ -352,12 +352,18 @@ impl fmt::Debug for AttachmentRow {
 
 /// One uploaded attachment object cached for later opens.
 ///
-/// `key_sealed` is the object key sealed by the Host identity; the metadata is
-/// protobuf `AttachmentMetadata` with the plaintext key removed. Neither value
-/// is printed by [`std::fmt::Debug`].
+/// `key_sealed` is the object key sealed by the Host identity and `metadata`
+/// is an AEAD-sealed `AttachmentMetadata`, so a database writer cannot forge
+/// the media type, name, size, expiry or object id. `object_id` is mirrored in
+/// clear so invalidation can be conditioned on the exact Access generation the
+/// row was written for. None of these values are printed by
+/// [`std::fmt::Debug`].
 #[derive(Clone)]
 pub struct AttachmentObjectRow {
     pub cache_key: String,
+    pub object_id: String,
+    pub device_id: String,
+    pub session_id: String,
     pub metadata: Vec<u8>,
     pub key_sealed: Vec<u8>,
     pub expires_at_unix_ms: i64,
@@ -367,6 +373,9 @@ impl fmt::Debug for AttachmentObjectRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AttachmentObjectRow")
             .field("cache_key", &self.cache_key)
+            .field("object_id", &self.object_id)
+            .field("device_id", &self.device_id)
+            .field("session_id", &self.session_id)
             .field("metadata_bytes", &self.metadata.len())
             .field("key_sealed_bytes", &self.key_sealed.len())
             .field("expires_at_unix_ms", &self.expires_at_unix_ms)
@@ -606,6 +615,21 @@ CREATE INDEX IF NOT EXISTS attachment_objects_expiry
     ON attachment_objects(authority, expires_at);
 ";
 
+/// Attachment object generations. A cache row is only valid for the exact
+/// Access object it was written for, so invalidation can never delete a newer
+/// row that replaced a stale one.
+const SCHEMA_V4: &str = "
+ALTER TABLE attachment_objects ADD COLUMN object_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE attachment_objects ADD COLUMN device_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE attachment_objects ADD COLUMN session_id TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS attachment_objects_object
+    ON attachment_objects(authority, object_id);
+CREATE INDEX IF NOT EXISTS attachment_objects_session
+    ON attachment_objects(authority, session_id);
+CREATE INDEX IF NOT EXISTS attachment_objects_device
+    ON attachment_objects(authority, device_id);
+";
+
 impl Store {
     /// Open the store, apply pragmas and migrate the schema.
     pub fn open(path: &Path) -> StoreResult<Self> {
@@ -649,22 +673,20 @@ impl Store {
                 supported: SCHEMA_VERSION,
             });
         }
-        if found < 1 {
+        if found < SCHEMA_VERSION {
             let tx = conn.transaction()?;
-            tx.execute_batch(SCHEMA_V1)?;
-            tx.execute_batch(SCHEMA_V2)?;
-            tx.execute_batch(SCHEMA_V3)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            tx.commit()?;
-        } else if found < 2 {
-            let tx = conn.transaction()?;
-            tx.execute_batch(SCHEMA_V2)?;
-            tx.execute_batch(SCHEMA_V3)?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            tx.commit()?;
-        } else if found < 3 {
-            let tx = conn.transaction()?;
-            tx.execute_batch(SCHEMA_V3)?;
+            if found < 1 {
+                tx.execute_batch(SCHEMA_V1)?;
+            }
+            if found < 2 {
+                tx.execute_batch(SCHEMA_V2)?;
+            }
+            if found < 3 {
+                tx.execute_batch(SCHEMA_V3)?;
+            }
+            if found < 4 {
+                tx.execute_batch(SCHEMA_V4)?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -2203,10 +2225,14 @@ impl Store {
         object: &AttachmentObjectRow,
     ) -> StoreResult<()> {
         self.lock().execute(
-            "INSERT INTO attachment_objects(authority, cache_key, metadata, key_sealed,
-                                            expires_at, created_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO attachment_objects(authority, cache_key, object_id, device_id,
+                                            session_id, metadata, key_sealed, expires_at,
+                                            created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(authority, cache_key) DO UPDATE SET
+                 object_id = excluded.object_id,
+                 device_id = excluded.device_id,
+                 session_id = excluded.session_id,
                  metadata = excluded.metadata,
                  key_sealed = excluded.key_sealed,
                  expires_at = excluded.expires_at,
@@ -2214,6 +2240,9 @@ impl Store {
             params![
                 authority,
                 object.cache_key,
+                object.object_id,
+                object.device_id,
+                object.session_id,
                 object.metadata,
                 object.key_sealed,
                 object.expires_at_unix_ms,
@@ -2236,15 +2265,19 @@ impl Store {
         let row = self
             .lock()
             .query_row(
-                "SELECT cache_key, metadata, key_sealed, expires_at
+                "SELECT cache_key, object_id, device_id, session_id, metadata,
+                        key_sealed, expires_at
                  FROM attachment_objects WHERE authority = ?1 AND cache_key = ?2",
                 params![authority, cache_key],
                 |row| {
                     Ok(AttachmentObjectRow {
                         cache_key: row.get(0)?,
-                        metadata: row.get(1)?,
-                        key_sealed: row.get(2)?,
-                        expires_at_unix_ms: row.get(3)?,
+                        object_id: row.get(1)?,
+                        device_id: row.get(2)?,
+                        session_id: row.get(3)?,
+                        metadata: row.get(4)?,
+                        key_sealed: row.get(5)?,
+                        expires_at_unix_ms: row.get(6)?,
                     })
                 },
             )
@@ -2299,12 +2332,78 @@ impl Store {
         )?)
     }
 
+    /// Delete one cache row only when it still names `object_id`.
+    ///
+    /// A verify result for an old Access object must never remove a fresh row
+    /// written by a concurrent re-materialization. The comparison and the
+    /// delete run in one statement, so no read-then-delete window exists.
+    pub fn delete_attachment_object_versioned(
+        &self,
+        authority: &str,
+        cache_key: &str,
+        object_id: &str,
+    ) -> StoreResult<bool> {
+        Ok(self.lock().execute(
+            "DELETE FROM attachment_objects
+             WHERE authority = ?1 AND cache_key = ?2 AND object_id = ?3",
+            params![authority, cache_key, object_id],
+        )? > 0)
+    }
+
     pub fn delete_attachment_object(&self, authority: &str, cache_key: &str) -> StoreResult<()> {
         self.lock().execute(
             "DELETE FROM attachment_objects WHERE authority = ?1 AND cache_key = ?2",
             params![authority, cache_key],
         )?;
         Ok(())
+    }
+
+    /// Cache rows bound to one device, newest first.
+    pub fn attachment_objects_for_device(
+        &self,
+        authority: &str,
+        device_id: &str,
+    ) -> StoreResult<Vec<AttachmentObjectRow>> {
+        self.attachment_objects_where("device_id", authority, device_id)
+    }
+
+    /// Cache rows bound to one public session, newest first.
+    pub fn attachment_objects_for_session(
+        &self,
+        authority: &str,
+        session_id: &str,
+    ) -> StoreResult<Vec<AttachmentObjectRow>> {
+        self.attachment_objects_where("session_id", authority, session_id)
+    }
+
+    fn attachment_objects_where(
+        &self,
+        column: &str,
+        authority: &str,
+        value: &str,
+    ) -> StoreResult<Vec<AttachmentObjectRow>> {
+        let sql = format!(
+            "SELECT cache_key, object_id, device_id, session_id, metadata,
+                    key_sealed, expires_at
+             FROM attachment_objects WHERE authority = ?1 AND {column} = ?2
+             ORDER BY created_at DESC"
+        );
+        let connection = self.lock();
+        let mut statement = connection.prepare(&sql)?;
+        let rows = statement
+            .query_map(params![authority, value], |row| {
+                Ok(AttachmentObjectRow {
+                    cache_key: row.get(0)?,
+                    object_id: row.get(1)?,
+                    device_id: row.get(2)?,
+                    session_id: row.get(3)?,
+                    metadata: row.get(4)?,
+                    key_sealed: row.get(5)?,
+                    expires_at_unix_ms: row.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Test-only: rewrite one cache row's expiry.
@@ -2638,12 +2737,18 @@ mod tests {
         let now = now_unix_ms();
         let live = AttachmentObjectRow {
             cache_key: "live".into(),
+            object_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            device_id: "device-1".into(),
+            session_id: "session-1".into(),
             metadata: vec![1, 2, 3],
             key_sealed: vec![4, 5, 6],
             expires_at_unix_ms: now + 60_000,
         };
         let expired = AttachmentObjectRow {
             cache_key: "expired".into(),
+            object_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            device_id: "device-1".into(),
+            session_id: "session-1".into(),
             metadata: vec![7],
             key_sealed: vec![8],
             expires_at_unix_ms: now - 1,
@@ -2688,6 +2793,9 @@ mod tests {
 
         let purged = AttachmentObjectRow {
             cache_key: "purged".into(),
+            object_id: "cccccccccccccccccccccccccccccccc".into(),
+            device_id: "device-1".into(),
+            session_id: "session-1".into(),
             metadata: vec![9],
             key_sealed: vec![10],
             expires_at_unix_ms: now - 1,

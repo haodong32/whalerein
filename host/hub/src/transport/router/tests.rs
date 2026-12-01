@@ -4121,7 +4121,7 @@ async fn attachment_open_stages_one_encrypted_object() {
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         let mut requests = Vec::new();
-        for index in 0..3 {
+        for index in 0..4 {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut buffer = vec![0u8; 65536];
             let read = stream.read(&mut buffer).await.unwrap();
@@ -4131,8 +4131,10 @@ async fn attachment_open_stages_one_encrypted_object() {
                     let body = r#"{"objectId":"0123456789abcdef0123456789abcdef","ownerNodeId":"access","uploadPath":"/v1/relay/objects/0123456789abcdef0123456789abcdef","maxBytes":5,"expiresAtUnixMs":"99"}"#;
                     format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
                 }
-                1 => "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-                    .to_string(),
+                1 | 3 => {
+                    "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        .to_string()
+                }
                 _ => {
                     let body = r#"{"objectId":"0123456789abcdef0123456789abcdef","state":"ready"}"#;
                     format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
@@ -4189,7 +4191,7 @@ async fn attachment_open_stages_one_encrypted_object() {
         cached.payload,
         Some(response_payload::Payload::OpenAttachmentResult(_))
     ));
-    assert_eq!(server.await.unwrap().len(), 3);
+    assert_eq!(server.await.unwrap().len(), 4);
 }
 
 #[test]
@@ -4199,6 +4201,35 @@ fn attachment_aad_is_domain_separated() {
         b"whalerein/attachment/v4|0102|7".to_vec()
     );
     assert_eq!(super::sha256_bytes(b"x").len(), 32);
+}
+
+#[test]
+fn attachment_ttl_defaults_to_twelve_hours_and_is_env_overridable() {
+    assert_eq!(super::ATTACHMENT_OBJECT_TTL_MS, 12 * 60 * 60 * 1000);
+    assert_eq!(super::parse_attachment_ttl(None).unwrap(), 12 * 60 * 60 * 1000);
+    assert_eq!(
+        super::parse_attachment_ttl(Some("60000")).unwrap(),
+        60_000,
+        "an operator override wins"
+    );
+    assert_eq!(
+        super::parse_attachment_ttl(Some(" ")).unwrap(),
+        super::ATTACHMENT_OBJECT_TTL_MS
+    );
+    assert!(super::parse_attachment_ttl(Some("0")).is_err());
+    assert!(super::parse_attachment_ttl(Some("-1")).is_err());
+    assert!(super::parse_attachment_ttl(Some("not-a-number")).is_err());
+    assert!(super::parse_attachment_ttl(Some("999999999999")).is_err());
+    assert_eq!(
+        super::attachment_min_remaining_ms(super::ATTACHMENT_OBJECT_TTL_MS),
+        5 * 60 * 1000,
+        "the default margin is five minutes"
+    );
+    assert_eq!(
+        super::attachment_min_remaining_ms(1_000),
+        999,
+        "the margin never swallows the whole lifetime"
+    );
 }
 
 #[test]
@@ -4408,7 +4439,9 @@ fn attachment_access_response(index: usize) -> String {
     }
 }
 
-/// Serve exactly `count` Access requests: reserve, upload and ready per object.
+/// Serve exactly `count` Access requests, routing reserve, upload, finish,
+/// verify and delete by method and path. Runs out of requests on purpose so a
+/// test can prove an upload did not happen.
 async fn serve_fixed_attachment_access(
     count: usize,
 ) -> (
@@ -4418,15 +4451,39 @@ async fn serve_fixed_attachment_access(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
-        for index in 0..count {
+        for _ in 0..count {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buffer = vec![0u8; 65536];
-            let _ = stream.read(&mut buffer).await.unwrap();
-            stream
-                .write_all(attachment_access_response(index).as_bytes())
-                .await
-                .unwrap();
-            stream.shutdown().await.unwrap();
+            let Some(request) = read_http_request(&mut stream).await else {
+                break;
+            };
+            let method = recorded_request_line(&request)
+                .split_whitespace()
+                .next()
+                .unwrap_or_default();
+            let path = recorded_request_path(&request);
+            let response = if method == "POST" && path == "/v1/relay/objects" {
+                let body = r#"{"objectId":"0123456789abcdef0123456789abcdef","ownerNodeId":"access","uploadPath":"/v1/relay/objects/0123456789abcdef0123456789abcdef","maxBytes":5,"expiresAtUnixMs":"99"}"#;
+                format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+            } else if path.ends_with("/verify") {
+                "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string()
+            } else if method == "PUT" {
+                "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string()
+            } else if path.ends_with("/finish") {
+                let body = r#"{"objectId":"0123456789abcdef0123456789abcdef","state":"ready"}"#;
+                format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+            } else if method == "DELETE" {
+                "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string()
+            } else {
+                "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_string()
+            };
+            if stream.write_all(response.as_bytes()).await.is_err() {
+                break;
+            }
+            let _ = stream.shutdown().await;
         }
         count
     });
@@ -4506,6 +4563,22 @@ fn cached_attachment_metadata(
             plaintext_bytes: 5,
         }),
     }
+}
+
+fn cached_attachment_metadata_with_object(
+    session: &whalerein_proto::SessionKey,
+    object_id: &str,
+    expires_at_unix_ms: i64,
+    payload_expires_at_unix_ms: i64,
+) -> whalerein_proto::AttachmentMetadata {
+    let mut metadata =
+        cached_attachment_metadata(session, expires_at_unix_ms, payload_expires_at_unix_ms);
+    if let Some(object) = metadata.object.as_mut() {
+        if let Some(reference) = object.object.as_mut() {
+            reference.object_id = object_id.to_string();
+        }
+    }
+    metadata
 }
 
 fn fixture_native(bytes: Option<u64>) -> crate::NativeAttachmentRef {
@@ -4742,6 +4815,8 @@ async fn serve_owned_attachment_access(
                 let object_id = recorded_object_id(&request).unwrap_or_default();
                 let body = format!(r#"{{"objectId":"{object_id}","state":"ready"}}"#);
                 format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len())
+            } else if path == "/v1/relay/attachments/fence" {
+                "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
             } else if method == "DELETE" {
                 "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
             } else {
@@ -4768,6 +4843,23 @@ fn cache_hit_verify_requests(requests: &[Vec<u8>]) -> usize {
         .count()
 }
 
+fn fence_requests(requests: &[Vec<u8>]) -> Vec<&Vec<u8>> {
+    requests
+        .iter()
+        .filter(|request| {
+            recorded_request_line(request)
+                == "POST /v1/relay/attachments/fence HTTP/1.1"
+        })
+        .collect()
+}
+
+fn delete_requests(requests: &[Vec<u8>]) -> usize {
+    requests
+        .iter()
+        .filter(|request| recorded_request_line(request).starts_with("DELETE "))
+        .count()
+}
+
 fn reserve_requests(requests: &[Vec<u8>]) -> usize {
     requests
         .iter()
@@ -4776,11 +4868,13 @@ fn reserve_requests(requests: &[Vec<u8>]) -> usize {
 }
 
 /// Serve attachment Access requests until aborted, answering every verify POST
-/// with `verify_status` and every reserve POST with a fixed ready object.
+/// with `verify_status`, every DELETE with success and every reserve POST with
+/// a fixed ready object. Also reports reserve, verify and delete counts.
 async fn serve_verifying_attachment_access(
     verify_status: u16,
 ) -> (
     crate::transport::access::AccessClient,
+    Arc<AtomicUsize>,
     Arc<AtomicUsize>,
     Arc<AtomicUsize>,
     tokio::task::JoinHandle<()>,
@@ -4789,8 +4883,10 @@ async fn serve_verifying_attachment_access(
     let address = listener.local_addr().unwrap();
     let reserves = Arc::new(AtomicUsize::new(0));
     let verifies = Arc::new(AtomicUsize::new(0));
+    let deletes = Arc::new(AtomicUsize::new(0));
     let reserve_counter = reserves.clone();
     let verify_counter = verifies.clone();
+    let delete_counter = deletes.clone();
     let server = tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
@@ -4809,11 +4905,17 @@ async fn serve_verifying_attachment_access(
                 let reason = match verify_status {
                     204 => "No Content",
                     404 => "Not Found",
+                    409 => "Conflict",
                     _ => "Internal Server Error",
                 };
                 format!(
                     "HTTP/1.1 {verify_status} {reason}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
                 )
+            } else if path == "/v1/relay/attachments/fence" {
+                "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+            } else if method == "DELETE" {
+                delete_counter.fetch_add(1, Ordering::SeqCst);
+                "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
             } else if method == "PUT" {
                 "HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
                     .to_string()
@@ -4835,6 +4937,7 @@ async fn serve_verifying_attachment_access(
         crate::transport::access::AccessClient::new(format!("http://{address}")),
         reserves,
         verifies,
+        deletes,
         server,
     )
 }
@@ -4889,7 +4992,7 @@ fn decrypt_like_core(metadata: &whalerein_proto::AttachmentMetadata, ciphertext:
 #[tokio::test]
 async fn attachment_cache_hit_survives_a_new_router() {
     let fixture = attachment_fixture().await;
-    let (access, server) = serve_fixed_attachment_access(3).await;
+    let (access, server) = serve_fixed_attachment_access(4).await;
     fixture.router.set_access(access.clone());
     let first = fixture.open().await.unwrap();
     let key = first.object.as_ref().unwrap().key.clone();
@@ -4913,7 +5016,7 @@ async fn attachment_cache_hit_survives_a_new_router() {
             .await
             .expect("access server finished")
             .unwrap(),
-        3
+        4
     );
 }
 
@@ -5254,7 +5357,7 @@ async fn a_cached_attachment_is_rejected_after_shared_store_consent_is_revoked()
             true,
         )
         .await;
-    let (access, _requests, server) = serve_owned_attachment_access(204).await;
+    let (access, requests, server) = serve_owned_attachment_access(204).await;
     fixture.router.set_access(access);
     let first = fixture.open().await.unwrap();
     assert_eq!(first.size, 5);
@@ -5278,6 +5381,389 @@ async fn a_cached_attachment_is_rejected_after_shared_store_consent_is_revoked()
         1,
         "the cached object must not be served after consent is withdrawn"
     );
+    let captured = requests.lock().unwrap();
+    assert_eq!(delete_requests(&captured), 1, "the cached object is released");
+    assert_eq!(
+        fence_requests(&captured).len(),
+        1,
+        "lost consent fences the conversation scope"
+    );
+    drop(captured);
+    let authority = fixture
+        .hub
+        .authority()
+        .expect("authority")
+        .authority
+        .as_str()
+        .to_string();
+    assert!(fixture
+        .hub
+        .store()
+        .attachment_objects_for_session(&authority, &fixture.session_id)
+        .unwrap()
+        .is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn repeated_cache_hits_do_not_reverify_within_the_positive_ttl() {
+    let fixture = attachment_fixture().await;
+    let (access, requests, server) = serve_owned_attachment_access(204).await;
+    fixture.router.set_access(access);
+    let first = fixture.open().await.unwrap();
+    let first_key = first.object.as_ref().unwrap().key.clone();
+
+    for _ in 0..3 {
+        let fresh = fixture.reseal(Some(5));
+        let metadata = open_attachment_metadata(
+            &fixture.router,
+            &fixture.device_id,
+            &fixture.session_id,
+            &fresh,
+        )
+        .await
+        .unwrap();
+        assert_eq!(metadata.object.as_ref().unwrap().key, first_key);
+    }
+    let captured = requests.lock().unwrap();
+    assert_eq!(reserve_requests(&captured), 1, "only the first open uploads");
+    assert_eq!(
+        cache_hit_verify_requests(&captured),
+        1,
+        "repeated cache hits reuse one verify result inside the TTL"
+    );
+    drop(captured);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_negative_verify_result_is_not_retried_immediately() {
+    let fixture = attachment_fixture().await;
+    let (access, requests, server) = serve_owned_attachment_access(404).await;
+    fixture.router.set_access(access);
+    let now = crate::util::now_unix_ms();
+    let session = whalerein_proto::SessionKey {
+        host_id: "host-1".into(),
+        session_id: fixture.session_id.clone(),
+    };
+    let authority = fixture
+        .hub
+        .authority()
+        .expect("authority")
+        .authority
+        .as_str()
+        .to_string();
+    // Two device-scoped rows name the same dead Access object. The first open
+    // caches the 404 negatively; the second must not hit Access verify again.
+    let object_id = "0123456789abcdef0123456789abcdef";
+    for device in ["phone", "tablet"] {
+        let native = fixture_native(Some(5));
+        let key = super::attachment_cache_key(
+            &fixture.router.host_id,
+            &authority,
+            &fixture.instance,
+            &fixture.session_id,
+            device,
+            &native,
+            5,
+        );
+        fixture.router.persist_attachment_object(
+            &authority,
+            &key,
+            device,
+            &fixture.session_id,
+            &cached_attachment_metadata_with_object(
+                &session,
+                object_id,
+                now + 10 * 60 * 1000,
+                now + 10 * 60 * 1000,
+            ),
+            &[7u8; 32],
+            now + 10 * 60 * 1000,
+        );
+    }
+
+    let tablet = DeviceId::parse("tablet").unwrap();
+    fixture
+        .hub
+        .admit_cloud_device(
+            &tablet,
+            crate::PublicKeyRef::from_public_key(b"tablet"),
+            Rights::FULL,
+        )
+        .unwrap();
+    let tablet_session = crate::PublicSessionId::from_hex(&fixture.session_id).unwrap();
+    let tablet_scope = fixture
+        .router
+        .attachment_scope(tablet.as_str(), Some(&tablet_session), None)
+        .unwrap();
+    let tablet_handle = fixture
+        .router
+        .seal_attachment(&tablet_scope, &fixture_native(Some(5)));
+
+    let first = open_attachment_metadata(
+        &fixture.router,
+        &fixture.device_id,
+        &fixture.session_id,
+        &fixture.reseal(Some(5)),
+    )
+    .await
+    .unwrap();
+    assert!(first.object.is_some());
+    let second = open_attachment_metadata(
+        &fixture.router,
+        &tablet,
+        &fixture.session_id,
+        &tablet_handle,
+    )
+    .await
+    .unwrap();
+    assert!(second.object.is_some());
+    let captured = requests.lock().unwrap();
+    assert_eq!(
+        cache_hit_verify_requests(&captured),
+        1,
+        "a fresh negative result suppresses the immediate second verify"
+    );
+    drop(captured);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_stale_verify_cannot_delete_a_newer_cache_row() {
+    let fixture = attachment_fixture().await;
+    let now = crate::util::now_unix_ms();
+    let session = whalerein_proto::SessionKey {
+        host_id: "host-1".into(),
+        session_id: fixture.session_id.clone(),
+    };
+    let authority = fixture
+        .hub
+        .authority()
+        .expect("authority")
+        .authority
+        .as_str()
+        .to_string();
+    let key = super::attachment_cache_key(
+        &fixture.router.host_id,
+        &authority,
+        &fixture.instance,
+        &fixture.session_id,
+        fixture.device_id.as_str(),
+        &fixture_native(Some(5)),
+        5,
+    );
+    let old_object = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let new_object = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    fixture.router.persist_attachment_object(
+        &authority,
+        &key,
+        fixture.device_id.as_str(),
+        &fixture.session_id,
+        &cached_attachment_metadata_with_object(
+            &session,
+            old_object,
+            now + 10 * 60 * 1000,
+            now + 10 * 60 * 1000,
+        ),
+        &[1u8; 32],
+        now + 10 * 60 * 1000,
+    );
+    fixture.router.persist_attachment_object(
+        &authority,
+        &key,
+        fixture.device_id.as_str(),
+        &fixture.session_id,
+        &cached_attachment_metadata_with_object(
+            &session,
+            new_object,
+            now + 10 * 60 * 1000,
+            now + 10 * 60 * 1000,
+        ),
+        &[2u8; 32],
+        now + 10 * 60 * 1000,
+    );
+
+    assert!(
+        !fixture
+            .router
+            .invalidate_attachment_cache_at(&authority, &key, Some(old_object)),
+        "a stale generation must not match a newer row"
+    );
+    let row = fixture
+        .hub
+        .store()
+        .attachment_object(&authority, &key, now)
+        .unwrap()
+        .expect("the fresh row survives");
+    assert_eq!(row.object_id, new_object);
+    assert!(fixture
+        .router
+        .invalidate_attachment_cache_at(&authority, &key, Some(new_object)));
+    assert!(fixture
+        .hub
+        .store()
+        .attachment_object(&authority, &key, now)
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn a_cache_row_inside_the_safety_margin_is_reuploaded() {
+    let fixture = attachment_fixture().await;
+    let (access, requests, server) = serve_owned_attachment_access(204).await;
+    fixture.router.set_access(access);
+    let first = fixture.open().await.unwrap();
+    let first_key = first.object.as_ref().unwrap().key.clone();
+    let (authority, cache_key) = cached_key(&fixture, &fixture_native(None), 5);
+    let now = crate::util::now_unix_ms();
+    // Two minutes of lifetime is below the five-minute safety margin.
+    fixture
+        .router
+        .set_attachment_cache_expiry(&authority, &cache_key, now + 2 * 60 * 1000);
+
+    let second = fixture.open().await.unwrap();
+    assert_ne!(
+        second.object.as_ref().unwrap().key,
+        first_key,
+        "a nearly expired object is re-materialized instead of served"
+    );
+    let captured = requests.lock().unwrap();
+    assert_eq!(reserve_requests(&captured), 2);
+    drop(captured);
+    server.abort();
+}
+
+#[tokio::test]
+async fn maintenance_purges_expired_cache_rows_with_an_injected_clock() {
+    let fixture = attachment_fixture().await;
+    let now = crate::util::now_unix_ms();
+    let session = whalerein_proto::SessionKey {
+        host_id: "host-1".into(),
+        session_id: fixture.session_id.clone(),
+    };
+    let authority = fixture
+        .hub
+        .authority()
+        .expect("authority")
+        .authority
+        .as_str()
+        .to_string();
+    let key = super::attachment_cache_key(
+        &fixture.router.host_id,
+        &authority,
+        &fixture.instance,
+        &fixture.session_id,
+        fixture.device_id.as_str(),
+        &fixture_native(Some(5)),
+        5,
+    );
+    fixture.router.persist_attachment_object(
+        &authority,
+        &key,
+        fixture.device_id.as_str(),
+        &fixture.session_id,
+        &cached_attachment_metadata(&session, now + 1_000, now + 1_000),
+        &[3u8; 32],
+        now + 1_000,
+    );
+    assert_eq!(
+        fixture
+            .hub
+            .store()
+            .count_attachment_objects(&authority, now)
+            .unwrap(),
+        1
+    );
+    fixture
+        .router
+        .run_attachment_maintenance_at(now + 2_000)
+        .await;
+    assert_eq!(
+        fixture
+            .hub
+            .store()
+            .count_attachment_objects(&authority, now + 2_000)
+            .unwrap(),
+        0,
+        "periodic maintenance removes rows that expired without a lookup"
+    );
+}
+
+#[tokio::test]
+async fn attachment_reserve_carries_the_conversation_scope() {
+    let fixture = attachment_fixture().await;
+    let (access, requests, server) = serve_owned_attachment_access(204).await;
+    fixture.router.set_access(access);
+    fixture.open().await.unwrap();
+    let captured = requests.lock().unwrap();
+    let reserve = captured
+        .iter()
+        .find(|request| recorded_request_line(request) == "POST /v1/relay/objects HTTP/1.1")
+        .expect("one reserve");
+    let body: serde_json::Value = serde_json::from_slice(request_body_bytes(reserve)).unwrap();
+    assert_eq!(
+        body["attachmentScope"].as_str(),
+        Some(fixture.session_id.as_str()),
+        "Access fences attachment objects by conversation scope"
+    );
+    drop(captured);
+    server.abort();
+}
+
+#[tokio::test]
+async fn deleting_a_session_releases_objects_and_fences_the_scope() {
+    let fixture = attachment_fixture().await;
+    let (access, requests, server) = serve_owned_attachment_access(204).await;
+    fixture.router.set_access(access);
+    fixture.open().await.unwrap();
+    let removed = fixture
+        .router
+        .delete_session_attachments(&fixture.session_id)
+        .await;
+    assert_eq!(removed, 1);
+    let captured = requests.lock().unwrap();
+    assert_eq!(delete_requests(&captured), 1);
+    let fences = fence_requests(&captured);
+    assert_eq!(fences.len(), 1);
+    let body: serde_json::Value =
+        serde_json::from_slice(request_body_bytes(fences[0])).unwrap();
+    assert_eq!(body["host_id"], "host-1");
+    assert_eq!(body["scope"], fixture.session_id);
+    assert!(body["signed_at_unix_ms"].as_i64().is_some());
+    assert!(!body["signature"].as_str().unwrap().is_empty());
+    drop(captured);
+    let authority = fixture
+        .hub
+        .authority()
+        .expect("authority")
+        .authority
+        .as_str()
+        .to_string();
+    assert!(fixture
+        .hub
+        .store()
+        .attachment_objects_for_session(&authority, &fixture.session_id)
+        .unwrap()
+        .is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn revoking_a_device_releases_its_objects() {
+    let fixture = attachment_fixture().await;
+    let (access, requests, server) = serve_owned_attachment_access(204).await;
+    fixture.router.set_access(access);
+    fixture.open().await.unwrap();
+    let removed = fixture
+        .router
+        .delete_device_attachments(fixture.device_id.as_str())
+        .await;
+    assert_eq!(removed, 1);
+    let captured = requests.lock().unwrap();
+    assert_eq!(delete_requests(&captured), 1);
+    assert_eq!(fence_requests(&captured).len(), 1);
+    drop(captured);
     server.abort();
 }
 
@@ -5312,7 +5798,7 @@ async fn invalidated_attachment_cache_is_reuploaded_on_the_next_open() {
 #[tokio::test]
 async fn a_verified_cache_hit_reuses_the_object_without_a_new_upload() {
     let fixture = attachment_fixture().await;
-    let (access, reserves, verifies, server) = serve_verifying_attachment_access(204).await;
+    let (access, reserves, verifies, _deletes, server) = serve_verifying_attachment_access(204).await;
     fixture.router.set_access(access);
     let first = fixture.open().await.unwrap();
     let first_key = first.object.as_ref().unwrap().key.clone();
@@ -5350,9 +5836,85 @@ async fn a_verified_cache_hit_reuses_the_object_without_a_new_upload() {
 }
 
 #[tokio::test]
-async fn a_missing_provider_object_is_evicted_and_reuploaded() {
+async fn a_missing_provider_object_is_evicted_deleted_and_reuploaded() {
     let fixture = attachment_fixture().await;
-    let (access, reserves, verifies, server) = serve_verifying_attachment_access(404).await;
+    let (access, requests, server) = serve_owned_attachment_access(404).await;
+    fixture.router.set_access(access);
+    let first = fixture.open().await.unwrap();
+    let first_object = first
+        .object
+        .as_ref()
+        .unwrap()
+        .object
+        .as_ref()
+        .unwrap()
+        .object_id
+        .clone();
+    let first_key = first.object.as_ref().unwrap().key.clone();
+
+    let fresh = fixture.reseal(Some(5));
+    let second = open_attachment_metadata(
+        &fixture.router,
+        &fixture.device_id,
+        &fixture.session_id,
+        &fresh,
+    )
+    .await
+    .unwrap();
+    let second_object = second
+        .object
+        .as_ref()
+        .unwrap()
+        .object
+        .as_ref()
+        .unwrap()
+        .object_id
+        .clone();
+    assert_ne!(
+        second.object.as_ref().unwrap().key,
+        first_key,
+        "a provider 404 must re-materialize the object"
+    );
+    assert_ne!(
+        second_object, first_object,
+        "the replacement names a new Access object"
+    );
+    let captured = requests.lock().unwrap();
+    assert_eq!(reserve_requests(&captured), 2, "one replacement upload");
+    assert_eq!(
+        cache_hit_verify_requests(&captured),
+        1,
+        "only the cache hit verifies; the replacement upload does not"
+    );
+    assert_eq!(
+        delete_requests(&captured),
+        1,
+        "the dead Access object is deleted before re-upload"
+    );
+    assert!(
+        captured
+            .iter()
+            .filter(|request| recorded_request_line(request).starts_with("DELETE "))
+            .all(|request| recorded_request_path(request).ends_with(&first_object)),
+        "the delete names the old object id"
+    );
+    drop(captured);
+    assert_eq!(fixture.adapter.attachment_open_count("reg-a"), 2);
+
+    let connection = rusqlite::Connection::open(fixture.database()).unwrap();
+    let rows: i64 = connection
+        .query_row("SELECT COUNT(*) FROM attachment_objects", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 1, "the dead row is deleted before replacement");
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_digest_mismatch_is_deleted_and_reuploaded() {
+    let fixture = attachment_fixture().await;
+    let (access, requests, server) = serve_owned_attachment_access(409).await;
     fixture.router.set_access(access);
     let first = fixture.open().await.unwrap();
     let first_key = first.object.as_ref().unwrap().key.clone();
@@ -5369,58 +5931,55 @@ async fn a_missing_provider_object_is_evicted_and_reuploaded() {
     assert_ne!(
         second.object.as_ref().unwrap().key,
         first_key,
-        "a provider 404 must re-materialize the object"
+        "a 409 content mismatch must re-materialize the object"
     );
-    assert_eq!(
-        reserves.load(Ordering::SeqCst),
-        2,
-        "the dead cache row is replaced by one new upload"
-    );
-    assert_eq!(
-        verifies.load(Ordering::SeqCst),
-        1,
-        "only the cache hit verifies; the replacement upload does not"
-    );
+    let captured = requests.lock().unwrap();
+    assert_eq!(reserve_requests(&captured), 2);
+    assert_eq!(cache_hit_verify_requests(&captured), 1);
+    assert_eq!(delete_requests(&captured), 1);
+    drop(captured);
     assert_eq!(fixture.adapter.attachment_open_count("reg-a"), 2);
-
-    let connection = rusqlite::Connection::open(fixture.database()).unwrap();
-    let rows: i64 = connection
-        .query_row("SELECT COUNT(*) FROM attachment_objects", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(rows, 1, "the dead row is deleted before replacement");
     server.abort();
 }
 
 #[tokio::test]
-async fn a_transient_verify_failure_returns_the_cached_object() {
+async fn a_verify_server_error_fails_closed_without_serving_stale_metadata() {
     let fixture = attachment_fixture().await;
-    let (access, reserves, verifies, server) = serve_verifying_attachment_access(500).await;
+    let (access, requests, server) = serve_owned_attachment_access(500).await;
     fixture.router.set_access(access);
     let first = fixture.open().await.unwrap();
     let first_key = first.object.as_ref().unwrap().key.clone();
 
     let fresh = fixture.reseal(Some(5));
-    let second = open_attachment_metadata(
+    let (code, detail) = open_attachment_metadata(
         &fixture.router,
         &fixture.device_id,
         &fixture.session_id,
         &fresh,
     )
     .await
-    .unwrap();
+    .unwrap_err();
+    assert_eq!(code, whalerein_proto::ErrorCode::Unavailable);
+    assert!(detail.contains("verification"), "{detail}");
+    let captured = requests.lock().unwrap();
     assert_eq!(
-        second.object.as_ref().unwrap().key,
-        first_key,
-        "a transient verify failure fails open to the cached object"
+        cache_hit_verify_requests(&captured),
+        3,
+        "a 5xx is retried a bounded number of times"
     );
-    assert_eq!(
-        reserves.load(Ordering::SeqCst),
-        1,
-        "a failed verify must not force a re-upload"
-    );
-    assert_eq!(verifies.load(Ordering::SeqCst), 1);
+    assert_eq!(reserve_requests(&captured), 1, "no re-upload on verify errors");
+    assert_eq!(delete_requests(&captured), 0);
+    drop(captured);
+    assert_eq!(fixture.adapter.attachment_open_count("reg-a"), 1);
+    let connection = rusqlite::Connection::open(fixture.database()).unwrap();
+    let rows: i64 = connection
+        .query_row("SELECT COUNT(*) FROM attachment_objects", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 1, "the cache row survives a transient verify outage");
+    // The cached key was never handed out again.
+    assert!(!first_key.is_empty());
     server.abort();
 }
 
@@ -5530,7 +6089,7 @@ async fn attachment_open_rejects_a_malformed_session_or_handle() {
 #[tokio::test]
 async fn an_undecryptable_cached_attachment_key_is_evicted_and_reuploaded() {
     let fixture = attachment_fixture().await;
-    let (access, server) = serve_fixed_attachment_access(6).await;
+    let (access, server) = serve_fixed_attachment_access(7).await;
     fixture.router.set_access(access);
     let first_key = fixture.open().await.unwrap().object.unwrap().key;
     {
@@ -5546,7 +6105,7 @@ async fn an_undecryptable_cached_attachment_key_is_evicted_and_reuploaded() {
             .await
             .expect("access server finished")
             .unwrap(),
-        6
+        7
     );
     let connection = rusqlite::Connection::open(fixture.database()).unwrap();
     let rows: i64 = connection
@@ -5560,7 +6119,7 @@ async fn an_undecryptable_cached_attachment_key_is_evicted_and_reuploaded() {
 #[tokio::test]
 async fn an_undecodable_cached_attachment_metadata_is_evicted_and_reuploaded() {
     let fixture = attachment_fixture().await;
-    let (access, server) = serve_fixed_attachment_access(6).await;
+    let (access, server) = serve_fixed_attachment_access(7).await;
     fixture.router.set_access(access);
     let first_key = fixture.open().await.unwrap().object.unwrap().key;
     {
@@ -5579,7 +6138,7 @@ async fn an_undecodable_cached_attachment_metadata_is_evicted_and_reuploaded() {
             .await
             .expect("access server finished")
             .unwrap(),
-        6
+        7
     );
 }
 
@@ -5774,7 +6333,7 @@ async fn attachment_object_cache_and_handle_expire_on_the_same_ttl() {
 #[tokio::test]
 async fn a_fresh_sealed_reference_reuses_the_cached_object_and_closes_the_native_handle() {
     let fixture = attachment_fixture().await;
-    let (access, server) = serve_fixed_attachment_access(3).await;
+    let (access, server) = serve_fixed_attachment_access(4).await;
     fixture.router.set_access(access);
 
     let first = fixture.open().await.unwrap();
@@ -5808,15 +6367,15 @@ async fn a_fresh_sealed_reference_reuses_the_cached_object_and_closes_the_native
             .await
             .expect("access server finished")
             .unwrap(),
-        3,
-        "one upload only"
+        4,
+        "one upload and one verify only"
     );
 }
 
 #[tokio::test]
 async fn a_cache_hit_with_byte_metadata_never_opens_a_native_handle() {
     let fixture = attachment_fixture().await;
-    let (access, server) = serve_fixed_attachment_access(3).await;
+    let (access, server) = serve_fixed_attachment_access(4).await;
     fixture.router.set_access(access);
 
     let first = fixture.open().await.unwrap();
@@ -5848,8 +6407,8 @@ async fn a_cache_hit_with_byte_metadata_never_opens_a_native_handle() {
             .await
             .expect("access server finished")
             .unwrap(),
-        3,
-        "one upload only"
+        4,
+        "one upload and one verify only"
     );
 }
 
@@ -5887,6 +6446,8 @@ async fn an_unexpired_cached_object_survives_past_the_old_five_minute_cap() {
     fixture.router.persist_attachment_object(
         &authority,
         &cache_key,
+        fixture.device_id.as_str(),
+        &fixture.session_id,
         &cached_attachment_metadata(&session, expires_at, expires_at),
         &key,
         expires_at,
@@ -5911,7 +6472,7 @@ async fn an_unexpired_cached_object_survives_past_the_old_five_minute_cap() {
 #[tokio::test]
 async fn an_expired_payload_reference_is_evicted_and_reuploaded() {
     let fixture = attachment_fixture().await;
-    let (access, server) = serve_fixed_attachment_access(6).await;
+    let (access, server) = serve_fixed_attachment_access(7).await;
     fixture.router.set_access(access);
 
     let first = fixture.open().await.unwrap();
@@ -5927,6 +6488,8 @@ async fn an_expired_payload_reference_is_evicted_and_reuploaded() {
     fixture.router.persist_attachment_object(
         &authority,
         &cache_key,
+        fixture.device_id.as_str(),
+        &fixture.session_id,
         &metadata,
         &[4u8; 32],
         now + 10 * 60 * 1000,
@@ -5943,7 +6506,7 @@ async fn an_expired_payload_reference_is_evicted_and_reuploaded() {
             .await
             .expect("access server finished")
             .unwrap(),
-        6
+        7
     );
     let connection = rusqlite::Connection::open(fixture.database()).unwrap();
     let rows: i64 = connection

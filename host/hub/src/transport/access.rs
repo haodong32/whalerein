@@ -175,6 +175,9 @@ impl AccessClient {
                 "channelId": channel_id,
                 "purpose": "PAYLOAD_PURPOSE_ATTACHMENT_PART",
                 "partId": part_id,
+                // N6/D8: the conversation scope lets Access fence every object
+                // reserved for one session when that session is deleted.
+                "attachmentScope": session_id,
                 "ciphertextBytes": bytes_len,
                 "sha256": STANDARD.encode(sha256),
                 "expiresAtUnixMs": expires_at,
@@ -420,6 +423,7 @@ impl AccessClient {
                 "channelId": channel_id,
                 "purpose": "PAYLOAD_PURPOSE_ATTACHMENT_PART",
                 "partId": part_id,
+                "attachmentScope": session_id,
                 "ciphertextBytes": bytes.len(),
                 "sha256": STANDARD.encode(&sha256),
                 "expiresAtUnixMs": expires_at,
@@ -806,6 +810,87 @@ impl AccessClient {
         }
         Err(AccessError::Rejected {
             status: status.as_u16(),
+        })
+    }
+
+    /// Fence every attachment object reserved for one conversation scope.
+    ///
+    /// Access rejects fetches for objects reserved before the fence while
+    /// objects reserved afterwards stay readable. The call is best effort at
+    /// the Host; a 404 means the deployed Access predates the fence route.
+    pub async fn fence_attachment_scope(
+        &self,
+        host_id: &str,
+        scope: &str,
+        identity: &HostIdentity,
+    ) -> Result<(), AccessError> {
+        let signed_at = crate::util::now_unix_ms();
+        let message =
+            format!("whalerein/v1/relay|fence|{host_id}|{scope}|{signed_at}");
+        let signature = URL_SAFE_NO_PAD.encode(identity.sign_authorization(message.as_bytes()));
+        let response = self
+            .http
+            .post(format!("{}/v1/relay/attachments/fence", self.base_url))
+            .header("content-type", "application/json")
+            .header("WhaleRein-Host-Id", host_id)
+            .json(&serde_json::json!({
+                "host_id": host_id,
+                "hostId": host_id,
+                "scope": scope,
+                "signed_at_unix_ms": signed_at,
+                "signedAtUnixMs": signed_at,
+                "signature": signature,
+            }))
+            .send()
+            .await
+            .map_err(|error| AccessError::Transport(error.to_string()))?;
+        if response.status().is_success() || response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        Err(AccessError::Rejected {
+            status: response.status().as_u16(),
+        })
+    }
+
+    /// Delete one referenced ciphertext object as the Host authority.
+    ///
+    /// The self-heal path calls this after verify reports 404 or 409 so the old
+    /// reservation no longer occupies quota or a ready row. Delete is
+    /// idempotent: an already missing object answers 404 and is treated as
+    /// success.
+    pub async fn delete_attachment_object(
+        &self,
+        object_id: &str,
+        host_id: &str,
+        device_id: &str,
+        trace_id: &str,
+        identity: &HostIdentity,
+    ) -> Result<(), AccessError> {
+        let signed_at = crate::util::now_unix_ms();
+        let message = format!("whalerein/v1/relay|object|6|{object_id}|{signed_at}");
+        let signature = URL_SAFE_NO_PAD.encode(identity.sign_authorization(message.as_bytes()));
+        let mut request = self
+            .http
+            .delete(format!("{}/v1/relay/objects/{object_id}", self.base_url))
+            .header("WhaleRein-Relay-Epoch", "6")
+            .header("WhaleRein-Host-Signed-At-Unix-Ms", signed_at.to_string())
+            .header("WhaleRein-Host-Signature", signature)
+            .header("WhaleRein-Host-Id", host_id)
+            .header("WhaleRein-Device-Id", device_id);
+        if !trace_id.is_empty() {
+            request = request.header("x-whalerein-trace-id", trace_id);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|error| AccessError::Transport(error.to_string()))?;
+        if response.status().is_success()
+            || response.status() == reqwest::StatusCode::NOT_FOUND
+        {
+            return Ok(());
+        }
+        Err(AccessError::Rejected {
+            status: response.status().as_u16(),
         })
     }
 

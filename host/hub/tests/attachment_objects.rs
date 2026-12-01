@@ -166,13 +166,26 @@ async fn attachment_file_upload_retries_without_parts_and_reports_rejection() {
 
 #[test]
 fn stored_attachment_metadata_rejects_undecodable_bytes() {
-    use whalerein_hub::transport::attachment_object::{decode_metadata, ObjectCacheError};
+    use whalerein_hub::transport::attachment_object::{open_metadata, ObjectCacheError};
+    let identity = whalerein_hub::transport::crypto::HostIdentity::generate();
     assert!(matches!(
-        decode_metadata(b"not-a-protobuf", [0u8; 32]),
+        open_metadata(
+            &identity,
+            "cache",
+            "0123456789abcdef0123456789abcdef",
+            b"not-a-protobuf",
+            [0u8; 32],
+        ),
         Err(ObjectCacheError::Malformed)
     ));
     assert!(matches!(
-        decode_metadata(&[], [0u8; 32]),
+        open_metadata(
+            &identity,
+            "cache",
+            "0123456789abcdef0123456789abcdef",
+            &[],
+            [0u8; 32],
+        ),
         Err(ObjectCacheError::Malformed)
     ));
 }

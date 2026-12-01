@@ -19,6 +19,7 @@ use whalerein_proto::{
     SourceInstance,
 };
 
+use super::access::VerifyOutcome;
 use super::crypto::{
     channel_prologue, request_aad, CryptoError, HostIdentity, NoiseSession, RequestAad,
     SecureChannel,
@@ -127,7 +128,87 @@ struct ChannelEntry {
 /// The native handle, the encrypted Access object, the metadata returned to the
 /// client and the durable cache row all derive their expiry from this single
 /// value. A cache hit therefore never outlives the Access object it names.
-const ATTACHMENT_OBJECT_TTL_MS: i64 = 15 * 60 * 1000;
+///
+/// Access retention defaults to 24 hours, so a 12-hour object lifetime keeps a
+/// two-times margin instead of producing a fresh Access row and COS object
+/// every 15 minutes. `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS` overrides it.
+const ATTACHMENT_OBJECT_TTL_MS: i64 = 12 * 60 * 60 * 1000;
+/// A cache hit with less than this much lifetime left is treated as stale: the
+/// client must have enough budget to fetch the object before Access expires it.
+const ATTACHMENT_MIN_REMAINING_MS: i64 = 5 * 60 * 1000;
+/// Upper bound for an operator-provided object lifetime.
+const ATTACHMENT_MAX_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+/// Default positive/negative verify result lifetimes.
+const ATTACHMENT_VERIFY_POSITIVE_MS: i64 = 30_000;
+const ATTACHMENT_VERIFY_NEGATIVE_MS: i64 = 15_000;
+/// Bounded verify result cache size.
+const ATTACHMENT_VERIFY_CACHE_ENTRIES: usize = 4096;
+
+/// Resolve the configured attachment object lifetime.
+///
+/// A non-positive, non-numeric or absurd value is rejected at startup instead
+/// of silently producing an object Access immediately expires.
+fn parse_attachment_ttl(raw: Option<&str>) -> Result<i64, String> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(ATTACHMENT_OBJECT_TTL_MS);
+    };
+    let value = raw
+        .parse::<i64>()
+        .map_err(|_| format!("attachment TTL must be an integer number of milliseconds: {raw}"))?;
+    if value <= 0 {
+        return Err("attachment TTL must be positive".into());
+    }
+    if value > ATTACHMENT_MAX_TTL_MS {
+        return Err(format!(
+            "attachment TTL {value} ms exceeds the supported maximum {ATTACHMENT_MAX_TTL_MS} ms"
+        ));
+    }
+    Ok(value)
+}
+
+fn attachment_ttl_ms() -> i64 {
+    match parse_attachment_ttl(std::env::var("WHALEREIN_ATTACHMENT_OBJECT_TTL_MS").ok().as_deref())
+    {
+        Ok(ttl) => ttl,
+        Err(error) => {
+            eprintln!("attachment TTL configuration rejected; using default: {error}");
+            ATTACHMENT_OBJECT_TTL_MS
+        }
+    }
+}
+
+/// Safety margin before expiry. Always smaller than the object lifetime.
+fn attachment_min_remaining_ms(ttl_ms: i64) -> i64 {
+    let configured = std::env::var("WHALEREIN_ATTACHMENT_MIN_REMAINING_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .unwrap_or(ATTACHMENT_MIN_REMAINING_MS);
+    configured.clamp(0, ttl_ms.saturating_sub(1).max(0))
+}
+
+fn attachment_verify_positive_ms() -> i64 {
+    std::env::var("WHALEREIN_ATTACHMENT_VERIFY_TTL_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .filter(|value| *value >= 0)
+        .unwrap_or(ATTACHMENT_VERIFY_POSITIVE_MS)
+}
+
+fn attachment_verify_negative_ms() -> i64 {
+    std::env::var("WHALEREIN_ATTACHMENT_VERIFY_NEGATIVE_TTL_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .filter(|value| *value >= 0)
+        .unwrap_or(ATTACHMENT_VERIFY_NEGATIVE_MS)
+}
+
+fn attachment_verify_capacity() -> usize {
+    std::env::var("WHALEREIN_ATTACHMENT_VERIFY_CACHE_ENTRIES")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(ATTACHMENT_VERIFY_CACHE_ENTRIES)
+}
 /// Attachment chunks are ordinary large relay messages. Keep one chunk well
 /// above the MQTT packet budget and below the envelope budget so Access stages
 /// the ciphertext as a relay object instead of inline MQTT traffic.
@@ -322,7 +403,7 @@ async fn attachment_maintenance_once(hub: &Hub, now: i64) {
             eprintln!("attachment cache purge removed={purged}");
         }
     }
-    let cutoff = now.saturating_sub(ATTACHMENT_OBJECT_TTL_MS);
+    let cutoff = now.saturating_sub(attachment_ttl_ms());
     if let Ok(handles) = hub.store().stale_open_attachments(authority, cutoff) {
         for handle in handles {
             if hub
@@ -348,6 +429,16 @@ async fn run_attachment_maintenance(hub: std::sync::Weak<Hub>) {
     }
 }
 
+/// Result of one durable cache row lookup before remote verification.
+enum AttachmentCacheLookup {
+    Hit(Box<whalerein_proto::AttachmentMetadata>),
+    Dead {
+        object_id: Option<String>,
+        reason: &'static str,
+    },
+    Miss,
+}
+
 pub struct HostRouter {
     hub: Arc<Hub>,
     host_id: String,
@@ -361,6 +452,9 @@ pub struct HostRouter {
     outbox: Mutex<Option<mpsc::UnboundedSender<Outbound>>>,
     access: Arc<Mutex<Option<crate::transport::access::AccessClient>>>,
     attachment_flights: Mutex<HashMap<String, Arc<AttachmentFlight>>>,
+    attachment_ttl_ms: i64,
+    attachment_min_remaining_ms: i64,
+    verify_cache: Arc<crate::transport::attachment_verify_cache::AttachmentVerifyCache>,
     maintenance_started: AtomicBool,
     #[cfg(test)]
     spool_fail_next: AtomicBool,
@@ -368,6 +462,7 @@ pub struct HostRouter {
 
 impl HostRouter {
     pub fn new(hub: Arc<Hub>, host_id: impl Into<String>, identity: HostIdentity) -> Self {
+        let attachment_ttl_ms = attachment_ttl_ms();
         let router = Self {
             hub,
             host_id: host_id.into(),
@@ -381,6 +476,15 @@ impl HostRouter {
             outbox: Mutex::new(None),
             access: Arc::new(Mutex::new(None)),
             attachment_flights: Mutex::new(HashMap::new()),
+            attachment_ttl_ms,
+            attachment_min_remaining_ms: attachment_min_remaining_ms(attachment_ttl_ms),
+            verify_cache: Arc::new(
+                crate::transport::attachment_verify_cache::AttachmentVerifyCache::new(
+                    attachment_verify_positive_ms(),
+                    attachment_verify_negative_ms(),
+                    attachment_verify_capacity(),
+                ),
+            ),
             maintenance_started: AtomicBool::new(false),
             #[cfg(test)]
             spool_fail_next: AtomicBool::new(false),
@@ -1957,7 +2061,7 @@ impl HostRouter {
             &self.identity,
             scope,
             native,
-            crate::util::now_unix_ms() + ATTACHMENT_OBJECT_TTL_MS,
+            crate::util::now_unix_ms() + self.attachment_ttl_ms,
         )
     }
 
@@ -2293,11 +2397,28 @@ impl HostRouter {
         // cached object must never outlive a revoked grant, a deleted or stale
         // session, an unchecked instance, hidden inventory or withdrawn
         // shared-store consent.
-        let (binding, _grant, instance, _target_session, _attached) = self
-            .hub
-            .attachment_target(device, &session.session_id)
-            .await
-            .map_err(hub_error)?;
+        let (binding, _grant, instance, _target_session, _attached) =
+            match self.hub.attachment_target(device, &session.session_id).await {
+                Ok(target) => target,
+                Err(error) => {
+                    // A cached object must not outlive the visibility that
+                    // authorized it. When the session, instance or shared
+                    // store consent is no longer valid, release the cached
+                    // objects and fence the conversation scope before
+                    // rejecting the open.
+                    if matches!(
+                        error,
+                        HubError::NotChecked
+                            | HubError::ScopeDenied
+                            | HubError::StaleTarget
+                            | HubError::SessionNotFound
+                            | HubError::InstanceUnavailable
+                    ) {
+                        self.delete_session_attachments(&session.session_id).await;
+                    }
+                    return Err(hub_error(error));
+                }
+            };
         let instance = instance.public_id;
         let scope =
             self.attachment_scope(device.as_str(), Some(&public_session), Some(&instance))?;
@@ -2337,7 +2458,7 @@ impl HostRouter {
                     device,
                     trace_id,
                 )
-                .await
+                .await?
             {
                 return Ok(attachment_open_response(metadata));
             }
@@ -2430,7 +2551,7 @@ impl HostRouter {
                     device,
                     trace_id,
                 )
-                .await
+                .await?
             {
                 return Ok(metadata);
             }
@@ -2463,7 +2584,7 @@ impl HostRouter {
                 device,
                 trace_id,
             )
-            .await
+            .await?
         {
             guard.close(false).await;
             return Ok(metadata);
@@ -2522,7 +2643,7 @@ impl HostRouter {
         // Access, the returned metadata and the durable cache row share one
         // effective expiry. Access rejects an expiry beyond its configured
         // retention instead of silently shortening it.
-        let expires_at = crate::util::now_unix_ms() + ATTACHMENT_OBJECT_TTL_MS;
+        let expires_at = crate::util::now_unix_ms() + self.attachment_ttl_ms;
         let part_id = hex::encode(sha256_bytes(attachment_ref.as_bytes()));
         let object = access
             .upload_attachment_file(
@@ -2565,17 +2686,27 @@ impl HostRouter {
         };
         // The object is already uploaded and readable; failing to persist the
         // cache entry only costs one future re-upload.
-        self.persist_attachment_object(authority, &cache_key, &metadata, &key, expires_at);
+        self.persist_attachment_object(
+            authority,
+            &cache_key,
+            device.as_str(),
+            &session.session_id,
+            &metadata,
+            &key,
+            expires_at,
+        );
         Ok(metadata)
     }
 
     /// Load one durable cache entry, prove the Access object still exists and
     /// restamp it for the current open.
     ///
-    /// A definitive `404` means the cached reference is dead: drop the row so
-    /// the caller continues to re-spool and upload. A transient verify failure
-    /// must not turn into a download outage, so the cached metadata is still
-    /// returned and the failure stays a diagnostic.
+    /// `404` and `409` are definitive deaths: the old Access object is deleted,
+    /// the local row is removed only if it still names that exact object, and
+    /// the caller re-materializes. Provider/network failures are retried a
+    /// bounded number of times and then fail closed with `Unavailable`; a
+    /// transient outage must never be converted into serving a stale reference.
+    #[allow(clippy::too_many_arguments)]
     async fn cached_attachment_for(
         &self,
         authority: &str,
@@ -2584,40 +2715,70 @@ impl HostRouter {
         attachment_ref: &str,
         device: &DeviceId,
         trace_id: &str,
-    ) -> Option<whalerein_proto::AttachmentMetadata> {
-        let mut metadata = self.cached_attachment(authority, cache_key)?;
-        let object_id = metadata
+    ) -> Result<Option<whalerein_proto::AttachmentMetadata>, (ErrorCode, String)> {
+        let mut metadata = match self.cached_attachment(authority, cache_key) {
+            AttachmentCacheLookup::Hit(metadata) => *metadata,
+            AttachmentCacheLookup::Dead { object_id, reason } => {
+                self.evict_dead_attachment(
+                    authority,
+                    cache_key,
+                    object_id.as_deref(),
+                    device,
+                    trace_id,
+                    reason,
+                )
+                .await;
+                return Ok(None);
+            }
+            AttachmentCacheLookup::Miss => return Ok(None),
+        };
+        let Some(object_id) = metadata
             .object
             .as_ref()
             .and_then(|object| object.object.as_ref())
-            .map(|reference| reference.object_id.clone());
-        if let (Some(object_id), Some(access)) = (object_id, self.access()) {
-            match access
-                .verify_attachment_object(
-                    &object_id,
-                    &self.host_id,
-                    device.as_str(),
-                    trace_id,
-                    &self.identity,
-                )
-                .await
-            {
-                Ok(crate::transport::access::VerifyOutcome::Found) => {}
-                Ok(
-                    crate::transport::access::VerifyOutcome::Missing
-                    | crate::transport::access::VerifyOutcome::Mismatch,
-                ) => {
-                    self.invalidate_attachment_cache_at(authority, cache_key);
-                    return None;
+            .map(|reference| reference.object_id.clone())
+            .filter(|object_id| !object_id.is_empty())
+        else {
+            self.evict_dead_attachment(
+                authority,
+                cache_key,
+                None,
+                device,
+                trace_id,
+                "missing object reference",
+            )
+            .await;
+            return Ok(None);
+        };
+        if let Some(access) = self.access() {
+            let outcome = self
+                .verify_attachment_with_cache(&access, &object_id, device, trace_id)
+                .await?;
+            match outcome {
+                VerifyOutcome::Found => {}
+                VerifyOutcome::Missing => {
+                    self.evict_dead_attachment(
+                        authority,
+                        cache_key,
+                        Some(&object_id),
+                        device,
+                        trace_id,
+                        "verify missing",
+                    )
+                    .await;
+                    return Ok(None);
                 }
-                Err(error) => {
-                    // Keep the cached object: Access may be briefly unavailable
-                    // or the request may have been rejected for an unrelated
-                    // reason. Never print the object id or provider URL.
-                    eprintln!(
-                        "attachment object verify failed: {}",
-                        Self::access_error_label(&error)
-                    );
+                VerifyOutcome::Mismatch => {
+                    self.evict_dead_attachment(
+                        authority,
+                        cache_key,
+                        Some(&object_id),
+                        device,
+                        trace_id,
+                        "verify mismatch",
+                    )
+                    .await;
+                    return Ok(None);
                 }
             }
         }
@@ -2626,20 +2787,131 @@ impl HostRouter {
         // reference.
         metadata.session = Some(session.clone());
         metadata.attachment_ref = attachment_ref.to_string();
-        Some(metadata)
+        Ok(Some(metadata))
+    }
+
+    /// Verify one object once per short TTL window, with bounded retries for
+    /// transport and 5xx failures.
+    async fn verify_attachment_with_cache(
+        &self,
+        access: &crate::transport::access::AccessClient,
+        object_id: &str,
+        device: &DeviceId,
+        trace_id: &str,
+    ) -> Result<VerifyOutcome, (ErrorCode, String)> {
+        let now = crate::util::now_unix_ms();
+        if let Some(outcome) = self.verify_cache.get(object_id, now) {
+            return Ok(outcome);
+        }
+        let mut last_error = None;
+        for attempt in 0..3 {
+            match access
+                .verify_attachment_object(
+                    object_id,
+                    &self.host_id,
+                    device.as_str(),
+                    trace_id,
+                    &self.identity,
+                )
+                .await
+            {
+                Ok(outcome) => {
+                    self.verify_cache.insert(object_id, outcome, crate::util::now_unix_ms());
+                    return Ok(outcome);
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempt < 2 {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            50 * (attempt as u64 + 1),
+                        ))
+                        .await;
+                    }
+                }
+            }
+        }
+        let label = last_error
+            .as_ref()
+            .map(Self::access_error_label)
+            .unwrap_or("unknown");
+        eprintln!(
+            "attachment verify failed closed object={} class={label}",
+            Self::object_label(object_id)
+        );
+        Err((
+            ErrorCode::Unavailable,
+            "attachment object verification is unavailable".into(),
+        ))
+    }
+
+    /// Delete one dead cache object and its local row.
+    ///
+    /// The Access delete is best effort: a concurrent cleanup may already have
+    /// removed the object, and a provider failure must not stop the local row
+    /// from being dropped so the next open re-materializes.
+    #[allow(clippy::too_many_arguments)]
+    async fn evict_dead_attachment(
+        &self,
+        authority: &str,
+        cache_key: &str,
+        object_id: Option<&str>,
+        device: &DeviceId,
+        trace_id: &str,
+        reason: &str,
+    ) {
+        if let Some(object_id) = object_id.filter(|object_id| !object_id.is_empty()) {
+            // A verify-derived negative result is exactly what suppresses an
+            // immediate second verify of a still-referenced dead object. Only
+            // other evictions (corrupt row, explicit invalidation) forget it.
+            if !matches!(reason, "verify missing" | "verify mismatch") {
+                self.verify_cache.invalidate(object_id);
+            }
+            if let Some(access) = self.access() {
+                if let Err(error) = access
+                    .delete_attachment_object(
+                        object_id,
+                        &self.host_id,
+                        device.as_str(),
+                        trace_id,
+                        &self.identity,
+                    )
+                    .await
+                {
+                    eprintln!(
+                        "attachment delete failed object={} class={}",
+                        Self::object_label(object_id),
+                        Self::access_error_label(&error)
+                    );
+                }
+            }
+        }
+        let deleted = self.hub.store().delete_attachment_object(authority, cache_key).is_ok();
+        eprintln!(
+            "attachment cache evicted key={} object={} reason={reason} deleted={deleted}",
+            Self::cache_key_label(cache_key),
+            object_id.map(Self::object_label).unwrap_or_default()
+        );
     }
 
     fn cached_attachment(
         &self,
         authority: &str,
         cache_key: &str,
-    ) -> Option<whalerein_proto::AttachmentMetadata> {
+    ) -> AttachmentCacheLookup {
         let store = self.hub.store();
         let now = crate::util::now_unix_ms();
-        let row = store
-            .attachment_object(authority, cache_key, now)
-            .ok()
-            .flatten()?;
+        let row = match store.attachment_object(authority, cache_key, now) {
+            Ok(Some(row)) => row,
+            Ok(None) => return AttachmentCacheLookup::Miss,
+            Err(error) => {
+                eprintln!(
+                    "attachment cache read failed key={} error={error}",
+                    Self::cache_key_label(cache_key)
+                );
+                return AttachmentCacheLookup::Miss;
+            }
+        };
+        let object_id = Some(row.object_id.clone()).filter(|object_id| !object_id.is_empty());
         let key = match crate::transport::attachment_object::open_key(
             &self.identity,
             cache_key,
@@ -2647,31 +2919,68 @@ impl HostRouter {
         ) {
             Ok(key) => key,
             Err(_) => {
-                self.invalidate_attachment_cache_at(authority, cache_key);
-                return None;
+                return AttachmentCacheLookup::Dead {
+                    object_id,
+                    reason: "sealed key",
+                }
             }
         };
-        let metadata =
-            match crate::transport::attachment_object::decode_metadata(&row.metadata, key) {
-                Ok(metadata) => metadata,
-                Err(_) => {
-                    self.invalidate_attachment_cache_at(authority, cache_key);
-                    return None;
+        let metadata = match crate::transport::attachment_object::open_metadata(
+            &self.identity,
+            cache_key,
+            &row.object_id,
+            &row.metadata,
+            key,
+        ) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                return AttachmentCacheLookup::Dead {
+                    object_id,
+                    reason: "sealed metadata",
                 }
-            };
+            }
+        };
         // The row lifetime and the referenced Access object lifetime are
         // normally identical. Re-check the reference itself so a row written by
         // an older version can never hand out an already expired object.
-        let payload_expired = metadata
+        let payload_expires_at = metadata
             .object
             .as_ref()
             .and_then(|object| object.object.as_ref())
-            .is_none_or(|reference| reference.expires_at_unix_ms <= now);
+            .map(|reference| reference.expires_at_unix_ms);
+        let payload_expired = payload_expires_at.is_none_or(|expires| expires <= now);
         if metadata.expires_at_unix_ms <= now || payload_expired {
-            self.invalidate_attachment_cache_at(authority, cache_key);
-            return None;
+            return AttachmentCacheLookup::Dead {
+                object_id,
+                reason: "expired",
+            };
         }
-        Some(metadata)
+        // A cache hit that leaves the client less than the safety margin has no
+        // usable download budget. Re-materialize now instead of handing out an
+        // object that expires mid-fetch.
+        let remaining = row
+            .expires_at_unix_ms
+            .min(metadata.expires_at_unix_ms)
+            .min(payload_expires_at.unwrap_or(i64::MAX))
+            .saturating_sub(now);
+        if remaining <= self.attachment_min_remaining_ms {
+            return AttachmentCacheLookup::Dead {
+                object_id,
+                reason: "near expiry",
+            };
+        }
+        AttachmentCacheLookup::Hit(Box::new(metadata))
+    }
+
+    /// Stable, bounded log label for one cache key. The raw key is a digest of
+    /// native identifiers and never appears in logs.
+    fn cache_key_label(cache_key: &str) -> String {
+        hex::encode(&sha256_bytes(cache_key.as_bytes())[..8])
+    }
+
+    /// Bounded log label for one Access object id.
+    fn object_label(object_id: &str) -> String {
+        object_id.chars().take(16).collect()
     }
 
     /// A stable, identifier-free label for one failed verify attempt. The raw
@@ -2699,6 +3008,124 @@ impl HostRouter {
         self.spool_fail_next.store(true, Ordering::SeqCst);
     }
 
+    /// Delete every cached object bound to one conversation and fence the
+    /// scope at Access.
+    ///
+    /// Called when a session is deleted or revoked and when inventory
+    /// visibility or shared-store consent is lost. Object deletion and fence
+    /// are both best effort with structured logging; the local rows are always
+    /// removed first so a dead scope is never served from this Host again.
+    pub async fn delete_session_attachments(&self, session_id: &str) -> usize {
+        let Some(binding) = self.hub.authority() else {
+            return 0;
+        };
+        let authority = binding.authority.as_str();
+        let rows = self
+            .hub
+            .store()
+            .attachment_objects_for_session(authority, session_id)
+            .unwrap_or_default();
+        let removed = self.purge_attachment_rows(&rows).await;
+        self.fence_attachment_scope(session_id).await;
+        if removed > 0 {
+            eprintln!(
+                "attachment scope released session={} rows={removed}",
+                Self::cache_key_label(session_id)
+            );
+        }
+        removed
+    }
+
+    /// Delete every cached object bound to one device, used when a grant is
+    /// revoked. Each conversation scope that had rows is fenced too.
+    pub async fn delete_device_attachments(&self, device_id: &str) -> usize {
+        let Some(binding) = self.hub.authority() else {
+            return 0;
+        };
+        let authority = binding.authority.as_str();
+        let rows = self
+            .hub
+            .store()
+            .attachment_objects_for_device(authority, device_id)
+            .unwrap_or_default();
+        let mut scopes: Vec<String> = rows.iter().map(|row| row.session_id.clone()).collect();
+        scopes.sort();
+        scopes.dedup();
+        let removed = self.purge_attachment_rows(&rows).await;
+        for scope in scopes {
+            if !scope.is_empty() {
+                self.fence_attachment_scope(&scope).await;
+            }
+        }
+        if removed > 0 {
+            eprintln!(
+                "attachment device released device={} rows={removed}",
+                Self::cache_key_label(device_id)
+            );
+        }
+        removed
+    }
+
+    async fn purge_attachment_rows(
+        &self,
+        rows: &[crate::store::AttachmentObjectRow],
+    ) -> usize {
+        let Some(binding) = self.hub.authority() else {
+            return 0;
+        };
+        let authority = binding.authority.as_str();
+        let access = self.access();
+        let mut removed = 0;
+        for row in rows {
+            if !row.object_id.is_empty() {
+                self.verify_cache.invalidate(&row.object_id);
+                if let Some(access) = access.as_ref() {
+                    if let Err(error) = access
+                        .delete_attachment_object(
+                            &row.object_id,
+                            &self.host_id,
+                            &row.device_id,
+                            "",
+                            &self.identity,
+                        )
+                        .await
+                    {
+                        eprintln!(
+                            "attachment cleanup delete failed object={} class={}",
+                            Self::object_label(&row.object_id),
+                            Self::access_error_label(&error)
+                        );
+                    }
+                }
+            }
+            if self
+                .hub
+                .store()
+                .delete_attachment_object_versioned(authority, &row.cache_key, &row.object_id)
+                .unwrap_or(false)
+            {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    async fn fence_attachment_scope(&self, scope: &str) {
+        let Some(access) = self.access() else {
+            return;
+        };
+        if let Err(error) = access
+            .fence_attachment_scope(&self.host_id, scope, &self.identity)
+            .await
+        {
+            eprintln!(
+                "attachment fence failed scope={} class={}",
+                Self::cache_key_label(scope),
+                Self::access_error_label(&error)
+            );
+        }
+    }
+
     /// Drop one durable attachment object cache entry.
     ///
     /// This is the single invalidation path for a cache entry that may no
@@ -2718,14 +3145,39 @@ impl HostRouter {
         let Some(binding) = self.hub.authority() else {
             return false;
         };
-        self.invalidate_attachment_cache_at(binding.authority.as_str(), cache_key)
+        let authority = binding.authority.as_str();
+        if let Ok(Some(row)) = self.hub.store().attachment_object(
+            authority,
+            cache_key,
+            crate::util::now_unix_ms(),
+        ) {
+            if !row.object_id.is_empty() {
+                self.verify_cache.invalidate(&row.object_id);
+            }
+        }
+        self.invalidate_attachment_cache_at(authority, cache_key, None)
     }
 
-    fn invalidate_attachment_cache_at(&self, authority: &str, cache_key: &str) -> bool {
-        self.hub
-            .store()
-            .delete_attachment_object(authority, cache_key)
-            .is_ok()
+    /// Delete one local cache row, optionally only when it still names the
+    /// expected Access object generation.
+    fn invalidate_attachment_cache_at(
+        &self,
+        authority: &str,
+        cache_key: &str,
+        object_id: Option<&str>,
+    ) -> bool {
+        match object_id.filter(|object_id| !object_id.is_empty()) {
+            Some(object_id) => self
+                .hub
+                .store()
+                .delete_attachment_object_versioned(authority, cache_key, object_id)
+                .unwrap_or(false),
+            None => self
+                .hub
+                .store()
+                .delete_attachment_object(authority, cache_key)
+                .is_ok(),
+        }
     }
 
     /// Test-only: expire one cache row without waiting for its real TTL.
@@ -2742,17 +3194,44 @@ impl HostRouter {
                 .set_attachment_object_expiry(authority, cache_key, expires_at_unix_ms);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn persist_attachment_object(
         &self,
         authority: &str,
         cache_key: &str,
+        device_id: &str,
+        session_id: &str,
         metadata: &whalerein_proto::AttachmentMetadata,
         key: &[u8; 32],
         expires_at_unix_ms: i64,
     ) {
+        let object_id = metadata
+            .object
+            .as_ref()
+            .and_then(|object| object.object.as_ref())
+            .map(|reference| reference.object_id.clone())
+            .unwrap_or_default();
+        let sealed = match crate::transport::attachment_object::seal_metadata(
+            &self.identity,
+            cache_key,
+            &object_id,
+            metadata,
+        ) {
+            Ok(sealed) => sealed,
+            Err(_) => {
+                eprintln!(
+                    "attachment cache metadata seal failed key={}",
+                    Self::cache_key_label(cache_key)
+                );
+                return;
+            }
+        };
         let row = crate::store::AttachmentObjectRow {
             cache_key: cache_key.to_string(),
-            metadata: crate::transport::attachment_object::encode_metadata(metadata),
+            object_id,
+            device_id: device_id.to_string(),
+            session_id: session_id.to_string(),
+            metadata: sealed,
             key_sealed: crate::transport::attachment_object::seal_key(
                 &self.identity,
                 cache_key,
@@ -2929,6 +3408,25 @@ impl HostRouter {
                 for watch_id in revoked {
                     if let Some(entry) = watches.remove(&watch_id) {
                         let _ = entry.cancel.send(());
+                    }
+                }
+                // A revoked grant must not keep byte-bearing attachment
+                // objects readable. Clean up out of band so the ack stays
+                // immediate.
+                for device in &notice.device_ids {
+                    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                        let hub = Arc::clone(&self.hub);
+                        let identity = self.identity.clone();
+                        let host_id = self.host_id.clone();
+                        let access = self.access();
+                        let device = device.clone();
+                        runtime.spawn(async move {
+                            let router = HostRouter::new(hub, host_id, identity);
+                            if let Some(access) = access {
+                                router.set_access(access);
+                            }
+                            router.delete_device_attachments(&device).await;
+                        });
                     }
                 }
                 let ack = whalerein_proto::RevocationAck {
@@ -3367,7 +3865,7 @@ async fn run_watch(
                                                 device: device_id.clone(),
                                             },
                                             native,
-                                            crate::util::now_unix_ms() + ATTACHMENT_OBJECT_TTL_MS,
+                                            crate::util::now_unix_ms() + attachment_ttl_ms(),
                                         )
                                     },
                                 ),
