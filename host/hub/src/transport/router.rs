@@ -3344,13 +3344,21 @@ impl HostRouter {
         self.attachment_max_bytes.store(max_bytes, Ordering::SeqCst);
     }
 
-    /// Delete every cached object bound to one conversation and fence the
-    /// scope at Access.
+    /// Delete every cached object bound to one conversation and, when any
+    /// cached row was actually removed, fence the scope at Access.
     ///
     /// Called when a session is deleted or revoked and when inventory
     /// visibility or shared-store consent is lost. Object deletion and fence
     /// are both best effort with structured logging; the local rows are always
     /// removed first so a dead scope is never served from this Host again.
+    ///
+    /// The fence is conditional on this call having removed at least one row.
+    /// A session with no cached objects has nothing to protect: the caller is
+    /// often an `attachment_open` for an unknown or unauthorized session id,
+    /// and fencing those would let any reader create one indefinite Access
+    /// fence row per arbitrary id. When rows do exist, the local delete decides
+    /// the fence even if the Access object delete failed, because the row is
+    /// gone from this Host either way.
     pub async fn delete_session_attachments(&self, session_id: &str) -> usize {
         let Some(binding) = self.hub.authority() else {
             return 0;
@@ -3362,8 +3370,8 @@ impl HostRouter {
             .attachment_objects_for_session(authority, session_id)
             .unwrap_or_default();
         let removed = self.purge_attachment_rows(&rows).await;
-        self.fence_attachment_scope(session_id).await;
         if removed > 0 {
+            self.fence_attachment_scope(session_id).await;
             eprintln!(
                 "attachment scope released session={} rows={removed}",
                 Self::cache_key_label(session_id)

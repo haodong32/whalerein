@@ -6381,6 +6381,131 @@ async fn deleting_a_session_releases_objects_and_fences_the_scope() {
 }
 
 #[tokio::test]
+async fn opening_an_unknown_session_fences_nothing() {
+    const UNKNOWN_SESSION: &str = "deadbeefdeadbeefdeadbeefdeadbeef";
+    let fixture = attachment_fixture().await;
+    let (access, requests, server) = serve_owned_attachment_access(204).await;
+    fixture.router.set_access(access);
+
+    let (code, _) = open_attachment_metadata(
+        &fixture.router,
+        &fixture.device_id,
+        UNKNOWN_SESSION,
+        &fixture.handle,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code, whalerein_proto::ErrorCode::NotFound);
+
+    let captured = requests.lock().unwrap();
+    assert!(
+        fence_requests(&captured).is_empty(),
+        "an unknown session has no object to protect, so it must never fence"
+    );
+    assert!(
+        captured.is_empty(),
+        "an unknown session open must not call Access at all"
+    );
+    drop(captured);
+
+    // No fence row and no attachment row were left behind for the unknown id.
+    let authority = fixture
+        .hub
+        .authority()
+        .expect("authority")
+        .authority
+        .as_str()
+        .to_string();
+    assert!(fixture
+        .hub
+        .store()
+        .attachment_objects_for_session(&authority, UNKNOWN_SESSION)
+        .unwrap()
+        .is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn repeated_unknown_session_opens_do_not_accumulate_fence_calls() {
+    const UNKNOWN_SESSION: &str = "deadbeefdeadbeefdeadbeefdeadbeef";
+    let fixture = attachment_fixture().await;
+    let (access, requests, server) = serve_owned_attachment_access(204).await;
+    fixture.router.set_access(access);
+
+    for _ in 0..8 {
+        let (code, _) = open_attachment_metadata(
+            &fixture.router,
+            &fixture.device_id,
+            UNKNOWN_SESSION,
+            &fixture.handle,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(code, whalerein_proto::ErrorCode::NotFound);
+    }
+
+    let captured = requests.lock().unwrap();
+    assert!(
+        fence_requests(&captured).is_empty(),
+        "repeated unknown-session opens must never accumulate Access fence rows"
+    );
+    assert!(
+        captured.is_empty(),
+        "repeated unknown-session opens must not emit any Access request"
+    );
+    drop(captured);
+    server.abort();
+}
+
+#[tokio::test]
+async fn deleting_a_session_with_cached_rows_fences_once() {
+    let fixture = attachment_fixture().await;
+    let (access, requests, server) = serve_owned_attachment_access(204).await;
+    fixture.router.set_access(access);
+    fixture.open().await.unwrap();
+
+    assert_eq!(
+        fixture
+            .router
+            .delete_session_attachments(&fixture.session_id)
+            .await,
+        1,
+        "the cached row is removed before the fence"
+    );
+    assert_eq!(
+        fixture
+            .router
+            .delete_session_attachments(&fixture.session_id)
+            .await,
+        0,
+        "a repeat cleanup has no row left to remove"
+    );
+
+    let captured = requests.lock().unwrap();
+    assert_eq!(
+        fence_requests(&captured).len(),
+        1,
+        "a session that cached objects still fences exactly once"
+    );
+    assert_eq!(delete_requests(&captured), 1);
+    drop(captured);
+    let authority = fixture
+        .hub
+        .authority()
+        .expect("authority")
+        .authority
+        .as_str()
+        .to_string();
+    assert!(fixture
+        .hub
+        .store()
+        .attachment_objects_for_session(&authority, &fixture.session_id)
+        .unwrap()
+        .is_empty());
+    server.abort();
+}
+
+#[tokio::test]
 async fn revoking_a_device_releases_its_objects() {
     let fixture = attachment_fixture().await;
     let (access, requests, server) = serve_owned_attachment_access(204).await;
