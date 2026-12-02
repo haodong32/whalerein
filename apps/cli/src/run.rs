@@ -2155,10 +2155,18 @@ async fn tail(
         let _ = crate::stream::write_all(output, tail.as_bytes());
     }
     if !finished && emitted == 0 {
-        return Err(observation
-            .take_terminal_error()
-            .or_else(|| observation.take_last_error())
-            .unwrap_or(CoreError::Timeout));
+        // An explicit watch deadline is a clean stop for a streaming watch.
+        // `--once` still reports timeout because it promised one visible
+        // output; a terminal observation error is fatal either way.
+        if once {
+            return Err(observation
+                .take_terminal_error()
+                .or_else(|| observation.take_last_error())
+                .unwrap_or(CoreError::Timeout));
+        }
+        if let Some(error) = observation.take_terminal_error() {
+            return Err(error);
+        }
     }
     if finished && !stopped {
         // Core owns reconnect. An observation that ends before the caller's
@@ -3978,6 +3986,21 @@ mod session_observation_cli_tests {
         assert_eq!(value["schema"], "whalerein/client/v1");
         assert_eq!(value["command"], "session.watch");
         assert_eq!(value["error"]["code"], "timeout");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn cli_session_watch_timeout_without_once_is_a_clean_stop() {
+        let fixture = Fixture::paired().await;
+        let started = std::time::Instant::now();
+        let outcome = fixture
+            .run(&["session", "watch", "session-1", "--timeout", "0.2"])
+            .await;
+        assert_eq!(outcome.exit, 0, "{outcome:?}");
+        let value = outcome.to_json();
+        assert_eq!(value["command"], "session.watch");
+        assert_eq!(value["data"]["events"], 0);
+        assert!(value["error"].is_null(), "{outcome:?}");
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
