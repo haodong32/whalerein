@@ -160,6 +160,16 @@ storage:
   # whether an object exists.
   verify_rate_per_second: 20
   verify_burst: 40
+  # Authenticated attachment-fence budget. A fence row is tiny but a buggy or
+  # compromised Host must not grow the table without bound. Zero selects the
+  # 20/s, burst 40 defaults; a negative rate disables the bound.
+  fence_rate_per_second: 20
+  fence_burst: 40
+  # Fence retention must outlive the longest object retention so pruning never
+  # makes a still-live object readable again. The per-Host cap evicts the
+  # oldest scope when a single Host exceeds it.
+  fence_retention: 720h
+  fence_max_per_host: 4096
   # s3 only; ignored when backend is access-http. SQLite still owns object
   # lifecycle, quota, completion and abort. Credentials are env placeholders:
   # never write key material in this file. Session tokens are optional and only
