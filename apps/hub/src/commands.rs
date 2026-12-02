@@ -304,7 +304,33 @@ fn mark_needs_restart(mut views: Vec<SourceView>, source: &DiscoveredSource) -> 
 async fn source_views(state: &AppState) -> Result<Vec<SourceView>, String> {
     let hub = state.hub()?;
     let discovered = hub.discover().await.map_err(|error| error.to_string())?;
-    let catalog = hub.owner_catalog().map_err(|error| error.to_string())?;
+    let mut catalog = hub.owner_catalog().map_err(|error| error.to_string())?;
+
+    // A Hub restart marks registered instances offline. If the same instance is
+    // still running and its bridge is live, re-establish the verification
+    // connection automatically. This is a reconnect of an already registered
+    // instance, not an implicit attach of a newly discovered source.
+    let mut reconnected = false;
+    for instance in &catalog {
+        if instance.connected {
+            continue;
+        }
+        let Some(source) = discovered.iter().find(|source| {
+            source.product_key == instance.product_key
+                && source.candidate.label == instance.label
+                && source.candidate.live
+                && source.candidate.install == InstallState::Installed
+        }) else {
+            continue;
+        };
+        if hub.attach(source).await.is_ok() {
+            reconnected = true;
+        }
+    }
+    if reconnected {
+        catalog = hub.owner_catalog().map_err(|error| error.to_string())?;
+    }
+
     cache_sources(state, &discovered);
     Ok(build_views(&discovered, &catalog))
 }
