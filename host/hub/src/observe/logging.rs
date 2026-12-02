@@ -59,8 +59,9 @@ pub fn init(config: &LoggingConfig) -> Result<LoggingGuard, LoggingError> {
     Ok(LoggingGuard { _worker: worker })
 }
 
-/// Build a subscriber without installing it. Used by `init` and by tests.
-fn subscriber(
+/// Build a subscriber without installing it. Used by `init` and by tests that
+/// need a scoped subscriber instead of the process-global one.
+pub fn subscriber(
     config: &LoggingConfig,
 ) -> Result<(impl Subscriber + Send + Sync, WorkerGuard), LoggingError> {
     std::fs::create_dir_all(&config.log_dir)?;
@@ -285,6 +286,43 @@ mod tests {
         drop(subscriber);
         drop(worker);
         assert!(nested.is_dir());
+    }
+
+    #[test]
+    fn a_diagnostic_record_reaches_the_log_once_with_redaction() {
+        use crate::observe::Diagnostics;
+        use crate::runtime::ErrorLayer;
+
+        let directory = tempdir().expect("temporary directory");
+        let config = LoggingConfig {
+            log_dir: directory.path().to_path_buf(),
+            level: LevelFilter::INFO,
+            stderr: false,
+        };
+        let (subscriber, worker) = subscriber(&config).expect("subscriber builds");
+        tracing::subscriber::with_default(subscriber, || {
+            let diagnostics = Diagnostics::new();
+            diagnostics.record_error(
+                "adapter_attach_failed",
+                ErrorLayer::Adapter,
+                None::<String>,
+                "attach failed Authorization: Bearer top-secret",
+            );
+        });
+        drop(worker);
+
+        let contents =
+            std::fs::read_to_string(log_file(directory.path())).expect("log file is readable");
+        let lines = contents.lines().collect::<Vec<_>>();
+        assert_eq!(
+            lines.len(),
+            1,
+            "one diagnostic writes one record: {contents}"
+        );
+        assert!(contents.contains("\"event\":\"error\""));
+        assert!(contents.contains("\"error_code\":\"adapter_attach_failed\""));
+        assert!(!contents.contains("top-secret"));
+        assert_eq!(contents.matches("[REDACTED]").count(), 1);
     }
 
     #[test]

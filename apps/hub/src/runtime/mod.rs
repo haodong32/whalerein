@@ -20,11 +20,12 @@ use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::watch;
 use whalerein_hub::cloud::BrokerCredential;
 use whalerein_hub::observe::health::{HealthProbe, HealthServer};
+use whalerein_hub::observe::logging::{self, LogFields, LoggingConfig, LoggingGuard};
 use whalerein_hub::observe::metrics::HubMetrics;
 use whalerein_hub::observe::{Diagnostics, ErrorLayer};
 use whalerein_hub::runtime::{
-    channel_counts_by_source, process_started_at_unix_ms, source_state, watch_counts_by_source,
-    BuildInfo, CloudState, CloudStatus, RuntimeSnapshot, SourceState, SourceStatus,
+    channel_counts_by_source, host_source_status, process_started_at_unix_ms, source_state,
+    watch_counts_by_source, BuildInfo, CloudState, CloudStatus, RuntimeSnapshot, SourceStatus,
 };
 use whalerein_hub::transport::crypto::HostIdentity;
 use whalerein_hub::transport::mqtt;
@@ -32,6 +33,27 @@ use whalerein_hub::transport::router::HostRouter;
 use whalerein_hub::{CatalogInstance, Hub, ServiceMode};
 
 use self::supervisor::SourceSupervisor;
+
+/// Process-wide logging guard. The subsystem is installed exactly once; a
+/// second `Runtime` in the same process (tests, embedded use) reuses it.
+static LOGGING_GUARD: std::sync::OnceLock<Option<LoggingGuard>> = std::sync::OnceLock::new();
+
+/// Install structured logging beside the Hub state directory.
+fn install_logging(hub: &Hub) {
+    LOGGING_GUARD.get_or_init(|| {
+        let config = LoggingConfig::new(hub.config().state_dir.join("logs"));
+        match logging::init(&config) {
+            Ok(guard) => Some(guard),
+            Err(logging::LoggingError::AlreadyInitialized) => None,
+            Err(error) => {
+                // No subscriber exists yet, so this one bootstrap failure is
+                // the only thing that can use stderr directly.
+                eprintln!("Hub logging could not be installed: {error}");
+                None
+            }
+        }
+    });
+}
 
 /// Process-wide runtime. Construct it once during app setup.
 pub(crate) struct Runtime {
@@ -60,7 +82,17 @@ impl Runtime {
         cloud: Option<BrokerCredential>,
         installation_id: &str,
     ) -> Arc<Self> {
-        tauri::async_runtime::block_on(Self::start_async(hub, identity, cloud, installation_id))
+        // One subscriber owns stderr and the daily file for the process
+        // lifetime. It must be installed before the runtime emits anything.
+        install_logging(&hub);
+        let runtime = tauri::async_runtime::block_on(Self::start_async(
+            hub,
+            identity,
+            cloud,
+            installation_id,
+        ));
+        logging::info(LogFields::new("runtime", "started"), "Hub runtime started");
+        runtime
     }
 
     /// Async constructor shared by startup and tests.
@@ -81,6 +113,9 @@ impl Runtime {
             &metrics,
         );
         let cloud_enabled = cloud.is_some() && transport.error.is_none();
+        if let Some(router) = transport.router.as_ref() {
+            metrics.set_attachment_metrics(router.attachment_metrics());
+        }
         if let Some(error) = &transport.error {
             diagnostics.record_error(
                 "transport_configuration_failed",
@@ -91,7 +126,11 @@ impl Runtime {
             metrics.record_error();
             metrics.set_recent_errors(diagnostics.len() as u64);
         }
-        let supervisor = SourceSupervisor::start(Arc::clone(&hub));
+        let supervisor = SourceSupervisor::start(
+            Arc::clone(&hub),
+            Arc::clone(&diagnostics),
+            Arc::clone(&metrics),
+        );
         let runtime = Arc::new(Self {
             hub,
             router: transport.router,
@@ -110,6 +149,7 @@ impl Runtime {
             (runtime.router.clone(), transport.receiver, transport.config)
         {
             let weak = Arc::downgrade(&runtime);
+            let stopped = Arc::clone(&router);
             tokio::spawn(async move {
                 if mqtt::run(router, config, receiver).await.is_err() {
                     if let Some(runtime) = weak.upgrade() {
@@ -122,6 +162,7 @@ impl Runtime {
                         );
                     }
                 }
+                stopped.note_transport_stopped();
             });
         }
 
@@ -219,7 +260,7 @@ impl Runtime {
             .unwrap_or_default();
         let channel_counts = channel_counts_by_source(&channels);
         let watch_counts = watch_counts_by_source(&watches);
-        let sources: Vec<SourceStatus> = self
+        let mut sources: Vec<SourceStatus> = self
             .hub
             .owner_catalog()
             .map(|catalog| {
@@ -229,30 +270,13 @@ impl Runtime {
                     .collect()
             })
             .unwrap_or_default();
-
-        // Keep the metrics surface in step with the snapshot sample. Counters
-        // owned by lower layers are not overwritten here.
-        self.metrics.set_cloud_state(cloud.state);
-        self.metrics.set_channels(channels.len() as u64);
-        self.metrics.set_watches(watches.len() as u64);
-        self.metrics
-            .set_recent_errors(self.diagnostics.len() as u64);
-        for state in [
-            SourceState::Attached,
-            SourceState::Connecting,
-            SourceState::Offline,
-            SourceState::Failed,
-            SourceState::Stale,
-        ] {
-            self.metrics.set_source_count(
-                state,
-                sources
-                    .iter()
-                    .filter(|source| source.state == state)
-                    .count() as u64,
-            );
+        if let Some(host) = host_source_status(&channels, &watches) {
+            sources.push(host);
         }
 
+        // Gauges are refreshed by `/metrics` from this snapshot on every
+        // scrape. Building a snapshot (including `/debug/state`) never mutates
+        // the metrics surface.
         RuntimeSnapshot::new(
             BuildInfo::current(),
             cloud,
@@ -322,9 +346,12 @@ impl HealthProbe for RuntimeProbe {
     }
 
     fn cloud_ready(&self) -> bool {
-        self.runtime
-            .upgrade()
-            .is_some_and(|runtime| runtime.cloud_enabled)
+        self.runtime.upgrade().is_some_and(|runtime| {
+            runtime
+                .router
+                .as_ref()
+                .is_some_and(|router| router.cloud_status().state == CloudState::Ready)
+        })
     }
 
     fn standalone_ready(&self) -> bool {
@@ -345,7 +372,7 @@ impl HealthProbe for RuntimeProbe {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -452,7 +479,12 @@ mod tests {
             .as_ref()
             .expect("a Cloud runtime owns a relay router");
 
-        // Route installation recorded readiness through the installed metrics.
+        // Credentials and a route alone do not prove a broker connection.
+        let snapshot = runtime.snapshot();
+        assert_eq!(snapshot.cloud.state, CloudState::Connecting);
+        assert_eq!(snapshot.cloud.last_ready_unix_ms, None);
+        // The MQTT loop calls this only after a CONNACK.
+        router.note_cloud_ready();
         let snapshot = runtime.snapshot();
         assert_eq!(snapshot.cloud.state, CloudState::Ready);
         assert!(snapshot.cloud.last_ready_unix_ms.is_some());
@@ -487,6 +519,59 @@ mod tests {
         assert_eq!(status, 200);
         assert!(body.contains("transport_connection_failed"));
 
+        // One metrics surface carries both the Hub counters and the
+        // attachment families owned by the transport router.
+        let (status, body) = fetch(
+            address,
+            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            body.contains("whalerein_hub_attachment_flights 0"),
+            "{body}"
+        );
+        assert!(body.contains("whalerein_hub_operations_total{"), "{body}");
+
+        runtime.shutdown();
+        broker_task.abort();
+    }
+
+    #[tokio::test]
+    async fn readiness_waits_for_the_relay_connection_not_just_credentials() {
+        let state = TempState::new();
+        let (broker, broker_task) = stalled_broker().await;
+        let runtime = test_cloud_runtime(&state, broker).await;
+        let router = runtime
+            .router
+            .as_ref()
+            .expect("a Cloud runtime owns a relay router");
+        let address = runtime.diagnostics_addr().expect("diagnostics listener");
+
+        // A valid Cloud credential selected an authority and installed a route
+        // proof, but the broker never sent CONNACK.
+        let snapshot = runtime.snapshot();
+        assert_eq!(snapshot.cloud.state, CloudState::Connecting);
+        assert_eq!(snapshot.cloud.last_ready_unix_ms, None);
+        let (status, body) = fetch(
+            address,
+            "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains("\"cloud_ready\":false"), "{body}");
+
+        // Only the transport's post-CONNACK transition makes it ready.
+        router.note_cloud_ready();
+        assert_eq!(runtime.snapshot().cloud.state, CloudState::Ready);
+        let (status, body) = fetch(
+            address,
+            "GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"cloud_ready\":true"), "{body}");
+
         runtime.shutdown();
         broker_task.abort();
     }
@@ -519,6 +604,49 @@ mod tests {
         assert!(json["started_at_unix_ms"].as_i64().unwrap() > 0);
         assert!(json["build"]["version"].is_string());
         runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn runtime_startup_installs_one_redacted_log_writer() {
+        let state = TempState::new();
+        let hub = Hub::open(HubConfig::new(state.path().join("host"))).unwrap();
+        install_logging(&hub);
+
+        logging::info(
+            LogFields::new("runtime", "startup_probe"),
+            "startup failed password=hunter2",
+        );
+
+        let log_dir = state.path().join("host").join("logs");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let contents = loop {
+            let mut collected = String::new();
+            if let Ok(entries) = std::fs::read_dir(&log_dir) {
+                for entry in entries.filter_map(Result::ok) {
+                    let path = entry.path();
+                    if path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("hub.jsonl"))
+                    {
+                        collected.push_str(&std::fs::read_to_string(&path).unwrap_or_default());
+                    }
+                }
+            }
+            if collected.contains("startup_probe") || Instant::now() >= deadline {
+                break collected;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        let matching = contents
+            .lines()
+            .filter(|line| line.contains("\"event\":\"startup_probe\""))
+            .collect::<Vec<_>>();
+        assert_eq!(matching.len(), 1, "one event is one record: {contents}");
+        assert!(matching[0].contains("\"component\":\"runtime\""));
+        assert!(matching[0].contains("[REDACTED]"));
+        assert!(!matching[0].contains("hunter2"));
     }
 
     #[tokio::test]

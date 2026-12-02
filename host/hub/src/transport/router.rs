@@ -17,7 +17,7 @@
 //!   unless set.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
@@ -37,12 +37,13 @@ use super::crypto::{
     channel_prologue, request_aad, CryptoError, HostIdentity, NoiseSession, RequestAad,
     SecureChannel,
 };
-use crate::observe::metrics::HubMetrics;
+use crate::observe::logging::{self, LogFields};
+use crate::observe::metrics::{HubMetrics, OperationOutcome};
 use crate::observe::Diagnostics;
 use crate::runtime::channel::{ChannelRegistry, RegistryError};
 use crate::runtime::{
-    channel_counts_by_source, source_state, watch_counts_by_source, BuildInfo, CloudState,
-    CloudStatus, ErrorLayer, RecentError, RuntimeSnapshot, SourceStatus,
+    channel_counts_by_source, host_source_status, source_state, watch_counts_by_source, BuildInfo,
+    CloudState, CloudStatus, ErrorLayer, RecentError, RuntimeSnapshot, SourceStatus,
 };
 use crate::{
     Availability, DeviceId, Hub, HubError, OperationKind, OperationPayload, OperationTarget,
@@ -92,6 +93,13 @@ pub(crate) fn next_receive_generation() -> u64 {
 pub const APPLICATION_PROTOCOL: u32 = 1;
 /// Routed-source contract this Host implements.
 pub const ROUTING_VERSION: u32 = 1;
+
+/// Relay link state derived from the MQTT lifecycle, never from credential or
+/// route presence. A Host with a route but no CONNACK is still connecting.
+const LINK_CONNECTING: u8 = 0;
+const LINK_READY: u8 = 1;
+const LINK_DEGRADED: u8 = 2;
+const LINK_STOPPED: u8 = 3;
 
 const MAX_PENDING_HANDSHAKES: usize = 32;
 const WATCH_PROJECTION: &str = "whalerein/hub/v1";
@@ -214,7 +222,11 @@ fn attachment_ttl_ms() -> i64 {
     ) {
         Ok(ttl) => ttl,
         Err(error) => {
-            eprintln!("attachment TTL configuration rejected; using default: {error}");
+            logging::warn(
+                LogFields::new("attachment", "ttl_configuration_rejected")
+                    .with_error_code("attachment_ttl_invalid"),
+                &format!("attachment TTL configuration rejected; using the default: {error}"),
+            );
             ATTACHMENT_OBJECT_TTL_MS
         }
     }
@@ -266,7 +278,11 @@ fn attachment_max_bytes() -> u64 {
     ) {
         Ok(value) => value,
         Err(error) => {
-            eprintln!("attachment size configuration rejected; using default: {error}");
+            logging::warn(
+                LogFields::new("attachment", "size_configuration_rejected")
+                    .with_error_code("attachment_size_invalid"),
+                &format!("attachment size configuration rejected; using the default: {error}"),
+            );
             ATTACHMENT_MAX_BYTES
         }
     }
@@ -478,7 +494,10 @@ async fn attachment_maintenance_once(
     if let Ok(purged) = hub.store().purge_expired_attachment_objects(now) {
         if purged > 0 {
             metrics.ttl_evictions(purged as u64);
-            eprintln!("attachment cache purge removed={purged}");
+            logging::info(
+                LogFields::new("attachment", "cache_purge"),
+                &format!("attachment cache purge removed={purged}"),
+            );
         }
     }
     let cutoff = now.saturating_sub(attachment_ttl_ms());
@@ -496,7 +515,10 @@ async fn attachment_maintenance_once(
                 .await
                 .is_ok()
             {
-                eprintln!("attachment reaper closed one leaked native handle");
+                logging::warn(
+                    LogFields::new("attachment", "leaked_handle_reaped"),
+                    "the attachment reaper closed one leaked native handle",
+                );
             }
         }
     }
@@ -525,10 +547,14 @@ async fn purge_attachment_rows_with(
                     .delete_attachment_object(&row.object_id, host_id, &row.device_id, "", identity)
                     .await
                 {
-                    eprintln!(
-                        "attachment cleanup delete failed object={} class={}",
-                        row.object_id.chars().take(16).collect::<String>(),
-                        HostRouter::access_error_label(&error)
+                    logging::warn(
+                        LogFields::new("attachment", "cleanup_delete_failed")
+                            .with_error_code("attachment_object_delete_failed"),
+                        &format!(
+                            "attachment cleanup delete failed object={} class={}",
+                            row.object_id.chars().take(16).collect::<String>(),
+                            HostRouter::access_error_label(&error)
+                        ),
                     );
                 }
             }
@@ -641,6 +667,8 @@ pub struct HostRouter {
     /// Set on every broker connect and cleared only by the final authoritative
     /// revocation replay. Handshake, pairing and watch are fenced meanwhile.
     revocations_pending: AtomicBool,
+    /// MQTT link lifecycle. Only a CONNACK can move this to ready.
+    relay_link: AtomicU8,
     #[cfg(test)]
     spool_fail_next: AtomicBool,
 }
@@ -649,8 +677,12 @@ impl HostRouter {
     pub fn new(hub: Arc<Hub>, host_id: impl Into<String>, identity: HostIdentity) -> Self {
         let attachment_ttl_ms = attachment_ttl_ms();
         if attachment_ttl_ms > 24 * 60 * 60 * 1000 {
-            eprintln!(
-                "attachment TTL {attachment_ttl_ms} ms exceeds the default Access retention; \n                 verify storage.retention is raised before serving"
+            logging::warn(
+                LogFields::new("attachment", "ttl_exceeds_access_retention")
+                    .with_error_code("attachment_ttl_too_long"),
+                &format!(
+                    "attachment TTL {attachment_ttl_ms} ms exceeds the default Access retention; verify storage.retention is raised before serving"
+                ),
             );
         }
         let metrics = Arc::new(AttachmentMetrics::default());
@@ -660,7 +692,11 @@ impl HostRouter {
         // gives startup an exact set of crash leftovers to reap.
         let spool_dir = attachment_spool_directory(&hub);
         if let Err(error) = std::fs::create_dir_all(&spool_dir) {
-            eprintln!("attachment spool directory could not be created: {error}");
+            logging::warn(
+                LogFields::new("attachment", "spool_directory_failed")
+                    .with_error_code("attachment_spool_unavailable"),
+                &format!("attachment spool directory could not be created: {error}"),
+            );
         }
         #[cfg(unix)]
         {
@@ -669,7 +705,10 @@ impl HostRouter {
         }
         let removed = crate::transport::attachment_spool::cleanup_spool_directory(&spool_dir);
         if removed > 0 {
-            eprintln!("attachment spool recovered files={removed}");
+            logging::info(
+                LogFields::new("attachment", "spool_recovered"),
+                &format!("attachment spool recovered files={removed}"),
+            );
         }
         let router = Self {
             hub,
@@ -701,11 +740,18 @@ impl HostRouter {
             metrics,
             maintenance_started: AtomicBool::new(false),
             revocations_pending: AtomicBool::new(false),
+            relay_link: AtomicU8::new(LINK_CONNECTING),
             #[cfg(test)]
             spool_fail_next: AtomicBool::new(false),
         };
         router.ensure_maintenance();
         router
+    }
+
+    /// Attachment counters owned by this router, rendered by the unified
+    /// `/metrics` surface.
+    pub fn attachment_metrics(&self) -> Arc<AttachmentMetrics> {
+        Arc::clone(&self.metrics)
     }
 
     /// Test seam for metrics produced by one router.
@@ -777,15 +823,60 @@ impl HostRouter {
         self.set_revocations_pending(true);
     }
 
-    /// A Device with a durable revocation in this authority never re-handshakes.
-    fn device_revoked(&self, device: &DeviceId) -> bool {
+    /// The MQTT transport observed a CONNACK. Only this transition may mark
+    /// Cloud ready and record the ready timestamp.
+    pub fn note_cloud_ready(&self) {
+        self.relay_link.store(LINK_READY, Ordering::SeqCst);
+        if let Some(metrics) = self.hub_metrics() {
+            metrics.set_cloud_state(CloudState::Ready);
+            metrics.mark_cloud_ready(crate::util::now_unix_ms());
+        }
+    }
+
+    /// The broker connection was lost after a successful CONNACK. A failure
+    /// before the first CONNACK stays `connecting`; there is nothing degraded
+    /// yet, and readiness must not flip either way from a failed attempt.
+    pub(crate) fn note_cloud_lost(&self) {
+        let previous = self.relay_link.load(Ordering::SeqCst);
+        if previous != LINK_READY {
+            return;
+        }
+        self.relay_link.store(LINK_DEGRADED, Ordering::SeqCst);
+        if let Some(metrics) = self.hub_metrics() {
+            metrics.set_cloud_state(CloudState::Degraded);
+        }
+    }
+
+    /// The MQTT transport loop ended. Readiness reports `stopped` instead of a
+    /// stale `ready` or an invented `connecting`.
+    pub fn note_transport_stopped(&self) {
+        self.relay_link.store(LINK_STOPPED, Ordering::SeqCst);
+        if let Some(metrics) = self.hub_metrics() {
+            metrics.set_cloud_state(CloudState::Stopped);
+        }
+    }
+
+    /// Whether a durable revocation still fences the caller's grant generation.
+    ///
+    /// Access stamps the active grant generation on every forwarded request and
+    /// the newly committed generation on a pairing COMMIT. A revocation only
+    /// denies a grant at or below its recorded generation, so a newer grant
+    /// created by re-pairing supersedes an older fence. A store failure keeps
+    /// the gate closed.
+    fn device_revoked(&self, device: &DeviceId, grant_generation: u64) -> bool {
         let Some(binding) = self.hub.authority() else {
             return false;
         };
-        self.hub
+        let generation = i64::try_from(grant_generation).unwrap_or(i64::MAX);
+        match self
+            .hub
             .store()
-            .is_revoked(binding.authority.as_str(), device.as_str())
-            .unwrap_or(true)
+            .revocation_generation(binding.authority.as_str(), device.as_str())
+        {
+            Ok(Some(revoked)) => revoked >= generation,
+            Ok(None) => false,
+            Err(_) => true,
+        }
     }
 
     /// Count each superseded watch baseline once.
@@ -833,20 +924,26 @@ impl HostRouter {
         self.record_diagnostic(code, ErrorLayer::Transport, message);
     }
 
+    /// Count one completed operation exactly once.
+    fn record_operation_outcome(&self, kind: &OperationKind, outcome: OperationOutcome) {
+        if let Some(metrics) = self.hub_metrics() {
+            metrics.record_operation(kind, outcome);
+        }
+    }
+
     /// Display-safe Cloud status derived from the service selection, the
     /// installed route and the process metrics.
     pub fn cloud_status(&self) -> CloudStatus {
         let service = self.hub.service_status();
-        let route_ready = self
-            .cloud_route
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_some();
+        let link = self.relay_link.load(Ordering::SeqCst);
         let state = match service.mode {
-            None => CloudState::Disabled,
-            Some(ServiceMode::Standalone) => CloudState::Disabled,
-            Some(ServiceMode::Cloud) if route_ready => CloudState::Ready,
-            Some(ServiceMode::Cloud) => CloudState::Connecting,
+            None | Some(ServiceMode::Standalone) => CloudState::Disabled,
+            Some(ServiceMode::Cloud) => match link {
+                LINK_READY => CloudState::Ready,
+                LINK_DEGRADED => CloudState::Degraded,
+                LINK_STOPPED => CloudState::Stopped,
+                _ => CloudState::Connecting,
+            },
         };
         let (reconnects, last_ready_unix_ms) = self
             .hub_metrics()
@@ -886,7 +983,7 @@ impl HostRouter {
         let channel_counts = channel_counts_by_source(&channels);
         let watch_counts = watch_counts_by_source(&watches);
         let recent_errors = self.recent_errors();
-        let sources = catalog
+        let mut sources: Vec<SourceStatus> = catalog
             .instances
             .into_iter()
             .map(|instance| {
@@ -905,6 +1002,9 @@ impl HostRouter {
                 }
             })
             .collect();
+        if let Some(host) = host_source_status(&channels, &watches) {
+            sources.push(host);
+        }
         Ok(RuntimeSnapshot::at(
             now,
             BuildInfo::current(),
@@ -955,27 +1055,17 @@ impl HostRouter {
         });
     }
 
+    /// Install the route proof. This is provisioning, not connectivity: it
+    /// must never make the Host report Cloud ready before a CONNACK.
     pub fn set_cloud_route(&self, route: CloudRoute) {
         *self
             .cloud_route
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(route);
-        self.note_cloud_ready();
-    }
-
-    /// Record one transition to a ready Cloud route.
-    pub(crate) fn note_cloud_ready(&self) {
-        let route_ready = self
-            .cloud_route
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_some();
-        if !route_ready {
-            return;
-        }
-        if let Some(metrics) = self.hub_metrics() {
-            metrics.set_cloud_state(CloudState::Ready);
-            metrics.mark_cloud_ready(crate::util::now_unix_ms());
+        if self.relay_link.load(Ordering::SeqCst) == LINK_CONNECTING {
+            if let Some(metrics) = self.hub_metrics() {
+                metrics.set_cloud_state(CloudState::Connecting);
+            }
         }
     }
 
@@ -1259,14 +1349,19 @@ impl HostRouter {
                 "pairing claim incomplete",
             );
         }
-        if let Ok(device) = DeviceId::parse(claim.device_id.clone()) {
-            if self.device_revoked(&device) {
-                return self.reply(
-                    &request,
-                    OnlineStatus::Rejected,
-                    ErrorCode::Forbidden,
-                    "device revoked",
-                );
+        // COMMIT is the only phase that names the grant generation Access is
+        // activating. Earlier phases carry no generation and create no grant,
+        // and Access has already fenced its own revoked devices there.
+        if matches!(phase, PairingPhase::Commit) {
+            if let Ok(device) = DeviceId::parse(claim.device_id.clone()) {
+                if self.device_revoked(&device, claim.grant_generation) {
+                    return self.reply(
+                        &request,
+                        OnlineStatus::Rejected,
+                        ErrorCode::Forbidden,
+                        "device revoked",
+                    );
+                }
             }
         }
         match phase {
@@ -1703,7 +1798,7 @@ impl HostRouter {
                 )
             }
         };
-        if self.device_revoked(&device) {
+        if self.device_revoked(&device, request.grant_generation) {
             return self.reply(
                 &request,
                 OnlineStatus::Rejected,
@@ -2011,7 +2106,7 @@ impl HostRouter {
                 );
             }
         };
-        if self.device_revoked(&device) {
+        if self.device_revoked(&device, request.grant_generation) {
             return self.reply(
                 &request,
                 OnlineStatus::Rejected,
@@ -2129,7 +2224,30 @@ impl HostRouter {
         result
     }
 
+    /// Router boundary for every query and command.
+    ///
+    /// The direct (non-routed-operation) queries are counted here. Routed
+    /// operations are counted once inside [`Self::operation`], where the
+    /// durable receipt distinguishes denied from rejected and failed.
     async fn dispatch(
+        &self,
+        request: &HostRequest,
+        device: &DeviceId,
+        payload: RequestPayload,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        let metric_kind = direct_operation_kind(&payload);
+        let result = self.dispatch_payload(request, device, payload).await;
+        if let Some(kind) = metric_kind {
+            let outcome = match &result {
+                Ok(_) => OperationOutcome::Confirmed,
+                Err((code, _)) => outcome_for_error_code(*code),
+            };
+            self.record_operation_outcome(&kind, outcome);
+        }
+        result
+    }
+
+    async fn dispatch_payload(
         &self,
         request: &HostRequest,
         device: &DeviceId,
@@ -2739,7 +2857,7 @@ impl HostRouter {
                 "revocation replay pending".into(),
             ));
         }
-        if self.device_revoked(device) {
+        if self.device_revoked(device, request.grant_generation) {
             return Err((ErrorCode::Forbidden, "device revoked".into()));
         }
         let session = PublicSessionId::from_hex(&watch.session_id)
@@ -3580,9 +3698,13 @@ impl HostRouter {
             .map(Self::access_error_label)
             .unwrap_or("unknown");
         self.metrics.verify_error();
-        eprintln!(
-            "attachment verify failed closed object={} class={label}",
-            Self::object_label(object_id)
+        logging::warn(
+            LogFields::new("attachment", "verify_failed_closed")
+                .with_error_code("attachment_verify_unavailable"),
+            &format!(
+                "attachment verify failed closed object={} class={label}",
+                Self::object_label(object_id)
+            ),
         );
         Err((
             ErrorCode::Unavailable,
@@ -3624,10 +3746,14 @@ impl HostRouter {
                     )
                     .await
                 {
-                    eprintln!(
-                        "attachment delete failed object={} class={}",
-                        Self::object_label(object_id),
-                        Self::access_error_label(&error)
+                    logging::warn(
+                        LogFields::new("attachment", "object_delete_failed")
+                            .with_error_code("attachment_object_delete_failed"),
+                        &format!(
+                            "attachment delete failed object={} class={}",
+                            Self::object_label(object_id),
+                            Self::access_error_label(&error)
+                        ),
                     );
                 }
             }
@@ -3646,10 +3772,13 @@ impl HostRouter {
                 .delete_attachment_object(authority, cache_key)
                 .is_ok(),
         };
-        eprintln!(
-            "attachment cache evicted key={} object={} reason={reason} deleted={deleted}",
-            Self::cache_key_label(cache_key),
-            object_id.map(Self::object_label).unwrap_or_default()
+        logging::info(
+            LogFields::new("attachment", "cache_evicted"),
+            &format!(
+                "attachment cache evicted key={} object={} reason={reason} deleted={deleted}",
+                Self::cache_key_label(cache_key),
+                object_id.map(Self::object_label).unwrap_or_default()
+            ),
         );
     }
 
@@ -3660,9 +3789,13 @@ impl HostRouter {
             Ok(Some(row)) => row,
             Ok(None) => return AttachmentCacheLookup::Miss,
             Err(error) => {
-                eprintln!(
-                    "attachment cache read failed key={} error={error}",
-                    Self::cache_key_label(cache_key)
+                logging::warn(
+                    LogFields::new("attachment", "cache_read_failed")
+                        .with_error_code("attachment_cache_read_failed"),
+                    &format!(
+                        "attachment cache read failed key={} error={error}",
+                        Self::cache_key_label(cache_key)
+                    ),
                 );
                 return AttachmentCacheLookup::Miss;
             }
@@ -3799,9 +3932,12 @@ impl HostRouter {
         let removed = self.purge_attachment_rows(&rows).await;
         if removed > 0 {
             self.fence_attachment_scope(session_id).await;
-            eprintln!(
-                "attachment scope released session={} rows={removed}",
-                Self::cache_key_label(session_id)
+            logging::info(
+                LogFields::new("attachment", "scope_released"),
+                &format!(
+                    "attachment scope released session={} rows={removed}",
+                    Self::cache_key_label(session_id)
+                ),
             );
         }
         removed
@@ -3831,9 +3967,12 @@ impl HostRouter {
         )
         .await;
         if removed > 0 {
-            eprintln!(
-                "attachment device released device={} rows={removed}",
-                Self::cache_key_label(device_id)
+            logging::info(
+                LogFields::new("attachment", "device_released"),
+                &format!(
+                    "attachment device released device={} rows={removed}",
+                    Self::cache_key_label(device_id)
+                ),
             );
         }
         removed
@@ -3863,10 +4002,14 @@ impl HostRouter {
             .fence_attachment_scope(&self.host_id, scope, &self.identity)
             .await
         {
-            eprintln!(
-                "attachment fence failed scope={} class={}",
-                Self::cache_key_label(scope),
-                Self::access_error_label(&error)
+            logging::warn(
+                LogFields::new("attachment", "fence_failed")
+                    .with_error_code("attachment_fence_failed"),
+                &format!(
+                    "attachment fence failed scope={} class={}",
+                    Self::cache_key_label(scope),
+                    Self::access_error_label(&error)
+                ),
             );
         }
     }
@@ -3964,9 +4107,13 @@ impl HostRouter {
         ) {
             Ok(sealed) => sealed,
             Err(_) => {
-                eprintln!(
-                    "attachment cache metadata seal failed key={}",
-                    Self::cache_key_label(cache_key)
+                logging::warn(
+                    LogFields::new("attachment", "metadata_seal_failed")
+                        .with_error_code("attachment_metadata_unavailable"),
+                    &format!(
+                        "attachment cache metadata seal failed key={}",
+                        Self::cache_key_label(cache_key)
+                    ),
                 );
                 return;
             }
@@ -3997,6 +4144,7 @@ impl HostRouter {
         max_bytes: usize,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let (kind, target, payload) = map_operation(payload)?;
+        let metric_kind = kind.clone();
         let is_history = kind == OperationKind::ReadHistory;
         let is_queue_list = kind == OperationKind::QueueList;
         let queue_session = match &target {
@@ -4027,11 +4175,15 @@ impl HostRouter {
             payload,
             deadline_ms: 30_000,
         };
-        let receipt = self
-            .hub
-            .dispatch(device, operation)
-            .await
-            .map_err(hub_error)?;
+        let receipt = match self.hub.dispatch(device, operation).await {
+            Ok(receipt) => receipt,
+            Err(error) => {
+                let mapped = hub_error(error);
+                self.record_operation_outcome(&metric_kind, outcome_for_error_code(mapped.0));
+                return Err(mapped);
+            }
+        };
+        self.record_operation_outcome(&metric_kind, outcome_for_receipt_state(receipt.state));
         match receipt.state {
             ReceiptState::Confirmed => {
                 if is_queue_list {
@@ -5141,6 +5293,49 @@ fn map_operation(
             ErrorCode::UnsupportedCapability,
             "operation is not served by this Host".into(),
         )),
+    }
+}
+
+/// Metric kind for a query served directly by the router rather than through
+/// [`HostRouter::operation`]. Routed operations return `None` here so they are
+/// counted exactly once, next to their durable receipt.
+fn direct_operation_kind(payload: &RequestPayload) -> Option<OperationKind> {
+    use request_payload::Payload as P;
+    match payload.payload.as_ref()? {
+        P::ListSources(_) => Some(OperationKind::ListInstances),
+        P::ListSessions(_) => Some(OperationKind::ListSessions),
+        P::GetRuntimeSnapshot(_) | P::GetSession(_) | P::CheckVersions(_) => {
+            Some(OperationKind::ReadState)
+        }
+        P::GetCommandResult(_) | P::ReadSessionModel(_) => Some(OperationKind::ReadState),
+        P::ReadMessageReply(_) => Some(OperationKind::ReadHistory),
+        P::WatchSession(_) | P::UnwatchSession(_) => Some(OperationKind::Watch),
+        P::ListApprovals(_) | P::GetApproval(_) => Some(OperationKind::Approve),
+        P::ListQuestions(_) | P::GetQuestion(_) => Some(OperationKind::AnswerQuestion),
+        P::OpenAttachment(_) => Some(OperationKind::AttachmentOpen),
+        _ => None,
+    }
+}
+
+/// Map a typed error to the operation outcome it represents. A denial and a
+/// stale/busy conflict must still be counted.
+fn outcome_for_error_code(code: ErrorCode) -> OperationOutcome {
+    match code {
+        ErrorCode::Forbidden | ErrorCode::Unauthorized => OperationOutcome::Denied,
+        ErrorCode::Unavailable => OperationOutcome::Unknown,
+        ErrorCode::Internal | ErrorCode::Unspecified => OperationOutcome::Failed,
+        _ => OperationOutcome::Rejected,
+    }
+}
+
+/// Map the durable receipt state to one terminal outcome.
+fn outcome_for_receipt_state(state: ReceiptState) -> OperationOutcome {
+    match state {
+        ReceiptState::Confirmed => OperationOutcome::Confirmed,
+        ReceiptState::Rejected => OperationOutcome::Rejected,
+        ReceiptState::Denied => OperationOutcome::Denied,
+        ReceiptState::FailedBeforeDispatch => OperationOutcome::Failed,
+        ReceiptState::Admitted | ReceiptState::Unknown => OperationOutcome::Unknown,
     }
 }
 

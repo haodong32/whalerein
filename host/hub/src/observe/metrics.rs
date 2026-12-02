@@ -8,7 +8,8 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::time::Instant;
 
-use crate::runtime::{CloudState, SourceState};
+use crate::runtime::{CloudState, RuntimeSnapshot, SourceState};
+use crate::transport::attachment_metrics::AttachmentMetrics;
 use crate::types::{ExecutionOutcome, OperationKind};
 
 /// Operation kinds exposed as the `kind` label. Any future or unknown kind is
@@ -99,6 +100,9 @@ pub struct HubMetrics {
     operations: [AtomicU64; OPERATION_KINDS.len() * OPERATION_OUTCOMES.len()],
     recent_errors: AtomicU64,
     errors_total: AtomicU64,
+    /// Attachment counters owned by the transport router. Rendering reads them
+    /// through this handle so `/metrics` has one surface, not two.
+    attachment: std::sync::Mutex<Option<std::sync::Arc<AttachmentMetrics>>>,
 }
 
 impl HubMetrics {
@@ -116,11 +120,42 @@ impl HubMetrics {
             operations: std::array::from_fn(|_| AtomicU64::new(0)),
             recent_errors: AtomicU64::new(0),
             errors_total: AtomicU64::new(0),
+            attachment: std::sync::Mutex::new(None),
         }
     }
 
     pub fn uptime_seconds(&self) -> f64 {
         self.started_at.elapsed().as_secs_f64()
+    }
+
+    /// Install the transport-owned attachment counters rendered by `/metrics`.
+    pub fn set_attachment_metrics(&self, metrics: std::sync::Arc<AttachmentMetrics>) {
+        *self
+            .attachment
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(metrics);
+    }
+
+    /// Refresh the state gauges from one canonical snapshot.
+    ///
+    /// `/metrics` calls this on every scrape, so gauge freshness does not
+    /// depend on `/debug/state` having been read first. Counters are never
+    /// touched here.
+    pub fn observe_snapshot(&self, snapshot: &RuntimeSnapshot) {
+        self.set_cloud_state(snapshot.cloud.state);
+        self.set_channels(snapshot.open_channels() as u64);
+        self.set_watches(snapshot.active_watches() as u64);
+        self.set_recent_errors(snapshot.recent_errors.len() as u64);
+        for state in SOURCE_STATES {
+            self.set_source_count(
+                state,
+                snapshot
+                    .sources
+                    .iter()
+                    .filter(|source| source.state == state)
+                    .count() as u64,
+            );
+        }
     }
 
     pub fn set_cloud_state(&self, state: CloudState) {
@@ -361,6 +396,15 @@ impl HubMetrics {
             self.errors_total.load(Ordering::Relaxed)
         );
 
+        if let Some(attachment) = self
+            .attachment
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+        {
+            text.push_str(&attachment.render());
+        }
+
         text
     }
 }
@@ -513,5 +557,99 @@ mod tests {
             text.contains("whalerein_hub_operations_total{kind=\"send\",outcome=\"confirmed\"} 1")
         );
         assert!(metrics.uptime_seconds() >= 0.0);
+    }
+
+    #[test]
+    fn unified_metrics_keep_the_documented_attachment_families() {
+        use crate::transport::attachment_metrics::UploadFailureReason;
+
+        let metrics = HubMetrics::new();
+        let attachment = std::sync::Arc::new(AttachmentMetrics::default());
+        attachment.cache_hit();
+        attachment.cache_miss();
+        attachment.verify_found();
+        attachment.verify_missing();
+        attachment.verify_error();
+        attachment.reupload();
+        attachment.upload_failure(UploadFailureReason::Transport);
+        attachment.upload_failure(UploadFailureReason::Rejected);
+        attachment.flight_started();
+        attachment.ttl_evictions(2);
+        metrics.set_attachment_metrics(attachment);
+
+        let text = metrics.render_prometheus();
+        for expected in [
+            "whalerein_hub_attachment_cache_hits_total 1",
+            "whalerein_hub_attachment_cache_misses_total 1",
+            "whalerein_hub_attachment_verify_total{result=\"found\"} 1",
+            "whalerein_hub_attachment_verify_total{result=\"missing\"} 1",
+            "whalerein_hub_attachment_verify_total{result=\"error\"} 1",
+            "whalerein_hub_attachment_reuploads_total 1",
+            "whalerein_hub_attachment_upload_failures_total 2",
+            "whalerein_hub_attachment_upload_failure_reasons_total{reason=\"transport\"} 1",
+            "whalerein_hub_attachment_flights 1",
+            "whalerein_hub_attachment_ttl_evictions_total 2",
+        ] {
+            assert!(text.contains(expected), "missing {expected} in {text}");
+        }
+    }
+
+    #[test]
+    fn observe_snapshot_refreshes_only_state_gauges() {
+        use crate::runtime::{
+            BuildInfo, ChannelState, ChannelSummary, CloudState, CloudStatus, RuntimeSnapshot,
+            SourceState, SourceStatus, WatchState, WatchSummary,
+        };
+
+        let metrics = HubMetrics::new();
+        metrics.record_cloud_reconnect();
+        metrics.record_operation(&OperationKind::Send, OperationOutcome::Confirmed);
+        let snapshot = RuntimeSnapshot::at(
+            1_700_000_000_000,
+            BuildInfo::current(),
+            CloudStatus {
+                state: CloudState::Ready,
+                ..CloudStatus::default()
+            },
+            vec![SourceStatus {
+                product: "codex".to_string(),
+                label: "Work".to_string(),
+                state: SourceState::Attached,
+                channels: 1,
+                watches: 1,
+                last_attached_unix_ms: None,
+                last_error: None,
+            }],
+            vec![ChannelSummary {
+                id: "channel-1".to_string(),
+                source: "host".to_string(),
+                state: ChannelState::Open,
+                watches: 1,
+                opened_unix_ms: 1,
+                last_activity_unix_ms: None,
+            }],
+            vec![WatchSummary {
+                id: "watch-1".to_string(),
+                channel: "channel-1".to_string(),
+                source: "host".to_string(),
+                state: WatchState::Active,
+                replacements: 0,
+                started_unix_ms: 1,
+            }],
+            Vec::new(),
+        );
+
+        metrics.observe_snapshot(&snapshot);
+
+        let text = metrics.render_prometheus();
+        assert!(text.contains("whalerein_hub_cloud_state{state=\"ready\"} 1"));
+        assert!(text.contains("whalerein_hub_channels 1"));
+        assert!(text.contains("whalerein_hub_watches 1"));
+        assert!(text.contains("whalerein_hub_sources_state{state=\"attached\"} 1"));
+        // Counters are not derived from a snapshot sample.
+        assert!(text.contains("whalerein_hub_cloud_reconnects_total 1"));
+        assert!(
+            text.contains("whalerein_hub_operations_total{kind=\"send\",outcome=\"confirmed\"} 1")
+        );
     }
 }

@@ -16,6 +16,8 @@ use std::sync::Arc;
 use tokio::sync::{watch, Semaphore};
 use whalerein_proto::{HostReady, HostRequest, HostResult, OnlineStatus};
 
+use crate::observe::logging::{self, LogFields};
+
 use super::router::HostRouter;
 
 fn outgoing_epoch() -> u32 {
@@ -263,11 +265,18 @@ pub async fn run(
                                 completed_at_unix_ms: crate::util::now_unix_ms(),
                                 ..Default::default()
                             };
-                            if let Err(error) = client
+                            if client
                                 .publish(&topics.result, QoS::AtLeastOnce, false, result.encode_to_vec())
                                 .await
+                                .is_err()
                             {
-                                eprintln!("HostReady publish failed: {error}");
+                                // The broker error can carry an endpoint, so
+                                // log only its bounded class.
+                                logging::warn(
+                                    LogFields::new("transport", "ready_publish_failed")
+                                        .with_error_code("transport_ready_publish_failed"),
+                                    "the HostReady announcement could not be published",
+                                );
                                 router.record_transport_error(
                                     "transport_ready_publish_failed",
                                     "the HostReady announcement could not be published",
@@ -307,7 +316,15 @@ pub async fn run(
                         }
                         Ok(_) => {}
                         Err(error) => {
-                            eprintln!("Host MQTT connection failed: {error}");
+                            logging::warn(
+                                LogFields::new("transport", "connection_failed")
+                                    .with_error_code("transport_connection_failed"),
+                                &format!(
+                                    "the relay MQTT connection failed class={}",
+                                    mqtt_error_class(&error)
+                                ),
+                            );
+                            router.note_cloud_lost();
                             if !reported_connection_failure {
                                 router.record_transport_error(
                                     "transport_connection_failed",
@@ -323,6 +340,21 @@ pub async fn run(
         }
         let _ = ready;
         tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Bounded class for a rumqttc error. The raw error can name a broker or TLS
+/// endpoint, which must never reach the log.
+fn mqtt_error_class(error: &rumqttc::v5::ConnectionError) -> &'static str {
+    use rumqttc::v5::ConnectionError as E;
+    match error {
+        E::MqttState(_) => "mqtt_state",
+        E::Timeout(_) => "timeout",
+        E::Io(_) => "io",
+        E::ConnectionRefused(_) => "connection_refused",
+        E::NotConnAck(_) => "not_connack",
+        E::RequestsDone => "requests_done",
+        _ => "other",
     }
 }
 

@@ -18,16 +18,12 @@ use tokio::sync::oneshot;
 
 use crate::runtime::snapshot::{
     ChannelState as SnapshotChannelState, ChannelSummary, WatchState as SnapshotWatchState,
-    WatchSummary,
+    WatchSummary, HOST_SOURCE,
 };
 use crate::transport::crypto::SecureChannel;
 
 /// A channel that has carried no request for this long is disconnected.
 pub(crate) const CHANNEL_IDLE_TTL_MS: i64 = 30 * 60_000;
-
-/// A channel is owned by the Host transport rather than one agent product, so
-/// snapshot summaries use this stable source label.
-const SNAPSHOT_SOURCE: &str = "host";
 
 /// Whether a channel currently owns any live watch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -317,7 +313,7 @@ impl ChannelRegistry {
             .iter()
             .map(|(id, channel)| ChannelSummary {
                 id: id.clone(),
-                source: SNAPSHOT_SOURCE.to_string(),
+                source: HOST_SOURCE.to_string(),
                 state: SnapshotChannelState::Open,
                 watches: per_channel.get(id.as_str()).copied().unwrap_or(0),
                 opened_unix_ms: channel.opened_at_unix_ms,
@@ -330,7 +326,7 @@ impl ChannelRegistry {
             .map(|(id, watch)| WatchSummary {
                 id: id.clone(),
                 channel: watch.channel_id.clone(),
-                source: SNAPSHOT_SOURCE.to_string(),
+                source: HOST_SOURCE.to_string(),
                 state: SnapshotWatchState::Active,
                 replacements: watch.replacements,
                 started_unix_ms: watch.started_unix_ms,

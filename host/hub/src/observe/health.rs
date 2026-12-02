@@ -38,8 +38,8 @@ pub trait HealthProbe: Send + Sync {
 ///
 /// Sources are not consulted. A Hub with no source attached is still ready to
 /// accept work.
-pub fn is_ready(probe: &dyn HealthProbe) -> bool {
-    probe.store_writable() && (probe.cloud_ready() || probe.standalone_ready())
+pub fn is_ready(store_writable: bool, cloud_ready: bool, standalone_ready: bool) -> bool {
+    store_writable && (cloud_ready || standalone_ready)
 }
 
 /// A running loopback health server.
@@ -172,10 +172,13 @@ fn route(method: &str, path: &str, probe: &dyn HealthProbe, metrics: &HubMetrics
     match path {
         "/healthz" => HttpResponse::new(200, "application/json", r#"{"status":"ok"}"#.to_string()),
         "/readyz" => {
+            // Sample each probe exactly once. The status, checks and HTTP code
+            // must all describe the same instant; a second probe pass could
+            // report a contradicting body.
             let store_writable = probe.store_writable();
             let cloud_ready = probe.cloud_ready();
             let standalone_ready = probe.standalone_ready();
-            let ready = is_ready(probe);
+            let ready = is_ready(store_writable, cloud_ready, standalone_ready);
             let body = serde_json::json!({
                 "status": if ready { "ready" } else { "not_ready" },
                 "checks": {
@@ -187,11 +190,17 @@ fn route(method: &str, path: &str, probe: &dyn HealthProbe, metrics: &HubMetrics
             .to_string();
             HttpResponse::new(if ready { 200 } else { 503 }, "application/json", body)
         }
-        "/metrics" => HttpResponse::new(
-            200,
-            "text/plain; version=0.0.4; charset=utf-8",
-            metrics.render_prometheus(),
-        ),
+        "/metrics" => {
+            // Gauge freshness does not depend on `/debug/state` having been
+            // scraped first: sample the canonical snapshot here and update the
+            // gauges from it. The debug route remains a pure read.
+            metrics.observe_snapshot(&probe.snapshot());
+            HttpResponse::new(
+                200,
+                "text/plain; version=0.0.4; charset=utf-8",
+                metrics.render_prometheus(),
+            )
+        }
         "/debug/state" => match probe.snapshot().to_json_pretty() {
             Ok(body) => HttpResponse::new(200, "application/json", body),
             Err(_) => HttpResponse::new(
@@ -270,7 +279,9 @@ mod tests {
     use super::*;
     use crate::runtime::{
         ChannelState, ChannelSummary, CloudStatus, RuntimeSnapshot, SourceState, SourceStatus,
+        WatchState, WatchSummary,
     };
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct FakeProbe {
         store_writable: bool,
@@ -350,7 +361,113 @@ mod tests {
         let mut unwritable = FakeProbe::ready(true, true);
         unwritable.store_writable = false;
         assert_eq!(route("GET", "/readyz", &unwritable, &metrics).status, 503);
-        assert!(!is_ready(&unwritable));
+        assert!(!is_ready(
+            unwritable.store_writable,
+            unwritable.cloud_ready,
+            unwritable.standalone_ready
+        ));
+    }
+
+    struct CountingProbe {
+        inner: FakeProbe,
+        store_calls: AtomicUsize,
+        cloud_calls: AtomicUsize,
+        standalone_calls: AtomicUsize,
+    }
+
+    impl HealthProbe for CountingProbe {
+        fn store_writable(&self) -> bool {
+            self.store_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.store_writable()
+        }
+
+        fn cloud_ready(&self) -> bool {
+            self.cloud_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.cloud_ready()
+        }
+
+        fn standalone_ready(&self) -> bool {
+            self.standalone_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.standalone_ready()
+        }
+
+        fn snapshot(&self) -> RuntimeSnapshot {
+            self.inner.snapshot()
+        }
+    }
+
+    #[test]
+    fn readyz_samples_each_probe_once() {
+        let probe = CountingProbe {
+            inner: FakeProbe::ready(false, true),
+            store_calls: AtomicUsize::new(0),
+            cloud_calls: AtomicUsize::new(0),
+            standalone_calls: AtomicUsize::new(0),
+        };
+
+        let response = route("GET", "/readyz", &probe, &HubMetrics::new());
+
+        assert_eq!(response.status, 200);
+        assert_eq!(probe.store_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.cloud_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.standalone_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn metrics_scrape_refreshes_gauges_without_debug_state() {
+        let probe = FakeProbe {
+            store_writable: true,
+            cloud_ready: true,
+            standalone_ready: false,
+            snapshot: RuntimeSnapshot::at(
+                1_700_000_000_000,
+                Default::default(),
+                CloudStatus::default(),
+                vec![SourceStatus {
+                    product: "codex".to_string(),
+                    label: "Work".to_string(),
+                    state: SourceState::Attached,
+                    channels: 1,
+                    watches: 1,
+                    last_attached_unix_ms: None,
+                    last_error: None,
+                }],
+                vec![ChannelSummary {
+                    id: "channel-1".to_string(),
+                    source: "host".to_string(),
+                    state: ChannelState::Open,
+                    watches: 1,
+                    opened_unix_ms: 1_699_999_000_000,
+                    last_activity_unix_ms: None,
+                }],
+                vec![WatchSummary {
+                    id: "watch-1".to_string(),
+                    channel: "channel-1".to_string(),
+                    source: "host".to_string(),
+                    state: WatchState::Active,
+                    replacements: 0,
+                    started_unix_ms: 1_699_999_500_000,
+                }],
+                Vec::new(),
+            ),
+        };
+        let metrics = HubMetrics::new();
+
+        // A debug read alone must not mutate the gauges.
+        assert_eq!(route("GET", "/debug/state", &probe, &metrics).status, 200);
+        assert!(!metrics
+            .render_prometheus()
+            .contains("whalerein_hub_channels 1"));
+
+        let response = route("GET", "/metrics", &probe, &metrics);
+        assert_eq!(response.status, 200);
+        let text = response.body;
+        assert!(text.contains("whalerein_hub_channels 1"), "{text}");
+        assert!(text.contains("whalerein_hub_watches 1"), "{text}");
+        assert!(
+            text.contains("whalerein_hub_sources_state{state=\"attached\"} 1"),
+            "{text}"
+        );
     }
 
     #[test]

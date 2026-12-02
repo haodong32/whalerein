@@ -45,6 +45,10 @@ impl Diagnostics {
         if error.trace_id.trim().is_empty() {
             error.trace_id = new_trace_id();
         }
+        // One diagnostic is one structured log record. Logging lives here so
+        // every surface that records a diagnostic also reaches the subscriber
+        // without a second, competing emit at each call site.
+        logging::error_info(&error);
         let mut errors = self.errors();
         errors.push_back(error.clone());
         while errors.len() > DIAGNOSTIC_CAPACITY {

@@ -6264,6 +6264,7 @@ dependencies = [
 name = "whalerein-hub-app"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "hex",
  "rand 0.9.5",
  "rustls",
@@ -6271,6 +6272,7 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+ "tempfile",
  "tokio",
  "whalerein-hub",
  "whalerein-hub-codex",

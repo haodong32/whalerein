@@ -224,6 +224,13 @@ pub fn source_state(connected: bool, availability: Availability) -> SourceState 
     }
 }
 
+/// Source label for channels and watches owned by the Host transport itself.
+///
+/// A device channel belongs to the broker connection, not to one agent
+/// product, so it is attributed to this explicit pseudo-source instead of
+/// being looked up under a product key that can never match.
+pub const HOST_SOURCE: &str = "host";
+
 /// Count channels per source label.
 pub fn channel_counts_by_source(channels: &[ChannelSummary]) -> HashMap<String, usize> {
     counts_by_source(channels.iter().map(|channel| channel.source.as_str()))
@@ -232,6 +239,38 @@ pub fn channel_counts_by_source(channels: &[ChannelSummary]) -> HashMap<String, 
 /// Count watches per source label.
 pub fn watch_counts_by_source(watches: &[WatchSummary]) -> HashMap<String, usize> {
     counts_by_source(watches.iter().map(|watch| watch.source.as_str()))
+}
+
+/// Project the Host-owned channels and watches as one explicit pseudo-source.
+///
+/// Every summary carries exactly one source label, so the returned row counts
+/// only summaries labelled [`HOST_SOURCE`]. Product rows count their own
+/// labels; adding both projections therefore never double counts. The row is
+/// absent when the Host owns no live channel or watch.
+pub fn host_source_status(
+    channels: &[ChannelSummary],
+    watches: &[WatchSummary],
+) -> Option<SourceStatus> {
+    let channel_count = channels
+        .iter()
+        .filter(|channel| channel.source == HOST_SOURCE && channel.state == ChannelState::Open)
+        .count();
+    let watch_count = watches
+        .iter()
+        .filter(|watch| watch.source == HOST_SOURCE && watch.state == WatchState::Active)
+        .count();
+    if channel_count == 0 && watch_count == 0 {
+        return None;
+    }
+    Some(SourceStatus {
+        product: HOST_SOURCE.to_string(),
+        label: "Host".to_string(),
+        state: SourceState::Attached,
+        channels: channel_count,
+        watches: watch_count,
+        last_attached_unix_ms: None,
+        last_error: None,
+    })
 }
 
 fn counts_by_source<'a>(labels: impl Iterator<Item = &'a str>) -> HashMap<String, usize> {

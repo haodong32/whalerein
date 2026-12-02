@@ -10,6 +10,10 @@ publish = false
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[dev-dependencies]
+async-trait = "0.1"
+tempfile = { workspace = true }
+
 [dependencies]
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 whalerein-hub = { path = "../../host/hub" }

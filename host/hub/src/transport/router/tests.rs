@@ -44,6 +44,8 @@ struct Device {
     keys: Option<ChannelKeys>,
     send: u64,
     ready: Option<whalerein_proto::ChannelReady>,
+    /// Grant generation Access stamps on requests for this device.
+    grant_generation: u64,
 }
 
 impl Device {
@@ -61,6 +63,7 @@ impl Device {
             keys: None,
             send: 0,
             ready: None,
+            grant_generation: 0,
         }
     }
 
@@ -169,7 +172,7 @@ fn request(id: &str, kind: RequestKind, device: &Device, body: Vec<u8>) -> HostR
         relay_version: RELAY_VERSION,
         body_reference: None,
         connection_ref: String::new(),
-        grant_generation: 0,
+        grant_generation: device.grant_generation,
         enrollment_generation: 0,
         device_session_id: String::new(),
         proof_expected: false,
@@ -519,6 +522,164 @@ async fn replay_final_revocation(router: &HostRouter, device: &Device) {
     );
 }
 
+/// Drive one Standalone pairing claim through HELLO, FINISH, AUTHORIZE and
+/// COMMIT, returning the Host-assigned grant id.
+async fn pair_standalone(
+    router: &HostRouter,
+    device: &mut Device,
+    claim_id: &str,
+    generation: u64,
+) -> String {
+    use sha2::{Digest, Sha256};
+    use whalerein_proto::{
+        PairingClaim, PairingClaimResult, PairingFinish, PairingHello, PairingHelloReply,
+        PairingPhase,
+    };
+
+    let token_hash = "abcd";
+    let prologue = crate::transport::crypto::pairing_prologue("host-1", token_hash, claim_id);
+    device.handshake = Device::state(&device.private, &prologue);
+    let hello = PairingHello {
+        device_id: device.id.clone(),
+        host_id: "host-1".into(),
+        protocol_version: APPLICATION_PROTOCOL,
+        capabilities: None,
+        device_nonce: "n".into(),
+        display_name: "Phone".into(),
+        os: "ios".into(),
+    };
+    let mut message = vec![0u8; 4096];
+    let len = device
+        .handshake
+        .write_message(&hello.encode_to_vec(), &mut message)
+        .unwrap();
+    let mut claim = PairingClaim {
+        claim_id: claim_id.into(),
+        token_hash: token_hash.into(),
+        phase: PairingPhase::Hello as i32,
+        noise_message: message[..len].to_vec(),
+        device_id: device.id.clone(),
+        device_public_key: device.public.to_vec(),
+        expires_at_unix_ms: crate::util::now_unix_ms() + 30_000,
+        grant_generation: 0,
+        device_auth_hash: Vec::new(),
+    };
+    let result = router
+        .handle(request(
+            &format!("{claim_id}-hello"),
+            RequestKind::PairingClaim,
+            device,
+            claim.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{result:?}"
+    );
+    let reply = PairingClaimResult::decode(result.result_body.as_slice()).unwrap();
+    let mut payload = vec![0u8; 4096];
+    let len = device
+        .handshake
+        .read_message(&reply.noise_message, &mut payload)
+        .unwrap();
+    let ready = PairingHelloReply::decode(&payload[..len]).unwrap();
+    assert_eq!(ready.host_id, "host-1");
+
+    let auth_hash = vec![1u8; 32];
+    let finish = PairingFinish {
+        device_id: device.id.clone(),
+        host_id: "host-1".into(),
+        host_fingerprint: hex::encode(Sha256::digest(&reply.host_public_key)),
+        device_auth_hash: auth_hash.clone(),
+    };
+    let len = device
+        .handshake
+        .write_message(&finish.encode_to_vec(), &mut message)
+        .unwrap();
+    claim.phase = PairingPhase::Finish as i32;
+    claim.noise_message = message[..len].to_vec();
+    claim.device_auth_hash = auth_hash.clone();
+    let result = router
+        .handle(request(
+            &format!("{claim_id}-finish"),
+            RequestKind::PairingClaim,
+            device,
+            claim.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{result:?}"
+    );
+
+    let authorize = PairingClaim {
+        claim_id: claim_id.into(),
+        token_hash: token_hash.into(),
+        phase: PairingPhase::Authorize as i32,
+        noise_message: Vec::new(),
+        device_id: device.id.clone(),
+        device_public_key: device.public.to_vec(),
+        expires_at_unix_ms: crate::util::now_unix_ms() + 30_000,
+        grant_generation: 0,
+        device_auth_hash: auth_hash,
+    };
+    let result = router
+        .handle(request(
+            &format!("{claim_id}-authorize"),
+            RequestKind::PairingAuthorize,
+            device,
+            authorize.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{result:?}"
+    );
+    let reply = PairingClaimResult::decode(result.result_body.as_slice()).unwrap();
+    assert!(reply.authorized, "{reply:?}");
+
+    let commit = PairingClaim {
+        phase: PairingPhase::Commit as i32,
+        token_hash: String::new(),
+        grant_generation: generation,
+        ..authorize
+    };
+    let result = router
+        .handle(request(
+            &format!("{claim_id}-commit"),
+            RequestKind::PairingAuthorize,
+            device,
+            commit.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{result:?}"
+    );
+    let reply = PairingClaimResult::decode(result.result_body.as_slice()).unwrap();
+    assert!(reply.authorized, "{reply:?}");
+    assert!(!reply.grant_id.is_empty());
+    reply.grant_id
+}
+
+/// Try the first handshake step and return its result.
+async fn try_handshake(router: &HostRouter, device: &mut Device, request_id: &str) -> HostResult {
+    device.begin(router.host_id());
+    let hello = device.hello(router.host_id(), ROUTING_VERSION);
+    router
+        .handle(request(request_id, RequestKind::Handshake, device, hello))
+        .await
+        .unwrap()
+}
+
 /// A reconnect uses a fresh channel id, as Core does on every reconnect.
 async fn reconnect(router: &HostRouter, device: &mut Device, channel_id: &str) {
     device.channel_id = channel_id.to_string();
@@ -853,6 +1014,125 @@ async fn a_revoked_device_cannot_rehandshake_or_rewatch() {
     );
     assert_eq!(
         result.error_code,
+        whalerein_proto::ErrorCode::Forbidden as i32
+    );
+}
+
+#[tokio::test]
+async fn a_revoked_standalone_device_can_pair_again_with_a_fresh_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(HubConfig::new(dir.path().join("hub"))).unwrap();
+    hub.set_authority(
+        AuthorityId::parse("standalone:local").unwrap(),
+        ServiceMode::Standalone,
+    )
+    .unwrap();
+    let router = HostRouter::new(hub.clone(), "host-1", HostIdentity::generate());
+    let (outbox, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    router.set_outbox(outbox);
+    let mut device = Device::new();
+    attach_shared(&hub, "reg-a").await;
+
+    // First Standalone pairing: Access commits generation one.
+    let first = pair_standalone(&router, &mut device, "claim-1", 1).await;
+    device.grant_generation = 1;
+    device.keys = None;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let first_watch = open_watch(&router, &mut device, "q-watch-1", &session).await;
+    assert!(!first_watch.is_empty());
+
+    // Revoking that generation drops its channel and watch.
+    let revoked = apply_revocation(
+        &router,
+        &device,
+        "revoke-gen-1",
+        &[PHONE],
+        true,
+        &[(PHONE, 1)],
+    )
+    .await;
+    assert_eq!(
+        revoked.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{revoked:?}"
+    );
+    assert!(router.active_watch_ids().is_empty());
+    assert!(hub
+        .transport_peer(&DeviceId::parse(PHONE).unwrap())
+        .unwrap()
+        .is_none());
+
+    // The revoked generation stays fenced.
+    let denied = try_handshake(&router, &mut device, "h-revoked-gen-1").await;
+    assert_eq!(
+        denied.status,
+        whalerein_proto::OnlineStatus::Rejected as i32
+    );
+    assert_eq!(
+        denied.error_code,
+        whalerein_proto::ErrorCode::Forbidden as i32
+    );
+
+    // Re-pairing commits a newer generation, which supersedes the old fence.
+    let second = pair_standalone(&router, &mut device, "claim-2", 2).await;
+    assert_ne!(first, second);
+    device.grant_generation = 2;
+    device.keys = None;
+    establish(&router, &mut device).await;
+    assert!(hub
+        .transport_peer(&DeviceId::parse(PHONE).unwrap())
+        .unwrap()
+        .is_some());
+    let session = only_session(&router, &mut device).await;
+    let second_watch = open_watch(&router, &mut device, "q-watch-2", &session).await;
+    assert!(!second_watch.is_empty());
+
+    // Revoking the new generation fences it again.
+    let revoked = apply_revocation(
+        &router,
+        &device,
+        "revoke-gen-2",
+        &[PHONE],
+        true,
+        &[(PHONE, 2)],
+    )
+    .await;
+    assert_eq!(
+        revoked.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{revoked:?}"
+    );
+    assert!(router.active_watch_ids().is_empty());
+    let denied = try_handshake(&router, &mut device, "h-revoked-gen-2").await;
+    assert_eq!(
+        denied.status,
+        whalerein_proto::OnlineStatus::Rejected as i32
+    );
+    assert_eq!(
+        denied.error_code,
+        whalerein_proto::ErrorCode::Forbidden as i32
+    );
+    let watch = query_host(
+        &router,
+        &mut device,
+        "q-revoked-watch-gen-2",
+        RequestPayload {
+            payload: Some(request_payload::Payload::WatchSession(
+                whalerein_proto::WatchSession {
+                    session_id: session,
+                    interests: Some(whalerein_proto::ObservationInterests {
+                        conversation: true,
+                        questions: false,
+                    }),
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(watch.status, whalerein_proto::OnlineStatus::Rejected as i32);
+    assert_eq!(
+        watch.error_code,
         whalerein_proto::ErrorCode::Forbidden as i32
     );
 }
@@ -8247,6 +8527,14 @@ async fn runtime_snapshot_reads_installed_diagnostics_metrics_and_channels() {
         incarnation: "inc-1".into(),
         generation: 3,
     });
+    assert_eq!(
+        metrics.cloud_last_ready_unix_ms(),
+        None,
+        "installing a route is not a broker connection"
+    );
+    assert_eq!(metrics.cloud_state(), CloudState::Connecting);
+    // The MQTT transport calls this only after a CONNACK.
+    router.note_cloud_ready();
     assert!(metrics.cloud_last_ready_unix_ms().is_some());
     assert_eq!(metrics.cloud_state(), CloudState::Ready);
     metrics.mark_cloud_ready(1_700_000_000_000);
@@ -8286,12 +8574,20 @@ async fn runtime_snapshot_reads_installed_diagnostics_metrics_and_channels() {
     assert_eq!(snapshot.open_channels(), 1);
     assert_eq!(snapshot.watches.len(), 1);
     assert_eq!(snapshot.active_watches(), 1);
-    assert_eq!(snapshot.sources.len(), 1);
-    assert_eq!(snapshot.sources[0].product, "synthetic");
-    assert_eq!(
-        snapshot.sources[0].state,
-        crate::runtime::SourceState::Attached
-    );
+    assert_eq!(snapshot.sources.len(), 2);
+    let product = snapshot
+        .sources
+        .iter()
+        .find(|source| source.product == "synthetic")
+        .expect("the product source is projected");
+    assert_eq!(product.state, crate::runtime::SourceState::Attached);
+    let host = snapshot
+        .sources
+        .iter()
+        .find(|source| source.product == crate::runtime::HOST_SOURCE)
+        .expect("Host-owned channels are projected as the Host pseudo-source");
+    assert_eq!(host.channels, snapshot.channels.len());
+    assert_eq!(host.watches, snapshot.watches.len());
     assert_eq!(
         snapshot.started_at_unix_ms,
         crate::runtime::process_started_at_unix_ms()
@@ -8314,13 +8610,132 @@ async fn runtime_snapshot_without_observability_does_not_invent_readiness() {
     let snapshot = router
         .runtime_snapshot(&DeviceId::parse(PHONE).unwrap())
         .expect("the granted device reads its snapshot");
-    assert_eq!(snapshot.cloud.state, CloudState::Ready);
+    assert_eq!(
+        snapshot.cloud.state,
+        CloudState::Connecting,
+        "a route without a CONNACK is not ready"
+    );
     assert_eq!(snapshot.cloud.reconnects, 0);
     assert_eq!(
         snapshot.cloud.last_ready_unix_ms, None,
-        "no metrics handle must not fabricate a ready timestamp"
+        "no CONNACK must not fabricate a ready timestamp"
     );
     assert!(snapshot.recent_errors.is_empty());
     assert!(snapshot.channels.is_empty());
     assert!(snapshot.watches.is_empty());
+}
+
+#[tokio::test]
+async fn operations_metric_counts_confirmed_and_denied_once() {
+    use crate::observe::metrics::HubMetrics;
+
+    let (hub, router, mut device) = fixture().await;
+    let metrics = Arc::new(HubMetrics::new());
+    router.set_hub_metrics(Arc::clone(&metrics));
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+
+    let send = || RequestPayload {
+        payload: Some(request_payload::Payload::SendMessage(
+            whalerein_proto::SendMessage {
+                session_id: session.clone(),
+                text: "hello".into(),
+                delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
+                images: Vec::new(),
+            },
+        )),
+    };
+    let confirmed = query_host(&router, &mut device, "q-metric-confirmed", send()).await;
+    assert_eq!(confirmed.error_code, 0, "{confirmed:?}");
+    assert!(
+        metrics
+            .render_prometheus()
+            .contains("whalerein_hub_operations_total{kind=\"send\",outcome=\"confirmed\"} 1"),
+        "{}",
+        metrics.render_prometheus()
+    );
+
+    // Remove the command right after the channel was established. The next
+    // admission is denied before dispatch but must still be counted.
+    let authority = hub
+        .authority()
+        .expect("authority")
+        .authority
+        .as_str()
+        .to_string();
+    let grant = hub
+        .store()
+        .active_grant_for_device(&authority, PHONE)
+        .expect("grant lookup")
+        .expect("active grant");
+    hub.store()
+        .update_grant_rights(
+            &authority,
+            &grant.grant_id,
+            Rights {
+                read: true,
+                watch: true,
+                command: false,
+                approve: true,
+                attach: true,
+            },
+        )
+        .expect("rights update");
+
+    let denied = query_host(&router, &mut device, "q-metric-denied", send()).await;
+    assert_eq!(
+        denied.error_code,
+        whalerein_proto::ErrorCode::Forbidden as i32,
+        "{denied:?}"
+    );
+
+    let text = metrics.render_prometheus();
+    assert!(
+        text.contains("whalerein_hub_operations_total{kind=\"send\",outcome=\"confirmed\"} 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("whalerein_hub_operations_total{kind=\"send\",outcome=\"denied\"} 1"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn host_pseudo_source_counts_live_channels_and_watches_once() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let _watch = open_watch(&router, &mut device, "q-host-source-watch", &session).await;
+
+    let snapshot = router
+        .runtime_snapshot(&DeviceId::parse(PHONE).unwrap())
+        .expect("the granted device reads its snapshot");
+
+    let host = snapshot
+        .sources
+        .iter()
+        .find(|source| source.product == crate::runtime::HOST_SOURCE)
+        .expect("the Host pseudo-source is present while it owns live channels");
+    assert_eq!(host.channels, 1);
+    assert_eq!(host.watches, 1);
+
+    // Product rows must not re-count Host-owned summaries.
+    let product_channels: usize = snapshot
+        .sources
+        .iter()
+        .filter(|source| source.product != crate::runtime::HOST_SOURCE)
+        .map(|source| source.channels)
+        .sum();
+    let product_watches: usize = snapshot
+        .sources
+        .iter()
+        .filter(|source| source.product != crate::runtime::HOST_SOURCE)
+        .map(|source| source.watches)
+        .sum();
+    assert_eq!(product_channels, 0);
+    assert_eq!(product_watches, 0);
+    assert_eq!(host.channels + product_channels, snapshot.channels.len());
+    assert_eq!(host.watches + product_watches, snapshot.watches.len());
 }
