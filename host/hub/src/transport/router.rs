@@ -1805,7 +1805,7 @@ impl HostRouter {
                 ..Default::default()
             }),
             request_payload::Payload::ListSources(_) => self.list_sources(device),
-            request_payload::Payload::ListSessions(list) => self.list_sessions(device, list),
+            request_payload::Payload::ListSessions(list) => self.list_sessions(device, list).await,
             request_payload::Payload::WatchSession(watch) => {
                 self.watch_session(request, device, watch).await
             }
@@ -2551,7 +2551,7 @@ impl HostRouter {
         })
     }
 
-    fn list_sessions(
+    async fn list_sessions(
         &self,
         device: &DeviceId,
         request: ListSessions,
@@ -2577,14 +2577,17 @@ impl HostRouter {
                 }
             },
         };
-        let list = self
-            .hub
-            .sessions(device, &instance.public_id)
-            .map_err(hub_error)?;
+        let public_id = instance.public_id.clone();
+        let capabilities = instance.capabilities.clone();
+        // A remote query must not return a stale, never-populated inventory.
+        // Refresh the checked instance before reading the cached projection;
+        // a transient refresh failure still serves the last known page.
+        let _ = self.hub.refresh_inventory(&public_id).await;
+        let list = self.hub.sessions(device, &public_id).map_err(hub_error)?;
         let sessions = list
             .sessions
             .into_iter()
-            .map(|session| proto_session(&instance.public_id, &instance.capabilities, session))
+            .map(|session| proto_session(&public_id, &capabilities, session))
             .collect();
         Ok(ResponsePayload {
             payload: Some(response_payload::Payload::SessionList(SessionList {
