@@ -9,6 +9,7 @@
 mod commands;
 mod service;
 mod state;
+mod supervisor;
 mod tray;
 mod windows;
 

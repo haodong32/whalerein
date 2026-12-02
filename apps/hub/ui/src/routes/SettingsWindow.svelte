@@ -80,6 +80,7 @@
   let enrollmentPolling = false;
   let enrollmentTimer: ReturnType<typeof setTimeout> | null = null;
   let enrollmentAttempt = 0;
+  let sourcePoll: ReturnType<typeof setInterval> | null = null;
 
   const mode = $derived(settings?.mode ?? status?.mode ?? null);
   const configuredMode = $derived.by((): ServiceMode | null => {
@@ -556,9 +557,23 @@
   onMount(() => {
     void tick().then(() => document.getElementById('window-title')?.focus());
     void load(false, true);
+    sourcePoll = setInterval(() => {
+      if (pendingSourceId || phase !== 'ready') return;
+      void bridge
+        .listSources()
+        .then((next) => {
+          sources = next;
+        })
+        .catch(() => {
+          // The supervisor will recover on the next poll; keep the last view.
+        });
+    }, 3000);
   });
 
-  onDestroy(stopEnrollmentPolling);
+  onDestroy(() => {
+    stopEnrollmentPolling();
+    if (sourcePoll !== null) clearInterval(sourcePoll);
+  });
 </script>
 
 <svelte:window onkeydown={onKeydown} />

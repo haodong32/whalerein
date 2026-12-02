@@ -3,6 +3,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use tokio::sync::watch;
+
 use whalerein_hub::transport::crypto::HostIdentity;
 use whalerein_hub::transport::mqtt::{self, MqttConfig};
 use whalerein_hub::transport::router::HostRouter;
@@ -35,6 +37,8 @@ pub struct AppState {
     enrollment: Mutex<EnrollmentState>,
     enrollment_generation: AtomicU64,
     dsh: Mutex<Option<Arc<whalerein_hub_dsh::DshAdapter>>>,
+    supervisor_stop: Mutex<Option<watch::Sender<bool>>>,
+    supervisor_wake: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl AppState {
@@ -50,6 +54,8 @@ impl AppState {
             enrollment: Mutex::new(EnrollmentState::default()),
             enrollment_generation: AtomicU64::new(0),
             dsh: Mutex::new(None),
+            supervisor_stop: Mutex::new(None),
+            supervisor_wake: Mutex::new(None),
         }
     }
 
@@ -72,6 +78,28 @@ impl AppState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    pub fn set_supervisor(&self, stop: watch::Sender<bool>, wake: Arc<tokio::sync::Notify>) {
+        *self
+            .supervisor_stop
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(stop);
+        *self
+            .supervisor_wake
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(wake);
+    }
+
+    pub fn wake_supervisor(&self) {
+        if let Some(wake) = self
+            .supervisor_wake
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+        {
+            wake.notify_one();
+        }
     }
 
     pub fn set_dsh(&self, dsh: Option<Arc<whalerein_hub_dsh::DshAdapter>>) {
@@ -276,6 +304,14 @@ impl AppState {
         {
             let _ = sender.send(true);
         }
+        if let Some(stop) = self
+            .supervisor_stop
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = stop.send(true);
+        }
         if let Some(hub) = self
             .hub
             .lock()
@@ -438,7 +474,9 @@ pub fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Erro
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&identity));
     state.set_dsh(register_builtin_adapters(&hub, app));
     start_transport(&hub, &state, identity, cloud, &installation);
+    let supervisor_hub = Arc::clone(&hub);
     state.set_hub(hub);
+    crate::supervisor::start(supervisor_hub, &state);
     if std::env::var_os("WHALEREIN_HUB_OPEN_SETTINGS").is_some() {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
