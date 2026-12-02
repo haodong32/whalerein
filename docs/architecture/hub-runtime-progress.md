@@ -117,3 +117,25 @@ Focus: concurrency/stress, observability E2E, CLI doctor live, DSH adapter.
 ## Bug hunt wave 4 (started 01:38)
 
 Focus: security/authorization, attachments, protocol/CLI host state, app/UI live races.
+
+## Bug hunt wave 4 findings
+
+| ID | Severity | Area | Status |
+|---|---|---|---|
+| SEC-1 | High | OpenAttachment bypasses Attach right | fixing |
+| SEC-2 | High | retired approvals/questions readable | fixing |
+| SEC-3 | High | expired HostRequest dispatched | fixing |
+| SEC-4 | High | proof/authority binding not enforced | fixing |
+| SEC-5 | High | authority switch leaves old watches live | fixing |
+| SEC-6 | High | handshake Rejected drops wire error code | fixing |
+| SEC-7 | High | YAML block scalar header comment leaks | fixing |
+| SEC-8 | Med | session list pagination skips on reorder | fixing |
+| SEC-9 | Med | catalog generation only first instance | fixing |
+| SEC-10 | Med | host YAML indentation indicators leak | fixing |
+| UI4-1 | Med-High | stale cloud error notice after recovery | fixing |
+| UI4-2 | Med | overlapping poll overwrite | fixing |
+| UI4-3 | Med | refresh reverts toggle | fixing |
+| UI4-4 | Med | focus lost on id migration | fixing |
+| UI4-5 | Med | theme accessible name mismatch | fixing |
+| ATT-1 | Med-High | relay/E2E metrics endpoint gone | pending |
+| ATT-2 | Low | Attach right (duplicate SEC-1) | fixing |
