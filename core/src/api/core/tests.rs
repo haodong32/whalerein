@@ -1306,3 +1306,31 @@ async fn epoch5_query_lane_uses_the_shared_mqtt_connection() {
         "the query ran on the shared Host connection"
     );
 }
+
+#[tokio::test]
+async fn an_unpaired_host_observation_has_no_snapshot_and_keeps_the_probe_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    let (snapshot, code) = core.observe_host_connection("host-1").await;
+    assert!(
+        snapshot.is_none(),
+        "a failed probe must not fabricate a connection state"
+    );
+    assert_eq!(code, Some("not_paired"));
+}
+
+#[tokio::test]
+async fn a_paired_host_observation_returns_the_live_snapshot_without_a_probe_error() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    let (snapshot, code) = core.observe_host_connection("host-1").await;
+    assert_eq!(code, None);
+    assert_eq!(
+        snapshot.map(|snapshot| snapshot.state),
+        Some(crate::runtime::ConnectionState::Connected)
+    );
+}

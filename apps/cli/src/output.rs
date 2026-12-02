@@ -2,9 +2,9 @@
 
 use serde_json::{json, Value};
 use whalerein_core::api::{
-    CommandHandle, DiagnosticsSnapshot, DownloadOutcome, DownloadProgress, ExportManifest,
-    HostInfo, ModelCatalog, PairingHistoryRecord, PendingQueue, QuestionPageInfo, SessionKey,
-    SessionList, SessionModel,
+    AccountHost, CommandHandle, ConnectionSnapshot, DiagnosticsSnapshot, DownloadOutcome,
+    DownloadProgress, ExportManifest, HostInfo, ModelCatalog, PairingHistoryRecord, PendingQueue,
+    QuestionPageInfo, RouteStatus, SessionKey, SessionList, SessionModel,
 };
 
 use std::cell::Cell;
@@ -1219,18 +1219,77 @@ pub fn pad_cell(value: &str, width: usize) -> String {
     text
 }
 
-/// One Host's authoritative device connection, from a fresh probe.
-pub fn render_host_status(snapshot: &whalerein_core::api::ConnectionSnapshot) -> String {
-    let mut line = format!(
-        "{}  {}",
-        sanitize_field(&snapshot.host_id),
-        snapshot.state.as_str()
-    );
-    if let Some(code) = &snapshot.code {
-        line.push_str(&format!(" ({})", sanitize_field(code)));
+/// The outcome of refreshing one Host connection: the snapshot Core holds
+/// (live when the probe succeeded, last-known when it did not) plus the probe
+/// failure code. `(None, None)` means the Host was neither probed nor ever
+/// connected.
+pub type HostConnectionObservation = (Option<ConnectionSnapshot>, Option<&'static str>);
+
+/// One Cloud Host directory row paired with its observed connection. This is a
+/// tuple, not a second Host model: the directory facts stay in `AccountHost`
+/// and the connection facts stay in `ConnectionSnapshot`.
+pub type AccountHostRow = (AccountHost, HostConnectionObservation);
+
+/// The connection object shared by `host list` and `host status` JSON. The
+/// state and code are the probe/snapshot facts; the directory's presence is
+/// never substituted when the probe fails.
+pub fn host_connection_data(observation: &HostConnectionObservation) -> Value {
+    match observation {
+        (Some(snapshot), None) => json!({
+            "state": snapshot.state.as_str(),
+            "code": snapshot.code.clone(),
+            "since_unix_ms": snapshot.since_unix_ms,
+            "observed": "live",
+        }),
+        (Some(snapshot), Some(probe_code)) => json!({
+            "state": snapshot.state.as_str(),
+            "code": snapshot.code.clone().unwrap_or_else(|| (*probe_code).to_owned()),
+            "since_unix_ms": snapshot.since_unix_ms,
+            "observed": "last_known",
+        }),
+        (None, Some(probe_code)) => json!({
+            "state": "unavailable",
+            "code": probe_code,
+            "since_unix_ms": null,
+            "observed": "unavailable",
+        }),
+        (None, None) => json!({
+            "state": "unknown",
+            "code": null,
+            "since_unix_ms": null,
+            "observed": "unknown",
+        }),
     }
-    line.push('\n');
-    line
+}
+
+/// Human form of [`host_connection_data`]. A snapshot that a failed probe could
+/// not refresh is labelled `last known` so it is never mistaken for live.
+pub fn render_host_connection(observation: &HostConnectionObservation) -> String {
+    match observation {
+        (Some(snapshot), probe_code) => {
+            let mut line = if probe_code.is_some() {
+                format!("last known {}", snapshot.state.as_str())
+            } else {
+                snapshot.state.as_str().to_owned()
+            };
+            if let Some(code) = snapshot.code.as_deref().or(*probe_code) {
+                line.push_str(&format!(" ({})", sanitize_field(code)));
+            }
+            line
+        }
+        (None, Some(probe_code)) => format!("unavailable ({})", sanitize_field(probe_code)),
+        (None, None) => "unknown".into(),
+    }
+}
+
+/// One Host's authoritative connection, refreshed through the same observation
+/// path as `host list`.
+pub fn render_host_status(host_id: &str, observation: &HostConnectionObservation) -> String {
+    format!(
+        "{}  {}\n",
+        sanitize_field(host_id),
+        render_host_connection(observation)
+    )
 }
 
 pub fn render_hosts(hosts: &[HostInfo]) -> String {
@@ -1251,90 +1310,68 @@ pub fn render_hosts(hosts: &[HostInfo]) -> String {
     out
 }
 
-pub fn render_account_hosts(hosts: &[whalerein_core::api::AccountHost]) -> String {
-    if hosts.is_empty() {
+fn directory_status(host: &AccountHost) -> &'static str {
+    match (host.observation.as_str(), host.enrollment_state.as_str()) {
+        ("missing", _) => "not enrolled",
+        ("known", "enrollment_pending") => "enrollment pending",
+        ("known", "enrollment_disabled") => "disabled",
+        ("known", _) if host.presence == "unavailable" => "status unavailable",
+        ("known", _) if host.enrolled && host.online => "online",
+        ("known", _) if host.enrolled => "offline",
+        _ => "status unavailable",
+    }
+}
+
+fn route_status(host: &AccountHost) -> &'static str {
+    match host.route.as_ref().map(|route| route.status()) {
+        Some(RouteStatus::Current) => "current",
+        Some(RouteStatus::Stale) => "stale",
+        Some(RouteStatus::Unavailable) => "unavailable",
+        Some(RouteStatus::Denied) => "denied",
+        Some(RouteStatus::None) | None => "-",
+    }
+}
+
+/// Render the Cloud Host directory together with the connection observation.
+/// The directory column reports directory facts only; the connection column is
+/// the single connectivity answer.
+pub fn render_account_hosts(rows: &[AccountHostRow]) -> String {
+    if rows.is_empty() {
         return "No computers registered to this Cloud workspace.\n".into();
     }
-    let mut out = String::from("HOST ID\tNAME\tHOST STATUS\tROUTE\tDEVICE ACCESS\n");
-    for host in hosts {
-        let status = match (host.observation.as_str(), host.enrollment_state.as_str()) {
-            ("missing", _) => "not enrolled",
-            ("known", "enrollment_pending") => "enrollment pending",
-            ("known", "enrollment_disabled") => "disabled",
-            ("known", _) if host.presence == "unavailable" => "status unavailable",
-            ("known", _) if host.enrolled && host.online => "online",
-            ("known", _) if host.enrolled => "offline",
-            _ => "status unavailable",
-        };
+    let mut out = String::from("HOST ID\tNAME\tDIRECTORY\tROUTE\tDEVICE ACCESS\tCONNECTION\n");
+    for (host, observation) in rows {
         let access = if host.device_access.is_empty() {
             "unavailable"
         } else {
             &host.device_access
         };
-        let route = match host.route.as_ref().map(|route| route.status()) {
-            Some(whalerein_core::api::RouteStatus::Current) => "current",
-            Some(whalerein_core::api::RouteStatus::Stale) => "stale",
-            Some(whalerein_core::api::RouteStatus::Unavailable) => "unavailable",
-            Some(whalerein_core::api::RouteStatus::Denied) => "denied",
-            Some(whalerein_core::api::RouteStatus::None) | None => "-",
-        };
         out.push_str(&format!(
-            "{}\t{}\t{status}\t{route}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\n",
             sanitize_field(&host.host_id),
             sanitize_field(&host.display_name),
+            directory_status(host),
+            route_status(host),
             sanitize_field(access),
+            sanitize_field(&render_host_connection(observation)),
         ));
     }
     out
 }
 
-/// Render the Cloud Host directory together with a fresh live probe. The
-/// directory's `online` flag is presence, not proof that this Device can open
-/// an authenticated Host channel; the probe column is the connectivity answer.
-pub fn render_account_hosts_with_connections(
-    hosts: &[whalerein_core::api::AccountHost],
-    connections: &std::collections::BTreeMap<String, String>,
-) -> String {
-    if hosts.is_empty() {
-        return "No computers registered to this Cloud workspace.\n".into();
-    }
-    let mut out =
-        String::from("HOST ID\tNAME\tDIRECTORY\tROUTE\tDEVICE ACCESS\tCONNECTION (LIVE)\n");
-    for host in hosts {
-        let status = match (host.observation.as_str(), host.enrollment_state.as_str()) {
-            ("missing", _) => "not enrolled",
-            ("known", "enrollment_pending") => "enrollment pending",
-            ("known", "enrollment_disabled") => "disabled",
-            ("known", _) if host.presence == "unavailable" => "status unavailable",
-            ("known", _) if host.enrolled && host.online => "online",
-            ("known", _) if host.enrolled => "offline",
-            _ => "status unavailable",
-        };
-        let access = if host.device_access.is_empty() {
-            "unavailable"
-        } else {
-            &host.device_access
-        };
-        let route = match host.route.as_ref().map(|route| route.status()) {
-            Some(whalerein_core::api::RouteStatus::Current) => "current",
-            Some(whalerein_core::api::RouteStatus::Stale) => "stale",
-            Some(whalerein_core::api::RouteStatus::Unavailable) => "unavailable",
-            Some(whalerein_core::api::RouteStatus::Denied) => "denied",
-            Some(whalerein_core::api::RouteStatus::None) | None => "-",
-        };
-        let connection = connections
-            .get(&host.host_id)
-            .map(String::as_str)
-            .unwrap_or("not probed");
-        out.push_str(&format!(
-            "{}\t{}\t{status}\t{route}\t{}\t{}\n",
-            sanitize_field(&host.host_id),
-            sanitize_field(&host.display_name),
-            sanitize_field(access),
-            sanitize_field(connection),
-        ));
-    }
-    out
+/// JSON counterpart of [`render_account_hosts`]. Each Host row carries the same
+/// connection object `host status` emits, so the directory facts and the one
+/// connection truth cannot drift apart.
+pub fn account_hosts_data(rows: &[AccountHostRow]) -> Value {
+    let hosts: Vec<Value> = rows
+        .iter()
+        .map(|(host, observation)| {
+            let mut value = json!(host);
+            value["connection"] = host_connection_data(observation);
+            value
+        })
+        .collect();
+    json!({ "hosts": hosts })
 }
 
 pub fn hosts_data(hosts: &[HostInfo]) -> Value {
@@ -2359,7 +2396,7 @@ pub fn render_approvals(approvals: &[whalerein_core::api::ApprovalInfo]) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use whalerein_core::api::{LifecycleReceipt, OnlineStatus};
+    use whalerein_core::api::{ConnectionState, LifecycleReceipt, OnlineStatus};
 
     fn command() -> Command {
         Command::Hosts
@@ -2494,6 +2531,23 @@ mod tests {
         assert!(!error.message.contains("synthetic"));
     }
 
+    fn account_host(value: serde_json::Value) -> whalerein_core::api::AccountHost {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn connection_snapshot(host_id: &str, state: ConnectionState) -> ConnectionSnapshot {
+        ConnectionSnapshot {
+            host_id: host_id.into(),
+            state,
+            code: None,
+            since_unix_ms: 42,
+        }
+    }
+
+    fn unknown_rows(hosts: Vec<whalerein_core::api::AccountHost>) -> Vec<AccountHostRow> {
+        hosts.into_iter().map(|host| (host, (None, None))).collect()
+    }
+
     #[test]
     fn cloud_hosts_show_the_command_id_and_distinguish_unavailable_enrollment() {
         let cloud: Vec<whalerein_core::api::AccountHost> = serde_json::from_value(json!([
@@ -2505,20 +2559,20 @@ mod tests {
             {"hostId":"host-id-6", "displayName":"Other", "online":false, "enrolled":true, "observation":"known", "enrollmentState":"enrollment_ready", "presence":"offline"},
             {"hostId":"host-id-7", "displayName":"Other", "online":false, "enrolled":true, "observation":"known", "enrollmentState":"enrollment_ready", "presence":"unavailable"}
         ])).unwrap();
+        assert_eq!(json!(cloud)[0]["host_id"], "host-id-1");
         assert_eq!(
-            render_account_hosts(&cloud),
+            render_account_hosts(&unknown_rows(cloud)),
             concat!(
-                "HOST ID\tNAME\tHOST STATUS\tROUTE\tDEVICE ACCESS\n",
-                "host-id-1\tComputer\tstatus unavailable\t-\tunavailable\n",
-                "host-id-2\tComputer\tnot enrolled\t-\tunavailable\n",
-                "host-id-3\tOther\tonline\t-\tunavailable\n",
-                "host-id-4\tOther\tenrollment pending\t-\tunavailable\n",
-                "host-id-5\tOther\tdisabled\t-\tunavailable\n",
-                "host-id-6\tOther\toffline\t-\tunavailable\n",
-                "host-id-7\tOther\tstatus unavailable\t-\tunavailable\n",
+                "HOST ID\tNAME\tDIRECTORY\tROUTE\tDEVICE ACCESS\tCONNECTION\n",
+                "host-id-1\tComputer\tstatus unavailable\t-\tunavailable\tunknown\n",
+                "host-id-2\tComputer\tnot enrolled\t-\tunavailable\tunknown\n",
+                "host-id-3\tOther\tonline\t-\tunavailable\tunknown\n",
+                "host-id-4\tOther\tenrollment pending\t-\tunavailable\tunknown\n",
+                "host-id-5\tOther\tdisabled\t-\tunavailable\tunknown\n",
+                "host-id-6\tOther\toffline\t-\tunavailable\tunknown\n",
+                "host-id-7\tOther\tstatus unavailable\t-\tunavailable\tunknown\n",
             )
         );
-        assert_eq!(json!(cloud)[0]["host_id"], "host-id-1");
         assert!(render_account_hosts(&[]).starts_with("No computers"));
     }
 
@@ -2535,7 +2589,7 @@ mod tests {
              "observation":"known", "enrollmentState":"enrollment_ready",
              "route":{"nodeId":"node-a","routeGeneration":2,"state":"open","directory":"fresh","httpsUrl":"https://a","mqttUrl":"mqtts://a","reason":"policy_denied"}}
         ])).unwrap();
-        let rendered = render_account_hosts(&hosts);
+        let rendered = render_account_hosts(&unknown_rows(hosts));
         assert!(
             rendered.contains("host-current\tComputer\tonline\tcurrent"),
             "{rendered}"
@@ -2564,7 +2618,7 @@ mod tests {
         assert_eq!(unavailable["presence"], "unavailable");
         assert_eq!(offline["presence"], "offline");
         assert_ne!(unavailable["presence"], offline["presence"]);
-        let human = render_account_hosts(&explicit);
+        let human = render_account_hosts(&unknown_rows(explicit));
         assert!(
             human.contains("host-unavailable\tComputer\tstatus unavailable"),
             "{human}"
@@ -2585,7 +2639,7 @@ mod tests {
             legacy_value.get("presence").is_none(),
             "an omitted older-Cloud field stays omitted"
         );
-        let legacy_human = render_account_hosts(&legacy);
+        let legacy_human = render_account_hosts(&unknown_rows(legacy));
         assert!(
             legacy_human.contains("host-legacy-online\tComputer\tonline"),
             "{legacy_human}"
@@ -2594,6 +2648,128 @@ mod tests {
             legacy_human.contains("host-legacy-offline\tComputer\toffline"),
             "{legacy_human}"
         );
+    }
+
+    #[test]
+    fn directory_presence_never_substitutes_for_an_unavailable_probe() {
+        let host = account_host(json!({
+            "hostId": "host-online-in-directory",
+            "displayName": "Computer",
+            "online": true,
+            "enrolled": true,
+            "observation": "known",
+            "enrollmentState": "enrollment_ready",
+            "deviceAccess": "ready"
+        }));
+        let rows = vec![(host, (None, Some("authentication_required")))];
+        let human = render_account_hosts(&rows);
+        assert!(
+            human.contains("host-online-in-directory\tComputer\tonline\t-\tready\tunavailable (authentication_required)"),
+            "{human}"
+        );
+        let data = account_hosts_data(&rows);
+        assert_eq!(data["hosts"][0]["online"], true);
+        assert_eq!(data["hosts"][0]["connection"]["state"], "unavailable");
+        assert_eq!(
+            data["hosts"][0]["connection"]["code"],
+            "authentication_required"
+        );
+        assert_eq!(data["hosts"][0]["connection"]["observed"], "unavailable");
+        assert_ne!(data["hosts"][0]["connection"]["state"], "online");
+    }
+
+    #[test]
+    fn a_connected_probe_is_the_connection_truth_for_an_offline_directory_row() {
+        let host = account_host(json!({
+            "hostId": "host-offline-in-directory",
+            "displayName": "Computer",
+            "online": false,
+            "enrolled": true,
+            "observation": "known",
+            "enrollmentState": "enrollment_ready",
+            "deviceAccess": "ready"
+        }));
+        let observation = (
+            Some(connection_snapshot(
+                "host-offline-in-directory",
+                ConnectionState::Connected,
+            )),
+            None,
+        );
+        let rows = vec![(host, observation.clone())];
+        let human = render_account_hosts(&rows);
+        assert!(
+            human.contains("host-offline-in-directory\tComputer\toffline\t-\tready\tconnected"),
+            "{human}"
+        );
+        assert_eq!(host_connection_data(&observation)["state"], "connected");
+        assert_eq!(host_connection_data(&observation)["observed"], "live");
+        assert_eq!(
+            account_hosts_data(&rows)["hosts"][0]["connection"],
+            host_connection_data(&observation)
+        );
+    }
+
+    #[test]
+    fn host_status_and_host_list_share_the_same_snapshot_semantics() {
+        let host = account_host(json!({
+            "hostId": "host-1",
+            "displayName": "Computer",
+            "online": true,
+            "enrolled": true,
+            "observation": "known",
+            "enrollmentState": "enrollment_ready",
+            "deviceAccess": "ready"
+        }));
+        let observation = (
+            Some(connection_snapshot("host-1", ConnectionState::Reconnecting)),
+            None,
+        );
+        let rows = vec![(host, observation.clone())];
+
+        assert_eq!(
+            render_host_status("host-1", &observation),
+            "host-1  reconnecting\n"
+        );
+        assert!(render_account_hosts(&rows).contains("\treconnecting\n"));
+        assert_eq!(
+            account_hosts_data(&rows)["hosts"][0]["connection"],
+            host_connection_data(&observation)
+        );
+    }
+
+    #[test]
+    fn a_failed_refresh_reports_the_last_known_snapshot_and_probe_code() {
+        let observation = (
+            Some(connection_snapshot("host-1", ConnectionState::Connected)),
+            Some("unavailable"),
+        );
+        assert_eq!(
+            render_host_connection(&observation),
+            "last known connected (unavailable)"
+        );
+        let data = host_connection_data(&observation);
+        assert_eq!(data["state"], "connected");
+        assert_eq!(data["code"], "unavailable");
+        assert_eq!(data["observed"], "last_known");
+        assert_eq!(data["since_unix_ms"], 42);
+    }
+
+    #[test]
+    fn unprobed_rows_are_unknown_not_directory_online() {
+        let host = account_host(json!({
+            "hostId": "host-1",
+            "displayName": "Computer",
+            "online": true,
+            "enrolled": true,
+            "observation": "known",
+            "enrollmentState": "enrollment_ready"
+        }));
+        let rows = vec![(host, (None, None))];
+        assert!(render_account_hosts(&rows).ends_with("\tunknown\n"));
+        let data = account_hosts_data(&rows);
+        assert_eq!(data["hosts"][0]["connection"]["state"], "unknown");
+        assert_eq!(data["hosts"][0]["connection"]["observed"], "unknown");
     }
 
     #[test]

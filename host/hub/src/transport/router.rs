@@ -55,6 +55,33 @@ pub fn relay_version() -> u32 {
         .and_then(|value| value.parse().ok())
         .unwrap_or(RELAY_VERSION)
 }
+/// Last receive-advertisement generation issued by this process.
+///
+/// Access rejects a zero or replayed generation, and a Host reconnect must
+/// never advertise a generation older than one it already published. The wall
+/// clock alone can repeat within a millisecond or move backwards, so each mint
+/// advances this counter atomically and is floored by the current time to stay
+/// monotonic even across a clock adjustment.
+static RECEIVE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Mint a fresh, strictly monotonic receive-advertisement generation.
+pub(crate) fn next_receive_generation() -> u64 {
+    let floor = crate::util::now_unix_ms().max(1) as u64;
+    let mut current = RECEIVE_GENERATION.load(Ordering::Relaxed);
+    loop {
+        let next = current.saturating_add(1).max(floor);
+        match RECEIVE_GENERATION.compare_exchange_weak(
+            current,
+            next,
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return next,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 /// Application protocol carried inside the relay.
 pub const APPLICATION_PROTOCOL: u32 = 1;
 /// Routed-source contract this Host implements.
@@ -600,7 +627,7 @@ pub struct HostRouter {
     pairing_pending: Mutex<HashMap<String, PairingPending>>,
     completed_pairings: Mutex<HashMap<String, CompletedPairing>>,
     channels: Mutex<HashMap<String, ChannelEntry>>,
-    watches: Mutex<HashMap<String, WatchEntry>>,
+    watches: Arc<Mutex<HashMap<String, WatchEntry>>>,
     cloud_route: Mutex<Option<CloudRoute>>,
     outbox: Mutex<Option<mpsc::UnboundedSender<Outbound>>>,
     access: Arc<Mutex<Option<crate::transport::access::AccessClient>>>,
@@ -656,7 +683,7 @@ impl HostRouter {
             pairing_pending: Mutex::new(HashMap::new()),
             completed_pairings: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),
-            watches: Mutex::new(HashMap::new()),
+            watches: Arc::new(Mutex::new(HashMap::new())),
             cloud_route: Mutex::new(None),
             outbox: Mutex::new(None),
             access: Arc::new(Mutex::new(None)),
@@ -1396,6 +1423,38 @@ impl HostRouter {
         let channel = Arc::new(SecureChannel::new(request.channel_id.clone(), keys));
         let now = crate::util::now_unix_ms();
         self.prune(now);
+        // A reconnect always creates a fresh channel. Supersede every older
+        // channel for this Device, including a channel that reused the same
+        // id, so no watch can survive the connection it belongs to.
+        let superseded = {
+            let mut channels = self
+                .channels
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if channels
+                .get(&request.channel_id)
+                .is_some_and(|entry| entry.device != request.device_id)
+            {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::Conflict,
+                    "channel already installed",
+                );
+            }
+            let superseded: Vec<String> = channels
+                .iter()
+                .filter(|(channel_id, entry)| {
+                    *channel_id == &request.channel_id || entry.device == request.device_id
+                })
+                .map(|(channel_id, _)| channel_id.clone())
+                .collect();
+            for channel_id in &superseded {
+                channels.remove(channel_id);
+            }
+            superseded
+        };
+        self.close_channel_watches(&superseded);
         let mut channels = self
             .channels
             .lock()
@@ -1542,7 +1601,7 @@ impl HostRouter {
                     reserved_bytes: 32 * 1024 * 1024,
                     transfer_timeout_ms: 120_000,
                 }),
-                connection_generation: crate::util::now_unix_ms() as u64,
+                connection_generation: next_receive_generation(),
                 relay_version: relay_version(),
             }),
             grant_id: grant_id.clone(),
@@ -1809,7 +1868,9 @@ impl HostRouter {
             request_payload::Payload::WatchSession(watch) => {
                 self.watch_session(request, device, watch).await
             }
-            request_payload::Payload::UnwatchSession(unwatch) => self.unwatch_session(&unwatch),
+            request_payload::Payload::UnwatchSession(unwatch) => {
+                self.unwatch_session(request, &unwatch)
+            }
             request_payload::Payload::CheckVersions(check) => self.check_versions(request, check),
             request_payload::Payload::GetSession(get) => self.get_session(device, get),
             request_payload::Payload::ReadMessageReply(reply) => {
@@ -2368,6 +2429,49 @@ impl HostRouter {
         })
     }
 
+    /// Remove every watch matching `predicate` without holding the map lock
+    /// while cancellation runs.
+    fn take_watches(
+        &self,
+        mut predicate: impl FnMut(&str, &WatchEntry) -> bool,
+    ) -> Vec<WatchEntry> {
+        let mut watches = self
+            .watches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ids: Vec<String> = watches
+            .iter()
+            .filter(|(watch_id, entry)| predicate(watch_id, entry))
+            .map(|(watch_id, _)| watch_id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|watch_id| watches.remove(&watch_id))
+            .collect()
+    }
+
+    fn cancel_watches(entries: Vec<WatchEntry>) {
+        for entry in entries {
+            let _ = entry.cancel.send(());
+        }
+    }
+
+    /// The single channel-close path: no watch may outlive the channel that
+    /// owns it. This runs when a reconnect replaces a channel, when a channel
+    /// expires, and when a revocation drops one.
+    fn close_channel_watches(&self, channel_ids: &[String]) {
+        let entries = self.take_watches(|_, entry| channel_ids.contains(&entry.channel_id));
+        Self::cancel_watches(entries);
+    }
+
+    /// The single replace path: a new watch for one Device session supersedes
+    /// the previous watch for that Device session, even when its client
+    /// disappeared without sending `UnwatchSession`.
+    fn replace_watches(&self, device: &str, session: &str) {
+        let entries =
+            self.take_watches(|_, entry| entry.device == device && entry.session == session);
+        Self::cancel_watches(entries);
+    }
+
     async fn watch_session(
         &self,
         request: &HostRequest,
@@ -2376,32 +2480,29 @@ impl HostRouter {
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let session = PublicSessionId::from_hex(&watch.session_id)
             .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))?;
-        // A client process that disappeared without UnwatchSession must not
-        // keep the single per-instance watch permit forever. Cancelling a
-        // superseded watch for this device/session lets the replacement start.
-        let superseded: Vec<String> = {
-            let watches = self
-                .watches
+        // A replacement watch owns the Device session. Cancel the superseded
+        // entry before acquiring another permit so a client that disappeared
+        // cannot leave a stale watch behind.
+        self.replace_watches(&request.device_id, session.as_str());
+        let (channel, outbox) = {
+            let channels = self
+                .channels
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            watches
-                .iter()
-                .filter(|(_, entry)| {
-                    entry.device == request.device_id && entry.session == session.as_str()
-                })
-                .map(|(watch_id, _)| watch_id.clone())
-                .collect()
-        };
-        for watch_id in superseded {
-            if let Some(entry) = self
-                .watches
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&watch_id)
-            {
-                let _ = entry.cancel.send(());
+            let entry = channels
+                .get(&request.channel_id)
+                .ok_or((ErrorCode::Unauthorized, "channel is not installed".into()))?;
+            if entry.device != request.device_id {
+                return Err((ErrorCode::Forbidden, "channel device mismatch".into()));
             }
-        }
+            let channel = Arc::clone(&entry.channel);
+            drop(channels);
+            let outbox = self.outbox().ok_or((
+                ErrorCode::Unavailable,
+                "event transport is not ready".into(),
+            ))?;
+            (channel, outbox)
+        };
         let handle = {
             let mut attempts = 0u8;
             loop {
@@ -2415,34 +2516,8 @@ impl HostRouter {
                 }
             }
         };
-        let channel = {
-            let channels = self
-                .channels
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let entry = channels
-                .get(&request.channel_id)
-                .ok_or((ErrorCode::Unauthorized, "channel is not installed".into()))?;
-            Arc::clone(&entry.channel)
-        };
-        let outbox = self.outbox().ok_or((
-            ErrorCode::Unavailable,
-            "event transport is not ready".into(),
-        ))?;
         let watch_id = hex::encode(crate::util::random_bytes(16));
         let (cancel, cancel_rx) = tokio::sync::oneshot::channel();
-        self.watches
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(
-                watch_id.clone(),
-                WatchEntry {
-                    device: request.device_id.clone(),
-                    channel_id: request.channel_id.clone(),
-                    session: session.as_str().to_string(),
-                    cancel,
-                },
-            );
         let key = whalerein_proto::SessionKey {
             host_id: self.host_id.clone(),
             session_id: session.as_str().to_string(),
@@ -2456,28 +2531,79 @@ impl HostRouter {
             questions: None,
             projection_id: WATCH_PROJECTION.into(),
         };
-        tokio::spawn(run_watch(
-            handle.events,
-            cancel_rx,
-            WatchContext {
-                outbox,
-                channel,
-                host_id: self.host_id.clone(),
-                device_id: request.device_id.clone(),
-                watch_id: watch_id.clone(),
-                session: key,
-                identity: self.identity.clone(),
-                authority: self
-                    .hub
-                    .authority()
-                    .map(|binding| binding.authority.as_str().to_string())
-                    .unwrap_or_default(),
-                instance: self
-                    .hub
-                    .session_instance(&request.device_id, session.as_str())
-                    .unwrap_or_default(),
-            },
-        ));
+        // Re-check the channel while installing the entry. A reconnect may
+        // have replaced this channel while the Hub watch was starting; the
+        // channel lock and the watch map share a fixed channels -> watches
+        // order so this cannot race a channel-close cleanup.
+        let superseded = {
+            let channels = self
+                .channels
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entry = channels
+                .get(&request.channel_id)
+                .ok_or((ErrorCode::Unauthorized, "channel is not installed".into()))?;
+            if entry.device != request.device_id {
+                return Err((ErrorCode::Forbidden, "channel device mismatch".into()));
+            }
+            let mut watches = self
+                .watches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let replaced: Vec<String> = watches
+                .iter()
+                .filter(|(_, existing)| {
+                    existing.device == request.device_id && existing.session == session.as_str()
+                })
+                .map(|(watch_id, _)| watch_id.clone())
+                .collect();
+            let mut superseded = Vec::with_capacity(replaced.len());
+            for watch_id in replaced {
+                if let Some(existing) = watches.remove(&watch_id) {
+                    superseded.push(existing);
+                }
+            }
+            watches.insert(
+                watch_id.clone(),
+                WatchEntry {
+                    device: request.device_id.clone(),
+                    channel_id: request.channel_id.clone(),
+                    session: session.as_str().to_string(),
+                    cancel,
+                },
+            );
+            superseded
+        };
+        Self::cancel_watches(superseded);
+        let context = WatchContext {
+            outbox,
+            channel,
+            host_id: self.host_id.clone(),
+            device_id: request.device_id.clone(),
+            watch_id: watch_id.clone(),
+            session: key,
+            identity: self.identity.clone(),
+            authority: self
+                .hub
+                .authority()
+                .map(|binding| binding.authority.as_str().to_string())
+                .unwrap_or_default(),
+            instance: self
+                .hub
+                .session_instance(&request.device_id, session.as_str())
+                .unwrap_or_default(),
+        };
+        let watches = Arc::clone(&self.watches);
+        let cleanup_id = watch_id.clone();
+        tokio::spawn(async move {
+            run_watch(handle.events, cancel_rx, context).await;
+            // A watch whose source closed (withdrawn session, adapter drop)
+            // removes itself so `CheckVersions` cannot observe a dead watch.
+            watches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&cleanup_id);
+        });
         let questions = watch
             .interests
             .as_ref()
@@ -2539,16 +2665,17 @@ impl HostRouter {
 
     fn unwatch_session(
         &self,
+        request: &HostRequest,
         unwatch: &whalerein_proto::UnwatchSession,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
-        if let Some(entry) = self
-            .watches
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&unwatch.watch_id)
-        {
-            let _ = entry.cancel.send(());
-        }
+        // Unwatch is scoped to the authenticated Device. A watch id minted for
+        // another Device (or already replaced) is ignored, not removed. It
+        // shares the one removal path so cancellation cannot drift from
+        // replacement and channel close.
+        let entries = self.take_watches(|watch_id, entry| {
+            watch_id == unwatch.watch_id && entry.device == request.device_id
+        });
+        Self::cancel_watches(entries);
         Ok(ResponsePayload::default())
     }
 
@@ -3780,20 +3907,11 @@ impl HostRouter {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 channels.retain(|_, entry| !notice.device_ids.contains(&entry.device));
                 drop(channels);
-                let mut watches = self
-                    .watches
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let revoked: Vec<String> = watches
-                    .iter()
-                    .filter(|(_, entry)| notice.device_ids.contains(&entry.device))
-                    .map(|(watch_id, _)| watch_id.clone())
-                    .collect();
-                for watch_id in revoked {
-                    if let Some(entry) = watches.remove(&watch_id) {
-                        let _ = entry.cancel.send(());
-                    }
-                }
+                // Revocation closes the same watch lifecycle as a channel
+                // close: remove the entry first, then cancel forwarding.
+                let revoked =
+                    self.take_watches(|_, entry| notice.device_ids.contains(&entry.device));
+                Self::cancel_watches(revoked);
                 // A revoked grant must not keep byte-bearing attachment
                 // objects readable. Clean up out of band so the ack stays
                 // immediate.
@@ -3839,6 +3957,31 @@ impl HostRouter {
         }
     }
 
+    /// Drop every authenticated channel and its watches. A channel belongs to the
+    /// broker connection that carried its handshake, so a replacement
+    /// connection must never revive an old observation.
+    pub(crate) fn reset_connection(&self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        let channels: Vec<String> = self
+            .channels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .drain()
+            .map(|(channel_id, _)| channel_id)
+            .collect();
+        self.close_channel_watches(&channels);
+    }
+
+    /// Reap expired handshakes and channels (and their watches). The MQTT
+    /// presence loop calls this so a disconnected Device's watch is released at
+    /// channel expiry even when no later handshake arrives to prune it.
+    pub(crate) fn prune_expired(&self) {
+        self.prune(crate::util::now_unix_ms());
+    }
+
     fn prune(&self, now: i64) {
         let mut pending = self
             .pending
@@ -3860,20 +4003,7 @@ impl HostRouter {
         });
         drop(channels);
         if !expired_channels.is_empty() {
-            let mut watches = self
-                .watches
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let expired: Vec<String> = watches
-                .iter()
-                .filter(|(_, entry)| expired_channels.contains(&entry.channel_id))
-                .map(|(watch_id, _)| watch_id.clone())
-                .collect();
-            for watch_id in expired {
-                if let Some(entry) = watches.remove(&watch_id) {
-                    let _ = entry.cancel.send(());
-                }
-            }
+            self.close_channel_watches(&expired_channels);
         }
     }
 
@@ -3883,6 +4013,16 @@ impl HostRouter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .len()
+    }
+
+    #[cfg(test)]
+    fn active_watch_ids(&self) -> Vec<String> {
+        self.watches
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys()
+            .cloned()
+            .collect()
     }
 
     fn reply(

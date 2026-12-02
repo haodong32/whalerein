@@ -7,9 +7,11 @@ import (
 	"encoding/base64"
 	"errors"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/whalerein/whalerein/access/internal/pairing"
 	"github.com/whalerein/whalerein/access/internal/store"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 )
@@ -285,13 +287,43 @@ func (h harness) request(t *testing.T) *whalereinv1.HostEnrollmentRequest {
 	return h.data.request
 }
 
+// nopHostClients satisfies the Host observation contract without probing.
+type nopHostClients struct{}
+
+func (nopHostClients) HostClientIDs(context.Context, string, string, string) ([]string, error) {
+	return nil, nil
+}
+
+func (nopHostClients) PublishAndAwait(context.Context, string, *whalereinv1.HostRequest, time.Duration) (*whalereinv1.HostResult, error) {
+	return nil, ErrEnforcementUnavailable
+}
+
+// nopDevicePairing is replaced by tests that exercise the Noise claim path.
+type nopDevicePairing struct{}
+
+func (nopDevicePairing) ClaimCloud(context.Context, *whalereinv1.PairingClaimRequest, pairing.CloudScope) (*whalereinv1.PairingClaimResponse, error) {
+	return nil, ErrEnforcementUnavailable
+}
+
 func newHarness(t *testing.T) harness {
 	t.Helper()
 	signer, _, request, signingKey := enrollmentFixtureWithKey(t)
 	data := newFakeStore()
 	enforcer := &fakeEnforcer{}
-	service := New(trustFor(signer), data, "mqtts://access.fixture.test:8883",
-		WithHostEnforcer(enforcer))
+	service, err := New(Dependencies{
+		Trust: trustFor(signer), Store: data, MQTTURL: "mqtts://access.fixture.test:8883",
+		HostEnforcer:          enforcer,
+		HostClientGrants:      nopHostClients{},
+		HostClientProbe:       nopHostClients{},
+		DevicePairing:         nopDevicePairing{},
+		DeviceGrants:          &testDeviceGrants{},
+		DeviceEnforcer:        &testDeviceGrants{},
+		DeviceSessions:        &sessionFixture{},
+		DeviceSessionEnforcer: &sessionEnforcerFixture{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	service.now = func() time.Time { return issued }
 	// Keep the signed request with the harness so every test starts from a
 	// request the service actually trusts.
@@ -847,5 +879,54 @@ func TestRecoverCredentialRefusesExpiredStaleDisabledAndForeignProofs(t *testing
 	}
 	if _, err := h.service.RecoverCredential(context.Background(), request.GetHostId(), auth, proof); !errors.Is(err, ErrEnrollmentDisabled) {
 		t.Fatalf("expected a disabled refusal, got %v", err)
+	}
+}
+
+// External mode must refuse a partial wiring. Every required dependency is
+// checked by name so startup fails closed instead of degrading at runtime.
+func TestNewRejectsMissingRequiredDependencies(t *testing.T) {
+	signer, _, _, _ := enrollmentFixtureWithKey(t)
+	complete := func() Dependencies {
+		return Dependencies{
+			Trust: trustFor(signer), Store: newFakeStore(), MQTTURL: "mqtts://access.fixture.test:8883",
+			HostEnforcer:          &fakeEnforcer{},
+			HostClientGrants:      nopHostClients{},
+			HostClientProbe:       nopHostClients{},
+			DevicePairing:         nopDevicePairing{},
+			DeviceGrants:          &testDeviceGrants{},
+			DeviceEnforcer:        &testDeviceGrants{},
+			DeviceSessions:        &sessionFixture{},
+			DeviceSessionEnforcer: &sessionEnforcerFixture{},
+		}
+	}
+	if service, err := New(complete()); err != nil || service == nil {
+		t.Fatalf("complete dependencies rejected: %v", err)
+	}
+	for _, testCase := range []struct {
+		name   string
+		mutate func(*Dependencies)
+	}{
+		{"store", func(d *Dependencies) { d.Store = nil }},
+		{"host enforcer", func(d *Dependencies) { d.HostEnforcer = nil }},
+		{"device pairing", func(d *Dependencies) { d.DevicePairing = nil }},
+		{"device grants", func(d *Dependencies) { d.DeviceGrants = nil }},
+		{"device grant enforcer", func(d *Dependencies) { d.DeviceEnforcer = nil }},
+		{"host client grants", func(d *Dependencies) { d.HostClientGrants = nil }},
+		{"host client probe", func(d *Dependencies) { d.HostClientProbe = nil }},
+		{"device session store", func(d *Dependencies) { d.DeviceSessions = nil }},
+		{"device session enforcer", func(d *Dependencies) { d.DeviceSessionEnforcer = nil }},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			deps := complete()
+			testCase.mutate(&deps)
+			if service, err := New(deps); err == nil || service != nil || !strings.Contains(err.Error(), testCase.name) {
+				t.Fatalf("missing %s was accepted: service=%v err=%v", testCase.name, service, err)
+			}
+		})
+	}
+	deps := complete()
+	deps.AuthorityPublicKey = []byte("short")
+	if _, err := New(deps); err == nil {
+		t.Fatal("invalid authority public key was accepted")
 	}
 }

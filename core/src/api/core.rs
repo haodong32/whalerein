@@ -2488,6 +2488,24 @@ impl Core {
         }
     }
 
+    /// Refresh the authoritative connection of one Host for presentation.
+    ///
+    /// This is the single resolution path for `host list` and `host status`:
+    /// the live probe runs first, and a failed probe yields the last-known
+    /// snapshot instead of discarding a real state. The returned error code is
+    /// the probe failure, if any. `(None, None)` means the Host was neither
+    /// probed nor ever connected, so callers must present `unknown`; they must
+    /// never substitute the Cloud directory's presence.
+    pub async fn observe_host_connection(
+        &self,
+        host_id: &str,
+    ) -> (Option<ConnectionSnapshot>, Option<&'static str>) {
+        match self.connect_host(host_id).await {
+            Ok(snapshot) => (Some(snapshot), None),
+            Err(error) => (self.connection_snapshot(host_id), Some(error.code())),
+        }
+    }
+
     /// Open the connection without waiting for it, for a background monitor.
     /// Test-only: exercise the production MQTT query lane.
     #[cfg(test)]

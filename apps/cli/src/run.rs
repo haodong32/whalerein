@@ -22,13 +22,14 @@ use crate::cli::{Cli, Command, ModelAction, QueueCommand};
 use crate::diagnostics::CliDiagnosticSink;
 use crate::output::{
     approval_data, command_data, core_error_outcome, download_data, history_message_data,
-    history_page_data, hosts_data, is_tail_output, lifecycle_error_code, lifecycle_exit_code,
-    manifest_data, message_json, render_approval, render_approvals, render_command,
-    render_download, render_history_message, render_history_page, render_host_status, render_hosts,
-    render_lifecycle_outcome, render_manifest, render_models, render_pair, render_pairing_history,
-    render_questions, render_queue, render_session_model, render_sessions, render_snapshot,
-    render_sources, retain_visible_sessions, sanitize_field, sessions_data, shell_quote,
-    snapshot_data, tail_event_json, CliError, CliOutcome, DownloadProgressRenderer, TailRenderer,
+    history_page_data, host_connection_data, hosts_data, is_tail_output, lifecycle_error_code,
+    lifecycle_exit_code, manifest_data, message_json, render_approval, render_approvals,
+    render_command, render_download, render_history_message, render_history_page,
+    render_host_status, render_hosts, render_lifecycle_outcome, render_manifest, render_models,
+    render_pair, render_pairing_history, render_questions, render_queue, render_session_model,
+    render_sessions, render_snapshot, render_sources, retain_visible_sessions, sanitize_field,
+    sessions_data, shell_quote, snapshot_data, tail_event_json, CliError, CliOutcome,
+    DownloadProgressRenderer, TailRenderer,
 };
 
 const DEFAULT_TAIL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -669,27 +670,17 @@ async fn dispatch(
                 ));
             };
             // The probe is the point: a reported state always means "right
-            // now", never a cached value from an earlier session.
-            let snapshot = match core.connect_host(&host_id).await {
-                Ok(snapshot) => snapshot,
-                // A terminal refusal still has a specific state to report; an
-                // unknown Host keeps the original error.
-                Err(error) => match core.connection_snapshot(&host_id) {
-                    Some(snapshot) => snapshot,
-                    None => return Err(error),
-                },
-            };
+            // now", never a cached value from an earlier session. A failed
+            // probe keeps its honest state plus code rather than falling back
+            // to directory presence.
+            let observation = core.observe_host_connection(&host_id).await;
             Ok(CliOutcome::success(
                 command,
                 json!({
-                    "host_id": snapshot.host_id,
-                    "connection": {
-                        "state": snapshot.state.as_str(),
-                        "code": snapshot.code,
-                        "since_unix_ms": snapshot.since_unix_ms,
-                    }
+                    "host_id": host_id,
+                    "connection": host_connection_data(&observation),
                 }),
-                render_host_status(&snapshot),
+                render_host_status(&host_id, &observation),
             ))
         }
         Command::Hosts => match core.inspect_regional_hosts().await {

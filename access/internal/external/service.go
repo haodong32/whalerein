@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -87,30 +88,30 @@ var (
 	ErrTargetMismatch   = store.ErrTargetMismatch
 )
 
-// Option configures the external service.
-type Option func(*Service)
+// Dependencies is the explicit construction contract for external account
+// mode. A partial service is refused at startup instead of failing later with
+// a nil dependency.
+type Dependencies struct {
+	Trust       Trust
+	Store       Store
+	MQTTURL     string
+	NodeID      string
+	Incarnation string
+	// AuthorityPublicKey is the public key Hosts use to verify permits. It is
+	// optional only for tests that never issue an enrollment credential.
+	AuthorityPublicKey []byte
 
-// WithHostEnforcer wires the realtime enforcement used by Host removal.
-// WithNodeIdentity binds issued Host credentials to this serving node. A Host
-// signs route attachments with these values so Central can bind the proof to
-// the node connection that submitted it.
-func WithAuthorityPublicKey(key []byte) Option {
-	return func(s *Service) {
-		if len(key) == ed25519.PublicKeySize {
-			s.authorityPublicKey = append([]byte(nil), key...)
-		}
-	}
-}
+	HostEnforcer          HostEnforcer
+	DevicePairing         DevicePairing
+	DeviceGrants          DeviceGrantStore
+	DeviceEnforcer        DeviceGrantEnforcer
+	HostClientGrants      HostClientGrants
+	HostClientProbe       HostClientProbe
+	HostPresence          HostPresence
+	DeviceSessions        DeviceSessionStore
+	DeviceSessionEnforcer DeviceSessionEnforcer
 
-func WithNodeIdentity(nodeID, incarnation string) Option {
-	return func(service *Service) {
-		service.nodeID = nodeID
-		service.incarnation = incarnation
-	}
-}
-
-func WithHostEnforcer(enforcer HostEnforcer) Option {
-	return func(service *Service) { service.enforcer = enforcer }
+	RequireDeviceSession bool
 }
 
 // Service implements external account mode.
@@ -137,20 +138,58 @@ type Service struct {
 	sessionProofs      map[string]*whalereinv1.SessionProof
 }
 
-// New constructs the service.
-func New(trust Trust, data Store, mqttURL string, options ...Option) *Service {
-	service := &Service{
-		trust:   trust,
-		store:   data,
-		mqttURL: mqttURL,
-		now:     func() time.Time { return time.Now().UTC() },
-	}
-	for _, option := range options {
-		if option != nil {
-			option(service)
+// Validate checks the complete external-mode construction contract. It is
+// exported so startup wiring can fail before any listener or database work.
+func (d Dependencies) Validate() error {
+	var missing []string
+	require := func(name string, present bool) {
+		if !present {
+			missing = append(missing, name)
 		}
 	}
-	return service
+	require("store", d.Store != nil)
+	require("host enforcer", d.HostEnforcer != nil)
+	require("device pairing", d.DevicePairing != nil)
+	require("device grants", d.DeviceGrants != nil)
+	require("device grant enforcer", d.DeviceEnforcer != nil)
+	require("host client grants", d.HostClientGrants != nil)
+	require("host client probe", d.HostClientProbe != nil)
+	require("device session store", d.DeviceSessions != nil)
+	require("device session enforcer", d.DeviceSessionEnforcer != nil)
+	if len(missing) > 0 {
+		return fmt.Errorf("external: missing required dependencies: %s", strings.Join(missing, ", "))
+	}
+	if len(d.AuthorityPublicKey) != 0 && len(d.AuthorityPublicKey) != ed25519.PublicKeySize {
+		return fmt.Errorf("external: authority public key must be a %d-byte Ed25519 key", ed25519.PublicKeySize)
+	}
+	return nil
+}
+
+// New constructs the external-mode service after validating every required
+// dependency. A partial service never starts.
+func New(deps Dependencies) (*Service, error) {
+	if err := deps.Validate(); err != nil {
+		return nil, err
+	}
+	return &Service{
+		trust:                deps.Trust,
+		store:                deps.Store,
+		mqttURL:              deps.MQTTURL,
+		nodeID:               deps.NodeID,
+		incarnation:          deps.Incarnation,
+		authorityPublicKey:   append([]byte(nil), deps.AuthorityPublicKey...),
+		enforcer:             deps.HostEnforcer,
+		devicePairing:        deps.DevicePairing,
+		deviceGrants:         deps.DeviceGrants,
+		deviceEnforcer:       deps.DeviceEnforcer,
+		hostClientGrants:     deps.HostClientGrants,
+		hostClientProbe:      deps.HostClientProbe,
+		hostPresence:         deps.HostPresence,
+		deviceSessions:       deps.DeviceSessions,
+		sessionEnforcer:      deps.DeviceSessionEnforcer,
+		requireDeviceSession: deps.RequireDeviceSession,
+		now:                  func() time.Time { return time.Now().UTC() },
+	}, nil
 }
 
 // EnrollHost admits one Host enrollment.

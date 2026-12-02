@@ -22,14 +22,6 @@ type HostPresence interface {
 	HostPresence(hostID string) (online, known bool)
 }
 
-func WithHostClients(grants HostClientGrants, probe HostClientProbe, presence HostPresence) Option {
-	return func(s *Service) {
-		s.hostClientGrants = grants
-		s.hostClientProbe = probe
-		s.hostPresence = presence
-	}
-}
-
 type HostClient struct {
 	DeviceID  string `json:"deviceId"`
 	Connected bool   `json:"connected"`

@@ -547,19 +547,19 @@ func TestPendingRouteMetricHandlesNilAndQueue(t *testing.T) {
 func TestStartAuthorityWorkerRequiresCompleteConfiguration(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	startAuthorityWorker(ctx, nil, nil, nil, nil, config.Config{}, nil)
-	startAuthorityWorker(ctx, &control.Client{}, nil, nil, nil, config.Config{}, nil)
+	startAuthorityWorker(ctx, nil, nil, nil, nil, nil, config.Config{}, nil)
+	startAuthorityWorker(ctx, &control.Client{}, nil, nil, nil, nil, config.Config{}, nil)
 	cfg := config.Config{}
 	cfg.External.SessionEnvironment = "production"
-	startAuthorityWorker(ctx, &control.Client{}, nil, nil, nil, cfg, nil)
+	startAuthorityWorker(ctx, &control.Client{}, nil, nil, nil, nil, cfg, nil)
 }
 
-func TestAuthorityOptionsAcceptEmptyAndConfiguredTrust(t *testing.T) {
-	if authorityOptions(external.Trust{}) == nil {
-		t.Fatal("empty trust produced no option")
+func TestAuthorityPublicKeyAcceptsEmptyAndConfiguredTrust(t *testing.T) {
+	if authorityPublicKey(external.Trust{}) != nil {
+		t.Fatal("empty trust produced an authority key")
 	}
 	key := make([]byte, 32)
-	if authorityOptions(external.Trust{Keys: []external.VerificationKey{{PublicKey: key}}}) == nil {
-		t.Fatal("configured trust produced no option")
+	if got := authorityPublicKey(external.Trust{Keys: []external.VerificationKey{{PublicKey: key}}}); len(got) != 32 {
+		t.Fatalf("configured trust key = %x", got)
 	}
 }

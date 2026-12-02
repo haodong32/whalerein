@@ -43,6 +43,7 @@ struct Device {
     handshake: snow::HandshakeState,
     keys: Option<ChannelKeys>,
     send: u64,
+    ready: Option<whalerein_proto::ChannelReady>,
 }
 
 impl Device {
@@ -59,6 +60,7 @@ impl Device {
             handshake: Self::state(&private, "unused"),
             keys: None,
             send: 0,
+            ready: None,
         }
     }
 
@@ -102,6 +104,7 @@ impl Device {
         let ready = whalerein_proto::ChannelReady::decode(&payload[..len]).unwrap();
         assert_eq!(ready.host_id, "host-1");
         assert_eq!(ready.routing_version, ROUTING_VERSION);
+        self.ready = Some(ready);
     }
 
     fn complete(&mut self) {
@@ -174,8 +177,12 @@ fn request(id: &str, kind: RequestKind, device: &Device, body: Vec<u8>) -> HostR
 }
 
 async fn fixture() -> (Arc<Hub>, HostRouter, Device) {
+    fixture_with_limits(crate::IsolationConfig::default()).await
+}
+
+async fn fixture_with_limits(limits: crate::IsolationConfig) -> (Arc<Hub>, HostRouter, Device) {
     let dir = tempfile::tempdir().unwrap();
-    let hub = Hub::open(HubConfig::new(dir.path().join("hub"))).unwrap();
+    let hub = Hub::open_with_limits(HubConfig::new(dir.path().join("hub")), limits).unwrap();
     hub.set_authority(
         AuthorityId::cloud("acct", "ws").unwrap(),
         ServiceMode::Cloud,
@@ -410,6 +417,74 @@ async fn query(
     );
     let frame = EncryptedFrame::decode(result.result_body.as_slice()).unwrap();
     device.open(&frame, &aad)
+}
+
+async fn only_session(router: &HostRouter, device: &mut Device) -> String {
+    let list = query(
+        router,
+        device,
+        "q-watch-sessions",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: None,
+                ..Default::default()
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(list) = list.payload.unwrap() else {
+        panic!("sessions");
+    };
+    list.sessions[0].session_id.clone()
+}
+
+async fn open_watch(router: &HostRouter, device: &mut Device, id: &str, session: &str) -> String {
+    let ready = query(
+        router,
+        device,
+        id,
+        RequestPayload {
+            payload: Some(request_payload::Payload::WatchSession(
+                whalerein_proto::WatchSession {
+                    session_id: session.to_string(),
+                    interests: Some(whalerein_proto::ObservationInterests {
+                        conversation: true,
+                        questions: false,
+                    }),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::WatchReady(ready) = ready.payload.unwrap() else {
+        panic!("watch ready");
+    };
+    ready.watch_id
+}
+
+async fn close_watch(router: &HostRouter, device: &mut Device, id: &str, watch_id: &str) {
+    query(
+        router,
+        device,
+        id,
+        RequestPayload {
+            payload: Some(request_payload::Payload::UnwatchSession(
+                whalerein_proto::UnwatchSession {
+                    watch_id: watch_id.to_string(),
+                },
+            )),
+        },
+    )
+    .await;
+}
+
+/// A reconnect uses a fresh channel id, as Core does on every reconnect.
+async fn reconnect(router: &HostRouter, device: &mut Device, channel_id: &str) {
+    device.channel_id = channel_id.to_string();
+    device.keys = None;
+    device.send = 0;
+    device.ready = None;
+    establish(router, device).await;
 }
 
 #[tokio::test]
@@ -2421,6 +2496,194 @@ async fn watch_returns_a_baseline_and_unwatch_clears_it() {
     )
     .await;
     assert!(unwatch.payload.is_none());
+    assert!(
+        router.active_watch_ids().is_empty(),
+        "an explicit unwatch releases its watch"
+    );
+}
+
+#[tokio::test]
+async fn a_channel_close_releases_its_watch() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let watch_id = open_watch(&router, &mut device, "q-cc-watch", &session).await;
+    assert_eq!(router.active_watch_ids(), vec![watch_id]);
+
+    // Core always reconnects on a fresh channel. Closing the old channel is
+    // the only path that owns the old watch, so it must release it.
+    reconnect(&router, &mut device, "channel-2").await;
+    assert!(
+        router.active_watch_ids().is_empty(),
+        "a channel close must release its watch"
+    );
+    let check = query_host(
+        &router,
+        &mut device,
+        "q-cc-check",
+        RequestPayload {
+            payload: Some(request_payload::Payload::CheckVersions(
+                whalerein_proto::CheckVersions {
+                    session_id: session.clone(),
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        check.error_code,
+        whalerein_proto::ErrorCode::NotFound as i32,
+        "the closed channel must not advertise a dead watch"
+    );
+
+    // No Hub restart: the reconnected channel can open a replacement watch.
+    let replacement = open_watch(&router, &mut device, "q-cc-replace", &session).await;
+    assert_eq!(router.active_watch_ids(), vec![replacement]);
+}
+
+#[tokio::test]
+async fn a_channel_expiry_releases_its_watch() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let watch_id = open_watch(&router, &mut device, "q-ce-watch", &session).await;
+    assert_eq!(router.active_watch_ids(), vec![watch_id]);
+
+    // A disconnected Device never sends another request, so expiry (not a
+    // later handshake) must be the path that releases its watch.
+    {
+        let mut channels = router
+            .channels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for entry in channels.values_mut() {
+            entry.last_used_unix_ms = crate::util::now_unix_ms() - 31 * 60_000;
+        }
+    }
+    router.prune_expired();
+    assert_eq!(router.channel_count(), 0);
+    assert!(
+        router.active_watch_ids().is_empty(),
+        "channel expiry must release its watch"
+    );
+}
+
+#[tokio::test]
+async fn a_broker_reconnect_drops_channels_and_watches() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let watch_id = open_watch(&router, &mut device, "q-br-watch", &session).await;
+    assert_eq!(router.active_watch_ids(), vec![watch_id]);
+
+    // The MQTT loop calls this before every replacement broker connection.
+    router.reset_connection();
+    assert_eq!(router.channel_count(), 0);
+    assert!(
+        router.active_watch_ids().is_empty(),
+        "a broker reconnect must not revive an old watch"
+    );
+    let stale = query_host(
+        &router,
+        &mut device,
+        "q-br-stale",
+        RequestPayload {
+            payload: Some(request_payload::Payload::CheckVersions(
+                whalerein_proto::CheckVersions {
+                    session_id: session,
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        stale.error_code,
+        whalerein_proto::ErrorCode::Unauthorized as i32
+    );
+}
+
+#[tokio::test]
+async fn a_replacement_watch_supersedes_the_previous_watch() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+
+    let first = open_watch(&router, &mut device, "q-rw-first", &session).await;
+    let second = open_watch(&router, &mut device, "q-rw-second", &session).await;
+    assert_ne!(first, second);
+    assert_eq!(
+        router.active_watch_ids(),
+        vec![second.clone()],
+        "a new watch for the Device session replaces the superseded watch"
+    );
+
+    // The superseded id is inert: unwatching it cannot remove the live watch.
+    close_watch(&router, &mut device, "q-rw-stale", &first).await;
+    assert_eq!(router.active_watch_ids(), vec![second.clone()]);
+
+    let check = query(
+        &router,
+        &mut device,
+        "q-rw-check",
+        RequestPayload {
+            payload: Some(request_payload::Payload::CheckVersions(
+                whalerein_proto::CheckVersions {
+                    session_id: session,
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::VersionChecks(versions) = check.payload.unwrap() else {
+        panic!("version checks");
+    };
+    assert_eq!(versions.checks[0].watch_id, second);
+}
+
+#[tokio::test]
+async fn receive_advertisements_use_fresh_monotonic_generations() {
+    let (_hub, router, mut device) = fixture().await;
+    establish(&router, &mut device).await;
+    let first = device
+        .ready
+        .as_ref()
+        .and_then(|ready| ready.receive.as_ref())
+        .map(|receive| receive.connection_generation)
+        .expect("channel ready carries a receive advertisement");
+    assert!(first > 1, "a receive generation is never the literal 1");
+
+    reconnect(&router, &mut device, "channel-2").await;
+    let second = device
+        .ready
+        .as_ref()
+        .and_then(|ready| ready.receive.as_ref())
+        .map(|receive| receive.connection_generation)
+        .expect("channel ready carries a receive advertisement");
+    assert!(
+        second > first,
+        "a reconnect must advertise a fresh monotonic generation"
+    );
+}
+
+#[tokio::test]
+async fn a_superseded_watch_cannot_keep_a_permit() {
+    let (hub, router, mut device) = fixture_with_limits(crate::IsolationConfig {
+        max_watches_per_instance: 1,
+        ..Default::default()
+    })
+    .await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+
+    let first = open_watch(&router, &mut device, "q-permit-first", &session).await;
+    let second = open_watch(&router, &mut device, "q-permit-second", &session).await;
+    assert_ne!(first, second);
+    assert_eq!(router.active_watch_ids(), vec![second]);
 }
 
 #[tokio::test]

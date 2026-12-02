@@ -29,6 +29,7 @@ import (
 	"github.com/whalerein/whalerein/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/access/internal/external"
 	"github.com/whalerein/whalerein/access/internal/httpapi"
+	"github.com/whalerein/whalerein/access/internal/pairing"
 	"github.com/whalerein/whalerein/access/internal/policy"
 	"github.com/whalerein/whalerein/access/internal/requests"
 	"github.com/whalerein/whalerein/access/internal/store"
@@ -127,10 +128,14 @@ func newHarness(t *testing.T) harness {
 			NotAfter:  issuer.to,
 		}},
 	}
-	service := external.New(trust, data, "mqtts://access.fixture.test:8883",
-		external.WithNodeIdentity("node-a", "inc-1"),
-		external.WithAuthorityPublicKey(issuer.public),
-		external.WithHostEnforcer(acceptEnforcer{}))
+	deps := externalDependencies(trust, data, "mqtts://access.fixture.test:8883")
+	deps.NodeID, deps.Incarnation = "node-a", "inc-1"
+	deps.AuthorityPublicKey = issuer.public
+	deps.HostEnforcer = acceptEnforcer{}
+	service, err := external.New(deps)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	api, err := httpapi.New(httpapi.Dependencies{
 		Auth:          &acceptAdmin{},
@@ -250,6 +255,81 @@ func (h harness) get(t *testing.T, path, token string) (int, []byte) {
 
 // acceptEnforcer records no state; the real durable disable is covered by the
 // store lifecycle test. This fixture only needs the HTTP surface to succeed.
+// The external-mode constructor requires every production dependency. These
+// no-op implementations keep each acceptance test focused on the capability it
+// exercises; a test overrides the dependency it needs.
+type nopExternalHostClients struct{}
+
+func (nopExternalHostClients) HostClientIDs(context.Context, string, string, string) ([]string, error) {
+	return nil, nil
+}
+
+func (nopExternalHostClients) PublishAndAwait(context.Context, string, *whalereinv1.HostRequest, time.Duration) (*whalereinv1.HostResult, error) {
+	return nil, errors.New("host client probe is not configured")
+}
+
+type nopExternalDeviceSessions struct{}
+
+func (nopExternalDeviceSessions) InstallDeviceSession(context.Context, store.DeviceSession) error {
+	return errors.New("device session store is not configured")
+}
+func (nopExternalDeviceSessions) RevokeDeviceSession(context.Context, string, int64) error {
+	return errors.New("device session store is not configured")
+}
+func (nopExternalDeviceSessions) DeviceSessionByCredential(context.Context, []byte, time.Time) (store.DeviceSession, error) {
+	return store.DeviceSession{}, store.ErrNotFound
+}
+func (nopExternalDeviceSessions) DeviceSessionPairingStatus(context.Context, store.DeviceSession, string, string) (string, error) {
+	return "", store.ErrNotFound
+}
+
+type nopExternalSessionEnforcer struct{}
+
+func (nopExternalSessionEnforcer) RenewDeviceSession(context.Context, store.DeviceSession) error {
+	return errors.New("device session enforcer is not configured")
+}
+func (nopExternalSessionEnforcer) EndDeviceSession(context.Context, string) error {
+	return errors.New("device session enforcer is not configured")
+}
+
+type nopExternalDevicePairing struct{}
+
+func (nopExternalDevicePairing) ClaimCloud(context.Context, *whalereinv1.PairingClaimRequest, pairing.CloudScope) (*whalereinv1.PairingClaimResponse, error) {
+	return nil, errors.New("device pairing is not configured")
+}
+
+type nopExternalDeviceGrants struct{}
+
+func (nopExternalDeviceGrants) CloudDeviceGrantStatus(context.Context, string, string, string) (string, error) {
+	return "", store.ErrNotFound
+}
+func (nopExternalDeviceGrants) BeginCloudDeviceRevocation(context.Context, string, string, string, time.Time) (store.CloudDeviceRevocation, error) {
+	return store.CloudDeviceRevocation{}, store.ErrNotFound
+}
+func (nopExternalDeviceGrants) CompleteCloudDeviceRevocationAt(context.Context, string, string, int64, *store.ConnectionRef, time.Time) error {
+	return store.ErrNotFound
+}
+
+type nopExternalDeviceGrantEnforcer struct{}
+
+func (nopExternalDeviceGrantEnforcer) EnforceRevocationScope(context.Context, store.RevocationScope) (store.EnforcementReceipt, error) {
+	return store.EnforcementReceipt{}, errors.New("device grant enforcer is not configured")
+}
+
+func externalDependencies(trust external.Trust, data *store.Store, mqttURL string) external.Dependencies {
+	return external.Dependencies{
+		Trust: trust, Store: data, MQTTURL: mqttURL,
+		HostEnforcer:          acceptEnforcer{},
+		HostClientGrants:      nopExternalHostClients{},
+		HostClientProbe:       nopExternalHostClients{},
+		DevicePairing:         nopExternalDevicePairing{},
+		DeviceGrants:          nopExternalDeviceGrants{},
+		DeviceEnforcer:        nopExternalDeviceGrantEnforcer{},
+		DeviceSessions:        nopExternalDeviceSessions{},
+		DeviceSessionEnforcer: nopExternalSessionEnforcer{},
+	}
+}
+
 type acceptEnforcer struct{}
 
 func (acceptEnforcer) DisableHostScope(context.Context, store.RevocationScope) (store.EnforcementReceipt, error) {

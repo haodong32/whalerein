@@ -32,15 +32,6 @@ type DeviceGrantEnforcer interface {
 	EnforceRevocationScope(context.Context, store.RevocationScope) (store.EnforcementReceipt, error)
 }
 
-// WithDeviceGrants wires the pairing and grant lifecycle services.
-func WithDeviceGrants(claims DevicePairing, grants DeviceGrantStore, enforcer DeviceGrantEnforcer) Option {
-	return func(s *Service) {
-		s.devicePairing = claims
-		s.deviceGrants = grants
-		s.deviceEnforcer = enforcer
-	}
-}
-
 // PairDevice verifies the account authorization before forwarding a Noise claim.
 func (s *Service) PairDevice(ctx context.Context, authorization *whalereinv1.ExternalAuthorization, claim *whalereinv1.PairingClaimRequest) (*whalereinv1.PairingClaimResponse, error) {
 	if s.devicePairing == nil || s.deviceGrants == nil {

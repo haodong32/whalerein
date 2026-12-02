@@ -71,10 +71,19 @@ func (s *testDeviceGrants) EnforceRevocationScope(_ context.Context, scope store
 	return store.EnforcementReceipt{Scope: scope, Applied: applied, Absent: len(applied) == 0}, nil
 }
 
+func configureDeviceGrants(service *Service, claims DevicePairing, grants DeviceGrantStore, enforcer DeviceGrantEnforcer) {
+	service.devicePairing, service.deviceGrants, service.deviceEnforcer = claims, grants, enforcer
+}
+
+func configureDeviceSessions(service *Service, data DeviceSessionStore, enforcer DeviceSessionEnforcer, required bool) {
+	service.deviceSessions, service.sessionEnforcer, service.requireDeviceSession = data, enforcer, required
+}
+
 func TestCloudDevicePairingValidatesScopeBeforeNoise(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
 	req := h.request(t)
+	configureDeviceGrants(h.service, nil, nil, nil)
 	if _, err := h.service.PairDevice(ctx, nil, nil); !errors.Is(err, ErrEnforcementUnavailable) {
 		t.Fatalf("unconfigured Device pairing returned %v", err)
 	}
@@ -86,7 +95,7 @@ func TestCloudDevicePairingValidatesScopeBeforeNoise(t *testing.T) {
 	}
 	data := &testDeviceGrants{}
 	deviceClaim := &capturedClaim{}
-	WithDeviceGrants(deviceClaim, data, data)(h.service)
+	configureDeviceGrants(h.service, deviceClaim, data, data)
 	a := proto.Clone(req.Authorization).(*whalereinv1.ExternalAuthorization)
 	a.Purpose = PurposeDevicePairing
 	a.AuthorizationId = "authorize-device"
@@ -145,13 +154,14 @@ func TestCloudDeviceRevocationCompletesOnlyAfterEnforcement(t *testing.T) {
 	h := newHarness(t)
 	data := &testDeviceGrants{exists: true, fail: errors.New("line unavailable")}
 	ctx := context.Background()
+	configureDeviceGrants(h.service, nil, nil, nil)
 	if _, err := h.service.DeviceGrantStatus(ctx, "workspace", "host", "device"); !errors.Is(err, ErrEnforcementUnavailable) {
 		t.Fatalf("unconfigured status returned %v", err)
 	}
 	if err := h.service.RevokeDeviceGrant(ctx, "workspace", "host", "device"); !errors.Is(err, ErrEnforcementUnavailable) {
 		t.Fatalf("unconfigured revocation returned %v", err)
 	}
-	WithDeviceGrants(nil, data, data)(h.service)
+	configureDeviceGrants(h.service, nil, data, data)
 	if state, err := h.service.DeviceGrantStatus(ctx, "workspace", "host", "device"); err != nil || state != "pending" {
 		t.Fatalf("expected pending status, got %q, %v", state, err)
 	}
@@ -190,7 +200,7 @@ func TestConsoleRevocationStaysPendingUntilTheBrokerConfirmsTheFrozenScope(t *te
 	h := newHarness(t)
 	ctx := context.Background()
 	data := &testDeviceGrants{exists: true, fail: errors.New("broker timeout")}
-	WithDeviceGrants(nil, data, data)(h.service)
+	configureDeviceGrants(h.service, nil, data, data)
 
 	if err := h.service.RevokeDeviceGrant(ctx, "workspace", "host", "device"); !errors.Is(err, ErrEnforcementUnavailable) {
 		t.Fatalf("expected a pending enforcement, got %v", err)
@@ -232,7 +242,7 @@ func TestPendingRevocationSurvivesRestartAndFreshnessFailure(t *testing.T) {
 	ctx := context.Background()
 	data := &testDeviceGrants{exists: true, fail: errors.New("broker freshness expired")}
 	first := newHarness(t)
-	WithDeviceGrants(nil, data, data)(first.service)
+	configureDeviceGrants(first.service, nil, data, data)
 	if err := first.service.RevokeDeviceGrant(ctx, "workspace", "host", "device"); !errors.Is(err, ErrEnforcementUnavailable) {
 		t.Fatalf("expected a pending enforcement, got %v", err)
 	}
@@ -240,7 +250,7 @@ func TestPendingRevocationSurvivesRestartAndFreshnessFailure(t *testing.T) {
 	// A restarted Access with the same durable receipt re-issues the frozen
 	// scope; freshness expiry never advances the operation to enforced.
 	second := newHarness(t)
-	WithDeviceGrants(nil, data, data)(second.service)
+	configureDeviceGrants(second.service, nil, data, data)
 	data.fail = nil
 	if err := second.service.RevokeDeviceGrant(ctx, "workspace", "host", "device"); err != nil {
 		t.Fatal(err)
@@ -264,7 +274,7 @@ func TestManagedPairingRequiresMatchingSessionPermission(t *testing.T) {
 	}
 	grants := &testDeviceGrants{}
 	noise := &capturedClaim{}
-	WithDeviceGrants(noise, grants, grants)(h.service)
+	configureDeviceGrants(h.service, noise, grants, grants)
 	a := proto.Clone(req.Authorization).(*whalereinv1.ExternalAuthorization)
 	a.Purpose, a.AuthorizationId, a.OperationId = PurposeDevicePairing, "auth", "operation"
 	a.EnrollmentRevision, a.Precondition, a.DeviceId = "1", "original-session", "device"
@@ -280,7 +290,7 @@ func TestManagedPairingRequiresMatchingSessionPermission(t *testing.T) {
 	}
 	h.service.trust.SessionAuthorityRevision = "serving"
 	data := &sessionFixture{current: permission}
-	WithDeviceSessions(data, &sessionEnforcerFixture{}, true)(h.service)
+	configureDeviceSessions(h.service, data, &sessionEnforcerFixture{}, true)
 	if _, err := h.service.PairDevice(ctx, a, claim); !errors.Is(err, ErrAuthorizationMismatch) {
 		t.Fatalf("missing bearer accepted: %v", err)
 	}

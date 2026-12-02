@@ -971,15 +971,18 @@ func TestManagedHeartbeatRefreshesOnlyCurrentSessionPolicies(t *testing.T) {
 			"client whalerein-session-new-watch device - d1 3 2 connected 50 1000 new\n", nil
 	})
 	manager := newTestManager(t, &fakeStore{}, control, &fakeApplier{}, testPresence(t))
-	manager.SetSessionPolicy(func(_ context.Context, id, deviceID string) (policy.Connection, error) {
+	manager.SetSessionPolicy(func(_ context.Context, id, deviceID string) policy.ManagedResult {
 		if deviceID != "d1" {
 			t.Fatal("wrong Device identity")
 		}
-		if projectionError != nil || id == "old" {
-			return policy.Connection{}, projectionError
+		if projectionError != nil {
+			return policy.ManagedUnavailableResult(projectionError.Error())
 		}
-		return policy.Connection{Kind: policy.KindDevice, DeviceID: deviceID,
-			SessionID: id, SessionRevision: 3, SessionExpiresAt: 2000, Revision: 2}, nil
+		if id == "old" {
+			return policy.ManagedDeniedResult("session is not current")
+		}
+		return policy.ManagedAuthorizedResult(policy.Connection{Kind: policy.KindDevice, DeviceID: deviceID,
+			SessionID: id, SessionRevision: 3, SessionExpiresAt: 2000, Revision: 2})
 	})
 	ctx := context.Background()
 	if err := manager.Heartbeat(ctx); err == nil || len(recorded.snapshot()) != 1 {
@@ -987,7 +990,8 @@ func TestManagedHeartbeatRefreshesOnlyCurrentSessionPolicies(t *testing.T) {
 	}
 	capability = true
 	projectionError = errors.New("no current regional state")
-	if err := manager.Heartbeat(ctx); !errors.Is(err, projectionError) || len(recorded.snapshot()) != 2 {
+	if err := manager.Heartbeat(ctx); err == nil || !strings.Contains(err.Error(), projectionError.Error()) ||
+		len(recorded.snapshot()) != 2 {
 		t.Fatalf("failed projection must not refresh the policy: %+v %v", recorded.snapshot(), err)
 	}
 	projectionError = nil
@@ -1008,5 +1012,21 @@ func TestManagedHeartbeatRefreshesOnlyCurrentSessionPolicies(t *testing.T) {
 		!strings.Contains(strings.Join(got[2].fields, "\n"), "session new\nsession_revision 3\ndeadline_ms 2000") ||
 		!strings.Contains(strings.Join(got[3].fields, "\n"), "client whalerein-session-new\n") {
 		t.Fatalf("unexpected policy scope: %+v", got)
+	}
+}
+
+// External mode cannot start without the managed broker policy publisher: a
+// missing publisher is a startup error, not a silent empty projection.
+func TestValidateManagedSessionsRequiresAPublisher(t *testing.T) {
+	control, _ := newTestControl(t, func(recordedRequest) (string, error) { return "", nil })
+	manager := newTestManager(t, &fakeStore{}, control, &fakeApplier{}, testPresence(t))
+	if err := manager.ValidateManagedSessions(); err == nil {
+		t.Fatal("missing managed broker policy publisher was accepted")
+	}
+	manager.SetSessionPolicy(func(context.Context, string, string) policy.ManagedResult {
+		return policy.ManagedDeniedResult("not used")
+	})
+	if err := manager.ValidateManagedSessions(); err != nil {
+		t.Fatalf("configured publisher rejected: %v", err)
 	}
 }

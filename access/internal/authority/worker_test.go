@@ -218,3 +218,106 @@ func TestRenewWithoutRoutesOrClockIsANoOp(t *testing.T) {
 		t.Fatal("permit published without a route source")
 	}
 }
+
+// The publication pipeline exposes a delivered record only after the Host
+// accepted the exact authority.
+func TestRenewRecordsDeliveredAuthorityState(t *testing.T) {
+	var received *whalereinv1.AuthorityRenewalRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received = &whalereinv1.AuthorityRenewalRequest{}
+		raw, _ := io.ReadAll(r.Body)
+		if err := protojson.Unmarshal(raw, received); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		raw, _ = protojson.Marshal(&whalereinv1.AuthorityRenewalResponse{Authority: &whalereinv1.ScopedAuthority{
+			AuthorityId: "authority-1", SessionId: received.GetSessionId(),
+			HostId: received.GetHostId(), DeviceId: received.GetDeviceId(),
+		}})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(raw)
+	}))
+	defer server.Close()
+	client, err := control.New(control.Config{BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracker := NewTracker()
+	worker := &Worker{
+		Scopes: scopeFake{scopes: []store.AuthorityScope{{
+			HostID: "host", DeviceID: "device", SessionID: "session",
+			GrantGeneration: 7, ProofPublicKey: make([]byte, 32),
+		}}},
+		Routes:       routeFake{"host": {HostId: "host", NodeId: "node-a", Incarnation: "inc-1", Generation: 2}},
+		Control:      client,
+		Publisher:    &publisherFake{},
+		Publications: tracker,
+		NodeID:       "node-a", Incarnation: "inc-1", Environment: "test",
+	}
+	if err := worker.Renew(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	publication, ok := tracker.Publication("host", "device", "session")
+	if !ok || publication.State != PublicationDelivered || publication.AuthorityID != "authority-1" ||
+		publication.GrantGeneration != 7 {
+		t.Fatalf("delivered publication = %+v, ok=%v", publication, ok)
+	}
+}
+
+// A delivery failure is visible with its reason and never becomes delivered,
+// so a managed policy cannot silently authorize from the same scope.
+func TestRenewRecordsFailedAuthorityAndKeepsItVisible(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		raw, _ := protojson.Marshal(&whalereinv1.AuthorityRenewalResponse{Authority: &whalereinv1.ScopedAuthority{
+			AuthorityId: "authority-1", SessionId: "session", HostId: "host", DeviceId: "device",
+		}})
+		_, _ = w.Write(raw)
+	}))
+	defer server.Close()
+	client, err := control.New(control.Config{BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tracker := NewTracker()
+	worker := &Worker{
+		Scopes: scopeFake{scopes: []store.AuthorityScope{{
+			HostID: "host", DeviceID: "device", SessionID: "session",
+			GrantGeneration: 1, ProofPublicKey: make([]byte, 32),
+		}}},
+		Routes:       routeFake{"host": {HostId: "host", NodeId: "node-a", Incarnation: "inc-1", Generation: 1}},
+		Control:      client,
+		Publisher:    &publisherFake{err: context.DeadlineExceeded},
+		Publications: tracker,
+		NodeID:       "node-a", Incarnation: "inc-1", Environment: "test",
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	if err := worker.Renew(context.Background()); err == nil {
+		t.Fatal("delivery failure was hidden")
+	}
+	publication, ok := tracker.Publication("host", "device", "session")
+	if !ok || publication.State != PublicationFailed || publication.Reason == "" {
+		t.Fatalf("failed publication = %+v, ok=%v", publication, ok)
+	}
+}
+
+// A missing or foreign route records an explicit failure instead of leaving an
+// older delivered record usable.
+func TestRenewFailsClosedWhenTheHostRouteIsGone(t *testing.T) {
+	tracker := NewTracker()
+	scope := store.AuthorityScope{
+		HostID: "host", DeviceID: "device", SessionID: "session",
+		GrantGeneration: 1, ProofPublicKey: make([]byte, 32),
+	}
+	tracker.Delivered(scope, "authority-1", time.Now().UTC())
+	worker := &Worker{
+		Scopes: scopeFake{scopes: []store.AuthorityScope{scope}},
+		Routes: routeFake{}, Control: &control.Client{}, Publications: tracker,
+		NodeID: "node-a", Incarnation: "inc-1",
+	}
+	if err := worker.Renew(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	publication, ok := tracker.Publication("host", "device", "session")
+	if !ok || publication.State != PublicationFailed || publication.Reason != "host route is not current" {
+		t.Fatalf("lost route publication = %+v, ok=%v", publication, ok)
+	}
+}

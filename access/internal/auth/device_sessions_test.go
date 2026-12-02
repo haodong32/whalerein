@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/whalerein/whalerein/access/internal/authority"
+	"github.com/whalerein/whalerein/access/internal/policy"
 	"github.com/whalerein/whalerein/access/internal/store"
 )
 
@@ -43,10 +46,12 @@ func TestManagedAuthorizationScopesHTTPAndBroker(t *testing.T) {
 		permit: store.DeviceSession{
 			ID: "native-app-1", DeviceID: "device", AuthorityRevision: "revision",
 			CredentialHash: HashToken("session token"), Revision: 3, ExpiresAt: time.Now().Add(time.Minute),
+			ProofPublicKey: bytes.Repeat([]byte{2}, 32),
 		},
 		hosts: map[string]bool{"eligible": true},
 	}
 	service.sessions = fixture
+	service.authority = deliveredAuthority("eligible", "device", "native-app-1", 1)
 	service.cfg.SessionAuthorityRevision = "revision"
 	service.cfg.RequireDeviceSession = true
 	for _, id := range []string{"eligible", "unrelated"} {
@@ -99,8 +104,8 @@ func TestManagedAuthorizationScopesHTTPAndBroker(t *testing.T) {
 	if _, err := service.AuthenticateDeviceToken(ctx, "session token"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("old authority credential accepted: %v", err)
 	}
-	if policy, err := service.ManagedBrokerPolicy(ctx, identity.SessionID, identity.DeviceID); err != nil || policy.SessionID != "" {
-		t.Fatalf("stale broker policy remained active: %+v %v", policy, err)
+	if result := service.ManagedBrokerPolicy(ctx, identity.SessionID, identity.DeviceID); result.Outcome != policy.ManagedDenied {
+		t.Fatalf("stale managed session outcome = %+v", result)
 	}
 	fixture.err = errors.New("database unavailable")
 	if _, err := service.AuthenticateDeviceToken(ctx, "session token"); !errors.Is(err, fixture.err) {
@@ -112,7 +117,116 @@ func TestManagedAuthorizationScopesHTTPAndBroker(t *testing.T) {
 	if err := service.AuthorizeHost(ctx, identity, "eligible"); !errors.Is(err, fixture.err) {
 		t.Fatalf("authorize store failure classification: %v", err)
 	}
-	if _, err := service.ManagedBrokerPolicy(ctx, identity.SessionID, identity.DeviceID); !errors.Is(err, fixture.err) {
-		t.Fatalf("broker store failure classification: %v", err)
+	if result := service.ManagedBrokerPolicy(ctx, identity.SessionID, identity.DeviceID); result.Outcome != policy.ManagedUnavailable {
+		t.Fatalf("broker store failure became %+v", result)
+	}
+}
+
+// authorityDeliveryFixture is the observable publication pipeline used by the
+// managed policy tests.
+type authorityDeliveryFixture struct {
+	publications map[string]authority.Publication
+}
+
+func (f *authorityDeliveryFixture) Publication(hostID, deviceID, sessionID string) (authority.Publication, bool) {
+	publication, ok := f.publications[hostID+"|"+deviceID+"|"+sessionID]
+	return publication, ok
+}
+
+func deliveredAuthority(hostID, deviceID, sessionID string, generation uint64) *authorityDeliveryFixture {
+	return &authorityDeliveryFixture{publications: map[string]authority.Publication{
+		hostID + "|" + deviceID + "|" + sessionID: {
+			HostID: hostID, DeviceID: deviceID, SessionID: sessionID,
+			GrantGeneration: generation, AuthorityID: "authority-1",
+			State: authority.PublicationDelivered, UpdatedAt: time.Now().UTC(),
+		},
+	}}
+}
+
+// A managed session is usable only after its exact grant's authority reaches
+// the Host. Pending and failed publication are explicit Unavailable results,
+// never an empty but successful policy.
+func TestManagedBrokerPolicyRequiresDeliveredAuthority(t *testing.T) {
+	service, fs, _, _ := newService(t)
+	ctx := context.Background()
+	fixture := &managedAuthFixture{
+		permit: store.DeviceSession{
+			ID: "session", DeviceID: "device", AuthorityRevision: "revision",
+			CredentialHash: HashToken("session token"), Revision: 2, ExpiresAt: time.Now().Add(time.Minute),
+			ProofPublicKey: bytes.Repeat([]byte{2}, 32),
+		},
+		hosts: map[string]bool{"host": true},
+	}
+	service.sessions = fixture
+	service.cfg.SessionAuthorityRevision = "revision"
+	fs.grants[grantKey("host", "device")] = true
+
+	service.authority = &authorityDeliveryFixture{publications: map[string]authority.Publication{
+		"host|device|session": {
+			HostID: "host", DeviceID: "device", SessionID: "session",
+			GrantGeneration: 1, State: authority.PublicationPending,
+		},
+	}}
+	result := service.ManagedBrokerPolicy(ctx, "session", "device")
+	if result.Outcome != policy.ManagedUnavailable || len(result.Connection.Entries) != 0 {
+		t.Fatalf("pending authority was advertised: %+v", result)
+	}
+
+	service.authority = &authorityDeliveryFixture{publications: map[string]authority.Publication{
+		"host|device|session": {
+			HostID: "host", DeviceID: "device", SessionID: "session",
+			GrantGeneration: 1, State: authority.PublicationFailed, Reason: "host timeout",
+		},
+	}}
+	result = service.ManagedBrokerPolicy(ctx, "session", "device")
+	if result.Outcome != policy.ManagedUnavailable || !strings.Contains(result.Reason, "host timeout") {
+		t.Fatalf("failed authority was not visible: %+v", result)
+	}
+
+	// A delivered record for a superseded grant does not authorize the current
+	// grant generation.
+	service.authority = deliveredAuthority("host", "device", "session", 2)
+	result = service.ManagedBrokerPolicy(ctx, "session", "device")
+	if result.Outcome != policy.ManagedUnavailable {
+		t.Fatalf("stale delivered authority authorized a replacement grant: %+v", result)
+	}
+
+	service.authority = deliveredAuthority("host", "device", "session", 1)
+	result = service.ManagedBrokerPolicy(ctx, "session", "device")
+	if result.Outcome != policy.ManagedAuthorized || result.Connection.SessionID != "session" {
+		t.Fatalf("delivered authority did not authorize: %+v", result)
+	}
+	var granted bool
+	for _, entry := range result.Connection.Entries {
+		if entry.HostID == "host" && strings.Contains(entry.Filter, "/h/host/d/device/event") {
+			granted = true
+		}
+	}
+	if !granted {
+		t.Fatalf("managed policy omitted the Host grant: %+v", result.Connection.Entries)
+	}
+}
+
+// A managed session without a proof key is ineligible for any authority
+// delivery, so it can never be projected as an authorized broker policy.
+func TestManagedBrokerPolicyRejectsAManagedSessionWithoutAProofKey(t *testing.T) {
+	service, fs, _, _ := newService(t)
+	ctx := context.Background()
+	service.sessions = &managedAuthFixture{
+		permit: store.DeviceSession{
+			ID: "session", DeviceID: "device", AuthorityRevision: "revision",
+			CredentialHash: HashToken("session token"), Revision: 2, ExpiresAt: time.Now().Add(time.Minute),
+		},
+		hosts: map[string]bool{"host": true},
+	}
+	service.cfg.SessionAuthorityRevision = "revision"
+	fs.grants[grantKey("host", "device")] = true
+	service.authority = deliveredAuthority("host", "device", "session", 1)
+
+	result := service.ManagedBrokerPolicy(ctx, "session", "device")
+	if result.Outcome != policy.ManagedUnavailable ||
+		!strings.Contains(result.Reason, "proof key") ||
+		len(result.Connection.Entries) != 0 {
+		t.Fatalf("a session without a proof key was projected: %+v", result)
 	}
 }

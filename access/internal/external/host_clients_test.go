@@ -34,6 +34,13 @@ func (f *hostClientsFixture) PublishAndAwait(_ context.Context, _ string, reques
 	return f.observe(request)
 }
 
+func hostClientsService(grants HostClientGrants, probe HostClientProbe, presence HostPresence) *Service {
+	return &Service{
+		trust: Trust{}, hostClientGrants: grants, hostClientProbe: probe, hostPresence: presence,
+		now: func() time.Time { return time.Unix(1, 0) },
+	}
+}
+
 func TestHostClientsUsesOnlyMatchingConfirmedGrantsAndCurrentHostEvidence(t *testing.T) {
 	body, err := proto.Marshal(&whalereinv1.HostClients{ObservingDeviceIds: []string{"device-2", "device-foreign"}})
 	if err != nil {
@@ -96,7 +103,7 @@ func TestHostClientsUsesOnlyMatchingConfirmedGrantsAndCurrentHostEvidence(t *tes
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &hostClientsFixture{ids: []string{"device-1", "device-2"}, online: tc.online, known: tc.known, observe: tc.observe}
-			s := New(Trust{}, nil, "", WithHostClients(f, f, f))
+			s := hostClientsService(f, f, f)
 			got, err := s.HostClients(context.Background(), "workspace-1", "host-1", "3")
 			want := HostClientList{Presence: tc.presence, Devices: []HostClient{
 				{DeviceID: "device-1"}, {DeviceID: "device-2", Connected: tc.wantConnected},
@@ -107,7 +114,7 @@ func TestHostClientsUsesOnlyMatchingConfirmedGrantsAndCurrentHostEvidence(t *tes
 		})
 	}
 	f := &hostClientsFixture{grantError: store.ErrNotFound}
-	s := New(Trust{}, nil, "", WithHostClients(f, f, f))
+	s := hostClientsService(f, f, f)
 	if _, err := s.HostClients(context.Background(), "foreign", "host-1", "3"); !errors.Is(err, store.ErrNotFound) || f.calls != 0 {
 		t.Fatalf("foreign workspace reached Host: err=%v calls=%d", err, f.calls)
 	}
@@ -130,7 +137,7 @@ func TestHostClientsOlderHostWithoutObservationsKeepsPairedRowsUnconnected(t *te
 			}, nil
 		},
 	}
-	s := New(Trust{}, nil, "", WithHostClients(f, f, f))
+	s := hostClientsService(f, f, f)
 	got, err := s.HostClients(context.Background(), "workspace", "host", "1")
 	want := HostClientList{Presence: "known", Devices: []HostClient{
 		{DeviceID: "device-1"}, {DeviceID: "device-2"},
@@ -144,7 +151,7 @@ func TestHostClientsOlderHostWithoutObservationsKeepsPairedRowsUnconnected(t *te
 // observation instead of presenting the paired rows as connected.
 func TestHostClientsWithoutPresenceSourceReportsUnavailable(t *testing.T) {
 	f := &hostClientsFixture{ids: []string{"device-1"}}
-	s := New(Trust{}, nil, "", WithHostClients(f, f, nil))
+	s := hostClientsService(f, f, nil)
 	got, err := s.HostClients(context.Background(), "workspace", "host", "1")
 	if err != nil || got.Presence != "unavailable" || len(got.Devices) != 1 || got.Devices[0].Connected {
 		t.Fatalf("missing presence source = %+v, err=%v", got, err)

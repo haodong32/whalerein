@@ -86,7 +86,12 @@ func TestCloudDeviceRevocationRetryAfterLostAcknowledgementIsIdempotent(t *testi
 	}
 
 	enforcer := &lostAckEnforcer{data: data, loseAck: true}
-	service := external.New(external.Trust{}, data, "", external.WithDeviceGrants(nil, data, enforcer))
+	deps := externalDependencies(external.Trust{}, data, "")
+	deps.DeviceGrants, deps.DeviceEnforcer = data, enforcer
+	service, err := external.New(deps)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := service.RevokeDeviceGrant(ctx, workspace, "host-a", device); !errors.Is(err, external.ErrEnforcementUnavailable) {
 		t.Fatalf("lost acknowledgement should stay pending, got %v", err)
 	}

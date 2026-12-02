@@ -414,6 +414,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		return err
 	}
 
+	var authorityPublications *authority.Tracker
 	authDeps := auth.Dependencies{
 		Store:     db.Control(),
 		Admission: admissionService,
@@ -437,7 +438,9 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		},
 	}
 	if cfg.Mode == "external" {
+		authorityPublications = authority.NewTracker()
 		authDeps.Sessions = db.Control()
+		authDeps.AuthorityDelivery = authorityPublications
 	}
 	authService, err := auth.New(authDeps)
 	if err != nil {
@@ -592,8 +595,14 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	readiness.Add("database", diagnostics.DatabaseReadiness(db))
 	serverready.AddChecks(readiness, service, presence, storageChecks)
 
-	if cfg.Mode == "external" && cfg.External.SessionAuthorityRevision != "" {
+	if cfg.Mode == "external" {
+		// Cloud mode has managed sessions and one explicit broker policy
+		// publisher. A missing publisher must stop startup, not surface as a
+		// runtime reconcile error.
 		lineManager.SetSessionPolicy(authService.ManagedBrokerPolicy)
+		if err := lineManager.ValidateManagedSessions(); err != nil {
+			return fmt.Errorf("external mode: %w", err)
+		}
 	}
 	var externalService *external.Service
 	if cfg.Mode == "external" {
@@ -601,13 +610,27 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		if err != nil {
 			return err
 		}
-		externalService = external.New(trust, db, cfg.External.MQTTURL,
-			external.WithNodeIdentity(cfg.External.NodeID, cfg.External.Incarnation),
-			authorityOptions(trust),
-			external.WithHostEnforcer(authService),
-			external.WithDeviceGrants(pairingService, db, authService),
-			external.WithHostClients(db, service, presence),
-			external.WithDeviceSessions(db, service, cfg.External.RequireDeviceSession))
+		externalService, err = external.New(external.Dependencies{
+			Trust:                 trust,
+			Store:                 db,
+			MQTTURL:               cfg.External.MQTTURL,
+			NodeID:                cfg.External.NodeID,
+			Incarnation:           cfg.External.Incarnation,
+			AuthorityPublicKey:    authorityPublicKey(trust),
+			HostEnforcer:          authService,
+			DevicePairing:         pairingService,
+			DeviceGrants:          db,
+			DeviceEnforcer:        authService,
+			HostClientGrants:      db,
+			HostClientProbe:       service,
+			HostPresence:          presence,
+			DeviceSessions:        db,
+			DeviceSessionEnforcer: service,
+			RequireDeviceSession:  cfg.External.RequireDeviceSession,
+		})
+		if err != nil {
+			return fmt.Errorf("external service: %w", err)
+		}
 		logger.Info("external account mode enabled", "issuer", trust.Issuer, "region", trust.Region)
 	}
 
@@ -715,7 +738,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			if externalService != nil {
 				publisher = externalService
 			}
-			startAuthorityWorker(runCtx, controlClient, db, routeService, publisher, cfg, logger)
+			startAuthorityWorker(runCtx, controlClient, db, routeService, publisher, authorityPublications, cfg, logger)
 			if storageEnabled {
 				go relay.RunObjectStorage(runCtx, storageWorker(storageService, relayService), stager, cfg.Storage.CleanupInterval.D(), logger)
 			}
@@ -737,21 +760,26 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		}, logger, 10*time.Second)
 }
 
-func authorityOptions(trust external.Trust) external.Option {
+func authorityPublicKey(trust external.Trust) []byte {
 	if len(trust.Keys) == 0 {
-		return external.WithAuthorityPublicKey(nil)
+		return nil
 	}
-	return external.WithAuthorityPublicKey(trust.Keys[0].PublicKey)
+	return trust.Keys[0].PublicKey
 }
 
 func startAuthorityWorker(ctx context.Context, client *control.Client, db *store.Store,
-	routes *route.Service, publisher authority.Publisher, cfg config.Config, logger *slog.Logger) {
+	routes *route.Service, publisher authority.Publisher, publications *authority.Tracker,
+	cfg config.Config, logger *slog.Logger) {
 	if client == nil || cfg.External.SessionEnvironment == "" {
 		return
 	}
+	if publications == nil {
+		publications = authority.NewTracker()
+	}
 	worker := &authority.Worker{
 		Scopes: db, Routes: routes, Control: client, Publisher: publisher,
-		NodeID: cfg.External.NodeID, Incarnation: cfg.External.Incarnation,
+		Publications: publications,
+		NodeID:       cfg.External.NodeID, Incarnation: cfg.External.Incarnation,
 		Environment: cfg.External.SessionEnvironment, Logger: logger,
 	}
 	go worker.Run(ctx)

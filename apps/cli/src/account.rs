@@ -2,7 +2,7 @@ use serde_json::json;
 use whalerein_core::api::{AccountState, ClientService, Core, CoreResult, DeviceAccess};
 
 use crate::cli::Command;
-use crate::output::{render_account_hosts, CliOutcome};
+use crate::output::{account_hosts_data, render_account_hosts, CliOutcome};
 
 pub(crate) async fn run(core: &Core, command: &Command) -> CoreResult<CliOutcome> {
     Ok(match command {
@@ -62,26 +62,18 @@ pub(crate) async fn run(core: &Core, command: &Command) -> CoreResult<CliOutcome
         }
         Command::Hosts => {
             let hosts = core.account_hosts().await?;
-            let mut probes = std::collections::BTreeMap::new();
-            for host in &hosts {
-                let state = match core.connect_host(&host.host_id).await {
-                    Ok(snapshot) => {
-                        let mut value = snapshot.state.as_str().to_owned();
-                        if let Some(code) = snapshot.code {
-                            value.push_str(" (");
-                            value.push_str(&code);
-                            value.push(')');
-                        }
-                        value
-                    }
-                    Err(error) => format!("unavailable ({})", error.code()),
-                };
-                probes.insert(host.host_id.clone(), state);
+            // One resolution path for every row: the same live probe and
+            // last-known fallback `host status` uses. The Cloud directory's
+            // presence flag never becomes the connection answer.
+            let mut rows = Vec::with_capacity(hosts.len());
+            for host in hosts {
+                let observation = core.observe_host_connection(&host.host_id).await;
+                rows.push((host, observation));
             }
             CliOutcome::success(
                 command,
-                json!({"hosts": hosts, "connections": probes}),
-                crate::output::render_account_hosts_with_connections(&hosts, &probes),
+                account_hosts_data(&rows),
+                render_account_hosts(&rows),
             )
         }
         Command::AccountSessions => {

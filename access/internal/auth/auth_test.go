@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/whalerein/whalerein/access/internal/authority"
 	"github.com/whalerein/whalerein/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/access/internal/store"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
@@ -526,6 +527,18 @@ func TestNewRejectsMissingRequiredDependencies(t *testing.T) {
 	}
 	if _, err := New(Dependencies{Store: newFakeStore(), Admission: newFakeAdmission(newFakeStore()), Enforcer: &fakeEnforcer{}, Presence: &fakePresence{}}); err == nil {
 		t.Fatal("expected transport error")
+	}
+	complete := Dependencies{
+		Store: newFakeStore(), Admission: newFakeAdmission(newFakeStore()), Enforcer: &fakeEnforcer{},
+		Presence: &fakePresence{}, Transport: &fakeTransport{},
+	}
+	complete.Sessions = &managedAuthFixture{}
+	if _, err := New(complete); err == nil {
+		t.Fatal("managed sessions without publication delivery were accepted")
+	}
+	complete.AuthorityDelivery = authority.NewTracker()
+	if _, err := New(complete); err != nil {
+		t.Fatalf("managed sessions with publication delivery rejected: %v", err)
 	}
 }
 

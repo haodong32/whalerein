@@ -982,6 +982,23 @@ fn host_status_probes_the_local_connection_without_a_watch() {
     let value = outcome(&result, 0);
     assert_eq!(value["data"]["host_id"], host_id.as_str());
     assert_eq!(value["data"]["connection"]["state"], "connected");
+    assert_eq!(value["data"]["connection"]["observed"], "live");
+}
+
+#[test]
+fn host_status_reports_an_unavailable_probe_with_its_code_not_a_guess() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = selected(temp.path(), "standalone");
+    let result = invocation(&config)
+        .args(["host", "status", "--host", "host-1"])
+        .output()
+        .unwrap();
+    let value = outcome(&result, 0);
+    assert_eq!(value["data"]["host_id"], "host-1");
+    assert_eq!(value["data"]["connection"]["state"], "unavailable");
+    assert_eq!(value["data"]["connection"]["code"], "not_paired");
+    assert_eq!(value["data"]["connection"]["observed"], "unavailable");
+    assert_eq!(value["data"]["connection"]["since_unix_ms"], Value::Null);
 }
 
 #[test]

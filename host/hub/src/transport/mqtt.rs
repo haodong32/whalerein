@@ -159,10 +159,19 @@ pub async fn run(
     let topics = Topics::new(router.host_id());
     let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::unbounded_channel();
     router.set_outbox(outbound_tx);
+    let mut reconnecting = false;
     loop {
         if *shutdown.borrow() {
             return Ok(());
         }
+        // A channel is scoped to the broker connection that authenticated it.
+        // Clear the previous connection's channels and watches before any new
+        // connection can be mistaken for them. The first connection owns no
+        // earlier state.
+        if reconnecting {
+            router.reset_connection();
+        }
+        reconnecting = true;
         let mut options = MqttOptions::new(&config.client_id, &config.host, config.port);
         options.set_keep_alive(config.keep_alive);
         options.set_clean_start(false);
@@ -173,6 +182,10 @@ pub async fn run(
             options.set_transport(transport);
         }
         let (client, mut eventloop) = AsyncClient::new(options, 64);
+        // One stable generation identifies this broker connection; every
+        // HostReady advertisement for it (connect, presence, closing) reuses
+        // it while a reconnect mints the next monotonic value.
+        let connection_generation = super::router::next_receive_generation();
         let mut ready = false;
         let mut presence = tokio::time::interval(Duration::from_secs(10));
         presence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -190,7 +203,7 @@ pub async fn run(
                             request_id: String::new(),
                             host_id: router.host_id().to_string(),
                             status: OnlineStatus::Succeeded as i32,
-                            result_body: host_ready(&router, true).encode_to_vec(),
+                            result_body: host_ready(&router, true, connection_generation).encode_to_vec(),
                             protocol_version: super::router::APPLICATION_PROTOCOL,
                             relay_version: outgoing_epoch(),
                             completed_at_unix_ms: crate::util::now_unix_ms(),
@@ -204,8 +217,11 @@ pub async fn run(
                     }
                 }
                 _ = presence.tick() => {
+                    // Release channels (and their watches) once a disconnected
+                    // Device's channel expires, even if no new handshake arrives.
+                    router.prune_expired();
                     if ready {
-                        let ready_body = host_ready(&router, false);
+                        let ready_body = host_ready(&router, false, connection_generation);
                         let result = HostResult {
                             request_id: String::new(),
                             host_id: router.host_id().to_string(),
@@ -229,7 +245,7 @@ pub async fn run(
                             }
                             let _ = client.subscribe(&topics.self_status_request, QoS::AtLeastOnce).await;
                             ready = true;
-                            let ready_body = host_ready(&router, false);
+                            let ready_body = host_ready(&router, false, connection_generation);
                             let result = HostResult {
                                 request_id: String::new(),
                                 host_id: router.host_id().to_string(),
@@ -292,7 +308,7 @@ pub async fn run(
     }
 }
 
-fn host_ready(router: &HostRouter, closing: bool) -> HostReady {
+fn host_ready(router: &HostRouter, closing: bool, connection_generation: u64) -> HostReady {
     let mut ready = HostReady {
         host_id: router.host_id().to_string(),
         connected_at_unix_ms: crate::util::now_unix_ms(),
@@ -306,7 +322,7 @@ fn host_ready(router: &HostRouter, closing: bool) -> HostReady {
                 reserved_bytes: 32 * 1024 * 1024,
                 transfer_timeout_ms: 120_000,
             }),
-            connection_generation: crate::util::now_unix_ms() as u64,
+            connection_generation,
             relay_version: outgoing_epoch(),
         }),
         relay_version: outgoing_epoch(),
@@ -430,8 +446,16 @@ mod retry_tests {
             "host-1",
             crate::transport::crypto::HostIdentity::generate(),
         );
-        assert!(host_ready(&router, true).route_closing);
-        assert!(!host_ready(&router, false).route_closing);
+        let generation = crate::transport::router::next_receive_generation();
+        assert_eq!(
+            host_ready(&router, true, generation)
+                .receive
+                .expect("receive advertisement")
+                .connection_generation,
+            generation
+        );
+        assert!(host_ready(&router, true, generation).route_closing);
+        assert!(!host_ready(&router, false, generation).route_closing);
         let (sender, receiver) = watch::channel(false);
         let config = MqttConfig {
             host: "127.0.0.1".into(),

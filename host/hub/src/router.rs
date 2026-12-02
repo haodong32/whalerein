@@ -2943,7 +2943,15 @@ async fn forward_watch(
     sender: mpsc::Sender<RoutedEvent>,
 ) {
     loop {
-        let Some(event) = stream.events.recv().await else {
+        // The receiver belongs to the transport watch. When it is dropped (a
+        // channel close, an explicit unwatch, a replacement watch, or a
+        // revocation) this task must stop even while the adapter stream is
+        // idle, otherwise the Isolation permit would outlive the watch.
+        let event = tokio::select! {
+            _ = sender.closed() => return,
+            event = stream.events.recv() => event,
+        };
+        let Some(event) = event else {
             return;
         };
         let grant_active = matches!(

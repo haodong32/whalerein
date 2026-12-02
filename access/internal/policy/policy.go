@@ -48,6 +48,42 @@ type Connection struct {
 	Entries          []Entry
 }
 
+// ManagedOutcome is the explicit result of projecting a managed Device
+// session. A caller must branch on the outcome instead of treating an empty
+// Connection as a successful projection.
+type ManagedOutcome string
+
+// Managed session outcomes.
+const (
+	ManagedAuthorized  ManagedOutcome = "authorized"
+	ManagedDenied      ManagedOutcome = "denied"
+	ManagedUnavailable ManagedOutcome = "unavailable"
+)
+
+// ManagedResult is the explicit managed-session policy projection. Only
+// ManagedAuthorized carries a usable connection; Denied and Unavailable carry
+// a stable reason and never authorize traffic.
+type ManagedResult struct {
+	Outcome    ManagedOutcome
+	Connection Connection
+	Reason     string
+}
+
+// ManagedAuthorizedResult returns a usable policy for the current grants.
+func ManagedAuthorizedResult(connection Connection) ManagedResult {
+	return ManagedResult{Outcome: ManagedAuthorized, Connection: connection}
+}
+
+// ManagedDeniedResult reports that the session is no longer authorized.
+func ManagedDeniedResult(reason string) ManagedResult {
+	return ManagedResult{Outcome: ManagedDenied, Reason: reason}
+}
+
+// ManagedUnavailableResult reports that current authority could not be proven.
+func ManagedUnavailableResult(reason string) ManagedResult {
+	return ManagedResult{Outcome: ManagedUnavailable, Reason: reason}
+}
+
 // Revision packs the durable generation counters into one monotonic value per
 // Host/device scope. Device-wide revocation rises in the high component,
 // Host-scoped revocation in the middle and re-pairing in the low component, so
