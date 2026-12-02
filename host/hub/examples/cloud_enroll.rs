@@ -40,6 +40,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = CloudEnrollment::new(
         CloudEnrollmentConfig {
             api_origin: args[0].clone(),
+            issuer: std::env::var("WHALEREIN_CLOUD_ISSUER").unwrap_or_else(|_| args[0].clone()),
             host_id: args[1].clone(),
             display_name: "WhaleRein Hub".into(),
             locale: "en".into(),

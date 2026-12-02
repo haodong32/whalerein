@@ -82,14 +82,17 @@ impl CloudEnvironment {
         match self {
             Self::Local => CatalogEntry {
                 api_origin: "https://app.whalerein.test",
+                issuer: "https://auth.whalerein.test/oidc",
                 service: "official-local",
             },
             Self::Staging => CatalogEntry {
                 api_origin: "https://app.staging.whalerein.com",
+                issuer: "https://auth.staging.whalerein.com/oidc",
                 service: "official-staging",
             },
             Self::Production => CatalogEntry {
                 api_origin: "https://app.whalerein.com",
+                issuer: "https://login.whalerein.com/oidc",
                 service: "official-production",
             },
         }
@@ -100,6 +103,7 @@ impl CloudEnvironment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CatalogEntry {
     pub api_origin: &'static str,
+    pub issuer: &'static str,
     pub service: &'static str,
 }
 
@@ -236,6 +240,7 @@ pub fn enrollment_client(
     CloudEnrollment::new(
         CloudEnrollmentConfig {
             api_origin: catalog.api_origin.to_string(),
+            issuer: catalog.issuer.to_string(),
             host_id: host_id.to_string(),
             display_name: "WhaleRein Hub".to_string(),
             locale: "en".to_string(),
@@ -567,6 +572,7 @@ mod tests {
             incarnation: "1".to_string(),
             authority_public_key: "authority".to_string(),
             access_origin: "https://access.example".to_string(),
+            issuer: "https://cloud.example".to_string(),
             workspace_id: "ws".to_string(),
             region: "local".to_string(),
             service: service.to_string(),
@@ -690,6 +696,7 @@ mod tests {
             CloudEnvironment::Local.catalog(),
             CatalogEntry {
                 api_origin: "https://app.whalerein.test",
+                issuer: "https://auth.whalerein.test/oidc",
                 service: "official-local",
             }
         );
@@ -697,6 +704,7 @@ mod tests {
             CloudEnvironment::Staging.catalog(),
             CatalogEntry {
                 api_origin: "https://app.staging.whalerein.com",
+                issuer: "https://auth.staging.whalerein.com/oidc",
                 service: "official-staging",
             }
         );
@@ -704,6 +712,7 @@ mod tests {
             CloudEnvironment::Production.catalog(),
             CatalogEntry {
                 api_origin: "https://app.whalerein.com",
+                issuer: "https://login.whalerein.com/oidc",
                 service: "official-production",
             }
         );
@@ -889,6 +898,7 @@ mod tests {
         let client = CloudEnrollment::new(
             CloudEnrollmentConfig {
                 api_origin: origin.clone(),
+                issuer: origin.clone(),
                 host_id: host_id.to_string(),
                 display_name: "WhaleRein Hub".to_string(),
                 locale: "en".to_string(),

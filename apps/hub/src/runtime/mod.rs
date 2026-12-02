@@ -475,6 +475,7 @@ mod tests {
             // Thirty-two zero bytes in URL-safe base64.
             authority_public_key: "A".repeat(43),
             access_origin: "https://access.example".to_string(),
+            issuer: "https://cloud.example".to_string(),
             workspace_id: "ws".to_string(),
             region: "local".to_string(),
             service: "service".to_string(),

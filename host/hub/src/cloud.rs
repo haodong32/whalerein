@@ -20,6 +20,8 @@ const USER_AGENT: &str = "whalerein-hub";
 #[derive(Clone)]
 pub struct CloudEnrollmentConfig {
     pub api_origin: String,
+    /// Account-service issuer that signs managed scoped authorities.
+    pub issuer: String,
     pub host_id: String,
     pub display_name: String,
     pub locale: String,
@@ -59,6 +61,8 @@ pub struct BrokerCredential {
     pub incarnation: String,
     pub authority_public_key: String,
     pub access_origin: String,
+    /// Cloud control-plane origin that signs managed scoped authorities.
+    pub issuer: String,
     pub workspace_id: String,
     pub region: String,
     pub service: String,
@@ -176,7 +180,8 @@ impl CloudEnrollment {
         Ok(Self {
             http,
             config: CloudEnrollmentConfig {
-                api_origin: origin,
+                api_origin: origin.clone(),
+                issuer: origin,
                 ..config
             },
             identity,
@@ -529,6 +534,7 @@ impl CloudEnrollment {
             authority_public_key: string_field(&credential, "authorityPublicKey")
                 .unwrap_or_default(),
             access_origin: access_origin.to_string(),
+            issuer: self.config.issuer.clone(),
             workspace_id: approved
                 .authorization
                 .get("workspaceId")
@@ -752,6 +758,7 @@ impl CloudEnrollment {
         }
         let mut credential = credential_from_json(&payload)?;
         credential.access_origin = recovered.access_origin.clone();
+        credential.issuer = self.config.issuer.clone();
         credential.workspace_id = recovered
             .authorization
             .get("workspaceId")
@@ -828,6 +835,7 @@ fn credential_from_json(payload: &Value) -> Result<BrokerCredential, CloudError>
         incarnation: string_field(credential, "incarnation").unwrap_or_default(),
         authority_public_key: string_field(credential, "authorityPublicKey").unwrap_or_default(),
         access_origin: String::new(),
+        issuer: String::new(),
         workspace_id: String::new(),
         region: String::new(),
         service: String::new(),
@@ -1049,7 +1057,8 @@ mod tests {
 
         let client = CloudEnrollment::new(
             CloudEnrollmentConfig {
-                api_origin: origin,
+                api_origin: origin.clone(),
+                issuer: origin,
                 host_id: "host-cloud-1".into(),
                 display_name: "Local Mac".into(),
                 locale: "en".into(),
@@ -1077,6 +1086,7 @@ mod tests {
         let identity = HostIdentity::generate();
         let config = |origin: &str, host: &str| CloudEnrollmentConfig {
             api_origin: origin.into(),
+            issuer: origin.into(),
             host_id: host.into(),
             display_name: "Mac".into(),
             locale: "en".into(),
@@ -1104,6 +1114,7 @@ mod tests {
         let client = CloudEnrollment::new(
             CloudEnrollmentConfig {
                 api_origin: "http://127.0.0.1:1".into(),
+                issuer: "http://127.0.0.1:1".into(),
                 host_id: "host-cloud-1".into(),
                 display_name: "Mac".into(),
                 locale: "en".into(),
@@ -1183,6 +1194,7 @@ mod tests {
         let client = CloudEnrollment::new(
             CloudEnrollmentConfig {
                 api_origin: origin.clone(),
+                issuer: origin.clone(),
                 host_id: "host-cloud-1".into(),
                 display_name: "Mac".into(),
                 locale: "en".into(),
@@ -1244,7 +1256,8 @@ mod tests {
         });
         let client = CloudEnrollment::new(
             CloudEnrollmentConfig {
-                api_origin: origin,
+                api_origin: origin.clone(),
+                issuer: origin,
                 host_id: "host-cloud-1".into(),
                 display_name: "Mac".into(),
                 locale: "en".into(),
@@ -1338,7 +1351,8 @@ mod tests {
         });
         let client = CloudEnrollment::new(
             CloudEnrollmentConfig {
-                api_origin: origin,
+                api_origin: origin.clone(),
+                issuer: origin,
                 host_id: "host-cloud-1".into(),
                 display_name: "Mac".into(),
                 locale: "en".into(),
@@ -1416,6 +1430,7 @@ mod tests {
         let client = CloudEnrollment::new(
             CloudEnrollmentConfig {
                 api_origin: origin.clone(),
+                issuer: origin.clone(),
                 host_id: "host-cloud-1".into(),
                 display_name: "Host".into(),
                 locale: "en".into(),
@@ -1466,6 +1481,7 @@ mod tests {
             incarnation: String::new(),
             authority_public_key: String::new(),
             access_origin: "https://a".into(),
+            issuer: "https://cloud.example".into(),
             workspace_id: "ws-1".into(),
             region: "local".into(),
             service: "s".into(),

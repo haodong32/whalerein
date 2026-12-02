@@ -151,6 +151,13 @@ pub struct CloudRoute {
     pub node_id: String,
     pub incarnation: String,
     pub generation: u64,
+    /// Workspace the Host enrolled into. A scoped authority for another
+    /// workspace must never be staged.
+    pub workspace_id: String,
+    /// Trusted permit issuer (the Cloud control plane origin).
+    pub issuer: String,
+    /// Access service origin the permit was issued for.
+    pub audience: String,
 }
 
 pub struct CloudRouteProof {
@@ -1313,6 +1320,20 @@ impl HostRouter {
                 "host mismatch",
             ));
         }
+        // The Broker's Message Expiry Interval is advisory to us: the Host
+        // enforces the actual application deadline independently so a packet
+        // already in flight at the deadline is never dispatched. Revocation is
+        // the exception: an expired notice must still release access.
+        if kind != RequestKind::Revocation
+            && request_is_expired(request.expires_at_unix_ms, crate::util::now_unix_ms())
+        {
+            return Some(self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Expired,
+                "request expired",
+            ));
+        }
         match kind {
             RequestKind::Handshake => Some(self.handshake(request).await),
             RequestKind::Query | RequestKind::Command => Some(self.encrypted(request).await),
@@ -1349,11 +1370,33 @@ impl HostRouter {
                 )
             }
         };
-        if authority.host_id != self.host_id
-            || authority.device_id != request.device_id
-            || authority.session_id.is_empty()
-            || authority.expires_at_unix_ms <= crate::util::now_unix_ms()
-            || authority.issued_at_unix_ms > crate::util::now_unix_ms()
+        let route = self
+            .cloud_route
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(route) = route else {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Unavailable,
+                "cloud route is unavailable",
+            );
+        };
+        // A staged permit may only be used by the exact Host, Device, App
+        // session, workspace, service and serving route this process owns.
+        // The signature proves Central issued it; this check proves it was
+        // issued *for here*.
+        let now = crate::util::now_unix_ms();
+        if !authority_scope_matches(
+            &self.host_id,
+            &authority,
+            &route,
+            &request.device_id,
+            &authority.session_id,
+        ) || authority.expires_at_unix_ms <= now
+            || authority.issued_at_unix_ms <= 0
+            || authority.issued_at_unix_ms > now
         {
             return self.reply(
                 &request,
@@ -2185,6 +2228,14 @@ impl HostRouter {
     }
 
     async fn encrypted(&self, request: HostRequest) -> HostResult {
+        if request_is_expired(request.expires_at_unix_ms, crate::util::now_unix_ms()) {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Expired,
+                "request expired",
+            );
+        }
         let mut body = request.body.clone();
         if body.is_empty() {
             let Some(reference) = request.body_reference.as_ref() else {
@@ -2258,6 +2309,53 @@ impl HostRouter {
                 ErrorCode::Forbidden,
                 "device revoked",
             );
+        }
+        // A managed App session that expects a proof is authorized only by an
+        // installed, unexpired Cloud-signed authority for this exact Host,
+        // Device, session, route and workspace. This runs before decrypting
+        // the frame or touching any Hub state.
+        if request.proof_expected {
+            let denied = |detail: &str| {
+                self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::Unauthorized,
+                    detail,
+                )
+            };
+            let session_id = request.device_session_id.trim();
+            if session_id.is_empty() {
+                return denied("session authority required");
+            }
+            let authority = self
+                .session_authorities
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(session_id)
+                .cloned();
+            let Some(authority) = authority else {
+                return denied("session authority required");
+            };
+            if request_is_expired(authority.expires_at_unix_ms, crate::util::now_unix_ms()) {
+                return denied("session authority expired");
+            }
+            let route = self
+                .cloud_route
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            let Some(route) = route else {
+                return denied("session authority is not bound to a route");
+            };
+            if !authority_scope_matches(
+                &self.host_id,
+                &authority,
+                &route,
+                &request.device_id,
+                session_id,
+            ) {
+                return denied("session authority scope mismatch");
+            }
         }
         let channel = match self.channel_registry.open_channel(
             &request.channel_id,
@@ -3203,10 +3301,14 @@ impl HostRouter {
 
     fn list_sources(&self, device: &DeviceId) -> Result<ResponsePayload, (ErrorCode, String)> {
         let catalog = self.hub.catalog(device).map_err(hub_error)?;
+        // Every checked instance advances its own visibility generation, so the
+        // catalog must report the greatest generation in force. Taking the
+        // first row would hide a change to any later instance.
         let generation = catalog
             .instances
-            .first()
+            .iter()
             .map(|instance| instance.visibility_generation)
+            .max()
             .unwrap_or(0);
         let instances = catalog
             .instances
@@ -3276,22 +3378,48 @@ impl HostRouter {
             0 => 200usize,
             value => (value as usize).clamp(1, 200),
         };
-        let start = request
+        // Inventory order follows `updated_at`, so a source event between two
+        // pages can resequence the list. A cursor therefore carries the digest
+        // of the exact snapshot it came from; a changed snapshot is reported
+        // instead of resuming at a shifted position and omitting sessions.
+        let snapshot = session_snapshot_digest(&public_id, &list.sessions);
+        let start = match request
             .cursor
             .as_deref()
             .filter(|cursor| !cursor.is_empty())
-            .and_then(|cursor| {
-                list.sessions
+        {
+            None => 0,
+            Some(cursor) => {
+                let Some((cursor_snapshot, last_session)) = decode_session_cursor(cursor) else {
+                    return Err((
+                        ErrorCode::SnapshotRequired,
+                        "session page cursor is stale".into(),
+                    ));
+                };
+                if cursor_snapshot != snapshot {
+                    return Err((
+                        ErrorCode::SnapshotRequired,
+                        "session inventory changed between pages".into(),
+                    ));
+                }
+                let Some(position) = list
+                    .sessions
                     .iter()
-                    .position(|session| session.session_id.as_str() == cursor)
-                    .map(|index| index + 1)
-            })
-            .unwrap_or(0);
+                    .position(|session| session.session_id.as_str() == last_session)
+                else {
+                    return Err((
+                        ErrorCode::SnapshotRequired,
+                        "session page position is stale".into(),
+                    ));
+                };
+                position + 1
+            }
+        };
         let end = start.saturating_add(limit).min(list.sessions.len());
         let page = &list.sessions[start.min(list.sessions.len())..end];
         let next_cursor = if end < list.sessions.len() {
             page.last()
-                .map(|session| session.session_id.as_str().to_string())
+                .map(|session| encode_session_cursor(&snapshot, session.session_id.as_str()))
         } else {
             None
         };
@@ -4820,6 +4948,40 @@ fn model_catalog(catalog: crate::ModelCatalog) -> whalerein_proto::ModelCatalog 
     }
 }
 
+/// Opaque pagination cursor: a snapshot digest plus the last emitted session.
+/// The digest binds the cursor to the exact ordered inventory it was produced
+/// from, so an inventory reorder between pages returns `snapshot_required`
+/// instead of silently starting a later page from a shifted position.
+fn encode_session_cursor(snapshot: &str, last_session: &str) -> String {
+    format!("v1.{snapshot}.{last_session}")
+}
+
+fn decode_session_cursor(cursor: &str) -> Option<(String, String)> {
+    let rest = cursor.strip_prefix("v1.")?;
+    let (snapshot, last) = rest.split_once('.')?;
+    if snapshot.len() != 64
+        || !snapshot.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || last.is_empty()
+        || last.contains('.')
+    {
+        return None;
+    }
+    Some((snapshot.to_string(), last.to_string()))
+}
+
+/// Stable digest of the ordered visible session ids for one instance.
+fn session_snapshot_digest(instance_id: &str, sessions: &[crate::VisibleSession]) -> String {
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"whalerein/hub/session-page/v1");
+    hasher.update([0u8]);
+    hasher.update(instance_id.as_bytes());
+    for session in sessions {
+        hasher.update([0u8]);
+        hasher.update(session.session_id.as_str().as_bytes());
+    }
+    hex::encode(hasher.finalize())
+}
+
 fn proto_session(
     instance_id: &str,
     operations: &[String],
@@ -5075,6 +5237,42 @@ fn live_frame_parts(update: crate::LiveUpdate) -> (String, whalerein_proto::live
             }),
         ),
     }
+}
+
+fn request_is_expired(expires_at_unix_ms: i64, now_unix_ms: i64) -> bool {
+    expires_at_unix_ms != 0 && expires_at_unix_ms <= now_unix_ms
+}
+
+/// True when one signed permit is bound to this exact Host process scope.
+///
+/// `route` is the locally trusted Cloud route: a permit for another workspace,
+/// service origin, environment, serving node or route generation is not
+/// installed even when its signature is valid.
+fn authority_scope_matches(
+    host_id: &str,
+    authority: &whalerein_proto::ScopedAuthority,
+    route: &CloudRoute,
+    device_id: &str,
+    session_id: &str,
+) -> bool {
+    const AUTH_VERSION: &str = "whalerein/v1/scoped-authority-v1";
+    !route.workspace_id.is_empty()
+        && !route.issuer.is_empty()
+        && !route.audience.is_empty()
+        && !route.node_id.is_empty()
+        && route.generation != 0
+        && authority.auth_version == AUTH_VERSION
+        && authority.host_id == host_id
+        && authority.device_id == device_id
+        && authority.session_id == session_id
+        && !authority.session_id.is_empty()
+        && authority.workspace_id == route.workspace_id
+        && authority.issuer == route.issuer
+        && authority.audience == route.audience
+        && authority.environment == route.environment
+        && authority.serving_node_id == route.node_id
+        && authority.route_generation == route.generation
+        && authority.session_proof_public_key.len() == 32
 }
 
 fn authority_canonical(authority: &whalerein_proto::ScopedAuthority) -> String {
@@ -5733,6 +5931,9 @@ mod cloud_route_tests {
             node_id: "node-1".into(),
             incarnation: "inc-1".into(),
             generation: 3,
+            workspace_id: "ws-1".into(),
+            issuer: "https://cloud.example".into(),
+            audience: "https://access.example".into(),
         });
         let proof = router.cloud_route_proof().expect("proof");
         assert_eq!(proof.generation, 3);

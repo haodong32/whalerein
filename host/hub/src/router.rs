@@ -412,6 +412,10 @@ pub struct Hub {
     isolation: Isolation,
     adapters: RwLock<BTreeMap<String, Arc<dyn AgentAdapter>>>,
     state_lock: Mutex<StateLock>,
+    /// Broadcasts every authority switch so watches installed for the previous
+    /// authority stop forwarding instead of delivering old-authority events
+    /// into a connection that now belongs to the replacement authority.
+    authority_changes: tokio::sync::broadcast::Sender<()>,
     closed: AtomicBool,
 }
 
@@ -468,6 +472,7 @@ impl Hub {
             isolation,
             adapters: RwLock::new(BTreeMap::new()),
             state_lock: Mutex::new(state_lock),
+            authority_changes: tokio::sync::broadcast::channel(1).0,
             closed: AtomicBool::new(false),
         }))
     }
@@ -505,7 +510,16 @@ impl Hub {
         if previous.as_ref() != Some(&binding) {
             self.registry.clear_live();
             self.isolation.reset();
-            self.registry.mark_all_offline(&binding.authority)?;
+            // Mark the *replaced* authority offline: its live handles are gone
+            // and no watch may still publish its instances as available. Fail
+            // every watch even when that durable update fails: an error must
+            // not leave a forwarder publishing the old authority.
+            let offline = previous
+                .as_ref()
+                .map(|previous| self.registry.mark_all_offline(&previous.authority))
+                .transpose();
+            let _ = self.authority_changes.send(());
+            offline?;
         }
         Ok(binding)
     }
@@ -795,10 +809,11 @@ impl Hub {
     /// Shared authorization path for attachment opens.
     ///
     /// Both the durable cache lookup and the native materialization path must
-    /// prove the same facts: a live read grant, an active non-stale session, a
-    /// checked instance, inventory visibility (including shared-store consent)
-    /// and a live adapter registration. Keeping this in one place prevents a
-    /// cache hit from bypassing a check that the full path enforces.
+    /// prove the same facts: a live attach grant, an active non-stale session,
+    /// a checked instance, inventory visibility (including shared-store
+    /// consent) and a live adapter registration. Keeping this in one place
+    /// prevents a cache hit from bypassing a check that the full path enforces.
+    /// Read-only grants must never reach native attachment bytes.
     pub(crate) async fn attachment_target(
         &self,
         device: &DeviceId,
@@ -813,7 +828,10 @@ impl Hub {
         self.ensure_open()?;
         let binding = self.authority.require()?;
         let grant = self.grants.authenticate(&binding, device)?;
-        if !grant.rights.allows(crate::types::Right::Read) {
+        // Attachment open, pull and close are all `Right::Attach` operations.
+        // A read grant only exposes session metadata and history; it must not
+        // open a native attachment handle or materialize its bytes.
+        if !grant.rights.allows(crate::types::Right::Attach) {
             return Err(HubError::RightDenied);
         }
         let session = self
@@ -907,7 +925,7 @@ impl Hub {
         self.ensure_open()?;
         let binding = self.authority.require()?;
         let grant = self.grants.authenticate(&binding, device)?;
-        if !grant.rights.allows(crate::types::Right::Read) {
+        if !grant.rights.allows(crate::types::Right::Attach) {
             return Err(HubError::RightDenied);
         }
         let row = self
@@ -985,7 +1003,7 @@ impl Hub {
         self.ensure_open()?;
         let binding = self.authority.require()?;
         let grant = self.grants.authenticate(&binding, device)?;
-        if !grant.rights.allows(crate::types::Right::Read) {
+        if !grant.rights.allows(crate::types::Right::Attach) {
             return Err(HubError::RightDenied);
         }
         let row = self
@@ -1250,6 +1268,7 @@ impl Hub {
         let row = self
             .store
             .approval_by_public(binding.authority.as_str(), approval_id.as_str())?
+            .filter(|row| row.active && !row.retired)
             .ok_or(HubError::ApprovalNotFound)?;
         let instance = self
             .store
@@ -1327,6 +1346,7 @@ impl Hub {
         let row = self
             .store
             .question_by_public(binding.authority.as_str(), question_id.as_str())?
+            .filter(|row| row.active && !row.retired)
             .ok_or(HubError::QuestionNotFound)?;
         let instance = self
             .store
@@ -1782,6 +1802,7 @@ impl Hub {
                 HubError::Adapter(format!("watch could not start ({})", error_kind(&error)))
             })?;
         let (sender, receiver) = mpsc::channel(self.isolation.config().event_buffer.max(1));
+        let authority_changes = self.authority_changes.subscribe();
         let context = WatchContext {
             store: self.store.clone(),
             registry: self.registry.clone(),
@@ -1795,7 +1816,7 @@ impl Hub {
         };
         tokio::spawn(async move {
             let _watch_permit = watch_permit;
-            forward_watch(stream, context, sender).await;
+            forward_watch(stream, context, authority_changes, sender).await;
         });
         Ok(WatchHandle { events: receiver })
     }
@@ -2946,6 +2967,7 @@ struct WatchContext {
 async fn forward_watch(
     mut stream: WatchStream,
     context: WatchContext,
+    mut authority_changes: tokio::sync::broadcast::Receiver<()>,
     sender: mpsc::Sender<RoutedEvent>,
 ) {
     loop {
@@ -2955,6 +2977,18 @@ async fn forward_watch(
         // idle, otherwise the Isolation permit would outlive the watch.
         let event = tokio::select! {
             _ = sender.closed() => return,
+            // A switch invalidates every grant and alias captured by this
+            // watch. Report one explicit gap and stop before the adapter can
+            // deliver an event that belongs to the replaced authority.
+            _ = authority_changes.recv() => {
+                let _ = sender
+                    .send(RoutedEvent::Gap {
+                        instance: context.instance.clone(),
+                        reason: "authority_changed".into(),
+                    })
+                    .await;
+                return;
+            }
             event = stream.events.recv() => event,
         };
         let Some(event) = event else {

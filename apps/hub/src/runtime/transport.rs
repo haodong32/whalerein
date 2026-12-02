@@ -136,6 +136,9 @@ pub(super) fn start(
             node_id: credential.node_id.clone(),
             incarnation: credential.incarnation.clone(),
             generation,
+            workspace_id: credential.workspace_id.clone(),
+            issuer: credential.issuer.clone(),
+            audience: credential.access_origin.clone(),
         });
     }
     if let Some(url) = access {

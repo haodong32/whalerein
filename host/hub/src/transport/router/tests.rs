@@ -8763,6 +8763,9 @@ async fn runtime_snapshot_reads_installed_diagnostics_metrics_and_channels() {
         node_id: "node-1".into(),
         incarnation: "inc-1".into(),
         generation: 3,
+        workspace_id: "ws-1".into(),
+        issuer: "https://cloud.example".into(),
+        audience: "https://access.example".into(),
     });
     assert_eq!(
         metrics.cloud_last_ready_unix_ms(),
@@ -8842,6 +8845,9 @@ async fn runtime_snapshot_without_observability_does_not_invent_readiness() {
         node_id: "node-1".into(),
         incarnation: "inc-1".into(),
         generation: 3,
+        workspace_id: "ws-1".into(),
+        issuer: "https://cloud.example".into(),
+        audience: "https://access.example".into(),
     });
 
     let snapshot = router
@@ -9026,4 +9032,579 @@ async fn cloud_status_reports_the_latest_transport_failure() {
         .expect("the newest relevant diagnostic wins");
     assert_eq!(latest.code, "cloud_route_rejected");
     assert_eq!(latest.layer, ErrorLayer::Cloud);
+}
+
+#[tokio::test]
+async fn attachment_open_requires_the_attach_right_not_just_read() {
+    use crate::synthetic::{session, SyntheticInstanceSpec};
+    use crate::NativeAttachmentRef;
+
+    let (hub, _router, _device) = fixture().await;
+    let adapter = Arc::new(SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
+        "reg-attach-right",
+        "reg-attach-right",
+        "reg-attach-right",
+        crate::StoreKind::Isolated,
+    )
+    .with_session(session("native-1", "One", true, true, None))
+    .with_attachment("att-1", "text/plain", "note.txt", b"hello".to_vec())]));
+    let _ = hub.register_adapter(adapter.clone());
+    let candidate = adapter.candidate("reg-attach-right").unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+
+    // A grant that can read the session list and history cannot open native
+    // attachment bytes.
+    let reader = DeviceId::parse("reader").unwrap();
+    hub.admit_cloud_device(
+        &reader,
+        crate::PublicKeyRef::from_public_key(b"reader"),
+        Rights {
+            read: true,
+            ..Rights::NONE
+        },
+    )
+    .unwrap();
+    let list = hub.sessions(&reader, &instance.public_id).unwrap();
+    let session = list.sessions.first().unwrap().session_id.clone();
+    let native = NativeAttachmentRef {
+        attachment_id: "att-1".into(),
+        media_type: "text/plain".into(),
+        width: None,
+        height: None,
+        bytes: Some(5),
+        name: Some("note.txt".into()),
+    };
+    let error = hub
+        .attachment_open(&reader, session.as_str(), &native)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, crate::HubError::RightDenied),
+        "a read-only grant is denied attachment open: {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn retired_approval_and_question_aliases_are_not_readable_by_public_id() {
+    use crate::synthetic::{session, SyntheticInstanceSpec};
+    use crate::{ApprovalRequest, NativeSessionId, QuestionOption, QuestionRequest};
+
+    let (hub, _router, _device) = fixture().await;
+    let adapter = Arc::new(SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
+        "reg-retired",
+        "reg-retired",
+        "reg-retired",
+        crate::StoreKind::Isolated,
+    )
+    .with_send()
+    .with_session(session("native-1", "One", true, true, None))]));
+    let _ = hub.register_adapter(adapter.clone());
+    let candidate = adapter.candidate("reg-retired").unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+
+    let device = DeviceId::parse(PHONE).unwrap();
+    let list = hub.sessions(&device, &instance.public_id).unwrap();
+    let public_session = list.sessions[0].session_id.clone();
+    let authority = hub.authority().unwrap().authority.as_str().to_string();
+    let approval = hub
+        .store()
+        .alias_approval(
+            &authority,
+            "reg-retired",
+            &instance.incarnation,
+            public_session.as_str(),
+            &ApprovalRequest {
+                native_id: "approval-1".into(),
+                session: NativeSessionId("native-1".into()),
+                turn: None,
+                tool_name: "shell".into(),
+                call_id: "call-1".into(),
+                reason: "run".into(),
+                version: 1,
+                expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+                native_guard: "guard".into(),
+            },
+        )
+        .unwrap();
+    let question = hub
+        .store()
+        .alias_question(
+            &authority,
+            "reg-retired",
+            &instance.incarnation,
+            public_session.as_str(),
+            &QuestionRequest {
+                native_id: "question-1".into(),
+                session: NativeSessionId("native-1".into()),
+                turn: None,
+                prompt: "Pick one".into(),
+                options: vec![QuestionOption {
+                    id: "a".into(),
+                    label: "Alpha".into(),
+                }],
+                allows_free_text: false,
+                answers: Some(1),
+                version: 1,
+                expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+                native_guard: "guard".into(),
+            },
+        )
+        .unwrap();
+    let approval_id = crate::PublicApprovalId::from_hex(&approval.public_id).unwrap();
+    let question_id = crate::PublicQuestionId::from_hex(&question.public_id).unwrap();
+    assert!(hub.approval(&device, &approval_id).is_ok());
+    assert!(hub.question(&device, &question_id).is_ok());
+
+    hub.set_checked(&instance.public_id, false).unwrap();
+    assert!(
+        matches!(
+            hub.approval(&device, &approval_id),
+            Err(crate::HubError::ApprovalNotFound)
+        ),
+        "an unchecked instance retires its approval alias"
+    );
+    assert!(
+        matches!(
+            hub.question(&device, &question_id),
+            Err(crate::HubError::QuestionNotFound)
+        ),
+        "an unchecked instance retires its question alias"
+    );
+}
+
+#[tokio::test]
+async fn expired_queries_and_commands_are_rejected_before_dispatch() {
+    let (_hub, router, mut device) = fixture().await;
+    establish(&router, &mut device).await;
+    let expired = crate::util::now_unix_ms().saturating_sub(1);
+
+    let list = RequestPayload {
+        payload: Some(request_payload::Payload::ListSessions(ListSessions {
+            instance_id: None,
+            ..Default::default()
+        })),
+    };
+    let aad_bytes = aad(&device, "q-expired", expired);
+    let frame = device.seal(&aad_bytes, &list);
+    let mut query = request(
+        "q-expired",
+        RequestKind::Query,
+        &device,
+        frame.encode_to_vec(),
+    );
+    query.expires_at_unix_ms = expired;
+    let result = router.handle(query).await.unwrap();
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Rejected as i32
+    );
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::Expired as i32
+    );
+
+    let command = RequestPayload {
+        payload: Some(request_payload::Payload::SendMessage(
+            whalerein_proto::SendMessage {
+                session_id: "0123456789abcdef0123456789abcdef".into(),
+                text: "hello".into(),
+                delivery_mode: 0,
+                images: Vec::new(),
+            },
+        )),
+    };
+    let aad_bytes = aad(&device, "c-expired", expired);
+    let frame = device.seal(&aad_bytes, &command);
+    let mut command = request(
+        "c-expired",
+        RequestKind::Command,
+        &device,
+        frame.encode_to_vec(),
+    );
+    command.expires_at_unix_ms = expired;
+    let result = router.handle(command).await.unwrap();
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Rejected as i32
+    );
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::Expired as i32
+    );
+}
+
+fn authority_fixture_route() -> super::CloudRoute {
+    super::CloudRoute {
+        service: "service".into(),
+        environment: "local".into(),
+        node_id: "node-1".into(),
+        incarnation: "inc-1".into(),
+        generation: 7,
+        workspace_id: "ws-1".into(),
+        issuer: "https://cloud.example".into(),
+        audience: "https://access.example".into(),
+    }
+}
+
+fn signed_authority(
+    route: &super::CloudRoute,
+    signing: &ed25519_dalek::SigningKey,
+    workspace: &str,
+    session: &str,
+) -> whalerein_proto::ScopedAuthority {
+    use ed25519_dalek::Signer as _;
+    let now = crate::util::now_unix_ms();
+    let mut authority = whalerein_proto::ScopedAuthority {
+        auth_version: "whalerein/v1/scoped-authority-v1".into(),
+        authority_id: "authority-1".into(),
+        issuer: route.issuer.clone(),
+        audience: route.audience.clone(),
+        environment: route.environment.clone(),
+        workspace_id: workspace.into(),
+        host_id: "host-1".into(),
+        device_id: PHONE.into(),
+        session_id: session.into(),
+        grant_generation: 2,
+        host_grant_generation: 1,
+        serving_node_id: route.node_id.clone(),
+        route_generation: route.generation,
+        session_proof_public_key: vec![3u8; 32],
+        policy_revision: "r1".into(),
+        issued_at_unix_ms: now,
+        expires_at_unix_ms: now + 30_000,
+        key_id: "key-1".into(),
+        signature: Vec::new(),
+    };
+    authority.signature = signing
+        .sign(super::authority_canonical(&authority).as_bytes())
+        .to_bytes()
+        .to_vec();
+    authority
+}
+
+async fn proof_query(
+    router: &HostRouter,
+    device: &mut Device,
+    id: &str,
+    device_session_id: &str,
+) -> HostResult {
+    let payload = RequestPayload {
+        payload: Some(request_payload::Payload::ListSessions(ListSessions {
+            instance_id: None,
+            ..Default::default()
+        })),
+    };
+    let expires = crate::util::now_unix_ms() + 30_000;
+    let aad = aad(device, id, expires);
+    let frame = device.seal(&aad, &payload);
+    let mut request = request(id, RequestKind::Query, device, frame.encode_to_vec());
+    request.expires_at_unix_ms = expires;
+    request.device_session_id = device_session_id.into();
+    request.proof_expected = true;
+    router.handle(request).await.unwrap()
+}
+
+#[tokio::test]
+async fn proof_expected_requires_an_installed_authority_for_the_exact_scope() {
+    use ed25519_dalek::SigningKey;
+
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-proof").await;
+    establish(&router, &mut device).await;
+    let route = authority_fixture_route();
+    let signing = SigningKey::from_bytes(&[7u8; 32]);
+    router.set_authority_public_key(signing.verifying_key().to_bytes());
+    router.set_cloud_route(route.clone());
+
+    // No installed authority: the request is rejected before decryption and
+    // before any Hub dispatch.
+    let missing = proof_query(&router, &mut device, "proof-missing", "session-1").await;
+    assert_eq!(
+        missing.status,
+        whalerein_proto::OnlineStatus::Rejected as i32
+    );
+    assert_eq!(
+        missing.error_code,
+        whalerein_proto::ErrorCode::Unauthorized as i32
+    );
+
+    // A correctly signed permit for another workspace is never installed.
+    let foreign = signed_authority(&route, &signing, "other-workspace", "session-1");
+    let staged = router
+        .handle(request(
+            "authority-foreign",
+            RequestKind::Authority,
+            &device,
+            foreign.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        staged.status,
+        whalerein_proto::OnlineStatus::Rejected as i32
+    );
+    assert_eq!(
+        staged.error_code,
+        whalerein_proto::ErrorCode::Unauthorized as i32
+    );
+    assert_eq!(
+        router.session_authority_count(),
+        0,
+        "a foreign-workspace permit is never staged"
+    );
+
+    // The exact-scope permit is staged and then authorizes the proof-bound
+    // request.
+    let permit = signed_authority(&route, &signing, "ws-1", "session-1");
+    let staged = router
+        .handle(request(
+            "authority-local",
+            RequestKind::Authority,
+            &device,
+            permit.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        staged.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32
+    );
+    assert_eq!(router.session_authority_count(), 1);
+    let allowed = proof_query(&router, &mut device, "proof-allowed", "session-1").await;
+    assert_eq!(
+        allowed.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{allowed:?}"
+    );
+    let wrong_session = proof_query(&router, &mut device, "proof-other", "session-2").await;
+    assert_eq!(
+        wrong_session.status,
+        whalerein_proto::OnlineStatus::Rejected as i32
+    );
+    assert_eq!(
+        wrong_session.error_code,
+        whalerein_proto::ErrorCode::Unauthorized as i32
+    );
+}
+
+#[tokio::test]
+async fn an_authority_switch_closes_watches_forwarded_for_the_old_authority() {
+    use crate::synthetic::{session, SyntheticInstanceSpec};
+
+    let (hub, _router, _device) = fixture().await;
+    let adapter = Arc::new(SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
+        "reg-switch",
+        "reg-switch",
+        "reg-switch",
+        crate::StoreKind::Isolated,
+    )
+    .with_session(session("native-1", "One", true, true, None))]));
+    let _ = hub.register_adapter(adapter.clone());
+    let candidate = adapter.candidate("reg-switch").unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+
+    let device = DeviceId::parse(PHONE).unwrap();
+    let session_id = hub.sessions(&device, &instance.public_id).unwrap().sessions[0]
+        .session_id
+        .clone();
+    let mut events = hub.watch(&device, &session_id).await.unwrap().events;
+    let mut first = session("native-1", "Two", true, true, None);
+    first.title = "Two".into();
+    adapter.emit("reg-switch", crate::SourceEvent::SessionUpserted(first));
+    let delivered = tokio::time::timeout(Duration::from_secs(2), events.recv())
+        .await
+        .expect("the watch was live before the switch");
+    assert!(matches!(
+        delivered,
+        Some(crate::RoutedEvent::SessionUpserted { .. })
+    ));
+
+    hub.set_authority(
+        AuthorityId::cloud("acct", "replacement").unwrap(),
+        ServiceMode::Cloud,
+    )
+    .unwrap();
+    let mut later = session("native-1", "Three", true, true, None);
+    later.title = "Three".into();
+    adapter.emit("reg-switch", crate::SourceEvent::SessionUpserted(later));
+    let drained = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(event) = events.recv().await {
+            assert!(
+                !matches!(event, crate::RoutedEvent::SessionUpserted { .. }),
+                "an old-authority watch must not deliver another session event"
+            );
+        }
+    })
+    .await;
+    assert!(
+        drained.is_ok(),
+        "the old-authority watch is closed after the switch"
+    );
+}
+
+#[tokio::test]
+async fn reordered_inventory_returns_snapshot_required_instead_of_skipping_a_session() {
+    use crate::synthetic::{session, SyntheticInstanceSpec};
+
+    let (hub, router, mut device) = fixture().await;
+    let oldest = {
+        let mut value = session("native-1", "One", true, true, None);
+        value.updated_at_unix_ms = 1_700_000_000_000;
+        value
+    };
+    let middle = {
+        let mut value = session("native-2", "Two", true, true, None);
+        value.updated_at_unix_ms = 1_700_000_001_000;
+        value
+    };
+    let newest = {
+        let mut value = session("native-3", "Three", true, true, None);
+        value.updated_at_unix_ms = 1_700_000_002_000;
+        value
+    };
+    let adapter = Arc::new(SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
+        "reg-pages-reorder",
+        "reg-pages-reorder",
+        "reg-pages-reorder",
+        crate::StoreKind::Isolated,
+    )
+    .with_send()
+    .with_session(oldest.clone())
+    .with_session(middle.clone())
+    .with_session(newest.clone())]));
+    let _ = hub.register_adapter(adapter.clone());
+    let candidate = adapter.candidate("reg-pages-reorder").unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    establish(&router, &mut device).await;
+
+    let first = query(
+        &router,
+        &mut device,
+        "q-reorder-1",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                limit: 2,
+                ..Default::default()
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(first) = first.payload.unwrap() else {
+        panic!("expected a session list");
+    };
+    assert_eq!(first.sessions.len(), 2);
+    let cursor = first.next_cursor.expect("first page has a cursor");
+
+    // Reorder the source inventory so the old cursor position would move. The
+    // Host must refuse the stale page rather than silently omit a session.
+    let mut reordered_middle = middle.clone();
+    reordered_middle.updated_at_unix_ms = 1_700_000_003_000;
+    adapter.set_inventory("reg-pages-reorder", vec![newest, oldest, reordered_middle]);
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+
+    let second = query_host(
+        &router,
+        &mut device,
+        "q-reorder-2",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                cursor: Some(cursor),
+                limit: 2,
+                ..Default::default()
+            })),
+        },
+    )
+    .await;
+    assert_eq!(second.status, whalerein_proto::OnlineStatus::Failed as i32);
+    assert_eq!(
+        second.error_code,
+        whalerein_proto::ErrorCode::SnapshotRequired as i32
+    );
+}
+
+#[tokio::test]
+async fn source_catalog_generation_advances_when_a_later_instance_changes() {
+    use crate::synthetic::{session, SyntheticInstanceSpec};
+
+    let (hub, router, mut device) = fixture().await;
+    let adapter = Arc::new(SyntheticAdapter::new(vec![
+        SyntheticInstanceSpec::new(
+            "reg-gen-a",
+            "reg-gen-a",
+            "reg-gen-a",
+            crate::StoreKind::Isolated,
+        )
+        .with_session(session("native-a", "A", true, true, None)),
+        SyntheticInstanceSpec::new(
+            "reg-gen-b",
+            "reg-gen-b",
+            "reg-gen-b",
+            crate::StoreKind::Isolated,
+        )
+        .with_session(session("native-b", "B", true, true, None)),
+    ]));
+    let _ = hub.register_adapter(adapter.clone());
+    let mut instance_b = None;
+    for registration in ["reg-gen-a", "reg-gen-b"] {
+        let candidate = adapter.candidate(registration).unwrap();
+        let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+        hub.set_checked(&instance.public_id, true).unwrap();
+        hub.refresh_inventory(&instance.public_id).await.unwrap();
+        if registration == "reg-gen-b" {
+            instance_b = Some(instance.public_id);
+        }
+    }
+    establish(&router, &mut device).await;
+
+    let catalog = query(
+        &router,
+        &mut device,
+        "q-gen-1",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSources(
+                whalerein_proto::ListSources {},
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::SourceCatalog(catalog) = catalog.payload.unwrap() else {
+        panic!("expected a source catalog");
+    };
+    let first_generation = catalog.visibility_generation;
+    let later = instance_b.expect("second instance attached");
+
+    // Toggle the second instance only. The first instance stays at its initial
+    // generation, so a first-row projection cannot observe this change.
+    hub.set_checked(&later, false).unwrap();
+    hub.set_checked(&later, true).unwrap();
+    hub.refresh_inventory(&later).await.unwrap();
+
+    let catalog = query(
+        &router,
+        &mut device,
+        "q-gen-2",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSources(
+                whalerein_proto::ListSources {},
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::SourceCatalog(catalog) = catalog.payload.unwrap() else {
+        panic!("expected a source catalog");
+    };
+    assert!(
+        catalog.visibility_generation > first_generation,
+        "toggling any instance must advance the catalog generation: {} -> {}",
+        first_generation,
+        catalog.visibility_generation
+    );
 }

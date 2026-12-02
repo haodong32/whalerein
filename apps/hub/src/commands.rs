@@ -786,9 +786,12 @@ pub async fn begin_cloud_recovery(state: State<'_, AppState>) -> Result<Recovery
         .map_err(|_| "WHALEREIN_HUB_HOST_ID is required for recovery".to_string())?;
     let credential_path = std::env::var("WHALEREIN_CLOUD_CREDENTIAL")
         .map_err(|_| "WHALEREIN_CLOUD_CREDENTIAL is required for recovery".to_string())?;
+    let issuer = std::env::var("WHALEREIN_CLOUD_ISSUER")
+        .map_err(|_| "WHALEREIN_CLOUD_ISSUER is required for recovery".to_string())?;
     let client = whalerein_hub::cloud::CloudEnrollment::new(
         whalerein_hub::cloud::CloudEnrollmentConfig {
             api_origin: api,
+            issuer,
             host_id,
             display_name: "WhaleRein Hub".to_string(),
             locale: "en".to_string(),
