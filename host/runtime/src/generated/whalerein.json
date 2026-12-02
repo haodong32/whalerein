@@ -1451,7 +1451,8 @@
                     "cancel_question_answer",
                     "fork_session",
                     "open_attachment",
-                    "list_sources"
+                    "list_sources",
+                    "get_runtime_snapshot"
                   ]
                 }
               },
@@ -1579,6 +1580,10 @@
                 "list_sources": {
                   "type": "ListSources",
                   "id": 340
+                },
+                "get_runtime_snapshot": {
+                  "type": "GetRuntimeSnapshot",
+                  "id": 360
                 }
               }
             },
@@ -1610,7 +1615,8 @@
                     "question_receipt",
                     "question_cancel_receipt",
                     "open_attachment_result",
-                    "source_catalog"
+                    "source_catalog",
+                    "runtime_snapshot"
                   ]
                 }
               },
@@ -1714,6 +1720,10 @@
                 "source_catalog": {
                   "type": "SourceCatalog",
                   "id": 340
+                },
+                "runtime_snapshot": {
+                  "type": "RuntimeSnapshotView",
+                  "id": 360
                 },
                 "error_code": {
                   "type": "ErrorCode",
@@ -2129,6 +2139,11 @@
                   "oneof": [
                     "instance_id"
                   ]
+                },
+                "_cursor": {
+                  "oneof": [
+                    "cursor"
+                  ]
                 }
               },
               "fields": {
@@ -2138,6 +2153,17 @@
                   "options": {
                     "proto3_optional": true
                   }
+                },
+                "cursor": {
+                  "type": "string",
+                  "id": 2,
+                  "options": {
+                    "proto3_optional": true
+                  }
+                },
+                "limit": {
+                  "type": "uint32",
+                  "id": 3
                 }
               }
             },
@@ -2721,11 +2747,25 @@
               }
             },
             "SessionList": {
+              "oneofs": {
+                "_next_cursor": {
+                  "oneof": [
+                    "next_cursor"
+                  ]
+                }
+              },
               "fields": {
                 "sessions": {
                   "rule": "repeated",
                   "type": "SessionSummary",
                   "id": 1
+                },
+                "next_cursor": {
+                  "type": "string",
+                  "id": 2,
+                  "options": {
+                    "proto3_optional": true
+                  }
                 }
               }
             },
@@ -3057,6 +3097,17 @@
             },
             "ListSources": {
               "fields": {}
+            },
+            "GetRuntimeSnapshot": {
+              "fields": {}
+            },
+            "RuntimeSnapshotView": {
+              "fields": {
+                "snapshot": {
+                  "type": "string",
+                  "id": 1
+                }
+              }
             },
             "DeliveryMode": {
               "values": {
