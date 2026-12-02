@@ -26,6 +26,7 @@ pub mod connection;
 pub mod events;
 pub mod installer;
 pub mod paths;
+pub mod process;
 pub mod protocol;
 pub mod web;
 

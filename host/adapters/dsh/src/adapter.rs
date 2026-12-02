@@ -1,10 +1,12 @@
 //! Product adapter: discovery, verified attachment and the plugin installer.
 //!
-//! Discovery is read-only. It lists DSH profiles, whether the bundled plugin is
-//! recorded, and each live bridge announcement. Attachment proves the bridge
-//! identity, exchanges a fresh Web peer and probes the operations the live
-//! process really exposes before advertising anything.
+//! Discovery is read-only. It lists live bridge announcements and running DSH
+//! web servers whose profile has no announcement yet, plus whether the bundled
+//! plugin is recorded. Profile directories alone are not sources. Attachment
+//! proves the bridge identity, exchanges a fresh Web peer and probes the
+//! operations the live process really exposes before advertising anything.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -23,6 +25,7 @@ use crate::installer::{
     InstallOutcome, PluginInstallation, PluginInstaller, UninstallOutcome, UninstallPreview,
 };
 use crate::paths::{normalize_path, profile_dir, resolve_dsh_home, valid_profile_name};
+use crate::process::RunningDsh;
 use crate::protocol::{capability_set, BridgeFeature, BRIDGE_PROTOCOL, BRIDGE_VERSION};
 
 /// Adapter configuration. `hub_id` is the durable Hub authority identity; the
@@ -60,6 +63,7 @@ pub struct DshAdapter {
     config: DshConfig,
     installer: PluginInstaller,
     runner: Arc<dyn crate::installer::CommandRunner>,
+    running: Arc<dyn Fn() -> Vec<RunningDsh> + Send + Sync>,
 }
 
 impl std::fmt::Debug for DshAdapter {
@@ -86,11 +90,30 @@ impl DshAdapter {
             config.dsh_bin.clone(),
             runner.clone(),
         );
+        // Unit tests inject a process table. Production reads the real table
+        // once per discovery call.
+        #[cfg(test)]
+        let running: Arc<dyn Fn() -> Vec<RunningDsh> + Send + Sync> = Arc::new(no_running_dsh);
+        #[cfg(not(test))]
+        let running: Arc<dyn Fn() -> Vec<RunningDsh> + Send + Sync> =
+            Arc::new(crate::process::detect_running);
         Ok(Self {
             config,
             installer,
             runner,
+            running,
         })
+    }
+
+    /// Replace the process probe. Only available to this crate's tests so a
+    /// discovery test never depends on the host's real process table.
+    #[cfg(test)]
+    pub(crate) fn with_running(
+        mut self,
+        running: impl Fn() -> Vec<RunningDsh> + Send + Sync + 'static,
+    ) -> Self {
+        self.running = Arc::new(running);
+        self
     }
 
     pub fn installer(&self) -> &PluginInstaller {
@@ -166,44 +189,44 @@ impl AgentAdapter for DshAdapter {
     async fn discover(&self) -> Result<Vec<DiscoveryCandidate>, AdapterError> {
         let home = self.home()?;
         let installer = self.installer_for(&home);
-        let announcements = list_announcements(&home);
-        let mut candidates = Vec::new();
-        for profile in installer.profiles() {
-            let installation = installer.inspect(&profile);
-            let profile_path = profile_dir(&home, &profile);
-            let install = if installation.installed() {
-                InstallState::Installed
-            } else {
-                InstallState::InstalledWithoutPlugin
-            };
-            let live: Vec<&Announcement> = announcements
-                .iter()
-                .filter(|(_, announcement)| announcement.profile == profile)
-                .map(|(_, announcement)| announcement)
-                .collect();
-            if live.is_empty() {
-                let fingerprint = profile_fingerprint(&profile_path, "");
-                candidates.push(DiscoveryCandidate {
-                    registration_key: crate::paths::registration_key(&profile_path),
-                    label: format!("DSH · {profile}"),
-                    endpoint: EndpointRef {
-                        fingerprint,
-                        descriptor: String::new(),
-                    },
-                    store: StoreKind::Isolated,
-                    install,
-                    live: false,
-                });
+        let mut by_profile: BTreeMap<String, Vec<Announcement>> = BTreeMap::new();
+        for (_, announcement) in list_announcements(&home) {
+            // An announcement without a usable identity cannot be attached, so
+            // it is not a source.
+            if announcement.registration_id.is_empty()
+                || announcement.instance_id.is_empty()
+                || !valid_profile_name(&announcement.profile)
+            {
                 continue;
             }
-            for announcement in live {
-                if !valid_profile_name(&announcement.profile) {
-                    continue;
-                }
+            let instances = by_profile.entry(announcement.profile.clone()).or_default();
+            // One row per live incarnation, even if a duplicate announcement
+            // file points at the same process.
+            if instances
+                .iter()
+                .any(|existing| existing.instance_id == announcement.instance_id)
+            {
+                continue;
+            }
+            instances.push(announcement);
+        }
+        let announced: BTreeSet<&str> = by_profile.keys().map(String::as_str).collect();
+
+        let mut candidates = Vec::new();
+        for (profile, announcements) in &by_profile {
+            let installation = installer.inspect(profile);
+            let install = install_state(&installation);
+            let profile_path = profile_dir(&home, profile);
+            let instances: Vec<&str> = announcements
+                .iter()
+                .map(|announcement| announcement.instance_id.as_str())
+                .collect();
+            let suffixes = instance_suffixes(&instances);
+            for (announcement, suffix) in announcements.iter().zip(suffixes) {
                 let fingerprint = profile_fingerprint(&profile_path, &announcement.instance_id);
                 candidates.push(DiscoveryCandidate {
                     registration_key: announcement.registration_id.clone(),
-                    label: format!("DSH · {profile}"),
+                    label: format!("DSH · {profile} · {suffix}"),
                     endpoint: EndpointRef {
                         fingerprint,
                         descriptor: descriptor_for(announcement),
@@ -214,6 +237,34 @@ impl AgentAdapter for DshAdapter {
                 });
             }
         }
+
+        // A running profile without a bridge announcement is still useful: the
+        // UI can explain that the plugin is missing. It is always offline
+        // because attachment requires an announcement.
+        for running in (self.running)() {
+            if !valid_profile_name(&running.profile) || announced.contains(running.profile.as_str())
+            {
+                continue;
+            }
+            let installation = installer.inspect(&running.profile);
+            let install = install_state(&installation);
+            let profile_path = profile_dir(&home, &running.profile);
+            candidates.push(DiscoveryCandidate {
+                registration_key: crate::paths::registration_key(&profile_path),
+                label: format!("DSH · {} · :{}", running.profile, running.port),
+                endpoint: EndpointRef {
+                    fingerprint: profile_fingerprint(
+                        &profile_path,
+                        &format!("listen:{}", running.port),
+                    ),
+                    descriptor: String::new(),
+                },
+                store: StoreKind::Isolated,
+                install,
+                live: false,
+            });
+        }
+
         candidates.sort_by(|left, right| {
             left.label
                 .cmp(&right.label)
@@ -353,7 +404,7 @@ impl DshAdapter {
             product_key: "dsh".into(),
             registration: hello.registration_id.clone(),
             incarnation: hello.instance_id.clone(),
-            label: format!("DSH · {profile}"),
+            label: live_label(profile, &hello.instance_id),
             store: StoreKind::Isolated,
         };
         let connection = DshConnection::new(
@@ -386,11 +437,64 @@ impl DshAdapter {
     }
 }
 
+#[cfg(test)]
+fn no_running_dsh() -> Vec<RunningDsh> {
+    Vec::new()
+}
+
 fn descriptor_for(announcement: &Announcement) -> String {
     format!(
         "{}\u{1f}{}\u{1f}{}",
         announcement.registration_id, announcement.instance_id, announcement.profile
     )
+}
+
+fn install_state(installation: &PluginInstallation) -> InstallState {
+    if installation.installed() {
+        InstallState::Installed
+    } else {
+        InstallState::InstalledWithoutPlugin
+    }
+}
+
+fn live_label(profile: &str, instance_id: &str) -> String {
+    let suffix = instance_suffixes(&[instance_id])
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| instance_id.to_string());
+    format!("DSH · {profile} · {suffix}")
+}
+
+/// Short instance suffixes that stay distinguishable when one profile has more
+/// than one live process. Names up to twelve characters stay whole; longer
+/// incarnations use a suffix, which grows further only when it collides.
+fn instance_suffixes(instances: &[&str]) -> Vec<String> {
+    let longest = instances
+        .iter()
+        .map(|instance| instance.chars().count())
+        .max()
+        .unwrap_or(0);
+    let start = if longest <= 12 { longest.max(1) } else { 8 };
+    for length in start..=longest {
+        let suffixes: Vec<String> = instances
+            .iter()
+            .map(|instance| tail(instance, length))
+            .collect();
+        let unique = suffixes.iter().collect::<BTreeSet<_>>().len() == suffixes.len();
+        if unique {
+            return suffixes;
+        }
+    }
+    instances
+        .iter()
+        .map(|instance| (*instance).to_string())
+        .collect()
+}
+
+fn tail(value: &str, length: usize) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let start = chars.len().saturating_sub(length);
+    chars[start..].iter().collect()
 }
 
 fn descriptor_parts(descriptor: &str) -> Option<(&str, &str, &str)> {
@@ -435,18 +539,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discovery_lists_a_profile_before_the_plugin_exists() {
+    async fn discovery_ignores_profiles_without_a_live_process_or_announcement() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         let dir = profile_dir(home, "web");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("package.json"), b"{\"dependencies\":{}}").unwrap();
-        let config = DshConfig::new("hub", "/bundle").with_dsh_home(home);
-        let adapter = DshAdapter::new(config).unwrap();
-        let candidates = adapter.discover().await.unwrap();
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].install, InstallState::InstalledWithoutPlugin);
-        assert!(!candidates[0].live);
+        let adapter =
+            DshAdapter::new(DshConfig::new("hub", "/bundle").with_dsh_home(home)).unwrap();
+        assert!(adapter.discover().await.unwrap().is_empty());
         assert!(!redact_path(home, &dir).contains(home.to_str().unwrap()));
     }
 
@@ -494,25 +595,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discovery_marks_installs_and_sorts_live_and_offline_candidates() {
+    async fn discovery_lists_two_live_profiles_with_distinct_labels() {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
+        for profile in ["web", "ops"] {
+            std::fs::create_dir_all(profile_dir(home, profile)).unwrap();
+            std::fs::write(
+                profile_dir(home, profile).join("package.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "dependencies": {"@whalerein/hub-dsh-bridge": crate::paths::BUNDLE_VERSION},
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        // A profile directory without a running process is not a source.
         std::fs::create_dir_all(profile_dir(home, "zzz")).unwrap();
         std::fs::write(
             profile_dir(home, "zzz").join("package.json"),
             b"{\"dependencies\":{}}",
         )
         .unwrap();
+
         let dsh = crate::fake::FakeDsh::start().await;
-        let _plugin = crate::fake::FakePlugin::start(
+        let _web = crate::fake::FakePlugin::start(
             home,
             "web",
-            "reg-1",
-            "inst-1",
+            "reg-web",
+            "inst-web",
             &dsh,
             crate::fake::FakePluginOptions::default(),
         )
         .await;
+        let _ops = crate::fake::FakePlugin::start(
+            home,
+            "ops",
+            "reg-ops",
+            "inst-ops",
+            &dsh,
+            crate::fake::FakePluginOptions::default(),
+        )
+        .await;
+        let adapter =
+            DshAdapter::new(DshConfig::new("hub", "/bundle").with_dsh_home(home)).unwrap();
+        let candidates = adapter.discover().await.unwrap();
+        assert_eq!(candidates.len(), 2);
+        let labels: Vec<&str> = candidates
+            .iter()
+            .map(|candidate| candidate.label.as_str())
+            .collect();
+        assert!(labels.contains(&"DSH · ops · inst-ops"));
+        assert!(labels.contains(&"DSH · web · inst-web"));
+        assert!(!labels.iter().any(|label| label.contains("zzz")));
+        for candidate in &candidates {
+            assert!(candidate.live);
+            assert_eq!(candidate.install, InstallState::Installed);
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_keeps_two_live_instances_of_one_profile_apart() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
         std::fs::create_dir_all(profile_dir(home, "web")).unwrap();
         std::fs::write(
             profile_dir(home, "web").join("package.json"),
@@ -522,48 +666,141 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        let dsh = crate::fake::FakeDsh::start().await;
+        let _one = crate::fake::FakePlugin::start(
+            home,
+            "web",
+            "reg-1",
+            "inst-1",
+            &dsh,
+            crate::fake::FakePluginOptions::default(),
+        )
+        .await;
+        let _two = crate::fake::FakePlugin::start(
+            home,
+            "web",
+            "reg-2",
+            "inst-2",
+            &dsh,
+            crate::fake::FakePluginOptions::default(),
+        )
+        .await;
         let adapter =
             DshAdapter::new(DshConfig::new("hub", "/bundle").with_dsh_home(home)).unwrap();
         let candidates = adapter.discover().await.unwrap();
         assert_eq!(candidates.len(), 2);
-        assert_eq!(candidates[0].label, "DSH · web");
+        let labels: BTreeSet<&str> = candidates
+            .iter()
+            .map(|candidate| candidate.label.as_str())
+            .collect();
+        assert_eq!(labels.len(), 2);
+        assert!(labels.contains("DSH · web · inst-1"));
+        assert!(labels.contains("DSH · web · inst-2"));
+        assert!(candidates.iter().all(|candidate| candidate.live));
+    }
+
+    #[tokio::test]
+    async fn discovery_dedupes_duplicate_announcements_for_one_instance() {
+        let (temp, _dsh, plugin, adapter) =
+            fixture(crate::fake::FakePluginOptions::default()).await;
+        let source = plugin.announcement_path();
+        let duplicate = crate::paths::instances_dir(temp.path()).join("web-inst-1-copy.json");
+        std::fs::copy(&source, &duplicate).unwrap();
+        let candidates = adapter.discover().await.unwrap();
+        assert_eq!(candidates.len(), 1);
         assert!(candidates[0].live);
-        assert_eq!(candidates[0].install, InstallState::Installed);
-        assert_eq!(candidates[1].label, "DSH · zzz");
+    }
+
+    #[tokio::test]
+    async fn discovery_drops_a_profile_after_its_announcement_disappears() {
+        let (_temp, _dsh, plugin, adapter) =
+            fixture(crate::fake::FakePluginOptions::default()).await;
+        assert_eq!(adapter.discover().await.unwrap().len(), 1);
+        plugin.remove_announcement();
+        assert!(adapter.discover().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn discovery_reports_running_profiles_without_an_announcement() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        for profile in ["web", "whalerein-debug"] {
+            std::fs::create_dir_all(profile_dir(home, profile)).unwrap();
+        }
+        std::fs::write(
+            profile_dir(home, "whalerein-debug").join("package.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "dependencies": {"@whalerein/hub-dsh-bridge": crate::paths::BUNDLE_VERSION},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let adapter =
+            DshAdapter::new(DshConfig::new("hub", "/bundle").with_dsh_home(home)).unwrap();
+        let adapter = adapter.with_running(|| {
+            vec![
+                RunningDsh {
+                    profile: "web".into(),
+                    port: 3080,
+                },
+                RunningDsh {
+                    profile: "whalerein-debug".into(),
+                    port: 3099,
+                },
+            ]
+        });
+        let candidates = adapter.discover().await.unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].label, "DSH · web · :3080");
+        assert_eq!(candidates[0].install, InstallState::InstalledWithoutPlugin);
+        assert!(!candidates[0].live);
+        assert_eq!(candidates[1].label, "DSH · whalerein-debug · :3099");
+        assert_eq!(candidates[1].install, InstallState::Installed);
         assert!(!candidates[1].live);
-        assert_eq!(candidates[1].install, InstallState::InstalledWithoutPlugin);
-        assert_eq!(
-            candidates[1].registration_key,
-            crate::paths::registration_key(&profile_dir(home, "zzz"))
-        );
+    }
+
+    #[tokio::test]
+    async fn discovery_prefers_a_live_announcement_over_the_process_row() {
+        let (temp, _dsh, _plugin, _adapter) =
+            fixture(crate::fake::FakePluginOptions::default()).await;
+        let adapter =
+            DshAdapter::new(DshConfig::new("hub", "/bundle").with_dsh_home(temp.path())).unwrap();
+        let adapter = adapter.with_running(|| {
+            vec![RunningDsh {
+                profile: "web".into(),
+                port: 3080,
+            }]
+        });
+        let candidates = adapter.discover().await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert!(candidates[0].live);
+        assert_eq!(candidates[0].label, "DSH · web · inst-1");
     }
 
     #[tokio::test]
     async fn attach_rejects_malformed_descriptors_and_stale_fingerprints() {
-        let temp = tempfile::tempdir().unwrap();
-        let home = temp.path();
-        std::fs::create_dir_all(profile_dir(home, "web")).unwrap();
-        let adapter =
-            DshAdapter::new(DshConfig::new("hub", "/bundle").with_dsh_home(home)).unwrap();
-        let candidates = adapter.discover().await.unwrap();
-        let offline = candidates[0].clone();
+        let (_temp, _dsh, _plugin, adapter) =
+            fixture(crate::fake::FakePluginOptions::default()).await;
+        let live = live_candidate(&adapter).await;
 
+        let mut offline = live.clone();
+        offline.endpoint.descriptor = String::new();
         let error = adapter.attach(&offline).await.err().unwrap();
         assert!(error.to_string().contains("not running"));
 
         for descriptor in ["reg\u{1f}inst", "reg\u{1f}inst\u{1f}web\u{1f}extra"] {
-            let mut candidate = offline.clone();
+            let mut candidate = live.clone();
             candidate.endpoint.descriptor = descriptor.into();
             let error = adapter.attach(&candidate).await.err().unwrap();
             assert!(error.to_string().contains("not running"));
         }
 
-        let mut candidate = offline.clone();
+        let mut candidate = live.clone();
         candidate.endpoint.descriptor = "reg\u{1f}inst\u{1f}../escape".into();
         let error = adapter.attach(&candidate).await.err().unwrap();
         assert!(error.to_string().contains("invalid DSH profile"));
 
-        let mut candidate = offline;
+        let mut candidate = live;
         candidate.endpoint.descriptor = "reg\u{1f}inst\u{1f}web".into();
         let error = adapter.attach(&candidate).await.err().unwrap();
         assert!(error.to_string().contains("fingerprint"));

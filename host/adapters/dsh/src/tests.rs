@@ -91,21 +91,13 @@ fn receipt_for(request: &ApprovalRequest, winner: &str) -> ApprovalReceipt {
 }
 
 #[tokio::test]
-async fn discovery_reports_a_profile_before_the_plugin_is_installed() {
+async fn discovery_does_not_report_an_inactive_profile() {
     let temp = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(profile_dir(temp.path(), "web")).unwrap();
     std::fs::write(profile_dir(temp.path(), "web").join("package.json"), b"{}").unwrap();
     let adapter =
         DshAdapter::new(DshConfig::new("hub-a", "/bundle").with_dsh_home(temp.path())).unwrap();
-    let candidates = adapter.discover().await.unwrap();
-    assert_eq!(candidates.len(), 1);
-    assert_eq!(
-        candidates[0].install,
-        whalerein_hub::InstallState::InstalledWithoutPlugin
-    );
-    assert!(!candidates[0].live);
-    let error = adapter.attach(&candidates[0]).await.err().unwrap();
-    assert!(error.to_string().contains("not running"));
+    assert!(adapter.discover().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -181,7 +173,7 @@ async fn an_incompatible_live_bridge_is_gated_while_a_sibling_profile_works() {
     assert!(matches!(error, whalerein_hub::AdapterError::Protocol(_)));
     let good = candidates
         .iter()
-        .find(|candidate| candidate.label == "DSH · web")
+        .find(|candidate| candidate.label == "DSH · web · inst-good")
         .unwrap();
     assert!(adapter.attach(good).await.is_ok());
 }
