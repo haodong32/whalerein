@@ -306,7 +306,7 @@ fn host_ready(router: &HostRouter, closing: bool) -> HostReady {
                 reserved_bytes: 32 * 1024 * 1024,
                 transfer_timeout_ms: 120_000,
             }),
-            connection_generation: 1,
+            connection_generation: crate::util::now_unix_ms() as u64,
             relay_version: outgoing_epoch(),
         }),
         relay_version: outgoing_epoch(),
