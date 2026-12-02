@@ -103,9 +103,10 @@ export class AttachmentService {
   #flights = new Map()
   // Bounded Access verify result cache, keyed by object id.
   #verify = new Map()
-  // Conversation scopes this process uploaded an object for, per device. This
-  // is memory only: after a restart the Host cannot name the scopes a revoked
-  // device used before the restart, so those objects rely on Access TTL.
+  // Conversation scopes this process uploaded an object for, per device. The
+  // in-memory set is authoritative for live transfers. When a StateStore is
+  // available the same pair is also persisted, so a revocation after a restart
+  // can still fence a scope whose objects outlive the process.
   #deviceScopes = new Map()
   #fences = new Set()
 
@@ -311,6 +312,26 @@ export class AttachmentService {
     let scopes = this.#deviceScopes.get(deviceId)
     if (!scopes) { scopes = new Set(); this.#deviceScopes.set(deviceId, scopes) }
     scopes.add(sessionId)
+    // Persist before the upload leaves. A revoke that races the commit then
+    // sees the scope after a restart too. The store is optional (tests and
+    // embedding callers keep the memory-only fallback).
+    try {
+      this.store?.rememberAttachmentScope?.(deviceId, sessionId, this.now())
+    } catch {
+      // The live scope set still fences this process; the durable hint is lost.
+    }
+  }
+
+  // Merge the live index with durable evidence so a restart cannot hide a
+  // scope the revoked device used before this process existed.
+  #scopesForDevice(deviceId) {
+    const scopes = new Set(this.#deviceScopes.get(deviceId) ?? [])
+    try {
+      for (const scope of this.store?.attachmentScopesForDevice?.(deviceId) ?? []) scopes.add(scope)
+    } catch {
+      // Durable evidence is best effort; the memory set still applies.
+    }
+    return scopes
   }
 
   // A shared scope must stay unfenced: another device may still hold a cache
@@ -320,7 +341,40 @@ export class AttachmentService {
     for (const [other, scopes] of this.#deviceScopes) {
       if (other !== deviceId && scopes.has(scope)) return true
     }
+    try {
+      for (const other of this.store?.attachmentScopesForScope?.(scope) ?? []) {
+        if (other !== deviceId) return true
+      }
+    } catch {
+      // Conservatively treat an unreadable index as shared: never over-fence.
+      return true
+    }
     return false
+  }
+
+  #forgetScope(deviceId, sessionId) {
+    const scopes = this.#deviceScopes.get(deviceId)
+    if (scopes) {
+      scopes.delete(sessionId)
+      if (scopes.size === 0) this.#deviceScopes.delete(deviceId)
+    }
+    try {
+      this.store?.forgetAttachmentScope?.(deviceId, sessionId)
+    } catch {
+      // A stale durable row is harmless: it only fences again later.
+    }
+  }
+
+  #forgetScopeEverywhere(sessionId) {
+    for (const [deviceId, scopes] of [...this.#deviceScopes]) {
+      scopes.delete(sessionId)
+      if (scopes.size === 0) this.#deviceScopes.delete(deviceId)
+    }
+    try {
+      this.store?.forgetAttachmentScopeEverywhere?.(sessionId)
+    } catch {
+      // The fence below still protects the conversation for this process.
+    }
   }
 
   #verifyTtl(outcome) {
@@ -420,14 +474,16 @@ export class AttachmentService {
     return this.#shapeHit(entry.metadata, { request, channel, sessionId, attachmentRef })
   }
 
+  /** Fence one Access scope; resolves true only when the relay accepted it. */
   #fenceScope(scope) {
     if (!this.relay || typeof this.relay.fenceScope !== 'function') return null
     if (typeof scope !== 'string' || scope === '') return null
     const run = Promise.resolve()
       .then(() => this.relay.fenceScope(scope))
-      .then(() => { this.#log('info', 'attachment_scope_fenced', { stage: 'fence' }) })
+      .then(() => { this.#log('info', 'attachment_scope_fenced', { stage: 'fence' }); return true })
       .catch((error) => {
         this.#log('warn', 'attachment_fence_failed', { stage: 'fence', code: wireCode(error) })
+        return false
       })
     this.#fences.add(run)
     run.finally(() => { this.#fences.delete(run) })
@@ -902,9 +958,10 @@ export class AttachmentService {
   }
 
   /**
-   * A revoked Device loses every transfer and cached object immediately, and
-   * every conversation scope it uploaded for is fenced at Access so even an
-   * object this process has forgotten cannot be downloaded again.
+   * A revoked Device loses every transfer and cached object immediately. A
+   * conversation scope is fenced only when this device was its sole uploader:
+   * a shared conversation keeps the other device's cache, and the explicit
+   * session-gone path owns that fence.
    *
    * Returns the number of active transfers retired, like before. Fencing is
    * best effort and asynchronous; `flushFences()` awaits it.
@@ -916,20 +973,31 @@ export class AttachmentService {
       this.#retire(transfer, { reason: 'revoked', code: 'forbidden' })
       count++
     }
-    const scopes = [...(this.#deviceScopes.get(deviceId) ?? [])]
+    const scopes = this.#scopesForDevice(deviceId)
+    // Drop the live index first so this device is never counted as "another"
+    // device when the shared-scope decision is made.
     this.#deviceScopes.delete(deviceId)
     const evicted = this.#evictWhere(entry => entry.deviceId === deviceId)
+    let fenced = 0
     for (const scope of scopes) {
       if (this.#scopeHasOtherDevice(scope, deviceId)) {
         // Another device can still serve from this conversation. Evict only
-        // the revoked device's entry and let the session-gone path fence it.
+        // the revoked device's rows and let the session-gone path fence it.
+        this.#forgetScope(deviceId, scope)
         continue
       }
-      this.#fenceScope(scope)
+      const fence = this.#fenceScope(scope)
+      if (!fence) {
+        // No relay fence capability: keep the durable hint for a later revoke
+        // instead of silently discarding evidence this process cannot use.
+        continue
+      }
+      fenced++
+      fence.then((ok) => { if (ok) this.#forgetScope(deviceId, scope) })
     }
-    if (count > 0 || evicted > 0 || scopes.length > 0) {
+    if (count > 0 || evicted > 0 || scopes.size > 0) {
       this.#log('info', 'attachment_device_revoked', {
-        stage: 'cleanup', device: deviceId, count, cached: evicted, scopes: scopes.length,
+        stage: 'cleanup', device: deviceId, count, cached: evicted, scopes: scopes.size, fenced,
       })
     }
     return count
@@ -944,9 +1012,13 @@ export class AttachmentService {
    */
   async revokeScope(sessionId) {
     if (!validId('session_id', sessionId)) return 0
-    for (const scopes of this.#deviceScopes.values()) scopes.delete(sessionId)
+    // Delete durable rows on both sides of the fence: before so a concurrent
+    // revoke/restart never reuses stale evidence, after so an upload that
+    // raced the fence cannot leave a row behind.
+    this.#forgetScopeEverywhere(sessionId)
     const evicted = this.#evictWhere(entry => entry.sessionId === sessionId)
     await this.#fenceScope(sessionId)
+    this.#forgetScopeEverywhere(sessionId)
     this.#log('info', 'attachment_scope_revoked', { stage: 'cleanup', request: sessionId, cached: evicted })
     return evicted
   }

@@ -5,10 +5,11 @@
 // client before it is served; a dead object is deleted and re-materialized.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AttachmentService } from '../src/attachments/service.js'
+import { StateStore } from '../src/state/store.js'
 import { AttachmentTestSource } from './support/attachment-source.js'
 import { fakeAttachmentRelay } from './support/attachment-relay.js'
 
@@ -20,6 +21,7 @@ function makeService({
   ttlMs = TTL,
   objectCacheLimit = 1024,
   sessions = [{ sessionId: 's1', running: false }, { sessionId: 's2', running: false }],
+  store = null,
 } = {}) {
   let now = 1_000
   const adapter = new AttachmentTestSource({
@@ -47,7 +49,7 @@ function makeService({
       getChannel: (id) => channels.get(id) ?? null,
       getChannelReceive: () => ({ budget: { envelope_bytes: 16 * 1024 * 1024 } }),
     },
-    store: { isRevoked: (deviceId) => revoked.has(deviceId) },
+    store: store ?? { isRevoked: (deviceId) => revoked.has(deviceId) },
     logger: { info: record('info'), warn: record('warn'), error: record('error'), debug: record('debug') },
     now: () => now,
     timers: false,
@@ -283,6 +285,51 @@ test('revoking the only device in a conversation fences that scope', async () =>
   await service.flushFences()
   assert.deepEqual(relay.fences, ['s1'])
   assert.equal(service.describe().cached, 0)
+})
+
+test('revokeScope deletes persisted scope rows for every device', async () => {
+  const store = new StateStore({ path: ':memory:' })
+  try {
+    const { service, adapter, relay } = makeService({ store })
+    adapter.attach({ ref: 'a1', bytes: Buffer.from('one') })
+    adapter.attach({ ref: 'a2', bytes: Buffer.from('two') })
+    await service.open(args())
+    await service.open(args({ deviceId: 'device-2', channelId: 'channel-2', attachmentRef: 'a2' }))
+    assert.deepEqual(store.attachmentScopesForScope('s1').sort(), ['device-1', 'device-2'])
+    assert.equal(await service.revokeScope('s1'), 2)
+    assert.deepEqual(relay.fences, ['s1'])
+    assert.deepEqual(store.attachmentScopesForScope('s1'), [])
+    assert.deepEqual(store.attachmentScopesForDevice('device-1'), [])
+  } finally {
+    store.close()
+  }
+})
+
+test('a scope recorded before restart is fenced by revokeDevice after restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'whalerein-scope-store-'))
+  const path = join(dir, 'state.sqlite')
+  try {
+    const firstStore = new StateStore({ path })
+    const first = makeService({ store: firstStore })
+    first.adapter.attach({ ref: 'a1', bytes: Buffer.from('before-restart') })
+    await first.service.open(args())
+    assert.deepEqual(firstStore.attachmentScopesForDevice('device-1'), ['s1'])
+    firstStore.close()
+
+    // A new process has no in-memory scope set, only the durable index.
+    const secondStore = new StateStore({ path })
+    try {
+      const second = makeService({ store: secondStore })
+      second.service.revokeDevice('device-1')
+      await second.service.flushFences()
+      assert.deepEqual(second.relay.fences, ['s1'])
+      assert.deepEqual(secondStore.attachmentScopesForDevice('device-1'), [])
+    } finally {
+      secondStore.close()
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('revokeScope fences one conversation and evicts every device entry in it', async () => {

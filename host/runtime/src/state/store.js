@@ -1,8 +1,9 @@
 // Plugin-owned SQLite state. This is the only datastore in the plugin: host
 // public identity reference, peer public keys, applied revocations, command
 // dedupe/status/results, a bounded approval identity/terminal-state ledger,
-// per-session sequence bases, and the bounded ciphertext outbox. Message
-// content, approval reasons, private keys, and a second event log never enter it.
+// the bounded attachment device/scope index, and the bounded ciphertext
+// outbox. Message content, approval reasons, attachment metadata, private
+// keys, and a second event log never enter it.
 
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
@@ -10,10 +11,14 @@ import { DatabaseSync } from 'node:sqlite'
 import { PluginError } from '../errors.js'
 import { migrateGrantsSchema } from './grants-schema.js'
 
-const SCHEMA_VERSION = 7
+const SCHEMA_VERSION = 8
 // Versions this module can upgrade in place. A version outside this list and
 // below SCHEMA_VERSION is not guessed at.
-const LEGACY_SCHEMA_VERSIONS = ['1', '2', '3', '4', '5', '6']
+const LEGACY_SCHEMA_VERSIONS = ['1', '2', '3', '4', '5', '6', '7']
+// One revoked-device scope inventory must stay small enough that a corrupt or
+// hostile writer cannot grow the state file without bound. Oldest rows fall
+// off first; the Access object TTL is far shorter than that horizon.
+const ATTACHMENT_SCOPE_LIMIT = 4096
 
 function blob(value) {
   if (value === null || value === undefined) return null
@@ -216,6 +221,19 @@ export class StateStore {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS event_outbox_device ON event_outbox (device_id, id);
+    `)
+    // Attachment revoke evidence: which device uploaded in which conversation.
+    // The row is only an index for a later fence. No attachment metadata, key,
+    // name, byte count or object id is stored here.
+    this.#db.exec(`
+      CREATE TABLE IF NOT EXISTS attachment_scopes (
+        device_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY(device_id, session_id)
+      );
+      CREATE INDEX IF NOT EXISTS attachment_scopes_session ON attachment_scopes (session_id);
+      CREATE INDEX IF NOT EXISTS attachment_scopes_updated ON attachment_scopes (updated_at);
     `)
     this.#db.exec('DROP TABLE IF EXISTS session_seqs; DROP TABLE IF EXISTS session_seq_points;')
     // Host-owned device trust: grants, enrollment decisions, recovery
@@ -638,6 +656,70 @@ export class StateStore {
     return Number(aged.changes) + Number(bounded.changes)
   }
 
+
+  // --- attachment scope index -------------------------------------------
+
+  /**
+   * Remember that one device uploaded in one conversation. The row is a
+   * fence hint only: no attachment metadata, key, name, byte count or object
+   * id is ever written here. The oldest rows fall off beyond the fixed bound.
+   */
+  rememberAttachmentScope(deviceId, sessionId, updatedAt = this.#now()) {
+    if (typeof deviceId !== 'string' || deviceId === '') return false
+    if (typeof sessionId !== 'string' || sessionId === '') return false
+    if (!Number.isSafeInteger(updatedAt) || updatedAt < 0) return false
+    this.#tx(() => {
+      this.#db.prepare(`
+        INSERT INTO attachment_scopes (device_id, session_id, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(device_id, session_id) DO UPDATE SET updated_at = excluded.updated_at
+      `).run(deviceId, sessionId, updatedAt)
+      const total = this.#db.prepare('SELECT COUNT(*) AS n FROM attachment_scopes').get().n
+      const excess = total - ATTACHMENT_SCOPE_LIMIT
+      if (excess > 0) {
+        this.#db.prepare(`
+          DELETE FROM attachment_scopes WHERE rowid IN (
+            SELECT rowid FROM attachment_scopes ORDER BY updated_at ASC, rowid ASC LIMIT ?
+          )
+        `).run(excess)
+      }
+    })
+    return true
+  }
+
+  /** Conversations one device uploaded in, newest first. */
+  attachmentScopesForDevice(deviceId) {
+    if (typeof deviceId !== 'string' || deviceId === '') return []
+    return this.#db.prepare(`
+      SELECT session_id FROM attachment_scopes WHERE device_id = ?
+      ORDER BY updated_at DESC, session_id ASC
+    `).all(deviceId).map((row) => row.session_id)
+  }
+
+  /** Devices that uploaded in one conversation. */
+  attachmentScopesForScope(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId === '') return []
+    return this.#db.prepare(`
+      SELECT device_id FROM attachment_scopes WHERE session_id = ?
+      ORDER BY updated_at DESC, device_id ASC
+    `).all(sessionId).map((row) => row.device_id)
+  }
+
+  /** Drop one device/scope row after its fence or when the scope is shared. */
+  forgetAttachmentScope(deviceId, sessionId) {
+    if (typeof deviceId !== 'string' || deviceId === '') return 0
+    if (typeof sessionId !== 'string' || sessionId === '') return 0
+    const info = this.#db.prepare('DELETE FROM attachment_scopes WHERE device_id = ? AND session_id = ?')
+      .run(deviceId, sessionId)
+    return Number(info.changes)
+  }
+
+  /** Drop every device row for one conversation on the session-gone path. */
+  forgetAttachmentScopeEverywhere(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId === '') return 0
+    const info = this.#db.prepare('DELETE FROM attachment_scopes WHERE session_id = ?').run(sessionId)
+    return Number(info.changes)
+  }
 
   // --- bounded ciphertext outbox -----------------------------------------
 
