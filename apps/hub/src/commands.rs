@@ -32,6 +32,8 @@ pub struct SourceRow {
     pub profile: Option<String>,
     pub install: String,
     pub live: bool,
+    /// Registered with this Hub authority. Discovery alone is never attached.
+    pub attached: bool,
     pub checked: bool,
     pub availability: String,
     pub capabilities: Vec<String>,
@@ -109,14 +111,8 @@ pub async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceRow>, 
     let hub = state.hub()?;
     let discovered = hub.discover().await.map_err(|error| error.to_string())?;
 
-    // Attaching verifies a live candidate and registers its durable identity.
-    // Discovery alone never creates a grant or starts an agent process.
-    for source in &discovered {
-        if source.candidate.live {
-            let _ = hub.attach(source).await;
-        }
-    }
-
+    // Discovery is read-only. A live candidate is registered only when the
+    // owner explicitly clicks Attach, which then verifies its identity.
     let catalog = hub.owner_catalog().map_err(|error| error.to_string())?;
     let mut rows: Vec<SourceRow> = Vec::new();
     for instance in &catalog {
@@ -139,6 +135,7 @@ pub async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceRow>, 
             },
             install: install.to_string(),
             live: instance.connected,
+            attached: true,
             checked: instance.checked,
             availability: availability(instance.availability).to_string(),
             capabilities: instance.capabilities.clone(),
@@ -163,6 +160,7 @@ pub async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceRow>, 
                 },
                 install: install_state(&source.candidate.install).to_string(),
                 live: source.candidate.live,
+                attached: false,
                 checked: false,
                 availability: if source.candidate.live {
                     "online".to_string()

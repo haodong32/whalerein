@@ -161,6 +161,13 @@ test('settings renders safe projections and every source action invokes the brid
       .filter({ hasText: 'DSH Web · Default profile' })
       .getByText('Installed', { exact: true })
       .waitFor();
+    const attached = page.locator('li.source').filter({ hasText: 'DSH Web · Default profile' });
+    await attached.getByText('Attached', { exact: true }).first().waitFor();
+    assert.equal(
+      await attached.getByRole('button', { name: 'DSH Web · Default profile is attached' }).isDisabled(),
+      true,
+      'an attached source cannot be attached again'
+    );
 
     await page.getByRole('button', { name: 'Add or refresh sources' }).click();
     const refresh = await callFor(page, 'refresh_sources');

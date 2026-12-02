@@ -25,7 +25,7 @@
   const supported = $derived(
     source.install === 'installed' || source.install === 'installedWithoutPlugin'
   );
-  const canAttach = $derived(supported && source.live);
+  const canAttach = $derived(supported && source.live && !source.attached);
   const codex = $derived(isCodexSource(source));
   const dsh = $derived(isDshSource(source));
   const canInstall = $derived(dsh && Boolean(source.profile) && source.install !== 'installed');
@@ -33,6 +33,7 @@
   const helpId = $derived(`source-help-${index}`);
 
   const help = $derived.by(() => {
+    if (source.attached) return 'This agent is attached to the Hub.';
     if (codex && source.install !== 'installed')
       return 'Codex is not available or installed. Install Codex, then add or refresh sources.';
     if (source.install === 'installedWithoutPlugin' && !source.live)
@@ -55,6 +56,7 @@
     </div>
     <div class="source-badges">
       <Badge tone={source.live ? 'success' : 'neutral'}>{source.live ? 'Live' : 'Offline'}</Badge>
+      {#if source.attached}<Badge tone="success">Attached</Badge>{/if}
       <Badge tone={install.tone}>{install.label}</Badge>
     </div>
   </div>
@@ -82,6 +84,15 @@
           onclick={() => onInstall(source)}
         >
           Install plugin
+        </Button>
+      {:else if source.attached}
+        <Button
+          variant="secondary"
+          size="sm"
+          disabled
+          aria-label={`${source.label} is attached`}
+        >
+          Attached
         </Button>
       {:else}
         <Button

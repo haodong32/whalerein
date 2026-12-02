@@ -44,6 +44,7 @@ export interface Source {
   profile?: string | null;
   install: InstallState;
   live: boolean;
+  attached: boolean;
   checked: boolean;
   availability: Availability;
   capabilities: string[];
@@ -266,6 +267,7 @@ function projectSource(raw: unknown): Source | null {
       ? (value.install as InstallState)
       : 'unsupported',
     live: value.live === true,
+    attached: value.attached === true,
     checked: value.checked === true,
     availability: AVAILABILITIES.has(value.availability as Availability)
       ? (value.availability as Availability)
@@ -409,6 +411,7 @@ const BASE_SOURCES: Source[] = [
     label: 'Codex · Studio Mac',
     install: 'installed',
     live: true,
+    attached: false,
     checked: true,
     availability: 'online',
     capabilities: ['turns', 'approvals', 'questions', 'fork', 'models']
@@ -419,6 +422,7 @@ const BASE_SOURCES: Source[] = [
     label: 'DSH Web · Default profile',
     install: 'installedWithoutPlugin',
     live: true,
+    attached: false,
     checked: false,
     availability: 'online',
     capabilities: ['sessions', 'history', 'steer']
@@ -430,6 +434,7 @@ const BASE_SOURCES: Source[] = [
     profile: 'web',
     install: 'installedWithoutPlugin',
     live: false,
+    attached: false,
     checked: false,
     availability: 'offline',
     capabilities: []
@@ -440,6 +445,7 @@ const BASE_SOURCES: Source[] = [
     label: 'Codex · MacBook Air',
     install: 'installed',
     live: false,
+    attached: false,
     checked: true,
     availability: 'offline',
     capabilities: ['turns', 'history']
@@ -450,6 +456,7 @@ const BASE_SOURCES: Source[] = [
     label: 'Codex · CLI only',
     install: 'notInstalled',
     live: false,
+    attached: false,
     checked: false,
     availability: 'offline',
     capabilities: []
@@ -460,6 +467,7 @@ const BASE_SOURCES: Source[] = [
     label: 'DSH · Legacy profile',
     install: 'installed',
     live: false,
+    attached: false,
     checked: false,
     availability: 'stale',
     capabilities: []
@@ -470,6 +478,7 @@ const BASE_SOURCES: Source[] = [
     label: 'Preview agent · unsupported build',
     install: 'unsupported',
     live: false,
+    attached: false,
     checked: false,
     availability: 'stale',
     capabilities: []
@@ -763,7 +772,10 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
       record('attach_source', { registration });
       ensureNetwork();
       const source = sources.find((item) => item.registration === registration);
-      if (source?.install === 'installedWithoutPlugin') source.install = 'installed';
+      if (source) {
+        if (source.install === 'installedWithoutPlugin') source.install = 'installed';
+        source.attached = true;
+      }
     },
     async installDshPlugin(profile) {
       record('install_dsh_plugin', { profile });
