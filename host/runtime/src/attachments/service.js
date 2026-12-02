@@ -387,12 +387,9 @@ export class AttachmentService {
     }
     // Without the real Access verify route there is no proof the object is
     // alive, so a cache entry is not served. Production always has it.
-    if (typeof this.relay?.verify !== 'function') {
-      // Without proof of liveness the entry is unservable, and keeping it
-      // would hide a stale object behind every later open.
-      this.#dropEntry(key)
-      return null
-    }
+    // Without the real Access verify route there is no proof the object is
+    // alive, so a cache entry is not served. Production always has it.
+    if (typeof this.relay?.verify !== 'function') return null
     const outcome = await this.#verifyObject(entry.objectId, deviceId, signal)
     if (outcome !== VERIFY_FOUND) {
       const objectId = entry.objectId
