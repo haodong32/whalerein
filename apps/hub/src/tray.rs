@@ -2,7 +2,7 @@
 
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager};
 
 use crate::windows::{self, WindowKind};
@@ -37,7 +37,7 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
         .icon_templated(tray_icon())
         .tooltip("WhaleRein Hub")
         .menu(&menu)
-        .show_menu_on_left_click(false)
+        .show_menu_on_left_click(true)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "settings" => {
                 let _ = windows::open(app, WindowKind::Settings);
@@ -52,16 +52,6 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
                 app.exit(0);
             }
             _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                let _ = windows::open(tray.app_handle(), WindowKind::Settings);
-            }
         })
         .build(app)?;
     Ok(())
