@@ -116,6 +116,187 @@ input {
   line-height: 1.4;
 }
 
+.remote-card,
+.agents-card,
+.devices-card,
+.advanced-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.section-eyebrow {
+  margin: 0;
+  color: var(--wr-text-muted);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  line-height: 1.3;
+  text-transform: uppercase;
+}
+
+.remote-summary {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.remote-copy {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.remote-state {
+  margin: 0;
+  font-size: 28px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  line-height: 1.15;
+  overflow-wrap: anywhere;
+}
+
+.remote-state[data-state='on'] {
+  color: var(--wr-success);
+}
+
+.remote-state[data-state='setup'] {
+  color: var(--wr-warning);
+}
+
+.remote-state[data-state='error'] {
+  color: var(--wr-danger);
+}
+
+.remote-detail {
+  margin: 4px 0 0;
+  color: var(--wr-text-muted);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.remote-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.card-heading {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 24px;
+}
+
+.card-sub {
+  margin: 0;
+  color: var(--wr-text-muted);
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.agents-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.agents-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.inactive-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--wr-text-muted);
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.agent-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.agent {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--wr-line);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--wr-surface) 55%, transparent);
+}
+
+.agent-main {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.agent-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.agent-label {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.agent-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+.agent-pending {
+  color: var(--wr-text-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.agent-control {
+  flex: none;
+  padding-top: 2px;
+}
+
+.agent-help,
+.agent-detail {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.agent-help {
+  color: var(--wr-text-muted);
+}
+
+.agent-detail {
+  color: var(--wr-danger);
+}
+
 .fact-grid {
   display: grid;
   gap: 8px;
@@ -127,23 +308,15 @@ input {
   margin-bottom: 12px;
 }
 
+.mode-field:last-child {
+  margin-bottom: 0;
+}
+
 .field-label {
   color: var(--wr-text-muted);
   font-size: 12px;
   font-weight: 600;
   line-height: 1.4;
-}
-
-.mode-facts {
-  margin-bottom: 4px;
-}
-
-.enrollment {
-  display: grid;
-  gap: 8px;
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px solid var(--wr-line);
 }
 
 .fact {
@@ -182,126 +355,59 @@ input {
   margin-top: 12px;
 }
 
-.source-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin-bottom: 10px;
-}
-
-.source-toolbar-actions {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.inactive-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--wr-text-muted);
-  font-size: 12px;
+.advanced-summary {
+  padding: 2px 0;
+  border-radius: 6px;
+  font-size: 14px;
+  font-weight: 600;
   line-height: 1.4;
   cursor: pointer;
 }
 
-.source-list {
+.advanced-summary:focus-visible {
+  outline: 2px solid var(--wr-selection);
+  outline-offset: 2px;
+}
+
+.advanced-body {
+  display: grid;
+  gap: 16px;
+  margin-top: 14px;
+}
+
+.advanced-section {
   display: grid;
   gap: 8px;
+  padding-top: 14px;
+  border-top: 1px solid var(--wr-line);
+}
+
+.advanced-section:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.advanced-section h3 {
   margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.source {
-  display: grid;
-  gap: 8px;
-  min-width: 0;
-  padding: 10px;
-  border: 1px solid var(--wr-line);
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--wr-surface) 55%, transparent);
-}
-
-.source-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.source-title {
-  min-width: 0;
-}
-
-.source-title h3 {
-  margin: 0;
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 600;
-  line-height: 1.35;
-  overflow-wrap: anywhere;
-}
-
-.source-product {
-  margin: 1px 0 0;
-  color: var(--wr-text-muted);
-  font-size: 11px;
   line-height: 1.4;
 }
 
-.source-badges {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
+.advanced-section:focus {
+  outline: none;
 }
 
-.source-controls {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
+.advanced-section:focus-visible {
+  outline: 2px solid var(--wr-selection);
+  outline-offset: 4px;
 }
 
-.share-control {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.share-label {
-  color: var(--wr-text-muted);
-  font-size: 12px;
-}
-
-.source-help {
+.advanced-hint {
   margin: 0;
   color: var(--wr-text-muted);
   font-size: 11px;
   line-height: 1.4;
-}
-
-.capabilities {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.capabilities li {
-  display: flex;
-}
-
-.capabilities .wr-badge {
-  padding: 1px 6px;
-  font-size: 11px;
-  line-height: 16px;
 }
 
 .empty-state {
@@ -333,6 +439,12 @@ input {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  gap: 8px;
+}
+
+.form-actions {
+  display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -460,12 +572,6 @@ input {
   gap: 10px;
 }
 
-.form-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
 .closed-window {
   justify-content: center;
 }
@@ -484,6 +590,10 @@ input {
 
   .window-title {
     font-size: 19px;
+  }
+
+  .remote-state {
+    font-size: 25px;
   }
 
   .window-header > .wr-button {

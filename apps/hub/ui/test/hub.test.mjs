@@ -46,6 +46,33 @@ async function phase(page, expected) {
   );
 }
 
+async function remoteState(page, expected) {
+  await page.waitForFunction(
+    (value) => document.querySelector('.remote-state')?.textContent?.trim() === value,
+    expected,
+    { timeout: 8000 }
+  );
+}
+
+async function waitForCall(page, command, expectedArgs) {
+  await page.waitForFunction(
+    ([name, expected]) => {
+      const calls = window.__whaleReinHubMock?.calls.filter((call) => call.command === name) ?? [];
+      const last = calls.at(-1);
+      return (
+        Boolean(last) &&
+        Object.entries(expected).every(([key, value]) => last.args?.[key] === value)
+      );
+    },
+    [command, expectedArgs],
+    { timeout: 8000 }
+  );
+  return page.evaluate(
+    (name) => window.__whaleReinHubMock.calls.filter((call) => call.command === name).at(-1),
+    command
+  );
+}
+
 async function callFor(page, command, timeout = 5000) {
   await page.waitForFunction(
     (name) => window.__whaleReinHubMock?.calls.some((call) => call.command === name),
@@ -77,111 +104,252 @@ function excludes(text, expected, message = '') {
   assert.ok(!text.includes(expected), `${message} Did not expect ${JSON.stringify(expected)}`);
 }
 
-test('settings renders safe projections and every source action invokes the bridge', async () => {
-  const { context, page } = await open('/settings');
+function agentRow(page, label) {
+  return page.locator('li.agent').filter({ hasText: label });
+}
+
+function agentSwitch(page, label) {
+  return page.getByRole('switch', { name: `Remote control for ${label}` });
+}
+
+test('remote access setup turns on through browser enrollment', async () => {
+  const { context, page } = await open('/settings', { scenario: 'cloud-unenrolled' });
   try {
     await phase(page, 'ready');
-    await page.getByRole('heading', { name: 'WhaleRein Hub', level: 1 }).waitFor();
-    const text = await bodyText(page);
+    await remoteState(page, 'Setup needed');
+    const initial = await bodyText(page);
+    contains(initial, 'Turn on remote access');
+    contains(initial, 'One browser approval connects this Mac to WhaleRein Cloud.');
+    contains(initial, 'Devices can use your WhaleRein Cloud account.');
+    assert.equal(await page.getByRole('button', { name: 'Pair a device' }).count(), 0);
+    excludes(initial, 'Service mode');
 
-    contains(text, 'WhaleRein Hub');
-    contains(text, 'Standalone');
-    contains(text, 'Host ID');
-    contains(text, 'Studio Mac');
-    contains(text, 'Local · this device');
-    contains(text, 'Codex · Studio Mac');
-    contains(text, 'DSH Web · Default profile');
-    contains(text, 'DSH · web · :3080');
-    contains(text, 'Codex · CLI only');
-    contains(text, 'Needs DSH plugin');
-    contains(text, 'Not installed');
-    contains(text, 'Live');
-    contains(text, 'Offline');
-    contains(text, 'Approvals');
-    excludes(text, 'Codex · MacBook Air');
-    excludes(text, 'DSH · Legacy profile');
-    excludes(text, 'Preview agent · unsupported build');
-    excludes(text, 'Unsupported');
-    excludes(text, 'No supported agents discovered');
+    await page.getByRole('button', { name: 'Turn on remote access' }).click();
+    const started = await callFor(page, 'begin_cloud_enrollment');
+    assert.deepEqual(started.args, { cloudEnvironment: 'staging' });
+    await page.getByText('Waiting for browser approval').waitFor();
+    const waiting = await bodyText(page);
+    contains(waiting, 'Finish the approval in your browser.');
+    excludes(waiting, 'Cloud setup is approved');
+    excludes(waiting, 'console.test');
 
-    const installPlugin = page.getByRole('button', {
-      name: 'Install plugin for DSH · web · :3080'
-    });
-    assert.equal(await installPlugin.count(), 1, 'a running plugin-less DSH profile offers install');
-    await installPlugin.click();
-    const install = await callFor(page, 'install_dsh_plugin');
-    assert.deepEqual(install.args, { profile: 'web' });
-    await page
-      .locator('li.source')
-      .filter({ hasText: 'DSH · web · :3080' })
-      .getByText('Plugin installed. Restart this DSH profile', { exact: false })
-      .waitFor();
+    await page.getByRole('button', { name: 'Open approval page' }).click();
+    const opened = await callFor(page, 'open_external_url');
+    const approvalUrl = opened.args?.url ?? '';
+    assert.match(approvalUrl, /^https:\/\/console\.test\/enroll\?/);
+    assert.match(approvalUrl, /environment=staging/);
+
+    await callFor(page, 'cloud_enrollment_status');
+    await page.evaluate(() => window.__whaleReinHubMock.setEnrollmentState('approved'));
+    await remoteState(page, 'On');
+    const approved = await bodyText(page);
+    contains(approved, 'Connected through WhaleRein Cloud · Staging');
+    assert.equal(await page.getByRole('button', { name: 'Change', exact: true }).count(), 1);
+    assert.equal(await page.getByRole('button', { name: 'Turn on remote access' }).count(), 0);
+
+    contains(approved, 'Restart to finish connecting');
+    await page.getByRole('button', { name: 'Change', exact: true }).click();
+    await page.getByText('Host ID', { exact: true }).waitFor();
     assert.equal(
-      await page.getByRole('button', { name: 'Attach DSH · web · :3080' }).isDisabled(),
-      true,
-      'a restart is still required before attach'
+      await page.evaluate(() => document.activeElement?.id),
+      'connection-settings',
+      'Change opens and focuses the connection settings'
     );
 
-    await page.getByRole('switch', { name: 'Show inactive sources' }).click();
-    await page.getByText('DSH · Legacy profile').waitFor();
-    const expanded = await bodyText(page);
-    contains(expanded, 'Codex · MacBook Air');
-    contains(expanded, 'Preview agent · unsupported build');
-    contains(expanded, 'Unsupported');
+    await page.getByRole('button', { name: 'Restart to finish' }).click();
+    await callFor(page, 'restart_hub_app');
+    await page.getByText('Restart to finish connecting').waitFor({ state: 'hidden' });
+    await remoteState(page, 'On');
 
-    const offlineAttach = page.getByRole('button', {
-      name: 'Attach Codex · MacBook Air'
-    });
-    assert.equal(await offlineAttach.isDisabled(), true);
-    const unsupportedAttach = page.getByRole('button', {
-      name: 'Attach Preview agent · unsupported build'
-    });
-    assert.equal(await unsupportedAttach.isDisabled(), true);
-
-    const share = page.getByRole('switch', { name: 'Share Codex · Studio Mac' });
-    assert.equal(await share.getAttribute('aria-checked'), 'true');
-    await share.click();
-    const setChecked = await callFor(page, 'set_checked');
-    assert.deepEqual(setChecked.args, {
-      registration: 'reg_codex_studio',
-      checked: false
-    });
-    await page.waitForFunction(
-      () =>
-        document
-          .querySelector('[role="switch"][aria-label="Share Codex · Studio Mac"]')
-          ?.getAttribute('aria-checked') === 'false'
-    );
-
-    await page.getByRole('button', { name: 'Attach DSH Web · Default profile' }).click();
-    const attach = await callFor(page, 'attach_source');
-    assert.deepEqual(attach.args, { registration: 'reg_dsh_default' });
-    await page
-      .locator('li.source')
-      .filter({ hasText: 'DSH Web · Default profile' })
-      .getByText('Installed', { exact: true })
-      .waitFor();
-    const attached = page.locator('li.source').filter({ hasText: 'DSH Web · Default profile' });
-    await attached.getByText('Attached', { exact: true }).first().waitFor();
+    const polls = await callCount(page, 'cloud_enrollment_status');
+    await page.waitForTimeout(1200);
     assert.equal(
-      await attached.getByRole('button', { name: 'DSH Web · Default profile is attached' }).isDisabled(),
-      true,
-      'an attached source cannot be attached again'
+      await callCount(page, 'cloud_enrollment_status'),
+      polls,
+      'enrollment polling stops after approval'
     );
-
-    await page.getByRole('button', { name: 'Add or refresh sources' }).click();
-    const refresh = await callFor(page, 'refresh_sources');
-    assert.equal(refresh.command, 'refresh_sources');
-
-    await page.getByRole('button', { name: 'Standalone device pairing' }).click();
-    await callFor(page, 'open_pairing_window');
-    await phase(page, 'waiting');
   } finally {
     await context.close();
   }
 });
 
-test('settings covers loading, empty, offline and error states with remediation', async () => {
+test('agent remote control toggles on and off and reverts when the service fails', async () => {
+  const { context, page } = await open('/settings');
+  try {
+    await phase(page, 'ready');
+    const row = agentRow(page, 'Codex · Studio Mac');
+    const toggle = agentSwitch(page, 'Codex · Studio Mac');
+    assert.equal(await toggle.getAttribute('aria-checked'), 'true');
+    await row.getByText('Ready', { exact: true }).waitFor();
+
+    await toggle.click();
+    const off = await waitForCall(page, 'set_source_remote_enabled', {
+      id: 'codex_studio',
+      enabled: false
+    });
+    assert.deepEqual(off.args, { id: 'codex_studio', enabled: false });
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[role="switch"][aria-label="Remote control for Codex · Studio Mac"]')
+          ?.getAttribute('aria-checked') === 'false'
+    );
+    await row.getByText('Available', { exact: true }).waitFor();
+
+    await toggle.click();
+    const on = await waitForCall(page, 'set_source_remote_enabled', {
+      id: 'codex_studio',
+      enabled: true
+    });
+    assert.deepEqual(on.args, { id: 'codex_studio', enabled: true });
+    await row.getByText('Ready', { exact: true }).waitFor();
+
+    await page.evaluate(() => window.__whaleReinHubMock.setNetwork('error'));
+    await toggle.click();
+    await row.getByRole('alert').waitFor({ timeout: 8000 });
+    assert.equal(
+      await toggle.getAttribute('aria-checked'),
+      'true',
+      'a failed toggle reverts to the previous value'
+    );
+    const failure = await row.innerText();
+    contains(failure, 'Try again.');
+    excludes(failure, '/Users/');
+    excludes(failure, 'token=');
+    assert.equal(
+      await page.evaluate(
+        () =>
+          window.__whaleReinHubMock.calls.filter((call) =>
+            ['set_checked', 'attach_source', 'install_dsh_plugin'].includes(call.command)
+          ).length
+      ),
+      0,
+      'no retired backend commands are called'
+    );
+    await page.evaluate(() => window.__whaleReinHubMock.setNetwork('ok'));
+  } finally {
+    await context.close();
+  }
+});
+
+test('a DSH agent that needs setup connects with the same switch', async () => {
+  const { context, page } = await open('/settings');
+  try {
+    await phase(page, 'ready');
+    const row = agentRow(page, 'DSH · web · :3080');
+    const toggle = agentSwitch(page, 'DSH · web · :3080');
+    await row.getByText('Setup needed', { exact: true }).waitFor();
+    assert.equal(await toggle.isDisabled(), false);
+
+    await toggle.click();
+    const call = await waitForCall(page, 'set_source_remote_enabled', {
+      id: 'dsh_3080',
+      enabled: true
+    });
+    assert.deepEqual(call.args, { id: 'dsh_3080', enabled: true });
+    await row.getByText('Ready', { exact: true }).waitFor();
+    assert.equal(await toggle.getAttribute('aria-checked'), 'true');
+    assert.equal(await page.getByRole('button', { name: /attach|install/i }).count(), 0);
+  } finally {
+    await context.close();
+  }
+});
+
+test('an agent that needs a restart keeps its switch disabled', async () => {
+  const { context, page } = await open('/settings');
+  try {
+    await phase(page, 'ready');
+    const row = agentRow(page, 'Codex · Workshop iMac');
+    await row.getByText('Restart DSH', { exact: true }).waitFor();
+    const toggle = agentSwitch(page, 'Codex · Workshop iMac');
+    assert.equal(await toggle.isDisabled(), true);
+    contains(await row.innerText(), 'Restart DSH to finish setup');
+  } finally {
+    await context.close();
+  }
+});
+
+test('inactive agents stay behind the Show inactive agents toggle', async () => {
+  const { context, page } = await open('/settings');
+  try {
+    await phase(page, 'ready');
+    const toggle = page.getByRole('switch', { name: 'Show inactive agents' });
+    assert.equal(await toggle.getAttribute('aria-checked'), 'false');
+
+    const collapsed = await bodyText(page);
+    contains(collapsed, 'Codex · Studio Mac');
+    contains(collapsed, 'DSH · Default profile');
+    contains(collapsed, 'DSH · web · :3080');
+    contains(collapsed, 'Codex · Workshop iMac');
+    contains(collapsed, 'Codex · Annex Mac');
+    excludes(collapsed, 'Codex · Office CLI');
+    excludes(collapsed, 'DSH · Legacy profile');
+    excludes(collapsed, 'Preview agent · unsupported build');
+    excludes(collapsed, 'Not supported');
+
+    await toggle.click();
+    await page.getByText('Preview agent · unsupported build').waitFor();
+    assert.equal(await toggle.getAttribute('aria-checked'), 'true');
+    const expanded = await bodyText(page);
+    contains(expanded, 'Codex · Office CLI');
+    contains(expanded, 'DSH · Legacy profile');
+    contains(expanded, 'Not running');
+    contains(expanded, 'Not supported');
+    contains(expanded, '8 agents');
+    assert.equal(
+      await agentSwitch(page, 'Preview agent · unsupported build').isDisabled(),
+      true,
+      'an unsupported agent cannot be switched on'
+    );
+
+    await toggle.click();
+    await page.getByText('Preview agent · unsupported build').waitFor({ state: 'hidden' });
+    excludes(await bodyText(page), 'Codex · Office CLI');
+  } finally {
+    await context.close();
+  }
+});
+
+test('Advanced applies the connection and restarts once', async () => {
+  const { context, page } = await open('/settings');
+  try {
+    await phase(page, 'ready');
+    const collapsed = await bodyText(page);
+    excludes(collapsed, 'Host ID');
+    excludes(collapsed, 'Protocol');
+
+    await page.getByText('Advanced', { exact: true }).click();
+    await page.getByText('Host ID', { exact: true }).waitFor();
+    const advanced = await bodyText(page);
+    contains(advanced, 'Studio Mac');
+    contains(advanced, 'Protocol');
+    contains(advanced, 'Currently using Standalone');
+
+    await page.getByRole('radio', { name: 'Cloud' }).click();
+    const environment = page.getByRole('combobox', { name: 'Cloud environment' });
+    await environment.waitFor();
+    await environment.click();
+    await page.getByRole('option', { name: 'Production' }).click();
+
+    assert.equal(await page.getByRole('button', { name: 'Apply', exact: true }).count(), 0);
+    const apply = page.getByRole('button', { name: 'Apply & Restart' });
+    await apply.waitFor();
+    await apply.click();
+
+    const applied = await callFor(page, 'set_service_mode');
+    assert.deepEqual(applied.args, { mode: 'cloud', cloudEnvironment: 'production' });
+    await callFor(page, 'restart_hub_app');
+
+    await remoteState(page, 'Setup needed');
+    await page.getByRole('button', { name: 'Turn on remote access' }).waitFor();
+    assert.equal(await environment.innerText(), 'Production');
+    excludes(await bodyText(page), 'Apply & Restart');
+  } finally {
+    await context.close();
+  }
+});
+
+test('loading, empty, network and unavailable states explain the next action', async () => {
   {
     const { context, page } = await open('/settings', { scenario: 'loading' });
     try {
@@ -198,42 +366,22 @@ test('settings covers loading, empty, offline and error states with remediation'
     try {
       await phase(page, 'ready');
       const text = await bodyText(page);
-      contains(text, 'No supported agents discovered');
-      contains(text, 'Start DSH Web or Codex, then Add or refresh sources.');
-      contains(text, 'never installs agent products');
-      await page.getByRole('button', { name: 'Add or refresh sources' }).click();
-      await callFor(page, 'refresh_sources');
+      contains(text, 'Open DSH or Codex, then Add or refresh agents.');
+      const before = await callCount(page, 'list_sources');
+      await page.getByRole('button', { name: 'Add or refresh agents' }).click();
+      await page.waitForFunction(
+        (count) =>
+          (window.__whaleReinHubMock?.calls.filter((call) => call.command === 'list_sources')
+            .length ?? 0) > count,
+        before
+      );
     } finally {
       await context.close();
     }
   }
 
   {
-    const { context, page } = await open('/settings', { scenario: 'offline' });
-    try {
-      await phase(page, 'ready');
-      const text = await bodyText(page);
-      contains(text, 'All discovered agents are offline');
-      contains(text, 'Last known identities stay listed');
-      contains(text, 'Needs DSH plugin');
-      contains(text, 'Codex is not available or installed');
-      excludes(text, 'Codex · MacBook Air');
-      excludes(text, 'Preview agent · unsupported build');
-
-      await page.getByRole('switch', { name: 'Show inactive sources' }).click();
-      await page.getByText('Preview agent · unsupported build').waitFor();
-      const expanded = await bodyText(page);
-      contains(expanded, 'Codex · MacBook Air');
-      contains(expanded, 'DSH · Legacy profile');
-      contains(expanded, 'Unsupported');
-      contains(expanded, 'Offline');
-    } finally {
-      await context.close();
-    }
-  }
-
-  {
-    const { context, page } = await open('/settings', { scenario: 'error' });
+    const { context, page } = await open('/settings', { scenario: 'network-error' });
     try {
       await phase(page, 'error');
       const text = await bodyText(page);
@@ -253,215 +401,74 @@ test('settings covers loading, empty, offline and error states with remediation'
       await context.close();
     }
   }
-});
 
-test('service mode writes Cloud with an environment and requires a restart', async () => {
-  const { context, page } = await open('/settings');
-  try {
-    await phase(page, 'ready');
-    const standalone = page.getByRole('radio', { name: 'Standalone' });
-    const cloud = page.getByRole('radio', { name: 'Cloud' });
-    assert.equal(await standalone.getAttribute('aria-checked'), 'true');
-    assert.equal(await cloud.getAttribute('aria-checked'), 'false');
-    assert.equal(await page.getByRole('combobox', { name: 'Cloud environment' }).count(), 0);
-
-    await cloud.click();
-    const environment = page.getByRole('combobox', { name: 'Cloud environment' });
-    await environment.waitFor();
-    await environment.click();
-    await page.getByRole('option', { name: 'Production' }).click();
-
-    await page.getByRole('button', { name: 'Apply', exact: true }).click();
-    const applied = await callFor(page, 'set_service_mode');
-    assert.deepEqual(applied.args, { mode: 'cloud', cloudEnvironment: 'production' });
-
-    await page.getByText('Restart WhaleRein Hub to apply', { exact: true }).waitFor();
-    const pending = await bodyText(page);
-    contains(pending, 'Production');
-    contains(pending, 'Restart WhaleRein Hub');
-    contains(pending, 'Standalone');
-
-    await page.getByRole('button', { name: 'Restart WhaleRein Hub' }).click();
-    const restarted = await callFor(page, 'restart_hub_app');
-    assert.equal(restarted.command, 'restart_hub_app');
-
-    const connect = page.getByRole('button', { name: 'Connect Cloud' });
-    await connect.waitFor();
-    await page
-      .getByText('Restart WhaleRein Hub to apply', { exact: true })
-      .waitFor({ state: 'hidden' });
-    const appliedText = await bodyText(page);
-    contains(appliedText, 'Active mode');
-    contains(appliedText, 'Not enrolled');
-    assert.equal(
-      await page.getByRole('radio', { name: 'Cloud' }).getAttribute('aria-checked'),
-      'true'
-    );
-  } finally {
-    await context.close();
-  }
-});
-
-test('saved Cloud choice survives reopening before restart', async () => {
-  const { context, page } = await open('/settings');
-  try {
-    await phase(page, 'ready');
-    await page.getByRole('radio', { name: 'Cloud' }).click();
-    const environment = page.getByRole('combobox', { name: 'Cloud environment' });
-    await environment.click();
-    await page.getByRole('option', { name: 'Staging' }).click();
-    await page.getByRole('button', { name: 'Apply', exact: true }).click();
-
-    const applied = await callFor(page, 'set_service_mode');
-    assert.deepEqual(applied.args, { mode: 'cloud', cloudEnvironment: 'staging' });
-    await page.getByText('Restart WhaleRein Hub to apply', { exact: true }).waitFor();
-
-    const before = await bodyText(page);
-    contains(before, 'Active mode');
-    contains(before, 'Standalone');
-    contains(before, 'Staging');
-
-    await page.reload();
-    await settleFonts(page);
-    await phase(page, 'ready');
-    await page.getByText('Restart WhaleRein Hub to apply', { exact: true }).waitFor();
-
-    assert.equal(
-      await page.getByRole('radio', { name: 'Cloud' }).getAttribute('aria-checked'),
-      'true'
-    );
-    assert.equal(
-      await page.getByRole('combobox', { name: 'Cloud environment' }).innerText(),
-      'Staging'
-    );
-    const after = await bodyText(page);
-    contains(after, 'Active mode');
-    contains(after, 'Standalone');
-    contains(after, 'Configured');
-    contains(after, 'Cloud');
-  } finally {
-    await context.close();
-  }
-});
-
-test('cloud enrollment polls to approval and never claims enrollment early', async () => {
-  const { context, page } = await open('/settings', { scenario: 'cloud-unenrolled' });
-  try {
-    await phase(page, 'ready');
-    const initial = await bodyText(page);
-    contains(initial, 'Cloud');
-    contains(initial, 'Staging');
-    contains(initial, 'Not enrolled');
-
-    await page.getByRole('button', { name: 'Connect Cloud' }).click();
-    const started = await callFor(page, 'begin_cloud_enrollment');
-    assert.deepEqual(started.args, { cloudEnvironment: 'staging' });
-
-    await page.getByText('Waiting for Cloud approval…').waitFor();
-    const waiting = await bodyText(page);
-    contains(waiting, 'Not enrolled');
-    excludes(waiting, 'Cloud enrollment is approved.');
-    excludes(waiting, 'console.test');
-
-    await page.getByRole('button', { name: 'Open approval page' }).click();
-    const opened = await callFor(page, 'open_external_url');
-    const approvalUrl = opened.args?.url ?? '';
-    assert.match(approvalUrl, /^https:\/\/console\.test\/enroll\?/);
-    assert.match(approvalUrl, /environment=staging/);
-
-    await callFor(page, 'cloud_enrollment_status');
-    await page.evaluate(() => window.__whaleReinHubMock.setEnrollmentState('approved'));
-    await page.getByText('Cloud enrollment is approved.').waitFor({ timeout: 8000 });
-
-    const approved = await bodyText(page);
-    contains(approved, 'Enrolled');
-    assert.equal(await page.getByRole('button', { name: 'Connect Cloud' }).count(), 0);
-
-    const calls = await callCount(page, 'cloud_enrollment_status');
-    await page.waitForTimeout(1200);
-    assert.equal(
-      await callCount(page, 'cloud_enrollment_status'),
-      calls,
-      'enrollment polling stops after approval'
-    );
-  } finally {
-    await context.close();
-  }
-});
-
-test('cloud enrollment surfaces errors and stops polling', async () => {
-  const { context, page } = await open('/settings', { scenario: 'cloud-unenrolled' });
-  try {
-    await phase(page, 'ready');
-    await page.getByRole('button', { name: 'Connect Cloud' }).click();
-    await page.getByText('Waiting for Cloud approval…').waitFor();
-    await page.evaluate(() =>
-      window.__whaleReinHubMock.setEnrollmentState('error', 'Approval was denied at the console.')
-    );
-    await page.getByText('Approval was denied at the console.').waitFor({ timeout: 8000 });
-    const text = await bodyText(page);
-    contains(text, 'Not enrolled');
-    excludes(text, 'Cloud enrollment is approved.');
-    const calls = await callCount(page, 'cloud_enrollment_status');
-    await page.waitForTimeout(2000);
-    assert.equal(
-      await callCount(page, 'cloud_enrollment_status'),
-      calls,
-      'enrollment polling stops after an error'
-    );
-  } finally {
-    await context.close();
+  {
+    const { context, page } = await open('/settings', { scenario: 'unavailable' });
+    try {
+      await phase(page, 'ready');
+      await remoteState(page, 'Error');
+      contains(await bodyText(page), 'Restart WhaleRein Hub from the footer, then try again.');
+      await page.getByRole('button', { name: 'Connection settings' }).click();
+      await page.getByText('Host ID', { exact: true }).waitFor();
+    } finally {
+      await context.close();
+    }
   }
 
   {
-    const { context, page } = await open('/settings', { scenario: 'enrollment-error' });
+    const { context, page } = await open('/settings', { scenario: 'unconfigured' });
     try {
       await phase(page, 'ready');
-      await page.getByRole('button', { name: 'Connect Cloud' }).click();
-      await page
-        .getByText('Cloud enrollment is not available for this Hub build.')
-        .waitFor({ timeout: 8000 });
-      assert.equal(await page.getByRole('button', { name: 'Open approval page' }).count(), 0);
-      contains(await bodyText(page), 'Not enrolled');
+      await remoteState(page, 'Off');
+      const text = await bodyText(page);
+      contains(text, 'Choose how devices reach this Mac.');
+      await page.getByRole('button', { name: 'Choose connection' }).click();
+      await page.getByText('Host ID', { exact: true }).waitFor();
     } finally {
       await context.close();
     }
   }
 });
 
-test('sources default to live and plugin-needed rows until Show inactive', async () => {
-  const { context, page } = await open('/settings');
-  try {
-    await phase(page, 'ready');
-    const toggle = page.getByRole('switch', { name: 'Show inactive sources' });
-    assert.equal(await toggle.getAttribute('aria-checked'), 'false');
+test('cloud enrollment surfaces errors and stops polling', async () => {
+  {
+    const { context, page } = await open('/settings', { scenario: 'cloud-unenrolled' });
+    try {
+      await phase(page, 'ready');
+      await page.getByRole('button', { name: 'Turn on remote access' }).click();
+      await page.getByText('Waiting for browser approval').waitFor();
+      await page.evaluate(() =>
+        window.__whaleReinHubMock.setEnrollmentState('error', 'Approval was denied at the console.')
+      );
+      await page.getByText('Approval was denied at the console.').waitFor({ timeout: 8000 });
+      const text = await bodyText(page);
+      contains(text, 'Try again.');
+      await remoteState(page, 'Setup needed');
+      const polls = await callCount(page, 'cloud_enrollment_status');
+      await page.waitForTimeout(2000);
+      assert.equal(
+        await callCount(page, 'cloud_enrollment_status'),
+        polls,
+        'enrollment polling stops after an error'
+      );
+    } finally {
+      await context.close();
+    }
+  }
 
-    const collapsed = await bodyText(page);
-    contains(collapsed, 'Codex · Studio Mac');
-    contains(collapsed, 'DSH Web · Default profile');
-    contains(collapsed, 'DSH · web · :3080');
-    contains(collapsed, 'Codex · CLI only');
-    contains(collapsed, 'Needs DSH plugin');
-    contains(collapsed, 'Codex is not available or installed');
-    excludes(collapsed, 'Codex · MacBook Air');
-    excludes(collapsed, 'DSH · Legacy profile');
-    excludes(collapsed, 'Preview agent · unsupported build');
-
-    await toggle.click();
-    await page.getByText('DSH · Legacy profile').waitFor();
-    assert.equal(await toggle.getAttribute('aria-checked'), 'true');
-    const expanded = await bodyText(page);
-    contains(expanded, 'Codex · MacBook Air');
-    contains(expanded, 'Preview agent · unsupported build');
-    contains(expanded, 'Unsupported');
-    contains(expanded, '7 sources');
-
-    await toggle.click();
-    await page.getByText('DSH · Legacy profile').waitFor({ state: 'hidden' });
-    assert.equal(await toggle.getAttribute('aria-checked'), 'false');
-    excludes(await bodyText(page), 'Preview agent · unsupported build');
-  } finally {
-    await context.close();
+  {
+    const { context, page } = await open('/settings', { scenario: 'enrollment-error' });
+    try {
+      await phase(page, 'ready');
+      await page.getByRole('button', { name: 'Turn on remote access' }).click();
+      await page
+        .getByText('Cloud setup is not available in this Hub build.', { exact: false })
+        .waitFor({ timeout: 8000 });
+      assert.equal(await page.getByRole('button', { name: 'Open approval page' }).count(), 0);
+      await remoteState(page, 'Setup needed');
+    } finally {
+      await context.close();
+    }
   }
 });
 
@@ -574,6 +581,20 @@ test('pairing window follows waiting, approved, expired and error states', async
     } finally {
       await context.close();
     }
+  }
+});
+
+test('pairing a device opens the existing pairing window', async () => {
+  const { context, page } = await open('/settings');
+  try {
+    await phase(page, 'ready');
+    const devices = await bodyText(page);
+    contains(devices, 'Pair a phone or another computer');
+    await page.getByRole('button', { name: 'Pair a device' }).click();
+    await callFor(page, 'open_pairing_window');
+    await phase(page, 'waiting');
+  } finally {
+    await context.close();
   }
 });
 
@@ -722,6 +743,51 @@ test('theme follows system, light and dark package tokens', async () => {
   }
 });
 
+test('settings copy stays in the owner language', async () => {
+  const forbidden = [
+    /\battach(?:ed|ment|ing|es)?\b/i,
+    /\binstall(?:ed|ing|s)?\b/i,
+    /\bshar(?:e|ed|ing)\b/i,
+    /\bLive\b/,
+    /Needs DSH plugin/i,
+    /\bsources?\b/i,
+    /\binstances?\b/i,
+    /\benrol(?:l(?:ed|ing|ment))?\b/i,
+    /\bchecked\b/i,
+    /\bprotocol\b/i,
+    /\bauthority\b/i,
+    /\bbackend\b/i
+  ];
+
+  for (const scenario of [
+    'default',
+    'cloud',
+    'cloud-unenrolled',
+    'empty',
+    'unconfigured',
+    'unavailable',
+    'ready',
+    'off',
+    'notRunning',
+    'needsSetup',
+    'needsRestart',
+    'unsupported',
+    'error'
+  ]) {
+    const { context, page } = await open('/settings', { scenario });
+    try {
+      await phase(page, 'ready');
+      const text = await bodyText(page);
+      for (const pattern of forbidden) {
+        assert.ok(!pattern.test(text), `${scenario} settings rendered ${pattern}`);
+      }
+      assert.equal(await page.getByRole('button', { name: /attach|install/i }).count(), 0);
+    } finally {
+      await context.close();
+    }
+  }
+});
+
 test('no secret-looking strings or endpoints reach the DOM', async () => {
   const forbiddenText = [
     /\/Users\//,
@@ -750,7 +816,9 @@ test('no secret-looking strings or endpoints reach the DOM', async () => {
     { path: '/settings' },
     { path: '/pairing' },
     { path: '/settings', scenario: 'cloud-unenrolled' },
+    { path: '/settings', scenario: 'network-error' },
     { path: '/settings', scenario: 'error' },
+    { path: '/settings', scenario: 'unavailable' },
     { path: '/pairing', pairing: 'error' }
   ]) {
     const { context, page } = await open(target.path, target);
@@ -758,7 +826,7 @@ test('no secret-looking strings or endpoints reach the DOM', async () => {
       await phase(
         page,
         target.path === '/settings'
-          ? target.scenario === 'error'
+          ? target.scenario === 'network-error'
             ? 'error'
             : 'ready'
           : target.pairing === 'error'
@@ -782,36 +850,19 @@ test('no secret-looking strings or endpoints reach the DOM', async () => {
 test('capture AC-04 screenshots for both windows', async () => {
   const shots = [];
 
-  {
+  for (const theme of ['light', 'dark']) {
     const { context, page } = await open('/settings', {
-      theme: 'light',
+      theme,
       viewport: { width: 440, height: 820 }
     });
     try {
       await phase(page, 'ready');
+      await remoteState(page, 'On');
       await page.evaluate(() => document.activeElement?.blur());
       shots.push({
-        file: await capture(page, 'settings-light.png'),
+        file: await capture(page, `settings-${theme}.png`),
         route: '#/settings',
-        theme: 'light'
-      });
-    } finally {
-      await context.close();
-    }
-  }
-
-  {
-    const { context, page } = await open('/settings', {
-      theme: 'dark',
-      viewport: { width: 440, height: 820 }
-    });
-    try {
-      await phase(page, 'ready');
-      await page.evaluate(() => document.activeElement?.blur());
-      shots.push({
-        file: await capture(page, 'settings-dark.png'),
-        route: '#/settings',
-        theme: 'dark'
+        theme
       });
     } finally {
       await context.close();
@@ -826,13 +877,34 @@ test('capture AC-04 screenshots for both windows', async () => {
     });
     try {
       await phase(page, 'ready');
-      contains(await bodyText(page), 'Northwind Studio · Design');
-      contains(await bodyText(page), 'Enrolled');
+      await remoteState(page, 'On');
+      contains(await bodyText(page), 'Connected through WhaleRein Cloud · Production');
       await page.evaluate(() => document.activeElement?.blur());
       shots.push({
         file: await capture(page, 'settings-cloud.png'),
         route: '#/settings',
         scenario: 'cloud',
+        theme: 'light'
+      });
+    } finally {
+      await context.close();
+    }
+  }
+
+  {
+    const { context, page } = await open('/settings', {
+      scenario: 'cloud-unenrolled',
+      theme: 'light',
+      viewport: { width: 440, height: 820 }
+    });
+    try {
+      await phase(page, 'ready');
+      await remoteState(page, 'Setup needed');
+      await page.evaluate(() => document.activeElement?.blur());
+      shots.push({
+        file: await capture(page, 'settings-setup.png'),
+        route: '#/settings',
+        scenario: 'cloud-unenrolled',
         theme: 'light'
       });
     } finally {

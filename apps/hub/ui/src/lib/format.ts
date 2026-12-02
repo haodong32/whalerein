@@ -1,11 +1,14 @@
-import type {
-  Availability,
-  CloudEnvironment,
-  InstallState,
-  PairingState,
-  ServiceMode,
-  Source
+import {
+  safeText,
+  type CloudEnvironment,
+  type PairingState,
+  type ServiceMode,
+  type Source,
+  type SourceStatus
 } from './bridge';
+
+export type Tone = 'neutral' | 'info' | 'success' | 'warning' | 'danger';
+export type RemoteAccessState = 'on' | 'off' | 'setup' | 'error';
 
 export function serviceModeLabel(mode: ServiceMode | null): string {
   if (mode === 'cloud') return 'Cloud';
@@ -19,62 +22,169 @@ export function environmentLabel(environment: CloudEnvironment): string {
   return 'Local';
 }
 
-export function isCodexSource(source: Pick<Source, 'product'>): boolean {
-  return source.product.trim().toLowerCase() === 'codex';
+/** Short, user-facing status text for one agent row. */
+export function sourceStatusLabel(status: SourceStatus): string {
+  switch (status) {
+    case 'ready':
+      return 'Ready';
+    case 'off':
+      return 'Available';
+    case 'notRunning':
+      return 'Not running';
+    case 'needsSetup':
+      return 'Setup needed';
+    case 'needsRestart':
+      return 'Restart DSH';
+    case 'unsupported':
+      return 'Not supported';
+    default:
+      return 'Error';
+  }
 }
 
-export function isDshSource(source: Pick<Source, 'product'>): boolean {
-  return source.product.trim().toLowerCase().includes('dsh');
+export function sourceStatusTone(status: SourceStatus): Tone {
+  switch (status) {
+    case 'ready':
+      return 'success';
+    case 'off':
+      return 'info';
+    case 'needsSetup':
+    case 'needsRestart':
+      return 'warning';
+    case 'error':
+      return 'danger';
+    default:
+      return 'neutral';
+  }
 }
+
+/** Offline and unsupported agents stay behind the inactive toggle. */
+export function isSourceActive(status: SourceStatus): boolean {
+  return status !== 'notRunning' && status !== 'unsupported';
+}
+
+function sourceRank(status: SourceStatus): number {
+  switch (status) {
+    case 'ready':
+      return 0;
+    case 'off':
+      return 1;
+    case 'needsSetup':
+      return 2;
+    case 'needsRestart':
+      return 3;
+    case 'error':
+      return 4;
+    case 'notRunning':
+      return 5;
+    default:
+      return 6;
+  }
+}
+
+/** Running agents first, then anything that needs the owner's attention. */
+export function sortSources(sources: Source[]): Source[] {
+  return [...sources].sort(
+    (left, right) =>
+      sourceRank(left.status) - sourceRank(right.status) || left.label.localeCompare(right.label)
+  );
+}
+
+export function canToggleSource(source: Source): boolean {
+  return source.canToggle && source.status !== 'needsRestart';
+}
+
+export function remoteAccessState(
+  mode: ServiceMode | null,
+  enrolled: boolean,
+  available: boolean
+): RemoteAccessState {
+  if (!available) return 'error';
+  if (mode === 'cloud') return enrolled ? 'on' : 'setup';
+  if (mode === 'standalone') return 'on';
+  return 'off';
+}
+
+export function remoteAccessLabel(state: RemoteAccessState): string {
+  if (state === 'on') return 'On';
+  if (state === 'off') return 'Off';
+  if (state === 'setup') return 'Setup needed';
+  return 'Error';
+}
+
+export function remoteAccessTone(state: RemoteAccessState): Tone {
+  if (state === 'on') return 'success';
+  if (state === 'setup') return 'warning';
+  if (state === 'error') return 'danger';
+  return 'neutral';
+}
+
+const PLAIN_REPLACEMENTS: Array<[RegExp, string]> = [
+  [/\bDSH plugin\b/gi, 'DSH support'],
+  [/\bplugins?\b/gi, 'support'],
+  [/\battach(?:ed|ment|ing|es)?\b/gi, 'connect'],
+  [/\binstall(?:ed|ing|s)?\b/gi, 'set up'],
+  [/\bsources?\b/gi, 'agents'],
+  [/\binstances?\b/gi, 'agents'],
+  [/\benrol(?:l(?:ed|ing|ment))?\b/gi, 'set up'],
+  [/\blive\b/gi, 'running'],
+  [/\bchecked\b/gi, 'on'],
+  [/\bshared\b/gi, 'on'],
+  [/\bauthority\b/gi, 'account'],
+  [/\bprotocol\b/gi, 'connection']
+];
 
 /**
- * Live rows are the default. A running DSH server whose thin plugin is not
- * installed stays visible so the UI can explain the missing plugin, and an
- * unavailable Codex installation keeps its hint instead of disappearing.
- * Everything else waits behind "Show inactive".
+ * Backend details are usually short sentences, but they occasionally carry
+ * internal vocabulary. This keeps the visible copy in the owner's language.
  */
-export function isVisibleByDefault(source: Source): boolean {
-  if (source.live) return true;
-  if (source.install === 'installedWithoutPlugin') return true;
-  // A running DSH profile stays visible after its plugin is installed so the
-  // owner can see the restart hint and attach once the bridge announces.
-  if (isDshSource(source) && source.install === 'installed' && Boolean(source.profile)) return true;
-  return isCodexSource(source) && source.install !== 'installed';
+export function plainDetail(value: string | null | undefined, limit = 180): string {
+  const text = safeText(value, limit);
+  if (!text) return '';
+  if (/approval[_ -]?pending/i.test(text)) {
+    return 'Cloud approval is still pending. Finish it in the browser, then retry.';
+  }
+  if (/not available for this hub build/i.test(text)) {
+    return 'Cloud setup is not available in this Hub build. Update WhaleRein Hub, then try again.';
+  }
+  if (/cloud .*is selected, but this hub is not enrolled yet/i.test(text)) {
+    return 'Cloud is selected, but this Mac is not connected yet. Turn on remote access to finish setup.';
+  }
+  let result = text;
+  for (const [pattern, replacement] of PLAIN_REPLACEMENTS)
+    result = result.replace(pattern, replacement);
+  return result;
 }
 
-export function availabilityLabel(availability: Availability): {
-  label: string;
-  tone: 'neutral' | 'info' | 'success' | 'warning' | 'danger';
-} {
-  if (availability === 'online') return { label: 'Online', tone: 'success' };
-  if (availability === 'stale') return { label: 'Stale', tone: 'warning' };
-  return { label: 'Offline', tone: 'neutral' };
+function sentenceCount(text: string): number {
+  return (text.match(/[^.!?]+[.!?]+/g) ?? []).length;
 }
 
-export function installLabel(install: InstallState): {
-  label: string;
-  tone: 'neutral' | 'info' | 'success' | 'warning' | 'danger';
-} {
-  if (install === 'installed') return { label: 'Installed', tone: 'info' };
-  if (install === 'installedWithoutPlugin') return { label: 'Needs DSH plugin', tone: 'warning' };
-  if (install === 'notInstalled') return { label: 'Not installed', tone: 'neutral' };
-  return { label: 'Unsupported', tone: 'danger' };
+/** Errors stay within two sentences and always name a next action. */
+export function withNextAction(value: string, fallback = 'Try again.'): string {
+  const detail = plainDetail(value);
+  if (!detail) return fallback;
+  const text = /[.!?]$/.test(detail) ? detail : `${detail}.`;
+  const capitalized = text.charAt(0).toUpperCase() + text.slice(1);
+  if (sentenceCount(capitalized) >= 2) return capitalized;
+  if (
+    /\b(try again|retry|restart|reopen|check|open|finish|contact|update|wait|refresh)\b/i.test(
+      capitalized
+    )
+  )
+    return capitalized;
+  return `${capitalized} ${fallback}`;
 }
 
 export function pairingLabel(state: PairingState): {
   label: string;
-  tone: 'neutral' | 'info' | 'success' | 'warning' | 'danger';
+  tone: Tone;
 } {
   if (state === 'waiting') return { label: 'Pending', tone: 'warning' };
   if (state === 'paired') return { label: 'Approved', tone: 'success' };
   if (state === 'expired') return { label: 'Expired', tone: 'warning' };
   if (state === 'error') return { label: 'Error', tone: 'danger' };
   return { label: 'Idle', tone: 'neutral' };
-}
-
-export function prettyCapability(capability: string): string {
-  const words = capability.replace(/[-_]/g, ' ');
-  return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
 export function formatFingerprint(fingerprint: string): string {

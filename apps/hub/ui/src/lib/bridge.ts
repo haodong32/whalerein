@@ -4,9 +4,9 @@ import { invoke } from '@tauri-apps/api/core';
 export type HubMode = 'cloud' | 'standalone' | null;
 export type ServiceMode = 'standalone' | 'cloud';
 export type CloudEnvironment = 'local' | 'staging' | 'production';
-export type InstallState = 'installed' | 'installedWithoutPlugin' | 'unsupported' | 'notInstalled';
-export type Availability = 'online' | 'offline' | 'stale';
 export type PairingState = 'idle' | 'waiting' | 'paired' | 'expired' | 'error';
+export type SourceStatus =
+  'ready' | 'off' | 'notRunning' | 'needsSetup' | 'needsRestart' | 'unsupported' | 'error';
 
 export interface HubStatus {
   mode: HubMode;
@@ -14,6 +14,7 @@ export interface HubStatus {
   enrolled: boolean;
   protocolVersion: number;
   version: string;
+  available: boolean;
 }
 
 export interface ServiceSettings {
@@ -37,23 +38,20 @@ export interface CloudEnrollmentStatus {
   error?: string;
 }
 
+/**
+ * One agent the owner can control from another device. `status` and
+ * `remoteEnabled` are display-safe projections; `detail` is a short,
+ * user-facing reason and never a path, endpoint or credential.
+ */
 export interface Source {
-  registration: string;
+  id: string;
   product: string;
   label: string;
-  profile?: string | null;
-  install: InstallState;
-  live: boolean;
-  attached: boolean;
-  checked: boolean;
-  availability: Availability;
+  status: SourceStatus;
+  remoteEnabled: boolean;
+  canToggle: boolean;
+  detail: string | null;
   capabilities: string[];
-}
-
-export interface DshInstallResult {
-  state: 'installed' | 'unsupported';
-  detail?: string | null;
-  restartRequired: boolean;
 }
 
 export interface PairingInfo {
@@ -82,10 +80,7 @@ export interface HubBridge {
   restartHub(): Promise<void>;
   openExternalUrl(url: string): Promise<void>;
   listSources(): Promise<Source[]>;
-  refreshSources(): Promise<Source[]>;
-  setChecked(registration: string, checked: boolean): Promise<void>;
-  attachSource(registration: string): Promise<void>;
-  installDshPlugin(profile: string): Promise<DshInstallResult>;
+  setSourceRemoteEnabled(id: string, enabled: boolean): Promise<Source[]>;
   beginStandalonePairing(): Promise<PairingInfo>;
   cancelStandalonePairing(): Promise<void>;
   pairingStatus(): Promise<PairingStatus>;
@@ -179,14 +174,36 @@ export function safeDetail(error: unknown): string {
 const MODES = new Set<HubMode>(['cloud', 'standalone']);
 const SERVICE_MODES = new Set<ServiceMode>(['cloud', 'standalone']);
 const CLOUD_ENVIRONMENTS = new Set<CloudEnvironment>(['local', 'staging', 'production']);
-const INSTALL_STATES = new Set<InstallState>([
-  'installed',
-  'installedWithoutPlugin',
+const SOURCE_STATUSES = new Set<SourceStatus>([
+  'ready',
+  'off',
+  'notRunning',
+  'needsSetup',
+  'needsRestart',
   'unsupported',
-  'notInstalled'
+  'error'
 ]);
-const AVAILABILITIES = new Set<Availability>(['online', 'offline', 'stale']);
 const PAIRING_STATES = new Set<PairingState>(['idle', 'waiting', 'paired', 'expired', 'error']);
+const RECOVERY_STATES = new Set<CloudRecovery['status']>([
+  'idle',
+  'waiting',
+  'recovered',
+  'failed'
+]);
+
+function safeHttpUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const value = raw.trim();
+  if (!value) return '';
+  try {
+    const url = new URL(value);
+    if ((url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password)
+      return url.toString();
+  } catch {
+    // An unusable approval URL is dropped instead of rendered.
+  }
+  return '';
+}
 
 function projectServiceSettings(raw: unknown): ServiceSettings {
   const value = (raw ?? {}) as Record<string, unknown>;
@@ -208,8 +225,7 @@ function projectServiceSettings(raw: unknown): ServiceSettings {
 function projectEnrollmentStart(raw: unknown): CloudEnrollmentStart {
   const value = (raw ?? {}) as Record<string, unknown>;
   return {
-    approvalUrl:
-      typeof value.approvalUrl === 'string' ? value.approvalUrl.trim().slice(0, 2048) : '',
+    approvalUrl: safeHttpUrl(value.approvalUrl),
     state: safeText(value.state, 32).toLowerCase() || 'waiting',
     error: safeText(value.error, 200) || undefined
   };
@@ -219,10 +235,7 @@ function projectEnrollmentStatus(raw: unknown): CloudEnrollmentStatus {
   const value = (raw ?? {}) as Record<string, unknown>;
   return {
     state: safeText(value.state, 32).toLowerCase() || 'waiting',
-    approvalUrl:
-      typeof value.approvalUrl === 'string' && value.approvalUrl.trim()
-        ? value.approvalUrl.trim().slice(0, 2048)
-        : undefined,
+    approvalUrl: safeHttpUrl(value.approvalUrl) || undefined,
     error: safeText(value.error, 200) || undefined
   };
 }
@@ -236,15 +249,17 @@ function projectStatus(raw: unknown): HubStatus {
     authorityLabel: safeText(value.authorityLabel, 80) || null,
     enrolled: value.enrolled === true,
     protocolVersion: Number.isFinite(protocol) && protocol >= 0 ? Math.trunc(protocol) : 0,
-    version: safeText(value.version, 40) || 'unknown'
+    version: safeText(value.version, 40) || 'unknown',
+    // Older backends do not report this field; a running service is the safe default.
+    available: value.available !== false
   };
 }
 
 function projectSource(raw: unknown): Source | null {
   if (!raw || typeof raw !== 'object') return null;
   const value = raw as Record<string, unknown>;
-  const registration = typeof value.registration === 'string' ? value.registration.trim() : '';
-  if (!registration || registration.length > 256) return null;
+  const id = typeof value.id === 'string' ? value.id.trim() : '';
+  if (!id || id.length > 256) return null;
   const capabilities = Array.isArray(value.capabilities)
     ? [
         ...new Set(
@@ -256,22 +271,15 @@ function projectSource(raw: unknown): Source | null {
       ].slice(0, 8)
     : [];
   return {
-    registration,
+    id,
     product: safeText(value.product, 40) || 'Agent',
-    label: safeText(value.label, 80) || 'Unnamed source',
-    profile:
-      typeof value.profile === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(value.profile.trim())
-        ? value.profile.trim()
-        : null,
-    install: INSTALL_STATES.has(value.install as InstallState)
-      ? (value.install as InstallState)
-      : 'unsupported',
-    live: value.live === true,
-    attached: value.attached === true,
-    checked: value.checked === true,
-    availability: AVAILABILITIES.has(value.availability as Availability)
-      ? (value.availability as Availability)
-      : 'offline',
+    label: safeText(value.label, 80) || 'Unnamed agent',
+    status: SOURCE_STATUSES.has(value.status as SourceStatus)
+      ? (value.status as SourceStatus)
+      : 'error',
+    remoteEnabled: value.remoteEnabled === true,
+    canToggle: value.canToggle === true,
+    detail: safeText(value.detail, 200) || null,
     capabilities
   };
 }
@@ -301,6 +309,17 @@ function projectPairingStatus(raw: unknown): PairingStatus {
       ? (value.state as PairingState)
       : 'error',
     detail: safeText(value.detail, 200) || null
+  };
+}
+
+function projectRecovery(raw: unknown): CloudRecovery {
+  const value = (raw ?? {}) as Record<string, unknown>;
+  return {
+    approvalUrl: safeHttpUrl(value.approvalUrl),
+    status: RECOVERY_STATES.has(value.status as CloudRecovery['status'])
+      ? (value.status as CloudRecovery['status'])
+      : 'idle',
+    error: safeText(value.error, 200) || null
   };
 }
 
@@ -334,22 +353,8 @@ function createTauriBridge(): HubBridge {
     async listSources() {
       return projectSources(await invoke<unknown>('list_sources'));
     },
-    async refreshSources() {
-      return projectSources(await invoke<unknown>('refresh_sources'));
-    },
-    async setChecked(registration, checked) {
-      await invoke('set_checked', { registration, checked });
-    },
-    async attachSource(registration) {
-      await invoke('attach_source', { registration });
-    },
-    async installDshPlugin(profile) {
-      const value = await invoke<Record<string, unknown>>('install_dsh_plugin', { profile });
-      return {
-        state: value.state === 'unsupported' ? 'unsupported' : 'installed',
-        detail: typeof value.detail === 'string' ? value.detail : null,
-        restartRequired: value.restartRequired === true
-      };
+    async setSourceRemoteEnabled(id, enabled) {
+      return projectSources(await invoke<unknown>('set_source_remote_enabled', { id, enabled }));
     },
     async beginStandalonePairing() {
       return projectPairingInfo(await invoke<unknown>('begin_standalone_pairing'));
@@ -361,10 +366,10 @@ function createTauriBridge(): HubBridge {
       return projectPairingStatus(await invoke<unknown>('pairing_status'));
     },
     async beginCloudRecovery() {
-      return await invoke<CloudRecovery>('begin_cloud_recovery');
+      return projectRecovery(await invoke<unknown>('begin_cloud_recovery'));
     },
     async cloudRecoveryStatus() {
-      return await invoke<CloudRecovery>('cloud_recovery_status');
+      return projectRecovery(await invoke<unknown>('cloud_recovery_status'));
     },
     async openPairingWindow() {
       await invoke('open_pairing_window');
@@ -394,118 +399,206 @@ function createTauriBridge(): HubBridge {
 
 type Scenario =
   | 'default'
+  | 'ready'
+  | 'off'
+  | 'notRunning'
+  | 'needsSetup'
+  | 'needsRestart'
+  | 'unsupported'
+  | 'error'
+  | 'unavailable'
   | 'cloud'
   | 'cloud-unenrolled'
   | 'enrollment-error'
-  | 'unpaired'
   | 'unconfigured'
   | 'empty'
-  | 'offline'
-  | 'error'
-  | 'loading';
+  | 'loading'
+  | 'network-error';
 
-const BASE_SOURCES: Source[] = [
-  {
-    registration: 'reg_codex_studio',
+const SCENARIOS = new Set<Scenario>([
+  'default',
+  'ready',
+  'off',
+  'notRunning',
+  'needsSetup',
+  'needsRestart',
+  'unsupported',
+  'error',
+  'unavailable',
+  'cloud',
+  'cloud-unenrolled',
+  'enrollment-error',
+  'unconfigured',
+  'empty',
+  'loading',
+  'network-error'
+]);
+
+const STATUS_SCENARIOS = new Set<Scenario>([
+  'ready',
+  'off',
+  'notRunning',
+  'needsSetup',
+  'needsRestart',
+  'unsupported',
+  'error'
+]);
+
+function cloneSource(source: Source): Source {
+  return { ...source, capabilities: [...source.capabilities] };
+}
+
+function demoStudio(): Source {
+  return {
+    id: 'codex_studio',
     product: 'Codex',
     label: 'Codex · Studio Mac',
-    install: 'installed',
-    live: true,
-    attached: false,
-    checked: true,
-    availability: 'online',
-    capabilities: ['turns', 'approvals', 'questions', 'fork', 'models']
-  },
-  {
-    registration: 'reg_dsh_default',
-    product: 'DSH Web',
-    label: 'DSH Web · Default profile',
-    install: 'installedWithoutPlugin',
-    live: true,
-    attached: false,
-    checked: false,
-    availability: 'online',
-    capabilities: ['sessions', 'history', 'steer']
-  },
-  {
-    registration: 'reg_dsh_running',
-    product: 'DSH Web',
-    label: 'DSH · web · :3080',
-    profile: 'web',
-    install: 'installedWithoutPlugin',
-    live: false,
-    attached: false,
-    checked: false,
-    availability: 'offline',
-    capabilities: []
-  },
-  {
-    registration: 'reg_codex_air',
-    product: 'Codex',
-    label: 'Codex · MacBook Air',
-    install: 'installed',
-    live: false,
-    attached: false,
-    checked: true,
-    availability: 'offline',
-    capabilities: ['turns', 'history']
-  },
-  {
-    registration: 'reg_codex_cli',
-    product: 'Codex',
-    label: 'Codex · CLI only',
-    install: 'notInstalled',
-    live: false,
-    attached: false,
-    checked: false,
-    availability: 'offline',
-    capabilities: []
-  },
-  {
-    registration: 'reg_dsh_legacy',
-    product: 'DSH Web',
-    label: 'DSH · Legacy profile',
-    install: 'installed',
-    live: false,
-    attached: false,
-    checked: false,
-    availability: 'stale',
-    capabilities: []
-  },
-  {
-    registration: 'reg_preview_agent',
-    product: 'Preview agent',
-    label: 'Preview agent · unsupported build',
-    install: 'unsupported',
-    live: false,
-    attached: false,
-    checked: false,
-    availability: 'stale',
-    capabilities: []
-  }
-];
+    status: 'ready',
+    remoteEnabled: true,
+    canToggle: true,
+    detail: null,
+    capabilities: ['turns', 'approvals', 'sessions']
+  };
+}
 
-function copySources(scenario: Scenario): Source[] {
+function demoFocus(status: SourceStatus): Source {
+  switch (status) {
+    case 'notRunning':
+      return {
+        id: 'codex_office',
+        product: 'Codex',
+        label: 'Codex · Office CLI',
+        status,
+        remoteEnabled: false,
+        canToggle: false,
+        detail: 'Start this agent first.',
+        capabilities: []
+      };
+    case 'unsupported':
+      return {
+        id: 'preview_agent',
+        product: 'Preview agent',
+        label: 'Preview agent · unsupported build',
+        status,
+        remoteEnabled: false,
+        canToggle: false,
+        detail: null,
+        capabilities: []
+      };
+    case 'error':
+      return {
+        id: 'dsh_3080',
+        product: 'DSH',
+        label: 'DSH · web · :3080',
+        status,
+        remoteEnabled: false,
+        canToggle: false,
+        detail: 'This agent stopped responding. Check that it is running, then try again.',
+        capabilities: []
+      };
+    default:
+      return {
+        id: 'dsh_3080',
+        product: 'DSH',
+        label: 'DSH · web · :3080',
+        status,
+        remoteEnabled: status === 'ready',
+        canToggle: status === 'ready' || status === 'off' || status === 'needsSetup',
+        detail: null,
+        capabilities: status === 'ready' ? ['sessions', 'steer'] : []
+      };
+  }
+}
+
+function baseSources(): Source[] {
+  return [
+    demoStudio(),
+    {
+      id: 'dsh_default',
+      product: 'DSH',
+      label: 'DSH · Default profile',
+      status: 'off',
+      remoteEnabled: false,
+      canToggle: true,
+      detail: null,
+      capabilities: ['sessions', 'history']
+    },
+    {
+      id: 'dsh_3080',
+      product: 'DSH',
+      label: 'DSH · web · :3080',
+      status: 'needsSetup',
+      remoteEnabled: false,
+      canToggle: true,
+      detail: null,
+      capabilities: []
+    },
+    {
+      id: 'codex_workshop',
+      product: 'Codex',
+      label: 'Codex · Workshop iMac',
+      status: 'needsRestart',
+      remoteEnabled: false,
+      canToggle: false,
+      detail: null,
+      capabilities: []
+    },
+    {
+      id: 'codex_annex',
+      product: 'Codex',
+      label: 'Codex · Annex Mac',
+      status: 'error',
+      remoteEnabled: false,
+      canToggle: false,
+      detail: 'This agent stopped responding. Check that it is running, then try again.',
+      capabilities: []
+    },
+    {
+      id: 'codex_cli',
+      product: 'Codex',
+      label: 'Codex · Office CLI',
+      status: 'notRunning',
+      remoteEnabled: false,
+      canToggle: false,
+      detail: 'Start this agent first.',
+      capabilities: []
+    },
+    {
+      id: 'dsh_legacy',
+      product: 'DSH',
+      label: 'DSH · Legacy profile',
+      status: 'notRunning',
+      remoteEnabled: false,
+      canToggle: false,
+      detail: 'Start this agent first.',
+      capabilities: []
+    },
+    {
+      id: 'preview_agent',
+      product: 'Preview agent',
+      label: 'Preview agent · unsupported build',
+      status: 'unsupported',
+      remoteEnabled: false,
+      canToggle: false,
+      detail: null,
+      capabilities: []
+    }
+  ];
+}
+
+function demoSources(scenario: Scenario): Source[] {
   if (scenario === 'empty') return [];
-  const sources = BASE_SOURCES.map((source) => ({
-    ...source,
-    capabilities: [...source.capabilities]
-  }));
-  if (scenario === 'cloud' || scenario === 'cloud-unenrolled') {
-    for (const source of sources) {
-      if (source.registration === 'reg_codex_studio') source.label = 'Codex · Design workstation';
-      if (source.registration === 'reg_codex_air') source.label = 'Codex · Office iMac';
-      if (source.registration === 'reg_codex_cli') source.label = 'Codex · Office CLI';
-    }
+  if (STATUS_SCENARIOS.has(scenario)) {
+    const status = scenario as SourceStatus;
+    return [demoStudio(), demoFocus(status)].map(cloneSource);
   }
-  if (scenario === 'offline' || scenario === 'error') {
+  const sources = baseSources().map(cloneSource);
+  if (scenario === 'cloud' || scenario === 'cloud-unenrolled' || scenario === 'enrollment-error') {
     for (const source of sources) {
-      source.live = false;
-      source.availability = source.availability === 'stale' ? 'stale' : 'offline';
+      if (source.id === 'codex_studio') source.label = 'Codex · Design workstation';
+      if (source.id === 'codex_workshop') source.label = 'Codex · Office iMac';
+      if (source.id === 'codex_cli') source.label = 'Codex · Office CLI';
     }
-  }
-  if (scenario === 'unpaired') {
-    for (const source of sources) source.checked = false;
   }
   return sources;
 }
@@ -522,18 +615,9 @@ function initialServiceSettings(scenario: Scenario): ServiceSettings {
   }
   if (scenario === 'cloud-unenrolled' || scenario === 'enrollment-error') {
     return {
-      mode: 'cloud',
+      mode: 'standalone',
       cloudEnvironment: 'staging',
       configuredMode: 'cloud',
-      enrolled: false,
-      restartRequired: false
-    };
-  }
-  if (scenario === 'unpaired') {
-    return {
-      mode: 'standalone',
-      cloudEnvironment: 'local',
-      configuredMode: 'standalone',
       enrolled: false,
       restartRequired: false
     };
@@ -542,7 +626,7 @@ function initialServiceSettings(scenario: Scenario): ServiceSettings {
     return {
       mode: 'standalone',
       cloudEnvironment: 'local',
-      configuredMode: 'standalone',
+      configuredMode: 'unconfigured',
       enrolled: false,
       restartRequired: false
     };
@@ -587,13 +671,15 @@ function readMockService(): { settings: ServiceSettings; configured: boolean } |
 
 function createMockBridge(): HubBridge & { control: HubMockControl } {
   const params = new URLSearchParams(window.location.search);
-  const scenario = (params.get('scenario') ?? 'default') as Scenario;
+  const requested = (params.get('scenario') ?? 'default') as Scenario;
+  const scenario = SCENARIOS.has(requested) ? requested : 'default';
   const requestedPairing = params.get('pairing') as PairingState | null;
   const pairingLink = params.get('pairing') === 'link';
   const delayMs = scenario === 'loading' ? 650 : 0;
   const calls: BridgeCall[] = [];
-  let network: 'ok' | 'error' = scenario === 'error' ? 'error' : 'ok';
-  let sources = copySources(scenario === 'error' ? 'offline' : scenario);
+  let network: 'ok' | 'error' = scenario === 'network-error' ? 'error' : 'ok';
+  let available = scenario !== 'unavailable';
+  let sources = demoSources(scenario);
   let pairingState: PairingState = 'waiting';
   let pairingDetail: string | null = null;
   let activePairing = false;
@@ -635,7 +721,7 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
   }
 
   function cloneSources() {
-    return sources.map((source) => ({ ...source, capabilities: [...source.capabilities] }));
+    return sources.map(cloneSource);
   }
 
   function cloneService(): ServiceSettings {
@@ -654,7 +740,7 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
   }
 
   function currentStatus(): HubStatus {
-    const mode = configured ? service.mode : null;
+    const mode = available && configured ? service.mode : null;
     return {
       mode,
       authorityLabel:
@@ -665,7 +751,8 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
             : null,
       enrolled: mode === null ? false : service.enrolled,
       protocolVersion: 1,
-      version: '0.1.0'
+      version: '0.1.0',
+      available
     };
   }
 
@@ -727,6 +814,9 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
       ensureNetwork();
       if (enrollmentState === 'approved') {
         service.enrolled = true;
+        // The real Host persists the credential and requires a restart before
+        // the Cloud connection becomes active.
+        service.restartRequired = true;
         persistService();
       }
       return {
@@ -755,39 +845,34 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
       ensureNetwork();
       return cloneSources();
     },
-    async refreshSources() {
-      record('refresh_sources');
-      await wait();
+    async setSourceRemoteEnabled(id, enabled) {
+      record('set_source_remote_enabled', { id, enabled });
+      await new Promise((resolve) => setTimeout(resolve, 140));
       ensureNetwork();
-      if (scenario === 'empty') sources = [];
-      return cloneSources();
-    },
-    async setChecked(registration, checked) {
-      record('set_checked', { registration, checked });
-      ensureNetwork();
-      const source = sources.find((item) => item.registration === registration);
-      if (source) source.checked = checked;
-    },
-    async attachSource(registration) {
-      record('attach_source', { registration });
-      ensureNetwork();
-      const source = sources.find((item) => item.registration === registration);
-      if (source) {
-        if (source.install === 'installedWithoutPlugin') source.install = 'installed';
-        source.attached = true;
+      const source = sources.find((item) => item.id === id);
+      if (!source) {
+        throw new HubBridgeError('This agent is no longer available. Add or refresh agents.');
       }
-    },
-    async installDshPlugin(profile) {
-      record('install_dsh_plugin', { profile });
-      await wait();
-      ensureNetwork();
-      const source = sources.find((item) => item.profile === profile);
-      if (source) source.install = 'installed';
-      return {
-        state: 'installed',
-        detail: 'Plugin installed. Restart this DSH profile, then Add or refresh sources.',
-        restartRequired: true
-      };
+      if (!source.canToggle) {
+        throw new HubBridgeError('Remote control is not available for this agent right now.');
+      }
+      if (enabled) {
+        if (
+          source.status !== 'ready' &&
+          source.status !== 'off' &&
+          source.status !== 'needsSetup'
+        ) {
+          throw new HubBridgeError(
+            'Remote control could not be turned on for this agent. Try again.'
+          );
+        }
+        source.status = 'ready';
+        source.remoteEnabled = true;
+      } else {
+        source.remoteEnabled = false;
+        if (source.status === 'ready') source.status = 'off';
+      }
+      return cloneSources();
     },
     async beginStandalonePairing() {
       record('begin_standalone_pairing');
