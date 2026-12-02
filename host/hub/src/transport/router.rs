@@ -1549,10 +1549,21 @@ impl HostRouter {
                     "channel already installed",
                 );
             }
+            // Each CLI process owns an independent channel. A reconnect may
+            // reclaim idle sibling channels, but never a channel that owns a
+            // live watch: a send and a watch must coexist for one Device.
+            let watched: std::collections::HashSet<String> = self
+                .watches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .values()
+                .map(|entry| entry.channel_id.clone())
+                .collect();
             let superseded: Vec<String> = channels
                 .iter()
                 .filter(|(channel_id, entry)| {
-                    *channel_id == &request.channel_id || entry.device == request.device_id
+                    *channel_id == &request.channel_id
+                        || (entry.device == request.device_id && !watched.contains(*channel_id))
                 })
                 .map(|(channel_id, _)| channel_id.clone())
                 .collect();

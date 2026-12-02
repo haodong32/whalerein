@@ -238,7 +238,6 @@ async fn establish(router: &HostRouter, device: &mut Device) {
         whalerein_proto::OnlineStatus::Succeeded as i32,
         "{second:?}"
     );
-    assert_eq!(router.channel_count(), 1);
 }
 
 fn aad(device: &Device, id: &str, expires: i64) -> Vec<u8> {
@@ -2509,14 +2508,21 @@ async fn a_channel_close_releases_its_watch() {
     establish(&router, &mut device).await;
     let session = only_session(&router, &mut device).await;
     let watch_id = open_watch(&router, &mut device, "q-cc-watch", &session).await;
-    assert_eq!(router.active_watch_ids(), vec![watch_id]);
+    assert_eq!(router.active_watch_ids(), vec![watch_id.clone()]);
 
-    // Core always reconnects on a fresh channel. Closing the old channel is
-    // the only path that owns the old watch, so it must release it.
+    // A fresh process may connect on a new channel while the old channel owns
+    // a live watch. Closing that old channel is the only path that releases
+    // the watch; the sibling handshake must not supersede it.
     reconnect(&router, &mut device, "channel-2").await;
+    assert_eq!(
+        router.active_watch_ids(),
+        vec![watch_id.clone()],
+        "a sibling channel must not close a live watch"
+    );
+    router.close_channel_watches(&["channel-1".to_string()]);
     assert!(
         router.active_watch_ids().is_empty(),
-        "a channel close must release its watch"
+        "closing the owning channel must release its watch"
     );
     let check = query_host(
         &router,
