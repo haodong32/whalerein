@@ -27,7 +27,7 @@ fn tray_icon() -> Image<'static> {
 }
 
 pub fn install(app: &AppHandle) -> tauri::Result<()> {
-    let settings = MenuItem::with_id(app, "settings", "Open Settings…", true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, "settings", "Open Hub…", true, None::<&str>)?;
     let pairing = MenuItem::with_id(app, "pairing", "Pair a device…", true, None::<&str>)?;
     let restart = MenuItem::with_id(app, "restart", "Restart WhaleRein Hub", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
