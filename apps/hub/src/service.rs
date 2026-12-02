@@ -220,7 +220,7 @@ fn validate_credential(
 /// Explain an unenrolled Cloud selection without leaking any path or secret.
 pub fn missing_credential_message(environment: CloudEnvironment) -> String {
     format!(
-        "Cloud ({}) is selected, but this Hub is not enrolled yet. Open Settings to enroll.",
+        "Cloud ({}) is selected, but this Hub is not enrolled yet. Use Connect Cloud below to enroll.",
         environment.as_str()
     )
 }
