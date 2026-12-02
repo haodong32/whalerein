@@ -122,20 +122,25 @@ Focus: security/authorization, attachments, protocol/CLI host state, app/UI live
 
 | ID | Severity | Area | Status |
 |---|---|---|---|
-| SEC-1 | High | OpenAttachment bypasses Attach right | fixing |
-| SEC-2 | High | retired approvals/questions readable | fixing |
-| SEC-3 | High | expired HostRequest dispatched | fixing |
-| SEC-4 | High | proof/authority binding not enforced | fixing |
-| SEC-5 | High | authority switch leaves old watches live | fixing |
-| SEC-6 | High | handshake Rejected drops wire error code | fixing |
-| SEC-7 | High | YAML block scalar header comment leaks | fixing |
-| SEC-8 | Med | session list pagination skips on reorder | fixing |
-| SEC-9 | Med | catalog generation only first instance | fixing |
-| SEC-10 | Med | host YAML indentation indicators leak | fixing |
-| UI4-1 | Med-High | stale cloud error notice after recovery | fixing |
-| UI4-2 | Med | overlapping poll overwrite | fixing |
-| UI4-3 | Med | refresh reverts toggle | fixing |
-| UI4-4 | Med | focus lost on id migration | fixing |
-| UI4-5 | Med | theme accessible name mismatch | fixing |
-| ATT-1 | Med-High | relay/E2E metrics endpoint gone | pending |
-| ATT-2 | Low | Attach right (duplicate SEC-1) | fixing |
+| SEC-1 | High | OpenAttachment bypasses Attach right | fixed 7923e538 |
+| SEC-2 | High | retired approvals/questions readable | fixed 7923e538 |
+| SEC-3 | High | expired HostRequest dispatched | fixed 7923e538 |
+| SEC-4 | High | proof/authority binding not enforced | fixed 7923e538 |
+| SEC-5 | High | authority switch leaves old watches live | fixed 7923e538 |
+| SEC-6 | High | handshake Rejected drops wire error code | fixed c241f85e |
+| SEC-7 | High | YAML block scalar header comment leaks | fixed c241f85e |
+| SEC-8 | Med | session list pagination skips on reorder | fixed 7923e538 |
+| SEC-9 | Med | catalog generation only first instance | fixed 7923e538 |
+| SEC-10 | Med | host YAML indentation indicators leak | fixed 1b18ff6b |
+| UI4-1 | Med-High | stale cloud error notice after recovery | fixed 3cbc7447 |
+| UI4-2 | Med | overlapping poll overwrite | fixed 3cbc7447 |
+| UI4-3 | Med | refresh reverts toggle | fixed 3cbc7447 |
+| UI4-4 | Med | focus lost on id migration | fixed 3cbc7447 |
+| UI4-5 | Med | theme accessible name mismatch | fixed 3cbc7447 |
+| ATT-1 | Med-High | relay/E2E metrics endpoint gone | pending (relay example path) |
+| ATT-2 | Low | Attach right (duplicate SEC-1) | fixed 7923e538 |
+
+## E2E re-verification
+
+- Secured Host with proof/authority enforcement: host status connected; session list works; session send+watch delivered assistant text; EXIT=0.
+- Cloud credential migrated with issuer for local environment; re-enrollment not needed.
