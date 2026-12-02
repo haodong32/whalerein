@@ -548,14 +548,21 @@ impl Hub {
         let mut found: Vec<DiscoveredSource> = Vec::new();
         let mut failure: Option<String> = None;
         for adapter in adapters {
+            // Codex is a managed product: its candidate explains an absent,
+            // unsupported or not-yet-attachable managed endpoint. Keep it so
+            // the UI can show why Codex is unavailable. Every other product
+            // still hides candidates it cannot attach to.
+            let keep_unavailable = adapter.product_key() == "codex";
             match adapter.discover().await {
                 Ok(candidates) => {
                     for candidate in candidates {
-                        if matches!(
-                            candidate.install,
-                            crate::adapter::InstallState::NotInstalled
-                                | crate::adapter::InstallState::Unsupported
-                        ) {
+                        if !keep_unavailable
+                            && matches!(
+                                candidate.install,
+                                crate::adapter::InstallState::NotInstalled
+                                    | crate::adapter::InstallState::Unsupported
+                            )
+                        {
                             continue;
                         }
                         let source = DiscoveredSource {
@@ -3691,7 +3698,52 @@ fn routed_approval(row: crate::store::ApprovalRow, instance: String) -> RoutedAp
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+
+    use crate::adapter::{EndpointRef, InstallState};
     use crate::synthetic::{session, SyntheticAdapter, SyntheticInstanceSpec};
+
+    struct StaticCandidateAdapter {
+        product: &'static str,
+        candidates: Vec<DiscoveryCandidate>,
+    }
+
+    #[async_trait]
+    impl AgentAdapter for StaticCandidateAdapter {
+        fn product_key(&self) -> &'static str {
+            self.product
+        }
+
+        async fn discover(&self) -> Result<Vec<DiscoveryCandidate>, AdapterError> {
+            Ok(self.candidates.clone())
+        }
+
+        async fn attach(
+            &self,
+            _candidate: &DiscoveryCandidate,
+        ) -> Result<AttachedInstance, AdapterError> {
+            Err(AdapterError::Unsupported)
+        }
+    }
+
+    fn unavailable_candidate(
+        fingerprint: &str,
+        label: &str,
+        install: InstallState,
+        live: bool,
+    ) -> DiscoveryCandidate {
+        DiscoveryCandidate {
+            registration_key: format!("registration-{fingerprint}"),
+            label: label.into(),
+            endpoint: EndpointRef {
+                fingerprint: fingerprint.into(),
+                descriptor: String::new(),
+            },
+            store: StoreKind::Isolated,
+            install,
+            live,
+        }
+    }
 
     #[tokio::test]
     async fn owner_catalog_is_local_only_and_device_catalog_requires_a_grant() {
@@ -3726,6 +3778,54 @@ mod tests {
         // A device path without a grant discloses nothing.
         let device = DeviceId::parse("phone").expect("device");
         assert!(matches!(hub.catalog(&device), Err(HubError::Unauthorized)));
+    }
+
+    #[tokio::test]
+    async fn discovery_keeps_codex_candidates_that_cannot_attach_yet() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let hub = Hub::open(HubConfig::new(dir.path())).expect("open hub");
+        hub.set_authority(
+            crate::types::AuthorityId::parse("cloud:acct:ws").expect("authority"),
+            ServiceMode::Cloud,
+        )
+        .expect("authority");
+        hub.register_adapter(Arc::new(StaticCandidateAdapter {
+            product: "codex",
+            candidates: vec![
+                unavailable_candidate("codex-missing", "Codex", InstallState::NotInstalled, false),
+                unavailable_candidate(
+                    "codex-unsupported",
+                    "Codex (unsupported)",
+                    InstallState::Unsupported,
+                    false,
+                ),
+            ],
+        }))
+        .expect("codex adapter");
+        // DSH behavior is unchanged: a product it cannot attach to is hidden.
+        hub.register_adapter(Arc::new(StaticCandidateAdapter {
+            product: "dsh",
+            candidates: vec![unavailable_candidate(
+                "dsh-missing",
+                "DSH · web · :3080",
+                InstallState::NotInstalled,
+                false,
+            )],
+        }))
+        .expect("dsh adapter");
+
+        let found = hub.discover().await.expect("discover");
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|source| source.product_key == "codex"));
+        let codex = found
+            .iter()
+            .find(|source| source.candidate.label == "Codex")
+            .expect("managed codex candidate");
+        assert_eq!(codex.candidate.install, InstallState::NotInstalled);
+        assert!(!codex.candidate.live);
+        assert!(found
+            .iter()
+            .any(|source| source.candidate.install == InstallState::Unsupported));
     }
 
     #[test]

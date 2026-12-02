@@ -894,6 +894,21 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn discovery_keeps_the_managed_candidate_when_codex_is_absent() {
+        let directory = tempfile::tempdir().unwrap();
+        let adapter = CodexAdapter::new(CodexAdapterConfig {
+            binary: Some(directory.path().join("missing-codex")),
+            data_root: Some(directory.path().join("managed-home")),
+            ..CodexAdapterConfig::default()
+        });
+        let candidates = adapter.discover().await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].label, "Codex");
+        assert_eq!(candidates[0].install, InstallState::NotInstalled);
+        assert!(!candidates[0].live);
+    }
+
     #[cfg(unix)]
     #[test]
     fn managed_data_root_is_canonicalized() {
