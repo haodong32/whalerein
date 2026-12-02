@@ -521,22 +521,24 @@
             <span class="fact-label">Configured</span>
             <span class="fact-value">{configuredModeLabel}</span>
           </div>
-          <div class="fact">
-            <span class="fact-label">Cloud environment</span>
-            <span class="fact-value">{environmentLabel(configuredEnvironment)}</span>
-          </div>
-          <div class="fact">
-            <span class="fact-label">Enrollment</span>
-            <span class="fact-value inline">
-              <Badge tone={enrollmentBadgeTone}>
-                {enrolled || enrollmentPhase === 'approved'
-                  ? 'Enrolled'
-                  : enrollmentPhase === 'waiting' || enrollmentPhase === 'starting'
-                    ? 'Approval pending'
-                    : 'Not enrolled'}
-              </Badge>
-            </span>
-          </div>
+          {#if draftMode === 'cloud' || settings?.configuredMode === 'cloud'}
+            <div class="fact">
+              <span class="fact-label">Cloud environment</span>
+              <span class="fact-value">{environmentLabel(configuredEnvironment)}</span>
+            </div>
+            <div class="fact">
+              <span class="fact-label">Enrollment</span>
+              <span class="fact-value inline">
+                <Badge tone={enrollmentBadgeTone}>
+                  {enrolled || enrollmentPhase === 'approved'
+                    ? 'Enrolled'
+                    : enrollmentPhase === 'waiting' || enrollmentPhase === 'starting'
+                      ? 'Approval pending'
+                      : 'Not enrolled'}
+                </Badge>
+              </span>
+            </div>
+          {/if}
         </div>
 
         <div class="card-actions">
