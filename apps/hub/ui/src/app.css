@@ -121,6 +121,31 @@ input {
   gap: 8px;
 }
 
+.mode-field {
+  display: grid;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.field-label {
+  color: var(--wr-text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.mode-facts {
+  margin-bottom: 4px;
+}
+
+.enrollment {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--wr-line);
+}
+
 .fact {
   display: flex;
   align-items: baseline;
@@ -164,6 +189,23 @@ input {
   gap: 8px;
   flex-wrap: wrap;
   margin-bottom: 10px;
+}
+
+.source-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.inactive-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--wr-text-muted);
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
 }
 
 .source-list {
@@ -277,6 +319,10 @@ input {
   color: var(--wr-text-muted);
   font-size: 12px;
   line-height: 1.5;
+}
+
+.empty-state .empty-hint {
+  margin-top: 6px;
 }
 
 .remediation {

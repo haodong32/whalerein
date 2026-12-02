@@ -91,13 +91,17 @@ test('settings renders safe projections and every source action invokes the brid
     contains(text, 'Local · this device');
     contains(text, 'Codex · Studio Mac');
     contains(text, 'DSH Web · Default profile');
-    contains(text, 'Codex · MacBook Air');
-    contains(text, 'Preview agent · unsupported build');
-    contains(text, 'Plugin missing');
-    contains(text, 'Unsupported');
+    contains(text, 'DSH · web · :3080');
+    contains(text, 'Codex · CLI only');
+    contains(text, 'Needs DSH plugin');
+    contains(text, 'Not installed');
+    contains(text, 'Live');
     contains(text, 'Offline');
-    contains(text, 'Stale');
     contains(text, 'Approvals');
+    excludes(text, 'Codex · MacBook Air');
+    excludes(text, 'DSH · Legacy profile');
+    excludes(text, 'Preview agent · unsupported build');
+    excludes(text, 'Unsupported');
     excludes(text, 'No supported agents discovered');
 
     assert.equal(
@@ -105,6 +109,13 @@ test('settings renders safe projections and every source action invokes the brid
       0,
       'No product-install action may be offered'
     );
+
+    await page.getByRole('switch', { name: 'Show inactive sources' }).click();
+    await page.getByText('DSH · Legacy profile').waitFor();
+    const expanded = await bodyText(page);
+    contains(expanded, 'Codex · MacBook Air');
+    contains(expanded, 'Preview agent · unsupported build');
+    contains(expanded, 'Unsupported');
 
     const offlineAttach = page.getByRole('button', {
       name: 'Attach Codex · MacBook Air'
@@ -133,7 +144,11 @@ test('settings renders safe projections and every source action invokes the brid
     await page.getByRole('button', { name: 'Attach DSH Web · Default profile' }).click();
     const attach = await callFor(page, 'attach_source');
     assert.deepEqual(attach.args, { registration: 'reg_dsh_default' });
-    await page.getByText('Installed', { exact: true }).first().waitFor();
+    await page
+      .locator('li.source')
+      .filter({ hasText: 'DSH Web · Default profile' })
+      .getByText('Installed', { exact: true })
+      .waitFor();
 
     await page.getByRole('button', { name: 'Add or refresh sources' }).click();
     const refresh = await callFor(page, 'refresh_sources');
@@ -165,6 +180,7 @@ test('settings covers loading, empty, offline and error states with remediation'
       await phase(page, 'ready');
       const text = await bodyText(page);
       contains(text, 'No supported agents discovered');
+      contains(text, 'Start DSH Web or Codex, then Add or refresh sources.');
       contains(text, 'never installs agent products');
       await page.getByRole('button', { name: 'Add or refresh sources' }).click();
       await callFor(page, 'refresh_sources');
@@ -180,8 +196,18 @@ test('settings covers loading, empty, offline and error states with remediation'
       const text = await bodyText(page);
       contains(text, 'All discovered agents are offline');
       contains(text, 'Last known identities stay listed');
-      contains(text, 'Offline');
-      contains(text, 'Stale');
+      contains(text, 'Needs DSH plugin');
+      contains(text, 'Codex is not available or installed');
+      excludes(text, 'Codex · MacBook Air');
+      excludes(text, 'Preview agent · unsupported build');
+
+      await page.getByRole('switch', { name: 'Show inactive sources' }).click();
+      await page.getByText('Preview agent · unsupported build').waitFor();
+      const expanded = await bodyText(page);
+      contains(expanded, 'Codex · MacBook Air');
+      contains(expanded, 'DSH · Legacy profile');
+      contains(expanded, 'Unsupported');
+      contains(expanded, 'Offline');
     } finally {
       await context.close();
     }
@@ -203,10 +229,220 @@ test('settings covers loading, empty, offline and error states with remediation'
       await page.evaluate(() => window.__whaleReinHubMock.setNetwork('ok'));
       await page.getByRole('button', { name: 'Try again' }).click();
       await phase(page, 'ready');
-      contains(await bodyText(page), 'Codex · Studio Mac');
+      contains(await bodyText(page), 'DSH · web · :3080');
     } finally {
       await context.close();
     }
+  }
+});
+
+test('service mode writes Cloud with an environment and requires a restart', async () => {
+  const { context, page } = await open('/settings');
+  try {
+    await phase(page, 'ready');
+    const standalone = page.getByRole('radio', { name: 'Standalone' });
+    const cloud = page.getByRole('radio', { name: 'Cloud' });
+    assert.equal(await standalone.getAttribute('aria-checked'), 'true');
+    assert.equal(await cloud.getAttribute('aria-checked'), 'false');
+    assert.equal(await page.getByRole('combobox', { name: 'Cloud environment' }).count(), 0);
+
+    await cloud.click();
+    const environment = page.getByRole('combobox', { name: 'Cloud environment' });
+    await environment.waitFor();
+    await environment.click();
+    await page.getByRole('option', { name: 'Production' }).click();
+
+    await page.getByRole('button', { name: 'Apply', exact: true }).click();
+    const applied = await callFor(page, 'set_service_mode');
+    assert.deepEqual(applied.args, { mode: 'cloud', cloudEnvironment: 'production' });
+
+    await page.getByText('Restart WhaleRein Hub to apply', { exact: true }).waitFor();
+    const pending = await bodyText(page);
+    contains(pending, 'Production');
+    contains(pending, 'Restart WhaleRein Hub');
+    contains(pending, 'Standalone');
+
+    await page.getByRole('button', { name: 'Restart WhaleRein Hub' }).click();
+    const restarted = await callFor(page, 'restart_hub_app');
+    assert.equal(restarted.command, 'restart_hub_app');
+
+    const connect = page.getByRole('button', { name: 'Connect Cloud' });
+    await connect.waitFor();
+    await page
+      .getByText('Restart WhaleRein Hub to apply', { exact: true })
+      .waitFor({ state: 'hidden' });
+    const appliedText = await bodyText(page);
+    contains(appliedText, 'Active mode');
+    contains(appliedText, 'Not enrolled');
+    assert.equal(
+      await page.getByRole('radio', { name: 'Cloud' }).getAttribute('aria-checked'),
+      'true'
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test('saved Cloud choice survives reopening before restart', async () => {
+  const { context, page } = await open('/settings');
+  try {
+    await phase(page, 'ready');
+    await page.getByRole('radio', { name: 'Cloud' }).click();
+    const environment = page.getByRole('combobox', { name: 'Cloud environment' });
+    await environment.click();
+    await page.getByRole('option', { name: 'Staging' }).click();
+    await page.getByRole('button', { name: 'Apply', exact: true }).click();
+
+    const applied = await callFor(page, 'set_service_mode');
+    assert.deepEqual(applied.args, { mode: 'cloud', cloudEnvironment: 'staging' });
+    await page.getByText('Restart WhaleRein Hub to apply', { exact: true }).waitFor();
+
+    const before = await bodyText(page);
+    contains(before, 'Active mode');
+    contains(before, 'Standalone');
+    contains(before, 'Staging');
+
+    await page.reload();
+    await settleFonts(page);
+    await phase(page, 'ready');
+    await page.getByText('Restart WhaleRein Hub to apply', { exact: true }).waitFor();
+
+    assert.equal(
+      await page.getByRole('radio', { name: 'Cloud' }).getAttribute('aria-checked'),
+      'true'
+    );
+    assert.equal(
+      await page.getByRole('combobox', { name: 'Cloud environment' }).innerText(),
+      'Staging'
+    );
+    const after = await bodyText(page);
+    contains(after, 'Active mode');
+    contains(after, 'Standalone');
+    contains(after, 'Configured');
+    contains(after, 'Cloud');
+  } finally {
+    await context.close();
+  }
+});
+
+test('cloud enrollment polls to approval and never claims enrollment early', async () => {
+  const { context, page } = await open('/settings', { scenario: 'cloud-unenrolled' });
+  try {
+    await phase(page, 'ready');
+    const initial = await bodyText(page);
+    contains(initial, 'Cloud');
+    contains(initial, 'Staging');
+    contains(initial, 'Not enrolled');
+
+    await page.getByRole('button', { name: 'Connect Cloud' }).click();
+    const started = await callFor(page, 'begin_cloud_enrollment');
+    assert.deepEqual(started.args, { cloudEnvironment: 'staging' });
+
+    await page.getByText('Waiting for Cloud approval…').waitFor();
+    const waiting = await bodyText(page);
+    contains(waiting, 'Not enrolled');
+    excludes(waiting, 'Cloud enrollment is approved.');
+    excludes(waiting, 'console.test');
+
+    await page.getByRole('button', { name: 'Open approval page' }).click();
+    const opened = await callFor(page, 'open_external_url');
+    const approvalUrl = opened.args?.url ?? '';
+    assert.match(approvalUrl, /^https:\/\/console\.test\/enroll\?/);
+    assert.match(approvalUrl, /environment=staging/);
+
+    await callFor(page, 'cloud_enrollment_status');
+    await page.evaluate(() => window.__whaleReinHubMock.setEnrollmentState('approved'));
+    await page.getByText('Cloud enrollment is approved.').waitFor({ timeout: 8000 });
+
+    const approved = await bodyText(page);
+    contains(approved, 'Enrolled');
+    assert.equal(await page.getByRole('button', { name: 'Connect Cloud' }).count(), 0);
+
+    const calls = await callCount(page, 'cloud_enrollment_status');
+    await page.waitForTimeout(1200);
+    assert.equal(
+      await callCount(page, 'cloud_enrollment_status'),
+      calls,
+      'enrollment polling stops after approval'
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test('cloud enrollment surfaces errors and stops polling', async () => {
+  const { context, page } = await open('/settings', { scenario: 'cloud-unenrolled' });
+  try {
+    await phase(page, 'ready');
+    await page.getByRole('button', { name: 'Connect Cloud' }).click();
+    await page.getByText('Waiting for Cloud approval…').waitFor();
+    await page.evaluate(() =>
+      window.__whaleReinHubMock.setEnrollmentState('error', 'Approval was denied at the console.')
+    );
+    await page.getByText('Approval was denied at the console.').waitFor({ timeout: 8000 });
+    const text = await bodyText(page);
+    contains(text, 'Not enrolled');
+    excludes(text, 'Cloud enrollment is approved.');
+    const calls = await callCount(page, 'cloud_enrollment_status');
+    await page.waitForTimeout(2000);
+    assert.equal(
+      await callCount(page, 'cloud_enrollment_status'),
+      calls,
+      'enrollment polling stops after an error'
+    );
+  } finally {
+    await context.close();
+  }
+
+  {
+    const { context, page } = await open('/settings', { scenario: 'enrollment-error' });
+    try {
+      await phase(page, 'ready');
+      await page.getByRole('button', { name: 'Connect Cloud' }).click();
+      await page
+        .getByText('Cloud enrollment is not available for this Hub build.')
+        .waitFor({ timeout: 8000 });
+      assert.equal(await page.getByRole('button', { name: 'Open approval page' }).count(), 0);
+      contains(await bodyText(page), 'Not enrolled');
+    } finally {
+      await context.close();
+    }
+  }
+});
+
+test('sources default to live and plugin-needed rows until Show inactive', async () => {
+  const { context, page } = await open('/settings');
+  try {
+    await phase(page, 'ready');
+    const toggle = page.getByRole('switch', { name: 'Show inactive sources' });
+    assert.equal(await toggle.getAttribute('aria-checked'), 'false');
+
+    const collapsed = await bodyText(page);
+    contains(collapsed, 'Codex · Studio Mac');
+    contains(collapsed, 'DSH Web · Default profile');
+    contains(collapsed, 'DSH · web · :3080');
+    contains(collapsed, 'Codex · CLI only');
+    contains(collapsed, 'Needs DSH plugin');
+    contains(collapsed, 'Codex is not available or installed');
+    excludes(collapsed, 'Codex · MacBook Air');
+    excludes(collapsed, 'DSH · Legacy profile');
+    excludes(collapsed, 'Preview agent · unsupported build');
+
+    await toggle.click();
+    await page.getByText('DSH · Legacy profile').waitFor();
+    assert.equal(await toggle.getAttribute('aria-checked'), 'true');
+    const expanded = await bodyText(page);
+    contains(expanded, 'Codex · MacBook Air');
+    contains(expanded, 'Preview agent · unsupported build');
+    contains(expanded, 'Unsupported');
+    contains(expanded, '7 sources');
+
+    await toggle.click();
+    await page.getByText('DSH · Legacy profile').waitFor({ state: 'hidden' });
+    assert.equal(await toggle.getAttribute('aria-checked'), 'false');
+    excludes(await bodyText(page), 'Preview agent · unsupported build');
+  } finally {
+    await context.close();
   }
 });
 
@@ -494,6 +730,7 @@ test('no secret-looking strings or endpoints reach the DOM', async () => {
   for (const target of [
     { path: '/settings' },
     { path: '/pairing' },
+    { path: '/settings', scenario: 'cloud-unenrolled' },
     { path: '/settings', scenario: 'error' },
     { path: '/pairing', pairing: 'error' }
   ]) {

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Badge, Button, Switch } from '@whalerein/ui';
   import type { Source } from '../lib/bridge';
-  import { availabilityLabel, installLabel, prettyCapability } from '../lib/format';
+  import { installLabel, isCodexSource, prettyCapability } from '../lib/format';
 
   let {
     source,
@@ -17,16 +17,20 @@
     onAttach: (source: Source) => void;
   } = $props();
 
-  const availability = $derived(availabilityLabel(source.availability));
   const install = $derived(installLabel(source.install));
   const supported = $derived(
     source.install === 'installed' || source.install === 'installedWithoutPlugin'
   );
   const canAttach = $derived(supported && source.live);
+  const codex = $derived(isCodexSource(source));
   const titleId = $derived(`source-title-${index}`);
   const helpId = $derived(`source-help-${index}`);
 
   const help = $derived.by(() => {
+    if (codex && source.install !== 'installed')
+      return 'Codex is not available or installed. Install Codex, then add or refresh sources.';
+    if (source.install === 'installedWithoutPlugin' && !source.live)
+      return 'This DSH Web server is running without the WhaleRein plugin. Restart it with the plugin, then add or refresh sources.';
     if (!supported) return 'This source is not supported by this Hub release.';
     if (!source.live) return 'Attach is available when this source is online.';
     if (source.install === 'installedWithoutPlugin')
@@ -42,7 +46,7 @@
       <p class="source-product">{source.product}</p>
     </div>
     <div class="source-badges">
-      <Badge tone={availability.tone}>{availability.label}</Badge>
+      <Badge tone={source.live ? 'success' : 'neutral'}>{source.live ? 'Live' : 'Offline'}</Badge>
       <Badge tone={install.tone}>{install.label}</Badge>
     </div>
   </div>

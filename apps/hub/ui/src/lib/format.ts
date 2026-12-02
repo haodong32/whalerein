@@ -1,4 +1,39 @@
-import type { Availability, InstallState, PairingState } from './bridge';
+import type {
+  Availability,
+  CloudEnvironment,
+  InstallState,
+  PairingState,
+  ServiceMode,
+  Source
+} from './bridge';
+
+export function serviceModeLabel(mode: ServiceMode | null): string {
+  if (mode === 'cloud') return 'Cloud';
+  if (mode === 'standalone') return 'Standalone';
+  return 'Not configured';
+}
+
+export function environmentLabel(environment: CloudEnvironment): string {
+  if (environment === 'staging') return 'Staging';
+  if (environment === 'production') return 'Production';
+  return 'Local';
+}
+
+export function isCodexSource(source: Pick<Source, 'product'>): boolean {
+  return source.product.trim().toLowerCase() === 'codex';
+}
+
+/**
+ * Live rows are the default. A running DSH server whose thin plugin is not
+ * installed stays visible so the UI can explain the missing plugin, and an
+ * unavailable Codex installation keeps its hint instead of disappearing.
+ * Everything else waits behind "Show inactive".
+ */
+export function isVisibleByDefault(source: Source): boolean {
+  if (source.live) return true;
+  if (source.install === 'installedWithoutPlugin') return true;
+  return isCodexSource(source) && source.install !== 'installed';
+}
 
 export function availabilityLabel(availability: Availability): {
   label: string;
@@ -14,7 +49,7 @@ export function installLabel(install: InstallState): {
   tone: 'neutral' | 'info' | 'success' | 'warning' | 'danger';
 } {
   if (install === 'installed') return { label: 'Installed', tone: 'info' };
-  if (install === 'installedWithoutPlugin') return { label: 'Plugin missing', tone: 'warning' };
+  if (install === 'installedWithoutPlugin') return { label: 'Needs DSH plugin', tone: 'warning' };
   if (install === 'notInstalled') return { label: 'Not installed', tone: 'neutral' };
   return { label: 'Unsupported', tone: 'danger' };
 }

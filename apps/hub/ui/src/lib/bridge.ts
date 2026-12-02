@@ -2,6 +2,8 @@ import { invoke } from '@tauri-apps/api/core';
 
 /** The only window-facing service contract. No credentials, paths or endpoints cross it. */
 export type HubMode = 'cloud' | 'standalone' | null;
+export type ServiceMode = 'standalone' | 'cloud';
+export type CloudEnvironment = 'local' | 'staging' | 'production';
 export type InstallState = 'installed' | 'installedWithoutPlugin' | 'unsupported' | 'notInstalled';
 export type Availability = 'online' | 'offline' | 'stale';
 export type PairingState = 'idle' | 'waiting' | 'paired' | 'expired' | 'error';
@@ -12,6 +14,27 @@ export interface HubStatus {
   enrolled: boolean;
   protocolVersion: number;
   version: string;
+}
+
+export interface ServiceSettings {
+  mode: ServiceMode;
+  cloudEnvironment: CloudEnvironment;
+  configuredMode: string;
+  enrolled: boolean;
+  restartRequired: boolean;
+  error?: string;
+}
+
+export interface CloudEnrollmentStart {
+  approvalUrl: string;
+  state: string;
+  error?: string;
+}
+
+export interface CloudEnrollmentStatus {
+  state: string;
+  approvalUrl?: string;
+  error?: string;
 }
 
 export interface Source {
@@ -44,6 +67,12 @@ export interface PairingStatus {
 
 export interface HubBridge {
   status(): Promise<HubStatus>;
+  serviceSettings(): Promise<ServiceSettings>;
+  setServiceMode(mode: ServiceMode, cloudEnvironment: CloudEnvironment): Promise<ServiceSettings>;
+  beginCloudEnrollment(cloudEnvironment: CloudEnvironment): Promise<CloudEnrollmentStart>;
+  cloudEnrollmentStatus(): Promise<CloudEnrollmentStatus>;
+  restartHub(): Promise<void>;
+  openExternalUrl(url: string): Promise<void>;
   listSources(): Promise<Source[]>;
   refreshSources(): Promise<Source[]>;
   setChecked(registration: string, checked: boolean): Promise<void>;
@@ -76,6 +105,7 @@ export interface BridgeCall {
 export interface HubMockControl {
   readonly calls: BridgeCall[];
   setPairingState(state: PairingState, detail?: string | null): void;
+  setEnrollmentState(state: string, error?: string | null): void;
   setNetwork(state: 'ok' | 'error'): void;
   resetCalls(): void;
 }
@@ -138,6 +168,8 @@ export function safeDetail(error: unknown): string {
 }
 
 const MODES = new Set<HubMode>(['cloud', 'standalone']);
+const SERVICE_MODES = new Set<ServiceMode>(['cloud', 'standalone']);
+const CLOUD_ENVIRONMENTS = new Set<CloudEnvironment>(['local', 'staging', 'production']);
 const INSTALL_STATES = new Set<InstallState>([
   'installed',
   'installedWithoutPlugin',
@@ -146,6 +178,45 @@ const INSTALL_STATES = new Set<InstallState>([
 ]);
 const AVAILABILITIES = new Set<Availability>(['online', 'offline', 'stale']);
 const PAIRING_STATES = new Set<PairingState>(['idle', 'waiting', 'paired', 'expired', 'error']);
+
+function projectServiceSettings(raw: unknown): ServiceSettings {
+  const value = (raw ?? {}) as Record<string, unknown>;
+  const mode = SERVICE_MODES.has(value.mode as ServiceMode)
+    ? (value.mode as ServiceMode)
+    : 'standalone';
+  return {
+    mode,
+    cloudEnvironment: CLOUD_ENVIRONMENTS.has(value.cloudEnvironment as CloudEnvironment)
+      ? (value.cloudEnvironment as CloudEnvironment)
+      : 'local',
+    configuredMode: safeText(value.configuredMode, 48) || mode,
+    enrolled: value.enrolled === true,
+    restartRequired: value.restartRequired === true,
+    error: safeText(value.error, 200) || undefined
+  };
+}
+
+function projectEnrollmentStart(raw: unknown): CloudEnrollmentStart {
+  const value = (raw ?? {}) as Record<string, unknown>;
+  return {
+    approvalUrl:
+      typeof value.approvalUrl === 'string' ? value.approvalUrl.trim().slice(0, 2048) : '',
+    state: safeText(value.state, 32).toLowerCase() || 'waiting',
+    error: safeText(value.error, 200) || undefined
+  };
+}
+
+function projectEnrollmentStatus(raw: unknown): CloudEnrollmentStatus {
+  const value = (raw ?? {}) as Record<string, unknown>;
+  return {
+    state: safeText(value.state, 32).toLowerCase() || 'waiting',
+    approvalUrl:
+      typeof value.approvalUrl === 'string' && value.approvalUrl.trim()
+        ? value.approvalUrl.trim().slice(0, 2048)
+        : undefined,
+    error: safeText(value.error, 200) || undefined
+  };
+}
 
 function projectStatus(raw: unknown): HubStatus {
   const value = (raw ?? {}) as Record<string, unknown>;
@@ -224,6 +295,28 @@ function createTauriBridge(): HubBridge {
     async status() {
       return projectStatus(await invoke<unknown>('hub_status'));
     },
+    async serviceSettings() {
+      return projectServiceSettings(await invoke<unknown>('service_settings'));
+    },
+    async setServiceMode(mode, cloudEnvironment) {
+      return projectServiceSettings(
+        await invoke<unknown>('set_service_mode', { mode, cloudEnvironment })
+      );
+    },
+    async beginCloudEnrollment(cloudEnvironment) {
+      return projectEnrollmentStart(
+        await invoke<unknown>('begin_cloud_enrollment', { cloudEnvironment })
+      );
+    },
+    async cloudEnrollmentStatus() {
+      return projectEnrollmentStatus(await invoke<unknown>('cloud_enrollment_status'));
+    },
+    async restartHub() {
+      await invoke('restart_hub_app');
+    },
+    async openExternalUrl(url) {
+      await invoke('open_external_url', { url });
+    },
     async listSources() {
       return projectSources(await invoke<unknown>('list_sources'));
     },
@@ -246,10 +339,10 @@ function createTauriBridge(): HubBridge {
       return projectPairingStatus(await invoke<unknown>('pairing_status'));
     },
     async beginCloudRecovery() {
-      return (await invoke<CloudRecovery>('begin_cloud_recovery'));
+      return await invoke<CloudRecovery>('begin_cloud_recovery');
     },
     async cloudRecoveryStatus() {
-      return (await invoke<CloudRecovery>('cloud_recovery_status'));
+      return await invoke<CloudRecovery>('cloud_recovery_status');
     },
     async openPairingWindow() {
       await invoke('open_pairing_window');
@@ -278,7 +371,16 @@ function createTauriBridge(): HubBridge {
 }
 
 type Scenario =
-  'default' | 'cloud' | 'unpaired' | 'unconfigured' | 'empty' | 'offline' | 'error' | 'loading';
+  | 'default'
+  | 'cloud'
+  | 'cloud-unenrolled'
+  | 'enrollment-error'
+  | 'unpaired'
+  | 'unconfigured'
+  | 'empty'
+  | 'offline'
+  | 'error'
+  | 'loading';
 
 const BASE_SOURCES: Source[] = [
   {
@@ -302,6 +404,16 @@ const BASE_SOURCES: Source[] = [
     capabilities: ['sessions', 'history', 'steer']
   },
   {
+    registration: 'reg_dsh_running',
+    product: 'DSH Web',
+    label: 'DSH · web · :3080',
+    install: 'installedWithoutPlugin',
+    live: false,
+    checked: false,
+    availability: 'offline',
+    capabilities: []
+  },
+  {
     registration: 'reg_codex_air',
     product: 'Codex',
     label: 'Codex · MacBook Air',
@@ -310,6 +422,26 @@ const BASE_SOURCES: Source[] = [
     checked: true,
     availability: 'offline',
     capabilities: ['turns', 'history']
+  },
+  {
+    registration: 'reg_codex_cli',
+    product: 'Codex',
+    label: 'Codex · CLI only',
+    install: 'notInstalled',
+    live: false,
+    checked: false,
+    availability: 'offline',
+    capabilities: []
+  },
+  {
+    registration: 'reg_dsh_legacy',
+    product: 'DSH Web',
+    label: 'DSH · Legacy profile',
+    install: 'installed',
+    live: false,
+    checked: false,
+    availability: 'stale',
+    capabilities: []
   },
   {
     registration: 'reg_preview_agent',
@@ -329,9 +461,12 @@ function copySources(scenario: Scenario): Source[] {
     ...source,
     capabilities: [...source.capabilities]
   }));
-  if (scenario === 'cloud') {
-    sources[0].label = 'Codex · Design workstation';
-    sources[2].label = 'Codex · Office iMac';
+  if (scenario === 'cloud' || scenario === 'cloud-unenrolled') {
+    for (const source of sources) {
+      if (source.registration === 'reg_codex_studio') source.label = 'Codex · Design workstation';
+      if (source.registration === 'reg_codex_air') source.label = 'Codex · Office iMac';
+      if (source.registration === 'reg_codex_cli') source.label = 'Codex · Office CLI';
+    }
   }
   if (scenario === 'offline' || scenario === 'error') {
     for (const source of sources) {
@@ -345,21 +480,79 @@ function copySources(scenario: Scenario): Source[] {
   return sources;
 }
 
-function scenarioStatus(scenario: Scenario): HubStatus {
-  const base = {
-    protocolVersion: 1,
-    version: '0.1.0'
-  };
+function initialServiceSettings(scenario: Scenario): ServiceSettings {
   if (scenario === 'cloud') {
-    return { ...base, mode: 'cloud', authorityLabel: 'Northwind Studio · Design', enrolled: true };
+    return {
+      mode: 'cloud',
+      cloudEnvironment: 'production',
+      configuredMode: 'cloud',
+      enrolled: true,
+      restartRequired: false
+    };
+  }
+  if (scenario === 'cloud-unenrolled' || scenario === 'enrollment-error') {
+    return {
+      mode: 'cloud',
+      cloudEnvironment: 'staging',
+      configuredMode: 'cloud',
+      enrolled: false,
+      restartRequired: false
+    };
   }
   if (scenario === 'unpaired') {
-    return { ...base, mode: 'standalone', authorityLabel: 'Studio Mac', enrolled: false };
+    return {
+      mode: 'standalone',
+      cloudEnvironment: 'local',
+      configuredMode: 'standalone',
+      enrolled: false,
+      restartRequired: false
+    };
   }
   if (scenario === 'unconfigured') {
-    return { ...base, mode: null, authorityLabel: null, enrolled: false };
+    return {
+      mode: 'standalone',
+      cloudEnvironment: 'local',
+      configuredMode: 'standalone',
+      enrolled: false,
+      restartRequired: false
+    };
   }
-  return { ...base, mode: 'standalone', authorityLabel: 'Studio Mac', enrolled: true };
+  return {
+    mode: 'standalone',
+    cloudEnvironment: 'local',
+    configuredMode: 'standalone',
+    enrolled: true,
+    restartRequired: false
+  };
+}
+
+const MOCK_SERVICE_KEY = 'whalerein-hub.mock-service';
+
+function readMockService(): { settings: ServiceSettings; configured: boolean } | null {
+  try {
+    const raw = window.sessionStorage.getItem(MOCK_SERVICE_KEY);
+    if (!raw) return null;
+    const value = JSON.parse(raw) as Record<string, unknown>;
+    const stored = (value.settings ?? {}) as Record<string, unknown>;
+    if (!SERVICE_MODES.has(stored.mode as ServiceMode)) return null;
+    if (!CLOUD_ENVIRONMENTS.has(stored.cloudEnvironment as CloudEnvironment)) return null;
+    return {
+      settings: {
+        mode: stored.mode as ServiceMode,
+        cloudEnvironment: stored.cloudEnvironment as CloudEnvironment,
+        configuredMode:
+          typeof stored.configuredMode === 'string'
+            ? stored.configuredMode
+            : (stored.mode as string),
+        enrolled: stored.enrolled === true,
+        restartRequired: stored.restartRequired === true,
+        error: typeof stored.error === 'string' ? stored.error : undefined
+      },
+      configured: value.configured === true
+    };
+  } catch {
+    return null;
+  }
 }
 
 function createMockBridge(): HubBridge & { control: HubMockControl } {
@@ -388,6 +581,12 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
                   : null
         }
       : null;
+  const persisted = params.has('scenario') ? null : readMockService();
+  let service = persisted?.settings ?? initialServiceSettings(scenario);
+  let configured = persisted?.configured ?? scenario !== 'unconfigured';
+  let enrollmentState = 'idle';
+  let enrollmentError: string | null = null;
+  let enrollmentApprovalUrl = '';
 
   function record(command: string, args?: Record<string, unknown>) {
     calls.push({ command, args, at: Date.now() });
@@ -409,12 +608,116 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
     return sources.map((source) => ({ ...source, capabilities: [...source.capabilities] }));
   }
 
+  function cloneService(): ServiceSettings {
+    return { ...service };
+  }
+
+  function persistService() {
+    try {
+      window.sessionStorage.setItem(
+        MOCK_SERVICE_KEY,
+        JSON.stringify({ settings: service, configured })
+      );
+    } catch {
+      // Persistence is optional in the test harness.
+    }
+  }
+
+  function currentStatus(): HubStatus {
+    const mode = configured ? service.mode : null;
+    return {
+      mode,
+      authorityLabel:
+        mode === 'cloud'
+          ? 'Northwind Studio · Design'
+          : mode === 'standalone'
+            ? 'Studio Mac'
+            : null,
+      enrolled: mode === null ? false : service.enrolled,
+      protocolVersion: 1,
+      version: '0.1.0'
+    };
+  }
+
+  function activeModeFromConfigured(): ServiceMode {
+    return service.configuredMode === 'cloud' ? 'cloud' : 'standalone';
+  }
+
   const bridge: HubBridge = {
     async status() {
       record('hub_status');
       await wait();
       ensureNetwork();
-      return scenarioStatus(scenario === 'error' ? 'offline' : scenario);
+      return currentStatus();
+    },
+    async serviceSettings() {
+      record('service_settings');
+      await wait();
+      ensureNetwork();
+      return cloneService();
+    },
+    async setServiceMode(mode, cloudEnvironment) {
+      record('set_service_mode', { mode, cloudEnvironment });
+      await wait();
+      ensureNetwork();
+      const modeChanged = mode !== service.mode;
+      const environmentChanged = mode === 'cloud' && cloudEnvironment !== service.cloudEnvironment;
+      service.cloudEnvironment = cloudEnvironment;
+      service.configuredMode = mode;
+      configured = true;
+      if (modeChanged || environmentChanged) service.restartRequired = true;
+      if (modeChanged) service.enrolled = false;
+      persistService();
+      return cloneService();
+    },
+    async beginCloudEnrollment(cloudEnvironment) {
+      record('begin_cloud_enrollment', { cloudEnvironment });
+      await wait();
+      ensureNetwork();
+      if (scenario === 'enrollment-error') {
+        enrollmentState = 'error';
+        enrollmentError = 'Cloud enrollment is not available for this Hub build.';
+        return {
+          approvalUrl: '',
+          state: enrollmentState,
+          error: enrollmentError
+        };
+      }
+      enrollmentState = 'waiting';
+      enrollmentError = null;
+      enrollmentApprovalUrl = `https://console.test/enroll?environment=${cloudEnvironment}&state=test-state`;
+      return {
+        approvalUrl: enrollmentApprovalUrl,
+        state: enrollmentState
+      };
+    },
+    async cloudEnrollmentStatus() {
+      record('cloud_enrollment_status');
+      await wait();
+      ensureNetwork();
+      if (enrollmentState === 'approved') {
+        service.enrolled = true;
+        persistService();
+      }
+      return {
+        state: enrollmentState,
+        approvalUrl: enrollmentApprovalUrl || undefined,
+        error: enrollmentError ?? undefined
+      };
+    },
+    async restartHub() {
+      record('restart_hub_app');
+      await wait();
+      ensureNetwork();
+      service.mode = activeModeFromConfigured();
+      service.configuredMode = service.mode;
+      service.restartRequired = false;
+      configured = true;
+      persistService();
+    },
+    async openExternalUrl(url) {
+      record('open_external_url', { url });
+      ensureNetwork();
     },
     async listSources() {
       record('list_sources');
@@ -512,6 +815,10 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
       activePairing = true;
       pairingState = state;
       pairingDetail = detail;
+    },
+    setEnrollmentState(state, error = null) {
+      enrollmentState = state;
+      enrollmentError = error;
     },
     setNetwork(state) {
       network = state;
