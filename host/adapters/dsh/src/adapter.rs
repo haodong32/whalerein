@@ -246,9 +246,15 @@ impl AgentAdapter for DshAdapter {
             {
                 continue;
             }
+            let profile_path = profile_dir(&home, &running.profile);
+            // A process whose profile was removed cannot load the plugin or
+            // accept an install. Hiding it avoids a permanent "Setup needed"
+            // row that can never succeed.
+            if !profile_path.is_dir() {
+                continue;
+            }
             let installation = installer.inspect(&running.profile);
             let install = install_state(&installation);
-            let profile_path = profile_dir(&home, &running.profile);
             candidates.push(DiscoveryCandidate {
                 registration_key: crate::paths::registration_key(&profile_path),
                 label: format!("DSH · {} · :{}", running.profile, running.port),
@@ -757,6 +763,30 @@ mod tests {
         assert_eq!(candidates[1].label, "DSH · whalerein-debug · :3099");
         assert_eq!(candidates[1].install, InstallState::Installed);
         assert!(!candidates[1].live);
+    }
+
+    #[tokio::test]
+    async fn discovery_ignores_a_process_without_a_profile_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        std::fs::create_dir_all(profile_dir(home, "web")).unwrap();
+        let adapter =
+            DshAdapter::new(DshConfig::new("hub", "/bundle").with_dsh_home(home)).unwrap();
+        let adapter = adapter.with_running(|| {
+            vec![
+                RunningDsh {
+                    profile: "web".into(),
+                    port: 3080,
+                },
+                RunningDsh {
+                    profile: "deleted-profile".into(),
+                    port: 61167,
+                },
+            ]
+        });
+        let candidates = adapter.discover().await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].label, "DSH · web · :3080");
     }
 
     #[tokio::test]
