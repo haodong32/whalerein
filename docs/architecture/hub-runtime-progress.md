@@ -78,14 +78,18 @@ Single source of truth for progress: this file.
 
 | ID | Severity | Area | Status |
 |---|---|---|---|
-| OBS-1 | High | Proxy-Authorization not redacted | fixing |
-| OBS-2 | High | camelCase secret keys bypass redaction | fixing |
-| OBS-3 | Medium | /readyz samples probe twice, can contradict | fixing |
-| OBS-4 | Medium | source channels/watches always 0 | fixing |
-| OBS-5 | Medium | operations_total never incremented | fixing |
-| OBS-6 | Medium | logging::init no production caller | fixing |
-| OBS-7 | Medium | /metrics gauges stale; attachment families dropped | fixing |
-| REG-1 | High | revoked Standalone device cannot re-pair | pending |
-| REG-2 | Medium | build identity bypasses core redaction | fixing (redaction agent) |
-| REG-3 | Medium | cloud readiness fabricated from route presence | pending |
-| REG-4 | Medium | attachment metrics no longer exposed | pending |
+| OBS-1 | High | Proxy-Authorization not redacted | fixed d5dda49c |
+| OBS-2 | High | camelCase secret keys bypass redaction | fixed d5dda49c |
+| OBS-3 | Medium | /readyz samples probe twice, can contradict | fixed 09073175 |
+| OBS-4 | Medium | source channels/watches always 0 | fixed 09073175 |
+| OBS-5 | Medium | operations_total never incremented | fixed 09073175 |
+| OBS-6 | Medium | logging::init no production caller | fixed 09073175 |
+| OBS-7 | Medium | /metrics gauges stale; attachment families dropped | fixed 09073175 |
+| REG-1 | High | revoked Standalone device cannot re-pair | fixed 09073175 |
+| REG-2 | Medium | build identity bypasses core redaction | fixed d5dda49c |
+| REG-3 | Medium | cloud readiness fabricated from route presence | fixed 09073175 |
+| REG-4 | Medium | attachment metrics no longer exposed | fixed 09073175 |
+
+## Bug hunt wave 3 (started 01:10)
+
+Focus: concurrency/stress, observability E2E, CLI doctor live, DSH adapter.
