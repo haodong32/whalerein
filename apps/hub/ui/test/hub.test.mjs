@@ -281,6 +281,7 @@ test('an agent that needs a restart keeps its switch disabled', async () => {
   const { context, page } = await open('/settings');
   try {
     await phase(page, 'ready');
+    await page.getByRole('switch', { name: 'Show inactive agents' }).click();
     const row = agentRow(page, 'Codex · Workshop iMac');
     await row.getByText('Not available', { exact: true }).waitFor();
     const toggle = agentSwitch(page, 'Codex · Workshop iMac');
@@ -299,8 +300,11 @@ test('approved Cloud setup asks for a restart before it claims On', async () => 
     await remoteState(page, 'Restart needed');
     const text = await bodyText(page);
     contains(text, 'Cloud setup is approved. Restart WhaleRein Hub to finish.');
+    contains(text, 'Devices can connect after WhaleRein Hub restarts.');
     excludes(text, 'Connected through WhaleRein Cloud');
+    excludes(text, 'Devices can use your WhaleRein Cloud account.');
     assert.equal(await page.getByRole('button', { name: 'Turn on remote access' }).count(), 0);
+    assert.equal(await page.getByRole('button', { name: 'Restart WhaleRein Hub' }).count(), 1);
 
     await page.getByRole('button', { name: 'Restart WhaleRein Hub' }).click();
     await callFor(page, 'restart_hub_app');
@@ -324,6 +328,8 @@ test('setting up an agent that still needs a restart is reported honestly', asyn
       id: 'dsh_3080',
       enabled: true
     });
+    // The control now reports needsRestart, which is inactive until revealed.
+    await page.getByRole('switch', { name: 'Show inactive agents' }).click();
     await row.getByText('Not available', { exact: true }).waitFor();
     assert.equal(await toggle.getAttribute('aria-checked'), 'false');
     assert.equal(await toggle.isDisabled(), true);
@@ -379,30 +385,30 @@ test('inactive agents stay behind the Show inactive agents toggle', async () => 
     await phase(page, 'ready');
     const toggle = page.getByRole('switch', { name: 'Show inactive agents' });
     assert.equal(await toggle.getAttribute('aria-checked'), 'false');
-    contains(await bodyText(page), 'Show inactive agents (2)');
+    contains(await bodyText(page), 'Show inactive agents (4)');
 
     const collapsed = await bodyText(page);
-    contains(collapsed, '6 of 8 agents');
+    contains(collapsed, '4 of 8 agents');
     contains(collapsed, 'One inactive agent still has remote control on.');
     contains(collapsed, 'Codex · Studio Mac');
     contains(collapsed, 'DSH · Default profile');
     contains(collapsed, 'DSH · web · :3080');
-    contains(collapsed, 'Codex · Workshop iMac');
     contains(collapsed, 'Codex · Annex Mac');
-    contains(collapsed, 'Preview agent · unsupported build');
-    contains(collapsed, 'Not available');
+    excludes(collapsed, 'Codex · Workshop iMac');
     excludes(collapsed, 'Codex · Office CLI');
     excludes(collapsed, 'DSH · Legacy profile');
+    excludes(collapsed, 'Preview agent · unsupported build');
 
     await toggle.click();
     await page.getByText('Preview agent · unsupported build').waitFor();
     assert.equal(await toggle.getAttribute('aria-checked'), 'true');
     const expanded = await bodyText(page);
+    contains(expanded, 'Codex · Workshop iMac');
     contains(expanded, 'Codex · Office CLI');
     contains(expanded, 'DSH · Legacy profile');
+    contains(expanded, '8 agents');
     contains(expanded, 'Not running');
     contains(expanded, 'Not available');
-    contains(expanded, '8 agents');
     contains(expanded, 'Start this agent first.');
     contains(expanded, 'This agent type is not supported yet.');
     const legacy = agentRow(page, 'DSH · Legacy profile');
@@ -422,7 +428,7 @@ test('inactive agents stay behind the Show inactive agents toggle', async () => 
     await toggle.click();
     await page.getByText('Codex · Office CLI').waitFor({ state: 'hidden' });
     excludes(await bodyText(page), 'DSH · Legacy profile');
-    contains(await bodyText(page), 'Preview agent · unsupported build');
+    excludes(await bodyText(page), 'Preview agent · unsupported build');
   } finally {
     await context.close();
   }
@@ -446,6 +452,165 @@ test('an all-inactive list uses the total and reveals the hidden agents', async 
     contains(expanded, '2 agents');
     contains(expanded, 'Start this agent first.');
     contains(expanded, 'Remote control is on, but this agent is not running.');
+  } finally {
+    await context.close();
+  }
+});
+
+test('control status renders unregistered agents and outranks a stale attach', async () => {
+  const cases = [
+    {
+      scenario: 'notRunning',
+      status: 'Not running',
+      detail: 'Start this agent first.',
+      inactive: true
+    },
+    {
+      scenario: 'needsSetup',
+      status: 'Not connected',
+      detail: 'Turn this on to set up the WhaleRein support.',
+      inactive: false
+    },
+    {
+      scenario: 'needsRestart',
+      status: 'Not available',
+      detail: 'Restarting WhaleRein Hub is not enough.',
+      inactive: true
+    },
+    {
+      scenario: 'unsupported',
+      status: 'Not available',
+      detail: 'This agent type is not supported yet.',
+      inactive: true
+    },
+    {
+      scenario: 'error',
+      status: 'Error',
+      detail: 'This agent reported an inconsistent state. Restart it and retry.',
+      inactive: false
+    }
+  ];
+
+  for (const expected of cases) {
+    const { context, page } = await open('/settings', { scenario: expected.scenario });
+    try {
+      await phase(page, 'ready');
+      if (expected.inactive) {
+        contains(await bodyText(page), '1 of 2 agents');
+        contains(await bodyText(page), 'Show inactive agents (1)');
+        await page.getByRole('switch', { name: 'Show inactive agents' }).click();
+      } else {
+        contains(await bodyText(page), '2 agents');
+      }
+      const row = page
+        .locator('li.agent')
+        .filter({ has: page.locator('.agent-status', { hasText: expected.status }) })
+        .first();
+      await row.waitFor();
+      const text = await row.innerText();
+      contains(text, expected.status);
+      contains(text, expected.detail);
+      if (expected.scenario === 'error') {
+        // The control detail wins over the snapshot's stale attach record.
+        excludes(text, 'The runtime snapshot still reports an old connection.');
+      }
+    } finally {
+      await context.close();
+    }
+  }
+});
+
+test('same-label controls and snapshot-only rows stay distinct', async () => {
+  const { context, page } = await open('/settings', { scenario: 'merge' });
+  try {
+    await phase(page, 'ready');
+    let text = await bodyText(page);
+    contains(text, '2 of 4 agents');
+    contains(text, 'Show inactive agents (2)');
+    assert.equal(await page.locator('li.agent').count(), 2);
+    contains(text, 'Available');
+    excludes(text, 'Not running');
+
+    await page.getByRole('switch', { name: 'Show inactive agents' }).click();
+    await page.waitForFunction(() => document.querySelectorAll('li.agent').length === 4);
+    text = await bodyText(page);
+    contains(text, '4 agents');
+    assert.equal(
+      await page.locator('li.agent').filter({ hasText: 'Codex · Shared workstation' }).count(),
+      2,
+      'two controls with the same product and label stay distinct'
+    );
+    assert.equal(
+      await page.locator('li.agent').filter({ hasText: 'DSH · Mirror profile' }).count(),
+      2,
+      'two snapshot-only rows with the same label do not collapse'
+    );
+    assert.deepEqual((await page.locator('.agent-status').allInnerTexts()).sort(), [
+      'Available',
+      'Available',
+      'Not running',
+      'Not running'
+    ]);
+
+    const shared = page.getByRole('switch', {
+      name: 'Remote control for Codex · Shared workstation'
+    });
+    assert.equal(await shared.count(), 2);
+    assert.equal(
+      await shared.evaluateAll((nodes) => nodes.filter((node) => node.disabled).length),
+      1,
+      'the same-label controls keep their own switch state'
+    );
+    const mirror = page.getByRole('switch', { name: 'Remote control for DSH · Mirror profile' });
+    assert.equal(await mirror.count(), 2);
+    assert.equal(
+      await mirror.evaluateAll((nodes) => nodes.filter((node) => node.disabled).length),
+      2,
+      'snapshot-only rows cannot be toggled'
+    );
+
+    await shared.nth(0).click();
+    const call = await waitForCall(page, 'set_source_remote_enabled', {
+      id: 'codex_shared_a',
+      enabled: true
+    });
+    assert.deepEqual(call.args, { id: 'codex_shared_a', enabled: true });
+  } finally {
+    await context.close();
+  }
+});
+
+test('Connecting Cloud does not claim devices can use the account', async () => {
+  const { context, page } = await open('/settings', { scenario: 'connecting' });
+  try {
+    await phase(page, 'ready');
+    await remoteState(page, 'Connecting');
+    const text = await bodyText(page);
+    contains(text, 'Connecting to WhaleRein Cloud…');
+    contains(text, 'Devices can connect once this Mac finishes connecting to WhaleRein Cloud.');
+    excludes(text, 'Devices can use your WhaleRein Cloud account.');
+  } finally {
+    await context.close();
+  }
+});
+
+test('a successful runtime snapshot poll clears a stale row error', async () => {
+  const { context, page } = await open('/settings');
+  try {
+    await phase(page, 'ready');
+    const row = agentRow(page, 'Codex · Studio Mac');
+    await page.evaluate(() => window.__whaleReinHubMock.setNetwork('error'));
+    await agentSwitch(page, 'Codex · Studio Mac').click();
+    await row.getByRole('alert').waitFor({ timeout: 8000 });
+    contains(await row.innerText(), 'Try again.');
+
+    await page.evaluate(() => window.__whaleReinHubMock.setNetwork('ok'));
+    await row.getByRole('alert').waitFor({ state: 'hidden', timeout: 8000 });
+    assert.equal(
+      await agentSwitch(page, 'Codex · Studio Mac').getAttribute('aria-checked'),
+      'true',
+      'the failed switch is still reverted'
+    );
   } finally {
     await context.close();
   }

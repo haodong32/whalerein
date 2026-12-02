@@ -12,6 +12,13 @@ export type PairingState = 'idle' | 'waiting' | 'paired' | 'expired' | 'error';
 export type CloudState = 'disabled' | 'connecting' | 'ready' | 'degraded' | 'stopped';
 /** Runtime state of one registered agent. */
 export type SnapshotSourceState = 'attached' | 'connecting' | 'offline' | 'failed' | 'stale';
+/**
+ * Control-side lifecycle reported by `list_sources`. It is the only status a
+ * discovered but unregistered agent has, and it can disagree with a stale
+ * snapshot, so the merge keeps it instead of guessing from `canToggle`.
+ */
+export type SourceControlStatus =
+  'ready' | 'off' | 'notRunning' | 'needsSetup' | 'needsRestart' | 'unsupported' | 'error';
 export type ChannelState = 'open' | 'closing' | 'closed' | 'failed';
 export type WatchState = 'active' | 'replaced' | 'closed' | 'failed';
 export type ErrorLayer =
@@ -120,14 +127,15 @@ export interface CloudEnrollmentStatus {
 }
 
 /**
- * Control projection for one agent. `list_sources` is used only for fields the
- * runtime snapshot does not carry: what the switch may do, whether it is on,
- * and the setup hint. Status comes from {@link RuntimeSnapshot}.
+ * Control projection for one agent. `list_sources` carries the switch state and
+ * the control-side lifecycle; the runtime snapshot carries live status when the
+ * agent is part of the runtime.
  */
 export interface SourceControl {
   id: string;
   product: string;
   label: string;
+  status: SourceControlStatus | null;
   remoteEnabled: boolean;
   canToggle: boolean;
   detail: string | null;
@@ -268,6 +276,15 @@ const SOURCE_STATES = new Set<SnapshotSourceState>([
   'offline',
   'failed',
   'stale'
+]);
+const SOURCE_CONTROL_STATUSES = new Set<SourceControlStatus>([
+  'ready',
+  'off',
+  'notRunning',
+  'needsSetup',
+  'needsRestart',
+  'unsupported',
+  'error'
 ]);
 const CHANNEL_STATES = new Set<ChannelState>(['open', 'closing', 'closed', 'failed']);
 const WATCH_STATES = new Set<WatchState>(['active', 'replaced', 'closed', 'failed']);
@@ -536,6 +553,9 @@ function projectSourceControl(raw: unknown): SourceControl | null {
     id,
     product: safeText(value.product, 40) || 'Agent',
     label: safeText(value.label, 80) || 'Unnamed agent',
+    status: SOURCE_CONTROL_STATUSES.has(value.status as SourceControlStatus)
+      ? (value.status as SourceControlStatus)
+      : null,
     remoteEnabled: value.remoteEnabled === true,
     canToggle: value.canToggle === true,
     detail: safeText(value.detail, 220) || null,
@@ -676,6 +696,7 @@ type Scenario =
   | 'degraded'
   | 'connecting'
   | 'offline'
+  | 'merge'
   | 'errors'
   | 'no-diagnostics'
   | 'cloud'
@@ -702,6 +723,7 @@ const SCENARIOS = new Set<Scenario>([
   'degraded',
   'connecting',
   'offline',
+  'merge',
   'errors',
   'no-diagnostics',
   'cloud',
@@ -731,12 +753,15 @@ interface MockAgent {
   id: string;
   product: string;
   label: string;
+  status: SourceControlStatus;
   runtime: SnapshotSourceState | null;
   remoteEnabled: boolean;
   canToggle: boolean;
   detail: string | null;
   capabilities: string[];
   lastError?: RecentError | null;
+  /** Snapshot-only rows exercise the merge without a matching control. */
+  snapshotOnly?: boolean;
 }
 
 const RESTART_DETAIL =
@@ -769,6 +794,7 @@ function stateToRuntime(state: MockAgentState, remoteEnabled: boolean): MockAgen
         id: 'dsh_3080',
         product: 'DSH',
         label: 'DSH · web · :3080',
+        status: 'ready',
         runtime: 'attached',
         remoteEnabled: true,
         canToggle: true,
@@ -780,6 +806,7 @@ function stateToRuntime(state: MockAgentState, remoteEnabled: boolean): MockAgen
         id: 'dsh_3080',
         product: 'DSH',
         label: 'DSH · web · :3080',
+        status: 'off',
         runtime: 'attached',
         remoteEnabled: false,
         canToggle: true,
@@ -791,10 +818,11 @@ function stateToRuntime(state: MockAgentState, remoteEnabled: boolean): MockAgen
         id: 'codex_office',
         product: 'Codex',
         label: 'Codex · Office CLI',
-        runtime: 'offline',
+        status: 'notRunning',
+        runtime: null,
         remoteEnabled: false,
         canToggle: false,
-        detail: null,
+        detail: 'Start this agent first.',
         capabilities: []
       };
     case 'needsSetup':
@@ -802,10 +830,11 @@ function stateToRuntime(state: MockAgentState, remoteEnabled: boolean): MockAgen
         id: 'dsh_3080',
         product: 'DSH',
         label: 'DSH · web · :3080',
+        status: 'needsSetup',
         runtime: null,
         remoteEnabled: false,
         canToggle: true,
-        detail: null,
+        detail: 'Turn this on to install the WhaleRein plugin.',
         capabilities: []
       };
     case 'needsRestart':
@@ -813,6 +842,7 @@ function stateToRuntime(state: MockAgentState, remoteEnabled: boolean): MockAgen
         id: 'dsh_3080',
         product: 'DSH',
         label: 'DSH · web · :3080',
+        status: 'needsRestart',
         runtime: null,
         remoteEnabled: false,
         canToggle: false,
@@ -824,6 +854,7 @@ function stateToRuntime(state: MockAgentState, remoteEnabled: boolean): MockAgen
         id: 'preview_agent',
         product: 'Preview agent',
         label: 'Preview agent · unsupported build',
+        status: 'unsupported',
         runtime: null,
         remoteEnabled: false,
         canToggle: false,
@@ -831,19 +862,23 @@ function stateToRuntime(state: MockAgentState, remoteEnabled: boolean): MockAgen
         capabilities: []
       };
     case 'error':
+      // The control projection says this registration is inconsistent while
+      // the snapshot still reports the old successful attach. The control
+      // error and its detail must win.
       return {
         id: 'dsh_3080',
         product: 'DSH',
         label: 'DSH · web · :3080',
-        runtime: 'failed',
+        status: 'error',
+        runtime: 'attached',
         remoteEnabled: false,
         canToggle: false,
-        detail: null,
+        detail: 'This agent reported an inconsistent state. Restart it and retry.',
         capabilities: [],
         lastError: mockError(
           'adapter_attach_failed',
           'adapter',
-          'This agent stopped responding. Check that it is running, then try again.'
+          'The runtime snapshot still reports an old connection.'
         )
       };
   }
@@ -855,6 +890,7 @@ function demoStudio(): MockAgent {
     id: 'codex_studio',
     product: 'Codex',
     label: 'Codex · Studio Mac',
+    status: 'ready',
     runtime: 'attached',
     remoteEnabled: true,
     canToggle: true,
@@ -870,6 +906,7 @@ function baseAgents(): MockAgent[] {
       id: 'dsh_default',
       product: 'DSH',
       label: 'DSH · Default profile',
+      status: 'off',
       runtime: 'attached',
       remoteEnabled: false,
       canToggle: true,
@@ -880,6 +917,7 @@ function baseAgents(): MockAgent[] {
       id: 'dsh_3080',
       product: 'DSH',
       label: 'DSH · web · :3080',
+      status: 'off',
       runtime: null,
       remoteEnabled: false,
       canToggle: true,
@@ -890,6 +928,7 @@ function baseAgents(): MockAgent[] {
       id: 'codex_workshop',
       product: 'Codex',
       label: 'Codex · Workshop iMac',
+      status: 'needsRestart',
       runtime: null,
       remoteEnabled: false,
       canToggle: false,
@@ -900,6 +939,7 @@ function baseAgents(): MockAgent[] {
       id: 'codex_annex',
       product: 'Codex',
       label: 'Codex · Annex Mac',
+      status: 'error',
       runtime: 'failed',
       remoteEnabled: false,
       canToggle: false,
@@ -915,6 +955,7 @@ function baseAgents(): MockAgent[] {
       id: 'codex_cli',
       product: 'Codex',
       label: 'Codex · Office CLI',
+      status: 'notRunning',
       runtime: 'offline',
       remoteEnabled: false,
       canToggle: false,
@@ -925,6 +966,7 @@ function baseAgents(): MockAgent[] {
       id: 'dsh_legacy',
       product: 'DSH',
       label: 'DSH · Legacy profile',
+      status: 'notRunning',
       runtime: 'offline',
       remoteEnabled: true,
       canToggle: true,
@@ -935,6 +977,7 @@ function baseAgents(): MockAgent[] {
       id: 'preview_agent',
       product: 'Preview agent',
       label: 'Preview agent · unsupported build',
+      status: 'unsupported',
       runtime: null,
       remoteEnabled: false,
       canToggle: false,
@@ -948,6 +991,59 @@ function demoAgents(scenario: Scenario): MockAgent[] {
   if (scenario === 'empty') return [];
   if (scenario === 'needsSetupRestart') {
     return [demoStudio(), stateToRuntime('needsSetup', false)].map(cloneAgent);
+  }
+  if (scenario === 'merge') {
+    // Two controls share a product/label, and two different snapshot rows share
+    // another product/label with no control at all. Both pairs stay distinct.
+    const rows: MockAgent[] = [
+      {
+        id: 'codex_shared_a',
+        product: 'Codex',
+        label: 'Codex · Shared workstation',
+        status: 'off',
+        runtime: 'attached',
+        remoteEnabled: false,
+        canToggle: true,
+        detail: null,
+        capabilities: ['turns']
+      },
+      {
+        id: 'codex_shared_b',
+        product: 'Codex',
+        label: 'Codex · Shared workstation',
+        status: 'notRunning',
+        runtime: 'offline',
+        remoteEnabled: false,
+        canToggle: false,
+        detail: null,
+        capabilities: []
+      },
+      {
+        id: 'snapshot_mirror_a',
+        product: 'DSH',
+        label: 'DSH · Mirror profile',
+        status: 'ready',
+        runtime: 'attached',
+        remoteEnabled: false,
+        canToggle: false,
+        detail: null,
+        capabilities: [],
+        snapshotOnly: true
+      },
+      {
+        id: 'snapshot_mirror_b',
+        product: 'DSH',
+        label: 'DSH · Mirror profile',
+        status: 'notRunning',
+        runtime: 'offline',
+        remoteEnabled: false,
+        canToggle: false,
+        detail: null,
+        capabilities: [],
+        snapshotOnly: true
+      }
+    ];
+    return rows.map(cloneAgent);
   }
   if (scenario === 'inactive') {
     return [
@@ -1061,7 +1157,7 @@ interface MockCloud {
 }
 
 function initialCloud(scenario: Scenario): MockCloud {
-  if (scenario === 'cloud') {
+  if (scenario === 'cloud' || scenario === 'cloud-restart') {
     return {
       state: 'ready',
       authority: 'cloud:northwind:design',
@@ -1221,15 +1317,18 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
   }
 
   function controlsWire() {
-    return agents.map((agent) => ({
-      id: agent.id,
-      product: agent.product,
-      label: agent.label,
-      remoteEnabled: agent.remoteEnabled,
-      canToggle: agent.canToggle,
-      detail: agent.detail,
-      capabilities: [...agent.capabilities]
-    }));
+    return agents
+      .filter((agent) => !agent.snapshotOnly)
+      .map((agent) => ({
+        id: agent.id,
+        product: agent.product,
+        label: agent.label,
+        status: agent.status,
+        remoteEnabled: agent.remoteEnabled,
+        canToggle: agent.canToggle,
+        detail: agent.detail,
+        capabilities: [...agent.capabilities]
+      }));
   }
 
   function cloneControls() {
@@ -1438,14 +1537,20 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
           // report on, matching the backend's needsRestart outcome.
           agent.remoteEnabled = false;
           agent.canToggle = false;
+          agent.status = 'needsRestart';
           agent.detail = RESTART_DETAIL;
           return cloneControls();
         }
         if (agent.runtime === null) agent.runtime = 'attached';
+        agent.status = 'ready';
         agent.remoteEnabled = true;
       } else {
         agent.remoteEnabled = false;
-        if (agent.runtime === 'offline') agent.canToggle = false;
+        if (agent.runtime === 'attached') agent.status = 'off';
+        if (agent.runtime === 'offline') {
+          agent.status = 'notRunning';
+          agent.canToggle = false;
+        }
       }
       return cloneControls();
     },

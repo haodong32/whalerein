@@ -67,22 +67,51 @@ function runtimeStatus(source: SnapshotSource, remoteEnabled: boolean): AgentSta
   }
 }
 
-function runtimeDetail(
+/**
+ * Control-side status for a row the runtime snapshot does not cover. `ready`
+ * and `off` are already expressed by the snapshot's attached/available split,
+ * so they are not definitive here.
+ */
+function controlStatus(control: SourceControl): AgentStatus | null {
+  switch (control.status) {
+    case 'notRunning':
+      return 'notRunning';
+    case 'needsSetup':
+      return 'notConnected';
+    case 'needsRestart':
+    case 'unsupported':
+      return 'notAvailable';
+    case 'error':
+      return 'error';
+    default:
+      return null;
+  }
+}
+
+const ERROR_FALLBACK = 'This agent stopped responding. Check that it is running, then try again.';
+
+function statusDetail(
   source: SnapshotSource | null,
   control: SourceControl,
-  status: AgentStatus,
-  remoteEnabled: boolean
+  status: AgentStatus
 ): string | null {
-  if (!source) return control.detail;
+  // A control error outranks a snapshot that still reports an attach: the
+  // registry knows the agent cannot serve, and its detail names the reason.
+  if (control.status === 'error') {
+    return control.detail ?? source?.lastError?.message ?? ERROR_FALLBACK;
+  }
+  if (!source) {
+    if (status === 'notRunning' && control.remoteEnabled)
+      return 'Remote control is on, but this agent is not running.';
+    return control.detail;
+  }
   if (source.lastError?.message) return source.lastError.message;
   if (status === 'notRunning') {
-    return remoteEnabled
+    return control.remoteEnabled
       ? 'Remote control is on, but this agent is not running.'
       : 'Start this agent first.';
   }
-  if (status === 'error') {
-    return 'This agent stopped responding. Check that it is running, then try again.';
-  }
+  if (status === 'error') return ERROR_FALLBACK;
   return null;
 }
 
@@ -91,30 +120,33 @@ function sourceKey(product: string, label: string): string {
 }
 
 /**
- * Merge the canonical snapshot with the control projection by product + label.
- * A control row the snapshot does not list is a discovered agent that is not
- * part of the runtime yet; it is shown as a setup target, never as running.
+ * Merge the canonical snapshot with the control projection. Control ids are the
+ * stable row identity: each control claims at most one snapshot row with the
+ * same product + label, and every leftover snapshot row stays distinct instead
+ * of sharing a synthetic key. A control the snapshot does not list keeps its
+ * control-side status, never falling back to a switch-derived guess.
  */
 export function mergeAgents(snapshot: RuntimeSnapshot | null, controls: SourceControl[]): Agent[] {
   const snapshotSources = snapshot?.sources ?? [];
-  const byKey = new Map<string, SnapshotSource>();
+  const unclaimed = new Map<string, SnapshotSource[]>();
   for (const source of snapshotSources) {
-    byKey.set(sourceKey(source.product, source.label), source);
+    const key = sourceKey(source.product, source.label);
+    const bucket = unclaimed.get(key);
+    if (bucket) bucket.push(source);
+    else unclaimed.set(key, [source]);
   }
-  const seen = new Set<string>();
   const agents: Agent[] = [];
 
   for (const control of controls) {
-    const key = sourceKey(control.product, control.label);
-    const source = byKey.get(key) ?? null;
-    seen.add(key);
-    const status: AgentStatus = source
-      ? runtimeStatus(source, control.remoteEnabled)
-      : control.canToggle
-        ? 'notConnected'
-        : 'notAvailable';
-    // A snapshot source without a control row still needs a switch; use its
-    // canonical identity and default to the registry-reported on state.
+    const bucket = unclaimed.get(sourceKey(control.product, control.label));
+    const source = bucket?.shift() ?? null;
+    const declared = controlStatus(control);
+    const status: AgentStatus =
+      control.status === 'error'
+        ? 'error'
+        : source
+          ? runtimeStatus(source, control.remoteEnabled)
+          : (declared ?? (control.canToggle ? 'notConnected' : 'notAvailable'));
     agents.push({
       id: control.id,
       product: control.product,
@@ -123,27 +155,39 @@ export function mergeAgents(snapshot: RuntimeSnapshot | null, controls: SourceCo
       canToggle: control.canToggle,
       capabilities: [...control.capabilities],
       status,
-      detail: runtimeDetail(source, control, status, control.remoteEnabled),
+      detail: statusDetail(source, control, status),
       runtime: source
     });
   }
 
   // Snapshot-only rows cannot be toggled from this window without a control id,
-  // but they must still be reported rather than silently dropped.
-  for (const source of snapshotSources) {
-    const key = sourceKey(source.product, source.label);
-    if (seen.has(key)) continue;
-    agents.push({
-      id: `runtime:${source.product}:${source.label}`,
-      product: source.product,
-      label: source.label,
-      remoteEnabled: false,
-      canToggle: false,
-      capabilities: [],
-      status: runtimeStatus(source, false),
-      detail: source.lastError?.message ?? null,
-      runtime: source
-    });
+  // but they must still be reported. The snapshot carries no stable id, so the
+  // synthesized key is made unique; two same-label rows are two agents.
+  const usedIds = new Set(agents.map((agent) => agent.id));
+  const duplicateCounts = new Map<string, number>();
+  for (const bucket of unclaimed.values()) {
+    for (const source of bucket) {
+      const base = `runtime:${source.product}:${source.label}`;
+      let id = base;
+      let suffix = duplicateCounts.get(base) ?? 0;
+      while (usedIds.has(id)) {
+        suffix += 1;
+        id = `${base}#${suffix}`;
+      }
+      duplicateCounts.set(base, suffix);
+      usedIds.add(id);
+      agents.push({
+        id,
+        product: source.product,
+        label: source.label,
+        remoteEnabled: false,
+        canToggle: false,
+        capabilities: [],
+        status: runtimeStatus(source, false),
+        detail: source.lastError?.message ?? null,
+        runtime: source
+      });
+    }
   }
 
   return sortAgents(agents);
@@ -187,9 +231,9 @@ export function agentStatusTone(status: AgentStatus): Tone {
   }
 }
 
-/** Offline agents stay behind the inactive toggle; setup targets stay visible. */
+/** Offline and unavailable agents stay behind the inactive toggle. */
 export function isAgentActive(agent: Agent): boolean {
-  return agent.status !== 'notRunning';
+  return agent.status !== 'notRunning' && agent.status !== 'notAvailable';
 }
 
 function agentRank(status: AgentStatus): number {
@@ -296,13 +340,15 @@ export function remoteAccessState(
   enrolled: boolean,
   restartRequired: boolean
 ): RemoteAccessState {
-  if (cloud === 'ready') return 'on';
-  if (cloud === 'connecting') return 'connecting';
-  if (cloud === 'degraded') return 'degraded';
   if (cloud === 'stopped') return 'error';
   if (mode === null) return 'off';
   if (mode === 'cloud' && !enrolled) return 'setup';
+  // Configuration that needs a restart outranks a runtime that still reports
+  // ready: the connection on screen is the old process, not the saved choice.
   if (restartRequired) return 'restart';
+  if (cloud === 'ready') return 'on';
+  if (cloud === 'connecting') return 'connecting';
+  if (cloud === 'degraded') return 'degraded';
   return 'on';
 }
 

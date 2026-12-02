@@ -645,6 +645,9 @@
           if (revision !== runtimeRevision || pendingSourceId !== null) return;
           snapshot = nextSnapshot;
           controls = nextControls;
+          // A successful sample proves the service is reachable again, so any
+          // row error left by an earlier failed refresh is stale.
+          sourceErrors = {};
         })
         .catch(() => {
           // The supervisor will recover on the next poll; keep the last view.
@@ -854,12 +857,20 @@
       {#if configuredMode === 'cloud' && !enrolled}
         <!-- Pairing is standalone-only in this Hub build, so Cloud keeps the explanation only. -->
         <p class="card-sub">Finish remote access setup before devices can connect.</p>
+      {:else if configuredMode === 'cloud' && connectionState === 'connecting'}
+        <p class="card-sub">
+          Devices can connect once this Mac finishes connecting to WhaleRein Cloud.
+        </p>
       {:else if configuredMode === 'cloud' && connectionState === 'restart'}
         <p class="card-sub">Devices can connect after WhaleRein Hub restarts.</p>
       {:else if configuredMode === 'cloud' && connectionState === 'degraded'}
         <p class="card-sub">Devices can connect when the Cloud connection recovers.</p>
-      {:else if configuredMode === 'cloud'}
+      {:else if configuredMode === 'cloud' && connectionState === 'error'}
+        <p class="card-sub">Devices cannot connect until the Cloud connection is restored.</p>
+      {:else if configuredMode === 'cloud' && connectionState === 'on'}
         <p class="card-sub">Devices can use your WhaleRein Cloud account.</p>
+      {:else if configuredMode === 'cloud'}
+        <p class="card-sub">Devices can connect when the Cloud connection is ready.</p>
       {:else if configuredMode === 'standalone'}
         <p class="card-sub">
           Pair a phone or another computer to control the agents running on this Mac.
