@@ -168,15 +168,38 @@ test('a verify 409 is a definitive death too', async () => {
   assert.notEqual(healed.object.object.object_id, first.object.object.object_id)
 })
 
-test('a verify transport failure fails closed instead of serving the entry', async () => {
+test('a verify transport failure fails closed but preserves the entry', async () => {
   const relay = fakeAttachmentRelay()
-  relay.verifyOutcome = new Error('access down')
   const { service, adapter } = makeService({ relay })
   adapter.attach({ ref: 'a1', bytes: Buffer.from('abcdefghij') })
-  await service.open(args())
+  const first = await service.open(args())
+  relay.verifyOutcome = new Error('access down')
   await assert.rejects(service.open(args()), (error) => error.code === 'unavailable')
   assert.equal(adapter.opens, 1, 'the stale object is never re-materialized on a transient failure')
   assert.equal(service.describe().cached, 1, 'the entry survives a transient verify failure')
+  // A later successful verify serves the same object without a re-upload.
+  relay.verifyOutcome = 'found'
+  const again = await service.open(args())
+  assert.equal(adapter.opens, 1)
+  assert.equal(again.object.object.object_id, first.object.object.object_id)
+})
+
+test('a deleted session is rejected before a warmed cache entry is served', async () => {
+  const { service, adapter, relay } = makeService()
+  adapter.attach({ ref: 'a1', bytes: Buffer.from('abcdefghij') })
+  const first = await service.open(args())
+  assert.equal(service.describe().cached, 1)
+
+  adapter.sessions.delete('s1')
+  await assert.rejects(service.open(args()), (error) => error.code === 'not_found')
+  assert.equal(adapter.opens, 1, 'the cache is not served without a visible session')
+  assert.equal(relay.verifies.length, 0, 'session visibility is checked before the cache verify')
+
+  // Restoring visibility makes the same warmed entry servable again.
+  adapter.sessions.set('s1', { sessionId: 's1', running: false, agentAvailable: true })
+  const again = await service.open(args())
+  assert.equal(adapter.opens, 1)
+  assert.equal(again.object.object.object_id, first.object.object.object_id)
 })
 
 test('concurrent opens of one occurrence share one native open and one upload', async () => {

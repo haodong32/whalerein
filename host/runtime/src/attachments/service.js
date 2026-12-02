@@ -267,12 +267,6 @@ export class AttachmentService {
     return true
   }
 
-  #dropOccurrence(occurrence) {
-    const key = this.#occurrences.get(occurrence)
-    if (key === undefined) return false
-    return this.#dropEntry(key)
-  }
-
   #evictWhere(matches) {
     let removed = 0
     for (const [key, entry] of [...this.#objects]) {
@@ -393,7 +387,12 @@ export class AttachmentService {
     }
     // Without the real Access verify route there is no proof the object is
     // alive, so a cache entry is not served. Production always has it.
-    if (typeof this.relay?.verify !== 'function') return null
+    if (typeof this.relay?.verify !== 'function') {
+      // Without proof of liveness the entry is unservable, and keeping it
+      // would hide a stale object behind every later open.
+      this.#dropEntry(key)
+      return null
+    }
     const outcome = await this.#verifyObject(entry.objectId, deviceId, signal)
     if (outcome !== VERIFY_FOUND) {
       const objectId = entry.objectId
@@ -449,6 +448,22 @@ export class AttachmentService {
     try { revoked = Boolean(this.store?.isRevoked?.(deviceId)) }
     catch { revoked = true }
     if (revoked) throw new AdapterError('forbidden')
+  }
+
+  /**
+   * Prove the Source still considers this session visible to the device.
+   *
+   * This is the N2 visibility check. It runs before a cache hit is even
+   * considered so a deleted or stale session can never be served from the
+   * object cache, and it re-runs inside a flight before that flight reuses a
+   * concurrently populated entry.
+   */
+  async #authorizeSession({ deviceId, channelId, sessionId, signal }) {
+    if (typeof this.adapter.getSession !== 'function') return
+    const target = await this.adapter.getSession(sessionId, { signal })
+    if (signal?.aborted) throw new AdapterError(abortCode(signal))
+    if (!target || target.sessionId !== sessionId) throw new AdapterError('not_found')
+    this.#authorize({ deviceId, channelId })
   }
 
   #receiverEnvelope(channelId) {
@@ -656,6 +671,12 @@ export class AttachmentService {
         throw new AdapterError('unsupported_capability')
       }
       if (controller.signal.aborted) throw new AdapterError(abortCode(controller.signal))
+      // Session visibility is checked before the cache: a deleted session must
+      // never be served from a previously warmed object.
+      await this.#authorizeSession({
+        deviceId: device, channelId: channel, sessionId, signal: controller.signal,
+      })
+      if (controller.signal.aborted) throw new AdapterError(abortCode(controller.signal))
       const occurrence = this.#occurrenceKey({ deviceId: device, sessionId, attachmentRef })
       // A pre-flight hit never opens, spools or uploads the native attachment.
       const hit = await this.#lookupCached({
@@ -702,19 +723,16 @@ export class AttachmentService {
     let settled = false
     try {
       if (controller.signal.aborted) throw new AdapterError(abortCode(controller.signal))
-      // A winner may have populated the cache between the pre-flight lookup
-      // and this flight; reuse it without touching the native source.
+      // Re-run the N2 visibility check inside the flight: a winner may have
+      // populated the cache between the pre-flight lookup and this flight.
+      await this.#authorizeSession({
+        deviceId: device, channelId: channel, sessionId, signal: controller.signal,
+      })
       const hit = await this.#lookupCached({
         occurrence, deviceId: device, sessionId, attachmentRef, request, channel,
         signal: controller.signal,
       })
       if (hit) { settled = true; return hit }
-      if (typeof this.adapter.getSession === 'function') {
-        const target = await this.adapter.getSession(sessionId, { signal: controller.signal })
-        if (controller.signal.aborted) throw new AdapterError(abortCode(controller.signal))
-        if (!target || target.sessionId !== sessionId) throw new AdapterError('not_found')
-        this.#authorize({ deviceId: device, channelId: channel })
-      }
       opened = await this.adapter.openAttachment(sessionId, attachmentRef, { signal: controller.signal })
       if (controller.signal.aborted) throw new AdapterError(abortCode(controller.signal))
       this.#authorize({ deviceId: device, channelId: channel })
@@ -859,9 +877,8 @@ export class AttachmentService {
           try { await opened.reader.close({ cancel: true }) } catch { /* contained */ }
         }
       }
-      // A failed materialization never leaves an occurrence pointing at an
-      // object the cache does not own.
-      if (!settled) this.#dropOccurrence(occurrence)
+      // A transient verify/transport failure fails closed but must not throw
+      // away a valid entry: only a definitive 404/409 evicts it.
     }
   }
 

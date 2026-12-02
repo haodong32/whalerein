@@ -44,9 +44,10 @@ function sendJson(response, value, status = 200) {
   response.end(body)
 }
 
-function serve(handler) {
+function serve(handler, failures = []) {
   const server = createServer((request, response) => {
-    Promise.resolve(handler(request, response)).catch(() => {
+    Promise.resolve(handler(request, response)).catch((error) => {
+      failures.push(error)
       if (!response.headersSent) response.writeHead(500)
       response.end()
     })
@@ -72,6 +73,7 @@ function signedByHost(headers, text) {
 }
 
 test('the real relay client reserves, uploads, verifies, fences and downloads a decryptable object', async () => {
+  const fixtureErrors = []
   const reserveBodies = []
   const uploads = []
   const verifyRequests = []
@@ -207,7 +209,7 @@ test('the real relay client reserves, uploads, verifies, fences and downloads a 
     }
     response.writeHead(404)
     response.end()
-  })
+  }, fixtureErrors)
 
   const spoolDir = mkdtempSync(join(tmpdir(), 'whalerein-smoke-spool-'))
   const client = new RelayObjectClient({
@@ -263,6 +265,9 @@ test('the real relay client reserves, uploads, verifies, fences and downloads a 
       envelopeBytes: 1024 * 1024,
     })
     assert.deepEqual(decryptFrames(key, nonce, aad, Buffer.from(downloaded)), plaintext)
+  } catch (error) {
+    // Surface a fixture assertion instead of the client's generic 500.
+    throw fixtureErrors[0] ?? error
   } finally {
     await sealed?.dispose()
     await spool.dispose()
