@@ -54,3 +54,22 @@ Single source of truth for progress: this file.
 | observe | logs/metrics/health/snapshot/redaction | running |
 | cli-doctor | doctor/core/proto/redaction | running |
 | ui-snapshot | Svelte snapshot mapping/Advanced | running |
+
+## Bug hunt wave 1 findings
+
+| ID | Severity | Area | Reproducer | Status |
+|---|---|---|---|---|
+| CLI-1 | High | core PEM redaction missing | core tmp bug hunt (5 failures) | fixed 7c71c7d7 |
+| CLI-2 | High | doctor requires Host, masks invalid export | acceptance TestCLIDoctorDegradedEnvironment | fixed 7c71c7d7 |
+| CLI-3 | High | host-aware capture cache not replaced | core tmp bug hunt | fixed 7c71c7d7 |
+| CLI-4 | Medium | export manifest omits report.runtime | core tmp bug hunt | fixed 7c71c7d7 |
+| CLI-5 | Medium | schema mismatch -> internal/retry | core tmp bug hunt | fixed 7c71c7d7 |
+| HOST-1 | High | superseded cross-channel watch pins old channel Watching | channel registry temp test | fixing |
+| HOST-2 | High | revocation not fenced; no revocations_pending gate | router temp test | fixing |
+| HOST-3 | Medium | CheckVersions session hex case-sensitive | router temp test | fixing |
+| HOST-4 | Low | replacement counter dead | channel registry temp test | fixing |
+| UI-1 | High | control status dropped; error loses to attached | UI temp test | fixing |
+| UI-2 | High | merge by product+label collapses agents | UI temp test | fixing |
+| UI-3 | High | restartRequired ignored while cloud ready | UI temp test | fixing |
+| UI-4 | Medium | poll success leaves stale row error | UI temp test | fixing |
+| UI-5 | Medium | Connecting claims devices can connect | UI temp test | fixing |
