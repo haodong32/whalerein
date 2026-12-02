@@ -91,6 +91,7 @@
           loadingLabel="Attaching…"
           disabled={!canAttach || attaching}
           aria-label={`Attach ${source.label}`}
+          title="Verify this running agent and register it with the Hub"
           aria-describedby={help ? helpId : undefined}
           onclick={() => onAttach(source)}
         >

@@ -396,7 +396,7 @@
     attaching = source.registration;
     try {
       await bridge.attachSource(source.registration);
-      toast.success('Attachment requested', { description: source.label });
+      toast.success('Source attached', { description: source.label });
       try {
         sources = await bridge.listSources();
       } catch {
