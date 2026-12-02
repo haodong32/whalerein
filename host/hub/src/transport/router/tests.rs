@@ -477,6 +477,48 @@ async fn close_watch(router: &HostRouter, device: &mut Device, id: &str, watch_i
     .await;
 }
 
+async fn apply_revocation(
+    router: &HostRouter,
+    device: &Device,
+    replay_id: &str,
+    device_ids: &[&str],
+    final_notice: bool,
+    generations: &[(&str, u64)],
+) -> HostResult {
+    let notice = whalerein_proto::RevocationNotice {
+        replay_id: replay_id.to_string(),
+        device_ids: device_ids.iter().map(|id| id.to_string()).collect(),
+        r#final: final_notice,
+        revoked_at_unix_ms: 1,
+        grant_generations: generations
+            .iter()
+            .map(|(id, generation)| (id.to_string(), *generation))
+            .collect(),
+    };
+    router
+        .handle(request(
+            "rev-test",
+            RequestKind::Revocation,
+            device,
+            notice.encode_to_vec(),
+        ))
+        .await
+        .unwrap()
+}
+
+async fn replay_final_revocation(router: &HostRouter, device: &Device) {
+    let result = apply_revocation(router, device, "rev-final", &[], true, &[]).await;
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "the final replay is acknowledged"
+    );
+    assert!(
+        !router.revocations_pending(),
+        "the final replay opens the revocation gate"
+    );
+}
+
 /// A reconnect uses a fresh channel id, as Core does on every reconnect.
 async fn reconnect(router: &HostRouter, device: &mut Device, channel_id: &str) {
     device.channel_id = channel_id.to_string();
@@ -733,6 +775,132 @@ async fn a_revocation_notice_drops_the_channel_and_acks() {
             .error_code
             == whalerein_proto::ErrorCode::InvalidArgument as i32
     );
+}
+
+#[tokio::test]
+async fn a_revoked_device_cannot_rehandshake_or_rewatch() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let _watch = open_watch(&router, &mut device, "q-rev-watch", &session).await;
+
+    let result = apply_revocation(
+        &router,
+        &device,
+        "replay-final",
+        &[PHONE],
+        true,
+        &[(PHONE, 1)],
+    )
+    .await;
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32,
+        "{result:?}"
+    );
+    assert!(!router.revocations_pending());
+    assert_eq!(router.channel_count(), 0);
+    assert!(router.active_watch_ids().is_empty());
+    assert!(
+        hub.transport_peer(&DeviceId::parse(PHONE).unwrap())
+            .unwrap()
+            .is_none(),
+        "the active grant and its transport key are revoked"
+    );
+    assert!(matches!(
+        hub.catalog(&DeviceId::parse(PHONE).unwrap()),
+        Err(crate::HubError::Revoked)
+    ));
+
+    // A revoked Device cannot open a replacement channel.
+    device.begin(router.host_id());
+    let hello = device.hello(router.host_id(), ROUTING_VERSION);
+    let result = router
+        .handle(request("h-revoked", RequestKind::Handshake, &device, hello))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Rejected as i32
+    );
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::Forbidden as i32
+    );
+
+    // Nor can it revive a watch over the old channel.
+    let result = query_host(
+        &router,
+        &mut device,
+        "q-revoked-watch",
+        RequestPayload {
+            payload: Some(request_payload::Payload::WatchSession(
+                whalerein_proto::WatchSession {
+                    session_id: session,
+                    interests: Some(whalerein_proto::ObservationInterests {
+                        conversation: true,
+                        questions: false,
+                    }),
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Rejected as i32
+    );
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::Forbidden as i32
+    );
+}
+
+#[tokio::test]
+async fn a_reconnect_waits_for_the_final_revocation_replay() {
+    let (_hub, router, mut device) = fixture().await;
+    router.reset_connection();
+    assert!(
+        router.revocations_pending(),
+        "a broker connect fences new channels"
+    );
+
+    device.begin(router.host_id());
+    let hello = device.hello(router.host_id(), ROUTING_VERSION);
+    let gated = router
+        .handle(request("h-gate-1", RequestKind::Handshake, &device, hello))
+        .await
+        .unwrap();
+    assert_eq!(gated.status, whalerein_proto::OnlineStatus::Rejected as i32);
+    assert_eq!(
+        gated.error_code,
+        whalerein_proto::ErrorCode::RevocationsPending as i32
+    );
+
+    // A non-final replay applies its devices but leaves the gate closed.
+    let partial = apply_revocation(&router, &device, "replay-partial", &[], false, &[]).await;
+    assert_eq!(
+        partial.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32
+    );
+    assert!(router.revocations_pending());
+
+    device.begin(router.host_id());
+    let hello = device.hello(router.host_id(), ROUTING_VERSION);
+    let still_gated = router
+        .handle(request("h-gate-2", RequestKind::Handshake, &device, hello))
+        .await
+        .unwrap();
+    assert_eq!(
+        still_gated.error_code,
+        whalerein_proto::ErrorCode::RevocationsPending as i32
+    );
+
+    // Only the final authoritative replay opens the gate.
+    replay_final_revocation(&router, &device).await;
+    establish(&router, &mut device).await;
+    assert_eq!(router.channel_count(), 1);
 }
 
 #[tokio::test]
@@ -2763,6 +2931,100 @@ async fn a_superseded_watch_cannot_keep_a_permit() {
 }
 
 #[tokio::test]
+async fn a_cross_channel_watch_replacement_returns_the_old_channel_to_idle() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let first = open_watch(&router, &mut device, "q-xch-first", &session).await;
+
+    // A live watch keeps its sibling channel alive across a reconnect.
+    reconnect(&router, &mut device, "channel-2").await;
+    assert!(router.has_channel("channel-1"));
+    assert_eq!(
+        router.channel_state_for_test("channel-1"),
+        Some(crate::runtime::channel::ChannelState::Watching)
+    );
+
+    // Moving the watch to the replacement channel supersedes the old entry;
+    // the old channel must become idle and therefore reclaimable.
+    let second = open_watch(&router, &mut device, "q-xch-second", &session).await;
+    assert_ne!(first, second);
+    assert_eq!(
+        router.channel_state_for_test("channel-1"),
+        Some(crate::runtime::channel::ChannelState::Idle)
+    );
+    assert_eq!(
+        router.channel_state_for_test("channel-2"),
+        Some(crate::runtime::channel::ChannelState::Watching)
+    );
+
+    // A later handshake reclaims the now-idle old channel, while the channel
+    // that still owns the watch survives.
+    reconnect(&router, &mut device, "channel-3").await;
+    assert!(!router.has_channel("channel-1"));
+    assert!(router.has_channel("channel-2"));
+    assert_eq!(
+        router.channel_state_for_test("channel-2"),
+        Some(crate::runtime::channel::ChannelState::Watching)
+    );
+}
+
+#[tokio::test]
+async fn watch_replacements_are_reported_and_counted() {
+    use crate::observe::metrics::HubMetrics;
+
+    let (hub, router, mut device) = fixture().await;
+    let metrics = Arc::new(HubMetrics::new());
+    router.set_hub_metrics(Arc::clone(&metrics));
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+
+    let first = open_watch(&router, &mut device, "q-count-first", &session).await;
+    let second = open_watch(&router, &mut device, "q-count-second", &session).await;
+    assert_ne!(first, second);
+
+    let (_, watches) = router.channel_summaries();
+    assert_eq!(watches.len(), 1);
+    assert_eq!(watches[0].id, second);
+    assert_eq!(watches[0].replacements, 1);
+    assert!(
+        metrics
+            .render_prometheus()
+            .contains("whalerein_hub_watch_replacements_total 1"),
+        "one superseded watch is counted once:\n{}",
+        metrics.render_prometheus()
+    );
+}
+
+#[tokio::test]
+async fn check_versions_accepts_an_uppercase_session_id() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let watch = open_watch(&router, &mut device, "q-upper-watch", &session).await;
+
+    let upper = session.to_ascii_uppercase();
+    let response = query(
+        &router,
+        &mut device,
+        "q-upper-check",
+        RequestPayload {
+            payload: Some(request_payload::Payload::CheckVersions(
+                whalerein_proto::CheckVersions { session_id: upper },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::VersionChecks(checks) = response.payload.unwrap() else {
+        panic!("version checks");
+    };
+    assert_eq!(checks.checks[0].watch_id, watch);
+}
+
+#[tokio::test]
 async fn watch_events_are_sealed_for_the_device_channel() {
     use chacha20poly1305::aead::{Aead, Payload as AeadPayload};
     use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
@@ -3335,7 +3597,7 @@ async fn revocation_cancels_an_active_watch() {
     .await;
     assert_eq!(
         check.error_code,
-        whalerein_proto::ErrorCode::Unauthorized as i32
+        whalerein_proto::ErrorCode::Forbidden as i32
     );
 }
 
@@ -7991,6 +8253,9 @@ async fn runtime_snapshot_reads_installed_diagnostics_metrics_and_channels() {
     router.reset_connection();
     router.reset_connection();
     assert_eq!(metrics.cloud_reconnects(), 2);
+    // The real broker connection is followed by Access's authoritative final
+    // replay; settle it before the test opens a new channel.
+    replay_final_revocation(&router, &device).await;
 
     // One recorded diagnostic must count once, not once per observability
     // surface.

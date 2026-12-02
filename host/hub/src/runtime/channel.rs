@@ -60,6 +60,9 @@ struct Watch {
     session: String,
     started_unix_ms: i64,
     expires_at_unix_ms: i64,
+    /// Watches this entry superseded when it was installed. Matches the
+    /// replacement count reported in snapshots.
+    replacements: u64,
     cancel: oneshot::Sender<()>,
 }
 
@@ -67,6 +70,11 @@ struct Watch {
 struct State {
     channels: HashMap<String, Channel>,
     watches: HashMap<String, Watch>,
+    /// Watches removed by [`ChannelRegistry::prepare_watch`] for one Device
+    /// session, waiting for the replacement watch to be installed. The next
+    /// install consumes the count so the surviving watch reports how many
+    /// baselines it replaced.
+    prepared_replacements: HashMap<(String, String), u64>,
 }
 
 /// The only owner of channel and watch state.
@@ -197,8 +205,9 @@ impl ChannelRegistry {
     }
 
     /// Release the previous watch for one Device session before a replacement
-    /// asks the Hub for another permit.
-    pub(crate) fn prepare_watch(&self, device: &str, session: &str) {
+    /// asks the Hub for another permit. Returns how many watches were
+    /// superseded so the caller can count the replacement once.
+    pub(crate) fn prepare_watch(&self, device: &str, session: &str) -> usize {
         let mut state = self.lock();
         let ids: Vec<String> = state
             .watches
@@ -213,8 +222,16 @@ impl ChannelRegistry {
                 cancelled.push(watch);
             }
         }
+        let replaced = cancelled.len() as u64;
+        if replaced > 0 {
+            *state
+                .prepared_replacements
+                .entry((device.to_string(), session.to_string()))
+                .or_insert(0) += replaced;
+        }
         drop(state);
         cancel_watches(cancelled);
+        replaced as usize
     }
 
     /// Install a watch after its Hub stream started.
@@ -230,7 +247,7 @@ impl ChannelRegistry {
         session: &str,
         now: i64,
         cancel: oneshot::Sender<()>,
-    ) -> Result<(), RegistryError> {
+    ) -> Result<usize, RegistryError> {
         let mut state = self.lock();
         let Some(channel) = state.channels.get_mut(channel_id) else {
             return Err(RegistryError::UnknownChannel);
@@ -240,6 +257,10 @@ impl ChannelRegistry {
         }
         channel.last_used_unix_ms = now;
         channel.state = ChannelState::Watching;
+        let prepared = state
+            .prepared_replacements
+            .remove(&(device.to_string(), session.to_string()))
+            .unwrap_or(0);
         let replaced: Vec<String> = state
             .watches
             .iter()
@@ -249,11 +270,14 @@ impl ChannelRegistry {
             .map(|(id, _)| id.clone())
             .collect();
         let mut cancelled = Vec::with_capacity(replaced.len());
+        let mut affected_channels = Vec::with_capacity(replaced.len());
         for id in replaced {
             if let Some(watch) = state.watches.remove(&id) {
+                affected_channels.push(watch.channel_id.clone());
                 cancelled.push(watch);
             }
         }
+        let replacements = prepared + cancelled.len() as u64;
         state.watches.insert(
             watch_id,
             Watch {
@@ -262,12 +286,20 @@ impl ChannelRegistry {
                 session: session.to_string(),
                 started_unix_ms: now,
                 expires_at_unix_ms: now.saturating_add(CHANNEL_IDLE_TTL_MS),
+                replacements,
                 cancel,
             },
         );
+        // A superseded watch may have lived on another channel. Recompute that
+        // channel under the same lock so it does not stay Watching with zero
+        // watches until the idle TTL expires.
+        for affected in affected_channels {
+            refresh_channel_state(&mut state, &affected);
+        }
+        let replaced = cancelled.len();
         drop(state);
         cancel_watches(cancelled);
-        Ok(())
+        Ok(replaced)
     }
 
     /// Display-safe snapshot of the live channels and watches.
@@ -300,7 +332,7 @@ impl ChannelRegistry {
                 channel: watch.channel_id.clone(),
                 source: SNAPSHOT_SOURCE.to_string(),
                 state: SnapshotWatchState::Active,
-                replacements: 0,
+                replacements: watch.replacements,
                 started_unix_ms: watch.started_unix_ms,
             })
             .collect();
@@ -362,6 +394,7 @@ impl ChannelRegistry {
         let mut state = self.lock();
         let channels = std::mem::take(&mut state.channels);
         let watches = std::mem::take(&mut state.watches);
+        state.prepared_replacements.clear();
         drop(state);
         drop(channels);
         cancel_watches(watches.into_values().collect());
@@ -625,6 +658,49 @@ mod tests {
         assert!(first.try_recv().is_ok(), "the old watch is cancelled");
         assert_eq!(registry.active_watch_ids(), vec!["w2".to_string()]);
         assert!(second.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_superseded_sibling_watch_returns_its_channel_to_idle() {
+        let registry = ChannelRegistry::new();
+        install(&registry, "first", "phone", 1);
+        let mut superseded = watch(&registry, "w1", "first", "phone", "s1", 1);
+        install(&registry, "second", "phone", 2);
+        assert_eq!(
+            registry.channel_state("first"),
+            Some(ChannelState::Watching)
+        );
+        assert_eq!(registry.channel_state("second"), Some(ChannelState::Idle));
+
+        // The replacement lands on a sibling channel. The old channel must
+        // stop advertising a watch the moment its last watch is superseded.
+        let _replacement = watch(&registry, "w2", "second", "phone", "s1", 3);
+
+        assert!(superseded.try_recv().is_ok(), "the old watch is cancelled");
+        assert_eq!(registry.channel_state("first"), Some(ChannelState::Idle));
+        assert_eq!(
+            registry.channel_state("second"),
+            Some(ChannelState::Watching)
+        );
+        assert!(registry.watch_for("phone", "first", "s1").is_none());
+        assert_eq!(
+            registry.watch_for("phone", "second", "s1"),
+            Some("w2".to_string())
+        );
+    }
+
+    #[test]
+    fn summaries_report_the_replacement_count() {
+        let registry = ChannelRegistry::new();
+        install(&registry, "a", "phone", 1);
+        let _first = watch(&registry, "w1", "a", "phone", "s1", 1);
+        let _second = watch(&registry, "w2", "a", "phone", "s1", 2);
+
+        let (_channels, watches) = registry.summaries();
+
+        assert_eq!(watches.len(), 1);
+        assert_eq!(watches[0].id, "w2");
+        assert_eq!(watches[0].replacements, 1);
     }
 
     #[test]

@@ -241,6 +241,10 @@ pub async fn run(
                 event = eventloop.poll() => {
                     match event {
                         Ok(Event::Incoming(Incoming::ConnAck(_))) => {
+                            // The Host is connected but has not yet replayed
+                            // the authoritative revocations for this broker
+                            // connection. Fence handshakes before subscribing.
+                            router.note_broker_connected();
                             if let Err(error) = client.subscribe(&topics.request, QoS::AtLeastOnce).await {
                                 return Err(MqttError::Client(error.to_string()));
                             }

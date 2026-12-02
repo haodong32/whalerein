@@ -38,7 +38,7 @@ use crate::types::{
 use crate::util::now_unix_ms;
 
 /// Latest schema understood by this build.
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// Failure of the operational store.
 #[derive(Debug, thiserror::Error)]
@@ -631,6 +631,23 @@ CREATE INDEX IF NOT EXISTS attachment_objects_device
     ON attachment_objects(authority, device_id);
 ";
 
+/// Authoritative device revocations replayed by Access after a broker connect.
+///
+/// A row records the revoked Device and the exact grant generation, so a later
+/// replay at an older generation cannot roll the fence back. The record is
+/// authority-scoped and survives a Host restart.
+const SCHEMA_V5: &str = "
+CREATE TABLE IF NOT EXISTS applied_revocations (
+    authority TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    grant_generation INTEGER NOT NULL,
+    replay_id TEXT NOT NULL DEFAULT '',
+    revoked_at INTEGER NOT NULL,
+    applied_at INTEGER NOT NULL,
+    PRIMARY KEY (authority, device_id)
+);
+";
+
 /// Append a SQLite suffix without replacing the database extension.
 fn sqlite_sidecar(path: &Path, suffix: &str) -> std::path::PathBuf {
     let mut value = path.as_os_str().to_os_string();
@@ -707,6 +724,9 @@ impl Store {
             }
             if found < 4 {
                 tx.execute_batch(SCHEMA_V4)?;
+            }
+            if found < 5 {
+                tx.execute_batch(SCHEMA_V5)?;
             }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
@@ -902,6 +922,73 @@ impl Store {
             params![authority, device_id],
         )?;
         Ok(())
+    }
+
+    /// Record one authoritative Device revocation.
+    ///
+    /// A replay at an older grant generation never replaces the stored fence;
+    /// the first final replay therefore stays effective even if Access repeats
+    /// a stale notice after a reconnect.
+    pub fn record_revocation(
+        &self,
+        authority: &str,
+        device_id: &str,
+        grant_generation: i64,
+        replay_id: &str,
+        revoked_at: i64,
+        applied_at: i64,
+    ) -> StoreResult<()> {
+        self.lock().execute(
+            "INSERT INTO applied_revocations
+                 (authority, device_id, grant_generation, replay_id, revoked_at, applied_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(authority, device_id) DO UPDATE SET
+               grant_generation = excluded.grant_generation,
+               replay_id = excluded.replay_id,
+               revoked_at = excluded.revoked_at,
+               applied_at = excluded.applied_at
+             WHERE excluded.grant_generation >= applied_revocations.grant_generation",
+            params![
+                authority,
+                device_id,
+                grant_generation,
+                replay_id,
+                revoked_at,
+                applied_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Whether this Device has an applied revocation in this authority.
+    pub fn is_revoked(&self, authority: &str, device_id: &str) -> StoreResult<bool> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT 1 FROM applied_revocations
+                 WHERE authority = ?1 AND device_id = ?2",
+                params![authority, device_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Highest revoked grant generation for this Device, if any.
+    pub fn revocation_generation(
+        &self,
+        authority: &str,
+        device_id: &str,
+    ) -> StoreResult<Option<i64>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT grant_generation FROM applied_revocations
+                 WHERE authority = ?1 AND device_id = ?2",
+                params![authority, device_id],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     pub fn revoke_grant(
@@ -3256,6 +3343,39 @@ mod tests {
             .expect("row")
             .revoked_at
             .is_some());
+    }
+
+    #[test]
+    fn revocations_record_the_highest_generation_and_survive_reopen() {
+        let (dir, store) = store();
+        assert!(!store.is_revoked(authority(), "device-1").expect("clear"));
+        store
+            .record_revocation(authority(), "device-1", 3, "replay-3", 7, 8)
+            .expect("record");
+        assert!(store.is_revoked(authority(), "device-1").expect("revoked"));
+        assert_eq!(
+            store
+                .revocation_generation(authority(), "device-1")
+                .expect("generation"),
+            Some(3)
+        );
+        // A stale replay cannot roll the durable fence back.
+        store
+            .record_revocation(authority(), "device-1", 2, "replay-2", 1, 2)
+            .expect("stale replay");
+        assert_eq!(
+            store
+                .revocation_generation(authority(), "device-1")
+                .expect("generation"),
+            Some(3)
+        );
+        assert!(!store
+            .is_revoked("cloud:other:ws", "device-1")
+            .expect("other authority"));
+
+        drop(store);
+        let store = Store::open(&dir.path().join("hub.sqlite")).expect("reopen");
+        assert!(store.is_revoked(authority(), "device-1").expect("revoked"));
     }
 
     #[test]

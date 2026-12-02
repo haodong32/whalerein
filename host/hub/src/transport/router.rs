@@ -638,6 +638,9 @@ pub struct HostRouter {
     verify_cache: Arc<crate::transport::attachment_verify_cache::AttachmentVerifyCache>,
     metrics: Arc<AttachmentMetrics>,
     maintenance_started: AtomicBool,
+    /// Set on every broker connect and cleared only by the final authoritative
+    /// revocation replay. Handshake, pairing and watch are fenced meanwhile.
+    revocations_pending: AtomicBool,
     #[cfg(test)]
     spool_fail_next: AtomicBool,
 }
@@ -697,6 +700,7 @@ impl HostRouter {
             ),
             metrics,
             maintenance_started: AtomicBool::new(false),
+            revocations_pending: AtomicBool::new(false),
             #[cfg(test)]
             spool_fail_next: AtomicBool::new(false),
         };
@@ -755,6 +759,43 @@ impl HostRouter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// Whether an authoritative revocation replay is still outstanding.
+    fn revocations_pending(&self) -> bool {
+        self.revocations_pending.load(Ordering::SeqCst)
+    }
+
+    fn set_revocations_pending(&self, pending: bool) {
+        self.revocations_pending.store(pending, Ordering::SeqCst);
+    }
+
+    /// Fence new channels until Access replays its authoritative revocations.
+    /// Called on every broker connect, before the request subscription can
+    /// deliver a handshake.
+    pub(crate) fn note_broker_connected(&self) {
+        self.set_revocations_pending(true);
+    }
+
+    /// A Device with a durable revocation in this authority never re-handshakes.
+    fn device_revoked(&self, device: &DeviceId) -> bool {
+        let Some(binding) = self.hub.authority() else {
+            return false;
+        };
+        self.hub
+            .store()
+            .is_revoked(binding.authority.as_str(), device.as_str())
+            .unwrap_or(true)
+    }
+
+    /// Count each superseded watch baseline once.
+    fn record_watch_replacements(&self, replacements: usize) {
+        let Some(metrics) = self.hub_metrics() else {
+            return;
+        };
+        for _ in 0..replacements {
+            metrics.record_watch_replacement();
+        }
     }
 
     /// Recent diagnostic errors from the installed ring, newest first.
@@ -1177,6 +1218,14 @@ impl HostRouter {
         use whalerein_proto::{
             PairingClaim, PairingClaimResult, PairingHello, PairingHelloReply, PairingPhase,
         };
+        if self.revocations_pending() {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::RevocationsPending,
+                "revocation replay pending",
+            );
+        }
         let claim = match PairingClaim::decode(request.body.as_slice()) {
             Ok(claim) => claim,
             Err(_) => {
@@ -1209,6 +1258,16 @@ impl HostRouter {
                 ErrorCode::InvalidArgument,
                 "pairing claim incomplete",
             );
+        }
+        if let Ok(device) = DeviceId::parse(claim.device_id.clone()) {
+            if self.device_revoked(&device) {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::Forbidden,
+                    "device revoked",
+                );
+            }
         }
         match phase {
             PairingPhase::Hello => {
@@ -1616,6 +1675,14 @@ impl HostRouter {
     }
 
     async fn handshake(&self, request: HostRequest) -> HostResult {
+        if self.revocations_pending() {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::RevocationsPending,
+                "revocation replay pending",
+            );
+        }
         if request.channel_id.is_empty() || request.device_id.is_empty() || request.body.is_empty()
         {
             return self.reply(
@@ -1636,6 +1703,14 @@ impl HostRouter {
                 )
             }
         };
+        if self.device_revoked(&device) {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Forbidden,
+                "device revoked",
+            );
+        }
         let Some((peer_key, grant_id)) = self.hub.transport_peer(&device).ok().flatten() else {
             return self.reply(
                 &request,
@@ -1936,6 +2011,14 @@ impl HostRouter {
                 );
             }
         };
+        if self.device_revoked(&device) {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Forbidden,
+                "device revoked",
+            );
+        }
         let channel = match self.channel_registry.open_channel(
             &request.channel_id,
             &request.device_id,
@@ -2650,13 +2733,24 @@ impl HostRouter {
         device: &DeviceId,
         watch: whalerein_proto::WatchSession,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        if self.revocations_pending() {
+            return Err((
+                ErrorCode::RevocationsPending,
+                "revocation replay pending".into(),
+            ));
+        }
+        if self.device_revoked(device) {
+            return Err((ErrorCode::Forbidden, "device revoked".into()));
+        }
         let session = PublicSessionId::from_hex(&watch.session_id)
             .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))?;
         // A replacement watch owns the Device session. Release the superseded
         // entry before acquiring another permit so a client that disappeared
         // cannot leave a stale watch behind.
-        self.channel_registry
+        let superseded = self
+            .channel_registry
             .prepare_watch(&request.device_id, session.as_str());
+        self.record_watch_replacements(superseded);
         let (channel, outbox) = {
             let channel = self
                 .channel_registry
@@ -2708,7 +2802,8 @@ impl HostRouter {
         // have replaced this channel while the Hub watch was starting; the
         // registry checks the same state under the lock it inserts into, so a
         // dead connection can never gain a live watch.
-        self.channel_registry
+        let replaced = self
+            .channel_registry
             .install_watch(
                 watch_id.clone(),
                 &request.channel_id,
@@ -2722,6 +2817,7 @@ impl HostRouter {
                 self.record_diagnostic("watch_install_failed", ErrorLayer::Router, detail.clone());
                 (code, detail)
             })?;
+        self.record_watch_replacements(replaced);
         let context = WatchContext {
             outbox,
             channel,
@@ -2775,10 +2871,12 @@ impl HostRouter {
         request: &HostRequest,
         check: whalerein_proto::CheckVersions,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        let session = PublicSessionId::from_hex(&check.session_id)
+            .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))?;
         let watch = self.channel_registry.watch_for(
             &request.device_id,
             &request.channel_id,
-            &check.session_id,
+            session.as_str(),
         );
         let Some(watch_id) = watch else {
             return Err((ErrorCode::NotFound, "watch is not active".into()));
@@ -4032,11 +4130,102 @@ impl HostRouter {
     }
 
     fn revocation(&self, request: HostRequest) -> HostResult {
-        // Revocation notices carry a decoded RevocationNotice. The Hub revokes
-        // grants through its own owner path; the transport only acknowledges
-        // and drops channel state for the listed devices.
+        // Revocation notices are authoritative: record the Device and grant
+        // generation durably, revoke the active Host grant, then drop the
+        // channels/watches bound to the listed devices.
         match whalerein_proto::RevocationNotice::decode(request.body.as_slice()) {
             Ok(notice) => {
+                // Apply the notice durably before acknowledging it. A partial
+                // or failed apply keeps the revocation gate closed so Access
+                // replays the authoritative list instead of trusting an ack.
+                let authority = match self.hub.authority() {
+                    Some(binding) => binding.authority.as_str().to_string(),
+                    None => {
+                        return self.reply(
+                            &request,
+                            OnlineStatus::Rejected,
+                            ErrorCode::Unavailable,
+                            "service authority is unavailable",
+                        )
+                    }
+                };
+                let now = crate::util::now_unix_ms();
+                let revoked_at = if notice.revoked_at_unix_ms != 0 {
+                    notice.revoked_at_unix_ms
+                } else {
+                    now
+                };
+                let store = self.hub.store();
+                let mut seen = std::collections::HashSet::new();
+                for device in &notice.device_ids {
+                    if !seen.insert(device.as_str()) {
+                        continue;
+                    }
+                    // The notice names the grant generation being revoked.
+                    // Persist the fence at that generation; a later stale
+                    // replay can never lower it.
+                    let generation = notice
+                        .grant_generations
+                        .get(device)
+                        .copied()
+                        .map(|value| i64::try_from(value).unwrap_or(i64::MAX))
+                        .unwrap_or(0);
+                    let active = match store.active_grant_for_device(&authority, device) {
+                        Ok(active) => active,
+                        Err(_) => {
+                            self.record_diagnostic(
+                                "revocation_apply_failed",
+                                ErrorLayer::Router,
+                                "revocation store lookup failed",
+                            );
+                            return self.reply(
+                                &request,
+                                OnlineStatus::Rejected,
+                                ErrorCode::Internal,
+                                "revocation could not be applied",
+                            );
+                        }
+                    };
+                    if let Some(grant) = active {
+                        if let Err(error) =
+                            self.hub.revoke_grant(&grant.grant_id, "revocation_notice")
+                        {
+                            let (code, detail) = hub_error(error);
+                            self.record_diagnostic(
+                                "revocation_apply_failed",
+                                ErrorLayer::Router,
+                                detail.clone(),
+                            );
+                            return self.reply(&request, OnlineStatus::Rejected, code, &detail);
+                        }
+                    }
+                    if store
+                        .record_revocation(
+                            &authority,
+                            device,
+                            generation,
+                            &notice.replay_id,
+                            revoked_at,
+                            now,
+                        )
+                        .is_err()
+                    {
+                        self.record_diagnostic(
+                            "revocation_apply_failed",
+                            ErrorLayer::Router,
+                            "revocation could not be persisted",
+                        );
+                        return self.reply(
+                            &request,
+                            OnlineStatus::Rejected,
+                            ErrorCode::Internal,
+                            "revocation could not be applied",
+                        );
+                    }
+                    // A revoked Device keeps no Noise key even when no active
+                    // grant row remains to revoke.
+                    let _ = store.delete_transport_peer(&authority, device);
+                }
                 // Revocation closes the same watch lifecycle as a channel
                 // close, so both owned maps are cleaned in one registry pass.
                 self.channel_registry.revoke_devices(&notice.device_ids);
@@ -4068,6 +4257,10 @@ impl HostRouter {
                         });
                     }
                 }
+                // The gate opens only after the final notice is durable.
+                if notice.r#final {
+                    self.set_revocations_pending(false);
+                }
                 let ack = whalerein_proto::RevocationAck {
                     replay_id: notice.replay_id.clone(),
                     device_ids: notice.device_ids.clone(),
@@ -4089,6 +4282,9 @@ impl HostRouter {
     /// broker connection that carried its handshake, so a replacement
     /// connection must never revive an old observation.
     pub(crate) fn reset_connection(&self) {
+        // A replacement broker connection must not accept a handshake until
+        // Access replays the authoritative revocations for the new connection.
+        self.set_revocations_pending(true);
         self.pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -4139,6 +4335,14 @@ impl HostRouter {
     #[cfg(test)]
     fn has_channel(&self, channel_id: &str) -> bool {
         self.channel_registry.has_channel(channel_id)
+    }
+
+    #[cfg(test)]
+    fn channel_state_for_test(
+        &self,
+        channel_id: &str,
+    ) -> Option<crate::runtime::channel::ChannelState> {
+        self.channel_registry.channel_state(channel_id)
     }
 
     #[cfg(test)]
@@ -4954,6 +5158,7 @@ fn channel_error(error: RegistryError) -> (ErrorCode, String) {
 fn hub_error(error: HubError) -> (ErrorCode, String) {
     match error {
         HubError::Unauthorized => (ErrorCode::Unauthorized, "device unauthorized".into()),
+        HubError::Revoked => (ErrorCode::Forbidden, "device grant revoked".into()),
         HubError::RightDenied => (ErrorCode::Forbidden, "right denied".into()),
         HubError::NotChecked => (ErrorCode::Forbidden, "instance not checked".into()),
         HubError::ScopeDenied => (ErrorCode::Forbidden, "scope denied".into()),
