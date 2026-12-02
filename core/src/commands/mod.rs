@@ -2917,7 +2917,10 @@ mod host_tests {
                 &channel,
                 RequestPayload {
                     payload: Some(whalerein_proto::request_payload::Payload::ListSessions(
-                        whalerein_proto::ListSessions { instance_id: None },
+                        whalerein_proto::ListSessions {
+                            instance_id: None,
+                            ..Default::default()
+                        },
                     )),
                 },
             )

@@ -894,7 +894,10 @@ mod fake_host_tests {
 
         // An advertised capability on the same channel is still accepted.
         let list = RequestPayload {
-            payload: Some(Payload::ListSessions(ListSessions { instance_id: None })),
+            payload: Some(Payload::ListSessions(ListSessions {
+                instance_id: None,
+                ..Default::default()
+            })),
         };
         assert!(
             require_payload_capability(&runtime, "host-1", &list, &Diagnostics::default()).is_ok()
@@ -938,7 +941,10 @@ mod fake_host_tests {
 
         let gated = [
             RequestPayload {
-                payload: Some(Payload::ListSessions(ListSessions { instance_id: None })),
+                payload: Some(Payload::ListSessions(ListSessions {
+                    instance_id: None,
+                    ..Default::default()
+                })),
             },
             RequestPayload {
                 payload: Some(Payload::WatchSession(WatchSession {
@@ -999,7 +1005,10 @@ mod fake_host_tests {
                 "d-1",
                 &channel,
                 RequestPayload {
-                    payload: Some(Payload::ListSessions(ListSessions { instance_id: None })),
+                    payload: Some(Payload::ListSessions(ListSessions {
+                        instance_id: None,
+                        ..Default::default()
+                    })),
                 },
             )
             .await

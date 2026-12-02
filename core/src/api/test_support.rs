@@ -1517,6 +1517,7 @@ impl FakeHost {
                 ResponsePayload {
                     payload: Some(whalerein_proto::response_payload::Payload::SessionList(
                         SessionList {
+                            next_cursor: None,
                             sessions: if host_id == "host-2" {
                                 vec![self.extra_host_summary()]
                             } else {

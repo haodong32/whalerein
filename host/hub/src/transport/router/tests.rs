@@ -443,6 +443,7 @@ async fn catalog_and_sessions_cross_the_encrypted_query_lane() {
         RequestPayload {
             payload: Some(request_payload::Payload::ListSessions(ListSessions {
                 instance_id: None,
+                ..Default::default()
             })),
         },
     )
@@ -627,6 +628,7 @@ async fn list_sessions_requires_a_selection_with_two_instances() {
         &RequestPayload {
             payload: Some(request_payload::Payload::ListSessions(ListSessions {
                 instance_id: None,
+                ..Default::default()
             })),
         },
     );
@@ -701,6 +703,7 @@ async fn send_and_approval_map_into_host_operations() {
         RequestPayload {
             payload: Some(request_payload::Payload::ListSessions(ListSessions {
                 instance_id: Some(instance.clone()),
+                ..Default::default()
             })),
         },
     )
@@ -829,6 +832,7 @@ async fn a_named_unavailable_instance_is_typed() {
         RequestPayload {
             payload: Some(request_payload::Payload::ListSessions(ListSessions {
                 instance_id: Some("ffffffffffffffffffffffffffffffff".into()),
+                ..Default::default()
             })),
         },
     )
@@ -948,6 +952,7 @@ async fn interrupt_fork_model_and_create_map_into_operations() {
         RequestPayload {
             payload: Some(request_payload::Payload::ListSessions(ListSessions {
                 instance_id: Some(instance.clone()),
+                ..Default::default()
             })),
         },
     )
@@ -1465,6 +1470,7 @@ async fn listing_sessions_without_an_instance_is_unavailable() {
         RequestPayload {
             payload: Some(request_payload::Payload::ListSessions(ListSessions {
                 instance_id: None,
+                ..Default::default()
             })),
         },
     )
@@ -1502,6 +1508,7 @@ async fn an_enqueue_delivery_mode_is_forwarded_to_the_source() {
         RequestPayload {
             payload: Some(request_payload::Payload::ListSessions(ListSessions {
                 instance_id: Some(catalog.instances[0].instance_id.clone()),
+                ..Default::default()
             })),
         },
     )
@@ -1792,6 +1799,7 @@ async fn message_replies_carry_a_committed_reference() {
         RequestPayload {
             payload: Some(request_payload::Payload::ListSessions(ListSessions {
                 instance_id: Some(catalog.instances[0].instance_id.clone()),
+                ..Default::default()
             })),
         },
     )
@@ -2240,6 +2248,7 @@ async fn history_reads_return_typed_text_changes() {
         RequestPayload {
             payload: Some(request_payload::Payload::ListSessions(ListSessions {
                 instance_id: Some(instance.public_id.clone()),
+                ..Default::default()
             })),
         },
     )
@@ -2296,6 +2305,7 @@ async fn watch_returns_a_baseline_and_unwatch_clears_it() {
         RequestPayload {
             payload: Some(request_payload::Payload::ListSessions(ListSessions {
                 instance_id: None,
+                ..Default::default()
             })),
         },
     )
@@ -2535,6 +2545,7 @@ async fn version_checks_follow_the_active_watch() {
         RequestPayload {
             payload: Some(request_payload::Payload::ListSessions(ListSessions {
                 instance_id: None,
+                ..Default::default()
             })),
         },
     )
@@ -2598,6 +2609,7 @@ async fn session_info_and_model_reads_are_served() {
         RequestPayload {
             payload: Some(request_payload::Payload::ListSessions(ListSessions {
                 instance_id: None,
+                ..Default::default()
             })),
         },
     )
@@ -2692,6 +2704,7 @@ async fn approvals_are_listed_and_typed() {
         RequestPayload {
             payload: Some(request_payload::Payload::ListSessions(ListSessions {
                 instance_id: None,
+                ..Default::default()
             })),
         },
     )
@@ -2770,6 +2783,7 @@ async fn question_interest_gets_a_descriptor_and_a_complete_empty_page() {
         RequestPayload {
             payload: Some(request_payload::Payload::ListSessions(ListSessions {
                 instance_id: None,
+                ..Default::default()
             })),
         },
     )
@@ -2858,6 +2872,7 @@ async fn revocation_cancels_an_active_watch() {
         RequestPayload {
             payload: Some(request_payload::Payload::ListSessions(ListSessions {
                 instance_id: None,
+                ..Default::default()
             })),
         },
     )
@@ -3066,6 +3081,7 @@ async fn a_watched_approval_is_listed_with_its_instance() {
         RequestPayload {
             payload: Some(request_payload::Payload::ListSessions(ListSessions {
                 instance_id: None,
+                ..Default::default()
             })),
         },
     )
@@ -3174,6 +3190,7 @@ async fn a_watched_question_is_listed_and_answered() {
         RequestPayload {
             payload: Some(request_payload::Payload::ListSessions(ListSessions {
                 instance_id: None,
+                ..Default::default()
             })),
         },
     )
@@ -3328,6 +3345,7 @@ async fn a_failed_result_upload_falls_back_to_inline() {
         RequestPayload {
             payload: Some(request_payload::Payload::ListSessions(ListSessions {
                 instance_id: None,
+                ..Default::default()
             })),
         },
     )
@@ -3385,6 +3403,7 @@ async fn a_confirmed_command_is_recoverable_by_id() {
         RequestPayload {
             payload: Some(request_payload::Payload::ListSessions(ListSessions {
                 instance_id: None,
+                ..Default::default()
             })),
         },
     )

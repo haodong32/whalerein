@@ -1002,6 +1002,11 @@ message ListSessions {
   // Optional instance filter. Empty lists every checked instance the caller
   // may read.
   optional string instance_id = 1;
+  // Opaque page cursor returned as SessionList.next_cursor. Absent starts at
+  // the newest session.
+  optional string cursor = 2;
+  // Maximum summaries in this page. Zero lets the Host choose a safe default.
+  uint32 limit = 3;
 }
 
 // Question contents are source-owned and transmitted only within the encrypted
@@ -1175,6 +1180,9 @@ message SessionSummary {
 
 message SessionList {
   repeated SessionSummary sessions = 1;
+  // Present when more sessions are available; pass it back as
+  // ListSessions.cursor. Absent means this page is complete.
+  optional string next_cursor = 2;
 }
 
 

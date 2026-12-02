@@ -1275,6 +1275,7 @@ mod tests {
     fn converts_proto_session_list_with_source_and_completeness() {
         let list = SessionList::from_proto(
             whalerein_proto::SessionList {
+                next_cursor: None,
                 sessions: vec![whalerein_proto::SessionSummary {
                     session_id: "s".into(),
                     ..Default::default()

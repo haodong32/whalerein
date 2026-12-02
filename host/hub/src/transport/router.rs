@@ -2584,14 +2584,39 @@ impl HostRouter {
         // a transient refresh failure still serves the last known page.
         let _ = self.hub.refresh_inventory(&public_id).await;
         let list = self.hub.sessions(device, &public_id).map_err(hub_error)?;
-        let sessions = list
-            .sessions
-            .into_iter()
+        // Keep one page comfortably inside the encrypted MQTT packet budget.
+        let limit = match request.limit {
+            0 => 200usize,
+            value => (value as usize).clamp(1, 200),
+        };
+        let start = request
+            .cursor
+            .as_deref()
+            .filter(|cursor| !cursor.is_empty())
+            .and_then(|cursor| {
+                list.sessions
+                    .iter()
+                    .position(|session| session.session_id.as_str() == cursor)
+                    .map(|index| index + 1)
+            })
+            .unwrap_or(0);
+        let end = start.saturating_add(limit).min(list.sessions.len());
+        let page = &list.sessions[start.min(list.sessions.len())..end];
+        let next_cursor = if end < list.sessions.len() {
+            page.last()
+                .map(|session| session.session_id.as_str().to_string())
+        } else {
+            None
+        };
+        let sessions = page
+            .iter()
+            .cloned()
             .map(|session| proto_session(&public_id, &capabilities, session))
             .collect();
         Ok(ResponsePayload {
             payload: Some(response_payload::Payload::SessionList(SessionList {
                 sessions,
+                next_cursor,
             })),
             ..Default::default()
         })

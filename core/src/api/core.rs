@@ -2584,51 +2584,73 @@ impl Core {
             Some(_) => self.select_instance(host_id, instance_id).await?,
             None => None,
         };
-        let payload = RequestPayload {
-            payload: Some(whalerein_proto::request_payload::Payload::ListSessions(
-                ListSessions {
-                    instance_id: instance_filter,
-                },
-            )),
-        };
-        match self.query(host_id, payload).await {
-            Ok(response) => {
-                let list = match response.payload {
-                    Some(whalerein_proto::response_payload::Payload::SessionList(list)) => list,
-                    _ => return Err(CoreError::Internal("unexpected query response".into())),
-                };
-                let mut sessions: Vec<SessionSummary> =
-                    list.sessions.into_iter().map(Into::into).collect();
-                crate::cache::sort_sessions(&mut sessions);
-                // A complete remote listing replaces the cached one, so
-                // deleted/archived sessions cannot survive offline.
-                self.cache()?
-                    .replace_sessions(host_id, &sessions, "remote", true)?;
-                Ok(SessionList {
-                    sessions,
-                    source: "remote".into(),
-                    complete: true,
-                })
-            }
-            Err(error)
-                if matches!(
-                    error,
-                    CoreError::HostOffline | CoreError::Timeout | CoreError::Unavailable(_)
-                ) =>
-            {
-                let sync = self.sync_service()?;
-                let sessions = sync.load_sessions(host_id)?;
-                if sessions.is_empty() {
-                    return Err(error);
+        let mut all_sessions = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut first_page = true;
+        for _ in 0..100 {
+            let payload = RequestPayload {
+                payload: Some(whalerein_proto::request_payload::Payload::ListSessions(
+                    ListSessions {
+                        instance_id: instance_filter.clone(),
+                        cursor: cursor.clone(),
+                        limit: 200,
+                    },
+                )),
+            };
+            match self.query(host_id, payload).await {
+                Ok(response) => {
+                    let list = match response.payload {
+                        Some(whalerein_proto::response_payload::Payload::SessionList(list)) => list,
+                        _ => return Err(CoreError::Internal("unexpected query response".into())),
+                    };
+                    all_sessions.extend(list.sessions.into_iter().map(Into::into));
+                    let next = list.next_cursor.filter(|next| {
+                        !next.is_empty() && cursor.as_deref() != Some(next.as_str())
+                    });
+                    match next {
+                        Some(next) => {
+                            cursor = Some(next);
+                            first_page = false;
+                        }
+                        None => {
+                            let mut sessions: Vec<SessionSummary> = all_sessions;
+                            crate::cache::sort_sessions(&mut sessions);
+                            // A complete remote listing replaces the cached one, so
+                            // deleted/archived sessions cannot survive offline.
+                            self.cache()?
+                                .replace_sessions(host_id, &sessions, "remote", true)?;
+                            return Ok(SessionList {
+                                sessions,
+                                source: "remote".into(),
+                                complete: true,
+                            });
+                        }
+                    }
                 }
-                Ok(SessionList {
-                    sessions,
-                    source: "cache".into(),
-                    complete: false,
-                })
+                Err(error)
+                    if first_page
+                        && matches!(
+                            error,
+                            CoreError::HostOffline | CoreError::Timeout | CoreError::Unavailable(_)
+                        ) =>
+                {
+                    let sync = self.sync_service()?;
+                    let sessions = sync.load_sessions(host_id)?;
+                    if sessions.is_empty() {
+                        return Err(error);
+                    }
+                    return Ok(SessionList {
+                        sessions,
+                        source: "cache".into(),
+                        complete: false,
+                    });
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) => Err(error),
         }
+        Err(CoreError::Internal(
+            "session list pagination did not converge".into(),
+        ))
     }
 
     /// Alias kept for the architecture's `listSessions()` shape.
