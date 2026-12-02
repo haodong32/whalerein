@@ -2196,11 +2196,17 @@ async fn doctor(
     };
     // The Host owns the runtime facts, but its absence must not make local
     // diagnostics unavailable. Ask the resolvable Host for one canonical
-    // capture; when no authorized, paired or unambiguous Host is available,
-    // fall back to the local-only capture with the runtime section unavailable.
+    // capture; when no authorized, paired or unambiguous default Host is
+    // available, fall back to the local-only capture with the runtime section
+    // unavailable. An explicit `--host` is caller intent, not a missing
+    // default: an unauthorized, unknown or unanswerable explicit Host is an
+    // error and writes nothing.
+    let explicit_host = cli.host.is_some();
     let snapshot = match core.resolve_operation_host(cli.host.as_deref()).await {
         Ok(host) => core.diagnostics_snapshot_for_host(&host).await?,
-        Err(error) if doctor_can_degrade_without_host(&error) => core.diagnostics_snapshot()?,
+        Err(error) if !explicit_host && doctor_can_degrade_without_host(&error) => {
+            core.diagnostics_snapshot()?
+        }
         Err(error) => return Err(error),
     };
     match export {
@@ -2240,14 +2246,17 @@ async fn doctor(
     }
 }
 
-/// Whether a failed Host resolution may degrade to a local diagnostic capture.
+/// Whether a failed default-Host resolution may degrade to a local capture.
 ///
 /// A missing or expired pairing, a revoked device, an unreachable or incomplete
 /// directory, a stale or unauthorized default Host and an ambiguous multi-Host
-/// directory all mean a runtime snapshot cannot be named. Local disk facts are
-/// still useful and must be captured. A malformed local configuration, an
-/// invalid argument or an internal failure is not a degraded-Host condition and
-/// stays a real error.
+/// directory all mean a runtime snapshot cannot be named without an explicit
+/// selection. Local disk facts are still useful and must be captured. This
+/// predicate is consulted only when the caller did not pass `--host`: an
+/// explicit Host that is unauthorized or unknown is `not_found`/`unauthorized`,
+/// and one that cannot answer is `unavailable`. A malformed local
+/// configuration, an invalid argument or an internal failure is never a
+/// degraded-Host condition.
 fn doctor_can_degrade_without_host(error: &CoreError) -> bool {
     matches!(
         error,
@@ -3715,6 +3724,27 @@ mod instance_command_tests {
     }
 
     #[tokio::test]
+    async fn doctor_export_rejects_a_trailing_slash_target_as_invalid_argument() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_standalone_config(dir.path());
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        // Unpaired: target validation runs before Host resolution, so this
+        // cannot be excused as a degraded-Host fallback.
+        let target = dir.path().join("reports");
+        let trailing = format!("{}{}", target.display(), std::path::MAIN_SEPARATOR);
+
+        let outcome = execute(
+            &config,
+            secrets,
+            &["doctor", "--export", &trailing, "--yes"],
+        )
+        .await;
+        assert_eq!(outcome.exit, 2, "{outcome:?}");
+        assert_eq!(outcome.to_json()["error"]["code"], "invalid_argument");
+        assert!(!target.exists(), "a trailing-slash target created a file");
+    }
+
+    #[tokio::test]
     async fn doctor_export_creates_a_new_private_file_without_consent() {
         let dir = tempfile::tempdir().unwrap();
         let config = write_standalone_config(dir.path());
@@ -3932,6 +3962,107 @@ mod instance_command_tests {
     }
 
     #[tokio::test]
+    async fn doctor_redacts_yaml_block_scalars_with_indentation_indicators() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_standalone_config(dir.path());
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let access = pair_standalone_host(&config, secrets.clone()).await;
+        let mut snapshot: serde_json::Value = serde_json::from_str(
+            &whalerein_core::api::test_support::default_runtime_snapshot_json(),
+        )
+        .unwrap();
+        let mut indicators = Vec::new();
+        for (index, indicator) in ["|2", "|2-", "|-2", "|+2", ">2", ">2+"]
+            .into_iter()
+            .enumerate()
+        {
+            indicators.push(format!("password: {indicator}\n  block-secret-{index}\n"));
+        }
+        snapshot["recent_errors"][0]["message"] = json!(format!(
+            "adapter attach failed next=visible\n{}",
+            indicators.join("")
+        ));
+        access.host.lock().unwrap().runtime_snapshot = Some(snapshot.to_string());
+
+        let outcome = execute(&config, secrets, &["doctor", "--host", "host-1"]).await;
+        assert_eq!(outcome.exit, 0, "{outcome:?}");
+        let rendered = outcome.render();
+        let serialized = outcome.to_json().to_string();
+        for index in 0..indicators.len() {
+            let secret = format!("block-secret-{index}");
+            assert!(!rendered.contains(&secret), "{secret} leaked: {rendered}");
+            assert!(
+                !serialized.contains(&secret),
+                "{secret} leaked: {serialized}"
+            );
+        }
+        assert!(rendered.contains("next=visible"), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn doctor_json_includes_the_same_sections_as_the_human_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_standalone_config(dir.path());
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let _access = pair_standalone_host(&config, secrets.clone()).await;
+        // Leave one retained failure so the JSON carries the same non-null
+        // last_failure section as the human summary.
+        let failed = execute(
+            &config,
+            secrets.clone(),
+            &["host", "default", "missing-host"],
+        )
+        .await;
+        assert_eq!(failed.exit, 3, "{failed:?}");
+
+        let outcome = execute(&config, secrets, &["doctor", "--host", "host-1"]).await;
+        assert_eq!(outcome.exit, 0, "{outcome:?}");
+        let human = outcome.render();
+        let envelope = outcome.to_json();
+        let data = &envelope["data"];
+        for section in [
+            "hosts",
+            "metrics",
+            "last_failure",
+            "fields",
+            "redactions",
+            "core_version",
+            "protocol_version",
+        ] {
+            assert!(
+                data.get(section).is_some(),
+                "JSON data lacks the captured {section} section: {data}"
+            );
+        }
+        assert_eq!(data["protocol_version"], 1);
+        assert!(!data["core_version"].as_str().unwrap_or_default().is_empty());
+        assert_eq!(data["hosts"][0]["label"], "host-1");
+        assert!(data["metrics"].is_array());
+        assert!(
+            !data["last_failure"]["trace_id"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty(),
+            "{data}"
+        );
+        assert_eq!(
+            data["fields"],
+            json!(whalerein_core::api::ExportManifest::fields())
+        );
+        assert_eq!(
+            data["redactions"],
+            json!(whalerein_core::api::ExportManifest::redactions())
+        );
+        for section in ["Hosts:", "Metrics:", "Last failure:", "Manifest:"] {
+            assert!(
+                human.contains(section),
+                "missing {section} in the human summary: {human}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn doctor_reports_an_explicit_unavailable_host_error() {
         let dir = tempfile::tempdir().unwrap();
         let config = write_standalone_config(dir.path());
@@ -3961,6 +4092,65 @@ mod instance_command_tests {
             "protocol_version_incompatible"
         );
         assert_eq!(outcome.to_json()["error"]["action"], "upgrade");
+    }
+
+    #[tokio::test]
+    async fn doctor_rejects_an_unsupported_runtime_snapshot_schema_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_standalone_config(dir.path());
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let access = pair_standalone_host(&config, secrets.clone()).await;
+        for version in [2_u64, 999] {
+            let mut snapshot: serde_json::Value = serde_json::from_str(
+                &whalerein_core::api::test_support::default_runtime_snapshot_json(),
+            )
+            .unwrap();
+            snapshot["schema_version"] = json!(version);
+            access.host.lock().unwrap().runtime_snapshot = Some(snapshot.to_string());
+
+            let outcome = execute(&config, secrets.clone(), &["doctor", "--host", "host-1"]).await;
+            assert_eq!(outcome.exit, 9, "schema {version}: {outcome:?}");
+            assert_eq!(
+                outcome.to_json()["error"]["code"],
+                "protocol_version_incompatible",
+                "schema {version}: {outcome:?}"
+            );
+            assert_eq!(
+                outcome.to_json()["error"]["action"],
+                "upgrade",
+                "schema {version}: {outcome:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn doctor_rejects_an_explicitly_unauthorized_host_instead_of_degrading() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_standalone_config(dir.path());
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let _access = pair_standalone_host(&config, secrets.clone()).await;
+        let path = dir.path().join("must-not-exist.json");
+
+        let outcome = execute(
+            &config,
+            secrets,
+            &[
+                "doctor",
+                "--host",
+                "host-2",
+                "--export",
+                path.to_str().unwrap(),
+                "--yes",
+            ],
+        )
+        .await;
+        assert_eq!(outcome.exit, 3, "{outcome:?}");
+        assert_eq!(outcome.to_json()["error"]["code"], "not_found");
+        assert!(!outcome.render().contains("Diagnostic snapshot"));
+        assert!(
+            !path.exists(),
+            "an explicit unauthorized Host degraded and wrote a capture"
+        );
     }
 
     #[tokio::test]

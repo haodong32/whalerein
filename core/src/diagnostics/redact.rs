@@ -421,8 +421,27 @@ fn line_break_len(input: &str) -> Option<usize> {
 }
 
 /// YAML block scalar indicators introduce an indented multiline value.
+///
+/// A block scalar header is `|` or `>` followed by an optional chomping
+/// indicator (`+` or `-`) and an optional explicit indentation indicator
+/// (`1`-`9`), in either order. YAML permits all of `|`, `|-`, `|+`, `|2`,
+/// `|2-`, `|-2`, `|+2`, `>2`, `>2+`, and so on; every such form must consume
+/// its indented body so a multiline secret cannot bypass redaction.
 fn is_block_scalar(value: &str) -> bool {
-    matches!(value.trim(), "|" | ">" | "|-" | ">-" | "|+" | ">+")
+    let mut characters = value.trim().chars();
+    if !matches!(characters.next(), Some('|' | '>')) {
+        return false;
+    }
+    let mut chomping = false;
+    let mut indentation = false;
+    for character in characters {
+        match character {
+            '+' | '-' if !chomping => chomping = true,
+            '1'..='9' if !indentation => indentation = true,
+            _ => return false,
+        }
+    }
+    true
 }
 
 fn take_value(input: &str, whole_line: bool) -> (&str, usize) {
@@ -653,5 +672,29 @@ mod tests {
         let crlf = redact_text("password:\r\n  hunter2\r\nnext=ok");
         assert!(!crlf.contains("hunter2"), "{crlf}");
         assert_eq!(redact_text(&crlf), crlf);
+    }
+
+    #[test]
+    fn yaml_block_scalars_with_indentation_indicators_are_redacted() {
+        // YAML allows the chomping indicator and the explicit indentation
+        // indicator in either order. Every form must consume the body.
+        for indicator in ["|2", "|2-", "|-2", "|2+", "|+2", ">2", ">2-", ">-2", "|9"] {
+            let input = format!("password: {indicator}\n  block-secret-{indicator}\nnext=ok");
+            let output = redact_text(&input);
+            assert!(
+                !output.contains(&format!("block-secret-{indicator}")),
+                "{indicator} leaked its body: {output}"
+            );
+            assert!(output.contains("next=ok"), "{indicator}: {output}");
+            assert_eq!(
+                redact_text(&output),
+                output,
+                "{indicator} is not idempotent: {output}"
+            );
+        }
+        // A digit outside the YAML indentation range is not a block header.
+        assert!(!is_block_scalar("|0"));
+        assert!(!is_block_scalar("|10"));
+        assert!(!is_block_scalar("|+-"));
     }
 }

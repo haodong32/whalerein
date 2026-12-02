@@ -752,13 +752,21 @@ pub struct CommandDiagnostics {
     pub unknown: u64,
 }
 
+/// The runtime snapshot wire shape this Core build understands.
+///
+/// This mirrors the Host's `SNAPSHOT_SCHEMA_VERSION`. Core validates the field
+/// it receives instead of decoding an unknown shape into its own defaults.
+pub const RUNTIME_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+
 /// One canonical, display-safe snapshot of the Host runtime.
 ///
 /// This is the Host's own diagnostics view, not a client reconstruction: Core
 /// decodes the exact document the Host serves and never probes sources,
 /// directories or connections to fill its fields. The state fields stay as
 /// strings so a newer Host can add a state without making an older doctor
-/// unable to read every other section.
+/// unable to read every other section. The document's `schema_version` must
+/// equal [`RUNTIME_SNAPSHOT_SCHEMA_VERSION`]; a different shape is a protocol
+/// incompatibility, not a usable snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RuntimeSnapshot {
     pub schema_version: u32,
@@ -793,9 +801,19 @@ impl RuntimeSnapshot {
     /// Decode the Host document and redact every free-form field.
     ///
     /// The Host already redacts its snapshot; this is defense in depth for a
-    /// remote peer and for a peer running an older or unexpected build.
+    /// remote peer and for a peer running an older or unexpected build. A
+    /// document whose `schema_version` is not
+    /// [`RUNTIME_SNAPSHOT_SCHEMA_VERSION`] is rejected: decoding an unknown
+    /// shape with defaults would silently accept an incompatible diagnostics
+    /// contract.
     pub fn from_wire_json(input: &str) -> Result<Self, serde_json::Error> {
         let mut snapshot: Self = serde_json::from_str(input)?;
+        if snapshot.schema_version != RUNTIME_SNAPSHOT_SCHEMA_VERSION {
+            return Err(<serde_json::Error as serde::de::Error>::custom(format!(
+                "unsupported runtime snapshot schema version {}",
+                snapshot.schema_version
+            )));
+        }
         snapshot.redact();
         Ok(snapshot)
     }
@@ -1052,6 +1070,7 @@ impl ExportManifest {
             "schema".into(),
             "core_version".into(),
             "protocol_version".into(),
+            "capture_id".into(),
             "captured_at_unix_ms".into(),
             "report.address".into(),
             "report.commands.non_terminal".into(),
@@ -1078,6 +1097,8 @@ impl ExportManifest {
             "hosts.connection_state".into(),
             "metrics".into(),
             "last_failure.code".into(),
+            "last_failure.trace_id".into(),
+            "last_failure.recorded_at_unix_ms".into(),
             "last_failure.events".into(),
         ]
     }
@@ -1237,6 +1258,7 @@ mod tests {
                 "schema".to_owned(),
                 "core_version".to_owned(),
                 "protocol_version".to_owned(),
+                "capture_id".to_owned(),
                 "captured_at_unix_ms".to_owned(),
                 "report.address".to_owned(),
                 "report.commands.non_terminal".to_owned(),
@@ -1263,6 +1285,8 @@ mod tests {
                 "hosts.connection_state".to_owned(),
                 "metrics".to_owned(),
                 "last_failure.code".to_owned(),
+                "last_failure.trace_id".to_owned(),
+                "last_failure.recorded_at_unix_ms".to_owned(),
                 "last_failure.events".to_owned(),
             ]
         );
@@ -1356,6 +1380,27 @@ mod tests {
         let reencoded = serde_json::to_string(&snapshot).unwrap();
         let again = RuntimeSnapshot::from_wire_json(&reencoded).unwrap();
         assert_eq!(again, snapshot, "snapshot redaction is not idempotent");
+    }
+
+    #[test]
+    fn runtime_snapshot_rejects_unsupported_schema_versions() {
+        let mut document: serde_json::Value =
+            serde_json::from_str(&crate::api::test_support::default_runtime_snapshot_json())
+                .unwrap();
+        document["schema_version"] = serde_json::json!(RUNTIME_SNAPSHOT_SCHEMA_VERSION);
+        assert!(RuntimeSnapshot::from_wire_json(&document.to_string()).is_ok());
+
+        for version in [2_u64, 999] {
+            document["schema_version"] = serde_json::json!(version);
+            let error = RuntimeSnapshot::from_wire_json(&document.to_string())
+                .expect_err("an unsupported schema version was accepted");
+            assert!(
+                error
+                    .to_string()
+                    .contains("unsupported runtime snapshot schema version"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

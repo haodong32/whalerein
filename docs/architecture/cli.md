@@ -60,10 +60,19 @@ written. When no authorized, paired or unambiguous Host is available (before
 pairing, after revocation or while Access is unreachable), doctor still captures
 and renders the local facts and marks the runtime section unavailable instead of
 failing. `--export` inspects its explicit destination first: a directory,
-symbolic link or other unsafe target is `invalid_argument` before any Host
-resolution, so a degraded Host cannot mask it. `host list` and `host status`
-remain on `ConnectionSnapshot`; they never substitute the runtime snapshot for
-connection truth.
+symbolic link, trailing-separator path or other unsafe target is
+`invalid_argument` before any Host resolution, so a degraded Host cannot mask
+it. `host list` and `host status` remain on `ConnectionSnapshot`; they never
+substitute the runtime snapshot for connection truth.
+
+The local-capture fallback is deliberately limited to resolving a *default*
+Host. An explicit `--host` is caller intent: if that Host is unknown or not
+authorized, doctor returns `not_found`/`unauthorized` and writes no capture or
+file; if it is authorized but cannot answer (including Access being down), doctor
+returns the explicit `unavailable` (exit 5) failure. An unsupported Host runtime
+snapshot `schema_version` is `protocol_version_incompatible` (exit 9,
+`upgrade`), not a partially decoded report. This keeps a typo or stale explicit
+selector from silently producing a different Host's local diagnostics.
 
 `session show` stays the finite metadata summary. `session history` is the
 independent committed-history entry point. It performs one bounded Core page

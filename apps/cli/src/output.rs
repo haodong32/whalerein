@@ -1721,8 +1721,10 @@ pub fn render_snapshot(snapshot: &DiagnosticsSnapshot) -> String {
     out
 }
 
-/// Stable JSON data for `doctor`: the captured report facts plus the capture
-/// identity. It is derived from the captured text, not live state.
+/// Stable JSON data for `doctor`: the captured report facts plus every other
+/// captured top-level section (versions, Host rows, metrics, last failure and
+/// the field/redaction manifest). It is derived from the captured text, not
+/// live state. Every included value comes from the already-redacted capture.
 pub fn snapshot_data(snapshot: &DiagnosticsSnapshot) -> Value {
     let document: Value = serde_json::from_str(&snapshot.text).unwrap_or_else(|_| json!({}));
     let mut data = document
@@ -1730,6 +1732,19 @@ pub fn snapshot_data(snapshot: &DiagnosticsSnapshot) -> Value {
         .cloned()
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
+    for section in [
+        "core_version",
+        "protocol_version",
+        "hosts",
+        "metrics",
+        "last_failure",
+        "fields",
+        "redactions",
+    ] {
+        if let Some(value) = document.get(section) {
+            data[section] = value.clone();
+        }
+    }
     data["capture_id"] = json!(snapshot.capture_id);
     data["captured_at_unix_ms"] = json!(snapshot.capture_time_unix_ms);
     if let Some(warning) = document.get("cache_warning").and_then(Value::as_str) {

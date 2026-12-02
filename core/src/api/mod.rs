@@ -101,7 +101,7 @@ pub use types::{
     RevocationRetention, RuntimeBuild, RuntimeChannel, RuntimeCloud, RuntimeError, RuntimeSnapshot,
     RuntimeSource, RuntimeWatch, SessionCapabilities, SessionEvent, SessionEventPayload,
     SessionList, SessionModel, SessionSummary, SourceAvailability, SourceCatalog, SourceInstance,
-    WaitInput, WaitObservation, WaitReason, WaitState,
+    WaitInput, WaitObservation, WaitReason, WaitState, RUNTIME_SNAPSHOT_SCHEMA_VERSION,
 };
 
 // Delivery choices are Core-owned; wire conversion stays internal.

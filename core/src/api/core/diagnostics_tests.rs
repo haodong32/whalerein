@@ -771,3 +771,43 @@ async fn a_runtime_snapshot_schema_mismatch_is_protocol_incompatible() {
         .unwrap_err();
     assert_eq!(capture_error.code(), "protocol_version_incompatible");
 }
+
+#[tokio::test]
+async fn export_manifest_names_capture_id_and_last_failure_trace_id() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.save_failure("timeout").unwrap();
+
+    let snapshot = core.diagnostics_snapshot_for_host("host-1").await.unwrap();
+    let document: serde_json::Value = serde_json::from_slice(&snapshot.bytes).unwrap();
+    let trace_id = document["last_failure"]["trace_id"]
+        .as_str()
+        .expect("captured failure trace")
+        .to_owned();
+    assert_eq!(trace_id, core.diagnostic_id());
+
+    let path = dir.path().join("manifest.json");
+    let manifest = core
+        .write_diagnostics_snapshot(&snapshot, &path, DiagnosticExportMode::CreateNew)
+        .unwrap();
+    for field in [
+        "capture_id",
+        "last_failure.trace_id",
+        "last_failure.recorded_at_unix_ms",
+    ] {
+        assert!(
+            manifest.fields.iter().any(|value| value == field),
+            "manifest omits {field}"
+        );
+    }
+    let bundle: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(bundle["capture_id"], manifest.capture_id);
+    assert_eq!(bundle["last_failure"]["trace_id"], trace_id);
+    assert!(bundle["last_failure"]["recorded_at_unix_ms"]
+        .as_i64()
+        .is_some_and(|value| value > 0));
+}
