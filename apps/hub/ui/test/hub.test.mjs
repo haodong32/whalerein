@@ -277,6 +277,92 @@ test('a DSH agent that needs setup connects with the same switch', async () => {
   }
 });
 
+test('enabling_a_discovered_agent_preserves_keyboard_focus', async () => {
+  const { context, page } = await open('/settings', { scenario: 'discovered' });
+  try {
+    await phase(page, 'ready');
+    const registrationRow = page.locator('li.agent[data-agent-id="registration_codex_restored"]');
+    await registrationRow.waitFor();
+    const toggle = agentSwitch(page, 'Codex · Restored Mac');
+    await toggle.focus();
+    assert.equal(
+      await page.evaluate(() => document.activeElement?.getAttribute('aria-label')),
+      'Remote control for Codex · Restored Mac',
+      'the switch starts focused'
+    );
+
+    await page.keyboard.press('Space');
+    await waitForCall(page, 'set_source_remote_enabled', {
+      id: 'registration_codex_restored',
+      enabled: true
+    });
+
+    // The first enable replaces the registration key with the public id.
+    const publicRow = page.locator('li.agent[data-agent-id="codex_restored"]');
+    await publicRow.waitFor();
+    assert.equal(
+      await page.locator('li.agent[data-agent-id="registration_codex_restored"]').count(),
+      0,
+      'the registration-key row is gone'
+    );
+    await page.waitForFunction(
+      () =>
+        document.activeElement?.getAttribute('role') === 'switch' &&
+        document.activeElement?.getAttribute('aria-label') ===
+          'Remote control for Codex · Restored Mac',
+      undefined,
+      { timeout: 8000 }
+    );
+    assert.equal(
+      await agentSwitch(page, 'Codex · Restored Mac').getAttribute('aria-checked'),
+      'true'
+    );
+  } finally {
+    await context.close();
+  }
+});
+
+test('refresh_started_before_a_toggle_does_not_revert_the_toggle', async () => {
+  const { context, page } = await open('/settings');
+  try {
+    await phase(page, 'ready');
+    const row = agentRow(page, 'Codex · Studio Mac');
+    const toggle = agentSwitch(page, 'Codex · Studio Mac');
+    assert.equal(await toggle.getAttribute('aria-checked'), 'true');
+
+    const before = await callCount(page, 'list_sources');
+    // The refresh captures the pre-toggle controls, then stays in flight.
+    await page.evaluate(() => window.__whaleReinHubMock.holdNextSourceResponses(2, 900));
+    await page.getByRole('button', { name: 'Refresh agents' }).click();
+    await page.waitForFunction(
+      (count) =>
+        (window.__whaleReinHubMock?.calls.filter((call) => call.command === 'list_sources')
+          .length ?? 0) > count,
+      before
+    );
+
+    // Toggle while that refresh is still waiting on its stale response.
+    await toggle.click();
+    await waitForCall(page, 'set_source_remote_enabled', {
+      id: 'codex_studio',
+      enabled: false
+    });
+    await row.getByText('Available', { exact: true }).waitFor({ timeout: 8000 });
+    assert.equal(await toggle.getAttribute('aria-checked'), 'false');
+
+    // The older refresh now resolves and must be discarded.
+    await page.waitForTimeout(1200);
+    assert.equal(
+      await toggle.getAttribute('aria-checked'),
+      'false',
+      'an in-flight refresh does not revert the completed toggle'
+    );
+    await row.getByText('Available', { exact: true }).waitFor();
+  } finally {
+    await context.close();
+  }
+});
+
 test('an agent that needs a restart keeps its switch disabled', async () => {
   const { context, page } = await open('/settings');
   try {
@@ -310,6 +396,45 @@ test('approved Cloud setup asks for a restart before it claims On', async () => 
     await callFor(page, 'restart_hub_app');
     await remoteState(page, 'On');
     contains(await bodyText(page), 'Connected through WhaleRein Cloud · Staging');
+  } finally {
+    await context.close();
+  }
+});
+
+test('a pending restart outranks a stopped link from the old process', async () => {
+  const { context, page } = await open('/settings', { scenario: 'cloud-restart' });
+  try {
+    await phase(page, 'ready');
+    await remoteState(page, 'Restart needed');
+
+    await page.evaluate(() =>
+      window.__whaleReinHubMock.setCloudState(
+        'stopped',
+        'The previous process stopped its Cloud link.'
+      )
+    );
+    const before = await callCount(page, 'runtime_snapshot');
+    await page.getByRole('button', { name: 'Refresh agents' }).click();
+    await page.waitForFunction(
+      (count) =>
+        (window.__whaleReinHubMock?.calls.filter((call) => call.command === 'runtime_snapshot')
+          .length ?? 0) > count,
+      before
+    );
+    await page.waitForTimeout(300);
+    assert.equal(
+      await page.locator('.remote-state').innerText(),
+      'Restart needed',
+      'the stopped old link still waits for the pending restart'
+    );
+    const text = await bodyText(page);
+    contains(text, 'Cloud setup is approved. Restart WhaleRein Hub to finish.');
+    excludes(text, 'Cloud connection stopped');
+    assert.equal(
+      await page.locator('.remote-state').getAttribute('data-state'),
+      'restart',
+      'the saved choice waits for the restart instead of reporting a stopped link'
+    );
   } finally {
     await context.close();
   }
@@ -611,6 +736,39 @@ test('a successful runtime snapshot poll clears a stale row error', async () => 
       'true',
       'the failed switch is still reverted'
     );
+  } finally {
+    await context.close();
+  }
+});
+
+test('older_overlapping_poll_does_not_overwrite_newer_poll', async () => {
+  const { context, page } = await open('/settings', { scenario: 'degraded' });
+  try {
+    await phase(page, 'ready');
+    await remoteState(page, 'Degraded');
+    const before = await callCount(page, 'runtime_snapshot');
+
+    // The first poll captures the degraded link and stays in flight long
+    // enough for the next poll to resolve with the recovered one.
+    await page.evaluate(() => window.__whaleReinHubMock.holdNextSourceResponses(2, 3400));
+    await page.waitForFunction(
+      (count) =>
+        (window.__whaleReinHubMock?.calls.filter((call) => call.command === 'runtime_snapshot')
+          .length ?? 0) > count,
+      before,
+      { timeout: 8000 }
+    );
+    await page.evaluate(() => window.__whaleReinHubMock.setCloudState('ready'));
+
+    await remoteState(page, 'On');
+    // Wait past the older response's resolution; it must not win.
+    await page.waitForTimeout(1200);
+    assert.equal(
+      await page.locator('.remote-state').innerText(),
+      'On',
+      'the older poll response does not overwrite the newer recovered state'
+    );
+    excludes(await bodyText(page), 'Degraded');
   } finally {
     await context.close();
   }
@@ -1028,13 +1186,13 @@ test('theme follows system, light and dark package tokens', async () => {
         }));
       assert.deepEqual(await read(), { theme: 'system', canvas: '#f5f5f5' });
 
-      await page.getByRole('button', { name: /Appearance: System/ }).click();
+      await page.getByRole('button', { name: /Theme: System/ }).click();
       assert.deepEqual(await read(), { theme: 'light', canvas: '#f5f5f5' });
 
-      await page.getByRole('button', { name: /Appearance: Light/ }).click();
+      await page.getByRole('button', { name: /Theme: Light/ }).click();
       assert.deepEqual(await read(), { theme: 'dark', canvas: '#202020' });
 
-      await page.getByRole('button', { name: /Appearance: Dark/ }).click();
+      await page.getByRole('button', { name: /Theme: Dark/ }).click();
       assert.deepEqual(await read(), { theme: 'system', canvas: '#f5f5f5' });
     } finally {
       await context.close();
@@ -1053,6 +1211,27 @@ test('theme follows system, light and dark package tokens', async () => {
     } finally {
       await context.close();
     }
+  }
+});
+
+test('theme_button_visible_label_is_part_of_its_accessible_name', async () => {
+  const { context, page } = await open('/settings');
+  try {
+    await phase(page, 'ready');
+    const button = page.getByRole('button', { name: /^Theme: System\./ });
+    assert.equal(await button.count(), 1);
+    const { visible, accessibleName } = await button.evaluate((element) => ({
+      visible: element.textContent?.trim() ?? '',
+      accessibleName: element.getAttribute('aria-label') ?? ''
+    }));
+    assert.equal(visible, 'Theme: System');
+    assert.ok(
+      accessibleName.includes(visible),
+      `accessible name ${JSON.stringify(accessibleName)} must include ${JSON.stringify(visible)}`
+    );
+    assert.match(accessibleName, /Activate to change appearance/);
+  } finally {
+    await context.close();
   }
 });
 
@@ -1225,6 +1404,36 @@ test('a degraded Cloud connection is reported as degraded, not healthy', async (
   }
 });
 
+test('cloud_failure_notice_clears_when_the_link_recovers', async () => {
+  const { context, page } = await open('/settings', { scenario: 'degraded' });
+  try {
+    await phase(page, 'ready');
+    await remoteState(page, 'Degraded');
+    assert.equal(
+      await page.locator('.remote-card .wr-notice').count(),
+      1,
+      'a live degraded link renders its failure notice'
+    );
+
+    // A recovered link can still carry the previous failure in last_error.
+    await page.evaluate(() =>
+      window.__whaleReinHubMock.setCloudState('ready', 'The Cloud link stopped earlier.')
+    );
+    await page.getByRole('button', { name: 'Refresh agents' }).click();
+    await remoteState(page, 'On');
+    assert.equal(
+      await page.locator('.remote-card .wr-notice').count(),
+      0,
+      'a recovered link renders no failure notice'
+    );
+    const text = await bodyText(page);
+    excludes(text, 'Cloud connection stopped');
+    excludes(text, 'The Cloud link stopped earlier.');
+  } finally {
+    await context.close();
+  }
+});
+
 test('an offline agent reported by the snapshot keeps its switch state', async () => {
   const { context, page } = await open('/settings', { scenario: 'offline' });
   try {
@@ -1264,6 +1473,21 @@ test('recent snapshot errors stay inside Advanced and are redacted', async () =>
     contains(text, '[redacted credential]');
     excludes(text, 'abc123');
     excludes(text, 'token=');
+  } finally {
+    await context.close();
+  }
+});
+
+test('an unrepresentable error timestamp is reported instead of crashing', async () => {
+  const { context, page } = await open('/settings', { scenario: 'errors' });
+  try {
+    await phase(page, 'ready');
+    await page.getByText('Advanced', { exact: true }).click();
+    await page.getByText('Recent errors', { exact: true }).waitFor();
+    await page.getByText('clock_unrepresentable', { exact: true }).waitFor();
+    const text = await bodyText(page);
+    contains(text, 'Not reported');
+    excludes(text, 'Invalid Date');
   } finally {
     await context.close();
   }

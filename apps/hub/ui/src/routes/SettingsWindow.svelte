@@ -99,6 +99,9 @@
   let enrollmentAttempt = 0;
   let sourcePoll: ReturnType<typeof setInterval> | null = null;
   let runtimeRevision = 0;
+  // Every poll gets its own generation; a slow older response is discarded even
+  // when no user action changed the runtime revision in the meantime.
+  let sourcePollGeneration = 0;
 
   const agents = $derived(mergeAgents(snapshot, controls));
   const cloudState = $derived(snapshot?.cloud.state ?? 'disabled');
@@ -129,6 +132,11 @@
   );
   const connectionState = $derived(
     remoteAccessState(cloudState, configuredMode, enrolled, restartNeeded)
+  );
+  // `last_error` can survive a successful reconnect. Only a live failure state
+  // may render the failure notice, so a recovered link never looks stopped.
+  const cloudFailure = $derived(
+    connectionState === 'error' || connectionState === 'degraded' ? cloudError : null
   );
 
   const connectionDetail = $derived.by(() => {
@@ -186,6 +194,7 @@
 
   async function load(quiet = false, syncDraftFromSettings = false) {
     runtimeRevision += 1;
+    sourcePollGeneration += 1;
     if (!quiet) phase = 'loading';
     try {
       const [nextSnapshot, nextControls, settingsResult] = await Promise.all([
@@ -213,21 +222,21 @@
     }
   }
 
-  async function refreshRuntime() {
-    const [nextSnapshot, nextControls] = await Promise.all([
-      bridge.runtimeSnapshot(),
-      bridge.listSources()
-    ]);
-    snapshot = nextSnapshot;
-    controls = nextControls;
-  }
-
   async function addOrRefresh() {
-    if (refreshing) return;
-    runtimeRevision += 1;
+    if (refreshing || pendingSourceId !== null) return;
+    const revision = (runtimeRevision += 1);
+    sourcePollGeneration += 1;
     refreshing = true;
     try {
-      await refreshRuntime();
+      const [nextSnapshot, nextControls] = await Promise.all([
+        bridge.runtimeSnapshot(),
+        bridge.listSources()
+      ]);
+      // A toggle that finished while this refresh was in flight is newer than
+      // the response captured here, so the refresh must not apply it.
+      if (revision !== runtimeRevision) return;
+      snapshot = nextSnapshot;
+      controls = nextControls;
       sourceErrors = {};
       errorText = '';
       phase = 'ready';
@@ -237,7 +246,8 @@
           : 'Open DSH or Codex, then try again.'
       });
     } catch (error) {
-      toast.error('Agents could not be refreshed', { description: friendlyError(error) });
+      if (revision === runtimeRevision)
+        toast.error('Agents could not be refreshed', { description: friendlyError(error) });
     } finally {
       refreshing = false;
     }
@@ -247,8 +257,13 @@
     if (pendingSourceId) return;
     // Resolve the current row: a queued switch event can carry a stale prop.
     const agent = agents.find((item) => item.id === target.id) ?? target;
+    const hadFocus =
+      document.activeElement instanceof HTMLElement &&
+      document.activeElement.closest('li.agent')?.getAttribute('data-agent-id') === agent.id;
     runtimeRevision += 1;
+    sourcePollGeneration += 1;
     const previousRemote = agent.remoteEnabled;
+    let currentId = agent.id;
     pendingSourceId = agent.id;
     sourceErrors = { ...sourceErrors, [agent.id]: '' };
     controls = controls.map((control) =>
@@ -258,12 +273,20 @@
       const next = await bridge.setSourceRemoteEnabled(agent.id, enabled);
       controls = next;
       sourceErrors = {};
+      // The first enable moves a discovered registration key to its public id.
+      // Match by product and label so the rest of the update follows the row.
+      const updated =
+        next.find((item) => item.id === agent.id) ??
+        next.find((item) => item.product === agent.product && item.label === agent.label);
+      if (updated) {
+        currentId = updated.id;
+        pendingSourceId = updated.id;
+      }
       try {
         snapshot = await bridge.runtimeSnapshot();
       } catch (error) {
-        sourceErrors = { ...sourceErrors, [agent.id]: friendlyError(error) };
+        sourceErrors = { ...sourceErrors, [currentId]: friendlyError(error) };
       }
-      const updated = next.find((item) => item.id === agent.id);
       if (enabled && updated && !updated.remoteEnabled) {
         toast.success('Set up. Restart DSH to finish.', { description: agent.label });
       } else {
@@ -278,6 +301,15 @@
       sourceErrors = { ...sourceErrors, [agent.id]: friendlyError(error) };
     } finally {
       pendingSourceId = null;
+      // Re-keying the row remounts its switch, so put keyboard focus back on
+      // the same control after Svelte has rendered the migrated identity.
+      if (hadFocus) {
+        await tick();
+        const row = Array.from(document.querySelectorAll<HTMLElement>('li.agent')).find(
+          (node) => node.dataset.agentId === currentId
+        );
+        row?.querySelector<HTMLElement>('[role="switch"]')?.focus();
+      }
     }
   }
 
@@ -637,12 +669,20 @@
     void tick().then(() => document.getElementById('window-title')?.focus());
     void load(false, true);
     sourcePoll = setInterval(() => {
-      if (pendingSourceId || phase !== 'ready') return;
+      if (pendingSourceId || refreshing || phase !== 'ready') return;
       const revision = runtimeRevision;
+      const generation = (sourcePollGeneration += 1);
       void Promise.all([bridge.runtimeSnapshot(), bridge.listSources()])
         .then(([nextSnapshot, nextControls]) => {
-          // A poll that started before a switch or reload must not overwrite it.
-          if (revision !== runtimeRevision || pendingSourceId !== null) return;
+          // A poll that started before a switch, reload or newer poll must not
+          // overwrite the newer view, even when the revision never changed.
+          if (
+            generation !== sourcePollGeneration ||
+            revision !== runtimeRevision ||
+            pendingSourceId !== null ||
+            refreshing
+          )
+            return;
           snapshot = nextSnapshot;
           controls = nextControls;
           // A successful sample proves the service is reachable again, so any
@@ -710,7 +750,7 @@
         {/if}
       </div>
 
-      {#if cloudError}
+      {#if cloudFailure}
         <Notice
           tone={connectionState === 'degraded' ? 'warning' : 'danger'}
           title={connectionState === 'degraded'
@@ -718,10 +758,10 @@
             : 'Cloud connection stopped'}
           live
         >
-          <p>{withNextAction(cloudError.message, 'Try again in a moment.')}</p>
+          <p>{withNextAction(cloudFailure.message, 'Try again in a moment.')}</p>
           <p class="error-meta">
-            {errorLayerLabel(cloudError.layer)} · {cloudError.code}
-            {#if cloudError.traceId}· trace {cloudError.traceId}{/if}
+            {errorLayerLabel(cloudFailure.layer)} · {cloudFailure.code}
+            {#if cloudFailure.traceId}· trace {cloudFailure.traceId}{/if}
           </p>
         </Notice>
       {/if}
@@ -807,6 +847,7 @@
             size="sm"
             loading={refreshing}
             loadingLabel="Refreshing…"
+            disabled={pendingSourceId !== null}
             onclick={addOrRefresh}
           >
             Refresh agents

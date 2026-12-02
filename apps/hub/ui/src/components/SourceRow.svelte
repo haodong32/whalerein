@@ -45,7 +45,7 @@
   );
 </script>
 
-<li class="agent" aria-busy={pending || undefined}>
+<li class="agent" data-agent-id={agent.id} aria-busy={pending || undefined}>
   <div class="agent-main">
     <div class="agent-copy">
       <h3 class="agent-label">{agent.label}</h3>

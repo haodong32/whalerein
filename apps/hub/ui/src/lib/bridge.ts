@@ -201,6 +201,11 @@ export interface HubMockControl {
   setEnrollmentState(state: string, error?: string | null): void;
   setCloudState(state: CloudState, message?: string | null): void;
   setNetwork(state: 'ok' | 'error'): void;
+  /**
+   * Hold the next source reads open while capturing their response at request
+   * time, so a test can prove a stale response never overwrites newer data.
+   */
+  holdNextSourceResponses(count: number, delayMs?: number): void;
   resetCalls(): void;
 }
 
@@ -318,9 +323,12 @@ function count(value: unknown, limit = 1_000_000): number {
   return Math.min(limit, Math.trunc(number));
 }
 
+/** Largest timestamp a JavaScript Date can represent without becoming invalid. */
+const MAX_TIMESTAMP_MS = 8_640_000_000_000_000;
+
 function timestamp(value: unknown): number | null {
   const number = Number(value);
-  if (!Number.isFinite(number) || number <= 0) return null;
+  if (!Number.isFinite(number) || number <= 0 || number > MAX_TIMESTAMP_MS) return null;
   return Math.trunc(number);
 }
 
@@ -708,7 +716,8 @@ type Scenario =
   | 'unconfigured'
   | 'empty'
   | 'loading'
-  | 'network-error';
+  | 'network-error'
+  | 'discovered';
 
 const SCENARIOS = new Set<Scenario>([
   'default',
@@ -737,7 +746,8 @@ const SCENARIOS = new Set<Scenario>([
   'unconfigured',
   'empty',
   'loading',
-  'network-error'
+  'network-error',
+  'discovered'
 ]);
 
 type MockAgentState =
@@ -766,6 +776,11 @@ interface MockAgent {
   lastError?: RecentError | null;
   /** Snapshot-only rows exercise the merge without a matching control. */
   snapshotOnly?: boolean;
+  /**
+   * Identity a discovered registration moves to after its first successful
+   * enable, mirroring the Host replacing a registration key with the public id.
+   */
+  publicId?: string;
 }
 
 const RESTART_DETAIL =
@@ -993,6 +1008,21 @@ function baseAgents(): MockAgent[] {
 
 function demoAgents(scenario: Scenario): MockAgent[] {
   if (scenario === 'empty') return [];
+  if (scenario === 'discovered') {
+    const discovered: MockAgent = {
+      id: 'registration_codex_restored',
+      publicId: 'codex_restored',
+      product: 'Codex',
+      label: 'Codex · Restored Mac',
+      status: 'needsSetup',
+      runtime: null,
+      remoteEnabled: false,
+      canToggle: true,
+      detail: null,
+      capabilities: []
+    };
+    return [cloneAgent(discovered)];
+  }
   if (scenario === 'needsSetupRestart') {
     return [demoStudio(), stateToRuntime('needsSetup', false)].map(cloneAgent);
   }
@@ -1263,6 +1293,14 @@ function initialRecentErrors(scenario: Scenario): RecentError[] {
       'adapter',
       'The agent could not be connected. Token=abc123 was removed.',
       Date.now() - 40_000
+    ),
+    // Beyond Date's representable range: the window must report an unusable
+    // timestamp instead of crashing the recent-errors section.
+    mockError(
+      'clock_unrepresentable',
+      'runtime',
+      'The runtime reported an unusable error time.',
+      Number.MAX_SAFE_INTEGER
     )
   ];
 }
@@ -1333,6 +1371,8 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
   let enrollmentState = 'idle';
   let enrollmentError: string | null = null;
   let enrollmentApprovalUrl = '';
+  let sourceHoldRemaining = 0;
+  let sourceHoldDelayMs = 0;
 
   function record(command: string, args?: Record<string, unknown>) {
     calls.push({ command, args, at: Date.now() });
@@ -1340,6 +1380,24 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
 
   function wait() {
     return new Promise((resolve) => setTimeout(resolve, delayMs));
+  }
+
+  /**
+   * Source reads normally capture their response when they resolve. A held read
+   * captures immediately and resolves later, which is how overlapping poll
+   * responses and an in-flight refresh can be replayed in a test.
+   */
+  async function respondWithSource<T>(capture: () => T): Promise<T> {
+    if (sourceHoldRemaining > 0) {
+      sourceHoldRemaining -= 1;
+      const response = capture();
+      await new Promise((resolve) => setTimeout(resolve, sourceHoldDelayMs));
+      ensureNetwork();
+      return response;
+    }
+    await wait();
+    ensureNetwork();
+    return capture();
   }
 
   function ensureNetwork() {
@@ -1447,9 +1505,7 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
   const bridge: HubBridge = {
     async runtimeSnapshot() {
       record('runtime_snapshot');
-      await wait();
-      ensureNetwork();
-      return projectRuntimeSnapshot(snapshotWire());
+      return respondWithSource(() => projectRuntimeSnapshot(snapshotWire()));
     },
     async diagnosticsEndpoint() {
       record('diagnostics_endpoint');
@@ -1548,9 +1604,7 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
     },
     async listSources() {
       record('list_sources');
-      await wait();
-      ensureNetwork();
-      return cloneControls();
+      return respondWithSource(() => cloneControls());
     },
     async setSourceRemoteEnabled(id, enabled) {
       record('set_source_remote_enabled', { id, enabled });
@@ -1578,6 +1632,9 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
         if (agent.runtime === null) agent.runtime = 'attached';
         agent.status = 'ready';
         agent.remoteEnabled = true;
+        // A discovered registration key becomes the public id after the first
+        // successful enable; the row must survive that identity change.
+        if (agent.publicId && agent.id !== agent.publicId) agent.id = agent.publicId;
       } else {
         agent.remoteEnabled = false;
         if (agent.runtime === 'attached') agent.status = 'off';
@@ -1681,6 +1738,10 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
     },
     setNetwork(state) {
       network = state;
+    },
+    holdNextSourceResponses(count, delayMs = 1000) {
+      sourceHoldRemaining = Math.max(0, Math.trunc(count));
+      sourceHoldDelayMs = Math.max(0, Math.trunc(delayMs));
     },
     resetCalls() {
       calls.length = 0;

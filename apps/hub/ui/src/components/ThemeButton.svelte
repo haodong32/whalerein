@@ -15,7 +15,7 @@
   variant="ghost"
   size="sm"
   onclick={cycle}
-  aria-label={`Appearance: ${label}. Activate to change.`}
+  aria-label={`Theme: ${label}. Activate to change appearance.`}
 >
   Theme: {label}
 </Button>

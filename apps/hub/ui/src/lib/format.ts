@@ -281,12 +281,22 @@ export function canToggleAgent(agent: Agent): boolean {
   return agent.canToggle;
 }
 
+/** Largest timestamp a JavaScript Date can represent without becoming invalid. */
+const MAX_DATE_MS = 8_640_000_000_000_000;
+
+/** Accept a timestamp only when it can be formatted without inventing a date. */
+function validTimeMs(value: number | null | undefined): number | null {
+  const ms = Number(value);
+  if (!Number.isFinite(ms) || ms <= 0 || ms > MAX_DATE_MS) return null;
+  return Math.trunc(ms);
+}
+
 /** Runtime snapshot seconds since start, when the runtime sampled it. */
 export function snapshotUptimeSeconds(snapshot: RuntimeSnapshot | null): number | null {
-  if (!snapshot || snapshot.startedAtUnixMs <= 0) return null;
-  const elapsed = snapshot.generatedAtUnixMs - snapshot.startedAtUnixMs;
-  if (elapsed < 0) return null;
-  return Math.floor(elapsed / 1000);
+  const generatedAt = validTimeMs(snapshot?.generatedAtUnixMs);
+  const startedAt = validTimeMs(snapshot?.startedAtUnixMs);
+  if (generatedAt === null || startedAt === null || generatedAt < startedAt) return null;
+  return Math.floor((generatedAt - startedAt) / 1000);
 }
 
 export function formatUptime(seconds: number | null): string {
@@ -352,12 +362,12 @@ export function remoteAccessState(
   enrolled: boolean,
   restartRequired: boolean
 ): RemoteAccessState {
-  if (cloud === 'stopped') return 'error';
   if (mode === null) return 'off';
   if (mode === 'cloud' && !enrolled) return 'setup';
-  // Configuration that needs a restart outranks a runtime that still reports
-  // ready: the connection on screen is the old process, not the saved choice.
+  // Configuration that needs a restart outranks both a stale ready runtime and
+  // a link the old process already stopped: the saved choice is not live yet.
   if (restartRequired) return 'restart';
+  if (cloud === 'stopped') return 'error';
   if (cloud === 'ready') return 'on';
   if (cloud === 'connecting') return 'connecting';
   if (cloud === 'degraded') return 'degraded';
@@ -411,12 +421,13 @@ export function errorLayerLabel(layer: RecentError['layer']): string {
 }
 
 export function formatErrorTime(atUnixMs: number): string {
-  if (!atUnixMs) return 'Not reported';
+  const ms = validTimeMs(atUnixMs);
+  if (ms === null) return 'Not reported';
   return new Intl.DateTimeFormat(undefined, {
     hour: '2-digit',
     minute: '2-digit',
     second: '2-digit'
-  }).format(new Date(atUnixMs));
+  }).format(new Date(ms));
 }
 
 const PLAIN_REPLACEMENTS: Array<[RegExp, string]> = [
@@ -518,8 +529,9 @@ export function invitationDisplay(invitation: string): { text: string; isLink: b
 }
 
 export function formatExpiry(expiresAtUnixMs: number | null): string {
-  if (!expiresAtUnixMs) return 'No expiry reported';
+  const ms = validTimeMs(expiresAtUnixMs);
+  if (ms === null) return 'No expiry reported';
   return new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' }).format(
-    new Date(expiresAtUnixMs)
+    new Date(ms)
   );
 }
