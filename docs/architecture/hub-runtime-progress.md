@@ -73,3 +73,19 @@ Single source of truth for progress: this file.
 | UI-3 | High | restartRequired ignored while cloud ready | UI temp test | fixing |
 | UI-4 | Medium | poll success leaves stale row error | UI temp test | fixing |
 | UI-5 | Medium | Connecting claims devices can connect | UI temp test | fixing |
+
+## Bug hunt wave 2 findings
+
+| ID | Severity | Area | Status |
+|---|---|---|---|
+| OBS-1 | High | Proxy-Authorization not redacted | fixing |
+| OBS-2 | High | camelCase secret keys bypass redaction | fixing |
+| OBS-3 | Medium | /readyz samples probe twice, can contradict | fixing |
+| OBS-4 | Medium | source channels/watches always 0 | fixing |
+| OBS-5 | Medium | operations_total never incremented | fixing |
+| OBS-6 | Medium | logging::init no production caller | fixing |
+| OBS-7 | Medium | /metrics gauges stale; attachment families dropped | fixing |
+| REG-1 | High | revoked Standalone device cannot re-pair | pending |
+| REG-2 | Medium | build identity bypasses core redaction | fixing (redaction agent) |
+| REG-3 | Medium | cloud readiness fabricated from route presence | pending |
+| REG-4 | Medium | attachment metrics no longer exposed | pending |
