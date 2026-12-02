@@ -491,16 +491,25 @@ safe capture ID, the Access address already exposed by doctor, command counts,
 ordinal Host labels with in-process connection state, aggregate metrics, the
 retained failure's trace ID and bounded stages, and the field/redaction
 manifest. `text` is exactly those bytes decoded and `summary` is a bounded
-view rendered from the same bytes. `refresh_diagnostics()` is the only way to
-replace the capture; a failed refresh drops the previous snapshot so no stale
-preview or save action remains. `diagnostics_preview()` reads local state only
-and never writes a file or opens a channel. `export_diagnostics()` writes the
-same bytes through a staged, private local write. Message content, tool
-parameters, drafts, credentials, invitation and device tokens, private keys,
-directory names and Host/device identities are excluded. The snapshot also
-carries a local-only label-to-Host mapping for authorized directory
-decoration; those Host references are never serialized into `bytes`, `text` or
-`summary` and must not be logged or shared.
+view rendered from the same bytes. `diagnostics_snapshot_for_host()` is keyed by
+Host: it queries the Host's canonical runtime document once, and a local-only
+capture or a capture for another Host is replaced rather than reused. Repeating
+the same Host returns its captured bytes. `refresh_diagnostics()` is the only
+other way to replace the capture; a failed refresh drops the previous snapshot
+so no stale preview or save action remains. `diagnostics_preview()` reads local
+state only and never writes a file or opens a channel. `export_diagnostics()`
+writes the same bytes through a staged, private local write. The manifest names
+the `report.runtime.*` sections as well as the local fields. Message content,
+tool parameters, drafts, credentials, invitation and device tokens, PEM
+private-key blocks, directory names and Host/device identities are excluded.
+The snapshot also carries a local-only label-to-Host mapping for authorized
+directory decoration; those Host references are never serialized into `bytes`,
+`text` or `summary` and must not be logged or shared.
+
+A Host runtime document that Core cannot decode against the diagnostics schema
+is `protocol_version_incompatible` (exit 9, action `upgrade`), the same terminal
+classification as any other unsupported peer contract; it is never reported as
+an internal or retryable failure.
 
 
 Use a fresh instance for the cutover. Its identity, pins and operation history

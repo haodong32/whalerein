@@ -2,10 +2,12 @@
 //!
 //! A Host already redacts its canonical `RuntimeSnapshot`, but Core must not
 //! trust that the free-form text it receives is safe to show or export. This is
-//! intentionally limited to structural secrets: assignments, bearer tokens and
-//! URL userinfo. It never permits message content in a diagnostic field.
+//! intentionally limited to structural secrets: PEM private-key blocks,
+//! assignments, bearer tokens and URL userinfo. It never permits message
+//! content in a diagnostic field.
 
 const REDACTED: &str = "[REDACTED]";
+const REDACTED_PRIVATE_KEY: &str = "[REDACTED PRIVATE KEY]";
 
 const SENSITIVE_KEYS: &[&str] = &[
     "password",
@@ -51,7 +53,8 @@ pub(crate) fn redact_text(input: &str) -> String {
     if input.is_empty() {
         return String::new();
     }
-    let value = redact_url_userinfo(input);
+    let value = redact_pem_blocks(input);
+    let value = redact_url_userinfo(&value);
     let value = redact_bearer_tokens(&value);
     redact_assignments(&value)
 }
@@ -66,6 +69,50 @@ fn is_sensitive_key(key: &str) -> bool {
         || SENSITIVE_SUFFIXES
             .iter()
             .any(|suffix| normalized.ends_with(suffix))
+}
+
+/// Replace every complete PEM private-key block with one marker.
+///
+/// Any `BEGIN ... PRIVATE KEY ...` label counts (`PRIVATE KEY`, `RSA PRIVATE
+/// KEY`, `EC PRIVATE KEY`, `OPENSSH PRIVATE KEY`, `ENCRYPTED PRIVATE KEY`,
+/// `PGP PRIVATE KEY BLOCK`, ...). Non-key PEM blocks pass through unchanged. A
+/// block whose header has no matching `-----END ` is truncated at the header:
+/// a malformed capture must not leak a partial key body.
+fn redact_pem_blocks(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(relative) = input[cursor..].find("-----BEGIN ") {
+        let begin = cursor + relative;
+        let label_start = begin + "-----BEGIN ".len();
+        let Some(label_end_relative) = input[label_start..].find("-----") else {
+            break;
+        };
+        let label = &input[label_start..label_start + label_end_relative];
+        let header_end = label_start + label_end_relative + 5;
+        if !label.contains("PRIVATE KEY") {
+            output.push_str(&input[cursor..header_end]);
+            cursor = header_end;
+            continue;
+        }
+
+        let Some(end_relative) = input[header_end..].find("-----END ") else {
+            // An incomplete private-key block must not leak its body.
+            output.push_str(&input[cursor..begin]);
+            output.push_str(REDACTED_PRIVATE_KEY);
+            return output;
+        };
+        let end = header_end + end_relative;
+        let end_label_start = end + "-----END ".len();
+        let block_end = input[end_label_start..]
+            .find("-----")
+            .map(|relative| end_label_start + relative + 5)
+            .unwrap_or(input.len());
+        output.push_str(&input[cursor..begin]);
+        output.push_str(REDACTED_PRIVATE_KEY);
+        cursor = block_end;
+    }
+    output.push_str(&input[cursor..]);
+    output
 }
 
 fn redact_url_userinfo(input: &str) -> String {
@@ -345,5 +392,46 @@ mod tests {
     fn redaction_is_idempotent() {
         let once = redact_text("Authorization: Bearer top-secret password=hunter2");
         assert_eq!(redact_text(&once), once);
+    }
+
+    #[test]
+    fn every_pem_private_key_label_is_redacted_with_its_body() {
+        let body = "MIIEowIBAAKCAQEAprivatebody";
+        for label in [
+            "PRIVATE KEY",
+            "RSA PRIVATE KEY",
+            "EC PRIVATE KEY",
+            "DSA PRIVATE KEY",
+            "OPENSSH PRIVATE KEY",
+            "ENCRYPTED PRIVATE KEY",
+            "PGP PRIVATE KEY BLOCK",
+        ] {
+            let pem =
+                format!("before\n-----BEGIN {label}-----\n{body}\n-----END {label}-----\nafter");
+            let output = redact_text(&pem);
+            assert!(!output.contains(body), "{label} leaked its body: {output}");
+            assert!(
+                output.contains(REDACTED_PRIVATE_KEY),
+                "{label} was not replaced: {output}"
+            );
+            assert!(output.starts_with("before\n"), "{label}: {output}");
+            assert!(output.ends_with("\nafter"), "{label}: {output}");
+            assert_eq!(redact_text(&output), output, "{label} is not idempotent");
+        }
+    }
+
+    #[test]
+    fn public_pem_blocks_are_preserved_but_malformed_private_keys_are_not() {
+        let certificate = "-----BEGIN CERTIFICATE-----\nMIIBcert\n-----END CERTIFICATE-----";
+        assert_eq!(redact_text(certificate), certificate);
+
+        let label = "RSA PRIVATE KEY";
+        let truncated = format!("before\n-----BEGIN {label}-----\nMIIEow");
+        let output = redact_text(&truncated);
+        assert!(!output.contains("MIIEow"), "{output}");
+        assert_eq!(output, format!("before\n{REDACTED_PRIVATE_KEY}"));
+
+        let unlabelled = "-----BEGIN -----\nbody";
+        assert_eq!(redact_text(unlabelled), unlabelled);
     }
 }

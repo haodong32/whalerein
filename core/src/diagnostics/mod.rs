@@ -558,6 +558,34 @@ mod tests {
                 snapshot.summary
             );
         }
+        // The captured document is self-describing: every runtime field the
+        // Host-backed report writes is named in its manifest.
+        let document: serde_json::Value = serde_json::from_slice(&snapshot.bytes).unwrap();
+        let fields = document["fields"].as_array().unwrap();
+        for field in [
+            "report.runtime.schema_version",
+            "report.runtime.generated_at_unix_ms",
+            "report.runtime.started_at_unix_ms",
+            "report.runtime.build.name",
+            "report.runtime.build.version",
+            "report.runtime.build.target",
+            "report.runtime.build.profile",
+            "report.runtime.build.git_commit",
+            "report.runtime.cloud.state",
+            "report.runtime.cloud.authority",
+            "report.runtime.cloud.reconnects",
+            "report.runtime.cloud.last_ready_unix_ms",
+            "report.runtime.cloud.last_error",
+            "report.runtime.sources",
+            "report.runtime.channels",
+            "report.runtime.watches",
+            "report.runtime.recent_errors",
+        ] {
+            assert!(
+                fields.iter().any(|value| value == field),
+                "manifest is missing {field}"
+            );
+        }
     }
 
     #[test]

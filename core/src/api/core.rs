@@ -161,6 +161,17 @@ fn wire_question_phase(phase: QuestionPhase) -> i32 {
     }
 }
 
+/// One redacted capture plus the Host whose runtime facts it includes.
+///
+/// The capture is keyed by Host so a later request for a different Host cannot
+/// reuse a previous Host's runtime view, and a local-only capture (no Host
+/// query) cannot satisfy a Host-aware request.
+struct DiagnosticCapture {
+    /// `Some` only when this capture queried that Host's runtime snapshot.
+    host_id: Option<String>,
+    snapshot: Arc<DiagnosticsSnapshot>,
+}
+
 #[derive(Clone)]
 pub struct Core {
     options: CoreOptions,
@@ -168,7 +179,7 @@ pub struct Core {
     pub(crate) runtime: Arc<Runtime>,
     pub(crate) diagnostics: Arc<Diagnostics>,
     /// The one immutable redacted capture consumed by preview, save and share.
-    diagnostic_capture: Arc<Mutex<Option<Arc<DiagnosticsSnapshot>>>>,
+    diagnostic_capture: Arc<Mutex<Option<DiagnosticCapture>>>,
     #[cfg(any(test, feature = "test-support"))]
     fail_diagnostic_capture: Arc<AtomicBool>,
     identity: Arc<Mutex<Option<Arc<crate::security::device::DeviceIdentity>>>>,
@@ -2793,12 +2804,12 @@ impl Core {
                 ))
             }
         };
-        RuntimeSnapshot::from_wire_json(&view.snapshot).map_err(|_| {
-            CoreError::Internal(
-                "Host runtime snapshot does not match the diagnostics schema; upgrade this client or the Host"
-                    .into(),
-            )
-        })
+        RuntimeSnapshot::from_wire_json(&view.snapshot)
+            // A Host that serves a document this Core cannot decode is speaking
+            // an unsupported diagnostics contract, not experiencing a transient
+            // internal failure. Terminal `protocol_version_incompatible` (exit
+            // 9, `upgrade`) tells the user to align client and Host versions.
+            .map_err(|_| CoreError::ProtocolIncompatible)
     }
 
     /// Ensure the channel is negotiated and return its routed version.
@@ -4969,20 +4980,23 @@ impl Core {
             .diagnostic_capture
             .lock()
             .expect("diagnostic capture lock");
-        if let Some(snapshot) = capture.as_ref() {
-            return Ok((**snapshot).clone());
+        if let Some(existing) = capture.as_ref() {
+            return Ok((*existing.snapshot).clone());
         }
         let snapshot = Arc::new(self.build_diagnostic_snapshot()?);
-        *capture = Some(snapshot.clone());
+        *capture = Some(DiagnosticCapture {
+            host_id: None,
+            snapshot: snapshot.clone(),
+        });
         Ok((*snapshot).clone())
     }
 
     /// The diagnostic capture for one Host, including its runtime snapshot.
     ///
-    /// On the first call this queries the Host's canonical runtime view and
-    /// captures it once; later calls return those exact bytes until
-    /// [`Core::refresh_diagnostics`] is called. The CLI renders and exports the
-    /// returned bytes exactly once.
+    /// The capture is keyed by Host. Repeating the same Host returns the exact
+    /// captured bytes; a local-only capture or a capture for another Host is
+    /// replaced by a fresh one for `host_id`. Only an explicit
+    /// [`Core::refresh_diagnostics`] replaces it again.
     pub async fn diagnostics_snapshot_for_host(
         &self,
         host_id: &str,
@@ -4992,16 +5006,11 @@ impl Core {
                 .diagnostic_capture
                 .lock()
                 .expect("diagnostic capture lock");
-            if let Some(snapshot) = capture.as_ref() {
-                // A local-only capture (for example from diagnostics_snapshot)
-                // cannot satisfy a Host-aware doctor call; replace it below.
-                let has_runtime = serde_json::from_str::<serde_json::Value>(&snapshot.text)
-                    .ok()
-                    .and_then(|document| document["report"]["runtime"].as_object().cloned())
-                    .is_some();
-                if has_runtime {
-                    return Ok((**snapshot).clone());
-                }
+            if let Some(existing) = capture
+                .as_ref()
+                .filter(|existing| existing.host_id.as_deref() == Some(host_id))
+            {
+                return Ok((*existing.snapshot).clone());
             }
         }
         let (mut report, cache_warning) = self.doctor_with_cache_status()?;
@@ -5011,14 +5020,23 @@ impl Core {
             .diagnostic_capture
             .lock()
             .expect("diagnostic capture lock");
-        if let Some(existing) = capture.as_ref() {
-            return Ok((**existing).clone());
+        // Another caller may have captured this same Host while this one was
+        // building; keep that immutable capture. A capture for a different Host
+        // never satisfies this request and is replaced.
+        if let Some(existing) = capture
+            .as_ref()
+            .filter(|existing| existing.host_id.as_deref() == Some(host_id))
+        {
+            return Ok((*existing.snapshot).clone());
         }
-        *capture = Some(snapshot.clone());
+        *capture = Some(DiagnosticCapture {
+            host_id: Some(host_id.to_owned()),
+            snapshot: snapshot.clone(),
+        });
         Ok((*snapshot).clone())
     }
 
-    /// Take a new capture, replacing any previous snapshot.
+    /// Take a new local capture, replacing any previous snapshot.
     ///
     /// A failed capture clears the previous snapshot before returning the
     /// error, so no stale preview or share action can expose older bytes.
@@ -5029,7 +5047,10 @@ impl Core {
             .expect("diagnostic capture lock");
         *capture = None;
         let snapshot = Arc::new(self.build_diagnostic_snapshot()?);
-        *capture = Some(snapshot.clone());
+        *capture = Some(DiagnosticCapture {
+            host_id: None,
+            snapshot: snapshot.clone(),
+        });
         Ok((*snapshot).clone())
     }
 

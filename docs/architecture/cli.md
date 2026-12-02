@@ -50,13 +50,20 @@ and never reads a cached value; a Host that cannot be reached keeps its current
 state instead of failing the command. A device-only network loss changes this
 local status without changing `host list` presence.
 
-`doctor` consumes the selected Host's canonical `RuntimeSnapshot` through one
+`doctor` captures one immutable, redacted document. When an authorized Host
+resolves, it consumes that Host's canonical `RuntimeSnapshot` through one
 diagnostics query and renders its build, uptime, Cloud, source, channel, watch
 and recent-error sections together with local unfinished-command counts. It does
-not re-probe sources or infer them from the Host directory. A Host that cannot
-answer is an explicit `unavailable` failure with no capture or file written.
-`host list` and `host status` remain on `ConnectionSnapshot`; they never substitute
-the runtime snapshot for connection truth.
+not re-probe sources or infer them from the Host directory. A resolved Host that
+cannot answer is an explicit `unavailable` failure with no capture or file
+written. When no authorized, paired or unambiguous Host is available (before
+pairing, after revocation or while Access is unreachable), doctor still captures
+and renders the local facts and marks the runtime section unavailable instead of
+failing. `--export` inspects its explicit destination first: a directory,
+symbolic link or other unsafe target is `invalid_argument` before any Host
+resolution, so a degraded Host cannot mask it. `host list` and `host status`
+remain on `ConnectionSnapshot`; they never substitute the runtime snapshot for
+connection truth.
 
 `session show` stays the finite metadata summary. `session history` is the
 independent committed-history entry point. It performs one bounded Core page

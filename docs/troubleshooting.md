@@ -48,10 +48,11 @@ contents or names, local paths, raw cursors or credentials. Diagnostic delivery
 is bounded and best effort so a slow stderr cannot change the command result.
 
 `whalerein doctor` reads the selected Host's canonical runtime snapshot plus local
-unfinished-command counts; `whalerein host list` checks authorization and
-broker-derived presence, and `host status` stays on the local connection snapshot.
-Export with `whalerein doctor --export <file>` after review/confirmation. Follow the
-[diagnostic privacy rules](security.md#diagnostics).
+unfinished-command counts; without an available paired Host it still captures the
+local facts and marks the runtime section unavailable. `whalerein host list` checks
+authorization and broker-derived presence, and `host status` stays on the local
+connection snapshot. Export with `whalerein doctor --export <file>` after
+review/confirmation. Follow the [diagnostic privacy rules](security.md#diagnostics).
 
 ## Symptoms
 

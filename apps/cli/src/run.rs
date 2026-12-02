@@ -2185,19 +2185,26 @@ async fn doctor(
     cli: &Execution,
     export: Option<&std::path::Path>,
 ) -> Result<CliOutcome, CoreError> {
-    // The Host owns the runtime facts. Resolve one explicit/default Host and
-    // ask for its canonical snapshot; a Host that cannot answer leaves no
-    // capture and no file to share.
-    let host = core.resolve_operation_host(cli.host.as_deref()).await?;
-    // Capture once before inspecting the destination. A failed capture returns
-    // an error and leaves no file to share.
-    let snapshot = core.diagnostics_snapshot_for_host(&host).await?;
+    // An explicit export destination is caller input: refuse an unsafe target
+    // before any Host read so a missing or degraded Host cannot mask it.
+    let export = match export {
+        Some(path) => match core.diagnostic_export_target(path) {
+            Ok(target) => Some((path, target)),
+            Err(error) => return Ok(export_failure(command, error)),
+        },
+        None => None,
+    };
+    // The Host owns the runtime facts, but its absence must not make local
+    // diagnostics unavailable. Ask the resolvable Host for one canonical
+    // capture; when no authorized, paired or unambiguous Host is available,
+    // fall back to the local-only capture with the runtime section unavailable.
+    let snapshot = match core.resolve_operation_host(cli.host.as_deref()).await {
+        Ok(host) => core.diagnostics_snapshot_for_host(&host).await?,
+        Err(error) if doctor_can_degrade_without_host(&error) => core.diagnostics_snapshot()?,
+        Err(error) => return Err(error),
+    };
     match export {
-        Some(path) => {
-            let target = match core.diagnostic_export_target(path) {
-                Ok(target) => target,
-                Err(error) => return Ok(export_failure(command, error)),
-            };
+        Some((path, target)) => {
             let mode = match export_consent(
                 command,
                 cli.yes,
@@ -2231,6 +2238,37 @@ async fn doctor(
             ))
         }
     }
+}
+
+/// Whether a failed Host resolution may degrade to a local diagnostic capture.
+///
+/// A missing or expired pairing, a revoked device, an unreachable or incomplete
+/// directory, a stale or unauthorized default Host and an ambiguous multi-Host
+/// directory all mean a runtime snapshot cannot be named. Local disk facts are
+/// still useful and must be captured. A malformed local configuration, an
+/// invalid argument or an internal failure is not a degraded-Host condition and
+/// stays a real error.
+fn doctor_can_degrade_without_host(error: &CoreError) -> bool {
+    matches!(
+        error,
+        CoreError::NotPaired
+            | CoreError::NotFound(_)
+            | CoreError::Unavailable(_)
+            | CoreError::Timeout
+            | CoreError::HostOffline
+            | CoreError::Conflict(_)
+            | CoreError::Unauthorized
+            | CoreError::AuthenticationRequired
+            | CoreError::AuthorizationExpired
+            | CoreError::Revoked
+            | CoreError::RevokedRetentionUnverified
+            | CoreError::AuthorityClosed(_)
+            | CoreError::Api { code: None, .. }
+            | CoreError::Api {
+                code: Some(whalerein_proto::ErrorCode::Unavailable),
+                ..
+            }
+    )
 }
 
 /// Decide whether a diagnostic destination may be created or replaced.
@@ -3613,6 +3651,70 @@ mod instance_command_tests {
     }
 
     #[tokio::test]
+    async fn doctor_without_a_paired_host_captures_local_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_standalone_config(dir.path());
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+
+        let outcome = execute(&config, secrets, &["doctor"]).await;
+        assert_eq!(outcome.exit, 0, "{outcome:?}");
+        let data = outcome.to_json();
+        assert_eq!(data["data"]["schema"], "whalerein/v1");
+        assert!(data["data"]["runtime"].is_null(), "{data}");
+        assert!(data["data"]["address"].is_null(), "{data}");
+        assert_eq!(data["data"]["commands"]["non_terminal"], 0);
+        assert!(!data["data"]["capture_id"].as_str().unwrap().is_empty());
+        assert!(outcome
+            .render()
+            .contains("Host runtime: unavailable (no Host query)"));
+    }
+
+    #[tokio::test]
+    async fn doctor_export_without_a_paired_host_writes_the_local_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_standalone_config(dir.path());
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let path = dir.path().join("local-report.json");
+
+        let outcome = execute(
+            &config,
+            secrets,
+            &["doctor", "--export", path.to_str().unwrap(), "--yes"],
+        )
+        .await;
+        assert_eq!(outcome.exit, 0, "{outcome:?}");
+        let bundle: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(bundle["schema"], "whalerein/v1");
+        assert!(bundle["report"]["runtime"].is_null(), "{bundle}");
+        assert_eq!(
+            bundle["fields"],
+            serde_json::to_value(whalerein_core::api::ExportManifest::fields()).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_rejects_an_invalid_export_target_before_host_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_standalone_config(dir.path());
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let directory = dir.path().join("reports");
+        std::fs::create_dir(&directory).unwrap();
+
+        // Unpaired: a Host-resolution-first doctor would report not_paired and
+        // hide the invalid destination.
+        let outcome = execute(
+            &config,
+            secrets,
+            &["doctor", "--export", directory.to_str().unwrap(), "--yes"],
+        )
+        .await;
+        assert_eq!(outcome.exit, 2, "{outcome:?}");
+        assert_eq!(outcome.to_json()["error"]["code"], "invalid_argument");
+        assert!(directory.is_dir());
+    }
+
+    #[tokio::test]
     async fn doctor_export_creates_a_new_private_file_without_consent() {
         let dir = tempfile::tempdir().unwrap();
         let config = write_standalone_config(dir.path());
@@ -3841,6 +3943,24 @@ mod instance_command_tests {
         assert_eq!(outcome.exit, 5, "{outcome:?}");
         assert_eq!(outcome.to_json()["error"]["code"], "unavailable");
         assert!(!outcome.render().contains("Diagnostic snapshot"));
+    }
+
+    #[tokio::test]
+    async fn doctor_maps_a_runtime_snapshot_schema_mismatch_to_protocol_incompatible() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_standalone_config(dir.path());
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let access = pair_standalone_host(&config, secrets.clone()).await;
+        access.host.lock().unwrap().runtime_snapshot =
+            Some(r#"{"schema_version":1,"generated_at_unix_ms":1}"#.into());
+
+        let outcome = execute(&config, secrets, &["doctor", "--host", "host-1"]).await;
+        assert_eq!(outcome.exit, 9, "{outcome:?}");
+        assert_eq!(
+            outcome.to_json()["error"]["code"],
+            "protocol_version_incompatible"
+        );
+        assert_eq!(outcome.to_json()["error"]["action"], "upgrade");
     }
 
     #[tokio::test]
