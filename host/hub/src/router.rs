@@ -1793,6 +1793,14 @@ impl Hub {
         Ok(WatchHandle { events: receiver })
     }
 
+    /// Test-only: drop live adapter handles without touching stored instance
+    /// availability or session staleness, so a test can simulate an agent
+    /// process that vanished between heartbeats.
+    #[cfg(test)]
+    pub(crate) fn forget_live_instances_for_test(&self) {
+        self.registry.clear_live();
+    }
+
     /// Close the Hub: stop publication, mark instances offline and release the
     /// single-writer lock. Already committed journal rows remain recoverable.
     pub fn close(&self) {

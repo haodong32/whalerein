@@ -5433,6 +5433,342 @@ async fn a_cached_attachment_is_rejected_after_the_session_becomes_stale() {
 }
 
 #[tokio::test]
+async fn a_cached_attachment_survives_an_unavailable_instance_until_recovery() {
+    let fixture = attachment_fixture().await;
+    let (access, requests, server) = serve_owned_attachment_access(204).await;
+    fixture.router.set_access(access);
+    let first = fixture.open().await.unwrap();
+    let first_key = first.object.as_ref().unwrap().key.clone();
+    let first_object = first
+        .object
+        .as_ref()
+        .unwrap()
+        .object
+        .as_ref()
+        .unwrap()
+        .object_id
+        .clone();
+    let authority = fixture
+        .hub
+        .authority()
+        .expect("authority")
+        .authority
+        .as_str()
+        .to_string();
+
+    // The agent process vanished between heartbeats: the live adapter handle is
+    // gone while the instance and its sessions stay stored and non-stale.
+    fixture.hub.forget_live_instances_for_test();
+    let fresh = fixture.reseal(Some(5));
+    let (code, _) = open_attachment_metadata(
+        &fixture.router,
+        &fixture.device_id,
+        &fixture.session_id,
+        &fresh,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code, whalerein_proto::ErrorCode::InstanceUnavailable);
+
+    let rows = fixture
+        .hub
+        .store()
+        .attachment_objects_for_session(&authority, &fixture.session_id)
+        .unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "a transient outage must not evict the durable cache row"
+    );
+    assert_eq!(rows[0].object_id, first_object);
+    {
+        let captured = requests.lock().unwrap();
+        assert_eq!(
+            delete_requests(&captured),
+            0,
+            "no Access object may be released for a transient outage"
+        );
+        assert!(
+            fence_requests(&captured).is_empty(),
+            "a transient outage must not fence the conversation scope"
+        );
+        assert_eq!(reserve_requests(&captured), 1);
+    }
+
+    // The agent reconnects under the same registration and incarnation.
+    fixture
+        .hub
+        .attach_candidate(
+            "synthetic",
+            &fixture.adapter.candidate("reg-a").expect("candidate"),
+        )
+        .await
+        .expect("recover");
+    let recovered = fixture.reseal(Some(5));
+    let second = open_attachment_metadata(
+        &fixture.router,
+        &fixture.device_id,
+        &fixture.session_id,
+        &recovered,
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.object.as_ref().unwrap().key, first_key);
+    let captured = requests.lock().unwrap();
+    assert_eq!(
+        reserve_requests(&captured),
+        1,
+        "the recovered open is a cache hit, not a new reserve"
+    );
+    assert_eq!(delete_requests(&captured), 0);
+    assert!(fence_requests(&captured).is_empty());
+    drop(captured);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_cached_attachment_survives_a_stale_session_until_recovery() {
+    let fixture = attachment_fixture().await;
+    let (access, requests, server) = serve_owned_attachment_access(204).await;
+    fixture.router.set_access(access);
+    let first = fixture.open().await.unwrap();
+    let first_key = first.object.as_ref().unwrap().key.clone();
+    let authority = fixture
+        .hub
+        .authority()
+        .expect("authority")
+        .authority
+        .as_str()
+        .to_string();
+
+    // An inventory page that did not name this session marks it stale without
+    // deleting it. The cached object is still authorized.
+    fixture
+        .hub
+        .store()
+        .mark_sessions_stale(&authority, "reg-a")
+        .expect("stale");
+    let fresh = fixture.reseal(Some(5));
+    let (code, _) = open_attachment_metadata(
+        &fixture.router,
+        &fixture.device_id,
+        &fixture.session_id,
+        &fresh,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code, whalerein_proto::ErrorCode::Conflict);
+
+    let rows = fixture
+        .hub
+        .store()
+        .attachment_objects_for_session(&authority, &fixture.session_id)
+        .unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "a stale session must not evict the durable cache row"
+    );
+    {
+        let captured = requests.lock().unwrap();
+        assert_eq!(delete_requests(&captured), 0);
+        assert!(
+            fence_requests(&captured).is_empty(),
+            "a stale session must not fence the conversation scope"
+        );
+        assert_eq!(reserve_requests(&captured), 1);
+    }
+
+    // A complete inventory page names the session again and clears staleness.
+    fixture
+        .hub
+        .refresh_inventory(&fixture.instance)
+        .await
+        .expect("refresh inventory");
+    let recovered = fixture.reseal(Some(5));
+    let second = open_attachment_metadata(
+        &fixture.router,
+        &fixture.device_id,
+        &fixture.session_id,
+        &recovered,
+    )
+    .await
+    .unwrap();
+    assert_eq!(second.object.as_ref().unwrap().key, first_key);
+    let captured = requests.lock().unwrap();
+    assert_eq!(
+        reserve_requests(&captured),
+        1,
+        "the recovered open is a cache hit, not a new reserve"
+    );
+    assert_eq!(delete_requests(&captured), 0);
+    assert!(fence_requests(&captured).is_empty());
+    drop(captured);
+    server.abort();
+}
+
+#[tokio::test]
+async fn revoking_device_a_keeps_device_bs_cached_object_reusable() {
+    let fixture = attachment_fixture().await;
+    let (access, requests, server) = serve_owned_attachment_access(204).await;
+    fixture.router.set_access(access);
+
+    // Device A materializes its own object.
+    let a_metadata = fixture.open().await.unwrap();
+    let a_object = a_metadata
+        .object
+        .as_ref()
+        .unwrap()
+        .object
+        .as_ref()
+        .unwrap()
+        .object_id
+        .clone();
+
+    // Device B is a second grant scope with its own object in the same
+    // conversation.
+    let tablet = DeviceId::parse("tablet").unwrap();
+    fixture
+        .hub
+        .admit_cloud_device(
+            &tablet,
+            crate::PublicKeyRef::from_public_key(b"tablet"),
+            Rights::FULL,
+        )
+        .unwrap();
+    let session = crate::PublicSessionId::from_hex(&fixture.session_id).unwrap();
+    let scope = fixture
+        .router
+        .attachment_scope(tablet.as_str(), Some(&session), None)
+        .unwrap();
+    let b_handle = fixture
+        .router
+        .seal_attachment(&scope, &fixture_native(Some(5)));
+    let b_metadata =
+        open_attachment_metadata(&fixture.router, &tablet, &fixture.session_id, &b_handle)
+            .await
+            .unwrap();
+    let b_key = b_metadata.object.as_ref().unwrap().key.clone();
+    let b_object = b_metadata
+        .object
+        .as_ref()
+        .unwrap()
+        .object
+        .as_ref()
+        .unwrap()
+        .object_id
+        .clone();
+    assert_ne!(a_object, b_object);
+    assert_eq!(reserve_requests(&requests.lock().unwrap()), 2);
+
+    // Revoke A exactly like the owner revocation path: the grant dies first,
+    // then A's objects are released.
+    let authority = fixture
+        .hub
+        .authority()
+        .expect("authority")
+        .authority
+        .as_str()
+        .to_string();
+    let grant = fixture
+        .hub
+        .store()
+        .active_grant_for_device(&authority, fixture.device_id.as_str())
+        .unwrap()
+        .expect("device A grant");
+    assert!(fixture
+        .hub
+        .revoke_grant(&grant.grant_id, "test revocation")
+        .unwrap());
+    let removed = fixture
+        .router
+        .delete_device_attachments(fixture.device_id.as_str())
+        .await;
+    assert_eq!(removed, 1);
+
+    {
+        let captured = requests.lock().unwrap();
+        assert_eq!(
+            delete_requests(&captured),
+            1,
+            "only the revoked device's Access object is released"
+        );
+        assert!(
+            fence_requests(&captured).is_empty(),
+            "device revocation must not fence the shared conversation scope"
+        );
+        assert_eq!(reserve_requests(&captured), 2);
+    }
+
+    // Only A's row is gone; B's object is untouched.
+    let rows = fixture
+        .hub
+        .store()
+        .attachment_objects_for_session(&authority, &fixture.session_id)
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].device_id, tablet.as_str());
+    assert_eq!(rows[0].object_id, b_object);
+
+    // A is denied.
+    let (code, _) = open_attachment_metadata(
+        &fixture.router,
+        &fixture.device_id,
+        &fixture.session_id,
+        &fixture.handle,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            code,
+            whalerein_proto::ErrorCode::Forbidden | whalerein_proto::ErrorCode::Internal
+        ),
+        "the revoked device is denied: {code:?}"
+    );
+    let a_handle = fixture.reseal(Some(5));
+    assert!(
+        open_attachment_metadata(
+            &fixture.router,
+            &fixture.device_id,
+            &fixture.session_id,
+            &a_handle
+        )
+        .await
+        .is_err(),
+        "the revoked device stays denied even with a fresh handle"
+    );
+
+    // B still reads its cached object without a new reserve.
+    let b_again =
+        open_attachment_metadata(&fixture.router, &tablet, &fixture.session_id, &b_handle)
+            .await
+            .unwrap();
+    assert_eq!(b_again.object.as_ref().unwrap().key, b_key);
+    assert_eq!(
+        b_again
+            .object
+            .as_ref()
+            .unwrap()
+            .object
+            .as_ref()
+            .unwrap()
+            .object_id,
+        b_object
+    );
+    let captured = requests.lock().unwrap();
+    assert_eq!(
+        reserve_requests(&captured),
+        2,
+        "device B reuses its own cached object"
+    );
+    assert_eq!(delete_requests(&captured), 1);
+    assert!(fence_requests(&captured).is_empty());
+    drop(captured);
+    server.abort();
+}
+
+#[tokio::test]
 async fn a_cached_attachment_is_rejected_after_shared_store_consent_is_revoked() {
     let fixture = attachment_fixture_with_store(
         crate::StoreKind::Shared {
@@ -6057,7 +6393,10 @@ async fn revoking_a_device_releases_its_objects() {
     assert_eq!(removed, 1);
     let captured = requests.lock().unwrap();
     assert_eq!(delete_requests(&captured), 1);
-    assert_eq!(fence_requests(&captured).len(), 1);
+    assert!(
+        fence_requests(&captured).is_empty(),
+        "device revocation releases only its own objects; Access enforces the          device grant per object, so the shared scope stays valid for other devices"
+    );
     drop(captured);
     server.abort();
 }

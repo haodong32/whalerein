@@ -525,27 +525,6 @@ async fn purge_attachment_rows_with(
     removed
 }
 
-async fn fence_scope_with(
-    access: Option<&crate::transport::access::AccessClient>,
-    identity: &HostIdentity,
-    host_id: &str,
-    scope: &str,
-) {
-    let Some(access) = access else {
-        return;
-    };
-    if let Err(error) = access
-        .fence_attachment_scope(host_id, scope, identity)
-        .await
-    {
-        eprintln!(
-            "attachment fence failed scope={} class={}",
-            hex::encode(&sha256_bytes(scope.as_bytes())[..8]),
-            HostRouter::access_error_label(&error)
-        );
-    }
-}
-
 async fn purge_device_attachments_with(
     hub: &Hub,
     authority: &crate::types::AuthorityId,
@@ -559,10 +538,15 @@ async fn purge_device_attachments_with(
         .store()
         .attachment_objects_for_device(authority.as_str(), device_id)
         .unwrap_or_default();
-    let mut scopes: Vec<String> = rows.iter().map(|row| row.session_id.clone()).collect();
-    scopes.sort();
-    scopes.dedup();
-    let removed = purge_attachment_rows_with(
+    // Device revocation only releases the revoked device's own rows and
+    // Access objects. Access already enforces object ownership per device and
+    // commits a grant revocation before it disconnects the device and notifies
+    // this Host (docs/architecture.md, "Security and recovery"), so by the time
+    // this cleanup runs the revoked device can no longer read its object from
+    // Access either. Fencing the shared conversation scope here would add no
+    // protection for that device while invalidating every other device's
+    // cached objects in the same conversation.
+    purge_attachment_rows_with(
         hub,
         authority,
         access,
@@ -571,13 +555,7 @@ async fn purge_device_attachments_with(
         &rows,
         verify_cache,
     )
-    .await;
-    for scope in scopes {
-        if !scope.is_empty() {
-            fence_scope_with(access, identity, host_id, &scope).await;
-        }
-    }
-    removed
+    .await
 }
 
 async fn run_attachment_maintenance(hub: std::sync::Weak<Hub>, metrics: Arc<AttachmentMetrics>) {
@@ -2640,9 +2618,10 @@ impl HostRouter {
             )
         })?;
         // Both the cache-hit and the materialize path run this exact check. A
-        // cached object must never outlive a revoked grant, a deleted or stale
-        // session, an unchecked instance, hidden inventory or withdrawn
-        // shared-store consent.
+        // cached object must never outlive a revoked grant, a deleted session,
+        // an unchecked instance, hidden inventory or withdrawn shared-store
+        // consent. A transiently unavailable instance or stale session only
+        // rejects the open; it does not invalidate the object.
         let (binding, _grant, instance, _target_session, _attached) = match self
             .hub
             .attachment_target(device, &session.session_id)
@@ -2650,18 +2629,21 @@ impl HostRouter {
         {
             Ok(target) => target,
             Err(error) => {
-                // A cached object must not outlive the visibility that
-                // authorized it. When the session, instance or shared
-                // store consent is no longer valid, release the cached
-                // objects and fence the conversation scope before
+                // Permanent authorization loss (the instance is no longer
+                // checked, inventory visibility or shared-store consent
+                // changed, or the session is gone) releases the cached
+                // objects and fences the conversation scope before
                 // rejecting the open.
+                //
+                // Transient target failures are different: an offline
+                // instance or a temporarily stale session says nothing
+                // about whether the cached object is still authorized.
+                // Evicting it would turn a short agent restart into a
+                // cache-wide invalidation, so those errors only reject
+                // this open.
                 if matches!(
                     error,
-                    HubError::NotChecked
-                        | HubError::ScopeDenied
-                        | HubError::StaleTarget
-                        | HubError::SessionNotFound
-                        | HubError::InstanceUnavailable
+                    HubError::NotChecked | HubError::ScopeDenied | HubError::SessionNotFound
                 ) {
                     self.delete_session_attachments(&session.session_id).await;
                 }
@@ -3391,7 +3373,14 @@ impl HostRouter {
     }
 
     /// Delete every cached object bound to one device, used when a grant is
-    /// revoked. Each conversation scope that had rows is fenced too.
+    /// revoked.
+    ///
+    /// Only the revoked device's rows and Access objects are released. The
+    /// shared conversation scope is deliberately left unfenced: Access commits
+    /// the grant revocation before notifying this Host and enforces ownership
+    /// per object, so fencing the scope would add no protection for the revoked
+    /// device while invalidating other devices' cached objects in the same
+    /// conversation.
     pub async fn delete_device_attachments(&self, device_id: &str) -> usize {
         let Some(binding) = self.hub.authority() else {
             return 0;
