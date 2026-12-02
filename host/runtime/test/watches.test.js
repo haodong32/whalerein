@@ -18,12 +18,12 @@ class Source extends SourceAdapter {
   watch(id,sink){this.sinks.set(id,sink);return {close:()=>{this.closed++;this.sinks.delete(id)}}}
   async readHistory(id){return {session:{session_id:id},batch:{from_cursor:'bookmark:start',to_cursor:'bookmark:alpha',batch_id:'record:alpha',changes:[]},cut_cursor:'bookmark:alpha',complete:true}}
 }
-function fixture(access={connected:true,published:[],liveTopic:'whalerein/v1/h/h/live',async publishEvent(value){this.published.push(value)},async publishLive(value){this.published.push(value);return true}},source=new Source(),config={},identity=generateKeypair()) {
+function fixture(access={connected:true,published:[],liveTopic:'whalerein/v1/h/h/live',async publishEvent(value){this.published.push(value)},async publishLive(value){this.published.push(value);return true}},source=new Source(),config={},identity=generateKeypair(),onSessionGone=null) {
   let now=100
   const store=new StateStore({path:':memory:'})
   const security=new SecurityManager({hostId:'h',identity:generateKeypair(),store,codec:codec(),now:()=>now})
   const channel=establishChannel({hostId:'h',deviceId:'d',security,store,identity})
-  const events=new WatchedEvents({hostId:'h',store,security,adapter:source,access,config,codec:codec(),now:()=>now})
+  const events=new WatchedEvents({hostId:'h',store,security,adapter:source,access,config,codec:codec(),now:()=>now,onSessionGone})
   events.start()
   return {events,source,store,security,channel,access,config,identity,advance:ms=>{now+=ms}}
 }
@@ -1202,4 +1202,51 @@ test('a transient version failure leaves the observation active and its data sta
   await assert.rejects(ctx.events.versions('d', ctx.channel.channelId, 's'), error => error.code === 'unavailable')
   assert.equal(ctx.events.describe().watches, 1, 'a transient failure never closes the observation')
   assert.deepEqual(ctx.events.observingDeviceIds(), ['d'])
+})
+
+test('a proven session deletion notifies the attachment session hook exactly once', async (t) => {
+  const gone = []
+  const ctx = fixture(undefined, undefined, {}, undefined, (sessionId) => { gone.push(sessionId) })
+  t.after(async () => { await ctx.events.stop(); ctx.store.close() })
+  const watch = await ctx.events.watch('d', ctx.channel.channelId, 's', undefined, CONV)
+  ctx.source.readState = async () => {
+    const error = new Error('session gone')
+    error.code = 'not_found'
+    throw error
+  }
+  await assert.rejects(ctx.events.versions('d', ctx.channel.channelId, 's'), error => error.code === 'not_found')
+  assert.deepEqual(gone, ['s'], 'the Host fences the conversation scope on session_deleted')
+  const outer = codec().decode('whalerein.v1.EventEnvelope', ctx.access.published[0])
+  const payload = openEventEnvelope({ envelope: outer, cipher: ctx.channel.cipher, hostId: 'h', deviceId: 'd' })
+  assert.equal(payload.watch_closed.watch_id, watch.watch_id)
+  assert.equal(payload.watch_closed.reason, 'session_deleted')
+})
+
+test('a watch registration rejected as not_found notifies the session hook', async (t) => {
+  const gone = []
+  const source = new Source()
+  source.watch = () => {
+    const error = new Error('session gone')
+    error.code = 'not_found'
+    throw error
+  }
+  const ctx = fixture(undefined, source, {}, undefined, (sessionId) => { gone.push(sessionId) })
+  t.after(async () => { await ctx.events.stop(); ctx.store.close() })
+  await assert.rejects(
+    ctx.events.watch('d', ctx.channel.channelId, 's', undefined, CONV),
+    error => error.code === 'not_found',
+  )
+  assert.deepEqual(gone, ['s'])
+  // A different fatal code is a revocation, not a session deletion: the
+  // attachment scope must not be fenced for it.
+  source.watch = () => {
+    const error = new Error('revoked')
+    error.code = 'forbidden'
+    throw error
+  }
+  await assert.rejects(
+    ctx.events.watch('d', ctx.channel.channelId, 's2', undefined, CONV),
+    error => error.code === 'forbidden',
+  )
+  assert.deepEqual(gone, ['s'])
 })

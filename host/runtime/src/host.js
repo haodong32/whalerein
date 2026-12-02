@@ -325,6 +325,10 @@ export class HostRuntime {
         now: this.now,
         codec: this.#codec,
         observation: this.observation,
+        // A watch that proves its session is gone (session_deleted/not_found)
+        // fences the conversation's cached attachment objects. `#commands` is
+        // assigned immediately below; the closure resolves it at call time.
+        onSessionGone: (sessionId) => this.#commands?.revokeScope(sessionId),
       })
       this.#commands = new CommandService({
         hostId: this.#config.hostId,
@@ -339,6 +343,7 @@ export class HostRuntime {
         attachmentTtlMs: this.#config.attachmentObjectTtlMs ?? null,
         transportProfile: this.#config.transportProfile ?? 'default',
         observation: this.observation,
+        stateDir: this.#config.stateDir,
         relay: this.#access?.relayObjectClient ?? null,
         onAccepted: (request) => this.#reply(request, { status: 'host_accepted' }),
       })

@@ -5,12 +5,22 @@
 // shape Access publishes from `finish`.
 import { readFileSync } from 'node:fs'
 
-export function fakeAttachmentRelay({ failWith = null } = {}) {
+/**
+ * @param {object} [options]
+ * @param {string|null} [options.failWith] upload failure code.
+ * @param {'found'|'missing'|'mismatch'|(() => string)} [options.verifyOutcome]
+ *   Access verify answer; a function is evaluated per call.
+ */
+export function fakeAttachmentRelay({ failWith = null, verifyOutcome = 'found' } = {}) {
   let sequence = 0
   const relay = {
     calls: [],
     objects: [],
+    deleted: [],
+    fences: [],
+    verifies: [],
     failWith,
+    verifyOutcome,
     async uploadFile(options) {
       this.calls.push(options)
       if (this.failWith) {
@@ -31,6 +41,22 @@ export function fakeAttachmentRelay({ failWith = null } = {}) {
       }
       this.objects.push({ ciphertext, scope: options, object })
       return object
+    },
+    async verify(objectId, { deviceId = '' } = {}) {
+      this.verifies.push({ objectId, deviceId })
+      const outcome = typeof this.verifyOutcome === 'function'
+        ? this.verifyOutcome({ objectId, deviceId })
+        : this.verifyOutcome
+      if (outcome instanceof Error) throw outcome
+      return { outcome }
+    },
+    async delete({ objectId } = {}) {
+      this.deleted.push(objectId)
+      return { cancelled: true }
+    },
+    async fenceScope(scope) {
+      this.fences.push(scope)
+      return { fenced: true }
     },
   }
   return relay

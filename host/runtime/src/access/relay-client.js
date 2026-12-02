@@ -35,6 +35,9 @@ const MAX_PLAN_BYTES = 64 * 1024
 const EPOCH_HEADER = 'WhaleRein-Relay-Epoch'
 const SIGNED_AT_HEADER = 'WhaleRein-Host-Signed-At-Unix-Ms'
 const SIGNATURE_HEADER = 'WhaleRein-Host-Signature'
+const HOST_ID_HEADER = 'WhaleRein-Host-Id'
+const DEVICE_ID_HEADER = 'WhaleRein-Device-Id'
+const MAX_FENCE_SCOPE_BYTES = 256
 const OBJECT_ID = /^[a-f0-9]{32}$/
 
 function b64url(bytes) {
@@ -161,6 +164,17 @@ export function relaySignedText(purpose, fields) {
 
 function sign(privateKey, text) {
   return ed25519.sign(new TextEncoder().encode(text), privateKey)
+}
+
+/**
+ * Exact signed text for the Host-scoped attachment fence.
+ *
+ * The fence is a Host-local session operation, not a protobuf message, so its
+ * signature text is frozen here and in `proto/v1/WIRE.md` instead of reusing a
+ * relay object purpose.
+ */
+export function relayFenceSignedText(hostId, scope, signedAt) {
+  return `${RELAY_SIGNATURE_PREFIX}|fence|${hostId}|${scope}|${signedAt}`
 }
 
 /** Validate one opaque reference before it is fetched or published. */
@@ -454,6 +468,72 @@ export class RelayObjectClient {
         relayVersion: RELAY_VERSION, objectId, signedAt,
       }))),
     }
+  }
+
+  /**
+   * Prove one attachment object still exists before a cache hit is served.
+   *
+   * The object signature does not bind a Host id, so `WhaleRein-Host-Id` is
+   * what lets Access authenticate a request whose object row is gone and
+   * answer 404 instead of the uniform anti-enumeration 401. The device header
+   * makes a mis-scoped cache entry observable to Access as well.
+   *
+   * 204 (or any 2xx) is found, 404 is missing and 409 is a dead/mismatched
+   * object. Every other status or transport failure is thrown so the caller
+   * fails closed instead of serving a stale reference.
+   */
+  async verify(objectId, { deviceId = '', signal = null } = {}) {
+    if (typeof objectId !== 'string' || !OBJECT_ID.test(objectId)) {
+      throw new PluginError('invalid_argument', 'relay object id invalid')
+    }
+    const signedAt = this.now()
+    const headers = {
+      ...this.#hostHeaders(objectId, signedAt),
+      [HOST_ID_HEADER]: this.hostId,
+    }
+    if (typeof deviceId === 'string' && deviceId !== '') headers[DEVICE_ID_HEADER] = deviceId
+    const response = await this.#request(`/v1/relay/objects/${objectId}/verify`, {
+      method: 'POST',
+      headers,
+      signal,
+      expected: [200, 204, 404, 409],
+    })
+    if (response.status === 404) return { outcome: 'missing' }
+    if (response.status === 409) return { outcome: 'mismatch' }
+    return { outcome: 'found' }
+  }
+
+  /**
+   * Fence every attachment object reserved for one conversation scope.
+   *
+   * Access bumps the Host-scoped generation; later fetches for objects
+   * reserved before the fence are rejected while later reservations stay
+   * readable. A 404 means the deployed Access predates the fence route; it is
+   * tolerated exactly like the Rust Host does.
+   */
+  async fenceScope(scope) {
+    if (typeof scope !== 'string' || scope === ''
+      || Buffer.byteLength(scope, 'utf8') > MAX_FENCE_SCOPE_BYTES) {
+      throw new PluginError('invalid_argument', 'attachment fence scope invalid')
+    }
+    const signedAt = this.now()
+    const body = JSON.stringify({
+      host_id: this.hostId,
+      scope,
+      signed_at_unix_ms: signedAt,
+      signature: b64url(sign(this.privateKey, relayFenceSignedText(this.hostId, scope, signedAt))),
+    })
+    const response = await this.#request('/v1/relay/attachments/fence', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [EPOCH_HEADER]: String(RELAY_VERSION),
+        [HOST_ID_HEADER]: this.hostId,
+      },
+      body,
+      expected: [200, 204, 404],
+    })
+    return { fenced: response.status !== 404 }
   }
 
   /**

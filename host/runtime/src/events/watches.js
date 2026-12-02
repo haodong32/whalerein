@@ -108,8 +108,12 @@ export class WatchedEvents {
   #versionTasks = new Map()
   #livePendingBytes = 0
   #livePendingPackets = 0
-  constructor({ hostId, store, security, adapter, access, codec = defaultCodec, now = Date.now, config = {}, logger, observation = null }) {
-    Object.assign(this, { hostId, store, security, adapter, access, now, config, logger, observation }); this.codec = resolveCodec(codec)
+  constructor({
+    hostId, store, security, adapter, access, codec = defaultCodec, now = Date.now,
+    config = {}, logger, observation = null, onSessionGone = null,
+  }) {
+    Object.assign(this, { hostId, store, security, adapter, access, now, config, logger, observation, onSessionGone })
+    this.codec = resolveCodec(codec)
   }
 
   #nowNs() {
@@ -171,11 +175,25 @@ export class WatchedEvents {
 
   // A source error code that proves the session is gone ends every
   // observation of it; transient failures stay with the caller to report or
-  // retry.
+  // retry. The owning Host uses the same signal to fence cached attachment
+  // objects for the conversation.
   #closeIfGone(sessionId, code) {
     if (!SESSION_FATAL_CODES.has(code)) return false
-    this.#closeSession(sessionId, sessionCloseReason(code))
+    const reason = sessionCloseReason(code)
+    this.#closeSession(sessionId, reason)
+    if (reason === 'session_deleted') this.#sessionGone(sessionId)
     return true
+  }
+
+  // Best effort: a watch close must never fail because fencing failed. The
+  // Host wires this to `CommandService.revokeScope`, which evicts the cache and
+  // calls Access `/v1/relay/attachments/fence`.
+  #sessionGone(sessionId) {
+    if (typeof this.onSessionGone !== 'function') return
+    try {
+      const pending = this.onSessionGone(sessionId)
+      pending?.catch?.(() => {})
+    } catch { /* lifecycle hooks stay best effort */ }
   }
 
   // Seal one watch event and wrap it for delivery. A missing key means the
@@ -305,13 +323,20 @@ export class WatchedEvents {
             source.controller.abort()
           }
           this.#remove(watch.id)
+          // A registration rejected as not_found is also proof the session is
+          // gone, even though no watch ever became live.
+          if (errorCode(error) === 'not_found') this.#sessionGone(sessionId)
           throw error
         }
       } else {
         source.recipients.add(watch.id)
         if (!source.subscription) {
           try { await source.registration }
-          catch (error) { this.#remove(watch.id); throw error }
+          catch (error) {
+            this.#remove(watch.id)
+            if (errorCode(error) === 'not_found') this.#sessionGone(sessionId)
+            throw error
+          }
           if (this.#sources.get(sessionId) !== source || !source.subscription) {
             this.#remove(watch.id)
             throw new PluginError('unavailable', 'source subscription unavailable')

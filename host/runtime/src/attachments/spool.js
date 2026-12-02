@@ -5,14 +5,62 @@
 // finished object owns it until `dispose`. A failed create, push, finish or
 // upload therefore never leaves a `whalerein-attachment-*` file behind.
 import { createHash, randomBytes } from 'node:crypto'
+import { chmodSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs'
 import { open, unlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { ATTACHMENT_FRAME_BYTES, FrameEncryptor } from './stream.js'
 
+const SPOOL_PREFIX = 'whalerein-attachment-'
+const SPOOL_DIRECTORY_PREFIX = 'whalerein-attachment-spool-'
+
 function tempPath(dir) {
-  return join(dir, `whalerein-attachment-${randomBytes(16).toString('hex')}`)
+  return join(dir, `${SPOOL_PREFIX}${randomBytes(16).toString('hex')}`)
+}
+
+/**
+ * Stable per-Host spool directory under the process temporary directory.
+ *
+ * The name is derived from the state directory so two Hosts sharing `TMPDIR`
+ * never reap each other's live uploads, while `TMPDIR` still selects the disk
+ * an ENOSPC drill exercises. A service constructed without a state directory
+ * (unit tests) falls back to the Host identity, which is equally unique per
+ * unshared state directory in production.
+ */
+export function attachmentSpoolDirectory({ stateDir = '', hostId = '', root = tmpdir() } = {}) {
+  const key = typeof stateDir === 'string' && stateDir !== ''
+    ? `state:${stateDir}`
+    : `host:${typeof hostId === 'string' ? hostId : ''}`
+  const digest = createHash('sha256').update(key).digest('hex').slice(0, 16)
+  return join(root, `${SPOOL_DIRECTORY_PREFIX}${digest}`)
+}
+
+/**
+ * Create the owner-only spool directory and remove every crash leftover.
+ *
+ * The Host holds the state-directory instance lock, so no other live process
+ * can own this directory. Only files with the attachment spool prefix are
+ * touched; a live spool created after this call is never reaped.
+ */
+export function prepareAttachmentSpoolDirectory(dir) {
+  if (typeof dir !== 'string' || dir === '') throw new TypeError('attachment spool directory invalid')
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  // `mkdir` mode is filtered by umask and ignored when the directory already
+  // exists, so enforce the private mode explicitly. A platform without POSIX
+  // modes still gets the existing-directory check at use time.
+  try { chmodSync(dir, 0o700) } catch { /* not fatal on a non-POSIX filesystem */ }
+  let removed = 0
+  for (const name of readdirSync(dir)) {
+    if (!name.startsWith(SPOOL_PREFIX) || name.startsWith(SPOOL_DIRECTORY_PREFIX)) continue
+    try {
+      unlinkSync(join(dir, name))
+      removed += 1
+    } catch {
+      // A directory or an entry another process removed is not a spool file.
+    }
+  }
+  return removed
 }
 
 async function unlinkQuietly(path) {

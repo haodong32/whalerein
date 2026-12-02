@@ -216,12 +216,14 @@ export class CommandService {
    * @param {object} [options.relay] relay object client for attachment objects.
    * @param {number} [options.attachmentTtlMs] attachment object lifetime.
    * @param {string} [options.spoolDir] encrypted attachment spool directory (tests).
+   * @param {string} [options.stateDir] Host state directory; its hash names the
+   *   per-Host attachment spool directory under `TMPDIR`.
    */
   constructor({
     store, adapter, events, hostId, logger, now = Date.now, onAccepted = async () => {},
     codec = defaultCodec, security = null, attachmentPolicy = null, attachments = null,
     transportProfile = DEFAULT_TRANSPORT_PROFILE, observation = null, relay = null,
-    attachmentTtlMs = null, spoolDir = null,
+    attachmentTtlMs = null, spoolDir = null, stateDir = null,
   }) {
     this.hostId = hostId
     this.store = store
@@ -263,6 +265,7 @@ export class CommandService {
       relay,
       ttlMs: attachmentTtlMs,
       spoolDir,
+      stateDir,
     })
   }
 
@@ -311,6 +314,11 @@ export class CommandService {
   revokeDevice(deviceId) {
     this.#cancelScopes(entry => entry.deviceId === deviceId, 'revoked')
     this.attachments.revokeDevice(deviceId)
+  }
+
+  /** End one conversation: evict cached attachment objects and fence Access. */
+  revokeScope(sessionId) {
+    return this.attachments.revokeScope(sessionId)
   }
 
   #cancelScopes(matches, reason) {

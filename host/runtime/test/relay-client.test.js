@@ -7,7 +7,8 @@ import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  RELAY_PART_BYTES, RelayObjectClient, relayPartIntents, relaySignedText, validatePayloadReference,
+  RELAY_PART_BYTES, RelayObjectClient, relayFenceSignedText, relayPartIntents, relaySignedText,
+  validatePayloadReference,
 } from '../src/access/relay-client.js'
 import { authorizationPublicKey } from '../src/security/host-auth.js'
 import { hex, sha256Bytes } from '../src/security/digest.js'
@@ -65,6 +66,77 @@ test('the fixed signed text forms match the wire contract exactly', () => {
     relaySignedText('object', { relayVersion: 6, objectId: 'o', signedAt: 2 }),
     'whalerein/v1/relay|object|6|o|2',
   )
+})
+
+
+test('verify authenticates a cache hit and maps 404/409 to dead objects', async () => {
+  const objectId = 'a'.repeat(32)
+  const calls = []
+  const relay = client({
+    fetch: async (url, options) => {
+      calls.push({ url, options })
+      return new Response(null, { status: 204 })
+    },
+  })
+  const found = await relay.verify(objectId, { deviceId: 'device-1' })
+  assert.deepEqual(found, { outcome: 'found' })
+  assert.equal(calls[0].url, `${ORIGIN}/v1/relay/objects/${objectId}/verify`)
+  assert.equal(calls[0].options.method, 'POST')
+  const headers = calls[0].options.headers
+  assert.equal(headers['WhaleRein-Relay-Epoch'], '6')
+  assert.equal(headers['WhaleRein-Host-Id'], HOST)
+  assert.equal(headers['WhaleRein-Device-Id'], 'device-1')
+  const signedAt = Number(headers['WhaleRein-Host-Signed-At-Unix-Ms'])
+  assert.equal(
+    verify(
+      relaySignedText('object', { relayVersion: 6, objectId, signedAt }),
+      Buffer.from(headers['WhaleRein-Host-Signature'], 'base64url'),
+    ),
+    true,
+  )
+
+  const missing = client({ fetch: async () => new Response(null, { status: 404 }) })
+  assert.deepEqual(await missing.verify(objectId), { outcome: 'missing' })
+  const mismatch = client({ fetch: async () => new Response(null, { status: 409 }) })
+  assert.deepEqual(await mismatch.verify(objectId), { outcome: 'mismatch' })
+  const down = client({ fetch: async () => new Response(null, { status: 503 }) })
+  await assert.rejects(down.verify(objectId), (error) => error.code === 'unavailable')
+  const failed = client({ fetch: async () => { throw new Error('network') } })
+  await assert.rejects(failed.verify(objectId), (error) => error.code === 'unavailable')
+  await assert.rejects(relay.verify('not-an-object'), (error) => error.code === 'invalid_argument')
+})
+
+test('the attachment fence signs the exact scope text and tolerates an old Access', async () => {
+  const calls = []
+  const relay = client({
+    fetch: async (url, options) => {
+      calls.push({ url, options })
+      return new Response(null, { status: 204 })
+    },
+  })
+  assert.deepEqual(await relay.fenceScope('session-1'), { fenced: true })
+  assert.equal(calls[0].url, `${ORIGIN}/v1/relay/attachments/fence`)
+  assert.equal(calls[0].options.method, 'POST')
+  assert.equal(calls[0].options.headers['WhaleRein-Relay-Epoch'], '6')
+  assert.equal(calls[0].options.headers['WhaleRein-Host-Id'], HOST)
+  assert.equal(calls[0].options.headers['content-type'], 'application/json')
+  const body = JSON.parse(calls[0].options.body)
+  assert.equal(body.host_id, HOST)
+  assert.equal(body.scope, 'session-1')
+  assert.equal(typeof body.signed_at_unix_ms, 'number')
+  assert.equal(
+    verify(
+      relayFenceSignedText(HOST, 'session-1', body.signed_at_unix_ms),
+      Buffer.from(body.signature, 'base64url'),
+    ),
+    true,
+    'the fence signature text is whalerein/v1/relay|fence|{host}|{scope}|{signed_at}',
+  )
+
+  const older = client({ fetch: async () => new Response(null, { status: 404 }) })
+  assert.deepEqual(await older.fenceScope('session-1'), { fenced: false })
+  await assert.rejects(relay.fenceScope(''), (error) => error.code === 'invalid_argument')
+  await assert.rejects(relay.fenceScope('x'.repeat(257)), (error) => error.code === 'invalid_argument')
 })
 
 test('the direct-part manifest is ordered, 8 MiB except the last, and bounded', () => {
