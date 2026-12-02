@@ -6,8 +6,8 @@ Single source of truth for progress: this file.
 
 ## Status
 
-- [~] RuntimeSnapshot (agent: runtime+observe)
-- [~] ChannelRegistry (agent: channel registry)
+- [x] RuntimeSnapshot (implemented; 15 observe + 3 snapshot tests)
+- [x] ChannelRegistry (implemented; 328 lib tests pass)
 - [ ] structured logging
 - [ ] metrics
 - [ ] health/readyz/debug/state
