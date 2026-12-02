@@ -2376,7 +2376,45 @@ impl HostRouter {
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let session = PublicSessionId::from_hex(&watch.session_id)
             .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))?;
-        let handle = self.hub.watch(device, &session).await.map_err(hub_error)?;
+        // A client process that disappeared without UnwatchSession must not
+        // keep the single per-instance watch permit forever. Cancelling a
+        // superseded watch for this device/session lets the replacement start.
+        let superseded: Vec<String> = {
+            let watches = self
+                .watches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            watches
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.device == request.device_id && entry.session == session.as_str()
+                })
+                .map(|(watch_id, _)| watch_id.clone())
+                .collect()
+        };
+        for watch_id in superseded {
+            if let Some(entry) = self
+                .watches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(&watch_id)
+            {
+                let _ = entry.cancel.send(());
+            }
+        }
+        let handle = {
+            let mut attempts = 0u8;
+            loop {
+                match self.hub.watch(device, &session).await {
+                    Ok(handle) => break handle,
+                    Err(crate::HubError::Busy) if attempts < 100 => {
+                        attempts += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    Err(error) => return Err(hub_error(error)),
+                }
+            }
+        };
         let channel = {
             let channels = self
                 .channels
@@ -3812,7 +3850,31 @@ impl HostRouter {
             .channels
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        channels.retain(|_, entry| now - entry.last_used_unix_ms < 30 * 60_000);
+        let mut expired_channels = Vec::new();
+        channels.retain(|channel_id, entry| {
+            let keep = now - entry.last_used_unix_ms < 30 * 60_000;
+            if !keep {
+                expired_channels.push(channel_id.clone());
+            }
+            keep
+        });
+        drop(channels);
+        if !expired_channels.is_empty() {
+            let mut watches = self
+                .watches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let expired: Vec<String> = watches
+                .iter()
+                .filter(|(_, entry)| expired_channels.contains(&entry.channel_id))
+                .map(|(watch_id, _)| watch_id.clone())
+                .collect();
+            for watch_id in expired {
+                if let Some(entry) = watches.remove(&watch_id) {
+                    let _ = entry.cancel.send(());
+                }
+            }
+        }
     }
 
     #[cfg(test)]
