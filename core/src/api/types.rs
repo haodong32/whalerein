@@ -802,6 +802,18 @@ impl RuntimeSnapshot {
 
     fn redact(&mut self) {
         use crate::diagnostics::redact::redact_text;
+        // The build identity is Host-supplied text even though a well-behaved
+        // Host fills it from compile-time constants. A foreign or older peer
+        // can put a broker URL, an authorization header or a path-shaped
+        // secret here, and every captured and exported document includes it.
+        self.build.name = redact_text(&self.build.name);
+        self.build.version = redact_text(&self.build.version);
+        self.build.target = redact_text(&self.build.target);
+        self.build.profile = redact_text(&self.build.profile);
+        if let Some(git_commit) = self.build.git_commit.as_mut() {
+            *git_commit = redact_text(git_commit);
+        }
+        self.cloud.state = redact_text(&self.cloud.state);
         if let Some(authority) = self.cloud.authority.as_mut() {
             *authority = redact_text(authority);
         }
@@ -811,6 +823,7 @@ impl RuntimeSnapshot {
         for source in &mut self.sources {
             source.product = redact_text(&source.product);
             source.label = redact_text(&source.label);
+            source.state = redact_text(&source.state);
             if let Some(error) = source.last_error.as_mut() {
                 error.redact();
             }
@@ -818,11 +831,13 @@ impl RuntimeSnapshot {
         for channel in &mut self.channels {
             channel.id = redact_text(&channel.id);
             channel.source = redact_text(&channel.source);
+            channel.state = redact_text(&channel.state);
         }
         for watch in &mut self.watches {
             watch.id = redact_text(&watch.id);
             watch.channel = redact_text(&watch.channel);
             watch.source = redact_text(&watch.source);
+            watch.state = redact_text(&watch.state);
         }
         for error in &mut self.recent_errors {
             error.redact();
@@ -1255,6 +1270,92 @@ mod tests {
         assert!(redactions.contains(&"private keys".into()));
         assert!(redactions.contains(&"full ciphertext".into()));
         assert!(redactions.contains(&"directory names and local host identities".into()));
+    }
+
+    #[test]
+    fn runtime_snapshot_redacts_build_fields_and_host_free_form_text() {
+        let mqtt_user = "broker-user-9c1";
+        let mqtt_secret = "broker-secret-7f3";
+        let access_token = "access-token-4d2";
+        let proxy_secret = "dXNlcjpwYXNz";
+        let commit_secret = "commit-secret-8a4";
+        let source_secret = "source-secret-1b6";
+        let cloud_secret = "cloud-secret-5e0";
+        let channel_secret = "channel-secret-2c9";
+        let watch_secret = "watch-secret-6d7";
+        let document = serde_json::json!({
+            "schema_version": 1,
+            "generated_at_unix_ms": 1,
+            "started_at_unix_ms": 0,
+            "build": {
+                "name": format!("whalerein-hub accessToken={access_token}"),
+                "version": "0.1.0",
+                "target": format!("mqtt://{mqtt_user}:{mqtt_secret}@broker.example:8883"),
+                "profile": format!("debug Proxy-Authorization: Basic {proxy_secret}"),
+                "git_commit": format!("clientSecret={commit_secret}")
+            },
+            "cloud": {
+                "state": format!("ready password={cloud_secret}"),
+                "authority": "cloud:workspace:region",
+                "reconnects": 0
+            },
+            "sources": [{
+                "product": "codex",
+                "label": "Work",
+                "state": format!("failed password={source_secret}")
+            }],
+            "channels": [{
+                "id": "channel-1",
+                "source": "host",
+                "state": format!("open token={channel_secret}")
+            }],
+            "watches": [{
+                "id": "watch-1",
+                "channel": "channel-1",
+                "source": "host",
+                "state": format!("active password={watch_secret}")
+            }],
+            "recent_errors": [{
+                "code": "adapter_attach_failed",
+                "layer": "adapter",
+                "trace_id": "0123456789abcdef",
+                "message": "attach failed"
+            }]
+        });
+
+        let snapshot = RuntimeSnapshot::from_wire_json(&document.to_string()).unwrap();
+        for secret in [
+            mqtt_user,
+            mqtt_secret,
+            access_token,
+            commit_secret,
+            source_secret,
+            cloud_secret,
+            channel_secret,
+            watch_secret,
+        ] {
+            assert!(
+                !serde_json::to_string(&snapshot).unwrap().contains(secret),
+                "{secret} leaked from the snapshot"
+            );
+        }
+        assert_eq!(
+            snapshot.build.target,
+            "mqtt://[REDACTED]@broker.example:8883"
+        );
+        assert!(snapshot.build.name.contains("[REDACTED]"));
+        assert!(snapshot.build.profile.contains("[REDACTED]"));
+        assert!(!serde_json::to_string(&snapshot)
+            .unwrap()
+            .contains(proxy_secret));
+        assert_eq!(snapshot.sources[0].product, "codex");
+        assert_eq!(snapshot.channels[0].id, "channel-1");
+        assert_eq!(snapshot.watches[0].id, "watch-1");
+        assert_eq!(snapshot.recent_errors[0].code, "adapter_attach_failed");
+
+        let reencoded = serde_json::to_string(&snapshot).unwrap();
+        let again = RuntimeSnapshot::from_wire_json(&reencoded).unwrap();
+        assert_eq!(again, snapshot, "snapshot redaction is not idempotent");
     }
 
     #[test]

@@ -678,6 +678,76 @@ async fn diagnostic_capture_and_export_never_contain_private_key_material() {
 }
 
 #[tokio::test]
+async fn exported_doctor_bundle_redacts_build_and_free_form_secrets() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+
+    let mqtt_user = "bundle-broker-user-3a7";
+    let mqtt_secret = "bundle-broker-secret-9f2";
+    let proxy_secret = "dXNlcjpwYXNz";
+    let commit_secret = "bundle-commit-secret-5c8";
+    let camel_secret = "bundle-camel-secret-6e1";
+    let multiline_secret = "bundle-multiline-secret-2d4";
+    let mut snapshot: serde_json::Value =
+        serde_json::from_str(&crate::api::test_support::default_runtime_snapshot_json()).unwrap();
+    snapshot["build"]["target"] = serde_json::json!(format!(
+        "mqtt://{mqtt_user}:{mqtt_secret}@broker.example:8883"
+    ));
+    snapshot["build"]["profile"] =
+        serde_json::json!(format!("debug Proxy-Authorization: Basic {proxy_secret}"));
+    snapshot["build"]["git_commit"] = serde_json::json!(format!("clientSecret={commit_secret}"));
+    snapshot["cloud"]["authority"] =
+        serde_json::json!(format!("cloud:region?accessToken={camel_secret}"));
+    snapshot["recent_errors"][0]["message"] =
+        serde_json::json!(format!("attach failed password:\n  {multiline_secret}"));
+    access.host.lock().unwrap().runtime_snapshot = Some(snapshot.to_string());
+
+    let captured = core.diagnostics_snapshot_for_host("host-1").await.unwrap();
+    let path = dir.path().join("doctor-bundle.json");
+    let manifest = core
+        .write_diagnostics_snapshot(&captured, &path, DiagnosticExportMode::CreateNew)
+        .unwrap();
+    assert_eq!(manifest.capture_id, captured.capture_id);
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(written, captured.text);
+    assert!(written.contains("[REDACTED]"));
+    for secret in [
+        mqtt_user,
+        mqtt_secret,
+        proxy_secret,
+        commit_secret,
+        camel_secret,
+        multiline_secret,
+    ] {
+        assert!(!written.contains(secret), "{secret} leaked into {written}");
+        assert!(
+            !captured.text.contains(secret),
+            "{secret} leaked into the text"
+        );
+        assert!(
+            !captured.summary.contains(secret),
+            "{secret} leaked into the summary"
+        );
+    }
+
+    let document: serde_json::Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(
+        document["report"]["runtime"]["build"]["target"],
+        "mqtt://[REDACTED]@broker.example:8883"
+    );
+    assert!(
+        !document["report"]["runtime"]["recent_errors"][0]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(multiline_secret)
+    );
+}
+
+#[tokio::test]
 async fn a_runtime_snapshot_schema_mismatch_is_protocol_incompatible() {
     let access = FakeAccess::start().await;
     let dir = tempfile::tempdir().unwrap();

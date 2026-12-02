@@ -25,6 +25,7 @@ const SENSITIVE_KEYS: &[&str] = &[
     "pairing_token",
     "pairing_secret",
     "authorization",
+    "proxy_authorization",
     "api_key",
     "apikey",
     "private_key",
@@ -38,6 +39,7 @@ const SENSITIVE_KEYS: &[&str] = &[
 ];
 
 const SENSITIVE_SUFFIXES: &[&str] = &[
+    "_authorization",
     "_token",
     "_secret",
     "_password",
@@ -64,11 +66,51 @@ fn is_ident_char(value: char) -> bool {
 }
 
 fn is_sensitive_key(key: &str) -> bool {
-    let normalized = key.to_ascii_lowercase().replace('-', "_");
+    let normalized = normalize_key(key);
     SENSITIVE_KEYS.contains(&normalized.as_str())
         || SENSITIVE_SUFFIXES
             .iter()
             .any(|suffix| normalized.ends_with(suffix))
+}
+
+/// Normalize a key to lowercase `snake_case`, inserting `_` at camelCase and
+/// acronym word boundaries.
+///
+/// Matching is case-insensitive and treats `-`, `.` and spaces as `_`, so
+/// `accessToken`, `access-token`, `AccessToken` and `access_token` all denote
+/// the same sensitive key. Only the closed lists above decide sensitivity: a
+/// generic key such as `token_count`, `monkey` or `sort_key` stays visible.
+/// The normalized form is never written back into the input.
+fn normalize_key(key: &str) -> String {
+    let characters: Vec<char> = key.chars().collect();
+    let mut normalized = String::with_capacity(key.len() + 4);
+    for (index, character) in characters.iter().copied().enumerate() {
+        if matches!(character, '-' | '.' | ' ') {
+            push_key_separator(&mut normalized);
+            continue;
+        }
+        if character.is_ascii_uppercase() {
+            let previous = index.checked_sub(1).map(|previous| characters[previous]);
+            let next = characters.get(index + 1).copied();
+            let follows_word =
+                previous.is_some_and(|value| value.is_ascii_lowercase() || value.is_ascii_digit());
+            let ends_acronym = previous.is_some_and(|value| value.is_ascii_uppercase())
+                && next.is_some_and(|value| value.is_ascii_lowercase());
+            if follows_word || ends_acronym {
+                push_key_separator(&mut normalized);
+            }
+            normalized.push(character.to_ascii_lowercase());
+        } else {
+            normalized.push(character.to_ascii_lowercase());
+        }
+    }
+    normalized
+}
+
+fn push_key_separator(normalized: &mut String) {
+    if !normalized.is_empty() && !normalized.ends_with('_') {
+        normalized.push('_');
+    }
 }
 
 /// Replace every complete PEM private-key block with one marker.
@@ -247,7 +289,7 @@ fn redact_assignments(input: &str) -> String {
             let Some(character) = input[value_start..].chars().next() else {
                 break;
             };
-            if character == ' ' || character == '\t' {
+            if is_inline_whitespace(character) {
                 value_start += character.len_utf8();
             } else {
                 break;
@@ -257,8 +299,10 @@ fn redact_assignments(input: &str) -> String {
         let (value, consumed) = take_value(&input[value_start..], is_header_key(key));
         output.push_str(&input[cursor..index]);
         output.push_str(&input[index..value_start]);
-        if value.is_empty()
-            || value.trim_matches(|character| character == '"' || character == '\'') == REDACTED
+        if value.is_empty() {
+            // The value may be placed on the following, indented line(s). The
+            // continuation is replaced below before the loop resumes.
+        } else if value.trim_matches(|character| character == '"' || character == '\'') == REDACTED
         {
             output.push_str(value);
         } else if let Some(quote) = value
@@ -273,10 +317,112 @@ fn redact_assignments(input: &str) -> String {
             output.push_str(REDACTED);
         }
         index = value_start + consumed;
+        if value.is_empty() || is_block_scalar(value) {
+            // Consume every indented line that continues this value so a
+            // secret split over lines cannot survive in the tail.
+            if let Some(continuation) = continuation_block(&input[index..]) {
+                output.push_str(&input[index..index + continuation.prefix_len]);
+                output.push_str(REDACTED);
+                index += continuation.consumed;
+            }
+        }
         cursor = index;
     }
     output.push_str(&input[cursor..]);
     output
+}
+
+/// One indented block that continues a sensitive assignment value.
+struct Continuation {
+    /// Byte length from the value position through the first line's indent.
+    prefix_len: usize,
+    /// Byte length of the consumed block, excluding the following line break.
+    consumed: usize,
+}
+
+/// Find an indented block that follows a sensitive assignment.
+///
+/// Both a value on the next line:
+///
+/// ```text
+/// password:
+///   hunter2
+/// ```
+///
+/// and a YAML block scalar (`password: |`) place the secret in indented
+/// continuation lines. Blank lines are allowed inside the block. A non-indented
+/// line ends it. The first line break and indent are preserved so the shape of
+/// the surrounding text is unchanged.
+fn continuation_block(input: &str) -> Option<Continuation> {
+    let mut cursor = 0;
+    while let Some(character) = input[cursor..].chars().next() {
+        if is_inline_whitespace(character) {
+            cursor += character.len_utf8();
+        } else {
+            break;
+        }
+    }
+    cursor += line_break_len(&input[cursor..])?;
+
+    let mut prefix_len = 0;
+    let mut consumed = 0;
+    let mut saw_content = false;
+    loop {
+        let indent = leading_whitespace(&input[cursor..]);
+        let content_start = cursor + indent;
+        let content_len = line_content_len(&input[content_start..]);
+        if indent == 0 && content_len > 0 {
+            break;
+        }
+        if content_len > 0 {
+            if !saw_content {
+                prefix_len = content_start;
+            }
+            saw_content = true;
+            consumed = content_start + content_len;
+        }
+        let line_end = content_start + content_len;
+        match line_break_len(&input[line_end..]) {
+            Some(length) => cursor = line_end + length,
+            None => break,
+        }
+    }
+    saw_content.then_some(Continuation {
+        prefix_len,
+        consumed,
+    })
+}
+
+fn leading_whitespace(input: &str) -> usize {
+    input
+        .chars()
+        .take_while(|character| is_inline_whitespace(*character))
+        .map(char::len_utf8)
+        .sum()
+}
+
+/// Whitespace that can indent or pad a value without ending its line.
+fn is_inline_whitespace(character: char) -> bool {
+    character.is_whitespace() && character != '\n' && character != '\r'
+}
+
+fn line_content_len(input: &str) -> usize {
+    input.find(['\n', '\r']).unwrap_or(input.len())
+}
+
+fn line_break_len(input: &str) -> Option<usize> {
+    if input.starts_with("\r\n") {
+        Some(2)
+    } else if input.starts_with('\n') || input.starts_with('\r') {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+/// YAML block scalar indicators introduce an indented multiline value.
+fn is_block_scalar(value: &str) -> bool {
+    matches!(value.trim(), "|" | ">" | "|-" | ">-" | "|+" | ">+")
 }
 
 fn take_value(input: &str, whole_line: bool) -> (&str, usize) {
@@ -355,10 +501,11 @@ fn starts_with_assignment(input: &str) -> bool {
 }
 
 fn is_header_key(key: &str) -> bool {
+    let normalized = normalize_key(key);
     matches!(
-        key.to_ascii_lowercase().replace('-', "_").as_str(),
+        normalized.as_str(),
         "authorization" | "proxy_authorization" | "cookie" | "set_cookie"
-    )
+    ) || normalized.ends_with("_authorization")
 }
 
 #[cfg(test)]
@@ -433,5 +580,78 @@ mod tests {
 
         let unlabelled = "-----BEGIN -----\nbody";
         assert_eq!(redact_text(unlabelled), unlabelled);
+    }
+
+    #[test]
+    fn proxy_authorization_is_redacted_as_a_header_and_assignment() {
+        for input in [
+            "Proxy-Authorization: Basic dXNlcjpwYXNz",
+            "proxy_authorization=Basic dXNlcjpwYXNz",
+            "Proxy-Authorization: dXNlcjpwYXNz",
+            "proxyAuthorization: Basic dXNlcjpwYXNz",
+            "X-Proxy-Authorization: Basic dXNlcjpwYXNz",
+            "{\"proxyAuthorization\":\"Basic dXNlcjpwYXNz\"}",
+        ] {
+            let output = redact_text(input);
+            assert!(!output.contains("dXNlcjpwYXNz"), "{input} -> {output}");
+            assert!(output.contains(REDACTED), "{input} -> {output}");
+            assert_eq!(redact_text(&output), output, "not idempotent: {output}");
+        }
+    }
+
+    #[test]
+    fn camel_case_secret_keys_are_redacted_without_over_reaching() {
+        let input = concat!(
+            "accessToken=at-secret ",
+            "clientSecret: cs-secret ",
+            "refreshToken=rt-secret ",
+            "apiKey=ak-secret ",
+            "secretKey=sk-secret ",
+            "privateKey=pk-secret ",
+            "APIKey=api-secret ",
+            "MQTTPassword=mqtt-secret ",
+            "tokenCount=3 ",
+            "monkey=banana ",
+            "sortKey=name"
+        );
+        let output = redact_text(input);
+        for secret in [
+            "at-secret",
+            "cs-secret",
+            "rt-secret",
+            "ak-secret",
+            "sk-secret",
+            "pk-secret",
+            "api-secret",
+            "mqtt-secret",
+        ] {
+            assert!(!output.contains(secret), "{secret} leaked: {output}");
+        }
+        for visible in ["tokenCount=3", "monkey=banana", "sortKey=name"] {
+            assert!(output.contains(visible), "{visible} lost: {output}");
+        }
+        assert_eq!(redact_text(&output), output);
+    }
+
+    #[test]
+    fn indented_multiline_assignment_values_are_redacted() {
+        let input = concat!(
+            "password:\n  hunter2\n",
+            "clientSecret:\n\ttabbed-secret\n",
+            "refreshToken: |\n  block-one\n  block-two\n",
+            "note:\n  keep-me\n",
+            "next=ok"
+        );
+        let output = redact_text(input);
+        for secret in ["hunter2", "tabbed-secret", "block-one", "block-two"] {
+            assert!(!output.contains(secret), "{secret} leaked: {output}");
+        }
+        assert!(output.contains("note:\n  keep-me"), "{output}");
+        assert!(output.contains("next=ok"), "{output}");
+        assert_eq!(redact_text(&output), output, "not idempotent: {output}");
+
+        let crlf = redact_text("password:\r\n  hunter2\r\nnext=ok");
+        assert!(!crlf.contains("hunter2"), "{crlf}");
+        assert_eq!(redact_text(&crlf), crlf);
     }
 }
