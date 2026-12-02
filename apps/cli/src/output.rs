@@ -1288,6 +1288,55 @@ pub fn render_account_hosts(hosts: &[whalerein_core::api::AccountHost]) -> Strin
     out
 }
 
+/// Render the Cloud Host directory together with a fresh live probe. The
+/// directory's `online` flag is presence, not proof that this Device can open
+/// an authenticated Host channel; the probe column is the connectivity answer.
+pub fn render_account_hosts_with_connections(
+    hosts: &[whalerein_core::api::AccountHost],
+    connections: &std::collections::BTreeMap<String, String>,
+) -> String {
+    if hosts.is_empty() {
+        return "No computers registered to this Cloud workspace.\n".into();
+    }
+    let mut out =
+        String::from("HOST ID\tNAME\tDIRECTORY\tROUTE\tDEVICE ACCESS\tCONNECTION (LIVE)\n");
+    for host in hosts {
+        let status = match (host.observation.as_str(), host.enrollment_state.as_str()) {
+            ("missing", _) => "not enrolled",
+            ("known", "enrollment_pending") => "enrollment pending",
+            ("known", "enrollment_disabled") => "disabled",
+            ("known", _) if host.presence == "unavailable" => "status unavailable",
+            ("known", _) if host.enrolled && host.online => "online",
+            ("known", _) if host.enrolled => "offline",
+            _ => "status unavailable",
+        };
+        let access = if host.device_access.is_empty() {
+            "unavailable"
+        } else {
+            &host.device_access
+        };
+        let route = match host.route.as_ref().map(|route| route.status()) {
+            Some(whalerein_core::api::RouteStatus::Current) => "current",
+            Some(whalerein_core::api::RouteStatus::Stale) => "stale",
+            Some(whalerein_core::api::RouteStatus::Unavailable) => "unavailable",
+            Some(whalerein_core::api::RouteStatus::Denied) => "denied",
+            Some(whalerein_core::api::RouteStatus::None) | None => "-",
+        };
+        let connection = connections
+            .get(&host.host_id)
+            .map(String::as_str)
+            .unwrap_or("not probed");
+        out.push_str(&format!(
+            "{}\t{}\t{status}\t{route}\t{}\t{}\n",
+            sanitize_field(&host.host_id),
+            sanitize_field(&host.display_name),
+            sanitize_field(access),
+            sanitize_field(connection),
+        ));
+    }
+    out
+}
+
 pub fn hosts_data(hosts: &[HostInfo]) -> Value {
     json!({ "hosts": hosts })
 }

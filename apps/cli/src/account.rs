@@ -62,10 +62,26 @@ pub(crate) async fn run(core: &Core, command: &Command) -> CoreResult<CliOutcome
         }
         Command::Hosts => {
             let hosts = core.account_hosts().await?;
+            let mut probes = std::collections::BTreeMap::new();
+            for host in &hosts {
+                let state = match core.connect_host(&host.host_id).await {
+                    Ok(snapshot) => {
+                        let mut value = snapshot.state.as_str().to_owned();
+                        if let Some(code) = snapshot.code {
+                            value.push_str(" (");
+                            value.push_str(&code);
+                            value.push(')');
+                        }
+                        value
+                    }
+                    Err(error) => format!("unavailable ({})", error.code()),
+                };
+                probes.insert(host.host_id.clone(), state);
+            }
             CliOutcome::success(
                 command,
-                json!({"hosts": hosts}),
-                render_account_hosts(&hosts),
+                json!({"hosts": hosts, "connections": probes}),
+                crate::output::render_account_hosts_with_connections(&hosts, &probes),
             )
         }
         Command::AccountSessions => {
