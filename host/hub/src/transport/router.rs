@@ -17,8 +17,8 @@
 //!   unless set.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use tokio::sync::mpsc;
 
@@ -652,7 +652,7 @@ pub struct HostRouter {
     /// attachment-only [`AttachmentMetrics`] so both surfaces stay explicit.
     hub_metrics: Mutex<Option<Arc<HubMetrics>>>,
     authority_public_key: Mutex<Option<[u8; 32]>>,
-    session_authorities: Mutex<HashMap<String, whalerein_proto::ScopedAuthority>>,
+    session_authorities: Arc<Mutex<HashMap<String, whalerein_proto::ScopedAuthority>>>,
     cloud_route: Mutex<Option<CloudRoute>>,
     outbox: Mutex<Option<mpsc::UnboundedSender<Outbound>>>,
     access: Arc<Mutex<Option<crate::transport::access::AccessClient>>>,
@@ -667,10 +667,93 @@ pub struct HostRouter {
     /// Set on every broker connect and cleared only by the final authoritative
     /// revocation replay. Handshake, pairing and watch are fenced meanwhile.
     revocations_pending: AtomicBool,
+    /// Serializes revocation notice application and decides whether the final
+    /// replay may open the gate. Notices that arrived earlier but are still
+    /// applying keep it closed.
+    revocation_gate: RevocationGate,
     /// MQTT link lifecycle. Only a CONNACK can move this to ready.
     relay_link: AtomicU8,
     #[cfg(test)]
     spool_fail_next: AtomicBool,
+}
+
+/// Per-broker-connection revocation replay state.
+///
+/// A broker connect starts a new epoch. Every notice registers in flight before
+/// it waits for the apply lock, so a final notice that wins the lock while an
+/// earlier notice is still queued cannot open the gate. The gate opens only
+/// when the last in-flight notice leaves, the final notice succeeded, and no
+/// persistence/revoke work in the batch failed.
+#[derive(Default)]
+struct RevocationGate {
+    epoch: AtomicU64,
+    in_flight: AtomicUsize,
+    batch: Mutex<RevocationBatch>,
+}
+
+#[derive(Default)]
+struct RevocationBatch {
+    epoch: u64,
+    final_applied: bool,
+    failed: bool,
+}
+
+impl RevocationGate {
+    /// Start a new authoritative replay epoch, discarding the previous
+    /// batch's verdict. Notices from the previous epoch keep running but can
+    /// no longer open the gate.
+    fn reset(&self) {
+        let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut batch = self.lock();
+        batch.epoch = epoch;
+        batch.final_applied = false;
+        batch.failed = false;
+    }
+
+    /// Register one notice as in flight before it waits for the apply lock.
+    fn enter(&self) -> u64 {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, RevocationBatch> {
+        self.batch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Record the outcome of one applied notice while the apply lock is held.
+    fn record(
+        &self,
+        batch: &mut RevocationBatch,
+        ticket_epoch: u64,
+        final_notice: bool,
+        succeeded: bool,
+    ) {
+        if batch.epoch != ticket_epoch {
+            return;
+        }
+        if !succeeded {
+            batch.failed = true;
+        }
+        if final_notice && succeeded {
+            batch.final_applied = true;
+        }
+    }
+
+    /// End one notice's in-flight registration. `true` means this was the last
+    /// in-flight notice and the completed batch is safe to open.
+    fn leave(&self) -> bool {
+        let remaining = self
+            .in_flight
+            .fetch_sub(1, Ordering::SeqCst)
+            .saturating_sub(1);
+        if remaining != 0 {
+            return false;
+        }
+        let batch = self.lock();
+        batch.epoch == self.epoch.load(Ordering::SeqCst) && batch.final_applied && !batch.failed
+    }
 }
 
 impl HostRouter {
@@ -721,7 +804,7 @@ impl HostRouter {
             diagnostics: Mutex::new(None),
             hub_metrics: Mutex::new(None),
             authority_public_key: Mutex::new(None),
-            session_authorities: Mutex::new(HashMap::new()),
+            session_authorities: Arc::new(Mutex::new(HashMap::new())),
             cloud_route: Mutex::new(None),
             outbox: Mutex::new(None),
             access: Arc::new(Mutex::new(None)),
@@ -740,6 +823,7 @@ impl HostRouter {
             metrics,
             maintenance_started: AtomicBool::new(false),
             revocations_pending: AtomicBool::new(false),
+            revocation_gate: RevocationGate::default(),
             relay_link: AtomicU8::new(LINK_CONNECTING),
             #[cfg(test)]
             spool_fail_next: AtomicBool::new(false),
@@ -820,6 +904,7 @@ impl HostRouter {
     /// Called on every broker connect, before the request subscription can
     /// deliver a handshake.
     pub(crate) fn note_broker_connected(&self) {
+        self.revocation_gate.reset();
         self.set_revocations_pending(true);
     }
 
@@ -876,6 +961,34 @@ impl HostRouter {
             Ok(Some(revoked)) => revoked >= generation,
             Ok(None) => false,
             Err(_) => true,
+        }
+    }
+
+    /// Persist the grant generation this Host just installed for a Device.
+    ///
+    /// A revocation notice only revokes the generation it names, so the
+    /// installed generation is the durable comparison point that keeps a
+    /// delayed replay of an older notice from tearing down a repaired grant.
+    fn persist_installed_generation(&self, device: &str, grant_generation: u64) -> bool {
+        let Some(binding) = self.hub.authority() else {
+            return true;
+        };
+        let generation = i64::try_from(grant_generation).unwrap_or(i64::MAX);
+        match self.hub.store().record_installed_generation(
+            binding.authority.as_str(),
+            device,
+            generation,
+            crate::util::now_unix_ms(),
+        ) {
+            Ok(()) => true,
+            Err(_) => {
+                self.record_diagnostic(
+                    "grant_generation_persist_failed",
+                    ErrorLayer::Router,
+                    "installed grant generation could not be persisted",
+                );
+                false
+            }
         }
     }
 
@@ -954,10 +1067,20 @@ impl HostRouter {
                 )
             })
             .unwrap_or((0, None));
-        let last_error = self
-            .recent_errors()
-            .into_iter()
-            .find(|error| error.layer == ErrorLayer::Cloud);
+        let last_error = if service.mode == Some(ServiceMode::Cloud) {
+            self.recent_errors().into_iter().find(|error| {
+                // The relay reports its failures on the Transport layer while
+                // Cloud-specific failures use Cloud. The owner-facing Cloud
+                // notice must show either, never an empty slot because only one
+                // layer was accepted. `recent()` is newest-first and the
+                // records are already redacted by the diagnostics ring.
+                matches!(error.layer, ErrorLayer::Cloud | ErrorLayer::Transport)
+            })
+        } else {
+            // A Standalone Hub has no Cloud status to explain; its transport
+            // errors stay in the recent-errors list.
+            None
+        };
         CloudStatus {
             state,
             authority: service.authority,
@@ -1750,6 +1873,17 @@ impl HostRouter {
                 return self.reply(request, OnlineStatus::Rejected, code, &detail);
             }
         };
+        // COMMIT is the pairing phase that names the grant generation Access
+        // is activating. Persist it with the grant so a later stale notice
+        // cannot revoke this repaired generation.
+        if !self.persist_installed_generation(device.as_str(), claim.grant_generation) {
+            return self.reply(
+                request,
+                OnlineStatus::Rejected,
+                ErrorCode::Internal,
+                "installed grant generation could not be persisted",
+            );
+        }
         self.completed_pairings
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1871,6 +2005,17 @@ impl HostRouter {
         let channel = Arc::new(SecureChannel::new(request.channel_id.clone(), keys));
         let now = crate::util::now_unix_ms();
         self.prune(now);
+        // Persist the generation this channel is actually installing before it
+        // becomes usable. A stale revocation replay compares against this
+        // value, so it must not be inferred from an older handshake.
+        if !self.persist_installed_generation(&request.device_id, request.grant_generation) {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Internal,
+                "installed grant generation could not be persisted",
+            );
+        }
         // The registry owns replacement: a reused channel id replaces itself,
         // while idle sibling channels for the same Device are reclaimed and a
         // sibling with a live watch is left alone.
@@ -2864,11 +3009,33 @@ impl HostRouter {
             .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))?;
         // A replacement watch owns the Device session. Release the superseded
         // entry before acquiring another permit so a client that disappeared
-        // cannot leave a stale watch behind.
+        // cannot leave a stale watch behind. If the replacement aborts, the
+        // prepared count is rolled back so the next successful watch never
+        // reports a replacement that did not happen.
         let superseded = self
             .channel_registry
             .prepare_watch(&request.device_id, session.as_str());
-        self.record_watch_replacements(superseded);
+        let outcome = self
+            .watch_session_prepared(request, device, &session, watch, superseded)
+            .await;
+        if outcome.is_err() {
+            self.channel_registry.abort_prepared_watch(
+                &request.device_id,
+                session.as_str(),
+                superseded,
+            );
+        }
+        outcome
+    }
+
+    async fn watch_session_prepared(
+        &self,
+        request: &HostRequest,
+        device: &DeviceId,
+        session: &PublicSessionId,
+        watch: whalerein_proto::WatchSession,
+        prepared: usize,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let (channel, outbox) = {
             let channel = self
                 .channel_registry
@@ -2891,7 +3058,7 @@ impl HostRouter {
         let handle = {
             let mut attempts = 0u8;
             loop {
-                match self.hub.watch(device, &session).await {
+                match self.hub.watch(device, session).await {
                     Ok(handle) => break handle,
                     Err(crate::HubError::Busy) if attempts < 100 => {
                         attempts += 1;
@@ -2935,7 +3102,9 @@ impl HostRouter {
                 self.record_diagnostic("watch_install_failed", ErrorLayer::Router, detail.clone());
                 (code, detail)
             })?;
-        self.record_watch_replacements(replaced);
+        // Count only an installed replacement, not a preparation that later
+        // aborted or was pruned.
+        self.record_watch_replacements(prepared + replaced);
         let context = WatchContext {
             outbox,
             channel,
@@ -2953,6 +3122,7 @@ impl HostRouter {
                 .hub
                 .session_instance(&request.device_id, session.as_str())
                 .unwrap_or_default(),
+            session_authorities: Arc::clone(&self.session_authorities),
         };
         let registry = Arc::clone(&self.channel_registry);
         let cleanup_id = watch_id.clone();
@@ -4282,152 +4452,199 @@ impl HostRouter {
     }
 
     fn revocation(&self, request: HostRequest) -> HostResult {
-        // Revocation notices are authoritative: record the Device and grant
-        // generation durably, revoke the active Host grant, then drop the
-        // channels/watches bound to the listed devices.
-        match whalerein_proto::RevocationNotice::decode(request.body.as_slice()) {
-            Ok(notice) => {
-                // Apply the notice durably before acknowledging it. A partial
-                // or failed apply keeps the revocation gate closed so Access
-                // replays the authoritative list instead of trusting an ack.
-                let authority = match self.hub.authority() {
-                    Some(binding) => binding.authority.as_str().to_string(),
-                    None => {
-                        return self.reply(
-                            &request,
-                            OnlineStatus::Rejected,
-                            ErrorCode::Unavailable,
-                            "service authority is unavailable",
-                        )
-                    }
-                };
-                let now = crate::util::now_unix_ms();
-                let revoked_at = if notice.revoked_at_unix_ms != 0 {
-                    notice.revoked_at_unix_ms
-                } else {
-                    now
-                };
-                let store = self.hub.store();
-                let mut seen = std::collections::HashSet::new();
-                for device in &notice.device_ids {
-                    if !seen.insert(device.as_str()) {
-                        continue;
-                    }
-                    // The notice names the grant generation being revoked.
-                    // Persist the fence at that generation; a later stale
-                    // replay can never lower it.
-                    let generation = notice
-                        .grant_generations
-                        .get(device)
-                        .copied()
-                        .map(|value| i64::try_from(value).unwrap_or(i64::MAX))
-                        .unwrap_or(0);
-                    let active = match store.active_grant_for_device(&authority, device) {
-                        Ok(active) => active,
-                        Err(_) => {
-                            self.record_diagnostic(
-                                "revocation_apply_failed",
-                                ErrorLayer::Router,
-                                "revocation store lookup failed",
-                            );
-                            return self.reply(
-                                &request,
-                                OnlineStatus::Rejected,
-                                ErrorCode::Internal,
-                                "revocation could not be applied",
-                            );
-                        }
-                    };
-                    if let Some(grant) = active {
-                        if let Err(error) =
-                            self.hub.revoke_grant(&grant.grant_id, "revocation_notice")
-                        {
-                            let (code, detail) = hub_error(error);
-                            self.record_diagnostic(
-                                "revocation_apply_failed",
-                                ErrorLayer::Router,
-                                detail.clone(),
-                            );
-                            return self.reply(&request, OnlineStatus::Rejected, code, &detail);
-                        }
-                    }
-                    if store
-                        .record_revocation(
-                            &authority,
-                            device,
-                            generation,
-                            &notice.replay_id,
-                            revoked_at,
-                            now,
-                        )
-                        .is_err()
-                    {
+        // Revocation notices are authoritative. Decode before registering in
+        // flight so a malformed frame cannot poison a replay batch.
+        let notice = match whalerein_proto::RevocationNotice::decode(request.body.as_slice()) {
+            Ok(notice) => notice,
+            Err(_) => {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::InvalidArgument,
+                    "revocation notice invalid",
+                )
+            }
+        };
+        // Register before waiting for the apply lock. A final notice that wins
+        // the lock while an earlier notice is queued still sees it in flight
+        // and cannot open the gate.
+        let ticket_epoch = self.revocation_gate.enter();
+        let mut batch = self.revocation_gate.lock();
+        let result = self.apply_revocation_notice(&request, &notice);
+        let succeeded = result.status == OnlineStatus::Succeeded as i32;
+        self.revocation_gate
+            .record(&mut batch, ticket_epoch, notice.r#final, succeeded);
+        drop(batch);
+        // Only the last in-flight notice of a fully successful batch opens the
+        // gate. A failed apply keeps it closed for an authoritative replay.
+        if self.revocation_gate.leave() {
+            self.set_revocations_pending(false);
+        }
+        result
+    }
+
+    /// Apply one decoded revocation notice while the caller holds the apply
+    /// lock. Returns a rejected result on every persistence/revoke failure so
+    /// the batch can never be considered complete.
+    fn apply_revocation_notice(
+        &self,
+        request: &HostRequest,
+        notice: &whalerein_proto::RevocationNotice,
+    ) -> HostResult {
+        // Record the Device and grant generation durably, revoke the active
+        // Host grant, then drop the channels/watches bound to the listed
+        // devices. A partial or failed apply keeps the revocation gate closed
+        // so Access replays the authoritative list instead of trusting an ack.
+        let authority = match self.hub.authority() {
+            Some(binding) => binding.authority.as_str().to_string(),
+            None => {
+                return self.reply(
+                    request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::Unavailable,
+                    "service authority is unavailable",
+                )
+            }
+        };
+        let now = crate::util::now_unix_ms();
+        let revoked_at = if notice.revoked_at_unix_ms != 0 {
+            notice.revoked_at_unix_ms
+        } else {
+            now
+        };
+        let store = self.hub.store();
+        let mut seen = std::collections::HashSet::new();
+        let mut revoked_devices: Vec<String> = Vec::new();
+        for device in &notice.device_ids {
+            if !seen.insert(device.as_str()) {
+                continue;
+            }
+            // The notice names the grant generation being revoked. A notice
+            // older than the generation this Host installed is a stale replay:
+            // acknowledge it and keep its watermark, but never revoke the
+            // repaired grant or tear down its peer/channel/watch.
+            let generation = notice
+                .grant_generations
+                .get(device)
+                .copied()
+                .map(|value| i64::try_from(value).unwrap_or(i64::MAX))
+                .unwrap_or(0);
+            let installed = match store.installed_generation(&authority, device) {
+                Ok(installed) => installed,
+                Err(_) => {
+                    self.record_diagnostic(
+                        "revocation_apply_failed",
+                        ErrorLayer::Router,
+                        "installed grant generation lookup failed",
+                    );
+                    return self.reply(
+                        request,
+                        OnlineStatus::Rejected,
+                        ErrorCode::Internal,
+                        "revocation could not be applied",
+                    );
+                }
+            };
+            let stale = installed.is_some_and(|installed| generation < installed);
+            if !stale {
+                let active = match store.active_grant_for_device(&authority, device) {
+                    Ok(active) => active,
+                    Err(_) => {
                         self.record_diagnostic(
                             "revocation_apply_failed",
                             ErrorLayer::Router,
-                            "revocation could not be persisted",
+                            "revocation store lookup failed",
                         );
                         return self.reply(
-                            &request,
+                            request,
                             OnlineStatus::Rejected,
                             ErrorCode::Internal,
                             "revocation could not be applied",
                         );
                     }
-                    // A revoked Device keeps no Noise key even when no active
-                    // grant row remains to revoke.
-                    let _ = store.delete_transport_peer(&authority, device);
-                }
-                // Revocation closes the same watch lifecycle as a channel
-                // close, so both owned maps are cleaned in one registry pass.
-                self.channel_registry.revoke_devices(&notice.device_ids);
-                // A revoked grant must not keep byte-bearing attachment
-                // objects readable. Clean up out of band so the ack stays
-                // immediate.
-                for device in &notice.device_ids {
-                    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                        let hub = Arc::clone(&self.hub);
-                        let identity = self.identity.clone();
-                        let host_id = self.host_id.clone();
-                        let access = self.access();
-                        let verify_cache = Arc::clone(&self.verify_cache);
-                        let device = device.clone();
-                        runtime.spawn(async move {
-                            let Some(binding) = hub.authority() else {
-                                return;
-                            };
-                            purge_device_attachments_with(
-                                &hub,
-                                &binding.authority,
-                                access.as_ref(),
-                                &identity,
-                                &host_id,
-                                &device,
-                                &verify_cache,
-                            )
-                            .await;
-                        });
+                };
+                if let Some(grant) = active {
+                    if let Err(error) = self.hub.revoke_grant(&grant.grant_id, "revocation_notice")
+                    {
+                        let (code, detail) = hub_error(error);
+                        self.record_diagnostic(
+                            "revocation_apply_failed",
+                            ErrorLayer::Router,
+                            detail.clone(),
+                        );
+                        return self.reply(request, OnlineStatus::Rejected, code, &detail);
                     }
                 }
-                // The gate opens only after the final notice is durable.
-                if notice.r#final {
-                    self.set_revocations_pending(false);
-                }
-                let ack = whalerein_proto::RevocationAck {
-                    replay_id: notice.replay_id.clone(),
-                    device_ids: notice.device_ids.clone(),
-                };
-                let mut result = self.reply_empty(&request, OnlineStatus::Succeeded);
-                result.result_body = ack.encode_to_vec();
-                result
             }
-            Err(_) => self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::InvalidArgument,
-                "revocation notice invalid",
-            ),
+            if store
+                .record_revocation(
+                    &authority,
+                    device,
+                    generation,
+                    &notice.replay_id,
+                    revoked_at,
+                    now,
+                )
+                .is_err()
+            {
+                self.record_diagnostic(
+                    "revocation_apply_failed",
+                    ErrorLayer::Router,
+                    "revocation could not be persisted",
+                );
+                return self.reply(
+                    request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::Internal,
+                    "revocation could not be applied",
+                );
+            }
+            if stale {
+                continue;
+            }
+            // A revoked Device keeps no Noise key even when no active grant
+            // row remains to revoke.
+            let _ = store.delete_transport_peer(&authority, device);
+            revoked_devices.push(device.clone());
         }
+        // Only generations actually revoked may lose their live transport
+        // state. A stale replay leaves the repaired channel and watch intact.
+        self.channel_registry.revoke_devices(&revoked_devices);
+        self.forget_session_authorities_for(&revoked_devices);
+        // A revoked grant must not keep byte-bearing attachment objects
+        // readable. Clean up out of band so the ack stays immediate.
+        for device in &revoked_devices {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let hub = Arc::clone(&self.hub);
+                let identity = self.identity.clone();
+                let host_id = self.host_id.clone();
+                let access = self.access();
+                let verify_cache = Arc::clone(&self.verify_cache);
+                let device = device.clone();
+                runtime.spawn(async move {
+                    let Some(binding) = hub.authority() else {
+                        return;
+                    };
+                    purge_device_attachments_with(
+                        &hub,
+                        &binding.authority,
+                        access.as_ref(),
+                        &identity,
+                        &host_id,
+                        &device,
+                        &verify_cache,
+                    )
+                    .await;
+                });
+            }
+        }
+        let ack = whalerein_proto::RevocationAck {
+            replay_id: notice.replay_id.clone(),
+            device_ids: notice.device_ids.clone(),
+        };
+        let mut result = self.reply_empty(request, OnlineStatus::Succeeded);
+        result.result_body = ack.encode_to_vec();
+        result
     }
 
     /// Drop every authenticated channel and its watches. A channel belongs to the
@@ -4436,8 +4653,15 @@ impl HostRouter {
     pub(crate) fn reset_connection(&self) {
         // A replacement broker connection must not accept a handshake until
         // Access replays the authoritative revocations for the new connection.
+        self.revocation_gate.reset();
         self.set_revocations_pending(true);
         self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        // Scoped authorities are staged per connection replay. A replacement
+        // connection must not inherit permits staged for the old one.
+        self.session_authorities
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
@@ -4471,7 +4695,33 @@ impl HostRouter {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         pending.retain(|_, entry| entry.expires_at_unix_ms > now);
         drop(pending);
+        // A staged session authority is a short-lived permit. Reaping it here
+        // (the presence loop calls this) prevents an expired session from
+        // retaining authority until the process restarts.
+        self.session_authorities
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|_, authority| authority.expires_at_unix_ms > now);
         self.channel_registry.prune(now);
+    }
+
+    /// Drop staged authorities for devices whose sessions were revoked.
+    fn forget_session_authorities_for(&self, devices: &[String]) {
+        if devices.is_empty() {
+            return;
+        }
+        self.session_authorities
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|_, authority| !devices.iter().any(|device| device == &authority.device_id));
+    }
+
+    #[cfg(test)]
+    fn session_authority_count(&self) -> usize {
+        self.session_authorities
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
     }
 
     #[cfg(test)]
@@ -4768,6 +5018,9 @@ struct WatchContext {
     identity: HostIdentity,
     authority: String,
     instance: String,
+    /// Staged session authorities shared with the router so a withdrawn
+    /// session cannot retain its permit until expiry.
+    session_authorities: Arc<Mutex<HashMap<String, whalerein_proto::ScopedAuthority>>>,
 }
 
 fn live_frame_parts(update: crate::LiveUpdate) -> (String, whalerein_proto::live_frame::Payload) {
@@ -4867,6 +5120,7 @@ async fn run_watch(
         identity,
         authority,
         instance,
+        session_authorities,
     } = context;
     let live_epoch = format!("watch:{watch_id}");
     let mut live_seq = 0u64;
@@ -4991,7 +5245,24 @@ async fn run_watch(
                             return;
                         }
                     }
-                    Some(crate::RoutedEvent::SessionWithdrawn { .. }) | None => {
+                    Some(crate::RoutedEvent::SessionWithdrawn { .. }) => {
+                        // The session ended, so its staged authority is dead
+                        // even if its signed expiry has not passed yet.
+                        session_authorities
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .remove(&session.session_id);
+                        let _ = emit(whalerein_proto::EventPayload {
+                            update: None,
+                            watch_closed: Some(whalerein_proto::WatchClosed {
+                                watch_id: watch_id.clone(),
+                                session: Some(session.clone()),
+                                reason: "session_withdrawn".into(),
+                            }),
+                        }, false);
+                        return;
+                    }
+                    None => {
                         let _ = emit(whalerein_proto::EventPayload {
                             update: None,
                             watch_closed: Some(whalerein_proto::WatchClosed {

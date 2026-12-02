@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering};
 use std::time::Instant;
 
-use crate::runtime::{CloudState, RuntimeSnapshot, SourceState};
+use crate::runtime::{CloudState, RuntimeSnapshot, SourceState, HOST_SOURCE};
 use crate::transport::attachment_metrics::AttachmentMetrics;
 use crate::types::{ExecutionOutcome, OperationKind};
 
@@ -103,6 +103,9 @@ pub struct HubMetrics {
     /// Attachment counters owned by the transport router. Rendering reads them
     /// through this handle so `/metrics` has one surface, not two.
     attachment: std::sync::Mutex<Option<std::sync::Arc<AttachmentMetrics>>>,
+    /// Serializes snapshot observation with rendering. A scrape must never
+    /// interleave its gauge writes with another scrape's reads.
+    scrape: std::sync::Mutex<()>,
 }
 
 impl HubMetrics {
@@ -121,6 +124,7 @@ impl HubMetrics {
             recent_errors: AtomicU64::new(0),
             errors_total: AtomicU64::new(0),
             attachment: std::sync::Mutex::new(None),
+            scrape: std::sync::Mutex::new(()),
         }
     }
 
@@ -142,6 +146,14 @@ impl HubMetrics {
     /// depend on `/debug/state` having been read first. Counters are never
     /// touched here.
     pub fn observe_snapshot(&self, snapshot: &RuntimeSnapshot) {
+        let _guard = self
+            .scrape
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.observe_snapshot_locked(snapshot);
+    }
+
+    fn observe_snapshot_locked(&self, snapshot: &RuntimeSnapshot) {
         self.set_cloud_state(snapshot.cloud.state);
         self.set_channels(snapshot.open_channels() as u64);
         self.set_watches(snapshot.active_watches() as u64);
@@ -152,10 +164,28 @@ impl HubMetrics {
                 snapshot
                     .sources
                     .iter()
+                    // The Host pseudo-source carries transport-owned channels and
+                    // watches, not an agent instance. Counting it would inflate
+                    // the agent source gauge by one whenever a device is paired.
+                    .filter(|source| source.product != HOST_SOURCE)
                     .filter(|source| source.state == state)
                     .count() as u64,
             );
         }
+    }
+
+    /// Observe one snapshot and render it while holding the scrape lock.
+    ///
+    /// `/metrics` must never render gauges that mix two scrapes. Serializing
+    /// the observe+render pair keeps one response internally coherent even
+    /// when scrapes overlap.
+    pub fn scrape(&self, snapshot: &RuntimeSnapshot) -> String {
+        let _guard = self
+            .scrape
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.observe_snapshot_locked(snapshot);
+        self.render_prometheus_locked()
     }
 
     pub fn set_cloud_state(&self, state: CloudState) {
@@ -236,6 +266,14 @@ impl HubMetrics {
     /// Labels are restricted to `state`, `kind` and `outcome`, all from closed
     /// enums. Never add a device, session, trace, source or path label here.
     pub fn render_prometheus(&self) -> String {
+        let _guard = self
+            .scrape
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.render_prometheus_locked()
+    }
+
+    fn render_prometheus_locked(&self) -> String {
         let mut text = String::with_capacity(8 * 1024);
 
         let _ = writeln!(
@@ -650,6 +688,56 @@ mod tests {
         assert!(text.contains("whalerein_hub_cloud_reconnects_total 1"));
         assert!(
             text.contains("whalerein_hub_operations_total{kind=\"send\",outcome=\"confirmed\"} 1")
+        );
+    }
+
+    #[test]
+    fn metrics_source_state_excludes_host_pseudo_source() {
+        use crate::runtime::{
+            BuildInfo, CloudStatus, RuntimeSnapshot, SourceState, SourceStatus, HOST_SOURCE,
+        };
+
+        let metrics = HubMetrics::new();
+        let snapshot = RuntimeSnapshot::at(
+            1_700_000_000_000,
+            BuildInfo::current(),
+            CloudStatus::default(),
+            vec![
+                // The Host-owned transport row is not an agent instance.
+                SourceStatus {
+                    product: HOST_SOURCE.to_string(),
+                    label: "Host".to_string(),
+                    state: SourceState::Attached,
+                    channels: 2,
+                    watches: 3,
+                    last_attached_unix_ms: None,
+                    last_error: None,
+                },
+                SourceStatus {
+                    product: "codex".to_string(),
+                    label: "Work".to_string(),
+                    state: SourceState::Offline,
+                    channels: 0,
+                    watches: 0,
+                    last_attached_unix_ms: None,
+                    last_error: None,
+                },
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+
+        metrics.observe_snapshot(&snapshot);
+
+        let text = metrics.render_prometheus();
+        assert!(
+            text.contains("whalerein_hub_sources_state{state=\"attached\"} 0"),
+            "the Host pseudo-source must not count as an attached agent: {text}"
+        );
+        assert!(
+            text.contains("whalerein_hub_sources_state{state=\"offline\"} 1"),
+            "only the real agent source is counted: {text}"
         );
     }
 }

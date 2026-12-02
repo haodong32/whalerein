@@ -700,6 +700,8 @@ type Scenario =
   | 'errors'
   | 'no-diagnostics'
   | 'cloud'
+  | 'cloud-disabled'
+  | 'host-source'
   | 'cloud-unenrolled'
   | 'cloud-restart'
   | 'enrollment-error'
@@ -727,6 +729,8 @@ const SCENARIOS = new Set<Scenario>([
   'errors',
   'no-diagnostics',
   'cloud',
+  'cloud-disabled',
+  'host-source',
   'cloud-unenrolled',
   'cloud-restart',
   'enrollment-error',
@@ -1063,6 +1067,23 @@ function demoAgents(scenario: Scenario): MockAgent[] {
     return [demoStudio(), stateToRuntime(status, false)].map(cloneAgent);
   }
   const agents = baseAgents().map(cloneAgent);
+  if (scenario === 'host-source') {
+    // The Host-owned transport pseudo-source the runtime snapshot adds for
+    // device channels and watches. It has no control row and must not become
+    // an agent.
+    agents.push({
+      id: 'runtime:host:Host',
+      product: 'host',
+      label: 'Host',
+      status: 'ready',
+      runtime: 'attached',
+      remoteEnabled: false,
+      canToggle: false,
+      detail: null,
+      capabilities: [],
+      snapshotOnly: true
+    });
+  }
   if (scenario === 'offline') {
     for (const agent of agents) {
       if (agent.id === 'codex_studio') {
@@ -1095,7 +1116,7 @@ function demoAgents(scenario: Scenario): MockAgent[] {
 }
 
 function initialServiceSettings(scenario: Scenario): ServiceSettings {
-  if (scenario === 'cloud') {
+  if (scenario === 'cloud' || scenario === 'cloud-disabled') {
     return {
       mode: 'cloud',
       cloudEnvironment: 'production',
@@ -1163,6 +1184,19 @@ function initialCloud(scenario: Scenario): MockCloud {
       authority: 'cloud:northwind:design',
       lastError: null,
       reconnects: 3
+    };
+  }
+  if (scenario === 'cloud-disabled') {
+    return {
+      state: 'disabled',
+      authority: 'cloud:northwind:design',
+      lastError: mockError(
+        'transport_configuration_failed',
+        'transport',
+        'The relay transport could not start; check the broker settings and credentials.',
+        Date.now() - 30_000
+      ),
+      reconnects: 0
     };
   }
   if (scenario === 'degraded') {

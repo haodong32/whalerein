@@ -230,6 +230,27 @@ impl ChannelRegistry {
         replaced as usize
     }
 
+    /// Roll back a [`prepare_watch`](Self::prepare_watch) whose replacement
+    /// never installed. The superseded watches are already cancelled, but
+    /// their count must not be inherited by a later, unrelated watch.
+    pub(crate) fn abort_prepared_watch(&self, device: &str, session: &str, prepared: usize) {
+        if prepared == 0 {
+            return;
+        }
+        let mut state = self.lock();
+        let key = (device.to_string(), session.to_string());
+        let remove = match state.prepared_replacements.get_mut(&key) {
+            Some(count) => {
+                *count = count.saturating_sub(prepared as u64);
+                *count == 0
+            }
+            None => false,
+        };
+        if remove {
+            state.prepared_replacements.remove(&key);
+        }
+    }
+
     /// Install a watch after its Hub stream started.
     ///
     /// The channel and Device are re-checked under the same lock as insertion,
@@ -379,7 +400,13 @@ impl ChannelRegistry {
     #[cfg(test)]
     pub(crate) fn close_channel(&self, channel_id: &str) {
         let mut state = self.lock();
-        state.channels.remove(channel_id);
+        let device = state
+            .channels
+            .remove(channel_id)
+            .map(|channel| channel.device);
+        if let Some(device) = device {
+            prune_prepared_for_device(&mut state, &device);
+        }
         let cancelled = take_channel_watches(&mut state, channel_id);
         drop(state);
         cancel_watches(cancelled);
@@ -408,6 +435,9 @@ impl ChannelRegistry {
         for channel_id in revoked_channels {
             state.channels.remove(&channel_id);
         }
+        state
+            .prepared_replacements
+            .retain(|(device, _), _| !devices.contains(device));
         let revoked: Vec<String> = state
             .watches
             .iter()
@@ -454,6 +484,13 @@ impl ChannelRegistry {
             state.channels.remove(&channel_id);
             cancelled.extend(take_channel_watches(&mut state, &channel_id));
         }
+        // A prepared replacement whose channel is gone can never install. Drop
+        // its count so it cannot be inherited by a later watch.
+        let active_devices: std::collections::HashSet<String> =
+            state.channels.values().map(|c| c.device.clone()).collect();
+        state
+            .prepared_replacements
+            .retain(|(device, _), _| active_devices.contains(device));
         drop(state);
         cancel_watches(cancelled);
     }
@@ -495,6 +532,19 @@ impl ChannelRegistry {
         {
             watch.expires_at_unix_ms = now - 1;
         }
+    }
+}
+
+#[cfg(test)]
+fn prune_prepared_for_device(state: &mut State, device: &str) {
+    if !state
+        .channels
+        .values()
+        .any(|channel| channel.device == device)
+    {
+        state
+            .prepared_replacements
+            .retain(|(prepared_device, _), _| prepared_device != device);
     }
 }
 
@@ -697,6 +747,39 @@ mod tests {
         assert_eq!(watches.len(), 1);
         assert_eq!(watches[0].id, "w2");
         assert_eq!(watches[0].replacements, 1);
+    }
+
+    #[test]
+    fn an_aborted_replacement_does_not_report_a_replacement_later() {
+        let registry = ChannelRegistry::new();
+        install(&registry, "a", "phone", 1);
+        let _first = watch(&registry, "w1", "a", "phone", "s1", 1);
+
+        // The replacement never installs (for example the Hub permit or the
+        // channel check fails). Its prepared count must be rolled back instead
+        // of being inherited by the next successful watch.
+        let prepared = registry.prepare_watch("phone", "s1");
+        assert_eq!(prepared, 1);
+        registry.abort_prepared_watch("phone", "s1", prepared);
+
+        let _second = watch(&registry, "w2", "a", "phone", "s1", 2);
+        let (_channels, watches) = registry.summaries();
+        assert_eq!(watches.len(), 1);
+        assert_eq!(
+            watches[0].replacements, 0,
+            "an aborted replacement must not be reported by a later watch"
+        );
+
+        // Closing the owning channel also prunes a prepared replacement, so a
+        // fresh channel cannot count a replacement that never happened.
+        let prepared = registry.prepare_watch("phone", "s1");
+        assert_eq!(prepared, 1);
+        registry.close_channel("a");
+        install(&registry, "b", "phone", 3);
+        let _third = watch(&registry, "w3", "b", "phone", "s1", 3);
+        let (_channels, watches) = registry.summaries();
+        assert_eq!(watches.len(), 1);
+        assert_eq!(watches[0].replacements, 0);
     }
 
     #[test]

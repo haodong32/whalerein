@@ -14,7 +14,7 @@ use rumqttc::v5::{AsyncClient, Event, Incoming, MqttOptions};
 use rumqttc::Transport;
 use std::sync::Arc;
 use tokio::sync::{watch, Semaphore};
-use whalerein_proto::{HostReady, HostRequest, HostResult, OnlineStatus};
+use whalerein_proto::{HostReady, HostRequest, HostResult, OnlineStatus, RequestKind};
 
 use crate::observe::logging::{self, LogFields};
 
@@ -290,9 +290,29 @@ pub async fn run(
                                 let Ok(request) = HostRequest::decode(publish.payload.as_ref()) else {
                                     continue;
                                 };
-                                // Never run a request inline: a 16 MiB attachment
-                                // upload can take tens of seconds on a slow uplink
-                                // and would stop the keepalive/presence polling.
+                                // Revocation replay is a control-plane batch:
+                                // apply notices in receive order on the loop
+                                // so a final notice can never overtake an
+                                // earlier one and open the fence early.
+                                if RequestKind::try_from(request.kind)
+                                    == Ok(RequestKind::Revocation)
+                                {
+                                    if let Some(result) = router.handle(request).await {
+                                        let _ = client
+                                            .publish(
+                                                &topics.result,
+                                                QoS::AtLeastOnce,
+                                                false,
+                                                result.encode_to_vec(),
+                                            )
+                                            .await;
+                                    }
+                                    continue;
+                                }
+                                // Never run any other request inline: a 16 MiB
+                                // attachment upload can take tens of seconds on
+                                // a slow uplink and would stop the
+                                // keepalive/presence polling.
                                 let router = Arc::clone(&router);
                                 let client = client.clone();
                                 let permits = Arc::clone(&permits);

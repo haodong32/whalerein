@@ -25,7 +25,8 @@ use whalerein_hub::observe::metrics::HubMetrics;
 use whalerein_hub::observe::{Diagnostics, ErrorLayer};
 use whalerein_hub::runtime::{
     channel_counts_by_source, host_source_status, process_started_at_unix_ms, source_state,
-    watch_counts_by_source, BuildInfo, CloudState, CloudStatus, RuntimeSnapshot, SourceStatus,
+    watch_counts_by_source, BuildInfo, CloudState, CloudStatus, RecentError, RuntimeSnapshot,
+    SourceStatus,
 };
 use whalerein_hub::transport::crypto::HostIdentity;
 use whalerein_hub::transport::mqtt;
@@ -65,7 +66,9 @@ pub(crate) struct Runtime {
     supervisor: SourceSupervisor,
     transport_shutdown: Option<watch::Sender<bool>>,
     started_at_unix_ms: i64,
-    cloud_enabled: bool,
+    /// True when a Cloud credential selected this Hub, even if the relay
+    /// transport could not be configured and no router exists.
+    cloud_selected: bool,
     startup_error: Mutex<Option<String>>,
     health: Mutex<Option<HealthServer>>,
 }
@@ -112,7 +115,7 @@ impl Runtime {
             &diagnostics,
             &metrics,
         );
-        let cloud_enabled = cloud.is_some() && transport.error.is_none();
+        let cloud_selected = cloud.is_some();
         if let Some(router) = transport.router.as_ref() {
             metrics.set_attachment_metrics(router.attachment_metrics());
         }
@@ -140,7 +143,7 @@ impl Runtime {
             supervisor,
             transport_shutdown: transport.shutdown,
             started_at_unix_ms: process_started_at_unix_ms(),
-            cloud_enabled,
+            cloud_selected,
             startup_error: Mutex::new(transport.error),
             health: Mutex::new(None),
         });
@@ -222,6 +225,17 @@ impl Runtime {
             .set_recent_errors(self.diagnostics.len() as u64);
     }
 
+    /// Most recent Cloud or relay failure, already redacted by the ring.
+    ///
+    /// The relay transport records failures on the Transport layer, so a filter
+    /// restricted to Cloud would leave the owner-facing Cloud notice empty.
+    fn latest_cloud_error(&self) -> Option<RecentError> {
+        self.diagnostics
+            .recent()
+            .into_iter()
+            .find(|error| matches!(error.layer, ErrorLayer::Cloud | ErrorLayer::Transport))
+    }
+
     /// Address of the loopback diagnostics listener, when it started.
     pub(crate) fn diagnostics_addr(&self) -> Option<SocketAddr> {
         self.health
@@ -241,17 +255,31 @@ impl Runtime {
         let service = self.hub.service_status();
         let cloud = match self.router.as_ref() {
             Some(router) => router.cloud_status(),
-            None => CloudStatus {
-                state: if self.cloud_enabled {
-                    CloudState::Ready
-                } else {
-                    CloudState::Disabled
-                },
-                authority: service.authority.clone(),
-                reconnects: 0,
-                last_ready_unix_ms: None,
-                last_error: None,
-            },
+            None => {
+                // No relay router means the transport could not be composed. A
+                // Hub that selected Cloud must report Stopped (the UI maps that
+                // to Error), never Disabled: Disabled is reserved for a Hub
+                // that never selected Cloud at all.
+                let cloud_selected =
+                    self.cloud_selected || service.mode == Some(ServiceMode::Cloud);
+                CloudStatus {
+                    state: if cloud_selected {
+                        CloudState::Stopped
+                    } else {
+                        CloudState::Disabled
+                    },
+                    authority: service.authority.clone(),
+                    reconnects: self.metrics.cloud_reconnects(),
+                    last_ready_unix_ms: self.metrics.cloud_last_ready_unix_ms(),
+                    // A Standalone Hub has no Cloud status to explain; its
+                    // transport errors remain in the recent-errors list.
+                    last_error: if cloud_selected {
+                        self.latest_cloud_error()
+                    } else {
+                        None
+                    },
+                }
+            }
         };
         let (channels, watches) = self
             .router
@@ -428,7 +456,17 @@ mod tests {
             ServiceMode::Cloud,
         )
         .unwrap();
-        let credential = BrokerCredential {
+        Runtime::start_async(
+            hub,
+            Arc::new(HostIdentity::generate()),
+            Some(test_credential(broker)),
+            "runtime-test",
+        )
+        .await
+    }
+
+    fn test_credential(broker: SocketAddr) -> BrokerCredential {
+        BrokerCredential {
             mqtt_url: format!("mqtt://{broker}"),
             username: "host".to_string(),
             password: "secret".to_string(),
@@ -443,14 +481,7 @@ mod tests {
             environment: "local".to_string(),
             enrollment_revision: "1".to_string(),
             operation_id: "op".to_string(),
-        };
-        Runtime::start_async(
-            hub,
-            Arc::new(HostIdentity::generate()),
-            Some(credential),
-            "runtime-test",
-        )
-        .await
+        }
     }
 
     /// A broker that accepts the TCP connection but never answers MQTT, so the
@@ -574,6 +605,51 @@ mod tests {
 
         runtime.shutdown();
         broker_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cloud_transport_configuration_failure_is_not_reported_as_disabled() {
+        let state = TempState::new();
+        let hub = Hub::open(HubConfig::new(state.path().join("host"))).unwrap();
+        hub.set_authority(
+            AuthorityId::cloud("ws", "local").unwrap(),
+            ServiceMode::Cloud,
+        )
+        .unwrap();
+        // A Cloud credential that cannot be turned into a relay route: the URL
+        // scheme is unsupported, so transport composition fails before a router
+        // exists.
+        let credential = BrokerCredential {
+            mqtt_url: "https://broker.invalid".to_string(),
+            ..test_credential(SocketAddr::from(([127, 0, 0, 1], 1)))
+        };
+
+        let runtime = Runtime::start_async(
+            hub,
+            Arc::new(HostIdentity::generate()),
+            Some(credential),
+            "runtime-test",
+        )
+        .await;
+
+        let snapshot = runtime.snapshot();
+        assert_eq!(
+            snapshot.cloud.state,
+            CloudState::Stopped,
+            "a Cloud-selected Hub with a transport configuration error is stopped, not disabled"
+        );
+        assert_ne!(snapshot.cloud.state, CloudState::Disabled);
+        let error = snapshot
+            .cloud
+            .last_error
+            .expect("the transport configuration failure reaches the Cloud status");
+        assert_eq!(error.layer, ErrorLayer::Transport);
+        assert_eq!(error.code, "transport_configuration_failed");
+        assert!(
+            !error.message.contains("broker.invalid"),
+            "the diagnostic summary is redacted and display-safe"
+        );
+        runtime.shutdown();
     }
 
     #[tokio::test]

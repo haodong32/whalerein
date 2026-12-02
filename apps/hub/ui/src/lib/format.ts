@@ -120,6 +120,13 @@ function sourceKey(product: string, label: string): string {
 }
 
 /**
+ * Product key of the Host-owned transport pseudo-source. Its channels and
+ * watches are transport state, not an agent instance, so it is excluded from
+ * every agent row and count.
+ */
+export const HOST_SOURCE_PRODUCT = 'host';
+
+/**
  * Merge the canonical snapshot with the control projection. Control ids are the
  * stable row identity: each control claims at most one snapshot row with the
  * same product + label, and every leftover snapshot row stays distinct instead
@@ -127,7 +134,12 @@ function sourceKey(product: string, label: string): string {
  * control-side status, never falling back to a switch-derived guess.
  */
 export function mergeAgents(snapshot: RuntimeSnapshot | null, controls: SourceControl[]): Agent[] {
-  const snapshotSources = snapshot?.sources ?? [];
+  // The runtime snapshot carries an explicit pseudo-source for Host-owned
+  // transport channels and watches. It is not an agent, so it never becomes a
+  // row or changes the agent counts.
+  const snapshotSources = (snapshot?.sources ?? []).filter(
+    (source) => source.product !== HOST_SOURCE_PRODUCT
+  );
   const unclaimed = new Map<string, SnapshotSource[]>();
   for (const source of snapshotSources) {
     const key = sourceKey(source.product, source.label);
@@ -349,6 +361,10 @@ export function remoteAccessState(
   if (cloud === 'ready') return 'on';
   if (cloud === 'connecting') return 'connecting';
   if (cloud === 'degraded') return 'degraded';
+  // A Cloud selection that reports disabled is a mismatch, not a working
+  // connection: the saved choice says Cloud but the runtime never started the
+  // relay. Never fall through to On.
+  if (mode === 'cloud') return 'error';
   return 'on';
 }
 

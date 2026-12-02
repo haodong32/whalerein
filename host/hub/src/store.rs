@@ -38,7 +38,7 @@ use crate::types::{
 use crate::util::now_unix_ms;
 
 /// Latest schema understood by this build.
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// Failure of the operational store.
 #[derive(Debug, thiserror::Error)]
@@ -648,6 +648,22 @@ CREATE TABLE IF NOT EXISTS applied_revocations (
 );
 ";
 
+/// The grant generation this Host actually installed for a Device.
+///
+/// A revocation notice only revokes the generation it names. Recording the
+/// installed generation lets a delayed replay of an older notice be
+/// acknowledged without tearing down a newer grant created by re-pairing.
+/// The value only moves forward, so a stale handshake cannot lower it.
+const SCHEMA_V6: &str = "
+CREATE TABLE IF NOT EXISTS installed_grant_generations (
+    authority TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    grant_generation INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (authority, device_id)
+);
+";
+
 /// Append a SQLite suffix without replacing the database extension.
 fn sqlite_sidecar(path: &Path, suffix: &str) -> std::path::PathBuf {
     let mut value = path.as_os_str().to_os_string();
@@ -727,6 +743,9 @@ impl Store {
             }
             if found < 5 {
                 tx.execute_batch(SCHEMA_V5)?;
+            }
+            if found < 6 {
+                tx.execute_batch(SCHEMA_V6)?;
             }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
@@ -928,7 +947,8 @@ impl Store {
     ///
     /// A replay at an older grant generation never replaces the stored fence;
     /// the first final replay therefore stays effective even if Access repeats
-    /// a stale notice after a reconnect.
+    /// a stale notice after a reconnect. The replay watermark still advances,
+    /// so the stale notice is recorded as applied without lowering the fence.
     pub fn record_revocation(
         &self,
         authority: &str,
@@ -943,11 +963,13 @@ impl Store {
                  (authority, device_id, grant_generation, replay_id, revoked_at, applied_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(authority, device_id) DO UPDATE SET
-               grant_generation = excluded.grant_generation,
+               grant_generation = MAX(
+                   applied_revocations.grant_generation,
+                   excluded.grant_generation
+               ),
                replay_id = excluded.replay_id,
                revoked_at = excluded.revoked_at,
-               applied_at = excluded.applied_at
-             WHERE excluded.grant_generation >= applied_revocations.grant_generation",
+               applied_at = excluded.applied_at",
             params![
                 authority,
                 device_id,
@@ -984,6 +1006,48 @@ impl Store {
             .lock()
             .query_row(
                 "SELECT grant_generation FROM applied_revocations
+                 WHERE authority = ?1 AND device_id = ?2",
+                params![authority, device_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Persist the grant generation this Host installed for a Device.
+    ///
+    /// Only a newer generation replaces the stored value. A stale handshake
+    /// that still names an older generation must not roll the installed
+    /// generation back and let an old revocation fence the repaired grant.
+    pub fn record_installed_generation(
+        &self,
+        authority: &str,
+        device_id: &str,
+        grant_generation: i64,
+        updated_at: i64,
+    ) -> StoreResult<()> {
+        self.lock().execute(
+            "INSERT INTO installed_grant_generations
+                 (authority, device_id, grant_generation, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(authority, device_id) DO UPDATE SET
+               grant_generation = excluded.grant_generation,
+               updated_at = excluded.updated_at
+             WHERE excluded.grant_generation >= installed_grant_generations.grant_generation",
+            params![authority, device_id, grant_generation, updated_at],
+        )?;
+        Ok(())
+    }
+
+    /// The grant generation this Host installed for a Device, if known.
+    pub fn installed_generation(
+        &self,
+        authority: &str,
+        device_id: &str,
+    ) -> StoreResult<Option<i64>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT grant_generation FROM installed_grant_generations
                  WHERE authority = ?1 AND device_id = ?2",
                 params![authority, device_id],
                 |row| row.get(0),
@@ -3376,6 +3440,55 @@ mod tests {
         drop(store);
         let store = Store::open(&dir.path().join("hub.sqlite")).expect("reopen");
         assert!(store.is_revoked(authority(), "device-1").expect("revoked"));
+    }
+
+    #[test]
+    fn installed_generation_only_moves_forward_and_survives_reopen() {
+        let (dir, store) = store();
+        assert_eq!(
+            store
+                .installed_generation(authority(), "device-1")
+                .expect("absent"),
+            None
+        );
+        store
+            .record_installed_generation(authority(), "device-1", 4, 10)
+            .expect("record");
+        // A delayed handshake still naming the older generation cannot lower
+        // the installed value.
+        store
+            .record_installed_generation(authority(), "device-1", 2, 20)
+            .expect("stale handshake");
+        assert_eq!(
+            store
+                .installed_generation(authority(), "device-1")
+                .expect("generation"),
+            Some(4)
+        );
+        store
+            .record_installed_generation(authority(), "device-1", 5, 30)
+            .expect("advance");
+        assert_eq!(
+            store
+                .installed_generation(authority(), "device-1")
+                .expect("generation"),
+            Some(5)
+        );
+        assert_eq!(
+            store
+                .installed_generation("cloud:other:ws", "device-1")
+                .expect("other authority"),
+            None
+        );
+
+        drop(store);
+        let store = Store::open(&dir.path().join("hub.sqlite")).expect("reopen");
+        assert_eq!(
+            store
+                .installed_generation(authority(), "device-1")
+                .expect("generation"),
+            Some(5)
+        );
     }
 
     #[test]

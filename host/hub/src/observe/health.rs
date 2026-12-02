@@ -1,6 +1,9 @@
 //! Loopback-only health and debug HTTP server.
 //!
-//! The server binds `127.0.0.1:0` (an ephemeral loopback port) and exposes four
+//! The server binds an ephemeral loopback port by default. Setting
+//! `WHALEREIN_HUB_METRICS_ADDR` pins that same listener to a fixed loopback
+//! address (for example `127.0.0.1:9464`) so an external Prometheus can scrape
+//! `/metrics`; non-loopback addresses are rejected. The listener exposes four
 //! read-only GET routes. Readiness deliberately depends on the store and on
 //! Cloud or Standalone service readiness, never on a source being attached.
 //!
@@ -22,6 +25,31 @@ use crate::runtime::RuntimeSnapshot;
 
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Environment variable that pins the loopback health/metrics listener.
+pub const METRICS_ADDR_ENV: &str = "WHALEREIN_HUB_METRICS_ADDR";
+
+/// Resolve the configured listener address.
+///
+/// `None` keeps the ephemeral loopback port. A configured value must be a
+/// numeric `host:port` whose IP is loopback; anything else is rejected so a
+/// read-only diagnostics surface can never appear on another interface.
+pub fn metrics_bind_addr(raw: Option<&str>) -> Result<Option<SocketAddr>, String> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let addr = raw.parse::<SocketAddr>().map_err(|_| {
+        format!(
+            "{METRICS_ADDR_ENV} must be a loopback host:port, for example 127.0.0.1:9464: {raw}"
+        )
+    })?;
+    if !addr.ip().is_loopback() {
+        return Err(format!(
+            "{METRICS_ADDR_ENV} must bind a loopback address: {raw}"
+        ));
+    }
+    Ok(Some(addr))
+}
 
 /// Facts the health server may inspect.
 ///
@@ -50,9 +78,17 @@ pub struct HealthServer {
 }
 
 impl HealthServer {
-    /// Bind an ephemeral loopback port and serve until shutdown.
+    /// Bind the configured loopback address and serve until shutdown.
+    ///
+    /// Without `WHALEREIN_HUB_METRICS_ADDR` this keeps the historical
+    /// ephemeral loopback port. The same listener serves `/metrics`,
+    /// `/healthz`, `/readyz` and `/debug/state`, so pinning the address adds no
+    /// second metrics surface.
     pub async fn start(probe: Arc<dyn HealthProbe>, metrics: Arc<HubMetrics>) -> io::Result<Self> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let configured = metrics_bind_addr(std::env::var(METRICS_ADDR_ENV).ok().as_deref())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let bind = configured.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        let listener = TcpListener::bind(bind).await?;
         let addr = listener.local_addr()?;
         if !addr.ip().is_loopback() {
             return Err(io::Error::new(
@@ -191,15 +227,10 @@ fn route(method: &str, path: &str, probe: &dyn HealthProbe, metrics: &HubMetrics
             HttpResponse::new(if ready { 200 } else { 503 }, "application/json", body)
         }
         "/metrics" => {
-            // Gauge freshness does not depend on `/debug/state` having been
-            // scraped first: sample the canonical snapshot here and update the
-            // gauges from it. The debug route remains a pure read.
-            metrics.observe_snapshot(&probe.snapshot());
-            HttpResponse::new(
-                200,
-                "text/plain; version=0.0.4; charset=utf-8",
-                metrics.render_prometheus(),
-            )
+            // Observe and render under one lock so overlapping scrapes cannot
+            // mix one snapshot's channels with another's watches.
+            let body = metrics.scrape(&probe.snapshot());
+            HttpResponse::new(200, "text/plain; version=0.0.4; charset=utf-8", body)
         }
         "/debug/state" => match probe.snapshot().to_json_pretty() {
             Ok(body) => HttpResponse::new(200, "application/json", body),
@@ -278,10 +309,39 @@ fn reason(status: u16) -> &'static str {
 mod tests {
     use super::*;
     use crate::runtime::{
-        ChannelState, ChannelSummary, CloudStatus, RuntimeSnapshot, SourceState, SourceStatus,
-        WatchState, WatchSummary,
+        ChannelState, ChannelSummary, CloudState, CloudStatus, RuntimeSnapshot, SourceState,
+        SourceStatus, WatchState, WatchSummary,
     };
+    use std::ffi::OsString;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Serialize tests that read or write the process-wide bind variable.
+    static METRICS_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Set or clear `WHALEREIN_HUB_METRICS_ADDR` and restore it on drop.
+    struct MetricsAddrEnv {
+        previous: Option<OsString>,
+    }
+
+    impl MetricsAddrEnv {
+        fn set(value: Option<&str>) -> Self {
+            let previous = std::env::var_os(METRICS_ADDR_ENV);
+            match value {
+                Some(value) => std::env::set_var(METRICS_ADDR_ENV, value),
+                None => std::env::remove_var(METRICS_ADDR_ENV),
+            }
+            Self { previous }
+        }
+    }
+
+    impl Drop for MetricsAddrEnv {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(previous) => std::env::set_var(METRICS_ADDR_ENV, previous),
+                None => std::env::remove_var(METRICS_ADDR_ENV),
+            }
+        }
+    }
 
     struct FakeProbe {
         store_writable: bool,
@@ -495,6 +555,8 @@ mod tests {
 
     #[tokio::test]
     async fn server_binds_an_ephemeral_loopback_port_and_serves() {
+        let _lock = METRICS_ENV_LOCK.lock().await;
+        let _env = MetricsAddrEnv::set(None);
         let probe: Arc<dyn HealthProbe> = Arc::new(FakeProbe::ready(false, true));
         let server = HealthServer::start(probe, Arc::new(HubMetrics::new()))
             .await
@@ -528,6 +590,186 @@ mod tests {
         assert!(body.contains("\"schema_version\""));
 
         server.shutdown().await;
+    }
+
+    #[test]
+    fn metrics_addr_accepts_only_a_loopback_bind() {
+        assert_eq!(metrics_bind_addr(None), Ok(None));
+        assert_eq!(metrics_bind_addr(Some("   ")), Ok(None));
+        assert_eq!(
+            metrics_bind_addr(Some(" 127.0.0.1:9464 ")),
+            Ok(Some(SocketAddr::from(([127, 0, 0, 1], 9464))))
+        );
+        assert_eq!(
+            metrics_bind_addr(Some("[::1]:9464")),
+            Ok(Some(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 9464))))
+        );
+        assert!(metrics_bind_addr(Some("0.0.0.0:9464")).is_err());
+        assert!(metrics_bind_addr(Some("192.0.2.10:9464")).is_err());
+        assert!(metrics_bind_addr(Some("localhost:9464")).is_err());
+    }
+
+    #[tokio::test]
+    async fn documented_metrics_addr_binds_the_configured_loopback_port() {
+        let _lock = METRICS_ENV_LOCK.lock().await;
+        // Reserve a free loopback port, then release it so the server can bind
+        // the exact fixed port the operator would configure.
+        let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("reserve a loopback port");
+        let port = reserved.local_addr().unwrap().port();
+        drop(reserved);
+        let _env = MetricsAddrEnv::set(Some(&format!("127.0.0.1:{port}")));
+
+        let probe: Arc<dyn HealthProbe> = Arc::new(FakeProbe::ready(false, true));
+        let server = HealthServer::start(probe, Arc::new(HubMetrics::new()))
+            .await
+            .expect("health server binds the documented address");
+        assert_eq!(
+            server.local_addr(),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            "WHALEREIN_HUB_METRICS_ADDR must pin the fixed loopback port"
+        );
+
+        let (status, body) = fetch(
+            server.local_addr(),
+            "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("whalerein_hub_sources_state"), "{body}");
+
+        // The fixed address is still one surface: readiness uses the same port.
+        let (status, _) = fetch(
+            server.local_addr(),
+            "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_non_loopback_metrics_addr_fails_the_listener() {
+        let _lock = METRICS_ENV_LOCK.lock().await;
+        let _env = MetricsAddrEnv::set(Some("0.0.0.0:0"));
+        let probe: Arc<dyn HealthProbe> = Arc::new(FakeProbe::ready(false, true));
+        let error = HealthServer::start(probe, Arc::new(HubMetrics::new()))
+            .await
+            .err()
+            .expect("a public bind is rejected");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    /// Two mutually exclusive snapshots. A coherent scrape must report either
+    /// the ready/zero-channel/one-watch snapshot or the disabled/one-channel/
+    /// zero-watch snapshot, never a mixture.
+    struct AlternatingProbe {
+        next: AtomicUsize,
+    }
+
+    impl HealthProbe for AlternatingProbe {
+        fn store_writable(&self) -> bool {
+            true
+        }
+
+        fn cloud_ready(&self) -> bool {
+            false
+        }
+
+        fn standalone_ready(&self) -> bool {
+            true
+        }
+
+        fn snapshot(&self) -> RuntimeSnapshot {
+            let even = self.next.fetch_add(1, Ordering::SeqCst) % 2 == 0;
+            if even {
+                RuntimeSnapshot::at(
+                    1,
+                    Default::default(),
+                    CloudStatus::default(),
+                    Vec::new(),
+                    vec![ChannelSummary {
+                        id: "channel-1".into(),
+                        source: "host".into(),
+                        state: ChannelState::Open,
+                        watches: 0,
+                        opened_unix_ms: 1,
+                        last_activity_unix_ms: Some(1),
+                    }],
+                    Vec::new(),
+                    Vec::new(),
+                )
+            } else {
+                RuntimeSnapshot::at(
+                    1,
+                    Default::default(),
+                    CloudStatus {
+                        state: CloudState::Ready,
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                    Vec::new(),
+                    vec![WatchSummary {
+                        id: "watch-1".into(),
+                        channel: "channel-1".into(),
+                        source: "host".into(),
+                        state: WatchState::Active,
+                        replacements: 0,
+                        started_unix_ms: 1,
+                    }],
+                    Vec::new(),
+                )
+            }
+        }
+    }
+
+    fn gauge(body: &str, name: &str) -> u64 {
+        body.lines()
+            .filter(|line| !line.starts_with('#'))
+            .find_map(|line| {
+                let (metric, value) = line.split_once(' ')?;
+                (metric == name).then(|| value.parse().expect("gauge value"))
+            })
+            .unwrap_or_else(|| panic!("missing {name} in {body}"))
+    }
+
+    #[test]
+    fn concurrent_metrics_scrapes_report_one_coherent_snapshot() {
+        let probe: Arc<dyn HealthProbe> = Arc::new(AlternatingProbe {
+            next: AtomicUsize::new(0),
+        });
+        let metrics = Arc::new(HubMetrics::new());
+        let mut workers = Vec::new();
+        for _ in 0..8 {
+            let probe = Arc::clone(&probe);
+            let metrics = Arc::clone(&metrics);
+            workers.push(std::thread::spawn(move || {
+                let mut torn = 0usize;
+                for _ in 0..200 {
+                    let body = route("GET", "/metrics", probe.as_ref(), metrics.as_ref()).body;
+                    let channels = gauge(&body, "whalerein_hub_channels");
+                    let watches = gauge(&body, "whalerein_hub_watches");
+                    let ready = body
+                        .lines()
+                        .any(|line| line == "whalerein_hub_cloud_state{state=\"ready\"} 1");
+                    let disabled = body
+                        .lines()
+                        .any(|line| line == "whalerein_hub_cloud_state{state=\"disabled\"} 1");
+                    let coherent = (channels == 1 && watches == 0 && disabled && !ready)
+                        || (channels == 0 && watches == 1 && ready && !disabled);
+                    if !coherent {
+                        torn += 1;
+                    }
+                }
+                torn
+            }));
+        }
+        let torn: usize = workers
+            .into_iter()
+            .map(|worker| worker.join().expect("worker joins"))
+            .sum();
+        assert_eq!(torn, 0, "{torn} scrapes mixed two snapshots");
     }
 
     async fn fetch(address: SocketAddr, request: &str) -> (u16, String) {

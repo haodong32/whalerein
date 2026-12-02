@@ -1468,3 +1468,49 @@ test('capture AC-04 screenshots for both windows', async () => {
 
   await writeEvidence('screenshots.json', `${JSON.stringify(shots, null, 2)}\n`);
 });
+
+test('disabled_cloud_does_not_render_remote_access_on', async () => {
+  // A Cloud-selected Hub whose relay transport failed must read Error, not On.
+  const { context, page } = await open('/settings', { scenario: 'cloud-disabled' });
+  try {
+    await phase(page, 'ready');
+    await remoteState(page, 'Error');
+    const text = await bodyText(page);
+    assert.notEqual(await page.locator('.remote-state').innerText(), 'On');
+    contains(text, 'Cloud connection stopped');
+    contains(text, 'The relay transport could not start');
+    contains(text, 'Relay · transport_configuration_failed');
+    excludes(text, 'Devices can use your WhaleRein Cloud account.');
+  } finally {
+    await context.close();
+  }
+});
+
+test('host_transport_pseudo_source_is_not_merged_as_an_agent', async () => {
+  // The runtime snapshot adds product="host" for transport-owned channels and
+  // watches. It is not an agent: it must not add a row or inflate the counts.
+  const { context, page } = await open('/settings', { scenario: 'host-source' });
+  try {
+    await phase(page, 'ready');
+    let text = await bodyText(page);
+    contains(text, '4 of 8 agents');
+    assert.equal(await page.locator('li.agent').count(), 4);
+    assert.equal(
+      await page.locator('li.agent').filter({ hasText: 'Host' }).count(),
+      0,
+      'the Host pseudo-source never renders as an agent row'
+    );
+
+    await page.getByRole('switch', { name: 'Show inactive agents' }).click();
+    await page.waitForFunction(() => document.querySelectorAll('li.agent').length === 8);
+    text = await bodyText(page);
+    contains(text, '8 agents');
+    assert.equal(
+      await page.locator('li.agent').filter({ hasText: 'Host' }).count(),
+      0,
+      'the Host pseudo-source stays out of the expanded list too'
+    );
+  } finally {
+    await context.close();
+  }
+});
