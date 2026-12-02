@@ -5043,3 +5043,37 @@ mod cloud_route_tests {
         assert!(proof.signed_at_unix_ms > 0);
     }
 }
+
+#[cfg(test)]
+mod authority_canonical_tests {
+    use super::authority_canonical;
+
+    #[test]
+    fn authority_canonical_matches_central_domain_separated_bytes() {
+        let authority = whalerein_proto::ScopedAuthority {
+            authority_id: "auth-1".into(),
+            issuer: "issuer".into(),
+            audience: "audience".into(),
+            environment: "local".into(),
+            workspace_id: "ws-1".into(),
+            host_id: "host-1".into(),
+            device_id: "device-1".into(),
+            session_id: "session-1".into(),
+            grant_generation: 2,
+            host_grant_generation: 3,
+            serving_node_id: "node-1".into(),
+            route_generation: 4,
+            session_proof_public_key: vec![1, 2, 3],
+            policy_revision: "5".into(),
+            issued_at_unix_ms: 10,
+            expires_at_unix_ms: 20,
+            key_id: "key-1".into(),
+            signature: Vec::new(),
+            auth_version: "whalerein/v1/scoped-authority-v1".into(),
+        };
+        assert_eq!(
+            authority_canonical(&authority),
+            "whalerein/v1/scoped-authority-v1\n|auth-1\n|issuer\n|audience\n|local\n|ws-1\n|host-1\n|device-1\n|session-1\n|2\n|3\n|node-1\n|4\n|AQID\n|5\n|10\n|20\n|key-1"
+        );
+    }
+}
