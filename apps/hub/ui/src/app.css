@@ -161,7 +161,8 @@ input {
   color: var(--wr-success);
 }
 
-.remote-state[data-state='setup'] {
+.remote-state[data-state='setup'],
+.remote-state[data-state='restart'] {
   color: var(--wr-warning);
 }
 
@@ -294,7 +295,18 @@ input {
 }
 
 .agent-detail {
+  color: var(--wr-text-muted);
+}
+
+.agent-detail[data-tone='error'] {
   color: var(--wr-danger);
+}
+
+.agent-footnote {
+  margin: 0;
+  color: var(--wr-text-muted);
+  font-size: 11px;
+  line-height: 1.45;
 }
 
 .fact-grid {
@@ -362,6 +374,11 @@ input {
   font-weight: 600;
   line-height: 1.4;
   cursor: pointer;
+}
+
+.advanced-unsaved {
+  color: var(--wr-warning);
+  font-weight: 500;
 }
 
 .advanced-summary:focus-visible {

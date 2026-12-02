@@ -403,12 +403,15 @@ type Scenario =
   | 'off'
   | 'notRunning'
   | 'needsSetup'
+  | 'needsSetupRestart'
   | 'needsRestart'
   | 'unsupported'
   | 'error'
+  | 'inactive'
   | 'unavailable'
   | 'cloud'
   | 'cloud-unenrolled'
+  | 'cloud-restart'
   | 'enrollment-error'
   | 'unconfigured'
   | 'empty'
@@ -421,12 +424,15 @@ const SCENARIOS = new Set<Scenario>([
   'off',
   'notRunning',
   'needsSetup',
+  'needsSetupRestart',
   'needsRestart',
   'unsupported',
   'error',
+  'inactive',
   'unavailable',
   'cloud',
   'cloud-unenrolled',
+  'cloud-restart',
   'enrollment-error',
   'unconfigured',
   'empty',
@@ -482,7 +488,7 @@ function demoFocus(status: SourceStatus): Source {
         status,
         remoteEnabled: false,
         canToggle: false,
-        detail: null,
+        detail: 'This agent type is not supported yet.',
         capabilities: []
       };
     case 'error':
@@ -504,7 +510,7 @@ function demoFocus(status: SourceStatus): Source {
         status,
         remoteEnabled: status === 'ready',
         canToggle: status === 'ready' || status === 'off' || status === 'needsSetup',
-        detail: null,
+        detail: status === 'needsRestart' ? 'Restart this agent to finish setup.' : null,
         capabilities: status === 'ready' ? ['sessions', 'steer'] : []
       };
   }
@@ -540,7 +546,7 @@ function baseSources(): Source[] {
       status: 'needsRestart',
       remoteEnabled: false,
       canToggle: false,
-      detail: null,
+      detail: 'Restart this agent to finish setup.',
       capabilities: []
     },
     {
@@ -568,8 +574,8 @@ function baseSources(): Source[] {
       product: 'DSH',
       label: 'DSH · Legacy profile',
       status: 'notRunning',
-      remoteEnabled: false,
-      canToggle: false,
+      remoteEnabled: true,
+      canToggle: true,
       detail: 'Start this agent first.',
       capabilities: []
     },
@@ -580,7 +586,7 @@ function baseSources(): Source[] {
       status: 'unsupported',
       remoteEnabled: false,
       canToggle: false,
-      detail: null,
+      detail: 'This agent type is not supported yet.',
       capabilities: []
     }
   ];
@@ -588,12 +594,23 @@ function baseSources(): Source[] {
 
 function demoSources(scenario: Scenario): Source[] {
   if (scenario === 'empty') return [];
+  if (scenario === 'needsSetupRestart') {
+    return [demoStudio(), demoFocus('needsSetup')].map(cloneSource);
+  }
+  if (scenario === 'inactive') {
+    return [demoFocus('notRunning'), demoFocus('unsupported')].map(cloneSource);
+  }
   if (STATUS_SCENARIOS.has(scenario)) {
     const status = scenario as SourceStatus;
     return [demoStudio(), demoFocus(status)].map(cloneSource);
   }
   const sources = baseSources().map(cloneSource);
-  if (scenario === 'cloud' || scenario === 'cloud-unenrolled' || scenario === 'enrollment-error') {
+  if (
+    scenario === 'cloud' ||
+    scenario === 'cloud-unenrolled' ||
+    scenario === 'cloud-restart' ||
+    scenario === 'enrollment-error'
+  ) {
     for (const source of sources) {
       if (source.id === 'codex_studio') source.label = 'Codex · Design workstation';
       if (source.id === 'codex_workshop') source.label = 'Codex · Office iMac';
@@ -620,6 +637,15 @@ function initialServiceSettings(scenario: Scenario): ServiceSettings {
       configuredMode: 'cloud',
       enrolled: false,
       restartRequired: false
+    };
+  }
+  if (scenario === 'cloud-restart') {
+    return {
+      mode: 'standalone',
+      cloudEnvironment: 'staging',
+      configuredMode: 'cloud',
+      enrolled: true,
+      restartRequired: true
     };
   }
   if (scenario === 'unconfigured') {
@@ -851,7 +877,9 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
       ensureNetwork();
       const source = sources.find((item) => item.id === id);
       if (!source) {
-        throw new HubBridgeError('This agent is no longer available. Add or refresh agents.');
+        throw new HubBridgeError(
+          'This agent is no longer available. Refresh agents and try again.'
+        );
       }
       if (!source.canToggle) {
         throw new HubBridgeError('Remote control is not available for this agent right now.');
@@ -866,11 +894,21 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
             'Remote control could not be turned on for this agent. Try again.'
           );
         }
+        if (scenario === 'needsSetupRestart' && source.status === 'needsSetup') {
+          // Installing into this agent needs a restart before the switch can
+          // report on, matching the backend's needsRestart outcome.
+          source.status = 'needsRestart';
+          source.remoteEnabled = false;
+          source.canToggle = false;
+          source.detail = 'Restart this DSH profile to finish setup.';
+          return cloneSources();
+        }
         source.status = 'ready';
         source.remoteEnabled = true;
       } else {
         source.remoteEnabled = false;
         if (source.status === 'ready') source.status = 'off';
+        if (source.status === 'notRunning') source.canToggle = false;
       }
       return cloneSources();
     },

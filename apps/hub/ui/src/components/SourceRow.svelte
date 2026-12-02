@@ -20,14 +20,30 @@
   const tone = $derived(sourceStatusTone(source.status));
   const statusLabel = $derived(sourceStatusLabel(source.status));
   const disabled = $derived(pending || busy || !canToggleSource(source));
-  const helpId = $derived(`agent-help-${source.id.replace(/[^A-Za-z0-9_-]/g, '-')}`);
-  const help = $derived.by(() => {
-    if (source.status === 'needsRestart') return 'Restart DSH to finish setup';
-    if (source.status === 'needsSetup' && !pending)
-      return 'Turning this on sets up remote control for this agent.';
+  const key = $derived(source.id.replace(/[^A-Za-z0-9_-]/g, '-'));
+  const helpId = $derived(`agent-help-${key}`);
+  const detailId = $derived(`agent-detail-${key}`);
+  const help = $derived(
+    source.status === 'needsSetup' && !pending
+      ? 'Turning this on sets up remote control for this agent.'
+      : ''
+  );
+  const detail = $derived.by(() => {
+    if (error) return error;
+    if (source.status === 'notRunning' && source.remoteEnabled)
+      return 'Remote control is on, but this agent is not running.';
+    if (
+      source.status === 'needsRestart' ||
+      source.status === 'notRunning' ||
+      source.status === 'unsupported' ||
+      source.status === 'error'
+    )
+      return plainDetail(source.detail);
     return '';
   });
-  const detail = $derived(error || (source.status === 'error' ? plainDetail(source.detail) : ''));
+  const describedBy = $derived(
+    [help ? helpId : '', detail ? detailId : ''].filter(Boolean).join(' ') || undefined
+  );
 </script>
 
 <li class="agent" aria-busy={pending || undefined}>
@@ -49,7 +65,7 @@
         {disabled}
         onCheckedChange={(enabled) => onToggle(source, enabled)}
         aria-label={`Remote control for ${source.label}`}
-        aria-describedby={help ? helpId : undefined}
+        aria-describedby={describedBy}
       />
     </div>
   </div>
@@ -59,6 +75,13 @@
   {/if}
 
   {#if detail}
-    <p class="agent-detail" role={error ? 'alert' : undefined}>{detail}</p>
+    <p
+      class="agent-detail"
+      id={detailId}
+      data-tone={error ? 'error' : source.status}
+      role={error ? 'alert' : undefined}
+    >
+      {detail}
+    </p>
   {/if}
 </li>

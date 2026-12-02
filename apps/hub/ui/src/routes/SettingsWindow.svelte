@@ -45,7 +45,8 @@
     { value: 'staging', label: 'Staging' },
     { value: 'production', label: 'Production' }
   ];
-  const ENROLLMENT_DELAYS = [1000, 2000, 3000, 5000, 8000];
+  const ENROLLMENT_POLL_INTERVAL_MS = 5000;
+  const ENROLLMENT_MAX_POLLS = 120;
 
   let phase = $state<'loading' | 'ready' | 'error'>('loading');
   let status = $state<HubStatus | null>(null);
@@ -58,6 +59,8 @@
   let sourceErrors = $state<Record<string, string>>({});
   let showInactive = $state(false);
   let quitOpen = $state(false);
+  let discardOpen = $state(false);
+  let pendingAction = $state<'close' | 'quit' | 'restart' | null>(null);
   let quitting = $state(false);
   let quitError = $state<string | undefined>(undefined);
   let recovery = $state<CloudRecovery | null>(null);
@@ -87,28 +90,41 @@
   const savedMode = $derived((configuredMode ?? settings?.mode ?? 'standalone') as ServiceMode);
   const enrolled = $derived(settings?.enrolled ?? status?.enrolled ?? false);
   const available = $derived(status?.available ?? true);
-  const connectionState = $derived(remoteAccessState(configuredMode, enrolled, available));
+  const dirty = $derived.by(() => {
+    if (!settings) return false;
+    if (draftMode !== savedMode) return true;
+    return draftMode === 'cloud' && draftEnvironment !== settings.cloudEnvironment;
+  });
+  const restartNeeded = $derived(
+    Boolean(settings?.restartRequired) ||
+      changeApplied ||
+      (configuredMode !== null &&
+        mode !== null &&
+        configuredMode !== mode &&
+        !(configuredMode === 'cloud' && !enrolled))
+  );
+  const connectionState = $derived(
+    remoteAccessState(configuredMode, enrolled, available, restartNeeded)
+  );
 
   const connectionDetail = $derived.by(() => {
     if (connectionState === 'error')
       return 'Restart WhaleRein Hub from the footer, then try again.';
     if (connectionState === 'setup')
       return 'One browser approval connects this Mac to WhaleRein Cloud.';
+    if (connectionState === 'restart') {
+      return configuredMode === 'cloud'
+        ? 'Cloud setup is approved. Restart WhaleRein Hub to finish.'
+        : 'Connection changes are saved. Restart WhaleRein Hub to finish.';
+    }
     if (connectionState === 'off') return 'Choose how devices reach this Mac.';
     if (configuredMode === 'cloud') {
       return `Connected through WhaleRein Cloud · ${environmentLabel(
         settings?.cloudEnvironment ?? 'local'
       )}`;
     }
-    return 'Paired devices can reach this Mac.';
+    return 'This Mac is ready. Pair a device to connect.';
   });
-
-  const dirty = $derived.by(() => {
-    if (!settings) return false;
-    if (draftMode !== savedMode) return true;
-    return draftMode === 'cloud' && draftEnvironment !== settings.cloudEnvironment;
-  });
-  const restartNeeded = $derived(Boolean(settings?.restartRequired) || changeApplied);
 
   const activeSources = $derived(
     sortSources(sources.filter((source) => isSourceActive(source.status)))
@@ -120,6 +136,18 @@
     showInactive ? [...activeSources, ...inactiveSources] : activeSources
   );
   const hiddenCount = $derived(inactiveSources.length);
+  const countLabel = $derived.by(() => {
+    const total = sources.length;
+    const unit = total === 1 ? 'agent' : 'agents';
+    if (visibleSources.length === total) return `${total} ${unit}`;
+    return `${visibleSources.length} of ${total} ${unit}`;
+  });
+  const inactiveLabel = $derived(
+    hiddenCount > 0 ? `Show inactive agents (${hiddenCount})` : 'Show inactive agents'
+  );
+  const hiddenRemoteCount = $derived(
+    inactiveSources.filter((source) => source.remoteEnabled).length
+  );
 
   function syncDraft(next: ServiceSettings) {
     draftMode =
@@ -191,11 +219,17 @@
     sourceErrors = { ...sourceErrors, [source.id]: '' };
     source.remoteEnabled = enabled;
     try {
-      sources = await bridge.setSourceRemoteEnabled(source.id, enabled);
+      const next = await bridge.setSourceRemoteEnabled(source.id, enabled);
+      sources = next;
       sourceErrors = {};
-      toast.success(enabled ? 'Remote control on' : 'Remote control off', {
-        description: source.label
-      });
+      const updated = next.find((item) => item.id === source.id);
+      if (enabled && updated && !updated.remoteEnabled) {
+        toast.success('Set up. Restart this agent to finish.', { description: source.label });
+      } else {
+        toast.success(enabled ? 'Remote control on' : 'Remote control off', {
+          description: source.label
+        });
+      }
     } catch (error) {
       source.remoteEnabled = previousRemote;
       source.status = previousStatus;
@@ -250,6 +284,50 @@
     }
   }
 
+  function requestClose() {
+    if (dirty) {
+      pendingAction = 'close';
+      discardOpen = true;
+      return;
+    }
+    void closeWindow();
+  }
+
+  function requestQuit() {
+    if (dirty) {
+      pendingAction = 'quit';
+      discardOpen = true;
+      return;
+    }
+    quitOpen = true;
+  }
+
+  function requestRestart() {
+    if (dirty) {
+      pendingAction = 'restart';
+      discardOpen = true;
+      return;
+    }
+    void restartHubOnly();
+  }
+
+  function discardChanges() {
+    if (settings) syncDraft(settings);
+    applyError = '';
+    toast.success('Unsaved changes discarded');
+  }
+
+  function discardAndContinue() {
+    const action = pendingAction;
+    discardOpen = false;
+    pendingAction = null;
+    if (settings) syncDraft(settings);
+    applyError = '';
+    if (action === 'close') void closeWindow();
+    else if (action === 'quit') quitOpen = true;
+    else if (action === 'restart') void restartHubOnly();
+  }
+
   async function openConnectionSettings() {
     advancedOpen = true;
     await tick();
@@ -291,29 +369,50 @@
     stopEnrollmentPolling();
     enrollmentPhase = 'approved';
     enrollmentError = '';
-    if (settings) settings = { ...settings, enrolled: true };
-    toast.success('Remote access is on', {
-      description: 'Devices can now reach this Mac through WhaleRein Cloud.'
-    });
     try {
-      settings = { ...(await bridge.serviceSettings()), enrolled: true };
+      const next = await bridge.serviceSettings();
+      settings = next;
       settingsError = '';
-    } catch {
-      // The approved state stays visible even if the follow-up read fails.
+      const configured =
+        next.configuredMode === 'cloud' || next.configuredMode === 'standalone'
+          ? next.configuredMode
+          : next.mode;
+      const restartPending =
+        next.restartRequired ||
+        (configured !== next.mode && !(configured === 'cloud' && !next.enrolled));
+      if (restartPending) {
+        toast.success('Cloud setup approved — restart to finish', {
+          description: 'Remote access starts after WhaleRein Hub restarts.'
+        });
+      } else if (next.enrolled) {
+        toast.success('Remote access is on', {
+          description: 'Devices can now reach this Mac through WhaleRein Cloud.'
+        });
+      } else {
+        toast.success('Cloud setup approved', {
+          description: 'Finish setup in this window.'
+        });
+      }
+    } catch (error) {
+      // Never claim the connection is on when the service cannot confirm it.
+      settingsError = safeDetail(error);
+      toast.success('Cloud setup approved', {
+        description: 'Reopen settings to confirm remote access.'
+      });
     }
   }
 
   function scheduleEnrollmentPoll() {
-    if (enrollmentAttempt >= ENROLLMENT_DELAYS.length) {
+    if (enrollmentAttempt >= ENROLLMENT_MAX_POLLS) {
       enrollmentPhase = 'error';
       enrollmentError = 'Cloud approval is still pending. Finish it in the browser, then retry.';
       return;
     }
-    const delay = ENROLLMENT_DELAYS[enrollmentAttempt++];
+    enrollmentAttempt += 1;
     enrollmentTimer = setTimeout(() => {
       enrollmentTimer = null;
       void pollEnrollment();
-    }, delay);
+    }, ENROLLMENT_POLL_INTERVAL_MS);
   }
 
   async function pollEnrollment() {
@@ -382,7 +481,8 @@
         return;
       }
       enrollmentPhase = 'waiting';
-      scheduleEnrollmentPoll();
+      // Check immediately, then every five seconds for up to ten minutes.
+      void pollEnrollment();
     } catch (error) {
       enrollmentPhase = 'error';
       enrollmentError = friendlyError(error);
@@ -448,9 +548,9 @@
   }
 
   function onKeydown(event: KeyboardEvent) {
-    if (event.key !== 'Escape' || event.defaultPrevented || quitOpen) return;
+    if (event.key !== 'Escape' || event.defaultPrevented || quitOpen || discardOpen) return;
     event.preventDefault();
-    void closeWindow();
+    requestClose();
   }
 
   onMount(() => {
@@ -483,6 +583,8 @@
     </Notice>
     <div class="state-actions">
       <Button onclick={() => load()}>Try again</Button>
+      <Button variant="secondary" onclick={requestClose}>Close window</Button>
+      <Button variant="ghost" onclick={requestQuit}>Quit WhaleRein Hub</Button>
     </div>
   {:else if status}
     <Card class="remote-card">
@@ -529,6 +631,9 @@
               Try again
             </Button>
           {/if}
+          <Button variant="secondary" size="sm" onclick={openConnectionSettings}>
+            Choose another connection
+          </Button>
         </div>
 
         {#if !settings}
@@ -550,22 +655,18 @@
         {/if}
       {/if}
 
-      {#if connectionState === 'on' && restartNeeded}
-        <Notice tone="warning" title="Restart to finish connecting" live>
-          <p>Remote access is set up. Restart WhaleRein Hub to start it.</p>
-          <div class="state-actions">
-            <Button
-              variant="secondary"
-              size="sm"
-              loading={applying}
-              loadingLabel="Restarting…"
-              disabled={applying}
-              onclick={restartHubOnly}
-            >
-              Restart to finish
-            </Button>
-          </div>
-        </Notice>
+      {#if connectionState === 'restart'}
+        <div class="remote-actions">
+          <Button
+            variant={dirty ? 'secondary' : 'primary'}
+            loading={applying}
+            loadingLabel="Restarting…"
+            disabled={applying}
+            onclick={requestRestart}
+          >
+            Restart WhaleRein Hub
+          </Button>
+        </div>
       {/if}
     </Card>
 
@@ -574,18 +675,15 @@
       <p class="card-sub">Turn on remote control for the agents this Mac can run.</p>
 
       <div class="agents-toolbar">
-        <Badge tone="neutral">
-          {visibleSources.length}
-          {visibleSources.length === 1 ? 'agent' : 'agents'}
-        </Badge>
+        <Badge tone="neutral">{countLabel}</Badge>
         <div class="agents-toolbar-actions">
           <label class="inactive-toggle">
             <Switch
               checked={showInactive}
               onCheckedChange={(checked) => (showInactive = checked)}
-              aria-label="Show inactive agents"
+              aria-label={inactiveLabel}
             />
-            <span>Show inactive agents</span>
+            <span>{inactiveLabel}</span>
           </label>
           <Button
             variant="secondary"
@@ -594,7 +692,7 @@
             loadingLabel="Refreshing…"
             onclick={addOrRefresh}
           >
-            Add or refresh agents
+            Refresh agents
           </Button>
         </div>
       </div>
@@ -602,15 +700,14 @@
       {#if sources.length === 0 || visibleSources.length === 0}
         <div class="empty-state">
           <p class="empty-title">
-            {sources.length === 0 ? 'No agents yet' : 'No agents are running'}
+            {sources.length === 0 ? 'No agents yet' : 'No active agents'}
           </p>
-          <p>Open DSH or Codex, then Add or refresh agents.</p>
+          <p>Open DSH or Codex, then Refresh agents.</p>
           {#if !showInactive && hiddenCount > 0}
             <p class="empty-hint">
-              Show inactive agents to review
-              {hiddenCount}
-              {hiddenCount === 1 ? 'agent' : 'agents'} that
-              {hiddenCount === 1 ? 'is' : 'are'} not running.
+              {sources.length === 1
+                ? 'This agent is inactive. Show inactive agents to review it.'
+                : `All ${sources.length} agents are inactive. Show inactive agents to review them.`}
             </p>
           {/if}
         </div>
@@ -627,12 +724,25 @@
           {/each}
         </ul>
       {/if}
+
+      {#if !showInactive && visibleSources.length > 0 && hiddenRemoteCount > 0}
+        <p class="agent-footnote">
+          {hiddenRemoteCount === 1
+            ? 'One inactive agent still has remote control on.'
+            : `${hiddenRemoteCount} inactive agents still have remote control on.`}
+          Show inactive agents to review.
+        </p>
+      {/if}
     </Card>
 
     <Card class="devices-card">
       <h2 class="card-heading">Devices</h2>
-      {#if configuredMode === 'cloud'}
+      {#if configuredMode === 'cloud' && !enrolled}
         <!-- Pairing is standalone-only in this Hub build, so Cloud keeps the explanation only. -->
+        <p class="card-sub">Finish remote access setup before devices can connect.</p>
+      {:else if configuredMode === 'cloud' && connectionState === 'restart'}
+        <p class="card-sub">Devices can connect after WhaleRein Hub restarts.</p>
+      {:else if configuredMode === 'cloud'}
         <p class="card-sub">Devices can use your WhaleRein Cloud account.</p>
       {:else if configuredMode === 'standalone'}
         <p class="card-sub">
@@ -648,7 +758,9 @@
 
     <Card class="advanced-card">
       <details bind:open={advancedOpen}>
-        <summary class="advanced-summary">Advanced</summary>
+        <summary class="advanced-summary">
+          Advanced{#if dirty}{' '}<span class="advanced-unsaved">· Unsaved changes</span>{/if}
+        </summary>
         <div class="advanced-body">
           <section
             class="advanced-section"
@@ -686,7 +798,10 @@
                 <!-- One primary per state: setup owns the primary slot while it is visible. -->
                 <div class="card-actions">
                   <Button
-                    variant={connectionState === 'setup' ? 'secondary' : 'primary'}
+                    variant={connectionState === 'setup' ||
+                    (connectionState === 'restart' && !dirty)
+                      ? 'secondary'
+                      : 'primary'}
                     size="sm"
                     loading={applying}
                     loadingLabel="Applying…"
@@ -695,6 +810,9 @@
                   >
                     Apply & Restart
                   </Button>
+                  {#if dirty}
+                    <Button variant="secondary" size="sm" onclick={discardChanges}>Discard</Button>
+                  {/if}
                 </div>
               {/if}
 
@@ -790,20 +908,18 @@
 
     <footer class="window-footer">
       <div class="footer-secondary">
-        <Button variant="ghost" size="sm" onclick={closeWindow}>Close window</Button>
+        <Button variant="ghost" size="sm" onclick={requestClose}>Close window</Button>
         <Button
           variant="ghost"
           size="sm"
           loading={applying}
           loadingLabel="Restarting…"
           disabled={applying}
-          onclick={restartHubOnly}
+          onclick={requestRestart}
         >
           Restart Hub
         </Button>
-        <Button variant="ghost" size="sm" onclick={() => (quitOpen = true)}>
-          Quit WhaleRein Hub
-        </Button>
+        <Button variant="ghost" size="sm" onclick={requestQuit}>Quit WhaleRein Hub</Button>
       </div>
       <p class="privacy-note">Only display-safe status is shown in this window.</p>
     </footer>
@@ -820,4 +936,16 @@
   busy={quitting}
   error={quitError}
   onConfirm={confirmQuit}
+/>
+
+<AlertDialog
+  bind:open={discardOpen}
+  title="Discard unsaved changes?"
+  description="Your connection choice has not been applied yet."
+  confirmLabel="Discard changes"
+  cancelLabel="Keep editing"
+  onConfirm={discardAndContinue}
+  onOpenChange={(open) => {
+    if (!open) pendingAction = null;
+  }}
 />

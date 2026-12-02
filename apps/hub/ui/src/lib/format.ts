@@ -8,7 +8,7 @@ import {
 } from './bridge';
 
 export type Tone = 'neutral' | 'info' | 'success' | 'warning' | 'danger';
-export type RemoteAccessState = 'on' | 'off' | 'setup' | 'error';
+export type RemoteAccessState = 'on' | 'off' | 'setup' | 'restart' | 'error';
 
 export function serviceModeLabel(mode: ServiceMode | null): string {
   if (mode === 'cloud') return 'Cloud';
@@ -34,7 +34,7 @@ export function sourceStatusLabel(status: SourceStatus): string {
     case 'needsSetup':
       return 'Setup needed';
     case 'needsRestart':
-      return 'Restart DSH';
+      return 'Restart needed';
     case 'unsupported':
       return 'Not supported';
     default:
@@ -91,30 +91,33 @@ export function sortSources(sources: Source[]): Source[] {
 }
 
 export function canToggleSource(source: Source): boolean {
-  return source.canToggle && source.status !== 'needsRestart';
+  return source.canToggle;
 }
 
 export function remoteAccessState(
   mode: ServiceMode | null,
   enrolled: boolean,
-  available: boolean
+  available: boolean,
+  restartRequired: boolean
 ): RemoteAccessState {
   if (!available) return 'error';
-  if (mode === 'cloud') return enrolled ? 'on' : 'setup';
-  if (mode === 'standalone') return 'on';
-  return 'off';
+  if (mode === null) return 'off';
+  if (mode === 'cloud' && !enrolled) return 'setup';
+  if (restartRequired) return 'restart';
+  return 'on';
 }
 
 export function remoteAccessLabel(state: RemoteAccessState): string {
   if (state === 'on') return 'On';
   if (state === 'off') return 'Off';
   if (state === 'setup') return 'Setup needed';
+  if (state === 'restart') return 'Restart needed';
   return 'Error';
 }
 
 export function remoteAccessTone(state: RemoteAccessState): Tone {
   if (state === 'on') return 'success';
-  if (state === 'setup') return 'warning';
+  if (state === 'setup' || state === 'restart') return 'warning';
   if (state === 'error') return 'danger';
   return 'neutral';
 }

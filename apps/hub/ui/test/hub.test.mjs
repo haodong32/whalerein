@@ -120,8 +120,10 @@ test('remote access setup turns on through browser enrollment', async () => {
     const initial = await bodyText(page);
     contains(initial, 'Turn on remote access');
     contains(initial, 'One browser approval connects this Mac to WhaleRein Cloud.');
-    contains(initial, 'Devices can use your WhaleRein Cloud account.');
+    contains(initial, 'Finish remote access setup before devices can connect.');
+    excludes(initial, 'Devices can use your WhaleRein Cloud account.');
     assert.equal(await page.getByRole('button', { name: 'Pair a device' }).count(), 0);
+    assert.equal(await page.getByRole('button', { name: 'Choose another connection' }).count(), 1);
     excludes(initial, 'Service mode');
 
     await page.getByRole('button', { name: 'Turn on remote access' }).click();
@@ -141,13 +143,22 @@ test('remote access setup turns on through browser enrollment', async () => {
 
     await callFor(page, 'cloud_enrollment_status');
     await page.evaluate(() => window.__whaleReinHubMock.setEnrollmentState('approved'));
-    await remoteState(page, 'On');
+    await remoteState(page, 'Restart needed');
     const approved = await bodyText(page);
-    contains(approved, 'Connected through WhaleRein Cloud · Staging');
-    assert.equal(await page.getByRole('button', { name: 'Change', exact: true }).count(), 1);
+    contains(approved, 'Cloud setup is approved. Restart WhaleRein Hub to finish.');
+    excludes(approved, 'Connected through WhaleRein Cloud');
+    assert.equal(await page.getByRole('button', { name: 'Change', exact: true }).count(), 0);
     assert.equal(await page.getByRole('button', { name: 'Turn on remote access' }).count(), 0);
+    assert.equal(await page.getByRole('button', { name: 'Restart WhaleRein Hub' }).count(), 1);
+    await page.getByText('Cloud setup approved — restart to finish').waitFor();
 
-    contains(approved, 'Restart to finish connecting');
+    await page.getByRole('button', { name: 'Restart WhaleRein Hub' }).click();
+    await callFor(page, 'restart_hub_app');
+    await remoteState(page, 'On');
+    const connected = await bodyText(page);
+    contains(connected, 'Connected through WhaleRein Cloud · Staging');
+
+    assert.equal(await page.getByRole('button', { name: 'Change', exact: true }).count(), 1);
     await page.getByRole('button', { name: 'Change', exact: true }).click();
     await page.getByText('Host ID', { exact: true }).waitFor();
     assert.equal(
@@ -155,11 +166,6 @@ test('remote access setup turns on through browser enrollment', async () => {
       'connection-settings',
       'Change opens and focuses the connection settings'
     );
-
-    await page.getByRole('button', { name: 'Restart to finish' }).click();
-    await callFor(page, 'restart_hub_app');
-    await page.getByText('Restart to finish connecting').waitFor({ state: 'hidden' });
-    await remoteState(page, 'On');
 
     const polls = await callCount(page, 'cloud_enrollment_status');
     await page.waitForTimeout(1200);
@@ -260,10 +266,92 @@ test('an agent that needs a restart keeps its switch disabled', async () => {
   try {
     await phase(page, 'ready');
     const row = agentRow(page, 'Codex · Workshop iMac');
-    await row.getByText('Restart DSH', { exact: true }).waitFor();
+    await row.getByText('Restart needed', { exact: true }).waitFor();
     const toggle = agentSwitch(page, 'Codex · Workshop iMac');
     assert.equal(await toggle.isDisabled(), true);
-    contains(await row.innerText(), 'Restart DSH to finish setup');
+    contains(await row.innerText(), 'Restart this agent to finish setup.');
+    excludes(await bodyText(page), 'Restart DSH');
+  } finally {
+    await context.close();
+  }
+});
+
+test('approved Cloud setup asks for a restart before it claims On', async () => {
+  const { context, page } = await open('/settings', { scenario: 'cloud-restart' });
+  try {
+    await phase(page, 'ready');
+    await remoteState(page, 'Restart needed');
+    const text = await bodyText(page);
+    contains(text, 'Cloud setup is approved. Restart WhaleRein Hub to finish.');
+    excludes(text, 'Connected through WhaleRein Cloud');
+    assert.equal(await page.getByRole('button', { name: 'Turn on remote access' }).count(), 0);
+
+    await page.getByRole('button', { name: 'Restart WhaleRein Hub' }).click();
+    await callFor(page, 'restart_hub_app');
+    await remoteState(page, 'On');
+    contains(await bodyText(page), 'Connected through WhaleRein Cloud · Staging');
+  } finally {
+    await context.close();
+  }
+});
+
+test('setting up an agent that still needs a restart is reported honestly', async () => {
+  const { context, page } = await open('/settings', { scenario: 'needsSetupRestart' });
+  try {
+    await phase(page, 'ready');
+    const row = agentRow(page, 'DSH · web · :3080');
+    const toggle = agentSwitch(page, 'DSH · web · :3080');
+    await row.getByText('Setup needed', { exact: true }).waitFor();
+
+    await toggle.click();
+    await waitForCall(page, 'set_source_remote_enabled', {
+      id: 'dsh_3080',
+      enabled: true
+    });
+    await row.getByText('Restart needed', { exact: true }).waitFor();
+    assert.equal(await toggle.getAttribute('aria-checked'), 'false');
+    assert.equal(await toggle.isDisabled(), true);
+    contains(await row.innerText(), 'Restart this DSH profile to finish setup.');
+    await page.getByText('Set up. Restart this agent to finish.').waitFor();
+  } finally {
+    await context.close();
+  }
+});
+
+test('unsaved connection changes are marked and confirmed before closing', async () => {
+  const { context, page } = await open('/settings');
+  try {
+    await phase(page, 'ready');
+    await page.locator('summary').click();
+    await page.getByRole('radio', { name: 'Cloud' }).click();
+    contains(await page.locator('summary').innerText(), 'Advanced · Unsaved changes');
+
+    await page.getByRole('button', { name: 'Discard', exact: true }).click();
+    await page.waitForFunction(
+      () => !document.querySelector('summary')?.textContent?.includes('Unsaved changes')
+    );
+    assert.equal(
+      await page.getByRole('radio', { name: 'Standalone' }).getAttribute('aria-checked'),
+      'true'
+    );
+
+    await page.getByRole('radio', { name: 'Cloud' }).click();
+    await page.getByRole('button', { name: 'Close window' }).click();
+    const dialog = page.getByRole('alertdialog');
+    await dialog.waitFor();
+    contains(await dialog.innerText(), 'Discard unsaved changes?');
+    assert.equal(await callCount(page, 'close_window'), 0);
+
+    await dialog.getByRole('button', { name: 'Keep editing' }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(await callCount(page, 'close_window'), 0);
+    contains(await page.locator('summary').innerText(), 'Advanced · Unsaved changes');
+
+    await page.getByRole('button', { name: 'Close window' }).click();
+    await dialog.waitFor();
+    await dialog.getByRole('button', { name: 'Discard changes' }).click();
+    await callFor(page, 'close_window');
+    await page.getByText('This window is closed').waitFor();
   } finally {
     await context.close();
   }
@@ -275,8 +363,11 @@ test('inactive agents stay behind the Show inactive agents toggle', async () => 
     await phase(page, 'ready');
     const toggle = page.getByRole('switch', { name: 'Show inactive agents' });
     assert.equal(await toggle.getAttribute('aria-checked'), 'false');
+    contains(await bodyText(page), 'Show inactive agents (3)');
 
     const collapsed = await bodyText(page);
+    contains(collapsed, '5 of 8 agents');
+    contains(collapsed, 'One inactive agent still has remote control on.');
     contains(collapsed, 'Codex · Studio Mac');
     contains(collapsed, 'DSH · Default profile');
     contains(collapsed, 'DSH · web · :3080');
@@ -296,6 +387,16 @@ test('inactive agents stay behind the Show inactive agents toggle', async () => 
     contains(expanded, 'Not running');
     contains(expanded, 'Not supported');
     contains(expanded, '8 agents');
+    contains(expanded, 'Start this agent first.');
+    contains(expanded, 'This agent type is not supported yet.');
+    const legacy = agentRow(page, 'DSH · Legacy profile');
+    contains(await legacy.innerText(), 'Remote control is on, but this agent is not running.');
+    assert.equal(
+      await agentSwitch(page, 'DSH · Legacy profile').getAttribute('aria-checked'),
+      'true',
+      'a checked offline agent stays discoverable behind Show inactive'
+    );
+    assert.equal(await agentSwitch(page, 'DSH · Legacy profile').isDisabled(), false);
     assert.equal(
       await agentSwitch(page, 'Preview agent · unsupported build').isDisabled(),
       true,
@@ -305,6 +406,29 @@ test('inactive agents stay behind the Show inactive agents toggle', async () => 
     await toggle.click();
     await page.getByText('Preview agent · unsupported build').waitFor({ state: 'hidden' });
     excludes(await bodyText(page), 'Codex · Office CLI');
+  } finally {
+    await context.close();
+  }
+});
+
+test('an all-inactive list uses the total and reveals the hidden agents', async () => {
+  const { context, page } = await open('/settings', { scenario: 'inactive' });
+  try {
+    await phase(page, 'ready');
+    const text = await bodyText(page);
+    contains(text, '0 of 2 agents');
+    contains(text, 'No active agents');
+    contains(text, 'Open DSH or Codex, then Refresh agents.');
+    contains(text, 'All 2 agents are inactive. Show inactive agents to review them.');
+    contains(text, 'Show inactive agents (2)');
+
+    await page.getByRole('switch', { name: 'Show inactive agents' }).click();
+    await page.getByText('Preview agent · unsupported build').waitFor();
+    const expanded = await bodyText(page);
+    contains(expanded, 'Codex · Office CLI');
+    contains(expanded, '2 agents');
+    contains(expanded, 'Start this agent first.');
+    contains(expanded, 'This agent type is not supported yet.');
   } finally {
     await context.close();
   }
@@ -330,6 +454,7 @@ test('Advanced applies the connection and restarts once', async () => {
     await environment.waitFor();
     await environment.click();
     await page.getByRole('option', { name: 'Production' }).click();
+    contains(await page.locator('summary').innerText(), 'Advanced · Unsaved changes');
 
     assert.equal(await page.getByRole('button', { name: 'Apply', exact: true }).count(), 0);
     const apply = page.getByRole('button', { name: 'Apply & Restart' });
@@ -344,6 +469,7 @@ test('Advanced applies the connection and restarts once', async () => {
     await page.getByRole('button', { name: 'Turn on remote access' }).waitFor();
     assert.equal(await environment.innerText(), 'Production');
     excludes(await bodyText(page), 'Apply & Restart');
+    excludes(await page.locator('summary').innerText(), 'Unsaved changes');
   } finally {
     await context.close();
   }
@@ -366,9 +492,9 @@ test('loading, empty, network and unavailable states explain the next action', a
     try {
       await phase(page, 'ready');
       const text = await bodyText(page);
-      contains(text, 'Open DSH or Codex, then Add or refresh agents.');
+      contains(text, 'Open DSH or Codex, then Refresh agents.');
       const before = await callCount(page, 'list_sources');
-      await page.getByRole('button', { name: 'Add or refresh agents' }).click();
+      await page.getByRole('button', { name: 'Refresh agents' }).click();
       await page.waitForFunction(
         (count) =>
           (window.__whaleReinHubMock?.calls.filter((call) => call.command === 'list_sources')
@@ -390,6 +516,8 @@ test('loading, empty, network and unavailable states explain the next action', a
       excludes(text, '/Users/');
       excludes(text, 'abc123');
       excludes(text, 'token=');
+      assert.equal(await page.getByRole('button', { name: 'Close window' }).count(), 1);
+      assert.equal(await page.getByRole('button', { name: 'Quit WhaleRein Hub' }).count(), 1);
 
       await page.getByRole('button', { name: 'Try again' }).click();
       await phase(page, 'error');
@@ -589,6 +717,7 @@ test('pairing a device opens the existing pairing window', async () => {
   try {
     await phase(page, 'ready');
     const devices = await bodyText(page);
+    contains(devices, 'This Mac is ready. Pair a device to connect.');
     contains(devices, 'Pair a phone or another computer');
     await page.getByRole('button', { name: 'Pair a device' }).click();
     await callFor(page, 'open_pairing_window');
@@ -763,6 +892,9 @@ test('settings copy stays in the owner language', async () => {
     'default',
     'cloud',
     'cloud-unenrolled',
+    'cloud-restart',
+    'needsSetupRestart',
+    'inactive',
     'empty',
     'unconfigured',
     'unavailable',
@@ -816,6 +948,7 @@ test('no secret-looking strings or endpoints reach the DOM', async () => {
     { path: '/settings' },
     { path: '/pairing' },
     { path: '/settings', scenario: 'cloud-unenrolled' },
+    { path: '/settings', scenario: 'cloud-restart' },
     { path: '/settings', scenario: 'network-error' },
     { path: '/settings', scenario: 'error' },
     { path: '/settings', scenario: 'unavailable' },
@@ -884,6 +1017,27 @@ test('capture AC-04 screenshots for both windows', async () => {
         file: await capture(page, 'settings-cloud.png'),
         route: '#/settings',
         scenario: 'cloud',
+        theme: 'light'
+      });
+    } finally {
+      await context.close();
+    }
+  }
+
+  {
+    const { context, page } = await open('/settings', {
+      scenario: 'cloud-restart',
+      theme: 'light',
+      viewport: { width: 440, height: 820 }
+    });
+    try {
+      await phase(page, 'ready');
+      await remoteState(page, 'Restart needed');
+      await page.evaluate(() => document.activeElement?.blur());
+      shots.push({
+        file: await capture(page, 'settings-restart.png'),
+        route: '#/settings',
+        scenario: 'cloud-restart',
         theme: 'light'
       });
     } finally {
