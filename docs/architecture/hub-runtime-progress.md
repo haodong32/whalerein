@@ -14,8 +14,8 @@ Single source of truth for progress: this file.
 - [x] UI integration (snapshot-only status; diagnostics in Advanced) (Rust: `runtime_snapshot` + `diagnostics_endpoint` commands, runtime-owned supervisor; Svelte still reads legacy projections)
 - [x] CLI doctor integration (Host GetRuntimeSnapshot)
 - [~] old paths removed (hub_status + attachment metrics endpoint removed; remaining eprintln cleanup)
-- [ ] committed (pending)
-- [ ] bug hunt started
+- [x] committed (5480b3be, be378564, 4258e332, 78f7c84d)
+- [x] bug hunt started (wave 1: host lifecycle, observe, CLI doctor, UI)
 
 ## Decisions (record and skip)
 
@@ -41,3 +41,16 @@ Single source of truth for progress: this file.
 
 | Commit | Subject |
 |---|---|
+| 5480b3be | refactor: add Hub runtime observability and channel registry |
+| be378564 | refactor: consume canonical runtime snapshot in hub app |
+| 4258e332 | feat: expose canonical runtime diagnostics to CLI doctor |
+| 78f7c84d | chore: regenerate host runtime descriptor |
+
+## Bug hunt wave 1 (started 00:20)
+
+| Agent | Focus | State |
+|---|---|---|
+| host-lifecycle | ChannelRegistry/router races, permits, limits | running |
+| observe | logs/metrics/health/snapshot/redaction | running |
+| cli-doctor | doctor/core/proto/redaction | running |
+| ui-snapshot | Svelte snapshot mapping/Advanced | running |
