@@ -804,6 +804,9 @@
     <footer class="window-footer">
       <div class="footer-secondary">
         <Button variant="ghost" size="sm" onclick={closeWindow}>Close window</Button>
+        <Button variant="ghost" size="sm" loading={restarting} loadingLabel="Restarting…" disabled={restarting} onclick={restartHub}>
+          Restart Hub
+        </Button>
         <Button variant="ghost" size="sm" onclick={() => (quitOpen = true)}>
           Quit WhaleRein Hub
         </Button>

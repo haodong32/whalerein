@@ -29,9 +29,10 @@ fn tray_icon() -> Image<'static> {
 pub fn install(app: &AppHandle) -> tauri::Result<()> {
     let settings = MenuItem::with_id(app, "settings", "Open Settings…", true, None::<&str>)?;
     let pairing = MenuItem::with_id(app, "pairing", "Pair a device…", true, None::<&str>)?;
+    let restart = MenuItem::with_id(app, "restart", "Restart WhaleRein Hub", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "Quit WhaleRein Hub", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&settings, &pairing, &separator, &quit])?;
+    let menu = Menu::with_items(app, &[&settings, &pairing, &restart, &separator, &quit])?;
 
     TrayIconBuilder::with_id("whalerein-hub")
         .icon_templated(tray_icon())
@@ -44,6 +45,12 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
             }
             "pairing" => {
                 let _ = windows::open(app, WindowKind::Pairing);
+            }
+            "restart" => {
+                let state = app.state::<crate::state::AppState>();
+                if let Err(error) = crate::commands::restart_hub_app(app.clone(), state) {
+                    eprintln!("restart Hub failed: {error}");
+                }
             }
             "quit" => {
                 if let Some(state) = app.try_state::<crate::state::AppState>() {
