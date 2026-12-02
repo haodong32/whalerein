@@ -460,6 +460,73 @@ async fn catalog_and_sessions_cross_the_encrypted_query_lane() {
 }
 
 #[tokio::test]
+async fn session_list_paginates_with_a_cursor() {
+    let (hub, router, mut device) = fixture().await;
+    let adapter = std::sync::Arc::new(crate::synthetic::SyntheticAdapter::new(vec![
+        crate::synthetic::SyntheticInstanceSpec::new(
+            "reg-pages",
+            "reg-pages",
+            "reg-pages",
+            crate::StoreKind::Isolated,
+        )
+        .with_send()
+        .with_session(crate::synthetic::session(
+            "native-1", "One", true, true, None,
+        ))
+        .with_session(crate::synthetic::session(
+            "native-2", "Two", true, true, None,
+        ))
+        .with_session(crate::synthetic::session(
+            "native-3", "Three", true, true, None,
+        )),
+    ]));
+    let _ = hub.register_adapter(adapter.clone());
+    let candidate = adapter.candidate("reg-pages").unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    establish(&router, &mut device).await;
+
+    let first = query(
+        &router,
+        &mut device,
+        "q-page-1",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                limit: 2,
+                ..Default::default()
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(first) = first.payload.unwrap() else {
+        panic!("expected a session list");
+    };
+    assert_eq!(first.sessions.len(), 2);
+    let cursor = first.next_cursor.expect("first page has a cursor");
+    assert!(!cursor.is_empty());
+
+    let second = query(
+        &router,
+        &mut device,
+        "q-page-2",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                cursor: Some(cursor),
+                limit: 2,
+                ..Default::default()
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(second) = second.payload.unwrap() else {
+        panic!("expected a session list");
+    };
+    assert_eq!(second.sessions.len(), 1);
+    assert!(second.next_cursor.is_none());
+}
+
+#[tokio::test]
 async fn relay_and_host_mismatch_are_rejected_before_channels() {
     let (_hub, router, device) = fixture().await;
     let mut relay = request("x1", RequestKind::Query, &device, Vec::new());
