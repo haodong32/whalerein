@@ -649,6 +649,11 @@ fn start_transport(
     };
     let router = HostRouter::new(Arc::clone(hub), &host_id, (*identity).clone());
     if let Some(credential) = &cloud {
+        let Some(authority_key) = credential.authority_verification_key() else {
+            state.set_startup_error("Cloud enrollment did not contain a valid authority key");
+            return;
+        };
+        router.set_authority_public_key(authority_key);
         let generation = match next_route_generation(&hub.config().state_dir) {
             Ok(generation) => generation,
             Err(error) => {

@@ -628,6 +628,8 @@ pub struct HostRouter {
     completed_pairings: Mutex<HashMap<String, CompletedPairing>>,
     channels: Mutex<HashMap<String, ChannelEntry>>,
     watches: Arc<Mutex<HashMap<String, WatchEntry>>>,
+    authority_public_key: Mutex<Option<[u8; 32]>>,
+    session_authorities: Mutex<HashMap<String, whalerein_proto::ScopedAuthority>>,
     cloud_route: Mutex<Option<CloudRoute>>,
     outbox: Mutex<Option<mpsc::UnboundedSender<Outbound>>>,
     access: Arc<Mutex<Option<crate::transport::access::AccessClient>>>,
@@ -684,6 +686,8 @@ impl HostRouter {
             completed_pairings: Mutex::new(HashMap::new()),
             channels: Mutex::new(HashMap::new()),
             watches: Arc::new(Mutex::new(HashMap::new())),
+            authority_public_key: Mutex::new(None),
+            session_authorities: Mutex::new(HashMap::new()),
             cloud_route: Mutex::new(None),
             outbox: Mutex::new(None),
             access: Arc::new(Mutex::new(None)),
@@ -848,6 +852,14 @@ impl HostRouter {
         self.identity.authorization_public_key()
     }
 
+    /// Install the pinned Cloud authority verification key before MQTT starts.
+    pub fn set_authority_public_key(&self, key: [u8; 32]) {
+        *self
+            .authority_public_key
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(key);
+    }
+
     /// Handle one inbound `HostRequest`. `None` means the request is dropped
     /// without a result (a malformed self-status or an unknown device).
     pub async fn handle(&self, request: HostRequest) -> Option<HostResult> {
@@ -883,16 +895,111 @@ impl HostRouter {
             RequestKind::Revocation => Some(self.revocation(request)),
             RequestKind::PairingClaim => Some(self.pairing(request).await),
             RequestKind::PairingAuthorize => Some(self.pairing(request).await),
+            RequestKind::Authority => Some(self.authority(request)),
+            RequestKind::SessionProof => Some(self.session_proof(request)),
             RequestKind::SelfStatus | RequestKind::AccessReady => None,
-            RequestKind::Unspecified | RequestKind::Authority | RequestKind::SessionProof => {
-                Some(self.reply(
+            RequestKind::Unspecified => Some(self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::InvalidArgument,
+                "unsupported request kind",
+            )),
+        }
+    }
+
+    /// Stage one Cloud-issued scoped authority for a managed Device session.
+    /// The Host independently verifies the issuer signature and binds it to
+    /// this Host before acknowledging it; Access must never treat a rejected
+    /// permit as delivered.
+    fn authority(&self, request: HostRequest) -> HostResult {
+        use whalerein_proto::ScopedAuthority;
+        let authority = match ScopedAuthority::decode(request.body.as_slice()) {
+            Ok(authority) => authority,
+            Err(_) => {
+                return self.reply(
                     &request,
                     OnlineStatus::Rejected,
                     ErrorCode::InvalidArgument,
-                    "unsupported request kind",
-                ))
+                    "authority payload invalid",
+                )
             }
+        };
+        if authority.host_id != self.host_id
+            || authority.device_id != request.device_id
+            || authority.session_id.is_empty()
+            || authority.expires_at_unix_ms <= crate::util::now_unix_ms()
+            || authority.issued_at_unix_ms > crate::util::now_unix_ms()
+        {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Unauthorized,
+                "authority scope invalid",
+            );
         }
+        let Some(key) = *self
+            .authority_public_key
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        else {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Unavailable,
+                "authority verification key is unavailable",
+            );
+        };
+        let canonical = authority_canonical(&authority);
+        let Ok(signature) = <[u8; 64]>::try_from(authority.signature.as_slice()) else {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Unauthorized,
+                "authority signature invalid",
+            );
+        };
+        let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(&key) else {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Unavailable,
+                "authority verification key invalid",
+            );
+        };
+        if key
+            .verify_strict(
+                canonical.as_bytes(),
+                &ed25519_dalek::Signature::from_bytes(&signature),
+            )
+            .is_err()
+        {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Unauthorized,
+                "authority signature rejected",
+            );
+        }
+        self.session_authorities
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(authority.session_id.clone(), authority);
+        self.reply_empty(&request, OnlineStatus::Succeeded)
+    }
+
+    fn session_proof(&self, request: HostRequest) -> HostResult {
+        // The proof is only useful to a Host that consumes the managed session;
+        // acknowledge a valid envelope so Access can stop retrying it. It never
+        // grants a channel by itself.
+        if whalerein_proto::SessionProof::decode(request.body.as_slice()).is_err() {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::InvalidArgument,
+                "session proof payload invalid",
+            );
+        }
+        self.reply_empty(&request, OnlineStatus::Succeeded)
     }
 
     async fn pairing(&self, request: HostRequest) -> HostResult {
@@ -4339,6 +4446,34 @@ fn live_frame_parts(update: crate::LiveUpdate) -> (String, whalerein_proto::live
             }),
         ),
     }
+}
+
+fn authority_canonical(authority: &whalerein_proto::ScopedAuthority) -> String {
+    format!(
+        "whalerein/v1/scoped-authority-v1\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}\n|{}",
+        authority.authority_id,
+        authority.issuer,
+        authority.audience,
+        authority.environment,
+        authority.workspace_id,
+        authority.host_id,
+        authority.device_id,
+        authority.session_id,
+        authority.grant_generation,
+        authority.host_grant_generation,
+        authority.serving_node_id,
+        authority.route_generation,
+        base64_url_no_pad(&authority.session_proof_public_key),
+        authority.policy_revision,
+        authority.issued_at_unix_ms,
+        authority.expires_at_unix_ms,
+        authority.key_id,
+    )
+}
+
+fn base64_url_no_pad(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
 async fn run_watch(

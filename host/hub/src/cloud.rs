@@ -124,6 +124,17 @@ impl BrokerCredential {
     pub fn authority(&self) -> String {
         format!("cloud:{}:{}", self.workspace_id, self.region)
     }
+
+    /// Decode the pinned Access authority verification key from the enrollment
+    /// credential. The credential emits standard base64; older local stacks may
+    /// use the URL-safe form.
+    pub fn authority_verification_key(&self) -> Option<[u8; 32]> {
+        let bytes = STANDARD
+            .decode(self.authority_public_key.as_bytes())
+            .or_else(|_| URL_SAFE_NO_PAD.decode(self.authority_public_key.as_bytes()))
+            .ok()?;
+        bytes.try_into().ok()
+    }
 }
 
 impl CloudEnrollment {
