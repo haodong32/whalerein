@@ -56,6 +56,7 @@ export function fakeAttachmentRelay({ failWith = null, verifyOutcome = 'found' }
     },
     async fenceScope(scope) {
       this.fences.push(scope)
+      if (this.failFence) throw Object.assign(new Error('fence unavailable'), { code: 'unavailable' })
       return { fenced: true }
     },
   }

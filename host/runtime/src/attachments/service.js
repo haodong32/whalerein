@@ -1012,14 +1012,21 @@ export class AttachmentService {
    */
   async revokeScope(sessionId) {
     if (!validId('session_id', sessionId)) return 0
-    // Delete durable rows on both sides of the fence: before so a concurrent
-    // revoke/restart never reuses stale evidence, after so an upload that
-    // raced the fence cannot leave a row behind.
-    this.#forgetScopeEverywhere(sessionId)
-    const evicted = this.#evictWhere(entry => entry.sessionId === sessionId)
-    await this.#fenceScope(sessionId)
-    this.#forgetScopeEverywhere(sessionId)
-    this.#log('info', 'attachment_scope_revoked', { stage: 'cleanup', request: sessionId, cached: evicted })
+    // Collect the objects before eviction so the Access copies are released
+    // rather than only forgotten. A fence alone would leave the ciphertext
+    // readable until its TTL if the fence endpoint is unavailable.
+    const entries = [...this.#objects.values()].filter((entry) => entry.sessionId === sessionId)
+    const evicted = this.#evictWhere((entry) => entry.sessionId === sessionId)
+    await Promise.all(entries.map((entry) => this.#deleteObject(entry.objectId)))
+    const fence = this.#fenceScope(sessionId)
+    // Keep the durable scope rows unless the fence really succeeded. A failed
+    // fence then survives for a later revoke instead of leaving the ciphertext
+    // readable with no evidence that it still needs fencing.
+    const fenced = fence ? await fence : false
+    if (fenced) this.#forgetScopeEverywhere(sessionId)
+    this.#log('info', 'attachment_scope_revoked', {
+      stage: 'cleanup', request: sessionId, cached: evicted, fenced,
+    })
     return evicted
   }
 

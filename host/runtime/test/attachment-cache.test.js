@@ -305,6 +305,37 @@ test('revokeScope deletes persisted scope rows for every device', async () => {
   }
 })
 
+test('a failed revokeScope fence keeps the scope rows for a later retry', async () => {
+  const store = new StateStore({ path: ':memory:' })
+  try {
+    const { service, adapter, relay } = makeService({ store })
+    adapter.attach({ ref: 'a1', bytes: Buffer.from('retry-fence') })
+    await service.open(args())
+    assert.deepEqual(store.attachmentScopesForScope('s1'), ['device-1'])
+
+    relay.failFence = true
+    assert.equal(await service.revokeScope('s1'), 1)
+    assert.deepEqual(relay.fences, ['s1'])
+    assert.deepEqual(store.attachmentScopesForScope('s1'), ['device-1'],
+      'a failed fence keeps the durable evidence')
+
+    relay.failFence = false
+    assert.equal(await service.revokeScope('s1'), 0)
+    assert.deepEqual(relay.fences, ['s1', 's1'])
+    assert.deepEqual(store.attachmentScopesForScope('s1'), [])
+  } finally {
+    store.close()
+  }
+})
+
+test('revokeScope deletes the Access objects before fencing', async () => {
+  const { service, adapter, relay } = makeService()
+  adapter.attach({ ref: 'a1', bytes: Buffer.from('delete-on-revoke') })
+  const first = await service.open(args())
+  await service.revokeScope('s1')
+  assert.deepEqual(relay.deleted, [first.object.object.object_id])
+})
+
 test('a scope recorded before restart is fenced by revokeDevice after restart', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'whalerein-scope-store-'))
   const path = join(dir, 'state.sqlite')
