@@ -464,6 +464,10 @@ pub struct FakeHost {
     pending_wait_delay_ms: u64,
     pub drop_channel_after_command: bool,
     pub reject_channel_handshakes: bool,
+    /// Reject handshake attempts as a terminal `Rejected` result carrying this
+    /// wire code, so a caller can prove the code and its action/exit contract
+    /// survive the rejection path.
+    pub handshake_rejection: Option<ErrorCode>,
     /// Overrides the capabilities the fake Host advertises in `ChannelReady`.
     /// `None` advertises the production default set.
     pub channel_capabilities: Option<whalerein_proto::CapabilitySet>,
@@ -833,6 +837,7 @@ impl FakeHost {
             pending_wait_delay_ms: 0,
             drop_channel_after_command: false,
             reject_channel_handshakes: false,
+            handshake_rejection: None,
             channel_capabilities: None,
             routing_version: 0,
             last_hello_routing_version: 0,
@@ -1365,10 +1370,17 @@ impl FakeHost {
 
         let mut error_code = 0;
         let (status, result_body) = match RequestKind::try_from(request.kind).unwrap_or_default() {
-            RequestKind::Handshake => match self.handshake(&request) {
-                Ok((status, body)) => (status, body),
-                Err(code) => return error_response(400, code, "handshake failed"),
-            },
+            RequestKind::Handshake => {
+                if let Some(code) = self.handshake_rejection {
+                    error_code = code as i32;
+                    (OnlineStatus::Rejected, Vec::new())
+                } else {
+                    match self.handshake(&request) {
+                        Ok((status, body)) => (status, body),
+                        Err(code) => return error_response(400, code, "handshake failed"),
+                    }
+                }
+            }
             RequestKind::Query => match self.query(&request) {
                 Ok(mut body) => {
                     if let Some(code) = self.pending_source_error.take() {

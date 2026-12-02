@@ -317,10 +317,11 @@ fn redact_assignments(input: &str) -> String {
             output.push_str(REDACTED);
         }
         index = value_start + consumed;
-        if value.is_empty() || is_block_scalar(value) {
+        let block_scalar = is_block_scalar(value);
+        if value.is_empty() || block_scalar {
             // Consume every indented line that continues this value so a
             // secret split over lines cannot survive in the tail.
-            if let Some(continuation) = continuation_block(&input[index..]) {
+            if let Some(continuation) = continuation_block(&input[index..], block_scalar) {
                 output.push_str(&input[index..index + continuation.prefix_len]);
                 output.push_str(REDACTED);
                 index += continuation.consumed;
@@ -353,7 +354,7 @@ struct Continuation {
 /// continuation lines. Blank lines are allowed inside the block. A non-indented
 /// line ends it. The first line break and indent are preserved so the shape of
 /// the surrounding text is unchanged.
-fn continuation_block(input: &str) -> Option<Continuation> {
+fn continuation_block(input: &str, block_scalar: bool) -> Option<Continuation> {
     let mut cursor = 0;
     while let Some(character) = input[cursor..].chars().next() {
         if is_inline_whitespace(character) {
@@ -361,6 +362,12 @@ fn continuation_block(input: &str) -> Option<Continuation> {
         } else {
             break;
         }
+    }
+    // A YAML block scalar header may carry a comment after its indicator
+    // (`password: | # note`). The comment stays on the header line and the
+    // indented body starts on the next one, so it must not hide the body.
+    if block_scalar && input[cursor..].starts_with('#') {
+        cursor += line_content_len(&input[cursor..]);
     }
     cursor += line_break_len(&input[cursor..])?;
 
@@ -428,7 +435,24 @@ fn line_break_len(input: &str) -> Option<usize> {
 /// `|2-`, `|-2`, `|+2`, `>2`, `>2+`, and so on; every such form must consume
 /// its indented body so a multiline secret cannot bypass redaction.
 fn is_block_scalar(value: &str) -> bool {
-    let mut characters = value.trim().chars();
+    let value = value.trim();
+    // YAML allows a comment after the header (`| # note`). A `#` only starts a
+    // comment when whitespace separates it from the indicator; `|#note` is not
+    // a valid header.
+    let header = match value.find('#') {
+        Some(index) => {
+            let preceded_by_space = value[..index]
+                .chars()
+                .next_back()
+                .is_some_and(is_inline_whitespace);
+            if !preceded_by_space {
+                return false;
+            }
+            value[..index].trim_end()
+        }
+        None => value,
+    };
+    let mut characters = header.chars();
     if !matches!(characters.next(), Some('|' | '>')) {
         return false;
     }
@@ -696,5 +720,39 @@ mod tests {
         assert!(!is_block_scalar("|0"));
         assert!(!is_block_scalar("|10"));
         assert!(!is_block_scalar("|+-"));
+    }
+
+    #[test]
+    fn yaml_block_scalar_header_comments_still_redact_the_body() {
+        // YAML permits a comment after the block scalar indicator. The comment
+        // belongs to the header line; the indented body must still be consumed.
+        for header in [
+            "| # note",
+            "|- # note",
+            "|2- # note",
+            "> #note",
+            ">2+ # note",
+        ] {
+            assert!(is_block_scalar(header), "{header}");
+            let input = format!("password: {header}\n  header-secret\nnext=ok");
+            let output = redact_text(&input);
+            assert!(
+                !output.contains("header-secret"),
+                "{header} leaked its body: {output}"
+            );
+            assert!(
+                output.contains("#note") || output.contains("# note"),
+                "{output}"
+            );
+            assert!(output.contains("next=ok"), "{header}: {output}");
+            assert_eq!(
+                redact_text(&output),
+                output,
+                "{header} is not idempotent: {output}"
+            );
+        }
+        // A `#` not separated from the indicator is not a YAML comment.
+        assert!(!is_block_scalar("|#note"));
+        assert!(!is_block_scalar("|2#note"));
     }
 }

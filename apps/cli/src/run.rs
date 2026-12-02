@@ -4001,6 +4001,60 @@ mod instance_command_tests {
     }
 
     #[tokio::test]
+    async fn doctor_redacts_a_yaml_block_scalar_with_a_header_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_standalone_config(dir.path());
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let access = pair_standalone_host(&config, secrets.clone()).await;
+        let secret = "header-comment-block-secret-4b8";
+        let mut snapshot: serde_json::Value = serde_json::from_str(
+            &whalerein_core::api::test_support::default_runtime_snapshot_json(),
+        )
+        .unwrap();
+        snapshot["recent_errors"][0]["message"] = json!(format!(
+            "adapter attach failed next=visible\npassword: | # note\n  {secret}\n"
+        ));
+        access.host.lock().unwrap().runtime_snapshot = Some(snapshot.to_string());
+
+        let outcome = execute(&config, secrets.clone(), &["doctor", "--host", "host-1"]).await;
+        assert_eq!(outcome.exit, 0, "{outcome:?}");
+        let human = outcome.render();
+        let serialized = outcome.to_json().to_string();
+        assert!(!human.contains(secret), "{secret} leaked: {human}");
+        assert!(
+            !serialized.contains(secret),
+            "{secret} leaked: {serialized}"
+        );
+        assert!(human.contains("next=visible"), "{human}");
+        assert!(human.contains("[REDACTED]"), "{human}");
+
+        let path = dir.path().join("doctor-header-comment.json");
+        let exported = execute(
+            &config,
+            secrets,
+            &[
+                "doctor",
+                "--host",
+                "host-1",
+                "--export",
+                path.to_str().unwrap(),
+                "--yes",
+            ],
+        )
+        .await;
+        assert_eq!(exported.exit, 0, "{exported:?}");
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(!written.contains(secret), "{secret} leaked: {written}");
+        assert!(written.contains("[REDACTED]"), "{written}");
+        let document: serde_json::Value = serde_json::from_str(&written).unwrap();
+        let message = document["report"]["runtime"]["recent_errors"][0]["message"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(!message.contains(secret), "{secret} leaked: {message}");
+        assert!(message.contains("# note"), "{message}");
+    }
+
+    #[tokio::test]
     async fn doctor_json_includes_the_same_sections_as_the_human_summary() {
         let dir = tempfile::tempdir().unwrap();
         let config = write_standalone_config(dir.path());

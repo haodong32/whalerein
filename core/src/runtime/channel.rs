@@ -2,8 +2,8 @@
 
 use prost::Message;
 use whalerein_proto::{
-    request_payload::Payload, Capability, CapabilitySet, ChannelHello, ChannelReady, HostRequest,
-    RequestKind, RequestPayload,
+    request_payload::Payload, Capability, CapabilitySet, ChannelHello, ChannelReady, ErrorCode,
+    HostRequest, RequestKind, RequestPayload,
 };
 
 use super::{HandshakePhase, Runtime};
@@ -530,7 +530,7 @@ async fn send_handshake(
     match OnlineStatus::from_proto(result.status) {
         Some(OnlineStatus::Succeeded) => Ok(result.result_body),
         Some(OnlineStatus::HostOffline) => Err(CoreError::HostOffline),
-        Some(OnlineStatus::Rejected) => Err(CoreError::HostRejected),
+        Some(OnlineStatus::Rejected) => Err(rejection_error(result.error_code)),
         Some(OnlineStatus::Failed)
             if result.error_code == whalerein_proto::ErrorCode::Unavailable as i32 =>
         {
@@ -573,9 +573,27 @@ async fn send_handshake_http(access: &AccessClient, request: HostRequest) -> Cor
             Ok(body.unwrap_or_default())
         }
         Some(OnlineStatus::HostOffline) => Err(CoreError::HostOffline),
-        Some(OnlineStatus::Rejected) => Err(CoreError::HostRejected),
+        Some(OnlineStatus::Rejected) => Err(rejection_error(state.error_code)),
         Some(OnlineStatus::Failed) | Some(OnlineStatus::Unknown) => Err(CoreError::UnknownResult),
         _ => Err(CoreError::Internal("handshake did not complete".into())),
+    }
+}
+
+/// Preserve a Host rejection's wire error code.
+///
+/// Collapsing every rejection to [`CoreError::HostRejected`] would erase the
+/// stable code/action contract: `revocations_pending` must stay retryable
+/// (exit 8), `unauthorized`/`forbidden` must stay reauth (exit 4), and so on.
+/// A non-zero code this build does not know can only come from a newer peer,
+/// so it is an upgrade contract rather than a generic rejection.
+fn rejection_error(error_code: i32) -> CoreError {
+    match ErrorCode::try_from(error_code) {
+        Ok(ErrorCode::Unspecified) => CoreError::HostRejected,
+        Ok(code) => CoreError::Host {
+            code: Some(code),
+            message: "host rejected the handshake".into(),
+        },
+        Err(_) => CoreError::ProtocolIncompatible,
     }
 }
 
@@ -1017,6 +1035,56 @@ mod fake_host_tests {
             response.payload,
             Some(whalerein_proto::response_payload::Payload::SessionList(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn revocations_pending_handshake_rejection_stays_retryable() {
+        let access = FakeAccess::start().await;
+        access.host.lock().unwrap().handshake_rejection = Some(ErrorCode::RevocationsPending);
+        let client = AccessClient::new(access.url(), Some("device-token".into())).unwrap();
+        let identity = StaticIdentity::generate();
+        let runtime = Runtime::new();
+        let error = ensure_channel(
+            &runtime, &client, &identity, "host-1", "d-1", false, None, None,
+        )
+        .await
+        .unwrap_err();
+        // A rejected handshake must not erase the Host's typed code: the
+        // caller has to keep retrying until the Host replays revocations.
+        assert!(matches!(
+            &error,
+            CoreError::Host {
+                code: Some(ErrorCode::RevocationsPending),
+                ..
+            }
+        ));
+        assert_eq!(error.code(), "revocations_pending");
+        assert_eq!(error.action(), "retry");
+        assert_eq!(error.exit_code(), 8);
+        assert_eq!(error.source_layer(), "host");
+        assert_eq!(runtime.handshake_phase("host-1"), HandshakePhase::Failed);
+        assert_eq!(
+            runtime.recent_errors(),
+            vec!["revocations_pending".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn unauthorized_handshake_rejection_keeps_the_reauth_contract() {
+        let access = FakeAccess::start().await;
+        access.host.lock().unwrap().handshake_rejection = Some(ErrorCode::Forbidden);
+        let client = AccessClient::new(access.url(), Some("device-token".into())).unwrap();
+        let identity = StaticIdentity::generate();
+        let runtime = Runtime::new();
+        let error = ensure_channel(
+            &runtime, &client, &identity, "host-1", "d-1", false, None, None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "forbidden");
+        assert_eq!(error.action(), "reauth");
+        assert_eq!(error.exit_code(), 4);
+        assert!(error.device_authorization_lost());
     }
 
     #[tokio::test]
