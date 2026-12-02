@@ -7,6 +7,10 @@ name: Integration
 # - merge queue: always runs against the exact tree about to land.
 # - nightly schedule, manual dispatch and reusable release calls: run the
 #   complete suite, with the scheduled baseline skip described in docs/testing.md.
+#
+# The attachment E2E job follows the same gates. It needs no COS credentials and
+# builds the files-backend stack on the runner; see
+# tools/e2e/attachment-cos/README.md for the prerequisites and evidence.
 
 on:
   pull_request:
@@ -192,3 +196,148 @@ jobs:
         env:
           REVISION: ${{ steps.selection.outputs.verified_revision }}
         run: echo "revision=$REVISION" >> "$GITHUB_OUTPUT"
+
+  attachment-e2e:
+    name: Attachment E2E (files backend)
+    # The files backend needs no COS or model credentials. Pull requests run it
+    # only with the same `run-integration` label as the container suite; the
+    # merge queue, nightly schedule, manual dispatch and release calls always
+    # run it. A skipped job is reported as skipped, never as a pass.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action == 'labeled' && github.event.label.name == 'run-integration')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 75
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # Built below from the pinned Mosquitto source; the broker headers live here.
+      MOSQUITTO_INCLUDE: /usr/local/include
+      WHALEREIN_E2E_TOTAL_TIMEOUT: '1800'
+    steps:
+      - name: Check out the requested revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.revision || github.sha }}
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.4'
+          cache-dependency-path: go.sum
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26.13.1'
+
+      - name: Set up pnpm
+        run: npm install --global pnpm@12.21.0
+
+      - name: Set up Rust
+        run: rustc --version
+
+      - name: Install Linux Rust build dependencies
+        run: |
+          sudo apt-get update
+          xargs -r sudo apt-get install --yes < tools/repo/linux-rust-packages.txt
+          bash tools/repo/protoc-linux.sh "$RUNNER_TEMP/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+
+      # Mirror the integration image: the pinned broker is patched so deferred
+      # plugin work (CONNECT admission) runs on the next tick instead of
+      # stalling until an unrelated network event. Stock distro packages are
+      # not sufficient for the harness's 500 ms broker auth budget.
+      - name: Build the pinned Mosquitto broker and plugin headers
+        env:
+          MOSQUITTO_VERSION: '2.1.4'
+        run: |
+          set -euo pipefail
+          sudo apt-get install --yes --no-install-recommends \
+            build-essential ca-certificates curl libcjson-dev libedit-dev \
+            libsqlite3-dev libssl-dev patch
+          curl -fsSLo "$RUNNER_TEMP/mosquitto.tar.gz" \
+            "https://github.com/eclipse-mosquitto/mosquitto/archive/refs/tags/v${MOSQUITTO_VERSION}.tar.gz"
+          tar -xzf "$RUNNER_TEMP/mosquitto.tar.gz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/mosquitto-${MOSQUITTO_VERSION}"
+          patch -p0 < "$GITHUB_WORKSPACE/deploy/mosquitto/patches/loop-tick-schedule.patch"
+          make -j"$(nproc)" WITH_TLS=yes WITH_WEBSOCKETS=no WITH_DOCS=no WITH_HTTP_API=no
+          sudo make WITH_TLS=yes WITH_WEBSOCKETS=no WITH_DOCS=no WITH_HTTP_API=no install
+          sudo ldconfig
+          echo "/usr/local/sbin" >> "$GITHUB_PATH"
+
+      # Build the plugin here so a header or C error fails this step instead of
+      # being hidden inside the harness. The harness copies MOSQUITTO_PLUGIN
+      # into its run directory and records its digest.
+      - name: Build the Mosquitto broker plugin
+        run: |
+          set -euo pipefail
+          cc -O2 -Wall -Wextra -Werror -fPIC -std=c11 \
+            -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
+            -I"$MOSQUITTO_INCLUDE" -shared -pthread \
+            -o "$RUNNER_TEMP/whalerein.so" deploy/mosquitto/plugin/whalerein.c
+          test -s "$RUNNER_TEMP/whalerein.so"
+          file "$RUNNER_TEMP/whalerein.so"
+          echo "MOSQUITTO_PLUGIN=$RUNNER_TEMP/whalerein.so" >> "$GITHUB_ENV"
+
+      # The repository already pins DSH 0.2.2-rc.1 and its test tools in
+      # tests/integration/native/package-lock.json; install that lockfile rather
+      # than a private registry or an unpinned `npm install -g`.
+      - name: Install pinned DSH test tooling
+        working-directory: tests/integration/native
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
+
+      - name: Verify pinned DSH
+        run: |
+          test "$(dsh --version)" = '0.2.2-rc.1'
+          command -v mosquitto
+          python3 --version
+
+      - name: Cache Rust dependencies and builds
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: attachment-e2e-rust-ubuntu-26.04-${{ hashFiles('rust-toolchain.toml', 'tools/repo/linux-rust-packages.txt') }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            attachment-e2e-rust-ubuntu-26.04-${{ hashFiles('rust-toolchain.toml', 'tools/repo/linux-rust-packages.txt') }}-${{ hashFiles('Cargo.lock') }}-
+            attachment-e2e-rust-ubuntu-26.04-
+
+      - name: Build Access, the CLI and the relay host
+        run: |
+          set -euo pipefail
+          mkdir -p .data/bin
+          go build -o .data/bin/whalerein-access ./access/cmd/server
+          cargo build -p whalerein-cli
+          cargo build -p whalerein-hub-dsh --example relay_host
+
+      - name: Run the files-backend attachment E2E
+        env:
+          # Keep the evidence directory stable for the failure-artifact upload.
+          WORK_DIR: ${{ runner.temp }}/attachment-e2e
+          ACCESS_BIN: ${{ github.workspace }}/.data/bin/whalerein-access
+          CLI_BIN: ${{ github.workspace }}/target/debug/whalerein
+          RELAY_BIN: ${{ github.workspace }}/target/debug/examples/relay_host
+          WHALEREIN_E2E_NO_BUILD: '1'
+        run: tools/e2e/attachment-cos/run.sh --backend files --no-build --strict
+
+      - name: Upload attachment E2E evidence
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: attachment-e2e-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/attachment-e2e/run/provenance.json
+            ${{ runner.temp }}/attachment-e2e/run/results.json
+            ${{ runner.temp }}/attachment-e2e/run/metrics-access-*.prom
+            ${{ runner.temp }}/attachment-e2e/run/metrics-host-*.prom
+            ${{ runner.temp }}/attachment-e2e/logs/
+            ${{ runner.temp }}/attachment-e2e/access.yaml
+          if-no-files-found: warn
+          include-hidden-files: true
+          retention-days: 7

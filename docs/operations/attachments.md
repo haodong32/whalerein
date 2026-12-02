@@ -184,6 +184,68 @@ storm, and cleanup/reconciliation failures. If a deployed Host does not enable
 `WHALEREIN_HUB_METRICS_ADDR`, the `whalerein_hub_*` rules evaluate to no data;
 treat that as a missing signal, not a healthy zero.
 
+## CI verification
+
+The Linux job `Attachment E2E (files backend)` in
+[`.github/workflows/integration.yml`](../../.github/workflows/integration.yml)
+runs the files-backend lifecycle on `ubuntu-26.04` with no COS, MinIO, browser or
+model credentials. It follows the integration workflow's gates:
+
+- pull request: runs only when the `run-integration` label is attached;
+- merge queue, nightly schedule, manual dispatch and reusable release calls:
+  always run it.
+
+The job installs Go 1.27.4, Node.js 26.13.1, pnpm 12.21.0, Rust 1.100.0,
+`protoc` 36.2 (via `tools/repo/protoc-linux.sh`, required by the Rust proto
+binding build) and `dsh` 0.2.2-rc.1 from the repository-pinned
+`tests/integration/native/package-lock.json` (public npm; no private registry).
+It builds Mosquitto 2.1.4 from source with
+`deploy/mosquitto/patches/loop-tick-schedule.patch` so deferred CONNECT
+admission does not stall past the broker's 500 ms auth budget; a stock
+distribution broker is not equivalent. The harness compiles the broker plugin
+into the run directory.
+
+After building `ACCESS_BIN`, `CLI_BIN` and `RELAY_BIN`, the job runs:
+
+```bash
+ACCESS_BIN="$PWD/.data/bin/whalerein-access" \
+CLI_BIN="$PWD/target/debug/whalerein" \
+RELAY_BIN="$PWD/target/debug/examples/relay_host" \
+WHALEREIN_E2E_NO_BUILD=1 \
+WHALEREIN_E2E_TOTAL_TIMEOUT=1800 \
+MOSQUITTO_INCLUDE=/usr/local/include \
+tools/e2e/attachment-cos/run.sh --backend files --no-build --strict
+```
+
+The job has a 75-minute bound; the harness's own deadline is 30 minutes. On
+failure it uploads `run/provenance.json`, `run/results.json`, metric snapshots,
+the rendered Access config and logs as the `attachment-e2e-<sha>-<attempt>`
+artifact (retained 7 days). Those logs can contain runtime tokens and pairing
+material, so treat the artifact as sensitive.
+
+Coverage is the files backend: baseline cache miss/hit, image media-type
+normalization, Host and Access restart cache hits, device scoping, the 32/33 MiB
+limit, and retention when the Host TTL is configured. The COS-only `presign` and
+`multipart` scenarios report `SKIP`; real COS acceptance still needs the
+credentialed nightly/manual run described in the harness README.
+
+### ENOSPC on Linux
+
+The `enospc` scenario is automated only on macOS, where the harness mounts a
+16 MiB `hdiutil` disk image as the Host `TMPDIR`. The harness does not mount a
+tmpfs itself (that needs root), so on Linux it records `DRILL`, not `PASS`.
+`DRILL` is allowed under `--strict`; only `BLOCKED` fails. The Linux CI job
+therefore does **not** prove the Host spool ENOSPC path. To exercise it on Linux,
+run the root tmpfs procedure in
+[the attachment drills](attachment-drills.md#host-spool-enospc-d1): mount a
+16 MiB tmpfs, fill it, set `TMPDIR` to the mount for the relay host, then repeat
+the download and confirm the failure leaves no spool file, no Access row and a
+live Host.
+
+The job is new and locally validated on macOS (workflow lint and the files
+suite against the current revision); it has not yet run on GitHub's Linux runners
+and must not be reported as Linux CI evidence until it does.
+
 ## Troubleshooting
 
 | Symptom | Likely cause | Action |

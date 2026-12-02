@@ -76,7 +76,7 @@ gates so a partially implemented contract cannot be mistaken for green.
 | `presign` | COS only | Short `presign_ttl`; after the URL lifetime a retry issues a fresh plan and downloads without a new reservation. |
 | `multipart` | COS only | Host is SIGKILLed while an upload reservation is in flight; restart reconciliation sweeps it, provider multipart count returns to zero, and a retry succeeds. `BLOCKED` if Access cannot sweep the stale reservation. |
 | `retention` | files or COS | Waits for `storage.retention` to delete the object and for the Host TTL to expire, then proves re-materialization with a new object. Requires `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS`; otherwise `BLOCKED`. |
-| `enospc` | files or COS | Host `TMPDIR` on a full disk image: download fails cleanly, no spool leak, no Access row, Host stays alive, retry after freeing space succeeds. Automated on macOS; `DRILL` elsewhere. |
+| `enospc` | files or COS | Host `TMPDIR` on a full disk image: download fails cleanly, no spool leak, no Access row, Host stays alive, retry after freeing space succeeds. Automated on macOS with `hdiutil`; on Linux the harness records `DRILL` because mounting a tmpfs needs root (see [Linux caveat](#linux-caveat-for-the-enospc-scenario)). |
 
 `--scenario all` (default) runs every scenario; `retention` runs last because it
 restarts Access with short lifetimes.
@@ -175,24 +175,74 @@ Useful overrides:
 
 ## CI recipe
 
+The Linux job is `Attachment E2E (files backend)` in
+[`.github/workflows/integration.yml`](../../../.github/workflows/integration.yml).
+It follows the integration workflow's gates: a pull request runs it only after
+the `run-integration` label is attached, while merge-queue, nightly schedule,
+manual dispatch and reusable release calls always run it. A skipped job is
+reported as skipped, never as a pass.
+
+The job installs Go 1.27.4, Node.js 26.13.1, pnpm 12.21.0, Rust 1.100.0,
+`protoc` 36.2 (via `tools/repo/protoc-linux.sh`, required by the Rust proto
+binding build) and the repository-pinned `dsh` 0.2.2-rc.1 from
+[`tests/integration/native/package-lock.json`](../../../tests/integration/native/package-lock.json)
+(public npm, no private registry). It builds Mosquitto 2.1.4 from source with
+`deploy/mosquitto/patches/loop-tick-schedule.patch` and its headers, because a
+stock distribution broker stalls deferred CONNECT admission past the harness's
+500 ms auth budget. The harness compiles the broker plugin into the run
+directory. No COS credentials, MinIO, browser or model API key are required.
+
+After building the binaries, the job runs exactly:
+
 ```bash
-# Build once, then run the local lifecycle without cloud credentials.
+mkdir -p .data/bin
+go build -o .data/bin/whalerein-access ./access/cmd/server
 cargo build -p whalerein-cli
 cargo build -p whalerein-hub-dsh --example relay_host
-go build -o /tmp/whalerein-access ./access/cmd/server
-ACCESS_BIN=/tmp/whalerein-access \
-CLI_BIN=target/debug/whalerein \
-RELAY_BIN=target/debug/examples/relay_host \
-WHALEREIN_E2E_NO_BUILD=1 \
-tools/e2e/attachment-cos/run.sh --backend files --strict
 
-# Optional nightly COS job (secrets injected by the CI secret store).
+ACCESS_BIN="$PWD/.data/bin/whalerein-access" \
+CLI_BIN="$PWD/target/debug/whalerein" \
+RELAY_BIN="$PWD/target/debug/examples/relay_host" \
+WHALEREIN_E2E_NO_BUILD=1 \
+WHALEREIN_E2E_TOTAL_TIMEOUT=1800 \
+MOSQUITTO_INCLUDE=/usr/local/include \
+tools/e2e/attachment-cos/run.sh --backend files --no-build --strict
+```
+
+The job has a 75-minute bound (the harness spends at most 30 minutes in its own
+deadline) and uploads `run/provenance.json`, `run/results.json`, Access/Host
+metric snapshots, rendered config and logs as the
+`attachment-e2e-<sha>-<attempt>` artifact when it fails. The artifact can contain
+runtime tokens and pairing material; keep it restricted to the repository's
+normal artifact access and short retention.
+
+The same command works locally after a normal build, provided `MOSQUITTO_INCLUDE`
+points at broker headers; omit it on macOS when Homebrew provides them. For a
+credentialed COS acceptance run (secrets injected by the CI secret store):
+
+```bash
+# Optional nightly COS job.
 WHALEREIN_REQUIRE_COS_TESTS=1 tools/e2e/attachment-cos/run.sh --backend cos --strict
 ```
 
 The local run needs `mosquitto`, `dsh`, `python3`, `curl` and a C compiler for
 the broker plugin. It does not need COS credentials, MinIO, a browser or a model
 API key.
+
+### Linux caveat for the ENOSPC scenario
+
+The `enospc` scenario is automated only on macOS, where the harness mounts a
+16 MiB `hdiutil` disk image as the Host `TMPDIR`. The harness does not mount a
+tmpfs itself (that needs root), so on Linux it records `DRILL` instead of `PASS`.
+`DRILL` is not a failure under `--strict`; only `BLOCKED` is.
+The Linux CI job therefore proves every files-backend scenario except the
+ENOSPC path. Run the root `tmpfs` procedure in
+[`docs/operations/attachment-drills.md`](../../../docs/operations/attachment-drills.md#host-spool-enospc-d1)
+to exercise it on Linux.
+
+The job was added and validated locally on macOS (workflow lint plus the files
+suite against the current revision); it has **not** been executed on a GitHub
+Linux runner yet. Do not cite it as Linux CI evidence until that run exists.
 
 ## Cleanup helper
 
@@ -237,15 +287,16 @@ work directory private and delete it after diagnosis.
 
 ## Verified runs
 
-`--backend files` was executed against binaries built from the current revision
-on 2026-12-02 (Asia/Shanghai). The run used an isolated source archive so the
-concurrent working-tree edits of other agents could not race the build.
+`--backend files` was executed with the command from the CI recipe above
+(`--no-build`, fresh `WORK_DIR`, `--strict`) on 2026-12-02 (Asia/Shanghai). The
+binaries came from the current working tree, and the run recorded the revision
+and their SHA-256 digests in `run/provenance.json`.
 
 ```text
 scenarios:  host_metrics, baseline, image, restart, devices, limits,
             presign (SKIP: s3 only), multipart (SKIP: s3 only),
             enospc, retention
-result:     8 PASS, 2 SKIP, 0 FAIL
+result:     8 PASS, 2 SKIP, 0 FAIL, exit 0
 assertions: Access reservation/ready-byte/plan deltas; Host cache hit/miss,
             verify and re-upload deltas; 32 MiB accepted; 33 MiB rejected with
             no row and no spool leak; device A and B get distinct objects and a
@@ -255,9 +306,11 @@ assertions: Access reservation/ready-byte/plan deltas; Host cache hit/miss,
 ```
 
 The COS-only scenarios were not run in that check because no COS credentials
-were available. `--self-test`, `--dry-run --backend files` and
-`--dry-run --backend cos` (with dummy credentials, no network) also pass, and
-`shellcheck -x -S warning` is clean.
+were available. `--self-test`, `--dry-run --backend files`, `actionlint` on the
+changed workflow and `shellcheck -x -S warning` on the harness are clean. This
+was a **macOS** run: the Linux job has not executed on GitHub yet, so it is not
+Linux CI evidence, and the ENOSPC scenario above used the macOS `hdiutil` path
+(the Linux job records `DRILL` instead; see the caveat above).
 
 ## Known dependencies (reported as BLOCKED, not hidden)
 
@@ -265,7 +318,7 @@ were available. `--self-test`, `--dry-run --backend files` and
 | --- | --- | --- |
 | `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS` | `retention` | Implemented in current Host; `BLOCKED` when `--no-build` reuses a binary without it. |
 | Device-scoped cache key | `devices` | Implemented in current Host; `BLOCKED` when an older Host reuses device A's object. |
-| Host `/metrics` at `WHALEREIN_HUB_METRICS_ADDR` | `host_metrics` | Open (F1): endpoint and the families in `host-metrics-contract.md`. Access metrics are still asserted. |
+| Host `/metrics` at `WHALEREIN_HUB_METRICS_ADDR` | `host_metrics` | Implemented; the files run asserts the cache hit/miss deltas. Without an endpoint the scenario records `SKIP`. |
 | Stale-reservation sweep | `multipart` | Implemented via `upload_timeout`/`Recover`; COS-only and not yet exercised here without credentials. |
 | Empty-media normalization | `image` | Implemented (Host maps empty to `application/octet-stream`); verified with the files backend. |
 
