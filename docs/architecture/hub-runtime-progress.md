@@ -93,3 +93,23 @@ Single source of truth for progress: this file.
 ## Bug hunt wave 3 (started 01:10)
 
 Focus: concurrency/stress, observability E2E, CLI doctor live, DSH adapter.
+
+## Bug hunt wave 3 findings
+
+| ID | Severity | Area | Status |
+|---|---|---|---|
+| DSH-1 | High | 10s idle kills approval subscription | fixing |
+| DSH-2 | Med-High | dropped WatchStream leaks task/sockets | fixing |
+| DSH-3 | Med-High | mutation commands bypass stale-incarnation fence | fixing |
+| DSH-4 | Med-High | uninstall withdraws sibling profile prefix | fixing |
+| DSH-5 | High | dispose during startup leaves live bridge | fixing |
+| CLI3-1 | High | explicit bad --host degrades to local doctor | fixing |
+| CLI3-2 | High | YAML block scalar |2 bypasses redaction | fixing |
+| CLI3-3 | Med | doctor --json drops sections | fixing |
+| CLI3-4 | Med | manifest omits capture_id/last_failure trace | fixing |
+| CLI3-5 | Med | unsupported schema_version accepted | fixing |
+| CONC-1 | High | stale revocation replay kills repaired generation | fixing |
+| CONC-2 | High | final notice opens gate before earlier replay | fixing |
+| CONC-3 | Med | aborted watch replacement leaks/counts | fixing |
+| CONC-4 | Med | concurrent /metrics torn gauges | fixing |
+| CONC-5 | Low | expired session authorities not reaped | fixing |
