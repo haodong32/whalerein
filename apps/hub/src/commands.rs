@@ -174,6 +174,8 @@ fn build_views(discovered: &[DiscoveredSource], catalog: &[CatalogInstance]) -> 
         });
         // A connected registration whose plugin is missing cannot be trusted;
         // surface the inconsistency instead of offering a switch that lies.
+        // Mirror the offline registered branch: an agent that is still checked
+        // can be switched off, while an unchecked one has nothing to turn off.
         let state = match matching {
             Some(source)
                 if instance.connected && source.candidate.install != InstallState::Installed =>
@@ -181,10 +183,12 @@ fn build_views(discovered: &[DiscoveredSource], catalog: &[CatalogInstance]) -> 
                 SourceState {
                     status: SourceStatus::Error,
                     remote_enabled: instance.checked,
-                    can_toggle: false,
-                    detail: Some(
-                        "This agent reported an inconsistent state. Restart it and retry.",
-                    ),
+                    can_toggle: instance.checked,
+                    detail: Some(if instance.checked {
+                        "Remote control is still on. Turn it off, or restart this agent and retry."
+                    } else {
+                        "This agent reported an inconsistent state. Restart it and retry."
+                    }),
                 }
             }
             _ => registered_state(instance.connected, instance.checked),
@@ -1067,7 +1071,6 @@ mod source_view_tests {
     #[test]
     fn connected_registration_with_missing_plugin_is_an_error_state() {
         let label = "DSH · web · :3080";
-        let catalog = vec![catalog_instance("public-dsh", "dsh", label, true, true)];
         let candidates = vec![discovered(
             "dsh",
             label,
@@ -1075,11 +1078,30 @@ mod source_view_tests {
             true,
         )];
 
-        let views = build_views(&candidates, &catalog);
+        // Checked: the remote switch is still on, so it must stay toggleable
+        // or the owner could never turn a broken agent off.
+        let checked = vec![catalog_instance("public-dsh", "dsh", label, true, true)];
+        let views = build_views(&candidates, &checked);
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].status, "error");
+        assert!(views[0].remote_enabled);
+        assert!(views[0].can_toggle);
+        assert_eq!(
+            views[0].detail.as_deref(),
+            Some("Remote control is still on. Turn it off, or restart this agent and retry.")
+        );
+
+        // Unchecked: there is nothing to turn off, so the switch stays disabled.
+        let unchecked = vec![catalog_instance("public-dsh", "dsh", label, true, false)];
+        let views = build_views(&candidates, &unchecked);
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].status, "error");
+        assert!(!views[0].remote_enabled);
         assert!(!views[0].can_toggle);
-        assert!(views[0].detail.is_some());
+        assert_eq!(
+            views[0].detail.as_deref(),
+            Some("This agent reported an inconsistent state. Restart it and retry.")
+        );
     }
 
     #[test]
