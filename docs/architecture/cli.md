@@ -50,6 +50,14 @@ and never reads a cached value; a Host that cannot be reached keeps its current
 state instead of failing the command. A device-only network loss changes this
 local status without changing `host list` presence.
 
+`doctor` consumes the selected Host's canonical `RuntimeSnapshot` through one
+diagnostics query and renders its build, uptime, Cloud, source, channel, watch
+and recent-error sections together with local unfinished-command counts. It does
+not re-probe sources or infer them from the Host directory. A Host that cannot
+answer is an explicit `unavailable` failure with no capture or file written.
+`host list` and `host status` remain on `ConnectionSnapshot`; they never substitute
+the runtime snapshot for connection truth.
+
 `session show` stays the finite metadata summary. `session history` is the
 independent committed-history entry point. It performs one bounded Core page
 read with no watch lease, MQTT subscription or cache write, starts with the

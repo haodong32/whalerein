@@ -521,3 +521,48 @@ fn directory_names(path: &std::path::Path) -> Vec<String> {
     names.sort();
     names
 }
+
+#[tokio::test]
+async fn doctor_for_host_consumes_the_canonical_runtime_snapshot() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+
+    let report = core.doctor_for_host("host-1").await.unwrap();
+    let runtime = report.runtime.expect("host runtime");
+    assert_eq!(runtime.build.name, "whalerein-hub");
+    assert_eq!(runtime.cloud.state, "ready");
+    assert_eq!(runtime.sources[0].product, "codex");
+    assert_eq!(runtime.channels[0].id, "channel-1");
+    assert_eq!(runtime.watches[0].id, "watch-1");
+    assert_eq!(runtime.uptime_seconds(), Some(10));
+    assert_eq!(runtime.recent_errors[0].code, "adapter_attach_failed");
+}
+
+#[tokio::test]
+async fn runtime_snapshot_redacts_host_supplied_text_and_reports_unavailable() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+
+    let mut snapshot: serde_json::Value =
+        serde_json::from_str(&crate::api::test_support::default_runtime_snapshot_json()).unwrap();
+    snapshot["recent_errors"][0]["message"] =
+        serde_json::json!("attach failed password=hunter2 Authorization: Bearer top-secret");
+    access.host.lock().unwrap().runtime_snapshot = Some(snapshot.to_string());
+
+    let runtime = core.runtime_snapshot("host-1").await.unwrap();
+    assert!(!runtime.recent_errors[0].message.contains("hunter2"));
+    assert!(!runtime.recent_errors[0].message.contains("top-secret"));
+    assert!(runtime.recent_errors[0].message.contains("[REDACTED]"));
+
+    access.host.lock().unwrap().set_query_unavailable(true);
+    let error = core.runtime_snapshot("host-1").await.unwrap_err();
+    assert_eq!(error.code(), "unavailable");
+}

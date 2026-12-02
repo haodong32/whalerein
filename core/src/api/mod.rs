@@ -98,9 +98,10 @@ pub use types::{
     PendingCommand, PendingQueue, PendingQueueAction, PendingQueueBlock, PendingQueueItem,
     QuestionAnswer, QuestionBatchInfo, QuestionFreshness, QuestionItemInfo, QuestionOptionInfo,
     QuestionPageInfo, QuestionReceiptInfo, QuestionStamp, QuestionView, RevocationOutcome,
-    RevocationRetention, SessionCapabilities, SessionEvent, SessionEventPayload, SessionList,
-    SessionModel, SessionSummary, SourceAvailability, SourceCatalog, SourceInstance, WaitInput,
-    WaitObservation, WaitReason, WaitState,
+    RevocationRetention, RuntimeBuild, RuntimeChannel, RuntimeCloud, RuntimeError, RuntimeSnapshot,
+    RuntimeSource, RuntimeWatch, SessionCapabilities, SessionEvent, SessionEventPayload,
+    SessionList, SessionModel, SessionSummary, SourceAvailability, SourceCatalog, SourceInstance,
+    WaitInput, WaitObservation, WaitReason, WaitState,
 };
 
 // Delivery choices are Core-owned; wire conversion stays internal.

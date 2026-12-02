@@ -321,6 +321,62 @@ pub struct HistoryReadGate {
     pub release: tokio::sync::oneshot::Receiver<()>,
 }
 
+/// Canonical runtime snapshot fixture served by the fake Host.
+pub fn default_runtime_snapshot_json() -> String {
+    serde_json::json!({
+        "schema_version": 1,
+        "generated_at_unix_ms": 1_700_000_010_000_i64,
+        "started_at_unix_ms": 1_700_000_000_000_i64,
+        "build": {
+            "name": "whalerein-hub",
+            "version": "0.1.0",
+            "target": "aarch64-macos",
+            "profile": "debug",
+            "git_commit": "deadbeef"
+        },
+        "cloud": {
+            "state": "ready",
+            "authority": "cloud:workspace:region",
+            "reconnects": 2,
+            "last_ready_unix_ms": 1_700_000_009_000_i64,
+            "last_error": null
+        },
+        "sources": [{
+            "product": "codex",
+            "label": "Work",
+            "state": "attached",
+            "channels": 1,
+            "watches": 1,
+            "last_attached_unix_ms": 1_700_000_005_000_i64,
+            "last_error": null
+        }],
+        "channels": [{
+            "id": "channel-1",
+            "source": "host",
+            "state": "open",
+            "watches": 1,
+            "opened_unix_ms": 1_700_000_006_000_i64,
+            "last_activity_unix_ms": 1_700_000_009_500_i64
+        }],
+        "watches": [{
+            "id": "watch-1",
+            "channel": "channel-1",
+            "source": "host",
+            "state": "active",
+            "replacements": 1,
+            "started_unix_ms": 1_700_000_007_000_i64
+        }],
+        "recent_errors": [{
+            "code": "adapter_attach_failed",
+            "layer": "adapter",
+            "trace_id": "0123456789abcdef0123456789abcdef",
+            "message": "adapter attach failed",
+            "at_unix_ms": 1_700_000_008_000_i64
+        }]
+    })
+    .to_string()
+}
+
 pub struct FakeHost {
     pub identity: StaticIdentity,
     pub host_id: String,
@@ -366,6 +422,9 @@ pub struct FakeHost {
     /// Test-only switch that answers a queue read with an unrelated payload.
     pub pending_queue_wrong_payload: bool,
     pub query_error: Option<ErrorCode>,
+    /// Exact canonical runtime snapshot document served for diagnostics.
+    /// `None` serves the fixture in [`default_runtime_snapshot_json`].
+    pub runtime_snapshot: Option<String>,
     pub legacy_capabilities_error: Option<ErrorCode>,
     pub wait_timeouts: usize,
     pub wait_queries: usize,
@@ -738,6 +797,7 @@ impl FakeHost {
             pending_queue_session_override: None,
             pending_queue_wrong_payload: false,
             query_error: None,
+            runtime_snapshot: None,
             legacy_capabilities_error: None,
             wait_timeouts: 0,
             wait_queries: 0,
@@ -1553,6 +1613,17 @@ impl FakeHost {
                     ..Default::default()
                 }
             }
+            Some(Payload::GetRuntimeSnapshot(_)) => ResponsePayload {
+                payload: Some(whalerein_proto::response_payload::Payload::RuntimeSnapshot(
+                    whalerein_proto::RuntimeSnapshotView {
+                        snapshot: self
+                            .runtime_snapshot
+                            .clone()
+                            .unwrap_or_else(default_runtime_snapshot_json),
+                    },
+                )),
+                ..Default::default()
+            },
             Some(Payload::GetSession(get)) => {
                 if let Some((id, code)) = &self.fail_get_session_for {
                     if id == &get.session_id {

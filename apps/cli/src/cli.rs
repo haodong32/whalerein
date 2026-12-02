@@ -80,8 +80,11 @@ enum AccountArgs {
         #[arg(long, value_name = "HOST_ID")]
         host: Option<String>,
     },
-    /// Show the paired Access address and local unfinished command counts.
+    /// Show the Host runtime snapshot and local unfinished command counts.
     Doctor {
+        /// Select the Host whose canonical runtime snapshot is rendered.
+        #[arg(long, value_name = "HOST_ID")]
+        host: Option<String>,
         /// Remove the last failure's local diagnostic metadata.
         #[arg(long, conflicts_with = "export")]
         clear_diagnostics: bool,
@@ -121,6 +124,7 @@ impl AccountArgs {
             Self::Status => (Command::AccountStatus, None),
             Self::Sources { host } => (Command::Sources, host),
             Self::Doctor {
+                host,
                 clear_diagnostics,
                 export,
             } => (
@@ -128,7 +132,7 @@ impl AccountArgs {
                     clear_diagnostics,
                     export,
                 },
-                None,
+                host,
             ),
             Self::Account { action } => (
                 match action {
@@ -963,7 +967,7 @@ pub enum Command {
     /// grant is revoked and every Host must be re-paired.
     RotateDevice,
 
-    /// Show the paired Access address and local unfinished command counts.
+    /// Show the Host runtime snapshot and local unfinished command counts.
     Doctor {
         /// Remove the last failure's local diagnostic metadata.
         clear_diagnostics: bool,

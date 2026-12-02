@@ -2201,6 +2201,9 @@
         }
       ]
     },
+    "GetRuntimeSnapshot": {
+      "fields": []
+    },
     "GetSession": {
       "fields": [
         {
@@ -3605,6 +3608,21 @@
           "optional": true,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "cursor",
+          "name": "cursor",
+          "number": 2,
+          "optional": true,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "limit",
+          "name": "limit",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_UINT32"
         }
       ]
     },
@@ -6210,6 +6228,15 @@
           "repeated": false,
           "type": "TYPE_MESSAGE",
           "type_name": "whalerein.v1.ListSources"
+        },
+        {
+          "json_name": "getRuntimeSnapshot",
+          "name": "get_runtime_snapshot",
+          "number": 360,
+          "oneof": "payload",
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.GetRuntimeSnapshot"
         }
       ]
     },
@@ -6712,6 +6739,15 @@
           "repeated": false,
           "type": "TYPE_MESSAGE",
           "type_name": "whalerein.v1.SourceCatalog"
+        },
+        {
+          "json_name": "runtimeSnapshot",
+          "name": "runtime_snapshot",
+          "number": 360,
+          "oneof": "payload",
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.RuntimeSnapshotView"
         }
       ]
     },
@@ -6869,6 +6905,17 @@
           "json_name": "unavailableReason",
           "name": "unavailable_reason",
           "number": 7,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        }
+      ]
+    },
+    "RuntimeSnapshotView": {
+      "fields": [
+        {
+          "json_name": "snapshot",
+          "name": "snapshot",
+          "number": 1,
           "repeated": false,
           "type": "TYPE_STRING"
         }
@@ -7163,6 +7210,14 @@
           "repeated": true,
           "type": "TYPE_MESSAGE",
           "type_name": "whalerein.v1.SessionSummary"
+        },
+        {
+          "json_name": "nextCursor",
+          "name": "next_cursor",
+          "number": 2,
+          "optional": true,
+          "repeated": false,
+          "type": "TYPE_STRING"
         }
       ]
     },

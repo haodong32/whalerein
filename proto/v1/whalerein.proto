@@ -900,6 +900,9 @@ message RequestPayload {
     // Routed-source catalog. Requires read rights; disclosure is limited to
     // the checked set for the caller's authority.
     ListSources list_sources = 340;
+    // Canonical Host runtime diagnostics. The response carries the exact
+    // display-safe RuntimeSnapshot document that `/debug/state` serves.
+    GetRuntimeSnapshot get_runtime_snapshot = 360;
   }
 }
 
@@ -934,6 +937,7 @@ message ResponsePayload {
     // history.
     OpenAttachmentResult open_attachment_result = 320;
     SourceCatalog source_catalog = 340;
+    RuntimeSnapshotView runtime_snapshot = 360;
   }
   // Domain failure. HostResult.status carries the online status copy.
   ErrorCode error_code = 8;
@@ -1331,6 +1335,16 @@ message SourceCatalog {
 }
 
 message ListSources {}
+
+// Empty request for the canonical Host runtime diagnostics document.
+message GetRuntimeSnapshot {}
+
+// One exact, display-safe RuntimeSnapshot document. The string is UTF-8 JSON
+// with schema_version, build, cloud, sources, channels, watches, recent errors
+// and uptime. It never contains a path, endpoint, device id or message body.
+message RuntimeSnapshotView {
+  string snapshot = 1;
+}
 
 enum DeliveryMode { DELIVERY_MODE_UNSPECIFIED = 0; START_IF_IDLE = 1; ENQUEUE_AFTER_RUN = 2; STEER = 3; }
 // Committed authorship. UNSPECIFIED is invalid for a committed Message: a

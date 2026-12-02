@@ -752,17 +752,180 @@ pub struct CommandDiagnostics {
     pub unknown: u64,
 }
 
+/// One canonical, display-safe snapshot of the Host runtime.
+///
+/// This is the Host's own diagnostics view, not a client reconstruction: Core
+/// decodes the exact document the Host serves and never probes sources,
+/// directories or connections to fill its fields. The state fields stay as
+/// strings so a newer Host can add a state without making an older doctor
+/// unable to read every other section.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RuntimeSnapshot {
+    pub schema_version: u32,
+    pub generated_at_unix_ms: i64,
+    #[serde(default)]
+    pub started_at_unix_ms: i64,
+    pub build: RuntimeBuild,
+    pub cloud: RuntimeCloud,
+    #[serde(default)]
+    pub sources: Vec<RuntimeSource>,
+    #[serde(default)]
+    pub channels: Vec<RuntimeChannel>,
+    #[serde(default)]
+    pub watches: Vec<RuntimeWatch>,
+    #[serde(default)]
+    pub recent_errors: Vec<RuntimeError>,
+}
+
+impl RuntimeSnapshot {
+    /// Whole seconds since the Host process started, when the Host sampled it.
+    #[must_use]
+    pub fn uptime_seconds(&self) -> Option<u64> {
+        if self.started_at_unix_ms <= 0 {
+            return None;
+        }
+        let elapsed = self
+            .generated_at_unix_ms
+            .saturating_sub(self.started_at_unix_ms);
+        u64::try_from(elapsed / 1000).ok()
+    }
+
+    /// Decode the Host document and redact every free-form field.
+    ///
+    /// The Host already redacts its snapshot; this is defense in depth for a
+    /// remote peer and for a peer running an older or unexpected build.
+    pub fn from_wire_json(input: &str) -> Result<Self, serde_json::Error> {
+        let mut snapshot: Self = serde_json::from_str(input)?;
+        snapshot.redact();
+        Ok(snapshot)
+    }
+
+    fn redact(&mut self) {
+        use crate::diagnostics::redact::redact_text;
+        if let Some(authority) = self.cloud.authority.as_mut() {
+            *authority = redact_text(authority);
+        }
+        if let Some(error) = self.cloud.last_error.as_mut() {
+            error.redact();
+        }
+        for source in &mut self.sources {
+            source.product = redact_text(&source.product);
+            source.label = redact_text(&source.label);
+            if let Some(error) = source.last_error.as_mut() {
+                error.redact();
+            }
+        }
+        for channel in &mut self.channels {
+            channel.id = redact_text(&channel.id);
+            channel.source = redact_text(&channel.source);
+        }
+        for watch in &mut self.watches {
+            watch.id = redact_text(&watch.id);
+            watch.channel = redact_text(&watch.channel);
+            watch.source = redact_text(&watch.source);
+        }
+        for error in &mut self.recent_errors {
+            error.redact();
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RuntimeBuild {
+    pub name: String,
+    pub version: String,
+    pub target: String,
+    pub profile: String,
+    #[serde(default)]
+    pub git_commit: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RuntimeCloud {
+    pub state: String,
+    #[serde(default)]
+    pub authority: Option<String>,
+    #[serde(default)]
+    pub reconnects: u64,
+    #[serde(default)]
+    pub last_ready_unix_ms: Option<i64>,
+    #[serde(default)]
+    pub last_error: Option<RuntimeError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RuntimeSource {
+    pub product: String,
+    pub label: String,
+    pub state: String,
+    #[serde(default)]
+    pub channels: usize,
+    #[serde(default)]
+    pub watches: usize,
+    #[serde(default)]
+    pub last_attached_unix_ms: Option<i64>,
+    #[serde(default)]
+    pub last_error: Option<RuntimeError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RuntimeChannel {
+    pub id: String,
+    pub source: String,
+    pub state: String,
+    #[serde(default)]
+    pub watches: usize,
+    #[serde(default)]
+    pub opened_unix_ms: i64,
+    #[serde(default)]
+    pub last_activity_unix_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RuntimeWatch {
+    pub id: String,
+    pub channel: String,
+    pub source: String,
+    pub state: String,
+    #[serde(default)]
+    pub replacements: u64,
+    #[serde(default)]
+    pub started_unix_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RuntimeError {
+    pub code: String,
+    pub layer: String,
+    pub trace_id: String,
+    pub message: String,
+    #[serde(default)]
+    pub at_unix_ms: i64,
+}
+
+impl RuntimeError {
+    fn redact(&mut self) {
+        use crate::diagnostics::redact::redact_text;
+        self.code = redact_text(&self.code);
+        self.layer = redact_text(&self.layer);
+        self.trace_id = redact_text(&self.trace_id);
+        self.message = redact_text(&self.message);
+    }
+}
+
 /// Redacted diagnostic snapshot shown by `whalerein doctor`.
 ///
-/// A CLI command exits before the next one starts, so this snapshot only
-/// includes facts stored on disk: the paired Access address and command
-/// counts. Connection, reconnects, protocol and sync state belong to the
-/// process that opened the channel.
+/// Local disk facts (the paired Access address and unfinished command counts)
+/// are always present. `runtime` is the Host's canonical runtime view, filled
+/// only when doctor actually queried the Host; an unfilled value means the
+/// capture was taken without a Host query and must be rendered as unavailable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub schema: String,
     pub address: Option<String>,
     pub commands: CommandDiagnostics,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<RuntimeSnapshot>,
 }
 
 /// Local-only association between one report label and a profile-scoped Host.

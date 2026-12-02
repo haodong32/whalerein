@@ -1538,7 +1538,7 @@ async fn dispatch(
                     )
                 })
             } else {
-                doctor(core, command, cli, export.as_deref())
+                doctor(core, command, cli, export.as_deref()).await
             }
         }
     };
@@ -2179,15 +2179,19 @@ async fn tail(
     ))
 }
 
-fn doctor(
+async fn doctor(
     core: &Core,
     command: &Command,
     cli: &Execution,
     export: Option<&std::path::Path>,
 ) -> Result<CliOutcome, CoreError> {
+    // The Host owns the runtime facts. Resolve one explicit/default Host and
+    // ask for its canonical snapshot; a Host that cannot answer leaves no
+    // capture and no file to share.
+    let host = core.resolve_operation_host(cli.host.as_deref()).await?;
     // Capture once before inspecting the destination. A failed capture returns
     // an error and leaves no file to share.
-    let snapshot = core.diagnostics_snapshot()?;
+    let snapshot = core.diagnostics_snapshot_for_host(&host).await?;
     match export {
         Some(path) => {
             let target = match core.diagnostic_export_target(path) {
@@ -3589,11 +3593,23 @@ mod instance_command_tests {
 
     fn execution(yes: bool) -> Execution {
         Execution {
-            host: None,
+            host: Some("host-1".to_string()),
             json: true,
             yes,
             show_reasoning: false,
         }
+    }
+
+    async fn pair_standalone_host(
+        config: &std::path::Path,
+        secrets: Arc<dyn SecretStore>,
+    ) -> FakeAccess {
+        let access = FakeAccess::start().await;
+        let core = Core::open(config, secrets).unwrap();
+        Box::pin(core.connect_standalone(&access.pairing_uri(), |_| PairingDecision::approve()))
+            .await
+            .unwrap();
+        access
     }
 
     #[tokio::test]
@@ -3601,6 +3617,7 @@ mod instance_command_tests {
         let dir = tempfile::tempdir().unwrap();
         let config = write_standalone_config(dir.path());
         let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let _access = pair_standalone_host(&config, secrets.clone()).await;
         let path = dir.path().join("new-report.json");
 
         // Noninteractive without --yes: a fresh path is one explicit action.
@@ -3636,6 +3653,7 @@ mod instance_command_tests {
         let dir = tempfile::tempdir().unwrap();
         let config = write_standalone_config(dir.path());
         let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let _access = pair_standalone_host(&config, secrets.clone()).await;
         let path = dir.path().join("existing-report.json");
         std::fs::write(&path, b"prior contents").unwrap();
 
@@ -3725,10 +3743,13 @@ mod instance_command_tests {
         let dir = tempfile::tempdir().unwrap();
         let config = write_standalone_config(dir.path());
         let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let _access = pair_standalone_host(&config, secrets.clone()).await;
         let core = Core::open(&config, secrets).unwrap();
-        let snapshot = core.diagnostics_snapshot().unwrap();
+        let snapshot = core.diagnostics_snapshot_for_host("host-1").await.unwrap();
 
-        let preview = doctor(&core, &doctor_command(None), &execution(false), None).unwrap();
+        let preview = doctor(&core, &doctor_command(None), &execution(false), None)
+            .await
+            .unwrap();
         assert_eq!(preview.exit, 0);
         assert_eq!(
             preview.data.as_ref().unwrap()["capture_id"],
@@ -3742,6 +3763,7 @@ mod instance_command_tests {
             &execution(false),
             Some(&path),
         )
+        .await
         .unwrap();
         assert_eq!(exported.exit, 0, "{exported:?}");
         assert_eq!(std::fs::read(&path).unwrap(), snapshot.bytes);
@@ -3752,10 +3774,81 @@ mod instance_command_tests {
     }
 
     #[tokio::test]
+    async fn doctor_renders_every_host_runtime_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_standalone_config(dir.path());
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let _access = pair_standalone_host(&config, secrets.clone()).await;
+
+        let outcome = execute(&config, secrets, &["doctor", "--host", "host-1"]).await;
+        assert_eq!(outcome.exit, 0, "{outcome:?}");
+        let text = outcome.render();
+        for section in [
+            "Build:",
+            "Uptime:",
+            "Cloud:",
+            "Sources:",
+            "Channels:",
+            "Watches:",
+            "Recent errors:",
+        ] {
+            assert!(text.contains(section), "missing {section} in {text}");
+        }
+        let data = outcome.to_json();
+        let runtime = &data["data"]["runtime"];
+        assert_eq!(runtime["build"]["name"], "whalerein-hub");
+        assert_eq!(runtime["cloud"]["state"], "ready");
+        assert_eq!(runtime["sources"][0]["product"], "codex");
+        assert_eq!(runtime["channels"][0]["id"], "channel-1");
+        assert_eq!(runtime["watches"][0]["id"], "watch-1");
+        assert_eq!(runtime["recent_errors"][0]["code"], "adapter_attach_failed");
+    }
+
+    #[tokio::test]
+    async fn doctor_redacts_host_supplied_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_standalone_config(dir.path());
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let access = pair_standalone_host(&config, secrets.clone()).await;
+        let mut snapshot: serde_json::Value = serde_json::from_str(
+            &whalerein_core::api::test_support::default_runtime_snapshot_json(),
+        )
+        .unwrap();
+        snapshot["recent_errors"][0]["message"] =
+            json!("adapter attach failed password=hunter2 Authorization: Bearer top-secret");
+        access.host.lock().unwrap().runtime_snapshot = Some(snapshot.to_string());
+
+        let outcome = execute(&config, secrets, &["doctor", "--host", "host-1"]).await;
+        assert_eq!(outcome.exit, 0, "{outcome:?}");
+        let rendered = outcome.render();
+        let serialized = outcome.to_json().to_string();
+        assert!(!rendered.contains("hunter2"), "{rendered}");
+        assert!(!rendered.contains("top-secret"), "{rendered}");
+        assert!(!serialized.contains("hunter2"), "{serialized}");
+        assert!(!serialized.contains("top-secret"), "{serialized}");
+        assert!(rendered.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn doctor_reports_an_explicit_unavailable_host_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_standalone_config(dir.path());
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let access = pair_standalone_host(&config, secrets.clone()).await;
+        access.host.lock().unwrap().set_query_unavailable(true);
+
+        let outcome = execute(&config, secrets, &["doctor", "--host", "host-1"]).await;
+        assert_eq!(outcome.exit, 5, "{outcome:?}");
+        assert_eq!(outcome.to_json()["error"]["code"], "unavailable");
+        assert!(!outcome.render().contains("Diagnostic snapshot"));
+    }
+
+    #[tokio::test]
     async fn a_failed_capture_returns_an_error_and_writes_no_file() {
         let dir = tempfile::tempdir().unwrap();
         let config = write_standalone_config(dir.path());
         let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let _access = pair_standalone_host(&config, secrets.clone()).await;
         let core = Core::open(&config, secrets).unwrap();
         core.force_diagnostic_capture_failure_for_tests(true);
         let path = dir.path().join("must-not-exist.json");
@@ -3766,6 +3859,7 @@ mod instance_command_tests {
             &execution(true),
             Some(&path),
         )
+        .await
         .unwrap_err();
         assert_eq!(error.code(), "internal");
         assert!(!path.exists());
@@ -3779,6 +3873,7 @@ mod instance_command_tests {
         let dir = tempfile::tempdir().unwrap();
         let config = write_standalone_config(dir.path());
         let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let _access = pair_standalone_host(&config, secrets.clone()).await;
         let victim = dir.path().join("victim.txt");
         std::fs::write(&victim, b"keep me").unwrap();
         std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -3818,6 +3913,7 @@ mod instance_command_tests {
         let dir = tempfile::tempdir().unwrap();
         let config = write_standalone_config(dir.path());
         let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let _access = pair_standalone_host(&config, secrets.clone()).await;
         let path = dir.path().join("existing.json");
         std::fs::write(&path, b"prior contents").unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();

@@ -443,7 +443,7 @@ pub fn required_capability(payload: &RequestPayload) -> Option<Capability> {
         // The catalog reveals the checked set and instance labels, so it
         // requires the same read capability as session data. It grants no
         // mutation or approval right by itself.
-        Payload::ListSources(_) => Some(Capability::Sessions),
+        Payload::ListSources(_) | Payload::GetRuntimeSnapshot(_) => Some(Capability::Sessions),
         Payload::ReadMessageReply(_) => None,
         Payload::OpenAttachment(_) => Some(Capability::Messages),
         Payload::Ping(_) | Payload::GetHostCapabilities(_) => None,

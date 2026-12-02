@@ -144,9 +144,10 @@ Session IDs belong to the selected Host.
 - `operation list` displays retained operations. `operation recover <id>`
   checks the original operation using its recorded target. Recover uncertain
   sends before submitting another message.
-- `doctor` shows a bounded summary of the current redacted capture; expanding it
-  reads only local state and writes nothing. `doctor --export <file>` writes that
-  same captured report. A new path is created with 0600 permissions in one action,
+- `doctor` asks one Host for its canonical, redacted `RuntimeSnapshot` and shows
+  build, uptime, Cloud, source, channel, watch and recent-error sections; it does
+  not probe directories or infer source state. `doctor --export <file>` writes
+  that same captured report. A new path is created with 0600 permissions in one action,
   in terminal or noninteractive use, without `--yes`. An existing regular file
   needs an interactive overwrite answer or `--yes` in noninteractive use; a
   refusal, symlink or directory leaves it untouched. The report is never uploaded.

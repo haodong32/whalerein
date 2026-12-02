@@ -22,7 +22,8 @@ use super::types::{
     HostCapabilities, HostInfo, ModelCatalog, ModelChoice, ModelSelectionReceipt, OnlineStatus,
     PairingOutcome, PairingPrompt, PendingCommand, PendingQueue, PendingQueueAction,
     QuestionAnswer, QuestionBatchInfo, QuestionPageInfo, QuestionPhase, RevocationOutcome,
-    RevocationRetention, SessionList, SessionModel, SessionSummary, SourceCatalog, SourceInstance,
+    RevocationRetention, RuntimeSnapshot, SessionList, SessionModel, SessionSummary, SourceCatalog,
+    SourceInstance,
 };
 use crate::access::{AccessClient, HostDirectoryPreview, MqttSettings};
 use crate::api::{
@@ -1715,6 +1716,9 @@ impl Core {
         match payload.payload {
             Some(whalerein_proto::request_payload::Payload::ListSessions(_)) => "list_sessions",
             Some(whalerein_proto::request_payload::Payload::ListSources(_)) => "list_sources",
+            Some(whalerein_proto::request_payload::Payload::GetRuntimeSnapshot(_)) => {
+                "get_runtime_snapshot"
+            }
             Some(whalerein_proto::request_payload::Payload::GetSession(_)) => "get_session",
             Some(whalerein_proto::request_payload::Payload::GetApproval(_)) => "get_approval",
             Some(whalerein_proto::request_payload::Payload::GetCommandResult(_)) => {
@@ -2755,6 +2759,46 @@ impl Core {
             return Err(CoreError::ProtocolIncompatible);
         }
         Ok(self.store_source_catalog(host_id, catalog))
+    }
+
+    /// Read the Host's canonical, display-safe runtime snapshot.
+    ///
+    /// This is one diagnostics query: the returned value is the exact document
+    /// the Host serves to `/debug/state`, not a client probe or directory
+    /// inference. A Host that cannot answer is an explicit `unavailable` or
+    /// protocol error rather than an empty report.
+    pub async fn runtime_snapshot(&self, host_id: &str) -> CoreResult<RuntimeSnapshot> {
+        let response = self
+            .query(
+                host_id,
+                RequestPayload {
+                    payload: Some(
+                        whalerein_proto::request_payload::Payload::GetRuntimeSnapshot(
+                            whalerein_proto::GetRuntimeSnapshot {},
+                        ),
+                    ),
+                },
+            )
+            .await?;
+        let view = match response.payload {
+            Some(whalerein_proto::response_payload::Payload::RuntimeSnapshot(view)) => view,
+            None => {
+                return Err(CoreError::Internal(
+                    "Host returned no runtime snapshot".into(),
+                ))
+            }
+            _ => {
+                return Err(CoreError::Internal(
+                    "unexpected Host runtime snapshot response".into(),
+                ))
+            }
+        };
+        RuntimeSnapshot::from_wire_json(&view.snapshot).map_err(|_| {
+            CoreError::Internal(
+                "Host runtime snapshot does not match the diagnostics schema; upgrade this client or the Host"
+                    .into(),
+            )
+        })
     }
 
     /// Ensure the channel is negotiated and return its routed version.
@@ -4879,6 +4923,17 @@ impl Core {
         self.doctor_with_cache_status().map(|(report, _)| report)
     }
 
+    /// Complete doctor report for one Host.
+    ///
+    /// Local disk facts are read once, then the Host is asked for its canonical
+    /// [`RuntimeSnapshot`]. A Host that cannot answer is reported as an error;
+    /// this method never substitutes a client-side probe or directory presence.
+    pub async fn doctor_for_host(&self, host_id: &str) -> CoreResult<DoctorReport> {
+        let (mut report, _) = self.doctor_with_cache_status()?;
+        report.runtime = Some(self.runtime_snapshot(host_id).await?);
+        Ok(report)
+    }
+
     /// Snapshot stored on disk plus an explicit local-cache warning.
     ///
     /// A corrupt `cache.sqlite3` must not make diagnostics unavailable: the
@@ -4922,6 +4977,47 @@ impl Core {
         Ok((*snapshot).clone())
     }
 
+    /// The diagnostic capture for one Host, including its runtime snapshot.
+    ///
+    /// On the first call this queries the Host's canonical runtime view and
+    /// captures it once; later calls return those exact bytes until
+    /// [`Core::refresh_diagnostics`] is called. The CLI renders and exports the
+    /// returned bytes exactly once.
+    pub async fn diagnostics_snapshot_for_host(
+        &self,
+        host_id: &str,
+    ) -> CoreResult<DiagnosticsSnapshot> {
+        {
+            let capture = self
+                .diagnostic_capture
+                .lock()
+                .expect("diagnostic capture lock");
+            if let Some(snapshot) = capture.as_ref() {
+                // A local-only capture (for example from diagnostics_snapshot)
+                // cannot satisfy a Host-aware doctor call; replace it below.
+                let has_runtime = serde_json::from_str::<serde_json::Value>(&snapshot.text)
+                    .ok()
+                    .and_then(|document| document["report"]["runtime"].as_object().cloned())
+                    .is_some();
+                if has_runtime {
+                    return Ok((**snapshot).clone());
+                }
+            }
+        }
+        let (mut report, cache_warning) = self.doctor_with_cache_status()?;
+        report.runtime = Some(self.runtime_snapshot(host_id).await?);
+        let snapshot = Arc::new(self.build_diagnostic_snapshot_with(report, cache_warning)?);
+        let mut capture = self
+            .diagnostic_capture
+            .lock()
+            .expect("diagnostic capture lock");
+        if let Some(existing) = capture.as_ref() {
+            return Ok((**existing).clone());
+        }
+        *capture = Some(snapshot.clone());
+        Ok((*snapshot).clone())
+    }
+
     /// Take a new capture, replacing any previous snapshot.
     ///
     /// A failed capture clears the previous snapshot before returning the
@@ -4938,13 +5034,21 @@ impl Core {
     }
 
     fn build_diagnostic_snapshot(&self) -> CoreResult<DiagnosticsSnapshot> {
+        let (report, cache_warning) = self.doctor_with_cache_status()?;
+        self.build_diagnostic_snapshot_with(report, cache_warning)
+    }
+
+    fn build_diagnostic_snapshot_with(
+        &self,
+        report: DoctorReport,
+        cache_warning: Option<&'static str>,
+    ) -> CoreResult<DiagnosticsSnapshot> {
         #[cfg(any(test, feature = "test-support"))]
         if self.fail_diagnostic_capture.load(Ordering::Relaxed) {
             return Err(CoreError::Internal(
                 "diagnostic capture could not be produced".into(),
             ));
         }
-        let (report, cache_warning) = self.doctor_with_cache_status()?;
         let failure = diagnostics::journal::load_failure(&self.options.data_dir);
         let config = self.current_config();
         let mut host_ids = Vec::new();

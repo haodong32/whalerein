@@ -1434,6 +1434,7 @@ fn safe_query_to_retry(payload: &RequestPayload) -> bool {
                 | Payload::UnwatchSession(_)
                 | Payload::ReadMessageReply(_)
                 | Payload::GetHostCapabilities(_)
+                | Payload::GetRuntimeSnapshot(_)
                 | Payload::ListModels(_)
                 | Payload::ReadSessionModel(_)
                 | Payload::WaitSession(_)
