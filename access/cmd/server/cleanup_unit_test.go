@@ -62,6 +62,9 @@ func (r *cleanupRecorder) DeleteExpiredPairingTokens(_ context.Context, at time.
 func (r *cleanupRecorder) DeleteExpiredQueries(_ context.Context, at time.Time) (int64, error) {
 	return r.record("queries", at)
 }
+func (r *cleanupRecorder) DeleteExpiredAttachmentFences(_ context.Context, at time.Time) (int64, error) {
+	return r.record("fences", at)
+}
 func TestCleanupUsesIndependentRetentionCutoffsAndReportsFailures(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(map[bool]string{false: "successful cleanup", true: "all operations fail"}[fail], func(t *testing.T) {
@@ -71,12 +74,12 @@ func TestCleanupUsesIndependentRetentionCutoffsAndReportsFailures(t *testing.T) 
 			var output bytes.Buffer
 			logger := slog.New(slog.NewTextHandler(&output, nil))
 			before := time.Now().UTC()
-			runCleanup(ctx, store, 0, 2*time.Hour, logger, nil)
+			runCleanup(ctx, store, 0, 2*time.Hour, 30*24*time.Hour, logger, nil)
 			after := time.Now().UTC()
-			if strings.Join(store.calls, ",") != "bodies,tokens,queries" {
+			if strings.Join(store.calls, ",") != "bodies,tokens,queries,fences" {
 				t.Fatalf("calls=%v", store.calls)
 			}
-			for i, offset := range []time.Duration{0, 2 * time.Hour, 24 * time.Hour} {
+			for i, offset := range []time.Duration{0, 2 * time.Hour, 24 * time.Hour, 30 * 24 * time.Hour} {
 				if store.times[i].Before(before.Add(-offset)) || store.times[i].After(after.Add(-offset)) {
 					t.Fatalf("invalid cutoff for %s", store.calls[i])
 				}
@@ -361,15 +364,18 @@ func TestCleanupUsesDefaultRetentionWhenUnset(t *testing.T) {
 	cancel()
 	recorder := &cleanupRecorder{}
 	before := time.Now().UTC()
-	runCleanup(ctx, recorder, time.Second, 0, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), nil)
+	runCleanup(ctx, recorder, time.Second, 0, 0, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), nil)
 	after := time.Now().UTC()
-	if len(recorder.times) != 3 {
+	if len(recorder.times) != 4 {
 		t.Fatal("expected one cleanup pass")
 	}
 	for _, i := range []int{1, 2} {
 		if recorder.times[i].Before(before.Add(-24*time.Hour)) || recorder.times[i].After(after.Add(-24*time.Hour)) {
 			t.Fatal("default retention cutoff differs")
 		}
+	}
+	if recorder.times[3].Before(before.Add(-30*24*time.Hour)) || recorder.times[3].After(after.Add(-30*24*time.Hour)) {
+		t.Fatal("default fence retention cutoff differs")
 	}
 }
 
@@ -543,7 +549,7 @@ func TestRunServerWithStoreStartsServersAndStopsOnCancellation(t *testing.T) {
 		},
 		migrate: func(context.Context, *store.Store) error { return nil },
 		close:   func(*store.Store) { closed++ },
-		cleanup: func(ctx context.Context, _ cleanupStore, _, _ time.Duration, _ *slog.Logger, _ *diagnostics.Metrics) {
+		cleanup: func(ctx context.Context, _ cleanupStore, _, _, _ time.Duration, _ *slog.Logger, _ *diagnostics.Metrics) {
 			<-ctx.Done()
 		},
 	}
@@ -607,6 +613,9 @@ func (r *catchUpRecorder) DeleteExpiredPairingTokens(context.Context, time.Time)
 func (r *catchUpRecorder) DeleteExpiredQueries(context.Context, time.Time) (int64, error) {
 	return r.record("queries")
 }
+func (r *catchUpRecorder) DeleteExpiredAttachmentFences(context.Context, time.Time) (int64, error) {
+	return r.record("fences")
+}
 
 func TestCleanupDrainsABacklogImmediatelyWithAlertEvidence(t *testing.T) {
 	// The first pass after a start or a suspended worker runs immediately and
@@ -620,12 +629,12 @@ func TestCleanupDrainsABacklogImmediatelyWithAlertEvidence(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(logs, nil))
 	done := make(chan struct{})
 	go func() {
-		runCleanup(ctx, recorder, time.Hour, 2*time.Hour, logger, metrics)
+		runCleanup(ctx, recorder, time.Hour, 2*time.Hour, 30*24*time.Hour, logger, metrics)
 		close(done)
 	}()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if recorder.count("bodies") >= 2 && recorder.count("tokens") >= 2 && recorder.count("queries") >= 2 {
+		if recorder.count("bodies") >= 2 && recorder.count("tokens") >= 2 && recorder.count("queries") >= 2 && recorder.count("fences") >= 2 {
 			break
 		}
 		time.Sleep(time.Millisecond)
@@ -637,18 +646,18 @@ func TestCleanupDrainsABacklogImmediatelyWithAlertEvidence(t *testing.T) {
 		t.Fatal("cleanup did not stop")
 	}
 
-	for _, operation := range []string{"bodies", "tokens", "queries"} {
+	for _, operation := range []string{"bodies", "tokens", "queries", "fences"} {
 		if recorder.calls[operation] != 2 {
 			t.Fatalf("%s batches = %d, want 2", operation, recorder.calls[operation])
 		}
 	}
-	if got := testutil.ToFloat64(metrics.CleanupBacklogTotal); got != 3 {
-		t.Fatalf("backlog evidence = %v, want 3", got)
+	if got := testutil.ToFloat64(metrics.CleanupBacklogTotal); got != 4 {
+		t.Fatalf("backlog evidence = %v, want 4", got)
 	}
 	if got := testutil.ToFloat64(metrics.CleanupBatches.WithLabelValues("bodies")); got != 2 {
 		t.Fatalf("body batches metric = %v", got)
 	}
-	for _, operation := range []string{"bodies", "tokens", "queries"} {
+	for _, operation := range []string{"bodies", "tokens", "queries", "fences"} {
 		if got := testutil.ToFloat64(metrics.CleanupLastRun.WithLabelValues(operation)); got <= 0 {
 			t.Fatalf("%s completion timestamp metric = %v", operation, got)
 		}
@@ -707,7 +716,7 @@ func TestRunCleanupRepeatsOnItsIntervalUntilCancelled(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runCleanup(ctx, recorder, 5*time.Millisecond, time.Hour, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), nil)
+		runCleanup(ctx, recorder, 5*time.Millisecond, time.Hour, 30*24*time.Hour, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)), nil)
 	}()
 	time.Sleep(30 * time.Millisecond)
 	cancel()

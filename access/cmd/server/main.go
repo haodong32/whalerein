@@ -164,7 +164,7 @@ type startupStoreOps struct {
 	open    func(context.Context, string) (*store.Store, error)
 	migrate func(context.Context, *store.Store) error
 	close   func(*store.Store)
-	cleanup func(context.Context, cleanupStore, time.Duration, time.Duration, *slog.Logger, *diagnostics.Metrics)
+	cleanup func(context.Context, cleanupStore, time.Duration, time.Duration, time.Duration, *slog.Logger, *diagnostics.Metrics)
 }
 
 func defaultStartupStoreOps() startupStoreOps {
@@ -464,6 +464,9 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 
 			VerifyRatePerSecond: cfg.Storage.VerifyRatePerSecond,
 			VerifyBurst:         cfg.Storage.VerifyBurst,
+			FenceRatePerSecond:  cfg.Storage.FenceRatePerSecond,
+			FenceBurst:          cfg.Storage.FenceBurst,
+			FenceMaxPerHost:     cfg.Storage.FenceMaxPerHost,
 		},
 	})
 	if err != nil {
@@ -730,7 +733,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 					}
 				}
 			}()
-			ops.cleanup(runCtx, db, cfg.Cleanup.Interval.D(), cfg.Cleanup.PairingTokenRetention.D(), logger, metrics)
+			ops.cleanup(runCtx, db, cfg.Cleanup.Interval.D(), cfg.Cleanup.PairingTokenRetention.D(), cfg.Storage.FenceRetention.D(), logger, metrics)
 		}, logger, 10*time.Second)
 }
 
@@ -910,6 +913,7 @@ type cleanupStore interface {
 	ClearExpiredBodies(context.Context, time.Time) (int64, error)
 	DeleteExpiredPairingTokens(context.Context, time.Time) (int64, error)
 	DeleteExpiredQueries(context.Context, time.Time) (int64, error)
+	DeleteExpiredAttachmentFences(context.Context, time.Time) (int64, error)
 }
 
 // maxCleanupRounds bounds one operation's catch-up work in a single tick, so a
@@ -927,12 +931,17 @@ type cleanupTask struct {
 	run    func(context.Context, time.Time) (int64, error)
 }
 
-func runCleanup(ctx context.Context, db cleanupStore, interval, retention time.Duration, logger *slog.Logger, metrics *diagnostics.Metrics) {
+func runCleanup(ctx context.Context, db cleanupStore, interval, retention, fenceRetention time.Duration, logger *slog.Logger, metrics *diagnostics.Metrics) {
 	if interval <= 0 {
 		interval = time.Minute
 	}
 	if retention <= 0 {
 		retention = 24 * time.Hour
+	}
+	if fenceRetention <= 0 {
+		// Must stay longer than the default 24h object retention so cleanup
+		// never drops a fence that still rejects a live object.
+		fenceRetention = store.DefaultAttachmentFenceRetention
 	}
 	tasks := []cleanupTask{
 		{operation: "bodies", success: "expired request bodies cleared", failure: "expired request body cleanup failed",
@@ -949,6 +958,14 @@ func runCleanup(ctx context.Context, db cleanupStore, interval, retention time.D
 			cutoff: func(now time.Time) time.Time { return now.Add(-24 * time.Hour) },
 			run: func(ctx context.Context, cutoff time.Time) (int64, error) {
 				return db.DeleteExpiredQueries(ctx, cutoff)
+			}},
+		// Fence rows are safe to prune only after every object they could
+		// reject has expired. The configuration enforces fence_retention >
+		// storage.retention; this is the same bounded drain as payloads.
+		{operation: "fences", success: "expired attachment fences deleted", failure: "attachment fence cleanup failed",
+			cutoff: func(now time.Time) time.Time { return now.Add(-fenceRetention) },
+			run: func(ctx context.Context, cutoff time.Time) (int64, error) {
+				return db.DeleteExpiredAttachmentFences(ctx, cutoff)
 			}},
 	}
 	ticker := time.NewTicker(interval)

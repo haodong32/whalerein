@@ -276,9 +276,21 @@ type StorageConfig struct {
 	// VerifyRatePerSecond and VerifyBurst bound authenticated verify calls per
 	// Host. Zero selects the 20/s, burst 40 defaults; a negative rate disables
 	// the bound. The values are never client-selectable.
-	VerifyRatePerSecond float64  `yaml:"verify_rate_per_second"`
-	VerifyBurst         int      `yaml:"verify_burst"`
-	S3                  S3Config `yaml:"s3"`
+	VerifyRatePerSecond float64 `yaml:"verify_rate_per_second"`
+	VerifyBurst         int     `yaml:"verify_burst"`
+	// FenceRatePerSecond and FenceBurst bound authenticated attachment-fence
+	// calls per Host with the same token-bucket shape. Zero selects the 20/s,
+	// burst 40 defaults; a negative rate disables the bound.
+	FenceRatePerSecond float64 `yaml:"fence_rate_per_second"`
+	FenceBurst         int     `yaml:"fence_burst"`
+	// FenceRetention prunes fence rows that are no longer needed by a live
+	// object. It must stay longer than Storage.Retention (objects expire after
+	// that window); zero selects the 30 day default.
+	FenceRetention Duration `yaml:"fence_retention"`
+	// FenceMaxPerHost caps how many fence scopes one Host may retain. The
+	// oldest scope is evicted first; zero selects the 4096 default.
+	FenceMaxPerHost int      `yaml:"fence_max_per_host"`
+	S3              S3Config `yaml:"s3"`
 }
 
 // S3Config holds the S3-compatible object provider settings. Credentials are
@@ -428,6 +440,8 @@ func Default() Config {
 			CleanupBatch:          100,
 			UploadTimeout:         Duration(2 * time.Minute),
 			ReadTimeout:           Duration(60 * time.Second),
+			FenceRetention:        Duration(30 * 24 * time.Hour),
+			FenceMaxPerHost:       4096,
 			S3: S3Config{
 				Prefix:     "whalerein-relay",
 				PresignTTL: Duration(10 * time.Minute),
@@ -784,9 +798,9 @@ func (c Config) validateStorage() []string {
 	}
 }
 
-// validateVerifyLimit checks the Host verify budget shared by both backends. A
-// negative rate disables the bound; zero selects the defaults; a burst is only
-// meaningful together with an enabled rate.
+// validateVerifyLimit checks the Host budgets shared by both backends. A
+// negative rate disables the corresponding bound; zero selects the defaults; a
+// burst is only meaningful together with an enabled rate.
 func (c Config) validateVerifyLimit() []string {
 	var problems []string
 	rate := c.Storage.VerifyRatePerSecond
@@ -795,6 +809,24 @@ func (c Config) validateVerifyLimit() []string {
 	}
 	if c.Storage.VerifyBurst < 0 {
 		problems = append(problems, "storage.verify_burst must not be negative")
+	}
+	fenceRate := c.Storage.FenceRatePerSecond
+	if math.IsNaN(fenceRate) || math.IsInf(fenceRate, 0) {
+		problems = append(problems, "storage.fence_rate_per_second must be finite")
+	}
+	if c.Storage.FenceBurst < 0 {
+		problems = append(problems, "storage.fence_burst must not be negative")
+	}
+	if c.Storage.FenceMaxPerHost < 0 {
+		problems = append(problems, "storage.fence_max_per_host must not be negative")
+	}
+	if c.Storage.FenceRetention < 0 {
+		problems = append(problems, "storage.fence_retention must not be negative")
+	}
+	// TTL must outlive every object the fence could still reject. Zero selects
+	// the 30 day default, which is longer than the default 24h retention.
+	if fence := c.Storage.FenceRetention.D(); fence > 0 && fence <= c.Storage.Retention.D() {
+		problems = append(problems, "storage.fence_retention must exceed storage.retention")
 	}
 	return problems
 }
@@ -992,6 +1024,8 @@ func (c Config) Redacted() map[string]any {
 		"storage_max_active_uploads":     c.Storage.MaxActiveUploads,
 		"storage_free_space_reserve":     c.Storage.FreeSpaceReserveBytes,
 		"storage_retention":              c.Storage.Retention.D().String(),
+		"storage_fence_retention":        c.Storage.FenceRetention.D().String(),
+		"storage_fence_max_per_host":     c.Storage.FenceMaxPerHost,
 		"storage_s3_bucket":              c.Storage.S3.Bucket,
 		"storage_s3_region":              c.Storage.S3.Region,
 		"storage_s3_endpoint":            c.Storage.S3.Endpoint,

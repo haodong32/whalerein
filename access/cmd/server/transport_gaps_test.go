@@ -34,6 +34,9 @@ func (r *fullBatchRecorder) DeleteExpiredPairingTokens(context.Context, time.Tim
 func (r *fullBatchRecorder) DeleteExpiredQueries(context.Context, time.Time) (int64, error) {
 	return r.record()
 }
+func (r *fullBatchRecorder) DeleteExpiredAttachmentFences(context.Context, time.Time) (int64, error) {
+	return r.record()
+}
 
 func TestDrainCleanupTaskStopsAtRoundLimitOrCancellation(t *testing.T) {
 	now := time.Now().UTC()

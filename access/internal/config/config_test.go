@@ -66,6 +66,9 @@ func TestParseMinimalConfigurationAppliesDefaults(t *testing.T) {
 	if cfg.Admission.MaxEntries != 10000 || cfg.Admission.TTL.D() != 5*time.Minute || cfg.Admission.MaxBackgroundLoads != 64 {
 		t.Fatalf("admission defaults not applied: %+v", cfg.Admission)
 	}
+	if cfg.Storage.FenceRetention.D() != 30*24*time.Hour || cfg.Storage.FenceMaxPerHost != 4096 {
+		t.Fatalf("fence defaults not applied: retention=%s max=%d", cfg.Storage.FenceRetention.D(), cfg.Storage.FenceMaxPerHost)
+	}
 }
 
 func TestParseEnvironmentDefaultsAndEscapedDollarSigns(t *testing.T) {
@@ -180,6 +183,13 @@ func TestValidateRejectsInvalidConfigurationValues(t *testing.T) {
 			c.Storage.Backend = StorageBackendAccessHTTP
 			c.Storage.VerifyRatePerSecond = math.Inf(1)
 		}, "verify_rate_per_second"},
+		{"rejects negative fence burst", func(c *Config) { c.Storage.FenceBurst = -1 }, "fence_burst"},
+		{"rejects nonfinite fence rate", func(c *Config) { c.Storage.FenceRatePerSecond = math.Inf(1) }, "fence_rate_per_second"},
+		{"rejects negative fence cap", func(c *Config) { c.Storage.FenceMaxPerHost = -1 }, "fence_max_per_host"},
+		{"rejects fence retention below object retention", func(c *Config) {
+			c.Storage.Retention = Duration(48 * time.Hour)
+			c.Storage.FenceRetention = Duration(24 * time.Hour)
+		}, "fence_retention must exceed"},
 		{"rejects unsupported protocol version", func(c *Config) { c.Protocol.Version = 0 }, "protocol.version"},
 		{"rejects nonpositive broker keepalive", func(c *Config) { c.Broker.KeepAlive = 0 }, "broker durations"},
 		{"rejects unsupported log level", func(c *Config) { c.Log.Level = "trace" }, "log.level"},
