@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -63,6 +63,10 @@ pub struct FakeDshState {
     pub connect_tokens: Mutex<Vec<String>>,
     pub interactions: Mutex<Vec<String>>,
     pub open_streams: AtomicUsize,
+    /// Number of `session/follow` openings, and whether the fake keeps the
+    /// follow socket open after replaying its scripted frames.
+    follow_opens: AtomicUsize,
+    follow_hold_open: AtomicBool,
     /// Endpoint overrides and failures let tests drive every Host branch
     /// without teaching the fake product-specific behavior.
     results: Mutex<HashMap<String, Value>>,
@@ -126,6 +130,8 @@ impl FakeDsh {
             connect_tokens: Mutex::new(Vec::new()),
             interactions: Mutex::new(Vec::new()),
             open_streams: AtomicUsize::new(0),
+            follow_opens: AtomicUsize::new(0),
+            follow_hold_open: AtomicBool::new(false),
             results: Mutex::new(HashMap::new()),
             failures: Mutex::new(HashMap::new()),
             question: Mutex::new(QuestionBehavior::AcceptCommitSame),
@@ -168,6 +174,17 @@ impl FakeDsh {
             _ => QuestionBehavior::AcceptCommitSame,
         };
         *self.state.question.lock().unwrap() = value;
+    }
+
+    /// Keep a `session/follow` stream open after its scripted frames instead
+    /// of ending it, so a test can observe a genuinely idle live watch.
+    pub fn hold_follow_open(&self, hold: bool) {
+        self.state.follow_hold_open.store(hold, Ordering::SeqCst);
+    }
+
+    /// Follow streams opened since this fake started.
+    pub fn follow_opens(&self) -> usize {
+        self.state.follow_opens.load(Ordering::SeqCst)
     }
 
     pub fn set_events(&self, events: Vec<Value>) {
@@ -494,19 +511,22 @@ async fn ws_upgrade(
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 if endpoint == "session/follow" {
+                    state.follow_opens.fetch_add(1, Ordering::SeqCst);
                     let frames = state.follow_frames.lock().unwrap().clone();
                     for frame in frames {
                         let item = json!({"type":"item","streamId":stream_id,"value":frame});
                         let _ = socket.send(Message::Text(item.to_string().into())).await;
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
-                    let _ = socket
-                        .send(Message::Text(
-                            json!({"type":"end","streamId":stream_id})
-                                .to_string()
-                                .into(),
-                        ))
-                        .await;
+                    if !state.follow_hold_open.load(Ordering::SeqCst) {
+                        let _ = socket
+                            .send(Message::Text(
+                                json!({"type":"end","streamId":stream_id})
+                                    .to_string()
+                                    .into(),
+                            ))
+                            .await;
+                    }
                 } else {
                     let _ = socket
                         .send(Message::Text(
@@ -571,6 +591,9 @@ pub struct FakePluginState {
     pub approvals: Mutex<Vec<ApprovalNotice>>,
     pub decision_result: Mutex<Option<DecisionResult>>,
     pub events: broadcast::Sender<Value>,
+    /// Cutting this channel closes every open bridge socket, which simulates a
+    /// bridge that dropped a long-lived subscription without restarting.
+    pub cuts: broadcast::Sender<()>,
     pub decided: Mutex<Vec<(String, String, i64, DecisionWire)>>,
     pub revoked: AtomicUsize,
     pub enrollments: Mutex<Vec<String>>,
@@ -599,6 +622,7 @@ impl FakePlugin {
         let addr = listener.local_addr().unwrap();
         let secret = "ab".repeat(32);
         let (events, _) = broadcast::channel(32);
+        let (cuts, _) = broadcast::channel(8);
         let state = Arc::new(FakePluginState {
             web_peer: Mutex::new(Some(WebPeer {
                 url: dsh.url_with_token(),
@@ -612,6 +636,7 @@ impl FakePlugin {
             approvals: Mutex::new(Vec::new()),
             decision_result: Mutex::new(None),
             events,
+            cuts,
             decided: Mutex::new(Vec::new()),
             revoked: AtomicUsize::new(0),
             enrollments: Mutex::new(Vec::new()),
@@ -692,6 +717,11 @@ impl FakePlugin {
 
     pub fn set_web_peer(&self, peer: WebPeer) {
         *self.state.web_peer.lock().unwrap() = Some(peer);
+    }
+
+    /// Close every bridge socket without stopping the fake bridge.
+    pub fn cut_connections(&self) {
+        let _ = self.state.cuts.send(());
     }
 
     pub fn add_approval(&self, notice: ApprovalNotice) {
@@ -799,10 +829,12 @@ async fn serve_plugin(
         return;
     }
     let mut subscriber = state.events.subscribe();
+    let mut cuts = state.cuts.subscribe();
     let mut next_id = 1u64;
     loop {
         line.clear();
         tokio::select! {
+            _ = cuts.recv() => break,
             read = reader.read_line(&mut line) => {
                 if read.unwrap_or(0) == 0 { break; }
                 let request: Value = serde_json::from_str(&line).unwrap_or(Value::Null);

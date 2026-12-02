@@ -24,7 +24,9 @@ use crate::protocol::{
 type HmacSha256 = Hmac<Sha256>;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Idle window for one transport read. For a subscription this is a keepalive
+/// poll, not a failure: an approval stream legitimately stays silent.
+pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum ChannelError {
@@ -310,14 +312,30 @@ impl LocalChannel {
             // for client disconnects drop the long-lived approval stream.
             _writer: self.writer,
             hello: self.hello,
+            pending: String::new(),
         })
     }
+}
+
+/// One poll of an approval subscription.
+#[derive(Clone, Debug)]
+pub enum SubscriptionPoll {
+    /// One approval event.
+    Event(ChannelEvent),
+    /// The idle window elapsed with the channel still open. Approvals are
+    /// silent until a tool asks; this is a keepalive, not a close.
+    Idle,
+    /// The bridge closed the subscription. The caller must resubscribe.
+    Closed,
 }
 
 pub struct ApprovalSubscription {
     reader: BufReader<OwnedReadHalf>,
     _writer: OwnedWriteHalf,
     hello: HelloOk,
+    /// Bytes of a frame already read. A timeout may interrupt a frame in the
+    /// middle of a line; buffering here keeps the next poll framed correctly.
+    pending: String,
 }
 
 impl ApprovalSubscription {
@@ -325,18 +343,55 @@ impl ApprovalSubscription {
         &self.hello
     }
 
-    /// Next approval event, or `None` when the plugin closed the channel.
-    pub async fn next_event(&mut self) -> Result<Option<ChannelEvent>, ChannelError> {
-        match read_frame(&mut self.reader).await {
-            Err(ChannelError::Transport) => Ok(None),
-            Err(error) => Err(error),
-            Ok(ChannelMessage::Event { event }) => Ok(Some(event)),
-            Ok(ChannelMessage::Error { code, message }) => Err(ChannelError::Rejected(format!(
-                "{code}: {}",
-                sanitize(&message)
-            ))),
-            Ok(_) => Ok(None),
+    /// Poll the subscription once. An idle period is reported as
+    /// [`SubscriptionPoll::Idle`] because approvals legitimately stay silent
+    /// for a long time; only a closed socket ends the subscription.
+    pub async fn next_event(&mut self) -> Result<SubscriptionPoll, ChannelError> {
+        loop {
+            if let Some(index) = self.pending.find('\n') {
+                let line: String = self.pending.drain(..=index).collect();
+                return decode_subscription_frame(&line);
+            }
+            if self.pending.len() > MAX_CHANNEL_FRAME {
+                return Err(ChannelError::InvalidFrame);
+            }
+            match tokio::time::timeout(READ_TIMEOUT, self.reader.read_line(&mut self.pending)).await
+            {
+                // The window elapsed with nothing to read. The socket is still
+                // open; report an idle poll instead of a channel close so a
+                // quiet approval stream is not torn down.
+                Err(_elapsed) => return Ok(SubscriptionPoll::Idle),
+                // A dead or reset socket ends the subscription; the caller
+                // resubscribes to the same live incarnation.
+                Ok(Err(_error)) => return Ok(SubscriptionPoll::Closed),
+                Ok(Ok(0)) => {
+                    return if self.pending.is_empty() {
+                        Ok(SubscriptionPoll::Closed)
+                    } else {
+                        Err(ChannelError::InvalidFrame)
+                    }
+                }
+                Ok(Ok(_read)) => continue,
+            }
         }
+    }
+}
+
+fn decode_subscription_frame(line: &str) -> Result<SubscriptionPoll, ChannelError> {
+    if line.len() > MAX_CHANNEL_FRAME {
+        return Err(ChannelError::InvalidFrame);
+    }
+    let message: ChannelMessage =
+        serde_json::from_str(line).map_err(|_| ChannelError::InvalidFrame)?;
+    match message {
+        ChannelMessage::Event { event } => Ok(SubscriptionPoll::Event(event)),
+        ChannelMessage::Error { code, message } => Err(ChannelError::Rejected(format!(
+            "{code}: {}",
+            sanitize(&message)
+        ))),
+        // A response or any other frame is not an approval event and does not
+        // mean the bridge closed the stream; keep polling.
+        _ => Ok(SubscriptionPoll::Idle),
     }
 }
 
@@ -878,9 +933,12 @@ mod tests {
         assert_eq!(subscription.hello().instance_id, "inst");
         assert!(matches!(
             subscription.next_event().await.unwrap(),
-            Some(ChannelEvent::ApprovalResolved { native_id }) if native_id == "n"
+            SubscriptionPoll::Event(ChannelEvent::ApprovalResolved { native_id }) if native_id == "n"
         ));
-        assert!(subscription.next_event().await.unwrap().is_none());
+        assert!(matches!(
+            subscription.next_event().await.unwrap(),
+            SubscriptionPoll::Closed
+        ));
 
         let error = format!(
             "{}\n",
@@ -893,13 +951,17 @@ mod tests {
             ChannelError::Rejected(_)
         ));
 
+        // An unexpected frame is not a close: a subscription stays pollable.
         let (_temp, channel) = channel_with(vec![
             subscribe.clone(),
             response(2, serde_json::json!(null)),
         ])
         .await;
         let mut subscription = channel.subscribe().await.unwrap();
-        assert!(subscription.next_event().await.unwrap().is_none());
+        assert!(matches!(
+            subscription.next_event().await.unwrap(),
+            SubscriptionPoll::Idle
+        ));
 
         let (_temp, channel) = channel_with(vec![subscribe, "not json\n".into()]).await;
         let mut subscription = channel.subscribe().await.unwrap();

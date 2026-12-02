@@ -928,6 +928,259 @@ async fn watch_delivers_committed_history_and_a_scoped_gap() {
 }
 
 #[tokio::test]
+async fn watch_keeps_delivering_approvals_after_an_idle_period() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    // A quiet live session must not end the follow stream while approvals are
+    // silent; only the approval channel's idle window elapses.
+    fixture.dsh.hold_follow_open(true);
+    let (_attached, connection) = attach(&fixture).await;
+    let mut watch = connection
+        .watch(
+            &NativeSessionId("s1".into()),
+            Interests {
+                conversation: true,
+                questions: true,
+                approvals: true,
+            },
+        )
+        .await
+        .unwrap();
+    // Stay silent past one full bridge read timeout. Approvals are expected to
+    // keep flowing after it, because an idle window is not a channel close.
+    tokio::time::sleep(crate::channel::READ_TIMEOUT + Duration::from_millis(500)).await;
+    fixture
+        .plugin
+        .add_approval(approval_notice("s1", "native-idle", 0));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let event = tokio::time::timeout_at(deadline, watch.events.recv())
+            .await
+            .expect("approvals stopped after an idle period")
+            .expect("watch closed after an idle period");
+        match event {
+            SourceEvent::ApprovalRequested(request) => {
+                assert_eq!(request.native_id, "native-idle");
+                return;
+            }
+            SourceEvent::Gap { reason, .. } => panic!("unexpected gap: {reason}"),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn watch_resubscribes_after_the_bridge_drops_the_approval_channel() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    fixture.dsh.hold_follow_open(true);
+    let (_attached, connection) = attach(&fixture).await;
+    let mut watch = connection
+        .watch(
+            &NativeSessionId("s1".into()),
+            Interests {
+                conversation: true,
+                questions: true,
+                approvals: true,
+            },
+        )
+        .await
+        .unwrap();
+    // Give the subscription time to establish, then drop every bridge socket.
+    // The bridge process keeps running and announcing, exactly like a channel
+    // reset, so the watch must reattach instead of disabling approvals.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    fixture.plugin.cut_connections();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    fixture
+        .plugin
+        .add_approval(approval_notice("s1", "native-recovered", 0));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let event = tokio::time::timeout_at(deadline, watch.events.recv())
+            .await
+            .expect("the watch did not resubscribe to approvals")
+            .expect("watch closed instead of resubscribing");
+        match event {
+            SourceEvent::ApprovalRequested(request) => {
+                assert_eq!(request.native_id, "native-recovered");
+                return;
+            }
+            SourceEvent::Gap { reason, .. } => panic!("unexpected gap: {reason}"),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn dropping_a_watch_stops_follow_reopens() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    let (_attached, connection) = attach(&fixture).await;
+    let watch = connection
+        .watch(
+            &NativeSessionId("s1".into()),
+            Interests {
+                conversation: true,
+                questions: true,
+                approvals: true,
+            },
+        )
+        .await
+        .unwrap();
+    // The fake ends each follow stream, so the live task is in its reopen loop.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while fixture.dsh.follow_opens() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the live watch never opened its follow stream"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(watch);
+    // Allow one in-flight reopen to settle before sampling the counter.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let settled = fixture.dsh.follow_opens();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(
+        fixture.dsh.follow_opens(),
+        settled,
+        "a dropped watch must detach and stop reopening follow streams"
+    );
+}
+
+#[tokio::test]
+async fn commands_fail_closed_after_the_bridge_is_gone() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    let (_attached, connection) = attach(&fixture).await;
+    let session = NativeSessionId("s1".into());
+    // The announcement disappears; the cached Web peer could still dispatch.
+    fixture.plugin.remove_announcement();
+    let dispatched = fixture.dsh.requests().len();
+
+    let rejected_stale = |outcome: ExecutionOutcome| match outcome {
+        ExecutionOutcome::Rejected { code, detail } => {
+            assert_eq!(code, RejectCode::StaleTarget, "unexpected detail: {detail}");
+        }
+        other => panic!("a stale bridge must reject the command, got {other:?}"),
+    };
+
+    rejected_stale(
+        connection
+            .execute(NativeCommand::Send {
+                request_id: "r1".into(),
+                session: session.clone(),
+                input: TurnInput::Text("hello".into()),
+            })
+            .await
+            .unwrap(),
+    );
+    rejected_stale(
+        connection
+            .execute(NativeCommand::Interrupt {
+                session: session.clone(),
+                turn: None,
+            })
+            .await
+            .unwrap(),
+    );
+    rejected_stale(
+        connection
+            .execute(NativeCommand::Fork {
+                session: session.clone(),
+                from_turn: None,
+            })
+            .await
+            .unwrap(),
+    );
+    rejected_stale(
+        connection
+            .execute(NativeCommand::SetModel {
+                session: session.clone(),
+                model: "deepseek/chat".into(),
+                effort: None,
+            })
+            .await
+            .unwrap(),
+    );
+    // Queue mutations read the queue first, which is fenced by the unary path.
+    for command in [
+        NativeCommand::QueueEdit {
+            session: session.clone(),
+            item: "q1".into(),
+            text: "edited".into(),
+        },
+        NativeCommand::QueueRemove {
+            session: session.clone(),
+            item: "q1".into(),
+        },
+        NativeCommand::QueuePromote {
+            session: session.clone(),
+            item: "q1".into(),
+        },
+    ] {
+        match connection.execute(command).await {
+            Err(whalerein_hub::AdapterError::Transport(_)) => {}
+            other => panic!("a stale bridge must fail closed, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        fixture.dsh.requests().len(),
+        dispatched,
+        "a mutation dispatched on a stale bridge incarnation"
+    );
+}
+
+#[tokio::test]
+async fn withdrawing_one_profile_keeps_a_sibling_profile_with_a_shared_prefix() {
+    let fixture = fixture_with(FakePluginOptions::default()).await;
+    let home = fixture.temp.path();
+    std::fs::create_dir_all(profile_dir(home, "web-old")).unwrap();
+    let sibling = FakePlugin::start(
+        home,
+        "web-old",
+        "reg-old",
+        "inst-old",
+        &fixture.dsh,
+        FakePluginOptions::default(),
+    )
+    .await;
+    let instances = crate::paths::instances_dir(home);
+    // Durable records: `web` records a registration directory, `web-old` its own.
+    for (profile, registration) in [("web", "web-base"), ("web-old", "web-old-base")] {
+        std::fs::write(
+            instances.join(format!("{profile}-registration.json")),
+            serde_json::to_vec(&json!({
+                "profile": profile,
+                "base": registration,
+                "slot": 1,
+                "registration_id": registration,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(instances.join(registration)).unwrap();
+    }
+
+    fixture.adapter.installer().withdraw_access("web");
+
+    assert!(!fixture.plugin.announcement_path().exists());
+    assert!(!instances.join("web-inst-1.secret").exists());
+    assert!(!instances.join("web-registration.json").exists());
+    assert!(!instances.join("web-base").exists());
+    // The sibling shares the `web` prefix but owns every one of its artifacts.
+    assert!(sibling.announcement_path().exists());
+    assert!(instances.join("web-old-inst-old.secret").exists());
+    assert!(instances.join("web-old-registration.json").exists());
+    assert!(instances.join("web-old-base").exists());
+    assert!(fixture
+        .adapter
+        .preview_uninstall("web-old")
+        .registrations
+        .iter()
+        .any(|registration| registration.live && registration.instance_id == "inst-old"));
+}
+
+#[tokio::test]
 async fn commands_reject_invalid_inputs_before_dispatch() {
     let fixture = fixture_with(FakePluginOptions::default()).await;
     let (_attached, connection) = attach(&fixture).await;
@@ -1579,11 +1832,22 @@ async fn command_calls_reauthenticate_once_after_a_cookie_rotation() {
 }
 
 #[tokio::test]
-async fn command_calls_report_unknown_when_the_bridge_is_gone() {
+async fn command_calls_report_unknown_when_the_web_peer_vanishes() {
     let fixture = fixture_with(FakePluginOptions::default()).await;
     let (_attached, connection) = attach(&fixture).await;
-    fixture.plugin.remove_announcement();
+    // The bridge still announces, but the cached cookie was rotated and the
+    // only reachable Web peer hands back a dead loopback address. The retry
+    // after the 401 cannot establish a new peer, so the outcome stays unknown.
     fixture.dsh.rotate_cookie("whalerein_session=rotated");
+    fixture.plugin.set_web_peer(crate::protocol::WebPeer {
+        url: "http://127.0.0.1:1/?token=dead".into(),
+        origin: "http://127.0.0.1:1".into(),
+        profile: "web".into(),
+        instance_id: "inst-1".into(),
+        registration_id: "reg-1".into(),
+        bridge_version: BRIDGE_VERSION.into(),
+        dsh_version: "0.2.2-rc.1".into(),
+    });
     let outcome = connection
         .execute(NativeCommand::Send {
             request_id: "r".into(),

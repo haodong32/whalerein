@@ -4,7 +4,7 @@
 //! the one exception: they are arbitrated by the thin plugin and cross the
 //! local bridge channel. This type has no Web reply path for approvals.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -21,7 +21,7 @@ use whalerein_hub::{
 };
 
 use crate::announce::{list_announcements, Announcement};
-use crate::channel::{ChannelError, HelloOk, LocalChannel};
+use crate::channel::{ApprovalSubscription, ChannelError, HelloOk, LocalChannel, SubscriptionPoll};
 use crate::events::{
     committed_question_result, pending_by_call_id, preview_from_frame, question_guard,
     question_requests, split_native_question_id, PreviewEvent, Projection,
@@ -182,6 +182,15 @@ impl DshConnection {
         endpoint: &str,
         payload: Value,
     ) -> Result<Value, ExecutionOutcome> {
+        // A mutation must never dispatch on a stale bridge incarnation. The Web
+        // session is cached and may outlive its announcement, so this fence is
+        // checked before every command exactly as the unary `call` does.
+        if let Err(error) = self.current_announcement() {
+            return Err(ExecutionOutcome::Rejected {
+                code: RejectCode::StaleTarget,
+                detail: error.to_string(),
+            });
+        }
         let session = match self.web().await {
             Ok(session) => session,
             Err(error) => {
@@ -636,79 +645,134 @@ impl AgentConnection for DshConnection {
         let approval_channel = approvals.subscribe().await.map_err(channel_error)?;
 
         let (tx, rx) = mpsc::channel(256);
+        // A second handle observes receiver drop without competing with the
+        // event sends, so a dropped WatchStream detaches the task promptly even
+        // while it is parked on a follow frame.
+        let liveness = tx.clone();
         let home = self.home.clone();
+        let hub_id = self.hub_id.clone();
         let registration = self.registration.clone();
         let instance = self.hello.instance_id.clone();
         tokio::spawn(async move {
             // Acquire the mux and open the follow stream from the task.
             // Awaiting either here would hold WatchReady behind a previous
             // watch's connection teardown.
-            let mux = match web.mux().await {
-                Ok(mux) => mux,
-                Err(_error) => {
-                    return;
-                }
+            let mux = tokio::select! {
+                _ = liveness.closed() => return,
+                mux = web.mux() => match mux {
+                    Ok(mux) => mux,
+                    Err(_error) => return,
+                },
             };
             let mut next_follow: Option<_> = None;
-            let mut approvals = approval_channel;
-            let mut approvals_open = true;
+            let mut approvals: Option<ApprovalSubscription> = Some(approval_channel);
             let mut live = LiveWatch {
                 tx,
                 session: session_id.clone(),
-                home,
-                registration,
-                instance,
+                home: home.clone(),
+                registration: registration.clone(),
+                instance: instance.clone(),
                 live_revisions: std::collections::HashMap::new(),
                 projection: Projection::default(),
             };
             loop {
+                if live.closed() {
+                    return;
+                }
                 let mut follow = match next_follow.take() {
                     Some(follow) => follow,
-                    None => match mux.open("session/follow", request.clone(), 128).await {
-                        Ok(follow) => follow,
-                        Err(error) => {
-                            live.gap(format!("follow reopen failed: {}", error.code()))
-                                .await;
-                            tokio::time::sleep(Duration::from_millis(500)).await;
-                            continue;
+                    None => {
+                        let opened = tokio::select! {
+                            _ = liveness.closed() => return,
+                            opened = mux.open("session/follow", request.clone(), 128) => opened,
+                        };
+                        match opened {
+                            Ok(follow) => follow,
+                            Err(error) => {
+                                if !live
+                                    .gap(format!("follow reopen failed: {}", error.code()))
+                                    .await
+                                {
+                                    return;
+                                }
+                                if !live.idle(Duration::from_millis(500)).await {
+                                    return;
+                                }
+                                continue;
+                            }
                         }
-                    },
+                    }
                 };
                 loop {
                     tokio::select! {
+                        // Dropping the WatchStream must detach every loop,
+                        // including a socket parked with no frames.
+                        _ = liveness.closed() => return,
                         frame = follow.next() => {
                             match frame {
-                                Some(Ok(value)) => live.handle_follow(value).await,
+                                Some(Ok(value)) => {
+                                    if !live.handle_follow(value).await {
+                                        return;
+                                    }
+                                }
                                 Some(Err(error)) => {
-                                    live.gap(format!("follow failed: {}", error.code())).await;
+                                    if !live.gap(format!("follow failed: {}", error.code())).await {
+                                        return;
+                                    }
                                     break;
                                 }
                                 None => {
-                                    live.gap("follow stream ended".into()).await;
+                                    if !live.gap("follow stream ended".into()).await {
+                                        return;
+                                    }
                                     break;
                                 }
                             }
                         }
-                        event = approvals.next_event(), if approvals_open => {
-                            match event {
-                                Ok(Some(event)) => live.handle_approval(event).await,
-                                // Approval delivery is optional for live text and
-                                // history. Keep the follow stream alive when the
-                                // approval channel ends.
-                                Ok(None) => approvals_open = false,
-                                Err(error) => {
-                                    live.gap(format!(
-                                        "approval subscription failed: {}",
-                                        error.code()
-                                    ))
-                                    .await;
-                                    approvals_open = false;
+                        poll = poll_approvals(&mut approvals) => {
+                            match poll {
+                                Some(Ok(SubscriptionPoll::Event(event))) => {
+                                    if !live.handle_approval(event).await {
+                                        return;
+                                    }
                                 }
+                                // The idle window elapsed with the channel still
+                                // open; approvals are simply quiet.
+                                Some(Ok(SubscriptionPoll::Idle)) => {}
+                                // The bridge closed the stream. Reattach to the
+                                // same incarnation instead of disabling approvals
+                                // for the rest of this watch.
+                                Some(Ok(SubscriptionPoll::Closed)) => {
+                                    approvals = tokio::select! {
+                                        _ = liveness.closed() => return,
+                                        approvals = resubscribe_approvals(
+                                            &home,
+                                            &hub_id,
+                                            &registration,
+                                            &instance,
+                                        ) => approvals,
+                                    };
+                                }
+                                Some(Err(error)) => {
+                                    if !live
+                                        .gap(format!(
+                                            "approval subscription failed: {}",
+                                            error.code()
+                                        ))
+                                        .await
+                                    {
+                                        return;
+                                    }
+                                    approvals = None;
+                                }
+                                None => {}
                             }
                         }
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                if !live.idle(Duration::from_millis(250)).await {
+                    return;
+                }
             }
         });
         Ok(WatchStream { events: rx })
@@ -1416,17 +1480,71 @@ struct LiveWatch {
     projection: Projection,
 }
 
+/// Poll an approval subscription, or stay pending when it is gone. Keeping the
+/// absent case pending means the owning `select!` never busy-loops on it.
+async fn poll_approvals(
+    slot: &mut Option<ApprovalSubscription>,
+) -> Option<Result<SubscriptionPoll, ChannelError>> {
+    match slot.as_mut() {
+        Some(subscription) => Some(subscription.next_event().await),
+        None => std::future::pending().await,
+    }
+}
+
+/// Reopen the approval subscription for the exact incarnation this watch was
+/// attached to. A bridge that restarted announces a new instance, so no stale
+/// bridge can be picked up here.
+async fn resubscribe_approvals(
+    home: &Path,
+    hub_id: &str,
+    registration: &str,
+    instance: &str,
+) -> Option<ApprovalSubscription> {
+    let announcement = list_announcements(home)
+        .into_iter()
+        .map(|(_, announcement)| announcement)
+        .find(|announcement| {
+            announcement.registration_id == registration && announcement.instance_id == instance
+        })?;
+    LocalChannel::connect(home, &announcement, hub_id)
+        .await
+        .ok()?
+        .subscribe()
+        .await
+        .ok()
+}
+
 impl LiveWatch {
-    async fn handle_follow(&mut self, value: Value) {
+    /// True once the consumer dropped the watch stream.
+    fn closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    /// Send one event. Returns false when the consumer is gone so every caller
+    /// can leave its loop instead of reopening sockets forever.
+    async fn emit(&mut self, event: SourceEvent) -> bool {
+        if self.closed() {
+            return false;
+        }
+        self.tx.send(event).await.is_ok()
+    }
+
+    /// Sleep, waking immediately when the consumer drops the watch stream.
+    async fn idle(&mut self, duration: Duration) -> bool {
+        tokio::select! {
+            _ = self.tx.closed() => false,
+            _ = tokio::time::sleep(duration) => !self.closed(),
+        }
+    }
+
+    async fn handle_follow(&mut self, value: Value) -> bool {
         match value.get("type").and_then(Value::as_str) {
             Some("snapshot") => {
                 let cursor = value.get("cursor").and_then(Value::as_i64).unwrap_or(0);
                 let messages = self.messages_from_records(value.get("records"));
-                let _ = cursor;
                 if !messages.is_empty() {
-                    let _ = self
-                        .tx
-                        .send(SourceEvent::HistoryBatch {
+                    return self
+                        .emit(SourceEvent::HistoryBatch {
                             session: NativeSessionId(self.session.clone()),
                             from: None,
                             messages,
@@ -1435,42 +1553,44 @@ impl LiveWatch {
                         .await;
                 }
             }
-            Some("assistant/preview") => self.handle_preview(&value).await,
-            Some("start") | Some("chunk") | Some("end") => self.handle_native_live(&value).await,
+            Some("assistant/preview") => return self.handle_preview(&value).await,
+            Some("start") | Some("chunk") | Some("end") => {
+                return self.handle_native_live(&value).await
+            }
             Some("event") => {
-                if let Some(event) = value.get("event") {
-                    if event.get("type").and_then(Value::as_str) == Some("assistant/preview") {
-                        self.handle_preview(event).await;
-                    } else if let Ok(event) =
-                        serde_json::from_value::<WireSessionEvent>(event.clone())
-                    {
-                        let messages = self.projection.messages(&event);
-                        if !messages.is_empty() {
-                            let _ = self
-                                .tx
-                                .send(SourceEvent::HistoryBatch {
-                                    session: NativeSessionId(self.session.clone()),
-                                    from: None,
-                                    messages,
-                                    cursor: HistoryCursor(format!("seq:{}", event.seq)),
-                                })
-                                .await;
-                        }
+                let Some(event) = value.get("event") else {
+                    return true;
+                };
+                if event.get("type").and_then(Value::as_str) == Some("assistant/preview") {
+                    return self.handle_preview(event).await;
+                }
+                if let Ok(event) = serde_json::from_value::<WireSessionEvent>(event.clone()) {
+                    let messages = self.projection.messages(&event);
+                    if !messages.is_empty() {
+                        return self
+                            .emit(SourceEvent::HistoryBatch {
+                                session: NativeSessionId(self.session.clone()),
+                                from: None,
+                                messages,
+                                cursor: HistoryCursor(format!("seq:{}", event.seq)),
+                            })
+                            .await;
                     }
                 }
             }
             Some("assistant-stream") => {
                 if let Some(frame) = value.get("frame") {
-                    self.handle_native_live(frame).await;
+                    return self.handle_native_live(frame).await;
                 }
             }
             _ => {}
         }
+        true
     }
 
-    async fn handle_native_live(&mut self, frame: &Value) {
+    async fn handle_native_live(&mut self, frame: &Value) -> bool {
         let Some(attempt) = frame.get("attemptId").and_then(Value::as_str) else {
-            return;
+            return true;
         };
         let revision = frame.get("revision").and_then(Value::as_i64).unwrap_or(0);
         if self
@@ -1478,27 +1598,27 @@ impl LiveWatch {
             .get(attempt)
             .is_some_and(|previous| revision <= *previous)
         {
-            return;
+            return true;
         }
         self.live_revisions.insert(attempt.to_string(), revision);
         if let Some((attempt, update)) = crate::events::live_from_native_frame(frame) {
-            let _ = self
-                .tx
-                .send(SourceEvent::Live {
+            return self
+                .emit(SourceEvent::Live {
                     session: NativeSessionId(self.session.clone()),
                     attempt,
                     update,
                 })
                 .await;
         }
+        true
     }
 
-    async fn handle_preview(&mut self, value: &Value) {
+    async fn handle_preview(&mut self, value: &Value) -> bool {
         let Some(data) = value.get("data") else {
-            return;
+            return true;
         };
         let Some(attempt) = data.get("stream_id").and_then(Value::as_str) else {
-            return;
+            return true;
         };
         let revision = data.get("revision").and_then(Value::as_i64).unwrap_or(0);
         if self
@@ -1506,19 +1626,19 @@ impl LiveWatch {
             .get(attempt)
             .is_some_and(|previous| revision <= *previous)
         {
-            return;
+            return true;
         }
         self.live_revisions.insert(attempt.to_string(), revision);
         if let Some(update) = crate::events::live_from_preview(data) {
-            let _ = self
-                .tx
-                .send(SourceEvent::Live {
+            return self
+                .emit(SourceEvent::Live {
                     session: NativeSessionId(self.session.clone()),
                     attempt: attempt.to_string(),
                     update,
                 })
                 .await;
         }
+        true
     }
 
     fn messages_from_records(&mut self, records: Option<&Value>) -> Vec<HistoryMessage> {
@@ -1538,35 +1658,32 @@ impl LiveWatch {
         messages
     }
 
-    async fn handle_approval(&mut self, event: crate::protocol::ChannelEvent) {
+    async fn handle_approval(&mut self, event: crate::protocol::ChannelEvent) -> bool {
         match event {
             crate::protocol::ChannelEvent::ApprovalRequested { request } => {
                 if request.session_id == self.session {
-                    let _ = self
-                        .tx
-                        .send(SourceEvent::ApprovalRequested(approval_from_notice(
+                    return self
+                        .emit(SourceEvent::ApprovalRequested(approval_from_notice(
                             request,
                         )))
                         .await;
                 }
+                true
             }
             crate::protocol::ChannelEvent::ApprovalResolved { native_id } => {
-                let _ = self
-                    .tx
-                    .send(SourceEvent::ApprovalResolved { native_id })
-                    .await;
+                self.emit(SourceEvent::ApprovalResolved { native_id }).await
             }
         }
     }
 
-    async fn gap(&mut self, reason: String) {
+    async fn gap(&mut self, reason: String) -> bool {
         let scope = format!(
             "{}:{}:{}",
             self.registration,
             self.instance,
             redact_path(&self.home, &self.home.join(crate::paths::BRIDGE_DIR))
         );
-        let _ = self.tx.send(SourceEvent::Gap { scope, reason }).await;
+        self.emit(SourceEvent::Gap { scope, reason }).await
     }
 }
 

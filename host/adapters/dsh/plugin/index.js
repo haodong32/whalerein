@@ -140,7 +140,11 @@ export function apply(ctx, config = {}) {
       ? config.dsh_version
       : detectDshVersion()
     assertDshSupport({ version: dshVersion, ctx })
+    if (closed) return
     const profile = await detectProfile({ home })
+    // Disposal may win any await. Every boundary below rechecks it and a late
+    // start never publishes state that a completed shutdown already skipped.
+    if (closed) return
     const liveSlots = liveSlotNumbers(home, profile)
     const registration = await loadRegistration({
       home,
@@ -148,6 +152,13 @@ export function apply(ctx, config = {}) {
       liveSlots,
       instanceId,
     })
+    if (closed) {
+      // The durable registration record is the next start's identity; only the
+      // live incarnation material is abandoned.
+      state = null
+      registrationPath = null
+      return
+    }
     state = registration.state
     registrationPath = registration.path
     paths = announcementPaths(home, profile, instanceId)
@@ -159,14 +170,16 @@ export function apply(ctx, config = {}) {
     if (!Array.isArray(config.features)) {
       for (let attempt = 0; attempt < 100 && !features.includes('session_list'); attempt += 1) {
         await new Promise((resolve) => setTimeout(resolve, 100))
+        if (closed) return
         features = detectFeatures(ctx)
       }
     }
+    if (closed) return
     const attachment = createAttachmentHandles(() => (
       typeof ctx.get === 'function' ? ctx.get('attachments') : null
     ))
 
-    channel = await createChannelServer({
+    const opened = await createChannelServer({
       registrationId: state.registration_id,
       instanceId,
       profile,
@@ -187,6 +200,14 @@ export function apply(ctx, config = {}) {
       pullAttachment: attachment.pullAttachment,
       closeAttachment: attachment.closeAttachment,
     })
+    if (closed) {
+      // The dispose ran while the listener was binding; it had no channel to
+      // close, so this start hands the partial one to the shared teardown.
+      channel = opened
+      await teardown()
+      return
+    }
+    channel = opened
     await publishAnnouncement(
       paths,
       {
@@ -204,6 +225,12 @@ export function apply(ctx, config = {}) {
       },
       secret,
     )
+    if (closed) {
+      // A dispose that raced the publication cannot have removed files that
+      // were written after it ran, so remove the announcement and secret now.
+      await teardown()
+      return
+    }
     ready = true
   }
 
@@ -213,8 +240,23 @@ export function apply(ctx, config = {}) {
     logError(error instanceof Error ? error.message : 'bridge start failed')
   })
 
+  // Remove every live artifact this process may have published. Idempotent:
+  // a racing dispose and a late start may both call it.
+  async function teardown() {
+    const openChannel = channel
+    channel = null
+    if (openChannel) await openChannel.close().catch(() => {})
+    const livePaths = paths
+    if (livePaths) await removeAnnouncement(livePaths)
+  }
+
   async function shutdown() {
-    if (closed) return
+    if (closed) {
+      // A dispose that raced startup may have run before the channel or the
+      // announcement existed. Clean whatever the start published afterwards.
+      await teardown()
+      return
+    }
     closed = true
     try {
       if (typeof disposeApproval === 'function') disposeApproval()
@@ -222,8 +264,7 @@ export function apply(ctx, config = {}) {
       // listener disposal is contained
     }
     arbiter.close()
-    if (channel) await channel.close().catch(() => {})
-    if (paths) await removeAnnouncement(paths)
+    await teardown()
   }
 
   if (ctx && typeof ctx.effect === 'function') {
@@ -242,6 +283,9 @@ export function apply(ctx, config = {}) {
       return state?.profile ?? null
     },
     registration: () => state,
+    // Inspectable live channel. A disposed bridge holds none; tests and
+    // diagnostics use this to prove it and to release a leaked listener.
+    channel: () => channel,
     start: () => started,
     shutdown,
     findAuditId,

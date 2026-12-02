@@ -13,7 +13,9 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::announce::{list_announcements, read_announcement};
-use crate::paths::{instances_dir, profile_dir, profiles_dir, valid_profile_name, PLUGIN_PACKAGE};
+use crate::paths::{
+    confined_join, instances_dir, profile_dir, profiles_dir, valid_profile_name, PLUGIN_PACKAGE,
+};
 use crate::protocol::BRIDGE_PROTOCOL;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -246,10 +248,9 @@ impl PluginInstaller {
             })
             .collect();
         // Offline registrations remain on disk until the profile runs again.
-        for path in registration_dirs(&self.home, profile) {
-            let Some(registration_id) = path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
+        // Only the identity this profile's own record names is offline-listed;
+        // a sibling profile with a shared prefix is never included.
+        for registration_id in owned_registration_ids(&self.home, profile) {
             if registrations
                 .iter()
                 .any(|registration| registration.registration_id == registration_id)
@@ -257,7 +258,7 @@ impl PluginInstaller {
                 continue;
             }
             registrations.push(RegistrationSummary {
-                registration_id: registration_id.to_string(),
+                registration_id,
                 instance_id: String::new(),
                 profile: profile.to_string(),
                 bridge_version: String::new(),
@@ -305,43 +306,71 @@ impl PluginInstaller {
     /// Remove enrollment/announcement material for one profile without touching
     /// any other profile. A live process stops being discoverable; its package
     /// stays installed and no sibling registration changes.
+    ///
+    /// Ownership is proven, never inferred from a shared prefix: only the exact
+    /// registration record, and the announcements that name this profile, are
+    /// withdrawn. A sibling profile such as `web-old` keeps every file.
     pub fn withdraw_access(&self, profile: &str) {
         let root = instances_dir(&self.home);
-        let prefix = format!("{profile}-");
-        if let Ok(entries) = std::fs::read_dir(&root) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let name = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or_default();
-                if name == profile || name.starts_with(&prefix) {
-                    if path.is_dir() {
-                        let _ = std::fs::remove_dir_all(&path);
-                    } else {
-                        let _ = std::fs::remove_file(&path);
-                    }
-                }
+        let registrations = owned_registration_ids(&self.home, profile);
+        // The durable registration record for this profile slot.
+        let _ = std::fs::remove_file(root.join(format!("{profile}-registration.json")));
+        // Each announcement proves its own profile and instance; the secret and
+        // enrollment files are its exact siblings.
+        for (_, announcement) in list_announcements(&self.home) {
+            if announcement.profile != profile {
+                continue;
+            }
+            for path in [
+                announcement.announce_path(&self.home),
+                announcement.secret_path(&self.home),
+                announcement.enrollment_path(&self.home),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        // A registration directory is removed only when its name is one of the
+        // exact registration identities this profile recorded.
+        for registration in registrations {
+            let Some(path) = confined_join(&root, Path::new(&registration)) else {
+                continue;
+            };
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
             }
         }
     }
 }
 
-fn registration_dirs(home: &Path, profile: &str) -> Vec<PathBuf> {
-    let root = instances_dir(home);
-    let Ok(entries) = std::fs::read_dir(&root) else {
+/// Registration identities this profile's own registration record names. A
+/// directory that is not one of them belongs to a different profile.
+fn owned_registration_ids(home: &Path, profile: &str) -> Vec<String> {
+    let path = instances_dir(home).join(format!("{profile}-registration.json"));
+    let Ok(bytes) = std::fs::read(&path) else {
         return Vec::new();
     };
-    entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name == profile || name.starts_with(&format!("{profile}-")))
-        })
-        .collect()
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    if let Some(id) = value.get("registration_id").and_then(Value::as_str) {
+        ids.push(id.to_string());
+    }
+    if let Some(base) = value.get("base").and_then(Value::as_str) {
+        // Slot 1 is the base identity with no suffix.
+        if value.get("slot").and_then(Value::as_u64).unwrap_or(1) <= 1 {
+            ids.push(base.to_string());
+        }
+    }
+    ids.retain(|id| {
+        !id.is_empty() && id != "." && id != ".." && !id.contains('/') && !id.contains('\\')
+    });
+    ids.sort();
+    ids.dedup();
+    ids
 }
 
 fn installed_version(dir: &Path) -> Option<String> {
@@ -769,13 +798,36 @@ mod tests {
             crate::protocol::BRIDGE_PROTOCOL,
             crate::paths::BUNDLE_VERSION,
         );
-        std::fs::create_dir_all(instances_dir(home).join("web-offline")).unwrap();
-        std::fs::create_dir_all(instances_dir(home).join("web")).unwrap();
+        // The profile's own durable record names the off-line identity.
+        std::fs::write(
+            instances_dir(home).join("web-registration.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "profile": "web",
+                "base": "web",
+                "slot": 1,
+                "registration_id": "web",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // A sibling profile with a shared prefix is not a web registration.
+        std::fs::write(
+            instances_dir(home).join("web-old-registration.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "profile": "web-old",
+                "base": "web-old",
+                "slot": 1,
+                "registration_id": "web-old",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(instances_dir(home).join("web-old")).unwrap();
         let installer =
             PluginInstaller::default_runner(home.to_path_buf(), PathBuf::from("/bundle"), "dsh");
         let preview = installer.preview_uninstall("web");
         assert_eq!(preview.installed_version.as_deref(), Some("1.2.3"));
-        assert_eq!(preview.registrations.len(), 3);
+        assert_eq!(preview.registrations.len(), 2);
         assert!(preview
             .registrations
             .iter()
@@ -871,21 +923,52 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path();
         let root = instances_dir(home);
-        std::fs::create_dir_all(root.join("web")).unwrap();
-        std::fs::create_dir_all(root.join("web-child")).unwrap();
-        std::fs::create_dir_all(root.join("webby")).unwrap();
-        std::fs::create_dir_all(root.join("other")).unwrap();
-        std::fs::write(root.join("web-file.json"), b"x").unwrap();
+        announce(
+            home,
+            "web",
+            "inst-1",
+            crate::protocol::BRIDGE_PROTOCOL,
+            crate::paths::BUNDLE_VERSION,
+        );
+        std::fs::write(root.join("web-inst-1.secret"), "ab".repeat(32).as_bytes()).unwrap();
+        std::fs::write(
+            root.join("web-registration.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "profile": "web",
+                "base": "web-base",
+                "slot": 1,
+                "registration_id": "web-base",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("web-base")).unwrap();
+        announce(
+            home,
+            "web-old",
+            "inst-old",
+            crate::protocol::BRIDGE_PROTOCOL,
+            crate::paths::BUNDLE_VERSION,
+        );
+        std::fs::write(root.join("web-old-inst-old.secret"), b"secret").unwrap();
+        std::fs::create_dir_all(root.join("web-old-base")).unwrap();
+        std::fs::write(root.join("web-unowned.json"), b"x").unwrap();
         std::fs::write(root.join("other-file.json"), b"x").unwrap();
         let installer =
             PluginInstaller::default_runner(home.to_path_buf(), PathBuf::from("/bundle"), "dsh");
         installer.withdraw_access("web");
-        assert!(!root.join("web").exists());
-        assert!(!root.join("web-child").exists());
-        assert!(root.join("webby").exists());
-        assert!(root.join("other").exists());
+        assert!(!root.join("web-inst-1.json").exists());
+        assert!(!root.join("web-inst-1.secret").exists());
+        assert!(!root.join("web-registration.json").exists());
+        // The recorded registration identity is owned; an unrelated directory
+        // that merely shares the prefix is not.
+        assert!(!root.join("web-base").exists());
+        assert!(root.join("web-unowned.json").exists());
+        // A sibling profile keeps every artifact.
+        assert!(root.join("web-old-inst-old.json").exists());
+        assert!(root.join("web-old-inst-old.secret").exists());
+        assert!(root.join("web-old-base").exists());
         assert!(root.join("other-file.json").exists());
-        assert!(!root.join("web-file.json").exists());
     }
 
     #[test]

@@ -46,6 +46,13 @@ impl Announcement {
         confined_join(&root, Path::new(&name))
     }
 
+    /// Optional per-instance enrollment record written by the plugin.
+    pub fn enrollment_path(&self, home: &Path) -> Option<PathBuf> {
+        let root = instances_dir(home);
+        let name = format!("{}.enrollment.json", self.file_stem());
+        confined_join(&root, Path::new(&name))
+    }
+
     pub fn is_protocol_compatible(&self) -> bool {
         self.protocol == crate::protocol::BRIDGE_PROTOCOL
     }
