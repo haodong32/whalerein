@@ -60,6 +60,9 @@ var (
 	// ErrRateLimited reports an authenticated Host that exceeded the bounded
 	// verify budget. It is applied only after authentication.
 	ErrRateLimited = errors.New("relay verify rate limited")
+	// ErrFenceRateLimited reports an authenticated Host that exceeded the
+	// bounded attachment-fence budget. It is applied only after authentication.
+	ErrFenceRateLimited = errors.New("relay fence rate limited")
 	// ErrBackendMismatch reports a request shape or object row that belongs to
 	// the other deployment-fixed backend. There is no fallback.
 	ErrBackendMismatch = errors.New("relay object backend mismatch")
@@ -118,6 +121,15 @@ type Config struct {
 	// the bound. Values above zero must describe a finite token bucket.
 	VerifyRatePerSecond float64
 	VerifyBurst         int
+	// FenceRatePerSecond and FenceBurst bound authenticated attachment-fence
+	// calls per Host with the same token-bucket shape as verify. Zero selects
+	// the 20/s, burst 40 defaults; a negative rate disables the bound.
+	FenceRatePerSecond float64
+	FenceBurst         int
+	// FenceMaxPerHost bounds how many fence scopes one Host may retain. The
+	// store evicts the oldest scope first; zero selects its documented
+	// default (4096).
+	FenceMaxPerHost int
 }
 
 func (c Config) owner() string {
@@ -156,9 +168,10 @@ type Store interface {
 	// AttachmentFenceGeneration reads the current fence for one Host
 	// conversation scope; zero means the scope has never been fenced.
 	AttachmentFenceGeneration(ctx context.Context, hostID, scope string) (int64, error)
-	// BumpAttachmentFence advances one Host conversation scope atomically and
-	// returns the new generation.
-	BumpAttachmentFence(ctx context.Context, hostID, scope string, at time.Time) (int64, error)
+	// BumpAttachmentFence advances one Host conversation scope atomically,
+	// returns the new generation, and evicts that Host's oldest scopes beyond
+	// maxPerHost.
+	BumpAttachmentFence(ctx context.Context, hostID, scope string, at time.Time, maxPerHost int) (int64, error)
 }
 
 // Payloads is the node-local ciphertext service. access/internal/payload owns
@@ -203,7 +216,8 @@ type Service struct {
 	now           func() time.Time
 	metrics       *diagnostics.Metrics
 	observation   *observation.Sink
-	verifyLimiter *verifyLimiter
+	verifyLimiter *hostLimiter
+	fenceLimiter  *hostLimiter
 }
 
 // New validates the seams. A disabled directory still returns a service so the
@@ -215,7 +229,7 @@ func New(deps Dependencies) (*Service, error) {
 	if deps.Metrics == nil {
 		deps.Metrics = diagnostics.NewMetrics()
 	}
-	var limiter *verifyLimiter
+	var verifyLimiter, fenceLimiter *hostLimiter
 	mode, err := parseBackendMode(deps.Config.Backend)
 	if err != nil {
 		return nil, err
@@ -254,7 +268,15 @@ func New(deps Dependencies) (*Service, error) {
 		if err != nil {
 			return nil, err
 		}
-		limiter = newVerifyLimiter(rate, burst)
+		verifyLimiter = newHostLimiter(rate, burst)
+		fenceRate, fenceBurst, err := fenceLimitConfig(deps.Config.FenceRatePerSecond, deps.Config.FenceBurst)
+		if err != nil {
+			return nil, err
+		}
+		if deps.Config.FenceMaxPerHost < 0 {
+			return nil, errors.New("relay: fence_max_per_host must not be negative")
+		}
+		fenceLimiter = newHostLimiter(fenceRate, fenceBurst)
 	}
 	if deps.Backend == nil && deps.Payloads != nil {
 		// A disabled directory still exposes routes; keep the historical
@@ -271,7 +293,8 @@ func New(deps Dependencies) (*Service, error) {
 		now:           deps.Now,
 		metrics:       deps.Metrics,
 		observation:   deps.Observation,
-		verifyLimiter: limiter,
+		verifyLimiter: verifyLimiter,
+		fenceLimiter:  fenceLimiter,
 	}, nil
 }
 
@@ -307,32 +330,48 @@ func validateWindows(config Config, mode BackendMode) error {
 	return nil
 }
 
-// verifyLimitConfig resolves the optional override into a concrete token
-// bucket. A negative rate disables the bound; a non-negative rate uses the
-// documented defaults for zero values.
-func verifyLimitConfig(rate float64, burst int) (float64, int, error) {
+// limitConfig resolves one optional Host budget into a concrete token bucket.
+// A negative rate disables the bound; a non-negative rate uses the documented
+// defaults for zero values. label names the configuration key in errors.
+func limitConfig(rate float64, burst int, defaultRate float64, defaultBurst int, label string) (float64, int, error) {
 	if burst < 0 {
-		return 0, 0, errors.New("relay: verify_burst must not be negative")
+		return 0, 0, fmt.Errorf("relay: %s_burst must not be negative", label)
 	}
 	if math.IsNaN(rate) || math.IsInf(rate, 0) {
-		return 0, 0, errors.New("relay: verify rate must be finite")
+		return 0, 0, fmt.Errorf("relay: %s rate must be finite", label)
 	}
 	if rate < 0 {
 		return 0, 0, nil
 	}
 	if rate == 0 {
-		rate = defaultVerifyRatePerSecond
+		rate = defaultRate
 	}
 	if burst == 0 {
-		burst = defaultVerifyBurst
+		burst = defaultBurst
 	}
 	return rate, burst, nil
+}
+
+// verifyLimitConfig resolves the verify budget.
+func verifyLimitConfig(rate float64, burst int) (float64, int, error) {
+	return limitConfig(rate, burst, defaultVerifyRatePerSecond, defaultVerifyBurst, "verify")
+}
+
+// fenceLimitConfig resolves the attachment-fence budget.
+func fenceLimitConfig(rate float64, burst int) (float64, int, error) {
+	return limitConfig(rate, burst, defaultFenceRatePerSecond, defaultFenceBurst, "fence")
 }
 
 // allowVerify consumes one verify allowance for an authenticated Host. A nil
 // limiter (disabled, or a service built without enabled dependencies) allows.
 func (s *Service) allowVerify(hostID string) bool {
 	return s.verifyLimiter.allow(hostID)
+}
+
+// allowFence consumes one fence allowance for an authenticated Host. A nil
+// limiter allows, which is how a deployment disables the bound.
+func (s *Service) allowFence(hostID string) bool {
+	return s.fenceLimiter.allow(hostID)
 }
 
 // Enabled reports whether the directory may reserve or release objects.
@@ -1468,7 +1507,12 @@ func (s *Service) Fence(ctx context.Context, req FenceRequest) error {
 	}, req.Signature); err != nil {
 		return translateAuth(err)
 	}
-	if _, err := s.store.BumpAttachmentFence(ctx, req.HostID, req.Scope, s.now()); err != nil {
+	// The budget applies only after authentication: a caller without the Host
+	// key still sees the uniform 401 and never a 429.
+	if !s.allowFence(req.HostID) {
+		return ErrFenceRateLimited
+	}
+	if _, err := s.store.BumpAttachmentFence(ctx, req.HostID, req.Scope, s.now(), s.config.FenceMaxPerHost); err != nil {
 		return err
 	}
 	return nil

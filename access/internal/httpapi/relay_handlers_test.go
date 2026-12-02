@@ -433,6 +433,7 @@ func TestRelayErrorMappingAndDisabledCapability(t *testing.T) {
 		{"too large", relay.ErrTooLarge, http.StatusRequestEntityTooLarge, whalereinv1.ErrorCode_payload_too_large, ""},
 		{"quota", relay.ErrQuota, http.StatusTooManyRequests, whalereinv1.ErrorCode_rate_limited, "quota_exceeded"},
 		{"verify rate limited", relay.ErrRateLimited, http.StatusTooManyRequests, whalereinv1.ErrorCode_rate_limited, "verify_rate_limited"},
+		{"fence rate limited", relay.ErrFenceRateLimited, http.StatusTooManyRequests, whalereinv1.ErrorCode_rate_limited, "fence_rate_limited"},
 		{"pressure", relay.ErrPressure, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, "storage_pressure"},
 		{"unavailable", relay.ErrUnavailable, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, ""},
 		{"backend mismatch", relay.ErrBackendMismatch, http.StatusConflict, whalereinv1.ErrorCode_conflict, "backend_mismatch"},
@@ -636,6 +637,11 @@ func TestRelayAttachmentFenceRoute(t *testing.T) {
 	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost,
 		"/v1/relay/attachments/fence", body, map[string]string{RelayEpochHeader: "6"})
 	assertError(t, recorder, http.StatusForbidden, whalereinv1.ErrorCode_forbidden)
+
+	fake.fenceErr = relay.ErrFenceRateLimited
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost,
+		"/v1/relay/attachments/fence", body, map[string]string{RelayEpochHeader: "6"})
+	assertError(t, recorder, http.StatusTooManyRequests, whalereinv1.ErrorCode_rate_limited)
 
 	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost,
 		"/v1/relay/attachments/fence", body, nil)

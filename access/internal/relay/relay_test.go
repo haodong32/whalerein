@@ -883,7 +883,7 @@ func (f *fakeStore) AttachmentFenceGeneration(_ context.Context, hostID, scope s
 	return f.fences[f.fenceKey(hostID, scope)], nil
 }
 
-func (f *fakeStore) BumpAttachmentFence(_ context.Context, hostID, scope string, _ time.Time) (int64, error) {
+func (f *fakeStore) BumpAttachmentFence(_ context.Context, hostID, scope string, _ time.Time, _ int) (int64, error) {
 	if f.fences == nil {
 		f.fences = map[string]int64{}
 	}

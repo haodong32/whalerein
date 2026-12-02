@@ -21,12 +21,12 @@ func TestAttachmentFenceIsAtomicAndPersisted(t *testing.T) {
 	if _, err := data.AttachmentFenceGeneration(ctx, "", "session-a"); err == nil {
 		t.Fatal("empty host id was accepted")
 	}
-	if _, err := data.BumpAttachmentFence(ctx, "host-1", "", now); err == nil {
+	if _, err := data.BumpAttachmentFence(ctx, "host-1", "", now, 0); err == nil {
 		t.Fatal("empty scope was accepted")
 	}
 
 	for want := int64(1); want <= 3; want++ {
-		got, err := data.BumpAttachmentFence(ctx, "host-1", "session-a", now)
+		got, err := data.BumpAttachmentFence(ctx, "host-1", "session-a", now, 0)
 		if err != nil || got != want {
 			t.Fatalf("bump = %d, %v, want %d", got, err, want)
 		}
@@ -110,5 +110,105 @@ func TestReleaseHostSignatureAllowsBoundedRetry(t *testing.T) {
 	}
 	if err := data.ReleaseHostSignature(ctx, []byte("short")); err == nil {
 		t.Fatal("short signature hash was accepted")
+	}
+}
+
+// TestDeleteExpiredAttachmentFencesPrunesOnlyOldRows proves retention cleanup
+// removes fence rows older than the cutoff without touching a live scope.
+func TestDeleteExpiredAttachmentFencesPrunesOnlyOldRows(t *testing.T) {
+	data, ctx := openSQLite(t)
+	now := time.Now().UTC()
+	old := now.Add(-31 * 24 * time.Hour)
+	recent := now.Add(-time.Hour)
+
+	if _, err := data.BumpAttachmentFence(ctx, "host-1", "session-old", old, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := data.BumpAttachmentFence(ctx, "host-2", "session-old-other", old.Add(-24*time.Hour), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := data.BumpAttachmentFence(ctx, "host-1", "session-recent", recent, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	deleted, err := data.DeleteExpiredAttachmentFences(ctx, now.Add(-store.DefaultAttachmentFenceRetention))
+	if err != nil || deleted != 2 {
+		t.Fatalf("prune = %d, %v, want 2", deleted, err)
+	}
+	if generation, err := data.AttachmentFenceGeneration(ctx, "host-1", "session-old"); err != nil || generation != 0 {
+		t.Fatalf("old fence survived: %d, %v", generation, err)
+	}
+	if generation, err := data.AttachmentFenceGeneration(ctx, "host-2", "session-old-other"); err != nil || generation != 0 {
+		t.Fatalf("old fence on another host survived: %d, %v", generation, err)
+	}
+	if generation, err := data.AttachmentFenceGeneration(ctx, "host-1", "session-recent"); err != nil || generation != 1 {
+		t.Fatalf("recent fence = %d, %v, want 1", generation, err)
+	}
+
+	if _, err := data.DeleteExpiredAttachmentFences(ctx, time.Time{}); err == nil {
+		t.Fatal("zero retention cutoff was accepted")
+	}
+}
+
+// TestAttachmentFencePerHostCapEvictsOldest keeps one Host from growing the
+// table without bound while preserving the newest generations and every other
+// Host's rows.
+func TestAttachmentFencePerHostCapEvictsOldest(t *testing.T) {
+	data, ctx := openSQLite(t)
+	base := time.Now().UTC().Add(-time.Hour)
+	const maxPerHost = 2
+
+	// session-a is bumped three times and becomes the oldest row; session-b is
+	// bumped twice and is newer; session-c is the newest.
+	for i := 0; i < 3; i++ {
+		if _, err := data.BumpAttachmentFence(ctx, "host-1", "session-a", base.Add(time.Duration(i)*time.Minute), maxPerHost); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 3; i < 5; i++ {
+		if _, err := data.BumpAttachmentFence(ctx, "host-1", "session-b", base.Add(time.Duration(i)*time.Minute), maxPerHost); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := data.BumpAttachmentFence(ctx, "host-1", "session-c", base.Add(5*time.Minute), maxPerHost); err != nil {
+		t.Fatal(err)
+	}
+
+	if generation, err := data.AttachmentFenceGeneration(ctx, "host-1", "session-a"); err != nil || generation != 0 {
+		t.Fatalf("oldest fence = %d, %v, want evicted", generation, err)
+	}
+	if generation, err := data.AttachmentFenceGeneration(ctx, "host-1", "session-b"); err != nil || generation != 2 {
+		t.Fatalf("newest surviving generation = %d, %v, want 2", generation, err)
+	}
+	if generation, err := data.AttachmentFenceGeneration(ctx, "host-1", "session-c"); err != nil || generation != 1 {
+		t.Fatalf("new fence = %d, %v, want 1", generation, err)
+	}
+
+	// A second Host keeps its own independent cap and rows.
+	if _, err := data.BumpAttachmentFence(ctx, "host-2", "session-a", base, maxPerHost); err != nil {
+		t.Fatal(err)
+	}
+	if generation, err := data.AttachmentFenceGeneration(ctx, "host-2", "session-a"); err != nil || generation != 1 {
+		t.Fatalf("foreign host fence = %d, %v, want 1", generation, err)
+	}
+
+	// The explicit trim applies the same cap on demand.
+	if _, err := data.TrimAttachmentFences(ctx, "host-1", 1); err != nil {
+		t.Fatal(err)
+	}
+	if generation, err := data.AttachmentFenceGeneration(ctx, "host-1", "session-b"); err != nil || generation != 0 {
+		t.Fatalf("trimmed fence = %d, %v, want evicted", generation, err)
+	}
+	if generation, err := data.AttachmentFenceGeneration(ctx, "host-1", "session-c"); err != nil || generation != 1 {
+		t.Fatalf("newest fence after trim = %d, %v, want 1", generation, err)
+	}
+}
+
+// TestTrimAttachmentFencesRejectsAnEmptyHost keeps a malformed call from
+// deleting every Host's rows.
+func TestTrimAttachmentFencesRejectsAnEmptyHost(t *testing.T) {
+	data, ctx := openSQLite(t)
+	if _, err := data.TrimAttachmentFences(ctx, "", 1); err == nil {
+		t.Fatal("empty host id was accepted")
 	}
 }

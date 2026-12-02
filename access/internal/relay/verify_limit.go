@@ -12,35 +12,40 @@ const (
 	// legitimately verifies more often must configure a higher bound.
 	defaultVerifyRatePerSecond = 20.0
 	defaultVerifyBurst         = 40
-	// maxVerifyLimiterHosts bounds the in-memory limiter. Oldest entries are
+	// defaultFenceRatePerSecond and defaultFenceBurst bound fence calls per
+	// authenticated Host. A compromised Host can otherwise insert unlimited
+	// attachment_fences rows even though each row is small.
+	defaultFenceRatePerSecond = 20.0
+	defaultFenceBurst         = 40
+	// maxLimiterHosts bounds each in-memory limiter. Oldest entries are
 	// evicted first, so a Host scanning random ids cannot grow the map without
 	// bound; eviction only resets that Host's tokens.
-	maxVerifyLimiterHosts = 4096
+	maxLimiterHosts = 4096
 )
 
-// verifyLimiter is a bounded per-Host token bucket. It is deliberately keyed by
-// an already authenticated Host id: an unauthenticated caller never allocates
-// state and still sees the uniform 401, so the limiter cannot become an object
-// existence oracle.
-type verifyLimiter struct {
+// hostLimiter is a bounded per-Host token bucket shared by the verify and fence
+// budgets. It is deliberately keyed by an already authenticated Host id: an
+// unauthenticated caller never allocates state and still sees the uniform 401,
+// so the limiter cannot become an object existence oracle.
+type hostLimiter struct {
 	mu      sync.Mutex
-	entries map[string]*verifyBucket
+	entries map[string]*hostBucket
 	rate    float64
 	burst   float64
 	now     func() time.Time
 }
 
-type verifyBucket struct {
+type hostBucket struct {
 	tokens  float64
 	updated time.Time
 }
 
-func newVerifyLimiter(rate float64, burst int) *verifyLimiter {
+func newHostLimiter(rate float64, burst int) *hostLimiter {
 	if rate <= 0 || burst <= 0 {
 		return nil
 	}
-	return &verifyLimiter{
-		entries: make(map[string]*verifyBucket),
+	return &hostLimiter{
+		entries: make(map[string]*hostBucket),
 		rate:    rate,
 		burst:   float64(burst),
 		now:     time.Now,
@@ -49,7 +54,7 @@ func newVerifyLimiter(rate float64, burst int) *verifyLimiter {
 
 // allow consumes one token for host. A nil limiter always allows, which is how
 // a deployment disables the bound.
-func (l *verifyLimiter) allow(hostID string) bool {
+func (l *hostLimiter) allow(hostID string) bool {
 	if l == nil || hostID == "" {
 		return true
 	}
@@ -58,10 +63,10 @@ func (l *verifyLimiter) allow(hostID string) bool {
 	now := l.now()
 	bucket, ok := l.entries[hostID]
 	if !ok {
-		if len(l.entries) >= maxVerifyLimiterHosts {
+		if len(l.entries) >= maxLimiterHosts {
 			l.evictOldestLocked()
 		}
-		bucket = &verifyBucket{tokens: l.burst, updated: now}
+		bucket = &hostBucket{tokens: l.burst, updated: now}
 		l.entries[hostID] = bucket
 	}
 	elapsed := now.Sub(bucket.updated).Seconds()
@@ -76,7 +81,7 @@ func (l *verifyLimiter) allow(hostID string) bool {
 	return true
 }
 
-func (l *verifyLimiter) evictOldestLocked() {
+func (l *hostLimiter) evictOldestLocked() {
 	var oldestKey string
 	var oldest time.Time
 	for key, bucket := range l.entries {

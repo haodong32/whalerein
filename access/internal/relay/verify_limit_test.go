@@ -124,3 +124,92 @@ func TestVerifyRateLimitConfiguration(t *testing.T) {
 		t.Fatal("negative burst was accepted")
 	}
 }
+
+func newFenceLimitedService(t *testing.T, rate float64, burst int) (*Service, *fakeAuth, *fakeStore) {
+	t.Helper()
+	authority, metadata, payloads := newFakes()
+	service, err := New(Dependencies{
+		Auth: authority, Store: metadata, Payloads: payloads,
+		Config: Config{
+			Enabled: true, NodeID: "node-1", Retention: 10 * time.Minute,
+			FenceRatePerSecond: rate, FenceBurst: burst,
+		},
+		Now: func() time.Time { return testNow },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return service, authority, metadata
+}
+
+// TestFenceRateLimitAppliesAfterAuthentication proves the fence budget drains
+// only signed Host calls and a drained budget never turns a missing key into
+// 429. An unauthenticated caller still sees the uniform 401.
+func TestFenceRateLimitAppliesAfterAuthentication(t *testing.T) {
+	service, authority, metadata := newFenceLimitedService(t, 1, 2)
+
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := service.Fence(context.Background(), fenceRequest("session-a")); err != nil {
+			t.Fatalf("fence %d = %v", attempt, err)
+		}
+	}
+	if err := service.Fence(context.Background(), fenceRequest("session-b")); !errors.Is(err, ErrFenceRateLimited) {
+		t.Fatalf("third fence = %v, want ErrFenceRateLimited", err)
+	}
+	if generation := metadata.fences[metadata.fenceKey("host-1", "session-b")]; generation != 0 {
+		t.Fatalf("rate-limited fence wrote generation %d", generation)
+	}
+
+	unsigned := fenceRequest("session-a")
+	unsigned.Signature = nil
+	if err := service.Fence(context.Background(), unsigned); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("unsigned fence under a drained budget = %v, want ErrUnauthorized", err)
+	}
+	authority.proofErr = auth.ErrUnauthorized
+	if err := service.Fence(context.Background(), fenceRequest("session-a")); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("invalid signature under a drained budget = %v, want ErrUnauthorized", err)
+	}
+	authority.proofErr = nil
+
+	// A different Host has its own fence budget.
+	other := fenceRequest("session-a")
+	other.HostID = "host-2"
+	if err := service.Fence(context.Background(), other); err != nil {
+		t.Fatalf("unrelated host fence = %v", err)
+	}
+}
+
+// TestFenceRateLimitConfiguration proves zero values select the documented
+// fence defaults, a negative rate disables the bound, and the per-Host cap
+// rejects a negative value.
+func TestFenceRateLimitConfiguration(t *testing.T) {
+	service, _, _ := newFenceLimitedService(t, 0, 0)
+	if service.fenceLimiter == nil || service.fenceLimiter.rate != defaultFenceRatePerSecond ||
+		service.fenceLimiter.burst != defaultFenceBurst {
+		t.Fatalf("default fence limiter = %+v", service.fenceLimiter)
+	}
+
+	disabled, _, _ := newFenceLimitedService(t, -1, 0)
+	if disabled.fenceLimiter != nil {
+		t.Fatal("negative fence rate did not disable the limiter")
+	}
+
+	if _, err := New(Dependencies{
+		Auth: &fakeAuth{}, Store: &fakeStore{}, Payloads: &fakePayloads{},
+		Config: Config{
+			Enabled: true, NodeID: "node-1", Retention: 10 * time.Minute,
+			FenceRatePerSecond: 5, FenceBurst: -1,
+		},
+	}); err == nil {
+		t.Fatal("negative fence burst was accepted")
+	}
+	if _, err := New(Dependencies{
+		Auth: &fakeAuth{}, Store: &fakeStore{}, Payloads: &fakePayloads{},
+		Config: Config{
+			Enabled: true, NodeID: "node-1", Retention: 10 * time.Minute,
+			FenceMaxPerHost: -1,
+		},
+	}); err == nil {
+		t.Fatal("negative fence_max_per_host was accepted")
+	}
+}
