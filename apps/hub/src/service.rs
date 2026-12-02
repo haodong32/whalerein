@@ -5,8 +5,8 @@
 //! environments never reuses another service's authority.
 //!
 //! The origins and service ids below mirror the baked client catalog at
-//! `host/runtime/src/configuration/catalog.json`. The desktop shell does not
-//! read Go source at runtime, so the catalog is compiled in here.
+//! `contracts/client-environment/catalog.json`. The desktop shell does not read
+//! that file at runtime, so the catalog is compiled in here.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

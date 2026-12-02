@@ -320,7 +320,7 @@ pub fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Erro
             state.set_startup_error(format!("the Hub service could not start: {error}"));
             state.set_service_runtime(ServiceRuntime {
                 data_dir: data_dir.clone(),
-                installation_id: installation,
+                installation_id: installation.clone(),
                 active_mode: Mode::Standalone,
                 configured,
                 enrolled: false,
@@ -401,7 +401,7 @@ pub fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Erro
 
     state.set_service_runtime(ServiceRuntime {
         data_dir: data_dir.clone(),
-        installation_id: installation,
+        installation_id: installation.clone(),
         active_mode,
         configured,
         enrolled,
@@ -421,7 +421,7 @@ pub fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Erro
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&identity));
     register_builtin_adapters(&hub, app);
-    start_transport(&hub, &state, identity, cloud);
+    start_transport(&hub, &state, identity, cloud, &installation);
     state.set_hub(hub);
     if std::env::var_os("WHALEREIN_HUB_OPEN_SETTINGS").is_some() {
         let app = app.clone();
@@ -503,18 +503,35 @@ fn dsh_bundle_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     None
 }
 
+/// Resolve the MQTT Host id: an explicit environment override wins, otherwise
+/// the installation id used by Cloud enrollment is the Host id.
+fn resolve_host_id(env_host_id: Option<String>, installation_id: &str) -> Option<String> {
+    env_host_id
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            let installation = installation_id.trim();
+            (!installation.is_empty()).then(|| installation.to_string())
+        })
+}
+
 /// Start the relay transport when this installation has been provisioned with
 /// a Host identity and broker credentials.
 ///
 /// The tray never prompts for these values: Cloud enrollment or Standalone
-/// setup writes them first. Until then the Host serves local windows only.
+/// setup writes them first. The Host id is the explicit environment override
+/// when present, otherwise the installation id used by Cloud enrollment.
+/// Until transport is provisioned, the Host serves local windows only.
 fn start_transport(
     hub: &Arc<Hub>,
     state: &AppState,
     identity: Arc<HostIdentity>,
     cloud: Option<whalerein_hub::cloud::BrokerCredential>,
+    installation_id: &str,
 ) {
-    let Ok(host_id) = std::env::var("WHALEREIN_HUB_HOST_ID") else {
+    let Some(host_id) =
+        resolve_host_id(std::env::var("WHALEREIN_HUB_HOST_ID").ok(), installation_id)
+    else {
         return;
     };
     let (host, port, username, password, access, secure) = match &cloud {
@@ -754,6 +771,29 @@ mod tests {
         assert_eq!(std::fs::read(&secret).unwrap(), b"next\n");
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn transport_host_id_falls_back_to_installation_id() {
+        use super::resolve_host_id;
+
+        assert_eq!(
+            resolve_host_id(Some("env-host".to_string()), "installation-host"),
+            Some("env-host".to_string())
+        );
+        assert_eq!(
+            resolve_host_id(Some(" env-host ".to_string()), "installation-host"),
+            Some("env-host".to_string())
+        );
+        assert_eq!(
+            resolve_host_id(Some("   ".to_string()), "installation-host"),
+            Some("installation-host".to_string())
+        );
+        assert_eq!(
+            resolve_host_id(None, "installation-host"),
+            Some("installation-host".to_string())
+        );
+        assert_eq!(resolve_host_id(None, "   "), None);
     }
 
     #[test]
