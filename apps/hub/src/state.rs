@@ -1,11 +1,16 @@
 //! Process-local Hub state owned by the tray.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use whalerein_hub::transport::crypto::HostIdentity;
 use whalerein_hub::transport::mqtt::{self, MqttConfig};
 use whalerein_hub::transport::router::HostRouter;
 use whalerein_hub::{AuthorityId, Hub, HubConfig, PairingInvitation, ServiceMode, ServiceStatus};
+
+use crate::service::{
+    self, CloudEnvironment, EnrollmentState, Mode, ServiceConfig, ServiceRuntime,
+};
 
 /// One source the tray has discovered, cached so the UI can attach it later.
 pub struct Discovered {
@@ -26,6 +31,9 @@ pub struct AppState {
     pub(crate) pairing: Mutex<Option<PendingPairing>>,
     transport_shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     identity: Mutex<Option<Arc<HostIdentity>>>,
+    service: Mutex<ServiceRuntime>,
+    enrollment: Mutex<EnrollmentState>,
+    enrollment_generation: AtomicU64,
 }
 
 impl AppState {
@@ -37,6 +45,9 @@ impl AppState {
             pairing: Mutex::new(None),
             transport_shutdown: Mutex::new(None),
             identity: Mutex::new(None),
+            service: Mutex::new(ServiceRuntime::default()),
+            enrollment: Mutex::new(EnrollmentState::default()),
+            enrollment_generation: AtomicU64::new(0),
         }
     }
 
@@ -94,6 +105,150 @@ impl AppState {
         }
     }
 
+    pub fn service_settings(&self) -> service::ServiceSettings {
+        self.service
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .settings()
+    }
+
+    pub fn set_service_runtime(&self, runtime: ServiceRuntime) {
+        *self
+            .service
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = runtime;
+    }
+
+    /// Data directory and installation identity used for Cloud enrollment.
+    /// Both are only available after `initialize`.
+    pub fn service_location(&self) -> Result<(std::path::PathBuf, String), String> {
+        let service = self
+            .service
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if service.installation_id.is_empty() {
+            return Err("the Hub service is not initialized".to_string());
+        }
+        Ok((service.data_dir.clone(), service.installation_id.clone()))
+    }
+
+    /// Persist a mode/environment selection. The running Hub is deliberately
+    /// not restarted in process; the tray exposes a restart command instead.
+    pub fn set_service_mode(
+        &self,
+        mode: &str,
+        cloud_environment: &str,
+    ) -> Result<service::ServiceSettings, String> {
+        let mode = Mode::parse(mode)?;
+        let environment = CloudEnvironment::parse(cloud_environment)?;
+        let configured = ServiceConfig { mode, environment };
+        let mut runtime = self
+            .service
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if runtime.installation_id.is_empty() {
+            return Err("the Hub service is not initialized".to_string());
+        }
+        service::save_config(&runtime.data_dir, &configured)?;
+
+        // A pending enrollment belongs to the previous selection.
+        self.enrollment_generation.fetch_add(1, Ordering::SeqCst);
+        *self
+            .enrollment
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = EnrollmentState::default();
+
+        runtime.configured = configured;
+        runtime.restart_required = true;
+        runtime.error = None;
+        if mode == Mode::Standalone {
+            runtime.enrolled = false;
+        } else {
+            match service::read_credential(&runtime.data_dir, environment) {
+                Ok(Some(_)) => runtime.enrolled = true,
+                Ok(None) => {
+                    runtime.enrolled = false;
+                    runtime.error = Some(service::missing_credential_message(environment));
+                }
+                Err(error) => {
+                    runtime.enrolled = false;
+                    runtime.error = Some(error);
+                }
+            }
+        }
+        Ok(runtime.settings())
+    }
+
+    /// Record the approval intent and return the generation that owns it.
+    pub fn begin_enrollment(&self, intent: whalerein_hub::cloud::EnrollmentIntent) -> u64 {
+        let generation = self
+            .enrollment_generation
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+        self.enrollment
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .begin(intent);
+        generation
+    }
+
+    /// Record a failure that happened before a background poll was spawned.
+    pub fn fail_enrollment(&self, error: String) {
+        self.enrollment_generation.fetch_add(1, Ordering::SeqCst);
+        let mut enrollment = self
+            .enrollment
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *enrollment = EnrollmentState::default();
+        enrollment.fail(error);
+    }
+
+    /// Apply a background enrollment outcome only when it still owns the
+    /// current generation. A selection change or a newer enrollment wins.
+    pub fn finish_enrollment(
+        &self,
+        generation: u64,
+        environment: CloudEnvironment,
+        outcome: Result<(), String>,
+    ) {
+        if self.enrollment_generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        let mut runtime = self
+            .service
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut enrollment = self
+            .enrollment
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match outcome {
+            Ok(()) => {
+                runtime.configured = ServiceConfig {
+                    mode: Mode::Cloud,
+                    environment,
+                };
+                runtime.enrolled = true;
+                runtime.restart_required = true;
+                runtime.error = None;
+                enrollment.approve();
+            }
+            Err(error) => enrollment.fail(error),
+        }
+    }
+
+    pub fn enrollment_status(&self) -> service::EnrollmentView {
+        self.enrollment
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .view()
+    }
+
+    /// Generation that currently owns enrollment persistence.
+    pub fn enrollment_generation(&self) -> u64 {
+        self.enrollment_generation.load(Ordering::SeqCst)
+    }
+
     /// Stop remote admission and release the Host lock. Local agent processes
     /// are not ours to stop.
     pub fn shutdown(&self) {
@@ -130,46 +285,129 @@ pub fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Erro
     };
     create_private_directory(&data_dir)?;
     let state = app.state::<AppState>();
-    let hub = match Hub::open(HubConfig::new(data_dir.join("host"))) {
-        Ok(hub) => hub,
+
+    let installation = match installation_id(&data_dir) {
+        Ok(value) => value,
         Err(error) => {
-            state.set_startup_error(format!("the Hub service could not start: {error}"));
+            state.set_startup_error(format!(
+                "the Hub installation identity could not be stored: {error}"
+            ));
             return Ok(());
         }
     };
 
-    let cloud = match std::env::var_os("WHALEREIN_CLOUD_CREDENTIAL") {
-        Some(path) => match std::fs::read(std::path::PathBuf::from(path))
-            .map_err(|error| error.to_string())
-            .and_then(|bytes| {
-                serde_json::from_slice::<whalerein_hub::cloud::BrokerCredential>(&bytes)
-                    .map_err(|error| error.to_string())
-            }) {
-            Ok(credential) => Some(credential),
-            Err(error) => {
-                state.set_startup_error(format!("Cloud credential could not be read: {error}"));
-                return Ok(());
-            }
-        },
-        None => None,
+    let env_credential_present = std::env::var_os(service::CREDENTIAL_ENV).is_some();
+    let (mut configured, explicit, mut service_error) = match service::load_config(&data_dir) {
+        Ok(Some(config)) => (config, true, None),
+        Ok(None) => (
+            ServiceConfig {
+                mode: if env_credential_present {
+                    Mode::Cloud
+                } else {
+                    Mode::Standalone
+                },
+                environment: CloudEnvironment::Production,
+            },
+            false,
+            None,
+        ),
+        Err(error) => (ServiceConfig::default(), false, Some(error)),
     };
-    if hub.authority().is_none() {
-        let authority = match &cloud {
-            Some(credential) => AuthorityId::parse(credential.authority())
-                .map_err(|error| format!("invalid Cloud authority: {error}"))?,
-            None => {
-                let installation = installation_id(&data_dir)?;
-                AuthorityId::standalone(&installation)
-                    .map_err(|error| format!("invalid installation identity: {error}"))?
+
+    let hub = match Hub::open(HubConfig::new(data_dir.join("host"))) {
+        Ok(hub) => hub,
+        Err(error) => {
+            state.set_startup_error(format!("the Hub service could not start: {error}"));
+            state.set_service_runtime(ServiceRuntime {
+                data_dir: data_dir.clone(),
+                installation_id: installation,
+                active_mode: Mode::Standalone,
+                configured,
+                enrolled: false,
+                restart_required: false,
+                error: service_error,
+            });
+            return Ok(());
+        }
+    };
+
+    // A missing selection file keeps the historical behavior: an explicit
+    // credential selects Cloud production, an already persisted authority is
+    // honored, and anything else starts Standalone.
+    let existing = hub.authority();
+    let legacy_selection = !explicit && !env_credential_present && existing.is_some();
+    let mut cloud = None;
+    let mut active_mode = Mode::Standalone;
+    let mut enrolled = false;
+
+    if legacy_selection {
+        if let Some(binding) = &existing {
+            configured.mode = match binding.mode {
+                ServiceMode::Cloud => Mode::Cloud,
+                ServiceMode::Standalone => Mode::Standalone,
+            };
+            active_mode = configured.mode;
+            enrolled = active_mode == Mode::Cloud;
+        }
+    } else if configured.mode == Mode::Cloud {
+        match service::read_credential(&data_dir, configured.environment) {
+            Ok(Some(credential)) => {
+                cloud = Some(credential);
+                active_mode = Mode::Cloud;
+                enrolled = true;
             }
-        };
-        let mode = if cloud.is_some() {
-            ServiceMode::Cloud
-        } else {
-            ServiceMode::Standalone
-        };
-        hub.set_authority(authority, mode)?;
+            Ok(None) => {
+                service_error = Some(service::missing_credential_message(configured.environment));
+            }
+            Err(error) => service_error = Some(error),
+        }
     }
+
+    if !legacy_selection {
+        let authority = if active_mode == Mode::Cloud {
+            match cloud
+                .as_ref()
+                .map(|credential| AuthorityId::parse(credential.authority()))
+            {
+                Some(Ok(authority)) => Some((authority, ServiceMode::Cloud)),
+                Some(Err(error)) => {
+                    service_error = Some(format!("Cloud credential authority is invalid: {error}"));
+                    cloud = None;
+                    active_mode = Mode::Standalone;
+                    enrolled = false;
+                    Some((
+                        AuthorityId::standalone(&installation)
+                            .map_err(|error| format!("invalid installation identity: {error}"))?,
+                        ServiceMode::Standalone,
+                    ))
+                }
+                None => None,
+            }
+        } else {
+            Some((
+                AuthorityId::standalone(&installation)
+                    .map_err(|error| format!("invalid installation identity: {error}"))?,
+                ServiceMode::Standalone,
+            ))
+        };
+        if let Some((authority, mode)) = authority {
+            if let Err(error) = hub.set_authority(authority, mode) {
+                service_error = Some(format!(
+                    "the Hub service mode could not be selected: {error}"
+                ));
+            }
+        }
+    }
+
+    state.set_service_runtime(ServiceRuntime {
+        data_dir: data_dir.clone(),
+        installation_id: installation,
+        active_mode,
+        configured,
+        enrolled,
+        restart_required: false,
+        error: service_error,
+    });
 
     let identity = match load_host_identity(&data_dir) {
         Ok(identity) => Arc::new(identity),
@@ -442,7 +680,7 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String
             .map_err(|_| "Host state file could not be stored".to_string())?;
         file.sync_all()
             .map_err(|_| "Host state file could not be stored".to_string())?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(unix))]
     {
@@ -482,6 +720,8 @@ fn identity_private(identity: &HostIdentity) -> &[u8; 32] {
 mod tests {
     #[cfg(unix)]
     use super::{create_private_directory, write_private_file};
+    use super::{service, AppState};
+    use crate::service::{CloudEnvironment, Mode, ServiceConfig, ServiceRuntime};
 
     #[cfg(unix)]
     #[test]
@@ -514,5 +754,50 @@ mod tests {
         assert_eq!(std::fs::read(&secret).unwrap(), b"next\n");
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn service_selection_is_persisted_and_requires_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "whalerein-hub-service-selection-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new();
+        state.set_service_runtime(ServiceRuntime {
+            data_dir: dir.clone(),
+            installation_id: "installation-test".to_string(),
+            active_mode: Mode::Standalone,
+            configured: ServiceConfig::default(),
+            enrolled: false,
+            restart_required: false,
+            error: None,
+        });
+
+        let settings = state.set_service_mode("cloud", "staging").unwrap();
+        assert_eq!(settings.mode, "standalone");
+        assert_eq!(settings.configured_mode, "cloud");
+        assert_eq!(settings.cloud_environment, "staging");
+        assert!(settings.restart_required);
+        assert_eq!(
+            service::load_config(&dir).unwrap(),
+            Some(ServiceConfig {
+                mode: Mode::Cloud,
+                environment: CloudEnvironment::Staging,
+            })
+        );
+
+        assert!(state.set_service_mode("server", "staging").is_err());
+        assert!(state.set_service_mode("cloud", "qa").is_err());
+        assert_eq!(
+            service::load_config(&dir).unwrap().unwrap().environment,
+            CloudEnvironment::Staging
+        );
+
+        let standalone = state.set_service_mode("standalone", "production").unwrap();
+        assert!(!standalone.enrolled);
+        assert!(standalone.restart_required);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

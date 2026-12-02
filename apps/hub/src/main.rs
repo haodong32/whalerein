@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod service;
 mod state;
 mod tray;
 mod windows;
@@ -32,6 +33,12 @@ fn main() {
             commands::open_pairing_window,
             commands::close_window,
             commands::quit_hub,
+            commands::service_settings,
+            commands::set_service_mode,
+            commands::begin_cloud_enrollment,
+            commands::cloud_enrollment_status,
+            commands::restart_hub_app,
+            commands::open_external_url,
         ])
         .setup(|app| {
             #[cfg(target_os = "macos")]

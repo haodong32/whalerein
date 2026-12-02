@@ -1,9 +1,10 @@
 //! Typed command interface between the tray WebViews and the Host service.
 
 use serde::Serialize;
-use tauri::State;
+use tauri::{Manager, State};
 use whalerein_hub::{Availability, InstallState, Rights};
 
+use crate::service;
 use crate::state::AppState;
 
 #[derive(Serialize)]
@@ -15,6 +16,9 @@ pub struct HubStatus {
     pub protocol_version: u32,
     pub version: String,
     pub available: bool,
+    pub cloud_environment: Option<String>,
+    pub configured_mode: Option<String>,
+    pub restart_required: bool,
     pub error: Option<String>,
 }
 
@@ -73,6 +77,7 @@ fn mode_label(mode: whalerein_hub::ServiceMode) -> &'static str {
 #[tauri::command]
 pub fn hub_status(state: State<'_, AppState>) -> HubStatus {
     let status = state.service_status();
+    let settings = state.service_settings();
     HubStatus {
         mode: status.mode.map(mode_label).map(str::to_string),
         authority_label: status.authority.clone(),
@@ -80,7 +85,10 @@ pub fn hub_status(state: State<'_, AppState>) -> HubStatus {
         protocol_version: status.protocol_version,
         version: env!("CARGO_PKG_VERSION").to_string(),
         available: state.hub().is_ok(),
-        error: state.startup_error(),
+        cloud_environment: Some(settings.cloud_environment),
+        configured_mode: Some(settings.configured_mode),
+        restart_required: settings.restart_required,
+        error: state.startup_error().or(settings.error),
     }
 }
 
@@ -309,6 +317,93 @@ pub fn close_window(app: tauri::AppHandle, label: String) -> Result<(), String> 
 pub fn quit_hub(app: tauri::AppHandle, state: State<'_, AppState>) {
     state.shutdown();
     app.exit(0);
+}
+
+#[tauri::command]
+pub fn service_settings(state: State<'_, AppState>) -> service::ServiceSettings {
+    state.service_settings()
+}
+
+#[tauri::command]
+pub fn set_service_mode(
+    state: State<'_, AppState>,
+    mode: String,
+    cloud_environment: String,
+) -> Result<service::ServiceSettings, String> {
+    state.set_service_mode(&mode, &cloud_environment)
+}
+
+#[tauri::command]
+pub async fn begin_cloud_enrollment(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    cloud_environment: String,
+) -> Result<service::EnrollmentView, String> {
+    let environment = service::CloudEnvironment::parse(&cloud_environment)?;
+    let identity = state
+        .identity()
+        .ok_or_else(|| "the Host identity is unavailable".to_string())?;
+    let (data_dir, installation_id) = state.service_location()?;
+    let client = service::enrollment_client(environment, &installation_id, (*identity).clone())?;
+    let intent = match client.create_intent().await {
+        Ok(intent) => intent,
+        Err(error) => {
+            let message = error.to_string();
+            state.fail_enrollment(message.clone());
+            return Err(message);
+        }
+    };
+    let generation = state.begin_enrollment(intent.clone());
+    let view = state.enrollment_status();
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let outcome = async {
+            let credential = service::poll_and_enroll(&client, &intent).await?;
+            if handle.state::<AppState>().enrollment_generation() != generation {
+                return Err("enrollment was superseded by a newer selection".to_string());
+            }
+            service::persist_enrollment(&data_dir, environment, &credential)
+        }
+        .await;
+        handle
+            .state::<AppState>()
+            .finish_enrollment(generation, environment, outcome);
+    });
+    Ok(view)
+}
+
+#[tauri::command]
+pub fn cloud_enrollment_status(state: State<'_, AppState>) -> service::EnrollmentView {
+    state.enrollment_status()
+}
+
+#[tauri::command]
+pub fn restart_hub_app(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.shutdown();
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("the Hub executable could not be located: {error}"))?;
+    std::process::Command::new(executable)
+        .env("WHALEREIN_HUB_OPEN_SETTINGS", "1")
+        .spawn()
+        .map_err(|error| format!("the Hub could not be restarted: {error}"))?;
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let url = service::validate_external_url(&url)?;
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(target_os = "windows")]
+    let program = "explorer";
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let program = "xdg-open";
+    std::process::Command::new(program)
+        .arg(&url)
+        .spawn()
+        .map_err(|error| format!("the URL could not be opened: {error}"))?;
+    Ok(())
 }
 
 #[derive(Serialize, Clone)]
