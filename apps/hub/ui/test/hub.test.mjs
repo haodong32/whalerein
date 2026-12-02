@@ -269,7 +269,7 @@ test('an agent that needs a restart keeps its switch disabled', async () => {
     await row.getByText('Restart needed', { exact: true }).waitFor();
     const toggle = agentSwitch(page, 'Codex · Workshop iMac');
     assert.equal(await toggle.isDisabled(), true);
-    contains(await row.innerText(), 'Restart this agent to finish setup.');
+    contains(await row.innerText(), 'Restarting WhaleRein Hub is not enough.');
     excludes(await bodyText(page), 'Restart DSH');
   } finally {
     await context.close();
@@ -311,8 +311,8 @@ test('setting up an agent that still needs a restart is reported honestly', asyn
     await row.getByText('Restart needed', { exact: true }).waitFor();
     assert.equal(await toggle.getAttribute('aria-checked'), 'false');
     assert.equal(await toggle.isDisabled(), true);
-    contains(await row.innerText(), 'Restart this DSH profile to finish setup.');
-    await page.getByText('Set up. Restart this agent to finish.').waitFor();
+    contains(await row.innerText(), 'Restarting WhaleRein Hub is not enough.');
+    await page.getByText('Set up. Restart DSH to finish.').waitFor();
   } finally {
     await context.close();
   }

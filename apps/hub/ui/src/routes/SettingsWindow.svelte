@@ -224,7 +224,7 @@
       sourceErrors = {};
       const updated = next.find((item) => item.id === source.id);
       if (enabled && updated && !updated.remoteEnabled) {
-        toast.success('Set up. Restart this agent to finish.', { description: source.label });
+        toast.success('Set up. Restart DSH to finish.', { description: source.label });
       } else {
         toast.success(enabled ? 'Remote control on' : 'Remote control off', {
           description: source.label

@@ -510,7 +510,10 @@ function demoFocus(status: SourceStatus): Source {
         status,
         remoteEnabled: status === 'ready',
         canToggle: status === 'ready' || status === 'off' || status === 'needsSetup',
-        detail: status === 'needsRestart' ? 'Restart this agent to finish setup.' : null,
+        detail:
+          status === 'needsRestart'
+            ? 'Quit and reopen this agent to finish setup. Restarting WhaleRein Hub is not enough.'
+            : null,
         capabilities: status === 'ready' ? ['sessions', 'steer'] : []
       };
   }
@@ -546,7 +549,8 @@ function baseSources(): Source[] {
       status: 'needsRestart',
       remoteEnabled: false,
       canToggle: false,
-      detail: 'Restart this agent to finish setup.',
+      detail:
+        'Quit and reopen this agent to finish setup. Restarting WhaleRein Hub is not enough.',
       capabilities: []
     },
     {
@@ -900,7 +904,8 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
           source.status = 'needsRestart';
           source.remoteEnabled = false;
           source.canToggle = false;
-          source.detail = 'Restart this DSH profile to finish setup.';
+          source.detail =
+          'Quit and reopen this DSH profile to finish setup. Restarting WhaleRein Hub is not enough.';
           return cloneSources();
         }
         source.status = 'ready';

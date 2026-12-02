@@ -139,7 +139,7 @@ fn candidate_state(product: &str, install: &InstallState, live: bool) -> SourceS
                 status: SourceStatus::NeedsRestart,
                 remote_enabled: false,
                 can_toggle: false,
-                detail: Some("Restart this DSH profile to finish setup."),
+                detail: Some("Quit and reopen this DSH profile to finish setup. Restarting WhaleRein Hub is not enough."),
             },
             // DSH discovery reports a running profile without the plugin as a
             // not-yet-attachable candidate (`live: false`), because attachment
@@ -276,7 +276,8 @@ fn registered_public_id(
 /// Force one candidate row to `needsRestart`, adding the row when discovery no
 /// longer reports the process so the owner still sees the next step.
 fn mark_needs_restart(mut views: Vec<SourceView>, source: &DiscoveredSource) -> Vec<SourceView> {
-    let detail = "Restart this DSH profile to finish setup.";
+    let detail =
+        "Quit and reopen this DSH profile to finish setup. Restarting WhaleRein Hub is not enough.";
     if let Some(view) = views
         .iter_mut()
         .find(|view| view.product == source.product_key && view.label == source.candidate.label)
@@ -505,7 +506,7 @@ pub async fn install_dsh_plugin(
     match outcome {
         whalerein_hub_dsh::InstallOutcome::Installed { restart_required } => Ok(DshInstallView {
             state: "installed".to_string(),
-            detail: Some("Plugin installed. Restart this DSH profile to finish setup.".to_string()),
+            detail: Some("Plugin installed. Quit and reopen this DSH profile to finish setup. Restarting WhaleRein Hub is not enough.".to_string()),
             restart_required,
         }),
         whalerein_hub_dsh::InstallOutcome::AlreadyInstalled => Ok(DshInstallView {
@@ -979,7 +980,7 @@ mod source_view_tests {
         assert!(!dsh_restart.can_toggle);
         assert_eq!(
             dsh_restart.detail,
-            Some("Restart this DSH profile to finish setup.")
+            Some("Quit and reopen this DSH profile to finish setup. Restarting WhaleRein Hub is not enough.")
         );
 
         let dsh_setup = candidate_state("dsh", &InstallState::InstalledWithoutPlugin, true);
@@ -1117,7 +1118,7 @@ mod source_view_tests {
         assert!(!kept[0].can_toggle);
         assert_eq!(
             kept[0].detail.as_deref(),
-            Some("Restart this DSH profile to finish setup.")
+            Some("Quit and reopen this DSH profile to finish setup. Restarting WhaleRein Hub is not enough.")
         );
 
         let catalog = vec![catalog_instance("public-dsh", "dsh", label, true, true)];
