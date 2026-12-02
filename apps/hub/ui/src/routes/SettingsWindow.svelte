@@ -48,6 +48,7 @@
   let checking = $state(false);
   let refreshing = $state(false);
   let attaching = $state<string | null>(null);
+  let installing = $state<string | null>(null);
   let quitOpen = $state(false);
   let quitting = $state(false);
   let quitError = $state<string | undefined>(undefined);
@@ -408,6 +409,33 @@
     }
   }
 
+  async function installPlugin(source: Source) {
+    if (installing || !source.profile) return;
+    installing = source.registration;
+    try {
+      const result = await bridge.installDshPlugin(source.profile);
+      if (result.state === 'unsupported') {
+        toast.error('The DSH plugin could not be installed', {
+          description: result.detail ?? 'This DSH profile is not supported.'
+        });
+      } else {
+        toast.success('DSH plugin installed', {
+          description:
+            result.detail ?? 'Restart this DSH profile, then add or refresh sources.'
+        });
+      }
+      try {
+        sources = await bridge.listSources();
+      } catch {
+        // Keep the previous projection until the next refresh.
+      }
+    } catch (error) {
+      toast.error('The DSH plugin could not be installed', { description: safeDetail(error) });
+    } finally {
+      installing = null;
+    }
+  }
+
   async function recoverCredential() {
     recovering = true;
     try {
@@ -765,8 +793,10 @@
               {source}
               {index}
               attaching={attaching === source.registration}
+              installing={installing === source.registration}
               onToggle={toggleSharing}
               onAttach={attach}
+              onInstall={installPlugin}
             />
           {/each}
         </ul>

@@ -23,6 +23,10 @@ export function isCodexSource(source: Pick<Source, 'product'>): boolean {
   return source.product.trim().toLowerCase() === 'codex';
 }
 
+export function isDshSource(source: Pick<Source, 'product'>): boolean {
+  return source.product.trim().toLowerCase().includes('dsh');
+}
+
 /**
  * Live rows are the default. A running DSH server whose thin plugin is not
  * installed stays visible so the UI can explain the missing plugin, and an
@@ -32,6 +36,9 @@ export function isCodexSource(source: Pick<Source, 'product'>): boolean {
 export function isVisibleByDefault(source: Source): boolean {
   if (source.live) return true;
   if (source.install === 'installedWithoutPlugin') return true;
+  // A running DSH profile stays visible after its plugin is installed so the
+  // owner can see the restart hint and attach once the bridge announces.
+  if (isDshSource(source) && source.install === 'installed' && Boolean(source.profile)) return true;
   return isCodexSource(source) && source.install !== 'installed';
 }
 

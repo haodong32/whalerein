@@ -28,6 +28,8 @@ pub struct SourceRow {
     pub registration: String,
     pub product: String,
     pub label: String,
+    /// DSH profile name for a plugin install action; absent for other products.
+    pub profile: Option<String>,
     pub install: String,
     pub live: bool,
     pub checked: bool,
@@ -64,6 +66,16 @@ fn install_state(value: &InstallState) -> &'static str {
         InstallState::InstalledWithoutPlugin => "installedWithoutPlugin",
         InstallState::NotInstalled => "notInstalled",
         InstallState::Unsupported => "unsupported",
+    }
+}
+
+fn dsh_profile(label: &str) -> Option<String> {
+    let rest = label.strip_prefix("DSH · ")?;
+    let profile = rest.split(" · ").next()?.trim();
+    if profile.is_empty() {
+        None
+    } else {
+        Some(profile.to_string())
     }
 }
 
@@ -120,6 +132,11 @@ pub async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceRow>, 
             registration: instance.public_id.clone(),
             product: instance.product_key.clone(),
             label: instance.label.clone(),
+            profile: if instance.product_key == "dsh" {
+                dsh_profile(&instance.label)
+            } else {
+                None
+            },
             install: install.to_string(),
             live: instance.connected,
             checked: instance.checked,
@@ -139,6 +156,11 @@ pub async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceRow>, 
                 registration: source.candidate.registration_key.clone(),
                 product: source.product_key.clone(),
                 label: source.candidate.label.clone(),
+                profile: if source.product_key == "dsh" {
+                    dsh_profile(&source.candidate.label)
+                } else {
+                    None
+                },
                 install: install_state(&source.candidate.install).to_string(),
                 live: source.candidate.live,
                 checked: false,
@@ -174,6 +196,52 @@ pub async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceRow>, 
 #[tauri::command]
 pub async fn refresh_sources(state: State<'_, AppState>) -> Result<Vec<SourceRow>, String> {
     list_sources(state).await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DshInstallView {
+    pub state: String,
+    pub detail: Option<String>,
+    pub restart_required: bool,
+}
+
+/// Install the bundled DSH bridge into one profile. This mutates only the
+/// user's DSH profile through its own plugin manager; it never starts or stops
+/// a DSH process. A running profile must be restarted by the owner afterward.
+#[tauri::command]
+pub async fn install_dsh_plugin(
+    state: State<'_, AppState>,
+    profile: String,
+) -> Result<DshInstallView, String> {
+    let dsh = state
+        .dsh()
+        .ok_or_else(|| "the DSH adapter is not available in this build".to_string())?;
+    if profile.trim().is_empty() {
+        return Err("a DSH profile is required".to_string());
+    }
+    let outcome = dsh.install_plugin(profile.trim()).await;
+    match outcome {
+        whalerein_hub_dsh::InstallOutcome::Installed { restart_required } => Ok(DshInstallView {
+            state: "installed".to_string(),
+            detail: Some(
+                "Plugin installed. Restart this DSH profile, then Add or refresh sources."
+                    .to_string(),
+            ),
+            restart_required,
+        }),
+        whalerein_hub_dsh::InstallOutcome::AlreadyInstalled => Ok(DshInstallView {
+            state: "installed".to_string(),
+            detail: Some("The plugin is already installed for this profile.".to_string()),
+            restart_required: false,
+        }),
+        whalerein_hub_dsh::InstallOutcome::Unsupported { detail } => Ok(DshInstallView {
+            state: "unsupported".to_string(),
+            detail: Some(detail),
+            restart_required: false,
+        }),
+        whalerein_hub_dsh::InstallOutcome::Failed { detail } => Err(detail),
+    }
 }
 
 #[tauri::command]
@@ -518,5 +586,21 @@ mod recovery_tests {
         let current = cloud_recovery_status();
         assert_eq!(current.approval_url, "https://console.test/recover");
         assert_eq!(current.status, "waiting");
+    }
+}
+
+#[cfg(test)]
+mod source_profile_tests {
+    use super::dsh_profile;
+
+    #[test]
+    fn dsh_labels_expose_the_profile_without_paths() {
+        assert_eq!(dsh_profile("DSH · web · :3080").as_deref(), Some("web"));
+        assert_eq!(
+            dsh_profile("DSH · whalerein-debug · 1a2b3c4d").as_deref(),
+            Some("whalerein-debug")
+        );
+        assert_eq!(dsh_profile("Codex"), None);
+        assert_eq!(dsh_profile("DSH · "), None);
     }
 }

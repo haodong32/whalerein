@@ -34,6 +34,7 @@ pub struct AppState {
     service: Mutex<ServiceRuntime>,
     enrollment: Mutex<EnrollmentState>,
     enrollment_generation: AtomicU64,
+    dsh: Mutex<Option<Arc<whalerein_hub_dsh::DshAdapter>>>,
 }
 
 impl AppState {
@@ -48,6 +49,7 @@ impl AppState {
             service: Mutex::new(ServiceRuntime::default()),
             enrollment: Mutex::new(EnrollmentState::default()),
             enrollment_generation: AtomicU64::new(0),
+            dsh: Mutex::new(None),
         }
     }
 
@@ -67,6 +69,20 @@ impl AppState {
 
     pub fn identity(&self) -> Option<Arc<HostIdentity>> {
         self.identity
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn set_dsh(&self, dsh: Option<Arc<whalerein_hub_dsh::DshAdapter>>) {
+        *self
+            .dsh
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = dsh;
+    }
+
+    pub fn dsh(&self) -> Option<Arc<whalerein_hub_dsh::DshAdapter>> {
+        self.dsh
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
@@ -420,7 +436,7 @@ pub fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Erro
         .identity
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&identity));
-    register_builtin_adapters(&hub, app);
+    state.set_dsh(register_builtin_adapters(&hub, app));
     start_transport(&hub, &state, identity, cloud, &installation);
     state.set_hub(hub);
     if std::env::var_os("WHALEREIN_HUB_OPEN_SETTINGS").is_some() {
@@ -439,7 +455,10 @@ pub fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Erro
 ///
 /// Production connectors register here. No dynamic loading and no branch on a
 /// product key exists outside this composition point.
-fn register_builtin_adapters(hub: &Arc<Hub>, app: &tauri::AppHandle) {
+fn register_builtin_adapters(
+    hub: &Arc<Hub>,
+    app: &tauri::AppHandle,
+) -> Option<Arc<whalerein_hub_dsh::DshAdapter>> {
     let state_dir = hub.config().state_dir.clone();
 
     let codex = whalerein_hub_codex::CodexAdapter::new(whalerein_hub_codex::CodexAdapterConfig {
@@ -458,9 +477,12 @@ fn register_builtin_adapters(hub: &Arc<Hub>, app: &tauri::AppHandle) {
         if let Ok(dsh) = whalerein_hub_dsh::DshAdapter::new(whalerein_hub_dsh::DshConfig::new(
             hub_id, bundle_dir,
         )) {
-            let _ = hub.register_adapter(Arc::new(dsh));
+            let dsh = Arc::new(dsh);
+            let _ = hub.register_adapter(dsh.clone());
+            return Some(dsh);
         }
     }
+    None
 }
 
 fn installation_id(dir: &std::path::Path) -> Result<String, Box<dyn std::error::Error>> {

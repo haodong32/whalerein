@@ -24,6 +24,7 @@ fn main() {
             commands::refresh_sources,
             commands::set_checked,
             commands::attach_source,
+            commands::install_dsh_plugin,
             commands::begin_standalone_pairing,
             commands::cancel_standalone_pairing,
             commands::pairing_status,

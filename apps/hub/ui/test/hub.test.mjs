@@ -104,10 +104,22 @@ test('settings renders safe projections and every source action invokes the brid
     excludes(text, 'Unsupported');
     excludes(text, 'No supported agents discovered');
 
+    const installPlugin = page.getByRole('button', {
+      name: 'Install plugin for DSH · web · :3080'
+    });
+    assert.equal(await installPlugin.count(), 1, 'a running plugin-less DSH profile offers install');
+    await installPlugin.click();
+    const install = await callFor(page, 'install_dsh_plugin');
+    assert.deepEqual(install.args, { profile: 'web' });
+    await page
+      .locator('li.source')
+      .filter({ hasText: 'DSH · web · :3080' })
+      .getByText('Plugin installed. Restart this DSH profile', { exact: false })
+      .waitFor();
     assert.equal(
-      await page.getByRole('button', { name: /install/i }).count(),
-      0,
-      'No product-install action may be offered'
+      await page.getByRole('button', { name: 'Attach DSH · web · :3080' }).isDisabled(),
+      true,
+      'a restart is still required before attach'
     );
 
     await page.getByRole('switch', { name: 'Show inactive sources' }).click();

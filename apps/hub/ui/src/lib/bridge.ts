@@ -41,11 +41,18 @@ export interface Source {
   registration: string;
   product: string;
   label: string;
+  profile?: string | null;
   install: InstallState;
   live: boolean;
   checked: boolean;
   availability: Availability;
   capabilities: string[];
+}
+
+export interface DshInstallResult {
+  state: 'installed' | 'unsupported';
+  detail?: string | null;
+  restartRequired: boolean;
 }
 
 export interface PairingInfo {
@@ -77,6 +84,7 @@ export interface HubBridge {
   refreshSources(): Promise<Source[]>;
   setChecked(registration: string, checked: boolean): Promise<void>;
   attachSource(registration: string): Promise<void>;
+  installDshPlugin(profile: string): Promise<DshInstallResult>;
   beginStandalonePairing(): Promise<PairingInfo>;
   cancelStandalonePairing(): Promise<void>;
   pairingStatus(): Promise<PairingStatus>;
@@ -250,6 +258,10 @@ function projectSource(raw: unknown): Source | null {
     registration,
     product: safeText(value.product, 40) || 'Agent',
     label: safeText(value.label, 80) || 'Unnamed source',
+    profile:
+      typeof value.profile === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(value.profile.trim())
+        ? value.profile.trim()
+        : null,
     install: INSTALL_STATES.has(value.install as InstallState)
       ? (value.install as InstallState)
       : 'unsupported',
@@ -329,6 +341,14 @@ function createTauriBridge(): HubBridge {
     async attachSource(registration) {
       await invoke('attach_source', { registration });
     },
+    async installDshPlugin(profile) {
+      const value = await invoke<Record<string, unknown>>('install_dsh_plugin', { profile });
+      return {
+        state: value.state === 'unsupported' ? 'unsupported' : 'installed',
+        detail: typeof value.detail === 'string' ? value.detail : null,
+        restartRequired: value.restartRequired === true
+      };
+    },
     async beginStandalonePairing() {
       return projectPairingInfo(await invoke<unknown>('begin_standalone_pairing'));
     },
@@ -407,6 +427,7 @@ const BASE_SOURCES: Source[] = [
     registration: 'reg_dsh_running',
     product: 'DSH Web',
     label: 'DSH · web · :3080',
+    profile: 'web',
     install: 'installedWithoutPlugin',
     live: false,
     checked: false,
@@ -743,6 +764,18 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
       ensureNetwork();
       const source = sources.find((item) => item.registration === registration);
       if (source?.install === 'installedWithoutPlugin') source.install = 'installed';
+    },
+    async installDshPlugin(profile) {
+      record('install_dsh_plugin', { profile });
+      await wait();
+      ensureNetwork();
+      const source = sources.find((item) => item.profile === profile);
+      if (source) source.install = 'installed';
+      return {
+        state: 'installed',
+        detail: 'Plugin installed. Restart this DSH profile, then Add or refresh sources.',
+        restartRequired: true
+      };
     },
     async beginStandalonePairing() {
       record('begin_standalone_pairing');

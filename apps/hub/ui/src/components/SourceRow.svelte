@@ -1,20 +1,24 @@
 <script lang="ts">
   import { Badge, Button, Switch } from '@whalerein/ui';
   import type { Source } from '../lib/bridge';
-  import { installLabel, isCodexSource, prettyCapability } from '../lib/format';
+  import { installLabel, isCodexSource, isDshSource, prettyCapability } from '../lib/format';
 
   let {
     source,
     index,
     attaching,
+    installing,
     onToggle,
-    onAttach
+    onAttach,
+    onInstall
   }: {
     source: Source;
     index: number;
     attaching: boolean;
+    installing: boolean;
     onToggle: (source: Source, checked: boolean) => void;
     onAttach: (source: Source) => void;
+    onInstall: (source: Source) => void;
   } = $props();
 
   const install = $derived(installLabel(source.install));
@@ -23,6 +27,8 @@
   );
   const canAttach = $derived(supported && source.live);
   const codex = $derived(isCodexSource(source));
+  const dsh = $derived(isDshSource(source));
+  const canInstall = $derived(dsh && Boolean(source.profile) && source.install !== 'installed');
   const titleId = $derived(`source-title-${index}`);
   const helpId = $derived(`source-help-${index}`);
 
@@ -30,8 +36,10 @@
     if (codex && source.install !== 'installed')
       return 'Codex is not available or installed. Install Codex, then add or refresh sources.';
     if (source.install === 'installedWithoutPlugin' && !source.live)
-      return 'This DSH Web server is running without the WhaleRein plugin. Restart it with the plugin, then add or refresh sources.';
+      return 'This DSH Web server is running without the WhaleRein plugin. Install it, then restart this DSH profile.';
     if (!supported) return 'This source is not supported by this Hub release.';
+    if (dsh && source.install === 'installed' && !source.live)
+      return 'Plugin installed. Restart this DSH profile, then add or refresh sources.';
     if (!source.live) return 'Attach is available when this source is online.';
     if (source.install === 'installedWithoutPlugin')
       return 'Attaching prepares this profile with the WhaleRein plugin.';
@@ -62,18 +70,33 @@
       <span class="share-label">{source.checked ? 'Shared' : 'Not shared'}</span>
     </div>
     <div class="attach-control">
-      <Button
-        variant="secondary"
-        size="sm"
-        loading={attaching}
-        loadingLabel="Attaching…"
-        disabled={!canAttach || attaching}
-        aria-label={`Attach ${source.label}`}
-        aria-describedby={help ? helpId : undefined}
-        onclick={() => onAttach(source)}
-      >
-        Attach
-      </Button>
+      {#if canInstall}
+        <Button
+          variant="primary"
+          size="sm"
+          loading={installing}
+          loadingLabel="Installing…"
+          disabled={installing}
+          aria-label={`Install plugin for ${source.label}`}
+          aria-describedby={help ? helpId : undefined}
+          onclick={() => onInstall(source)}
+        >
+          Install plugin
+        </Button>
+      {:else}
+        <Button
+          variant="secondary"
+          size="sm"
+          loading={attaching}
+          loadingLabel="Attaching…"
+          disabled={!canAttach || attaching}
+          aria-label={`Attach ${source.label}`}
+          aria-describedby={help ? helpId : undefined}
+          onclick={() => onAttach(source)}
+        >
+          Attach
+        </Button>
+      {/if}
     </div>
   </div>
 
