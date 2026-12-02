@@ -313,6 +313,16 @@ export class AttachmentService {
     scopes.add(sessionId)
   }
 
+  // A shared scope must stay unfenced: another device may still hold a cache
+  // entry there, and a fence would invalidate it as collateral. Only the
+  // explicit session-gone path may fence a shared conversation.
+  #scopeHasOtherDevice(scope, deviceId) {
+    for (const [other, scopes] of this.#deviceScopes) {
+      if (other !== deviceId && scopes.has(scope)) return true
+    }
+    return false
+  }
+
   #verifyTtl(outcome) {
     return outcome === VERIFY_FOUND ? VERIFY_POSITIVE_TTL_MS : VERIFY_NEGATIVE_TTL_MS
   }
@@ -909,7 +919,14 @@ export class AttachmentService {
     const scopes = [...(this.#deviceScopes.get(deviceId) ?? [])]
     this.#deviceScopes.delete(deviceId)
     const evicted = this.#evictWhere(entry => entry.deviceId === deviceId)
-    for (const scope of scopes) this.#fenceScope(scope)
+    for (const scope of scopes) {
+      if (this.#scopeHasOtherDevice(scope, deviceId)) {
+        // Another device can still serve from this conversation. Evict only
+        // the revoked device's entry and let the session-gone path fence it.
+        continue
+      }
+      this.#fenceScope(scope)
+    }
     if (count > 0 || evicted > 0 || scopes.length > 0) {
       this.#log('info', 'attachment_device_revoked', {
         stage: 'cleanup', device: deviceId, count, cached: evicted, scopes: scopes.length,

@@ -38,6 +38,7 @@ function makeService({
     ['channel-2', { deviceId: 'device-2', channelId: 'channel-2' }],
   ])
   const logs = []
+  const revoked = new Set()
   const record = (level) => (event, fields = {}) => logs.push({ level, event, ...fields })
   const service = new AttachmentService({
     hostId: 'host-1',
@@ -46,7 +47,7 @@ function makeService({
       getChannel: (id) => channels.get(id) ?? null,
       getChannelReceive: () => ({ budget: { envelope_bytes: 16 * 1024 * 1024 } }),
     },
-    store: { isRevoked: () => false },
+    store: { isRevoked: (deviceId) => revoked.has(deviceId) },
     logger: { info: record('info'), warn: record('warn'), error: record('error'), debug: record('debug') },
     now: () => now,
     timers: false,
@@ -60,6 +61,7 @@ function makeService({
     adapter,
     relay,
     logs,
+    revoked,
     advance: (ms) => { now += ms },
   }
 }
@@ -248,6 +250,39 @@ test('device revocation fences only that device scopes and evicts its entries', 
   assert.equal(adapter.opens, 3)
   assert.equal(relay.calls.length, 3)
   assert.notEqual(oneAgain.object.object.object_id, one.object.object.object_id)
+})
+
+test('revoking one of two devices in a shared conversation evicts only that device without fencing', async () => {
+  const { service, adapter, relay, revoked } = makeService()
+  adapter.attach({ ref: 'a1', bytes: Buffer.from('device-one') })
+  adapter.attach({ ref: 'a2', bytes: Buffer.from('device-two') })
+  const one = await service.open(args())
+  const two = await service.open(args({ deviceId: 'device-2', channelId: 'channel-2', attachmentRef: 'a2' }))
+  assert.equal(service.describe().cached, 2)
+  assert.deepEqual(relay.fences, [])
+
+  revoked.add('device-1')
+  assert.equal(service.revokeDevice('device-1'), 0)
+  await service.flushFences()
+  assert.deepEqual(relay.fences, [], 'the shared conversation scope is not fenced')
+  assert.equal(service.describe().cached, 1, 'only the revoked device entry is evicted')
+  await assert.rejects(service.open(args()), (error) => error.code === 'forbidden')
+
+  // Device two keeps its object: a cache hit without a new upload or reserve.
+  const reserves = relay.calls.length
+  const twoAgain = await service.open(args({ deviceId: 'device-2', channelId: 'channel-2', attachmentRef: 'a2' }))
+  assert.equal(relay.calls.length, reserves)
+  assert.equal(twoAgain.object.object.object_id, two.object.object.object_id)
+})
+
+test('revoking the only device in a conversation fences that scope', async () => {
+  const { service, adapter, relay } = makeService()
+  adapter.attach({ ref: 'a1', bytes: Buffer.from('sole-device') })
+  await service.open(args())
+  assert.equal(service.revokeDevice('device-1'), 0)
+  await service.flushFences()
+  assert.deepEqual(relay.fences, ['s1'])
+  assert.equal(service.describe().cached, 0)
 })
 
 test('revokeScope fences one conversation and evicts every device entry in it', async () => {
