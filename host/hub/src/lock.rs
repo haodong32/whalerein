@@ -32,11 +32,7 @@ impl StateLock {
     /// [`HubError::StateLocked`].
     pub fn acquire(state_dir: &Path) -> HubResult<Self> {
         std::fs::create_dir_all(state_dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700))?;
-        }
+        crate::state_acl::secure_state_directory(state_dir).map_err(HubError::from)?;
         let path = state_dir.join("hub.lock");
         let file = OpenOptions::new()
             .create(true)
@@ -44,11 +40,7 @@ impl StateLock {
             .read(true)
             .write(true)
             .open(&path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        }
+        crate::state_acl::secure_state_file(&path).map_err(HubError::from)?;
         match Fs4FileExt::try_lock(&file) {
             Ok(()) => Ok(Self {
                 file: Mutex::new(Some(file)),

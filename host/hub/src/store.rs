@@ -29,6 +29,7 @@ use std::time::Duration;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
+use crate::state_acl::{secure_state_directory, secure_state_file};
 use crate::types::{
     ApprovalRequest, CapabilitySet, InstanceIdentity, PublicApprovalId, PublicQuestionId,
     PublicSessionId, QuestionOption, QuestionRequest, Rights, ServiceMode, SessionSummary,
@@ -635,40 +636,6 @@ fn sqlite_sidecar(path: &Path, suffix: &str) -> std::path::PathBuf {
     let mut value = path.as_os_str().to_os_string();
     value.push(suffix);
     std::path::PathBuf::from(value)
-}
-
-/// Create (or tighten) the one directory that owns all Host state.
-#[cfg(unix)]
-fn secure_state_directory(path: &Path) -> StoreResult<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-        .map_err(|error| StoreError::Corrupt(format!("state directory is not private: {error}")))
-}
-
-#[cfg(not(unix))]
-fn secure_state_directory(_path: &Path) -> StoreResult<()> {
-    Ok(())
-}
-
-/// Tighten one SQLite file (main, WAL or SHM) to owner-only access.
-///
-/// Missing files are expected: SQLite creates WAL/SHM lazily. A permission
-/// failure on an existing file is an opening error, never ignored.
-#[cfg(unix)]
-fn secure_state_file(path: &Path) -> StoreResult<()> {
-    use std::os::unix::fs::PermissionsExt;
-    match std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(StoreError::Corrupt(format!(
-            "state file permissions could not be secured: {error}"
-        ))),
-    }
-}
-
-#[cfg(not(unix))]
-fn secure_state_file(_path: &Path) -> StoreResult<()> {
-    Ok(())
 }
 
 impl Store {
