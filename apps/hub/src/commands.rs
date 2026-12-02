@@ -2,7 +2,7 @@
 
 use serde::Serialize;
 use tauri::{Manager, State};
-use whalerein_hub::{Availability, InstallState, Rights};
+use whalerein_hub::{CatalogInstance, DiscoveredSource, InstallState, Rights};
 
 use crate::service;
 use crate::state::AppState;
@@ -22,21 +22,286 @@ pub struct HubStatus {
     pub error: Option<String>,
 }
 
-#[derive(Serialize, Clone)]
+/// One agent as the remote-control switch needs it.
+///
+/// `id` is stable for the lifetime of a row: the catalog `public_id` once the
+/// agent is registered, otherwise the discovery registration key that the
+/// toggle command accepts.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct SourceRow {
-    pub registration: String,
+pub struct SourceView {
+    pub id: String,
     pub product: String,
     pub label: String,
-    /// DSH profile name for a plugin install action; absent for other products.
-    pub profile: Option<String>,
-    pub install: String,
-    pub live: bool,
-    /// Registered with this Hub authority. Discovery alone is never attached.
-    pub attached: bool,
-    pub checked: bool,
-    pub availability: String,
+    /// User-facing state: `ready`, `off`, `notRunning`, `needsSetup`,
+    /// `needsRestart`, `unsupported` or `error`.
+    pub status: String,
+    /// Registry checked (sharing) flag.
+    pub remote_enabled: bool,
+    pub can_toggle: bool,
+    /// Short next step or reason; never internal discovery vocabulary.
+    pub detail: Option<String>,
     pub capabilities: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceStatus {
+    Ready,
+    Off,
+    NotRunning,
+    NeedsSetup,
+    NeedsRestart,
+    Unsupported,
+    Error,
+}
+
+impl SourceStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Off => "off",
+            Self::NotRunning => "notRunning",
+            Self::NeedsSetup => "needsSetup",
+            Self::NeedsRestart => "needsRestart",
+            Self::Unsupported => "unsupported",
+            Self::Error => "error",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SourceState {
+    status: SourceStatus,
+    remote_enabled: bool,
+    can_toggle: bool,
+    detail: Option<&'static str>,
+}
+
+fn not_running() -> SourceState {
+    SourceState {
+        status: SourceStatus::NotRunning,
+        remote_enabled: false,
+        can_toggle: false,
+        detail: Some("Start this agent first."),
+    }
+}
+
+fn unsupported(detail: &'static str) -> SourceState {
+    SourceState {
+        status: SourceStatus::Unsupported,
+        remote_enabled: false,
+        can_toggle: false,
+        detail: Some(detail),
+    }
+}
+
+/// Status of a registered instance. The registry owns sharing state.
+fn registered_state(connected: bool, remote_enabled: bool) -> SourceState {
+    if connected {
+        SourceState {
+            status: if remote_enabled {
+                SourceStatus::Ready
+            } else {
+                SourceStatus::Off
+            },
+            remote_enabled,
+            can_toggle: true,
+            detail: None,
+        }
+    } else {
+        // Deliberate choice for a registered but offline agent: the row is
+        // `notRunning` and the switch is enabled only while it is checked.
+        // That lets the owner turn remote control off for an agent that is
+        // gone (otherwise checked state would be stranded), while a switch-on
+        // that could never succeed stays disabled. `remote_enabled` always
+        // reports the registry value rather than what the switch allows.
+        SourceState {
+            status: SourceStatus::NotRunning,
+            remote_enabled,
+            can_toggle: remote_enabled,
+            detail: Some("Start this agent first."),
+        }
+    }
+}
+
+/// Status of a discovered but unregistered candidate.
+fn candidate_state(product: &str, install: &InstallState, live: bool) -> SourceState {
+    let off = SourceState {
+        status: SourceStatus::Off,
+        remote_enabled: false,
+        can_toggle: true,
+        detail: None,
+    };
+    match product {
+        "dsh" => match install {
+            InstallState::Installed if live => off,
+            InstallState::Installed => SourceState {
+                status: SourceStatus::NeedsRestart,
+                remote_enabled: false,
+                can_toggle: false,
+                detail: Some("Restart this DSH profile to finish setup."),
+            },
+            // DSH discovery reports a running profile without the plugin as a
+            // not-yet-attachable candidate (`live: false`), because attachment
+            // requires a bridge announcement. Its presence still means the
+            // profile is running, so offer setup rather than "start it".
+            InstallState::InstalledWithoutPlugin => SourceState {
+                status: SourceStatus::NeedsSetup,
+                remote_enabled: false,
+                can_toggle: true,
+                detail: Some("Turn this on to install the WhaleRein plugin."),
+            },
+            InstallState::Unsupported => unsupported("This DSH installation is not supported."),
+            InstallState::NotInstalled => unsupported("DSH is not installed on this device."),
+        },
+        "codex" => match install {
+            InstallState::Installed if live => off,
+            InstallState::Installed => not_running(),
+            InstallState::NotInstalled => unsupported("Codex is not installed on this device."),
+            _ => unsupported("This Codex installation is not supported."),
+        },
+        _ => unsupported("This agent type is not supported yet."),
+    }
+}
+
+/// Build the ordered list: registered catalog rows first, then discovered
+/// candidates that are not already represented by product + label.
+fn build_views(discovered: &[DiscoveredSource], catalog: &[CatalogInstance]) -> Vec<SourceView> {
+    let mut rows = Vec::with_capacity(catalog.len() + discovered.len());
+    for instance in catalog {
+        let matching = discovered.iter().find(|source| {
+            source.product_key == instance.product_key && source.candidate.label == instance.label
+        });
+        // A connected registration whose plugin is missing cannot be trusted;
+        // surface the inconsistency instead of offering a switch that lies.
+        let state = match matching {
+            Some(source)
+                if instance.connected && source.candidate.install != InstallState::Installed =>
+            {
+                SourceState {
+                    status: SourceStatus::Error,
+                    remote_enabled: instance.checked,
+                    can_toggle: false,
+                    detail: Some(
+                        "This agent reported an inconsistent state. Restart it and retry.",
+                    ),
+                }
+            }
+            _ => registered_state(instance.connected, instance.checked),
+        };
+        rows.push(SourceView {
+            id: instance.public_id.clone(),
+            product: instance.product_key.clone(),
+            label: instance.label.clone(),
+            status: state.status.as_str().to_string(),
+            remote_enabled: state.remote_enabled,
+            can_toggle: state.can_toggle,
+            detail: state.detail.map(str::to_string),
+            capabilities: instance.capabilities.clone(),
+        });
+    }
+    for source in discovered {
+        let represented = catalog.iter().any(|instance| {
+            instance.product_key == source.product_key && instance.label == source.candidate.label
+        });
+        if represented {
+            continue;
+        }
+        let state = candidate_state(
+            &source.product_key,
+            &source.candidate.install,
+            source.candidate.live,
+        );
+        rows.push(SourceView {
+            id: source.candidate.registration_key.clone(),
+            product: source.product_key.clone(),
+            label: source.candidate.label.clone(),
+            status: state.status.as_str().to_string(),
+            remote_enabled: false,
+            can_toggle: state.can_toggle,
+            detail: state.detail.map(str::to_string),
+            capabilities: Vec::new(),
+        });
+    }
+    rows
+}
+
+/// Find a cached discovery candidate by the registration key exposed as `id`.
+fn cached_source(state: &AppState, id: &str) -> Option<DiscoveredSource> {
+    let cache = state
+        .discovery
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache
+        .iter()
+        .find(|entry| entry.source.candidate.registration_key == id)
+        .map(|entry| entry.source.clone())
+}
+
+fn cache_sources(state: &AppState, discovered: &[DiscoveredSource]) {
+    let mut cache = state
+        .discovery
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *cache = discovered
+        .iter()
+        .cloned()
+        .map(|source| crate::state::Discovered { source })
+        .collect();
+}
+
+/// Resolve a registered instance by public id, then by product + label for a
+/// source whose `id` was a discovery registration key.
+fn registered_public_id(
+    catalog: &[CatalogInstance],
+    id: &str,
+    source: Option<&DiscoveredSource>,
+) -> Option<String> {
+    if let Some(instance) = catalog.iter().find(|instance| instance.public_id == id) {
+        return Some(instance.public_id.clone());
+    }
+    let source = source?;
+    catalog
+        .iter()
+        .find(|instance| {
+            instance.product_key == source.product_key && instance.label == source.candidate.label
+        })
+        .map(|instance| instance.public_id.clone())
+}
+
+/// Force one candidate row to `needsRestart`, adding the row when discovery no
+/// longer reports the process so the owner still sees the next step.
+fn mark_needs_restart(mut views: Vec<SourceView>, source: &DiscoveredSource) -> Vec<SourceView> {
+    let detail = "Restart this DSH profile to finish setup.";
+    if let Some(view) = views
+        .iter_mut()
+        .find(|view| view.product == source.product_key && view.label == source.candidate.label)
+    {
+        view.status = SourceStatus::NeedsRestart.as_str().to_string();
+        view.remote_enabled = false;
+        view.can_toggle = false;
+        view.detail = Some(detail.to_string());
+    } else {
+        views.push(SourceView {
+            id: source.candidate.registration_key.clone(),
+            product: source.product_key.clone(),
+            label: source.candidate.label.clone(),
+            status: SourceStatus::NeedsRestart.as_str().to_string(),
+            remote_enabled: false,
+            can_toggle: false,
+            detail: Some(detail.to_string()),
+            capabilities: Vec::new(),
+        });
+    }
+    views
+}
+
+async fn source_views(state: &AppState) -> Result<Vec<SourceView>, String> {
+    let hub = state.hub()?;
+    let discovered = hub.discover().await.map_err(|error| error.to_string())?;
+    let catalog = hub.owner_catalog().map_err(|error| error.to_string())?;
+    cache_sources(state, &discovered);
+    Ok(build_views(&discovered, &catalog))
 }
 
 #[derive(Serialize)]
@@ -52,23 +317,6 @@ pub struct PairingView {
 pub struct PairingStatus {
     pub state: String,
     pub detail: Option<String>,
-}
-
-fn availability(value: Availability) -> &'static str {
-    match value {
-        Availability::Online => "online",
-        Availability::Offline => "offline",
-        Availability::Stale => "stale",
-    }
-}
-
-fn install_state(value: &InstallState) -> &'static str {
-    match value {
-        InstallState::Installed => "installed",
-        InstallState::InstalledWithoutPlugin => "installedWithoutPlugin",
-        InstallState::NotInstalled => "notInstalled",
-        InstallState::Unsupported => "unsupported",
-    }
 }
 
 fn dsh_profile(label: &str) -> Option<String> {
@@ -107,93 +355,124 @@ pub fn hub_status(state: State<'_, AppState>) -> HubStatus {
 }
 
 #[tauri::command]
-pub async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceRow>, String> {
-    let hub = state.hub()?;
-    let discovered = hub.discover().await.map_err(|error| error.to_string())?;
-
-    // Discovery is read-only. A live candidate is registered only when the
-    // owner explicitly clicks Attach, which then verifies its identity.
-    let catalog = hub.owner_catalog().map_err(|error| error.to_string())?;
-    let mut rows: Vec<SourceRow> = Vec::new();
-    for instance in &catalog {
-        let install = discovered
-            .iter()
-            .find(|source| {
-                source.product_key == instance.product_key
-                    && source.candidate.label == instance.label
-            })
-            .map(|source| install_state(&source.candidate.install))
-            .unwrap_or("installed");
-        rows.push(SourceRow {
-            registration: instance.public_id.clone(),
-            product: instance.product_key.clone(),
-            label: instance.label.clone(),
-            profile: if instance.product_key == "dsh" {
-                dsh_profile(&instance.label)
-            } else {
-                None
-            },
-            install: install.to_string(),
-            live: instance.connected,
-            attached: true,
-            checked: instance.checked,
-            availability: availability(instance.availability).to_string(),
-            capabilities: instance.capabilities.clone(),
-        });
-    }
-
-    // Installed sources that are not registered yet stay visible so the owner
-    // can attach them explicitly. They are never silently checked.
-    for source in &discovered {
-        let already = rows
-            .iter()
-            .any(|row| row.product == source.product_key && row.label == source.candidate.label);
-        if !already {
-            rows.push(SourceRow {
-                registration: source.candidate.registration_key.clone(),
-                product: source.product_key.clone(),
-                label: source.candidate.label.clone(),
-                profile: if source.product_key == "dsh" {
-                    dsh_profile(&source.candidate.label)
-                } else {
-                    None
-                },
-                install: install_state(&source.candidate.install).to_string(),
-                live: source.candidate.live,
-                attached: false,
-                checked: false,
-                availability: if source.candidate.live {
-                    "online".to_string()
-                } else {
-                    "offline".to_string()
-                },
-                capabilities: Vec::new(),
-            });
-        }
-    }
-
-    {
-        let mut cache = state
-            .discovery
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *cache = discovered
-            .into_iter()
-            .map(|source| crate::state::Discovered { source })
-            .collect();
-    }
-
-    rows.sort_by(|left, right| {
-        left.product
-            .cmp(&right.product)
-            .then_with(|| left.label.cmp(&right.label))
-    });
-    Ok(rows)
+pub async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceView>, String> {
+    source_views(state.inner()).await
 }
 
 #[tauri::command]
-pub async fn refresh_sources(state: State<'_, AppState>) -> Result<Vec<SourceRow>, String> {
-    list_sources(state).await
+pub async fn refresh_sources(state: State<'_, AppState>) -> Result<Vec<SourceView>, String> {
+    source_views(state.inner()).await
+}
+
+/// Flip one agent's remote-control switch.
+///
+/// Enabling installs the DSH plugin when needed, registers the live agent and
+/// only then marks it checked. Disabling clears only the sharing flag; it never
+/// detaches or forgets the agent. Both paths return a freshly recomputed list.
+#[tauri::command]
+pub async fn set_source_remote_enabled(
+    state: State<'_, AppState>,
+    id: String,
+    enabled: bool,
+) -> Result<Vec<SourceView>, String> {
+    if enabled {
+        enable_source(state.inner(), &id).await
+    } else {
+        disable_source(state.inner(), &id).await
+    }
+}
+
+async fn enable_source(state: &AppState, id: &str) -> Result<Vec<SourceView>, String> {
+    let hub = state.hub()?;
+    let mut candidate = cached_source(state, id);
+    let catalog = hub.owner_catalog().map_err(|error| error.to_string())?;
+    let registered = catalog.iter().any(|instance| instance.public_id == id);
+    if !registered && candidate.is_none() {
+        return Err("This agent is not available. Refresh and try again.".to_string());
+    }
+
+    // A catalog row already passed verified registration, so its plugin is
+    // installed. Only an unregistered discovery candidate can need setup.
+    if !registered {
+        let source = candidate
+            .clone()
+            .ok_or_else(|| "This agent is not available. Refresh and try again.".to_string())?;
+        if source.product_key == "dsh" && source.candidate.install != InstallState::Installed {
+            let profile = dsh_profile(&source.candidate.label)
+                .ok_or_else(|| "The DSH profile could not be read from this agent.".to_string())?;
+            let dsh = state
+                .dsh()
+                .ok_or_else(|| "the DSH adapter is not available in this build".to_string())?;
+            let restart_required = match dsh.install_plugin(&profile).await {
+                whalerein_hub_dsh::InstallOutcome::Installed { restart_required } => {
+                    restart_required
+                }
+                whalerein_hub_dsh::InstallOutcome::AlreadyInstalled => false,
+                whalerein_hub_dsh::InstallOutcome::Unsupported { detail }
+                | whalerein_hub_dsh::InstallOutcome::Failed { detail } => return Err(detail),
+            };
+            if restart_required || !source.candidate.live {
+                let views = source_views(state).await?;
+                return Ok(mark_needs_restart(views, &source));
+            }
+            // Installing into a live profile can expose the bridge without a
+            // process restart. Rediscover and continue with the fresh row.
+            let discovered = hub.discover().await.map_err(|error| error.to_string())?;
+            cache_sources(state, &discovered);
+            match discovered
+                .iter()
+                .find(|entry| {
+                    entry.product_key == source.product_key
+                        && entry.candidate.label == source.candidate.label
+                })
+                .filter(|entry| entry.candidate.live)
+            {
+                Some(fresh) => candidate = Some(fresh.clone()),
+                None => {
+                    let views = build_views(&discovered, &catalog);
+                    return Ok(mark_needs_restart(views, &source));
+                }
+            }
+        }
+    }
+
+    if !registered {
+        let source = candidate
+            .as_ref()
+            .ok_or_else(|| "This agent is not available. Refresh and try again.".to_string())?;
+        let already_registered = catalog.iter().any(|instance| {
+            instance.product_key == source.product_key && instance.label == source.candidate.label
+        });
+        if !already_registered {
+            if !source.candidate.live {
+                return Err("Start this agent first.".to_string());
+            }
+            hub.attach(source)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+    }
+
+    let catalog = hub.owner_catalog().map_err(|error| error.to_string())?;
+    let public_id = registered_public_id(&catalog, id, candidate.as_ref()).ok_or_else(|| {
+        "The agent could not be registered. Start it again and retry.".to_string()
+    })?;
+    hub.set_checked(&public_id, true)
+        .map_err(|error| error.to_string())?;
+    source_views(state).await
+}
+
+async fn disable_source(state: &AppState, id: &str) -> Result<Vec<SourceView>, String> {
+    let hub = state.hub()?;
+    let candidate = cached_source(state, id);
+    let catalog = hub.owner_catalog().map_err(|error| error.to_string())?;
+    if let Some(public_id) = registered_public_id(&catalog, id, candidate.as_ref()) {
+        hub.set_checked(&public_id, false)
+            .map_err(|error| error.to_string())?;
+    }
+    // An unknown or never-registered id is already off. Recompute anyway so
+    // this path is idempotent and still returns authoritative state.
+    source_views(state).await
 }
 
 #[derive(Serialize)]
@@ -222,10 +501,7 @@ pub async fn install_dsh_plugin(
     match outcome {
         whalerein_hub_dsh::InstallOutcome::Installed { restart_required } => Ok(DshInstallView {
             state: "installed".to_string(),
-            detail: Some(
-                "Plugin installed. Restart this DSH profile, then Add or refresh sources."
-                    .to_string(),
-            ),
+            detail: Some("Plugin installed. Restart this DSH profile to finish setup.".to_string()),
             restart_required,
         }),
         whalerein_hub_dsh::InstallOutcome::AlreadyInstalled => Ok(DshInstallView {
@@ -242,6 +518,8 @@ pub async fn install_dsh_plugin(
     }
 }
 
+/// Low-level registry flag. Kept for diagnostics; the primary UI uses
+/// [`set_source_remote_enabled`], which installs and registers as needed.
 #[tauri::command]
 pub fn set_checked(
     state: State<'_, AppState>,
@@ -254,6 +532,8 @@ pub fn set_checked(
         .map_err(|error| error.to_string())
 }
 
+/// Low-level registration step without the install/check flow. Kept for
+/// diagnostics; the primary UI uses [`set_source_remote_enabled`].
 #[tauri::command]
 pub async fn attach_source(state: State<'_, AppState>, registration: String) -> Result<(), String> {
     let hub = state.hub()?;
@@ -600,5 +880,261 @@ mod source_profile_tests {
         );
         assert_eq!(dsh_profile("Codex"), None);
         assert_eq!(dsh_profile("DSH · "), None);
+    }
+}
+
+#[cfg(test)]
+mod source_view_tests {
+    use super::*;
+    use whalerein_hub::{Availability, DiscoveryCandidate, EndpointRef, StoreKind};
+
+    fn discovered(
+        product: &str,
+        label: &str,
+        install: InstallState,
+        live: bool,
+    ) -> DiscoveredSource {
+        DiscoveredSource {
+            product_key: product.to_string(),
+            candidate: DiscoveryCandidate {
+                registration_key: format!("key-{label}"),
+                label: label.to_string(),
+                endpoint: EndpointRef {
+                    fingerprint: format!("fingerprint-{label}"),
+                    descriptor: String::new(),
+                },
+                store: StoreKind::Isolated,
+                install,
+                live,
+            },
+        }
+    }
+
+    fn catalog_instance(
+        public_id: &str,
+        product: &str,
+        label: &str,
+        connected: bool,
+        checked: bool,
+    ) -> CatalogInstance {
+        CatalogInstance {
+            public_id: public_id.to_string(),
+            product_key: product.to_string(),
+            label: label.to_string(),
+            availability: if connected {
+                Availability::Online
+            } else {
+                Availability::Offline
+            },
+            store: StoreKind::Isolated,
+            capabilities: vec!["sessions".to_string()],
+            visibility_generation: 1,
+            connected,
+            checked,
+        }
+    }
+
+    #[test]
+    fn registered_status_keeps_sharing_state_and_guards_dead_agents() {
+        let ready = registered_state(true, true);
+        assert_eq!(ready.status, SourceStatus::Ready);
+        assert!(ready.remote_enabled);
+        assert!(ready.can_toggle);
+        assert_eq!(ready.detail, None);
+
+        let off = registered_state(true, false);
+        assert_eq!(off.status, SourceStatus::Off);
+        assert!(!off.remote_enabled);
+        assert!(off.can_toggle);
+        assert_eq!(off.detail, None);
+
+        // An offline agent can still be turned off when it was on, but a
+        // switch-on that could never succeed is disabled.
+        let dead_checked = registered_state(false, true);
+        assert_eq!(dead_checked.status, SourceStatus::NotRunning);
+        assert!(dead_checked.remote_enabled);
+        assert!(dead_checked.can_toggle);
+        assert_eq!(dead_checked.detail, Some("Start this agent first."));
+
+        let dead_unchecked = registered_state(false, false);
+        assert_eq!(dead_unchecked.status, SourceStatus::NotRunning);
+        assert!(!dead_unchecked.remote_enabled);
+        assert!(!dead_unchecked.can_toggle);
+        assert_eq!(dead_unchecked.detail, Some("Start this agent first."));
+    }
+
+    #[test]
+    fn candidate_status_maps_every_supported_product_state() {
+        let dsh_ready = candidate_state("dsh", &InstallState::Installed, true);
+        assert_eq!(dsh_ready.status, SourceStatus::Off);
+        assert!(dsh_ready.can_toggle);
+        assert_eq!(dsh_ready.detail, None);
+
+        let dsh_restart = candidate_state("dsh", &InstallState::Installed, false);
+        assert_eq!(dsh_restart.status, SourceStatus::NeedsRestart);
+        assert!(!dsh_restart.can_toggle);
+        assert_eq!(
+            dsh_restart.detail,
+            Some("Restart this DSH profile to finish setup.")
+        );
+
+        let dsh_setup = candidate_state("dsh", &InstallState::InstalledWithoutPlugin, true);
+        assert_eq!(dsh_setup.status, SourceStatus::NeedsSetup);
+        assert!(dsh_setup.can_toggle);
+        assert_eq!(
+            dsh_setup.detail,
+            Some("Turn this on to install the WhaleRein plugin.")
+        );
+
+        let dsh_idle = candidate_state("dsh", &InstallState::InstalledWithoutPlugin, false);
+        assert_eq!(dsh_idle.status, SourceStatus::NeedsSetup);
+        assert!(dsh_idle.can_toggle);
+        assert_eq!(
+            dsh_idle.detail,
+            Some("Turn this on to install the WhaleRein plugin.")
+        );
+
+        let dsh_unsupported = candidate_state("dsh", &InstallState::Unsupported, true);
+        assert_eq!(dsh_unsupported.status, SourceStatus::Unsupported);
+        assert!(!dsh_unsupported.can_toggle);
+
+        assert_eq!(
+            candidate_state("codex", &InstallState::Installed, true).status,
+            SourceStatus::Off
+        );
+        assert_eq!(
+            candidate_state("codex", &InstallState::Installed, false).status,
+            SourceStatus::NotRunning
+        );
+        assert_eq!(
+            candidate_state("codex", &InstallState::NotInstalled, false).status,
+            SourceStatus::Unsupported
+        );
+        assert_eq!(
+            candidate_state("other", &InstallState::Installed, true).status,
+            SourceStatus::Unsupported
+        );
+
+        // Only ready / off / needsSetup may be toggled.
+        assert!(dsh_idle.can_toggle);
+        for state in [
+            dsh_restart,
+            dsh_unsupported,
+            candidate_state("codex", &InstallState::Installed, false),
+            candidate_state("codex", &InstallState::NotInstalled, false),
+            candidate_state("other", &InstallState::Installed, true),
+        ] {
+            assert!(!state.can_toggle);
+        }
+    }
+
+    #[test]
+    fn list_rows_use_public_ids_and_hide_duplicate_candidates() {
+        let label = "DSH · web · :3080";
+        let catalog = vec![catalog_instance("public-dsh", "dsh", label, true, true)];
+        let candidates = vec![
+            discovered("dsh", label, InstallState::Installed, true),
+            discovered("codex", "Codex", InstallState::Installed, true),
+            discovered(
+                "dsh",
+                "DSH · work · :3081",
+                InstallState::InstalledWithoutPlugin,
+                true,
+            ),
+        ];
+
+        let views = build_views(&candidates, &catalog);
+        assert_eq!(views.len(), 3);
+
+        // Catalog rows come first with the public id and registry capabilities.
+        assert_eq!(views[0].id, "public-dsh");
+        assert_eq!(views[0].status, "ready");
+        assert!(views[0].remote_enabled);
+        assert_eq!(views[0].capabilities, vec!["sessions".to_string()]);
+
+        // Unregistered candidates expose the registration key the toggle takes.
+        assert_eq!(views[1].id, "key-Codex");
+        assert_eq!(views[1].product, "codex");
+        assert_eq!(views[1].status, "off");
+        assert!(!views[1].remote_enabled);
+        assert!(views[1].can_toggle);
+
+        assert_eq!(views[2].id, "key-DSH · work · :3081");
+        assert_eq!(views[2].status, "needsSetup");
+        assert!(views[2].can_toggle);
+    }
+
+    #[test]
+    fn connected_registration_with_missing_plugin_is_an_error_state() {
+        let label = "DSH · web · :3080";
+        let catalog = vec![catalog_instance("public-dsh", "dsh", label, true, true)];
+        let candidates = vec![discovered(
+            "dsh",
+            label,
+            InstallState::InstalledWithoutPlugin,
+            true,
+        )];
+
+        let views = build_views(&candidates, &catalog);
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].status, "error");
+        assert!(!views[0].can_toggle);
+        assert!(views[0].detail.is_some());
+    }
+
+    #[test]
+    fn restart_override_updates_or_keeps_the_row_visible() {
+        let label = "DSH · web · :3080";
+        let source = discovered("dsh", label, InstallState::Installed, false);
+
+        let kept = mark_needs_restart(Vec::new(), &source);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, "key-DSH · web · :3080");
+        assert_eq!(kept[0].status, "needsRestart");
+        assert!(!kept[0].remote_enabled);
+        assert!(!kept[0].can_toggle);
+        assert_eq!(
+            kept[0].detail.as_deref(),
+            Some("Restart this DSH profile to finish setup.")
+        );
+
+        let catalog = vec![catalog_instance("public-dsh", "dsh", label, true, true)];
+        let updated = mark_needs_restart(build_views(&[], &catalog), &source);
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].id, "public-dsh");
+        assert_eq!(updated[0].status, "needsRestart");
+        assert!(!updated[0].remote_enabled);
+    }
+
+    #[test]
+    fn unregistered_ids_resolve_to_nothing_so_disabling_is_idempotent() {
+        let label = "DSH · web · :3080";
+        let catalog = vec![catalog_instance("public-dsh", "dsh", label, true, true)];
+        let source = discovered("dsh", label, InstallState::Installed, true);
+
+        assert_eq!(
+            registered_public_id(&catalog, "public-dsh", None).as_deref(),
+            Some("public-dsh")
+        );
+        assert_eq!(
+            registered_public_id(&catalog, "key-DSH · web · :3080", Some(&source)).as_deref(),
+            Some("public-dsh")
+        );
+        // A never-registered id has no checked flag to clear, so
+        // disable_source recomputes the unchanged list.
+        assert_eq!(
+            registered_public_id(
+                &catalog,
+                "unknown",
+                Some(&discovered(
+                    "dsh",
+                    "DSH · other",
+                    InstallState::Installed,
+                    true
+                ))
+            ),
+            None
+        );
+        assert_eq!(registered_public_id(&[], "unknown", None), None);
     }
 }

@@ -22,6 +22,7 @@ fn main() {
             commands::hub_status,
             commands::list_sources,
             commands::refresh_sources,
+            commands::set_source_remote_enabled,
             commands::set_checked,
             commands::attach_source,
             commands::install_dsh_plugin,
