@@ -316,7 +316,8 @@ fn redact_assignments(input: &str) -> String {
 
 /// One indented block that continues a sensitive assignment value.
 struct Continuation {
-    /// Byte length from the value position through the first line's indent.
+    /// Byte length from the value position through the header line and the
+    /// first content line's indent.
     prefix_len: usize,
     /// Byte length of the consumed block, excluding the following line break.
     consumed: usize,
@@ -332,9 +333,11 @@ struct Continuation {
 /// ```
 ///
 /// and a YAML block scalar (`password: |`) place the secret in indented
-/// continuation lines. Blank lines are allowed inside the block. A non-indented
-/// line ends it. The first line break and indent are preserved so the shape of
-/// the surrounding text is unchanged.
+/// continuation lines. A block scalar header may carry a trailing comment
+/// (`password: |2 # note`); the comment ends the header line but does not end
+/// the block. Blank lines are allowed inside the block. A non-indented line
+/// ends it. The header, first line break and indent are preserved so the shape
+/// of the surrounding text is unchanged.
 fn continuation_block(input: &str) -> Option<Continuation> {
     let mut cursor = 0;
     while let Some(character) = input[cursor..].chars().next() {
@@ -343,6 +346,9 @@ fn continuation_block(input: &str) -> Option<Continuation> {
         } else {
             break;
         }
+    }
+    if input[cursor..].starts_with('#') {
+        cursor += line_content_len(&input[cursor..]);
     }
     cursor += line_break_len(&input[cursor..])?;
 
@@ -403,8 +409,27 @@ fn line_break_len(input: &str) -> Option<usize> {
 }
 
 /// YAML block scalar indicators introduce an indented multiline value.
+///
+/// A block scalar header is `|` or `>` followed by an optional chomping
+/// indicator (`+` or `-`) and an optional explicit indentation indicator
+/// (`1`-`9`), in either order. YAML permits all of `|`, `|-`, `|+`, `|2`,
+/// `|2-`, `|-2`, `|+2`, `>2`, `>2+`, and so on; every such form must consume
+/// its indented body so a multiline secret cannot bypass redaction.
 fn is_block_scalar(value: &str) -> bool {
-    matches!(value.trim(), "|" | ">" | "|-" | ">-" | "|+" | ">+")
+    let mut characters = value.trim().chars();
+    if !matches!(characters.next(), Some('|' | '>')) {
+        return false;
+    }
+    let mut chomping = false;
+    let mut indentation = false;
+    for character in characters {
+        match character {
+            '+' | '-' if !chomping => chomping = true,
+            '1'..='9' if !indentation => indentation = true,
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// Return one assignment value and its byte length. Header values can contain
@@ -702,5 +727,92 @@ mod tests {
         let crlf = redact_text("password:\r\n  hunter2\r\nnext=ok");
         assert!(!crlf.contains("hunter2"), "{crlf}");
         assert_eq!(redact_text(&crlf), crlf);
+    }
+
+    #[test]
+    fn diagnostics_redacts_yaml_block_scalar_indentation_indicators() {
+        // YAML allows the chomping indicator and the explicit indentation
+        // indicator in either order. Every form opens a block scalar body, so
+        // the body must be consumed rather than merely its header.
+        for indicator in [
+            "|2", "|2-", "|-2", "|2+", "|+2", "|9", ">2", ">2-", ">-2", ">+2",
+        ] {
+            let input = format!("password: {indicator}\n  block-secret\nnext=ok");
+            let output = redact_text(&input);
+            assert!(
+                !output.contains("block-secret"),
+                "{indicator} leaked its body: {output}"
+            );
+            assert!(output.contains("next=ok"), "{indicator}: {output}");
+            assert_eq!(
+                redact_text(&output),
+                output,
+                "{indicator} is not idempotent: {output}"
+            );
+        }
+
+        // Digits outside YAML's `1`-`9` indentation range, repeated indicators
+        // and unrelated text are not block scalar headers.
+        for value in ["|0", "|10", "|+-", "|-+", "|22", "x|2", ""] {
+            assert!(
+                !is_block_scalar(value),
+                "{value} must not be a block scalar"
+            );
+        }
+
+        // Non-sensitive keys keep their block scalars, and a plain scalar that
+        // merely contains `|` is not a block scalar.
+        for untouched in [
+            "note: |2\n  visible\nnext=ok",
+            "summary: >-\n  visible prose\nnext=ok",
+            "query: a|b\nnext=ok",
+            "token_count: 3\nmonkey: banana\nsort_key: name",
+        ] {
+            assert_eq!(redact_text(untouched), untouched, "{untouched}");
+        }
+    }
+
+    #[test]
+    fn diagnostics_redacts_yaml_block_scalar_header_comments() {
+        // A comment terminates the block scalar header, not the block itself.
+        for header in [
+            "| # note",
+            "> # note",
+            "|2 # note",
+            "|2- # note",
+            "|-2 # note",
+            "|+2  # note",
+            ">2- # note",
+        ] {
+            let input = format!("password: {header}\n  comment-secret\nnext=ok");
+            let output = redact_text(&input);
+            assert!(
+                !output.contains("comment-secret"),
+                "{header} leaked its body: {output}"
+            );
+            assert!(
+                output.contains("# note"),
+                "{header} lost its header comment: {output}"
+            );
+            assert!(output.contains("next=ok"), "{header}: {output}");
+            assert_eq!(
+                redact_text(&output),
+                output,
+                "{header} is not idempotent: {output}"
+            );
+        }
+
+        // The comment must not re-enable redaction of unrelated following
+        // content, and a commented non-sensitive header stays intact.
+        let input = "password: | # note\n  secret-value\nnote: | # note\n  keep-me\nnext=ok";
+        let output = redact_text(input);
+        assert!(!output.contains("secret-value"), "{output}");
+        assert!(output.contains("note: | # note\n  keep-me"), "{output}");
+        assert_eq!(redact_text(&output), output, "not idempotent: {output}");
+
+        // A `#` in the value position is only a comment when whitespace
+        // separates it from the key, so `password=#hunter2` still redacts.
+        let output = redact_text("password=#hunter2");
+        assert!(!output.contains("hunter2"), "{output}");
     }
 }
