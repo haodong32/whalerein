@@ -14,7 +14,6 @@
 //!   cache lifetimes, default 30 s / 15 s.
 //! * `WHALEREIN_ATTACHMENT_VERIFY_CACHE_ENTRIES`: bounded verify cache, 4096.
 //! * `WHALEREIN_HUB_ATTACHMENT_CONCURRENCY`: request/upload task limit, 8.
-//! * `WHALEREIN_HUB_METRICS_ADDR`: loopback Prometheus listener, disabled
 //!   unless set.
 
 use std::collections::HashMap;
@@ -38,10 +37,17 @@ use super::crypto::{
     channel_prologue, request_aad, CryptoError, HostIdentity, NoiseSession, RequestAad,
     SecureChannel,
 };
+use crate::observe::metrics::HubMetrics;
+use crate::observe::Diagnostics;
+use crate::runtime::channel::{ChannelRegistry, RegistryError};
+use crate::runtime::{
+    channel_counts_by_source, source_state, watch_counts_by_source, BuildInfo, CloudState,
+    CloudStatus, ErrorLayer, RecentError, RuntimeSnapshot, SourceStatus,
+};
 use crate::{
     Availability, DeviceId, Hub, HubError, OperationKind, OperationPayload, OperationTarget,
     PublicApprovalId, PublicQuestionId, PublicSessionId, ReceiptState, RoutedOperation,
-    CURRENT_PROTOCOL_VERSION,
+    ServiceMode, CURRENT_PROTOCOL_VERSION,
 };
 
 /// Relay epoch this Host implements.
@@ -148,20 +154,6 @@ pub struct CloudRouteProof {
     pub environment: String,
     pub signing_public_key: Vec<u8>,
     pub noise_public_key: Vec<u8>,
-}
-
-struct WatchEntry {
-    device: String,
-    channel_id: String,
-    session: String,
-    cancel: tokio::sync::oneshot::Sender<()>,
-}
-
-struct ChannelEntry {
-    device: String,
-    grant_id: String,
-    channel: Arc<SecureChannel>,
-    last_used_unix_ms: i64,
 }
 
 /// One effective attachment object lifetime.
@@ -626,8 +618,13 @@ pub struct HostRouter {
     pending: Mutex<HashMap<String, Pending>>,
     pairing_pending: Mutex<HashMap<String, PairingPending>>,
     completed_pairings: Mutex<HashMap<String, CompletedPairing>>,
-    channels: Mutex<HashMap<String, ChannelEntry>>,
-    watches: Arc<Mutex<HashMap<String, WatchEntry>>>,
+    channel_registry: Arc<ChannelRegistry>,
+    /// Process diagnostics ring, installed by the app runtime. Optional so an
+    /// embedded router can run without observation.
+    diagnostics: Mutex<Option<Arc<Diagnostics>>>,
+    /// Process metrics, installed by the app runtime. Kept separate from the
+    /// attachment-only [`AttachmentMetrics`] so both surfaces stay explicit.
+    hub_metrics: Mutex<Option<Arc<HubMetrics>>>,
     authority_public_key: Mutex<Option<[u8; 32]>>,
     session_authorities: Mutex<HashMap<String, whalerein_proto::ScopedAuthority>>,
     cloud_route: Mutex<Option<CloudRoute>>,
@@ -640,8 +637,6 @@ pub struct HostRouter {
     attachment_max_bytes: AtomicU64,
     verify_cache: Arc<crate::transport::attachment_verify_cache::AttachmentVerifyCache>,
     metrics: Arc<AttachmentMetrics>,
-    metrics_addr: Option<String>,
-    metrics_started: AtomicBool,
     maintenance_started: AtomicBool,
     #[cfg(test)]
     spool_fail_next: AtomicBool,
@@ -656,10 +651,6 @@ impl HostRouter {
             );
         }
         let metrics = Arc::new(AttachmentMetrics::default());
-        let metrics_addr = std::env::var("WHALEREIN_HUB_METRICS_ADDR")
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
         // Spool files live in a per-state-directory subdirectory of the Host
         // temporary directory. TMPDIR still controls the disk used for spooling
         // (so an ENOSPC drill is meaningful), while the state-dir-derived name
@@ -684,8 +675,9 @@ impl HostRouter {
             pending: Mutex::new(HashMap::new()),
             pairing_pending: Mutex::new(HashMap::new()),
             completed_pairings: Mutex::new(HashMap::new()),
-            channels: Mutex::new(HashMap::new()),
-            watches: Arc::new(Mutex::new(HashMap::new())),
+            channel_registry: Arc::new(ChannelRegistry::new()),
+            diagnostics: Mutex::new(None),
+            hub_metrics: Mutex::new(None),
             authority_public_key: Mutex::new(None),
             session_authorities: Mutex::new(HashMap::new()),
             cloud_route: Mutex::new(None),
@@ -704,39 +696,203 @@ impl HostRouter {
                 ),
             ),
             metrics,
-            metrics_addr,
-            metrics_started: AtomicBool::new(false),
             maintenance_started: AtomicBool::new(false),
             #[cfg(test)]
             spool_fail_next: AtomicBool::new(false),
         };
         router.ensure_maintenance();
-        router.ensure_metrics();
         router
-    }
-
-    /// Start the loopback metrics listener once when configured.
-    fn ensure_metrics(&self) {
-        let Some(addr) = self.metrics_addr.clone() else {
-            return;
-        };
-        if self.metrics_started.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            self.metrics_started.store(false, Ordering::SeqCst);
-            return;
-        };
-        let metrics = Arc::clone(&self.metrics);
-        runtime.spawn(async move {
-            super::attachment_metrics::serve_metrics_at(&addr, metrics).await;
-        });
     }
 
     /// Test seam for metrics produced by one router.
     #[cfg(test)]
     pub(crate) fn metrics_snapshot(&self) -> String {
         self.metrics.render()
+    }
+
+    /// Display-safe snapshot of the live channel and watch state owned by the
+    /// runtime. The snapshot carries opaque Host-local ids only.
+    pub fn channel_summaries(
+        &self,
+    ) -> (
+        Vec<crate::runtime::ChannelSummary>,
+        Vec<crate::runtime::WatchSummary>,
+    ) {
+        self.channel_registry.summaries()
+    }
+
+    /// Install the process diagnostics ring owned by the app runtime.
+    ///
+    /// The same ring backs `/debug/state`, the Host snapshot and doctor, so a
+    /// router-recorded transport or channel error is visible on every surface.
+    pub fn set_diagnostics(&self, diagnostics: Arc<Diagnostics>) {
+        *self
+            .diagnostics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(diagnostics);
+    }
+
+    /// Install the process metrics owned by the app runtime.
+    ///
+    /// The router reads cloud reconnects and the last ready timestamp from this
+    /// handle instead of synthesising them at snapshot time.
+    pub fn set_hub_metrics(&self, metrics: Arc<HubMetrics>) {
+        *self
+            .hub_metrics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(metrics);
+    }
+
+    fn diagnostics(&self) -> Option<Arc<Diagnostics>> {
+        self.diagnostics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn hub_metrics(&self) -> Option<Arc<HubMetrics>> {
+        self.hub_metrics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Recent diagnostic errors from the installed ring, newest first.
+    ///
+    /// An embedded router without an installed ring reports no errors; it never
+    /// fabricates an empty success.
+    pub fn recent_errors(&self) -> Vec<RecentError> {
+        self.diagnostics()
+            .map(|diagnostics| diagnostics.recent())
+            .unwrap_or_default()
+    }
+
+    /// Record one display-safe diagnostic and count it once.
+    ///
+    /// Callers pass a stable code and a redacted summary. The summary is
+    /// redacted again by [`Diagnostics`].
+    pub fn record_diagnostic(
+        &self,
+        code: impl Into<String>,
+        layer: ErrorLayer,
+        message: impl Into<String>,
+    ) {
+        let Some(diagnostics) = self.diagnostics() else {
+            return;
+        };
+        diagnostics.record_error(code, layer, None::<String>, message);
+        if let Some(metrics) = self.hub_metrics() {
+            metrics.record_error();
+            metrics.set_recent_errors(diagnostics.len() as u64);
+        }
+    }
+
+    /// Record one transport-layer diagnostic.
+    pub fn record_transport_error(&self, code: impl Into<String>, message: impl Into<String>) {
+        self.record_diagnostic(code, ErrorLayer::Transport, message);
+    }
+
+    /// Display-safe Cloud status derived from the service selection, the
+    /// installed route and the process metrics.
+    pub fn cloud_status(&self) -> CloudStatus {
+        let service = self.hub.service_status();
+        let route_ready = self
+            .cloud_route
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        let state = match service.mode {
+            None => CloudState::Disabled,
+            Some(ServiceMode::Standalone) => CloudState::Disabled,
+            Some(ServiceMode::Cloud) if route_ready => CloudState::Ready,
+            Some(ServiceMode::Cloud) => CloudState::Connecting,
+        };
+        let (reconnects, last_ready_unix_ms) = self
+            .hub_metrics()
+            .map(|metrics| {
+                (
+                    metrics.cloud_reconnects(),
+                    metrics.cloud_last_ready_unix_ms(),
+                )
+            })
+            .unwrap_or((0, None));
+        let last_error = self
+            .recent_errors()
+            .into_iter()
+            .find(|error| error.layer == ErrorLayer::Cloud);
+        CloudStatus {
+            state,
+            authority: service.authority,
+            reconnects,
+            last_ready_unix_ms,
+            last_error,
+        }
+    }
+
+    /// Build the canonical, display-safe runtime snapshot for diagnostics.
+    ///
+    /// Sources come from the checked catalog for this authenticated device,
+    /// channels and watches from the runtime registry, Cloud counters from the
+    /// installed metrics, and recent errors from the installed diagnostics ring.
+    /// Nothing here probes a directory or a source again. The catalog check runs
+    /// first, so a device without read rights receives the typed denial instead
+    /// of channel or Cloud facts.
+    fn runtime_snapshot(&self, device: &DeviceId) -> Result<RuntimeSnapshot, (ErrorCode, String)> {
+        let catalog = self.hub.catalog(device).map_err(hub_error)?;
+        let now = crate::util::now_unix_ms();
+        let cloud = self.cloud_status();
+        let (channels, watches) = self.channel_summaries();
+        let channel_counts = channel_counts_by_source(&channels);
+        let watch_counts = watch_counts_by_source(&watches);
+        let recent_errors = self.recent_errors();
+        let sources = catalog
+            .instances
+            .into_iter()
+            .map(|instance| {
+                let product = instance.product_key;
+                SourceStatus {
+                    channels: channel_counts.get(product.as_str()).copied().unwrap_or(0),
+                    watches: watch_counts.get(product.as_str()).copied().unwrap_or(0),
+                    product,
+                    label: instance.label,
+                    state: source_state(instance.connected, instance.availability),
+                    // The catalog carries no attach timestamp and the
+                    // diagnostics ring carries no source key, so these two stay
+                    // absent instead of being synthesised from snapshot time.
+                    last_attached_unix_ms: None,
+                    last_error: None,
+                }
+            })
+            .collect();
+        Ok(RuntimeSnapshot::at(
+            now,
+            BuildInfo::current(),
+            cloud,
+            sources,
+            channels,
+            watches,
+            recent_errors,
+        )
+        .with_started_at(crate::runtime::process_started_at_unix_ms()))
+    }
+
+    fn runtime_snapshot_response(
+        &self,
+        device: &DeviceId,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        let snapshot = self.runtime_snapshot(device)?;
+        let encoded = snapshot.to_json().map_err(|_| {
+            (
+                ErrorCode::Internal,
+                "runtime snapshot could not be encoded".to_string(),
+            )
+        })?;
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::RuntimeSnapshot(
+                whalerein_proto::RuntimeSnapshotView { snapshot: encoded },
+            )),
+            ..Default::default()
+        })
     }
 
     /// Start the attachment reaper once. Safe to call from synchronous and
@@ -763,6 +919,23 @@ impl HostRouter {
             .cloud_route
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(route);
+        self.note_cloud_ready();
+    }
+
+    /// Record one transition to a ready Cloud route.
+    pub(crate) fn note_cloud_ready(&self) {
+        let route_ready = self
+            .cloud_route
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        if !route_ready {
+            return;
+        }
+        if let Some(metrics) = self.hub_metrics() {
+            metrics.set_cloud_state(CloudState::Ready);
+            metrics.mark_cloud_ready(crate::util::now_unix_ms());
+        }
     }
 
     pub fn cloud_route_proof(&self) -> Option<CloudRouteProof> {
@@ -822,7 +995,6 @@ impl HostRouter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(access);
         self.ensure_maintenance();
-        self.ensure_metrics();
     }
 
     fn access(&self) -> Option<crate::transport::access::AccessClient> {
@@ -864,7 +1036,6 @@ impl HostRouter {
     /// without a result (a malformed self-status or an unknown device).
     pub async fn handle(&self, request: HostRequest) -> Option<HostResult> {
         self.ensure_maintenance();
-        self.ensure_metrics();
         if request.request_id.is_empty() || request.request_id.len() > 128 {
             return None;
         }
@@ -1530,71 +1701,20 @@ impl HostRouter {
         let channel = Arc::new(SecureChannel::new(request.channel_id.clone(), keys));
         let now = crate::util::now_unix_ms();
         self.prune(now);
-        // A reconnect always creates a fresh channel. Supersede every older
-        // channel for this Device, including a channel that reused the same
-        // id, so no watch can survive the connection it belongs to.
-        let superseded = {
-            let mut channels = self
-                .channels
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if channels
-                .get(&request.channel_id)
-                .is_some_and(|entry| entry.device != request.device_id)
-            {
-                return self.reply(
-                    &request,
-                    OnlineStatus::Rejected,
-                    ErrorCode::Conflict,
-                    "channel already installed",
-                );
-            }
-            // Each CLI process owns an independent channel. A reconnect may
-            // reclaim idle sibling channels, but never a channel that owns a
-            // live watch: a send and a watch must coexist for one Device.
-            let watched: std::collections::HashSet<String> = self
-                .watches
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .values()
-                .map(|entry| entry.channel_id.clone())
-                .collect();
-            let superseded: Vec<String> = channels
-                .iter()
-                .filter(|(channel_id, entry)| {
-                    *channel_id == &request.channel_id
-                        || (entry.device == request.device_id && !watched.contains(*channel_id))
-                })
-                .map(|(channel_id, _)| channel_id.clone())
-                .collect();
-            for channel_id in &superseded {
-                channels.remove(channel_id);
-            }
-            superseded
-        };
-        self.close_channel_watches(&superseded);
-        let mut channels = self
-            .channels
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if channels.contains_key(&request.channel_id) {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::Conflict,
-                "channel already installed",
-            );
+        // The registry owns replacement: a reused channel id replaces itself,
+        // while idle sibling channels for the same Device are reclaimed and a
+        // sibling with a live watch is left alone.
+        if let Err(error) = self.channel_registry.install(
+            &request.channel_id,
+            &request.device_id,
+            grant_id,
+            channel,
+            now,
+        ) {
+            let (code, detail) = channel_error(error);
+            self.record_diagnostic("channel_install_failed", ErrorLayer::Router, detail.clone());
+            return self.reply(&request, OnlineStatus::Rejected, code, &detail);
         }
-        channels.insert(
-            request.channel_id.clone(),
-            ChannelEntry {
-                device: request.device_id.clone(),
-                grant_id,
-                channel,
-                last_used_unix_ms: now,
-            },
-        );
-        drop(channels);
         self.reply_empty(&request, OnlineStatus::Succeeded)
     }
 
@@ -1621,12 +1741,7 @@ impl HostRouter {
                 );
             }
         }
-        if self
-            .channels
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains_key(&request.channel_id)
-        {
+        if self.channel_registry.contains(&request.channel_id) {
             return self.reply(
                 &request,
                 OnlineStatus::Rejected,
@@ -1818,40 +1933,19 @@ impl HostRouter {
                     OnlineStatus::Rejected,
                     ErrorCode::InvalidArgument,
                     "device id invalid",
-                )
+                );
             }
         };
-        let channel = {
-            let mut channels = self
-                .channels
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Some(entry) = channels.get_mut(&request.channel_id) else {
-                return self.reply(
-                    &request,
-                    OnlineStatus::Rejected,
-                    ErrorCode::Unauthorized,
-                    "channel is not installed",
-                );
-            };
-            if entry.device != request.device_id {
-                return self.reply(
-                    &request,
-                    OnlineStatus::Rejected,
-                    ErrorCode::Forbidden,
-                    "channel device mismatch",
-                );
+        let channel = match self.channel_registry.open_channel(
+            &request.channel_id,
+            &request.device_id,
+            crate::util::now_unix_ms(),
+        ) {
+            Ok(channel) => channel,
+            Err(error) => {
+                let (code, detail) = channel_error(error);
+                return self.reply(&request, OnlineStatus::Rejected, code, &detail);
             }
-            if entry.grant_id.is_empty() {
-                return self.reply(
-                    &request,
-                    OnlineStatus::Rejected,
-                    ErrorCode::Unauthorized,
-                    "channel has no grant",
-                );
-            }
-            entry.last_used_unix_ms = crate::util::now_unix_ms();
-            Arc::clone(&entry.channel)
         };
         let frame = match EncryptedFrame::decode(body.as_slice()) {
             Ok(frame) => frame,
@@ -1982,6 +2076,9 @@ impl HostRouter {
                 ..Default::default()
             }),
             request_payload::Payload::ListSources(_) => self.list_sources(device),
+            request_payload::Payload::GetRuntimeSnapshot(_) => {
+                self.runtime_snapshot_response(device)
+            }
             request_payload::Payload::ListSessions(list) => self.list_sessions(device, list).await,
             request_payload::Payload::WatchSession(watch) => {
                 self.watch_session(request, device, watch).await
@@ -2547,49 +2644,6 @@ impl HostRouter {
         })
     }
 
-    /// Remove every watch matching `predicate` without holding the map lock
-    /// while cancellation runs.
-    fn take_watches(
-        &self,
-        mut predicate: impl FnMut(&str, &WatchEntry) -> bool,
-    ) -> Vec<WatchEntry> {
-        let mut watches = self
-            .watches
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let ids: Vec<String> = watches
-            .iter()
-            .filter(|(watch_id, entry)| predicate(watch_id, entry))
-            .map(|(watch_id, _)| watch_id.clone())
-            .collect();
-        ids.into_iter()
-            .filter_map(|watch_id| watches.remove(&watch_id))
-            .collect()
-    }
-
-    fn cancel_watches(entries: Vec<WatchEntry>) {
-        for entry in entries {
-            let _ = entry.cancel.send(());
-        }
-    }
-
-    /// The single channel-close path: no watch may outlive the channel that
-    /// owns it. This runs when a reconnect replaces a channel, when a channel
-    /// expires, and when a revocation drops one.
-    fn close_channel_watches(&self, channel_ids: &[String]) {
-        let entries = self.take_watches(|_, entry| channel_ids.contains(&entry.channel_id));
-        Self::cancel_watches(entries);
-    }
-
-    /// The single replace path: a new watch for one Device session supersedes
-    /// the previous watch for that Device session, even when its client
-    /// disappeared without sending `UnwatchSession`.
-    fn replace_watches(&self, device: &str, session: &str) {
-        let entries =
-            self.take_watches(|_, entry| entry.device == device && entry.session == session);
-        Self::cancel_watches(entries);
-    }
-
     async fn watch_session(
         &self,
         request: &HostRequest,
@@ -2598,23 +2652,24 @@ impl HostRouter {
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let session = PublicSessionId::from_hex(&watch.session_id)
             .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))?;
-        // A replacement watch owns the Device session. Cancel the superseded
+        // A replacement watch owns the Device session. Release the superseded
         // entry before acquiring another permit so a client that disappeared
         // cannot leave a stale watch behind.
-        self.replace_watches(&request.device_id, session.as_str());
+        self.channel_registry
+            .prepare_watch(&request.device_id, session.as_str());
         let (channel, outbox) = {
-            let channels = self
-                .channels
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let entry = channels
-                .get(&request.channel_id)
-                .ok_or((ErrorCode::Unauthorized, "channel is not installed".into()))?;
-            if entry.device != request.device_id {
-                return Err((ErrorCode::Forbidden, "channel device mismatch".into()));
-            }
-            let channel = Arc::clone(&entry.channel);
-            drop(channels);
+            let channel = self
+                .channel_registry
+                .channel_for_watch(&request.channel_id, &request.device_id)
+                .map_err(|error| {
+                    let (code, detail) = channel_error(error);
+                    self.record_diagnostic(
+                        "watch_channel_rejected",
+                        ErrorLayer::Router,
+                        detail.clone(),
+                    );
+                    (code, detail)
+                })?;
             let outbox = self.outbox().ok_or((
                 ErrorCode::Unavailable,
                 "event transport is not ready".into(),
@@ -2651,48 +2706,22 @@ impl HostRouter {
         };
         // Re-check the channel while installing the entry. A reconnect may
         // have replaced this channel while the Hub watch was starting; the
-        // channel lock and the watch map share a fixed channels -> watches
-        // order so this cannot race a channel-close cleanup.
-        let superseded = {
-            let channels = self
-                .channels
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let entry = channels
-                .get(&request.channel_id)
-                .ok_or((ErrorCode::Unauthorized, "channel is not installed".into()))?;
-            if entry.device != request.device_id {
-                return Err((ErrorCode::Forbidden, "channel device mismatch".into()));
-            }
-            let mut watches = self
-                .watches
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let replaced: Vec<String> = watches
-                .iter()
-                .filter(|(_, existing)| {
-                    existing.device == request.device_id && existing.session == session.as_str()
-                })
-                .map(|(watch_id, _)| watch_id.clone())
-                .collect();
-            let mut superseded = Vec::with_capacity(replaced.len());
-            for watch_id in replaced {
-                if let Some(existing) = watches.remove(&watch_id) {
-                    superseded.push(existing);
-                }
-            }
-            watches.insert(
+        // registry checks the same state under the lock it inserts into, so a
+        // dead connection can never gain a live watch.
+        self.channel_registry
+            .install_watch(
                 watch_id.clone(),
-                WatchEntry {
-                    device: request.device_id.clone(),
-                    channel_id: request.channel_id.clone(),
-                    session: session.as_str().to_string(),
-                    cancel,
-                },
-            );
-            superseded
-        };
-        Self::cancel_watches(superseded);
+                &request.channel_id,
+                &request.device_id,
+                session.as_str(),
+                crate::util::now_unix_ms(),
+                cancel,
+            )
+            .map_err(|error| {
+                let (code, detail) = channel_error(error);
+                self.record_diagnostic("watch_install_failed", ErrorLayer::Router, detail.clone());
+                (code, detail)
+            })?;
         let context = WatchContext {
             outbox,
             channel,
@@ -2711,16 +2740,13 @@ impl HostRouter {
                 .session_instance(&request.device_id, session.as_str())
                 .unwrap_or_default(),
         };
-        let watches = Arc::clone(&self.watches);
+        let registry = Arc::clone(&self.channel_registry);
         let cleanup_id = watch_id.clone();
         tokio::spawn(async move {
             run_watch(handle.events, cancel_rx, context).await;
             // A watch whose source closed (withdrawn session, adapter drop)
             // removes itself so `CheckVersions` cannot observe a dead watch.
-            watches
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&cleanup_id);
+            registry.remove_watch(&cleanup_id, None);
         });
         let questions = watch
             .interests
@@ -2749,17 +2775,11 @@ impl HostRouter {
         request: &HostRequest,
         check: whalerein_proto::CheckVersions,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
-        let watch = self
-            .watches
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .find(|(_, entry)| {
-                entry.device == request.device_id
-                    && entry.channel_id == request.channel_id
-                    && entry.session == check.session_id
-            })
-            .map(|(watch_id, _)| watch_id.clone());
+        let watch = self.channel_registry.watch_for(
+            &request.device_id,
+            &request.channel_id,
+            &check.session_id,
+        );
         let Some(watch_id) = watch else {
             return Err((ErrorCode::NotFound, "watch is not active".into()));
         };
@@ -2790,10 +2810,8 @@ impl HostRouter {
         // another Device (or already replaced) is ignored, not removed. It
         // shares the one removal path so cancellation cannot drift from
         // replacement and channel close.
-        let entries = self.take_watches(|watch_id, entry| {
-            watch_id == unwatch.watch_id && entry.device == request.device_id
-        });
-        Self::cancel_watches(entries);
+        self.channel_registry
+            .remove_watch(&unwatch.watch_id, Some(&request.device_id));
         Ok(ResponsePayload::default())
     }
 
@@ -2856,7 +2874,7 @@ impl HostRouter {
                     return Err((
                         ErrorCode::SelectionRequired,
                         "multiple instances require a selection".into(),
-                    ))
+                    ));
                 }
             },
         };
@@ -3562,7 +3580,7 @@ impl HostRouter {
                 return AttachmentCacheLookup::Dead {
                     object_id,
                     reason: "sealed key",
-                }
+                };
             }
         };
         let metadata = match crate::transport::attachment_object::open_metadata(
@@ -3577,7 +3595,7 @@ impl HostRouter {
                 return AttachmentCacheLookup::Dead {
                     object_id,
                     reason: "sealed metadata",
-                }
+                };
             }
         };
         // The row lifetime and the referenced Access object lifetime are
@@ -4019,17 +4037,9 @@ impl HostRouter {
         // and drops channel state for the listed devices.
         match whalerein_proto::RevocationNotice::decode(request.body.as_slice()) {
             Ok(notice) => {
-                let mut channels = self
-                    .channels
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                channels.retain(|_, entry| !notice.device_ids.contains(&entry.device));
-                drop(channels);
                 // Revocation closes the same watch lifecycle as a channel
-                // close: remove the entry first, then cancel forwarding.
-                let revoked =
-                    self.take_watches(|_, entry| notice.device_ids.contains(&entry.device));
-                Self::cancel_watches(revoked);
+                // close, so both owned maps are cleaned in one registry pass.
+                self.channel_registry.revoke_devices(&notice.device_ids);
                 // A revoked grant must not keep byte-bearing attachment
                 // objects readable. Clean up out of band so the ack stays
                 // immediate.
@@ -4083,14 +4093,20 @@ impl HostRouter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
-        let channels: Vec<String> = self
-            .channels
+        self.channel_registry.reset();
+        // The first connection owns no earlier route; a later one is a
+        // reconnect for the same Cloud route, so count it once here. `run`
+        // calls this exactly once per reconnect, not per failed attempt.
+        let route_ready = self
+            .cloud_route
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .drain()
-            .map(|(channel_id, _)| channel_id)
-            .collect();
-        self.close_channel_watches(&channels);
+            .is_some();
+        if route_ready {
+            if let Some(metrics) = self.hub_metrics() {
+                metrics.record_cloud_reconnect();
+            }
+        }
     }
 
     /// Reap expired handshakes and channels (and their watches). The MQTT
@@ -4107,40 +4123,33 @@ impl HostRouter {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         pending.retain(|_, entry| entry.expires_at_unix_ms > now);
         drop(pending);
-        let mut channels = self
-            .channels
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut expired_channels = Vec::new();
-        channels.retain(|channel_id, entry| {
-            let keep = now - entry.last_used_unix_ms < 30 * 60_000;
-            if !keep {
-                expired_channels.push(channel_id.clone());
-            }
-            keep
-        });
-        drop(channels);
-        if !expired_channels.is_empty() {
-            self.close_channel_watches(&expired_channels);
-        }
+        self.channel_registry.prune(now);
     }
 
     #[cfg(test)]
     fn channel_count(&self) -> usize {
-        self.channels
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len()
+        self.channel_registry.channel_count()
     }
 
     #[cfg(test)]
     fn active_watch_ids(&self) -> Vec<String> {
-        self.watches
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .keys()
-            .cloned()
-            .collect()
+        self.channel_registry.active_watch_ids()
+    }
+
+    #[cfg(test)]
+    fn has_channel(&self, channel_id: &str) -> bool {
+        self.channel_registry.has_channel(channel_id)
+    }
+
+    #[cfg(test)]
+    fn close_channel_for_test(&self, channel_id: &str) {
+        self.channel_registry.close_channel(channel_id);
+    }
+
+    #[cfg(test)]
+    fn expire_channel_for_test(&self, channel_id: &str) {
+        self.channel_registry
+            .expire_channel_for_test(channel_id, crate::util::now_unix_ms());
     }
 
     fn reply(
@@ -4928,6 +4937,17 @@ fn map_operation(
             ErrorCode::UnsupportedCapability,
             "operation is not served by this Host".into(),
         )),
+    }
+}
+
+fn channel_error(error: RegistryError) -> (ErrorCode, String) {
+    match error {
+        RegistryError::UnknownChannel => {
+            (ErrorCode::Unauthorized, "channel is not installed".into())
+        }
+        RegistryError::DeviceMismatch => (ErrorCode::Forbidden, "channel device mismatch".into()),
+        RegistryError::MissingGrant => (ErrorCode::Unauthorized, "channel has no grant".into()),
+        RegistryError::ChannelConflict => (ErrorCode::Conflict, "channel already installed".into()),
     }
 }
 

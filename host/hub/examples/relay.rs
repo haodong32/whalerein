@@ -141,7 +141,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         keep_alive: Duration::from_secs(30),
         tls: None,
     };
-    tokio::spawn(mqtt::run(router, config, receiver));
+    tokio::spawn(mqtt::run(Arc::new(router), config, receiver));
     tokio::time::sleep(Duration::from_secs(1)).await;
 
     if let Ok(access) = std::env::var("WHALEREIN_HUB_ACCESS") {

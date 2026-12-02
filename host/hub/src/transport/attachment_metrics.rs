@@ -1,4 +1,4 @@
-//! Process-lifetime attachment metrics and a loopback Prometheus endpoint.
+//! Process-lifetime attachment counters included in the unified Hub metrics.
 //!
 //! The Host has no metrics registry dependency, so this module owns a small set
 //! of atomic counters and renders Prometheus text. Names and label values match
@@ -6,10 +6,6 @@
 //! host, device, session, attachment, object id, provider key or URL.
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::Arc;
-
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 
 /// Attachment counters rendered at `/metrics`.
 #[derive(Debug, Default)]
@@ -165,61 +161,6 @@ pub enum UploadFailureReason {
     Rejected,
 }
 
-/// Only a loopback listener may serve metrics.
-pub fn is_loopback_addr(addr: &str) -> bool {
-    let host = if let Some(rest) = addr.strip_prefix('[') {
-        rest.split(']').next().unwrap_or_default()
-    } else {
-        addr.rsplit_once(':').map(|(host, _)| host).unwrap_or(addr)
-    };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
-}
-
-/// Serve `/metrics` on an already-bound listener until the process exits.
-pub async fn serve_metrics(listener: TcpListener, metrics: Arc<AttachmentMetrics>) {
-    loop {
-        let Ok((mut stream, _)) = listener.accept().await else {
-            return;
-        };
-        let metrics = Arc::clone(&metrics);
-        tokio::spawn(async move {
-            let mut request = [0u8; 2048];
-            let Ok(read) = stream.read(&mut request).await else {
-                return;
-            };
-            let request = String::from_utf8_lossy(&request[..read]);
-            let path = request
-                .lines()
-                .next()
-                .and_then(|line| line.split_whitespace().nth(1))
-                .unwrap_or_default();
-            let (status, body) = if path == "/metrics" {
-                ("200 OK", metrics.render())
-            } else {
-                ("404 Not Found", String::new())
-            };
-            let response = format!(
-                "HTTP/1.1 {status}\r\ncontent-type: text/plain; version=0.0.4\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes()).await;
-            let _ = stream.shutdown().await;
-        });
-    }
-}
-
-/// Bind and serve one configured address. A bind failure is logged and ignored.
-pub async fn serve_metrics_at(addr: &str, metrics: Arc<AttachmentMetrics>) {
-    if !is_loopback_addr(addr) {
-        eprintln!("attachment metrics address is not loopback; refusing to bind");
-        return;
-    }
-    match TcpListener::bind(addr).await {
-        Ok(listener) => serve_metrics(listener, metrics).await,
-        Err(error) => eprintln!("attachment metrics listener failed: {error}"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,55 +195,5 @@ mod tests {
         // No identifier-shaped labels are emitted.
         assert!(!text.contains("host_id="));
         assert!(!text.contains("object_id="));
-    }
-
-    #[test]
-    fn only_loopback_addresses_are_accepted() {
-        assert!(is_loopback_addr("127.0.0.1:9464"));
-        assert!(is_loopback_addr("localhost:9464"));
-        assert!(is_loopback_addr("[::1]:9464"));
-        assert!(!is_loopback_addr("0.0.0.0:9464"));
-        assert!(!is_loopback_addr("10.0.0.2:9464"));
-    }
-
-    #[tokio::test]
-    async fn a_non_loopback_address_is_refused_without_binding() {
-        let metrics = Arc::new(AttachmentMetrics::default());
-        // Returns immediately instead of binding a public interface.
-        tokio::time::timeout(
-            std::time::Duration::from_millis(200),
-            serve_metrics_at("0.0.0.0:0", metrics),
-        )
-        .await
-        .expect("non-loopback bind is refused");
-    }
-
-    #[tokio::test]
-    async fn the_endpoint_serves_metrics_and_404s_other_paths() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let metrics = Arc::new(AttachmentMetrics::default());
-        metrics.cache_hit();
-        tokio::spawn(serve_metrics(listener, Arc::clone(&metrics)));
-
-        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        stream
-            .write_all(b"GET /metrics HTTP/1.1\r\nhost: localhost\r\n\r\n")
-            .await
-            .unwrap();
-        let mut response = Vec::new();
-        stream.read_to_end(&mut response).await.unwrap();
-        let response = String::from_utf8_lossy(&response);
-        assert!(response.starts_with("HTTP/1.1 200 OK"));
-        assert!(response.contains("whalerein_hub_attachment_cache_hits_total 1"));
-
-        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        stream
-            .write_all(b"GET /nope HTTP/1.1\r\nhost: localhost\r\n\r\n")
-            .await
-            .unwrap();
-        let mut response = Vec::new();
-        stream.read_to_end(&mut response).await.unwrap();
-        assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 404"));
     }
 }

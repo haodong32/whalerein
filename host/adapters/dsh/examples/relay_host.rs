@@ -210,7 +210,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         keep_alive: Duration::from_secs(30),
         tls: None,
     };
-    let mqtt_task = tokio::spawn(mqtt::run(router, config, receiver));
+    let mqtt_task = tokio::spawn(mqtt::run(Arc::new(router), config, receiver));
     // The MQTT loop connects asynchronously. Invitations retry until Access has
     // observed the Host, so no fixed startup delay is needed here.
 

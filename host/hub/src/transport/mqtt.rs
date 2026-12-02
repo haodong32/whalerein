@@ -150,16 +150,17 @@ fn outbound_message(
 
 /// Run the MQTT transport until `shutdown` changes.
 pub async fn run(
-    router: HostRouter,
+    router: Arc<HostRouter>,
     config: MqttConfig,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), MqttError> {
-    let router = Arc::new(router);
     let permits = Arc::new(Semaphore::new(request_concurrency()));
     let topics = Topics::new(router.host_id());
     let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::unbounded_channel();
     router.set_outbox(outbound_tx);
     let mut reconnecting = false;
+    // One outage produces one diagnostic, not one per retry attempt.
+    let mut reported_connection_failure = false;
     loop {
         if *shutdown.borrow() {
             return Ok(());
@@ -245,6 +246,8 @@ pub async fn run(
                             }
                             let _ = client.subscribe(&topics.self_status_request, QoS::AtLeastOnce).await;
                             ready = true;
+                            reported_connection_failure = false;
+                            router.note_cloud_ready();
                             let ready_body = host_ready(&router, false, connection_generation);
                             let result = HostResult {
                                 request_id: String::new(),
@@ -261,6 +264,10 @@ pub async fn run(
                                 .await
                             {
                                 eprintln!("HostReady publish failed: {error}");
+                                router.record_transport_error(
+                                    "transport_ready_publish_failed",
+                                    "the HostReady announcement could not be published",
+                                );
                             }
                         }
                         Ok(Event::Incoming(Incoming::Publish(publish))) => {
@@ -297,6 +304,13 @@ pub async fn run(
                         Ok(_) => {}
                         Err(error) => {
                             eprintln!("Host MQTT connection failed: {error}");
+                            if !reported_connection_failure {
+                                router.record_transport_error(
+                                    "transport_connection_failed",
+                                    "the relay connection failed; retrying",
+                                );
+                                reported_connection_failure = true;
+                            }
                             break;
                         }
                     }
@@ -466,7 +480,7 @@ mod retry_tests {
             keep_alive: Duration::from_secs(5),
             tls: None,
         };
-        let task = tokio::spawn(run(router, config, receiver));
+        let task = tokio::spawn(run(Arc::new(router), config, receiver));
         tokio::time::sleep(Duration::from_millis(150)).await;
         let _ = sender.send(true);
         let result = tokio::time::timeout(Duration::from_secs(5), task).await;

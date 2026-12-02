@@ -101,7 +101,7 @@ async fn host_publishes_ready_and_answers_over_mqtt() {
         keep_alive: Duration::from_secs(5),
         tls: None,
     };
-    let task = tokio::spawn(mqtt::run(router, config, shutdown_rx));
+    let task = tokio::spawn(mqtt::run(Arc::new(router), config, shutdown_rx));
 
     let mut options = MqttOptions::new("device-test", "127.0.0.1", broker.port);
     options.set_keep_alive(Duration::from_secs(5));

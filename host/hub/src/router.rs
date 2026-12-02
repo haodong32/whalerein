@@ -1825,6 +1825,12 @@ impl Hub {
         guard.release();
     }
 
+    /// Whether [`Hub::close`] already ran. Readiness uses this as its local
+    /// store/state probe without opening a second SQLite connection.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
     fn ensure_open(&self) -> HubResult<()> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(HubError::Closed);

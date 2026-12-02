@@ -2519,7 +2519,7 @@ async fn a_channel_close_releases_its_watch() {
         vec![watch_id.clone()],
         "a sibling channel must not close a live watch"
     );
-    router.close_channel_watches(&["channel-1".to_string()]);
+    router.close_channel_for_test("channel-1");
     assert!(
         router.active_watch_ids().is_empty(),
         "closing the owning channel must release its watch"
@@ -2559,21 +2559,91 @@ async fn a_channel_expiry_releases_its_watch() {
 
     // A disconnected Device never sends another request, so expiry (not a
     // later handshake) must be the path that releases its watch.
-    {
-        let mut channels = router
-            .channels
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for entry in channels.values_mut() {
-            entry.last_used_unix_ms = crate::util::now_unix_ms() - 31 * 60_000;
-        }
-    }
+    router.expire_channel_for_test("channel-1");
     router.prune_expired();
     assert_eq!(router.channel_count(), 0);
     assert!(
         router.active_watch_ids().is_empty(),
         "channel expiry must release its watch"
     );
+}
+
+#[tokio::test]
+async fn a_sibling_send_does_not_close_a_live_watch() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let watch_id = open_watch(&router, &mut device, "q-ss-watch", &session).await;
+
+    // A second connection for the same Device may carry ordinary queries, but
+    // it must not reclaim the channel that owns the observation.
+    reconnect(&router, &mut device, "channel-2").await;
+    assert_eq!(router.channel_count(), 2);
+    assert!(router.has_channel("channel-1"));
+    assert!(router.has_channel("channel-2"));
+
+    query(
+        &router,
+        &mut device,
+        "q-ss-ping",
+        RequestPayload {
+            payload: Some(request_payload::Payload::Ping(Ping {
+                client_time_unix_ms: 1,
+            })),
+        },
+    )
+    .await;
+
+    assert_eq!(
+        router.active_watch_ids(),
+        vec![watch_id],
+        "a send on a sibling channel must not kill the watch"
+    );
+}
+
+#[tokio::test]
+async fn an_idle_sibling_channel_is_reclaimed() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+
+    reconnect(&router, &mut device, "channel-2").await;
+
+    assert_eq!(router.channel_count(), 1);
+    assert!(!router.has_channel("channel-1"));
+    assert!(router.has_channel("channel-2"));
+}
+
+#[tokio::test]
+async fn closing_a_channel_releases_its_watch_permit() {
+    let (hub, router, mut device) = fixture_with_limits(crate::IsolationConfig {
+        max_watches_per_instance: 1,
+        ..Default::default()
+    })
+    .await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let watch_id = open_watch(&router, &mut device, "q-pr-watch", &session).await;
+    assert_eq!(router.active_watch_ids(), vec![watch_id]);
+
+    router.close_channel_for_test("channel-1");
+    for _ in 0..100 {
+        if router.active_watch_ids().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        router.active_watch_ids().is_empty(),
+        "closing the owner removes its watch"
+    );
+
+    // The only watch permit must be available again without a Hub restart.
+    reconnect(&router, &mut device, "channel-2").await;
+    let replacement = open_watch(&router, &mut device, "q-pr-replace", &session).await;
+    assert_eq!(router.active_watch_ids(), vec![replacement]);
 }
 
 #[tokio::test]
@@ -7892,4 +7962,100 @@ fn attachment_cache_key_is_stable_bounded_and_scope_sensitive() {
         ),
         "an opened-size fallback matches the equivalent byte-bearing identity"
     );
+}
+
+#[tokio::test]
+async fn runtime_snapshot_reads_installed_diagnostics_metrics_and_channels() {
+    use crate::observe::metrics::HubMetrics;
+    use crate::observe::Diagnostics;
+    use crate::runtime::{CloudState, ErrorLayer};
+
+    let (hub, router, mut device) = fixture().await;
+    let diagnostics = Arc::new(Diagnostics::new());
+    let metrics = Arc::new(HubMetrics::new());
+    router.set_diagnostics(Arc::clone(&diagnostics));
+    router.set_hub_metrics(Arc::clone(&metrics));
+
+    // Installing the route records the ready timestamp through the metrics
+    // handle; a reconnect is counted once per connection reset.
+    router.set_cloud_route(super::CloudRoute {
+        service: "service".into(),
+        environment: "local".into(),
+        node_id: "node-1".into(),
+        incarnation: "inc-1".into(),
+        generation: 3,
+    });
+    assert!(metrics.cloud_last_ready_unix_ms().is_some());
+    assert_eq!(metrics.cloud_state(), CloudState::Ready);
+    metrics.mark_cloud_ready(1_700_000_000_000);
+    router.reset_connection();
+    router.reset_connection();
+    assert_eq!(metrics.cloud_reconnects(), 2);
+
+    // One recorded diagnostic must count once, not once per observability
+    // surface.
+    router.record_transport_error(
+        "transport_connection_failed",
+        "the relay connection failed; retrying",
+    );
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(metrics.errors_total(), 1);
+
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let _watch = open_watch(&router, &mut device, "q-watch", &session).await;
+
+    let snapshot = router
+        .runtime_snapshot(&DeviceId::parse(PHONE).unwrap())
+        .expect("the granted device reads its snapshot");
+    assert_eq!(snapshot.cloud.state, CloudState::Ready);
+    assert_eq!(snapshot.cloud.reconnects, 2);
+    assert_eq!(snapshot.cloud.last_ready_unix_ms, Some(1_700_000_000_000));
+    assert!(snapshot
+        .recent_errors
+        .iter()
+        .any(|error| error.code == "transport_connection_failed"
+            && error.layer == ErrorLayer::Transport));
+    assert_eq!(snapshot.channels.len(), 1);
+    assert_eq!(snapshot.open_channels(), 1);
+    assert_eq!(snapshot.watches.len(), 1);
+    assert_eq!(snapshot.active_watches(), 1);
+    assert_eq!(snapshot.sources.len(), 1);
+    assert_eq!(snapshot.sources[0].product, "synthetic");
+    assert_eq!(
+        snapshot.sources[0].state,
+        crate::runtime::SourceState::Attached
+    );
+    assert_eq!(
+        snapshot.started_at_unix_ms,
+        crate::runtime::process_started_at_unix_ms()
+    );
+}
+
+#[tokio::test]
+async fn runtime_snapshot_without_observability_does_not_invent_readiness() {
+    use crate::runtime::CloudState;
+
+    let (_hub, router, _device) = fixture().await;
+    router.set_cloud_route(super::CloudRoute {
+        service: "service".into(),
+        environment: "local".into(),
+        node_id: "node-1".into(),
+        incarnation: "inc-1".into(),
+        generation: 3,
+    });
+
+    let snapshot = router
+        .runtime_snapshot(&DeviceId::parse(PHONE).unwrap())
+        .expect("the granted device reads its snapshot");
+    assert_eq!(snapshot.cloud.state, CloudState::Ready);
+    assert_eq!(snapshot.cloud.reconnects, 0);
+    assert_eq!(
+        snapshot.cloud.last_ready_unix_ms, None,
+        "no metrics handle must not fabricate a ready timestamp"
+    );
+    assert!(snapshot.recent_errors.is_empty());
+    assert!(snapshot.channels.is_empty());
+    assert!(snapshot.watches.is_empty());
 }
