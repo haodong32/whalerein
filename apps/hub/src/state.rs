@@ -3,13 +3,11 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::watch;
-
+use whalerein_hub::runtime::RuntimeSnapshot;
 use whalerein_hub::transport::crypto::HostIdentity;
-use whalerein_hub::transport::mqtt::{self, MqttConfig};
-use whalerein_hub::transport::router::HostRouter;
-use whalerein_hub::{AuthorityId, Hub, HubConfig, PairingInvitation, ServiceMode, ServiceStatus};
+use whalerein_hub::{AuthorityId, Hub, HubConfig, PairingInvitation, ServiceMode};
 
+use crate::runtime::Runtime;
 use crate::service::{
     self, CloudEnvironment, EnrollmentState, Mode, ServiceConfig, ServiceRuntime,
 };
@@ -27,40 +25,33 @@ pub struct PendingPairing {
 /// Shared tray state. The Hub is absent only when startup failed; the error is
 /// kept so the UI can explain the failure instead of crashing.
 pub struct AppState {
-    hub: Mutex<Option<Arc<Hub>>>,
+    runtime: Mutex<Option<Arc<Runtime>>>,
     startup_error: Mutex<Option<String>>,
     pub(crate) discovery: Mutex<Vec<Discovered>>,
     pub(crate) pairing: Mutex<Option<PendingPairing>>,
-    transport_shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
-    identity: Mutex<Option<Arc<HostIdentity>>>,
     service: Mutex<ServiceRuntime>,
     enrollment: Mutex<EnrollmentState>,
     enrollment_generation: AtomicU64,
     dsh: Mutex<Option<Arc<whalerein_hub_dsh::DshAdapter>>>,
-    supervisor_stop: Mutex<Option<watch::Sender<bool>>>,
-    supervisor_wake: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl AppState {
     pub fn new() -> Self {
         Self {
-            hub: Mutex::new(None),
+            runtime: Mutex::new(None),
             startup_error: Mutex::new(None),
             discovery: Mutex::new(Vec::new()),
             pairing: Mutex::new(None),
-            transport_shutdown: Mutex::new(None),
-            identity: Mutex::new(None),
             service: Mutex::new(ServiceRuntime::default()),
             enrollment: Mutex::new(EnrollmentState::default()),
             enrollment_generation: AtomicU64::new(0),
             dsh: Mutex::new(None),
-            supervisor_stop: Mutex::new(None),
-            supervisor_wake: Mutex::new(None),
         }
     }
 
-    pub fn hub(&self) -> Result<Arc<Hub>, String> {
-        self.hub
+    /// The running runtime, or the startup failure that prevented one.
+    fn runtime(&self) -> Result<Arc<Runtime>, String> {
+        self.runtime
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
@@ -73,32 +64,34 @@ impl AppState {
             })
     }
 
-    pub fn identity(&self) -> Option<Arc<HostIdentity>> {
-        self.identity
+    pub(crate) fn set_runtime(&self, runtime: Arc<Runtime>) {
+        *self
+            .runtime
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(runtime);
     }
 
-    pub fn set_supervisor(&self, stop: watch::Sender<bool>, wake: Arc<tokio::sync::Notify>) {
-        *self
-            .supervisor_stop
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(stop);
-        *self
-            .supervisor_wake
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(wake);
+    pub fn hub(&self) -> Result<Arc<Hub>, String> {
+        self.runtime().map(|runtime| runtime.hub())
+    }
+
+    pub fn identity(&self) -> Option<Arc<HostIdentity>> {
+        self.runtime().ok().map(|runtime| runtime.identity())
+    }
+
+    /// Canonical runtime status. Every UI status command projects this value.
+    pub fn runtime_snapshot(&self) -> Result<RuntimeSnapshot, String> {
+        self.runtime().map(|runtime| runtime.snapshot())
+    }
+
+    /// Loopback diagnostics address for the Advanced section only.
+    pub fn diagnostics_endpoint(&self) -> Result<Option<String>, String> {
+        self.runtime().map(|runtime| runtime.diagnostics_endpoint())
     }
 
     pub fn wake_supervisor(&self) {
-        if let Some(wake) = self
-            .supervisor_wake
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-        {
-            wake.notify_one();
+        if let Ok(runtime) = self.runtime() {
+            runtime.wake_supervisor();
         }
     }
 
@@ -116,37 +109,11 @@ impl AppState {
             .clone()
     }
 
-    pub fn set_hub(&self, hub: Arc<Hub>) {
-        *self
-            .hub
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hub);
-    }
-
     pub fn set_startup_error(&self, error: impl Into<String>) {
         *self
             .startup_error
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(error.into());
-    }
-
-    pub fn startup_error(&self) -> Option<String> {
-        self.startup_error
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
-    pub fn service_status(&self) -> ServiceStatus {
-        match self.hub() {
-            Ok(hub) => hub.service_status(),
-            Err(_) => ServiceStatus {
-                mode: None,
-                authority: None,
-                enrolled: false,
-                protocol_version: whalerein_hub::CURRENT_PROTOCOL_VERSION,
-            },
-        }
     }
 
     pub fn service_settings(&self) -> service::ServiceSettings {
@@ -296,29 +263,13 @@ impl AppState {
     /// Stop remote admission and release the Host lock. Local agent processes
     /// are not ours to stop.
     pub fn shutdown(&self) {
-        if let Some(sender) = self
-            .transport_shutdown
+        if let Some(runtime) = self
+            .runtime
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
         {
-            let _ = sender.send(true);
-        }
-        if let Some(stop) = self
-            .supervisor_stop
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
-            let _ = stop.send(true);
-        }
-        if let Some(hub) = self
-            .hub
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take()
-        {
-            hub.close();
+            runtime.shutdown();
         }
     }
 }
@@ -468,15 +419,12 @@ pub fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Erro
             return Ok(());
         }
     };
-    *state
-        .identity
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&identity));
     state.set_dsh(register_builtin_adapters(&hub, app));
-    start_transport(&hub, &state, identity, cloud, &installation);
-    let supervisor_hub = Arc::clone(&hub);
-    state.set_hub(hub);
-    crate::supervisor::start(supervisor_hub, &state);
+    let runtime = crate::runtime::Runtime::start(hub, identity, cloud, &installation);
+    if let Some(error) = runtime.startup_error() {
+        state.set_startup_error(error);
+    }
+    state.set_runtime(runtime);
     if std::env::var_os("WHALEREIN_HUB_OPEN_SETTINGS").is_some() {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -563,150 +511,7 @@ fn dsh_bundle_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     None
 }
 
-/// Resolve the MQTT Host id: an explicit environment override wins, otherwise
-/// the installation id used by Cloud enrollment is the Host id.
-fn resolve_host_id(env_host_id: Option<String>, installation_id: &str) -> Option<String> {
-    env_host_id
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            let installation = installation_id.trim();
-            (!installation.is_empty()).then(|| installation.to_string())
-        })
-}
-
-/// Start the relay transport when this installation has been provisioned with
-/// a Host identity and broker credentials.
-///
-/// The tray never prompts for these values: Cloud enrollment or Standalone
-/// setup writes them first. The Host id is the explicit environment override
-/// when present, otherwise the installation id used by Cloud enrollment.
-/// Until transport is provisioned, the Host serves local windows only.
-fn start_transport(
-    hub: &Arc<Hub>,
-    state: &AppState,
-    identity: Arc<HostIdentity>,
-    cloud: Option<whalerein_hub::cloud::BrokerCredential>,
-    installation_id: &str,
-) {
-    let Some(host_id) =
-        resolve_host_id(std::env::var("WHALEREIN_HUB_HOST_ID").ok(), installation_id)
-    else {
-        return;
-    };
-    let (host, port, username, password, access, secure) = match &cloud {
-        Some(credential) => {
-            let (secure, rest) = if let Some(rest) = credential.mqtt_url.strip_prefix("mqtts://") {
-                (true, rest)
-            } else if let Some(rest) = credential.mqtt_url.strip_prefix("mqtt://") {
-                (false, rest)
-            } else {
-                state.set_startup_error("Cloud MQTT URL must be mqtt:// or mqtts://");
-                return;
-            };
-            let authority = rest.trim_end_matches('/');
-            let (host, port) = match authority.rsplit_once(':') {
-                Some((host, port)) => match port.parse::<u16>() {
-                    Ok(port) => (host.to_string(), port),
-                    Err(_) => {
-                        state.set_startup_error("Cloud MQTT port is invalid");
-                        return;
-                    }
-                },
-                None => (authority.to_string(), if secure { 8883 } else { 1883 }),
-            };
-            (
-                host,
-                port,
-                credential.username.clone(),
-                credential.password.clone(),
-                Some(credential.access_origin.clone()),
-                secure,
-            )
-        }
-        None => {
-            let Ok(broker) = std::env::var("WHALEREIN_HUB_MQTT") else {
-                return;
-            };
-            let Some((host, port)) = broker.rsplit_once(':') else {
-                state.set_startup_error("WHALEREIN_HUB_MQTT must be host:port");
-                return;
-            };
-            let Ok(port) = port.parse::<u16>() else {
-                state.set_startup_error("WHALEREIN_HUB_MQTT port is invalid");
-                return;
-            };
-            (
-                host.to_string(),
-                port,
-                std::env::var("WHALEREIN_HUB_MQTT_USER")
-                    .unwrap_or_else(|_| format!("host:{host_id}")),
-                std::env::var("WHALEREIN_HUB_MQTT_PASSWORD").unwrap_or_default(),
-                std::env::var("WHALEREIN_HUB_ACCESS").ok(),
-                false,
-            )
-        }
-    };
-    let router = HostRouter::new(Arc::clone(hub), &host_id, (*identity).clone());
-    if let Some(credential) = &cloud {
-        let Some(authority_key) = credential.authority_verification_key() else {
-            state.set_startup_error("Cloud enrollment did not contain a valid authority key");
-            return;
-        };
-        router.set_authority_public_key(authority_key);
-        let generation = match next_route_generation(&hub.config().state_dir) {
-            Ok(generation) => generation,
-            Err(error) => {
-                state.set_startup_error(format!("Cloud route generation failed: {error}"));
-                return;
-            }
-        };
-        router.set_cloud_route(whalerein_hub::transport::router::CloudRoute {
-            service: credential.service.clone(),
-            environment: credential.environment.clone(),
-            node_id: credential.node_id.clone(),
-            incarnation: credential.incarnation.clone(),
-            generation,
-        });
-    }
-    if let Some(url) = access {
-        router.set_access(whalerein_hub::transport::access::AccessClient::new(url));
-    }
-    let config = MqttConfig {
-        host,
-        port,
-        client_id: format!("whalerein-host-{host_id}"),
-        username,
-        password,
-        keep_alive: std::time::Duration::from_secs(30),
-        tls: std::env::var("WHALEREIN_HUB_MQTT_CA")
-            .ok()
-            .and_then(|path| {
-                std::fs::read(path).ok().map(|ca| {
-                    if secure {
-                        whalerein_hub::transport::mqtt::tls_with_ca_alpn(
-                            ca,
-                            Some(vec![b"mqtt".to_vec()]),
-                        )
-                    } else {
-                        whalerein_hub::transport::mqtt::tls_with_ca(ca)
-                    }
-                })
-            }),
-    };
-    let (shutdown, receiver) = tokio::sync::watch::channel(false);
-    tauri::async_runtime::spawn(async move {
-        if let Err(error) = mqtt::run(router, config, receiver).await {
-            eprintln!("Host transport stopped: {error}");
-        }
-    });
-    *state
-        .transport_shutdown
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(shutdown);
-}
-
-fn next_route_generation(dir: &std::path::Path) -> Result<u64, String> {
+pub(crate) fn next_route_generation(dir: &std::path::Path) -> Result<u64, String> {
     let path = dir.join("cloud-route-generation");
     let current = std::fs::read_to_string(&path)
         .ok()
@@ -836,29 +641,6 @@ mod tests {
         assert_eq!(std::fs::read(&secret).unwrap(), b"next\n");
 
         std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn transport_host_id_falls_back_to_installation_id() {
-        use super::resolve_host_id;
-
-        assert_eq!(
-            resolve_host_id(Some("env-host".to_string()), "installation-host"),
-            Some("env-host".to_string())
-        );
-        assert_eq!(
-            resolve_host_id(Some(" env-host ".to_string()), "installation-host"),
-            Some("env-host".to_string())
-        );
-        assert_eq!(
-            resolve_host_id(Some("   ".to_string()), "installation-host"),
-            Some("installation-host".to_string())
-        );
-        assert_eq!(
-            resolve_host_id(None, "installation-host"),
-            Some("installation-host".to_string())
-        );
-        assert_eq!(resolve_host_id(None, "   "), None);
     }
 
     #[test]

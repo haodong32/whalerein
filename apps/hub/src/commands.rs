@@ -2,25 +2,11 @@
 
 use serde::Serialize;
 use tauri::{Manager, State};
+use whalerein_hub::runtime::RuntimeSnapshot;
 use whalerein_hub::{CatalogInstance, DiscoveredSource, InstallState, Rights};
 
 use crate::service;
 use crate::state::AppState;
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HubStatus {
-    pub mode: Option<String>,
-    pub authority_label: Option<String>,
-    pub enrolled: bool,
-    pub protocol_version: u32,
-    pub version: String,
-    pub available: bool,
-    pub cloud_environment: Option<String>,
-    pub configured_mode: Option<String>,
-    pub restart_required: bool,
-    pub error: Option<String>,
-}
 
 /// One agent as the remote-control switch needs it.
 ///
@@ -301,6 +287,12 @@ fn mark_needs_restart(mut views: Vec<SourceView>, source: &DiscoveredSource) -> 
     views
 }
 
+/// Control projection for the agent switches.
+///
+/// It carries capabilities and whether a row can be toggled, which the
+/// canonical [`RuntimeSnapshot`] deliberately omits. Runtime status (cloud,
+/// agent availability, channels, watches, errors, build/uptime) always comes
+/// from the snapshot command instead.
 async fn source_views(state: &AppState) -> Result<Vec<SourceView>, String> {
     let hub = state.hub()?;
     let discovered = hub.discover().await.map_err(|error| error.to_string())?;
@@ -334,29 +326,25 @@ fn dsh_profile(label: &str) -> Option<String> {
     }
 }
 
-fn mode_label(mode: whalerein_hub::ServiceMode) -> &'static str {
-    match mode {
-        whalerein_hub::ServiceMode::Cloud => "cloud",
-        whalerein_hub::ServiceMode::Standalone => "standalone",
-    }
+/// Canonical runtime status for every window.
+#[tauri::command]
+pub fn runtime_snapshot(state: State<'_, AppState>) -> Result<RuntimeSnapshot, String> {
+    state.runtime_snapshot()
+}
+
+/// The loopback diagnostics endpoint. Advanced/diagnostics only: it is not part
+/// of the canonical snapshot because a window never needs it to render status.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsEndpoint {
+    pub endpoint: Option<String>,
 }
 
 #[tauri::command]
-pub fn hub_status(state: State<'_, AppState>) -> HubStatus {
-    let status = state.service_status();
-    let settings = state.service_settings();
-    HubStatus {
-        mode: status.mode.map(mode_label).map(str::to_string),
-        authority_label: status.authority.clone(),
-        enrolled: status.enrolled,
-        protocol_version: status.protocol_version,
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        available: state.hub().is_ok(),
-        cloud_environment: Some(settings.cloud_environment),
-        configured_mode: Some(settings.configured_mode),
-        restart_required: settings.restart_required,
-        error: state.startup_error().or(settings.error),
-    }
+pub fn diagnostics_endpoint(state: State<'_, AppState>) -> Result<DiagnosticsEndpoint, String> {
+    Ok(DiagnosticsEndpoint {
+        endpoint: state.diagnostics_endpoint()?,
+    })
 }
 
 #[tauri::command]

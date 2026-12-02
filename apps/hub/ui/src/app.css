@@ -162,8 +162,13 @@ input {
 }
 
 .remote-state[data-state='setup'],
-.remote-state[data-state='restart'] {
+.remote-state[data-state='restart'],
+.remote-state[data-state='degraded'] {
   color: var(--wr-warning);
+}
+
+.remote-state[data-state='connecting'] {
+  color: var(--wr-info);
 }
 
 .remote-state[data-state='error'] {
@@ -425,6 +430,89 @@ input {
   color: var(--wr-text-muted);
   font-size: 11px;
   line-height: 1.4;
+}
+
+.error-meta {
+  margin: 4px 0 0;
+  color: var(--wr-text-muted);
+  font-size: 10px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.error-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.error-item {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--wr-line);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--wr-surface) 55%, transparent);
+}
+
+.error-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.error-code {
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.error-time {
+  margin-left: auto;
+  color: var(--wr-text-muted);
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.error-message {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.error-trace {
+  margin: 0;
+  color: var(--wr-text-muted);
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  font-size: 10px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.endpoint-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.endpoint-value {
+  flex: 1 1 150px;
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--wr-muted);
+  font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 .empty-state {

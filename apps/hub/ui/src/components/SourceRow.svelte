@@ -1,44 +1,43 @@
 <script lang="ts">
   import { Badge, Switch } from '@whalerein/ui';
-  import type { Source } from '../lib/bridge';
-  import { canToggleSource, plainDetail, sourceStatusLabel, sourceStatusTone } from '../lib/format';
+  import { agentStatusLabel, agentStatusTone, canToggleAgent, plainDetail } from '../lib/format';
+  import type { Agent } from '../lib/format';
 
   let {
-    source,
+    agent,
     pending = false,
     busy = false,
     error = '',
     onToggle
   }: {
-    source: Source;
+    agent: Agent;
     pending?: boolean;
     busy?: boolean;
     error?: string;
-    onToggle: (source: Source, enabled: boolean) => void;
+    onToggle: (agent: Agent, enabled: boolean) => void;
   } = $props();
 
-  const tone = $derived(sourceStatusTone(source.status));
-  const statusLabel = $derived(sourceStatusLabel(source.status));
-  const disabled = $derived(pending || busy || !canToggleSource(source));
-  const key = $derived(source.id.replace(/[^A-Za-z0-9_-]/g, '-'));
+  const tone = $derived(agentStatusTone(agent.status));
+  const statusLabel = $derived(agentStatusLabel(agent.status));
+  const disabled = $derived(pending || busy || !canToggleAgent(agent));
+  const key = $derived(agent.id.replace(/[^A-Za-z0-9_-]/g, '-'));
   const helpId = $derived(`agent-help-${key}`);
   const detailId = $derived(`agent-detail-${key}`);
   const help = $derived(
-    source.status === 'needsSetup' && !pending
+    agent.status === 'notConnected' && !pending
       ? 'Turning this on sets up remote control for this agent.'
       : ''
   );
   const detail = $derived.by(() => {
     if (error) return error;
-    if (source.status === 'notRunning' && source.remoteEnabled)
-      return 'Remote control is on, but this agent is not running.';
     if (
-      source.status === 'needsRestart' ||
-      source.status === 'notRunning' ||
-      source.status === 'unsupported' ||
-      source.status === 'error'
+      agent.status === 'notRunning' ||
+      agent.status === 'notAvailable' ||
+      agent.status === 'reconnecting' ||
+      agent.status === 'error' ||
+      agent.status === 'notConnected'
     )
-      return plainDetail(source.detail);
+      return plainDetail(agent.detail);
     return '';
   });
   const describedBy = $derived(
@@ -49,7 +48,7 @@
 <li class="agent" aria-busy={pending || undefined}>
   <div class="agent-main">
     <div class="agent-copy">
-      <h3 class="agent-label">{source.label}</h3>
+      <h3 class="agent-label">{agent.label}</h3>
       <div class="agent-meta">
         <Badge {tone}>
           <span class="agent-status">{statusLabel}</span>
@@ -61,10 +60,10 @@
     </div>
     <div class="agent-control">
       <Switch
-        checked={source.remoteEnabled}
+        checked={agent.remoteEnabled}
         {disabled}
-        onCheckedChange={(enabled) => onToggle(source, enabled)}
-        aria-label={`Remote control for ${source.label}`}
+        onCheckedChange={(enabled) => onToggle(agent, enabled)}
+        aria-label={`Remote control for ${agent.label}`}
         aria-describedby={describedBy}
       />
     </div>
@@ -78,7 +77,7 @@
     <p
       class="agent-detail"
       id={detailId}
-      data-tone={error ? 'error' : source.status}
+      data-tone={error ? 'error' : agent.status}
       role={error ? 'alert' : undefined}
     >
       {detail}

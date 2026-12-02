@@ -1,14 +1,44 @@
 import {
   safeText,
   type CloudEnvironment,
+  type CloudState,
   type PairingState,
+  type RecentError,
+  type RuntimeSnapshot,
   type ServiceMode,
-  type Source,
-  type SourceStatus
+  type SnapshotSource,
+  type SourceControl
 } from './bridge';
 
 export type Tone = 'neutral' | 'info' | 'success' | 'warning' | 'danger';
-export type RemoteAccessState = 'on' | 'off' | 'setup' | 'restart' | 'error';
+export type RemoteAccessState =
+  'on' | 'off' | 'setup' | 'restart' | 'connecting' | 'degraded' | 'error';
+
+/**
+ * One agent row: identity and switch state come from the control projection,
+ * while every status and reason comes from the canonical runtime snapshot.
+ */
+export type AgentStatus =
+  | 'ready'
+  | 'available'
+  | 'connecting'
+  | 'reconnecting'
+  | 'notRunning'
+  | 'error'
+  | 'notConnected'
+  | 'notAvailable';
+
+export interface Agent {
+  id: string;
+  product: string;
+  label: string;
+  remoteEnabled: boolean;
+  canToggle: boolean;
+  capabilities: string[];
+  status: AgentStatus;
+  detail: string | null;
+  runtime: SnapshotSource | null;
+}
 
 export function serviceModeLabel(mode: ServiceMode | null): string {
   if (mode === 'cloud') return 'Cloud';
@@ -22,34 +52,133 @@ export function environmentLabel(environment: CloudEnvironment): string {
   return 'Local';
 }
 
-/** Short, user-facing status text for one agent row. */
-export function sourceStatusLabel(status: SourceStatus): string {
-  switch (status) {
-    case 'ready':
-      return 'Ready';
-    case 'off':
-      return 'Available';
-    case 'notRunning':
-      return 'Not running';
-    case 'needsSetup':
-      return 'Setup needed';
-    case 'needsRestart':
-      return 'Restart needed';
-    case 'unsupported':
-      return 'Not supported';
-    default:
-      return 'Error';
+function runtimeStatus(source: SnapshotSource, remoteEnabled: boolean): AgentStatus {
+  switch (source.state) {
+    case 'attached':
+      return remoteEnabled ? 'ready' : 'available';
+    case 'connecting':
+      return 'connecting';
+    case 'stale':
+      return 'reconnecting';
+    case 'offline':
+      return 'notRunning';
+    case 'failed':
+      return 'error';
   }
 }
 
-export function sourceStatusTone(status: SourceStatus): Tone {
+function runtimeDetail(
+  source: SnapshotSource | null,
+  control: SourceControl,
+  status: AgentStatus,
+  remoteEnabled: boolean
+): string | null {
+  if (!source) return control.detail;
+  if (source.lastError?.message) return source.lastError.message;
+  if (status === 'notRunning') {
+    return remoteEnabled
+      ? 'Remote control is on, but this agent is not running.'
+      : 'Start this agent first.';
+  }
+  if (status === 'error') {
+    return 'This agent stopped responding. Check that it is running, then try again.';
+  }
+  return null;
+}
+
+function sourceKey(product: string, label: string): string {
+  return `${product}\u0000${label}`;
+}
+
+/**
+ * Merge the canonical snapshot with the control projection by product + label.
+ * A control row the snapshot does not list is a discovered agent that is not
+ * part of the runtime yet; it is shown as a setup target, never as running.
+ */
+export function mergeAgents(snapshot: RuntimeSnapshot | null, controls: SourceControl[]): Agent[] {
+  const snapshotSources = snapshot?.sources ?? [];
+  const byKey = new Map<string, SnapshotSource>();
+  for (const source of snapshotSources) {
+    byKey.set(sourceKey(source.product, source.label), source);
+  }
+  const seen = new Set<string>();
+  const agents: Agent[] = [];
+
+  for (const control of controls) {
+    const key = sourceKey(control.product, control.label);
+    const source = byKey.get(key) ?? null;
+    seen.add(key);
+    const status: AgentStatus = source
+      ? runtimeStatus(source, control.remoteEnabled)
+      : control.canToggle
+        ? 'notConnected'
+        : 'notAvailable';
+    // A snapshot source without a control row still needs a switch; use its
+    // canonical identity and default to the registry-reported on state.
+    agents.push({
+      id: control.id,
+      product: control.product,
+      label: control.label,
+      remoteEnabled: control.remoteEnabled,
+      canToggle: control.canToggle,
+      capabilities: [...control.capabilities],
+      status,
+      detail: runtimeDetail(source, control, status, control.remoteEnabled),
+      runtime: source
+    });
+  }
+
+  // Snapshot-only rows cannot be toggled from this window without a control id,
+  // but they must still be reported rather than silently dropped.
+  for (const source of snapshotSources) {
+    const key = sourceKey(source.product, source.label);
+    if (seen.has(key)) continue;
+    agents.push({
+      id: `runtime:${source.product}:${source.label}`,
+      product: source.product,
+      label: source.label,
+      remoteEnabled: false,
+      canToggle: false,
+      capabilities: [],
+      status: runtimeStatus(source, false),
+      detail: source.lastError?.message ?? null,
+      runtime: source
+    });
+  }
+
+  return sortAgents(agents);
+}
+
+export function agentStatusLabel(status: AgentStatus): string {
+  switch (status) {
+    case 'ready':
+      return 'Ready';
+    case 'available':
+      return 'Available';
+    case 'connecting':
+      return 'Connecting';
+    case 'reconnecting':
+      return 'Reconnecting';
+    case 'notRunning':
+      return 'Not running';
+    case 'error':
+      return 'Error';
+    case 'notConnected':
+      return 'Not connected';
+    default:
+      return 'Not available';
+  }
+}
+
+export function agentStatusTone(status: AgentStatus): Tone {
   switch (status) {
     case 'ready':
       return 'success';
-    case 'off':
+    case 'available':
       return 'info';
-    case 'needsSetup':
-    case 'needsRestart':
+    case 'connecting':
+    case 'reconnecting':
+    case 'notConnected':
       return 'warning';
     case 'error':
       return 'danger';
@@ -58,49 +187,119 @@ export function sourceStatusTone(status: SourceStatus): Tone {
   }
 }
 
-/** Offline and unsupported agents stay behind the inactive toggle. */
-export function isSourceActive(status: SourceStatus): boolean {
-  return status !== 'notRunning' && status !== 'unsupported';
+/** Offline agents stay behind the inactive toggle; setup targets stay visible. */
+export function isAgentActive(agent: Agent): boolean {
+  return agent.status !== 'notRunning';
 }
 
-function sourceRank(status: SourceStatus): number {
+function agentRank(status: AgentStatus): number {
   switch (status) {
     case 'ready':
       return 0;
-    case 'off':
+    case 'available':
       return 1;
-    case 'needsSetup':
+    case 'notConnected':
       return 2;
-    case 'needsRestart':
+    case 'connecting':
       return 3;
-    case 'error':
+    case 'reconnecting':
       return 4;
-    case 'notRunning':
+    case 'error':
       return 5;
-    default:
+    case 'notRunning':
       return 6;
+    default:
+      return 7;
   }
 }
 
 /** Running agents first, then anything that needs the owner's attention. */
-export function sortSources(sources: Source[]): Source[] {
-  return [...sources].sort(
+export function sortAgents(agents: Agent[]): Agent[] {
+  return [...agents].sort(
     (left, right) =>
-      sourceRank(left.status) - sourceRank(right.status) || left.label.localeCompare(right.label)
+      agentRank(left.status) - agentRank(right.status) || left.label.localeCompare(right.label)
   );
 }
 
-export function canToggleSource(source: Source): boolean {
-  return source.canToggle;
+export function canToggleAgent(agent: Agent): boolean {
+  return agent.canToggle;
 }
 
+/** Runtime snapshot seconds since start, when the runtime sampled it. */
+export function snapshotUptimeSeconds(snapshot: RuntimeSnapshot | null): number | null {
+  if (!snapshot || snapshot.startedAtUnixMs <= 0) return null;
+  const elapsed = snapshot.generatedAtUnixMs - snapshot.startedAtUnixMs;
+  if (elapsed < 0) return null;
+  return Math.floor(elapsed / 1000);
+}
+
+export function formatUptime(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds) || seconds < 0) return 'Not reported';
+  const total = Math.floor(seconds);
+  if (total < 60) return `${total}s`;
+  const minutes = Math.floor(total / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) {
+    const rest = minutes % 60;
+    return rest ? `${hours}h ${rest}m` : `${hours}h`;
+  }
+  const days = Math.floor(hours / 24);
+  return `${days}d ${hours % 24}h`;
+}
+
+export function openChannelCount(snapshot: RuntimeSnapshot | null): number {
+  return snapshot?.channels.filter((channel) => channel.state === 'open').length ?? 0;
+}
+
+export function activeWatchCount(snapshot: RuntimeSnapshot | null): number {
+  return snapshot?.watches.filter((watch) => watch.state === 'active').length ?? 0;
+}
+
+export function cloudStatusLabel(state: CloudState): string {
+  switch (state) {
+    case 'ready':
+      return 'Connected';
+    case 'connecting':
+      return 'Connecting';
+    case 'degraded':
+      return 'Degraded';
+    case 'stopped':
+      return 'Stopped';
+    default:
+      return 'Off';
+  }
+}
+
+export function cloudStatusTone(state: CloudState): Tone {
+  switch (state) {
+    case 'ready':
+      return 'success';
+    case 'connecting':
+      return 'info';
+    case 'degraded':
+      return 'warning';
+    case 'stopped':
+      return 'danger';
+    default:
+      return 'neutral';
+  }
+}
+
+/**
+ * Cloud state comes from the runtime snapshot; mode, enrollment and restart are
+ * configuration from the service settings projection.
+ */
 export function remoteAccessState(
+  cloud: CloudState,
   mode: ServiceMode | null,
   enrolled: boolean,
-  available: boolean,
   restartRequired: boolean
 ): RemoteAccessState {
-  if (!available) return 'error';
+  if (cloud === 'ready') return 'on';
+  if (cloud === 'connecting') return 'connecting';
+  if (cloud === 'degraded') return 'degraded';
+  if (cloud === 'stopped') return 'error';
   if (mode === null) return 'off';
   if (mode === 'cloud' && !enrolled) return 'setup';
   if (restartRequired) return 'restart';
@@ -112,14 +311,50 @@ export function remoteAccessLabel(state: RemoteAccessState): string {
   if (state === 'off') return 'Off';
   if (state === 'setup') return 'Setup needed';
   if (state === 'restart') return 'Restart needed';
+  if (state === 'connecting') return 'Connecting';
+  if (state === 'degraded') return 'Degraded';
   return 'Error';
 }
 
 export function remoteAccessTone(state: RemoteAccessState): Tone {
   if (state === 'on') return 'success';
-  if (state === 'setup' || state === 'restart') return 'warning';
+  if (state === 'setup' || state === 'restart' || state === 'degraded') return 'warning';
+  if (state === 'connecting') return 'info';
   if (state === 'error') return 'danger';
   return 'neutral';
+}
+
+/** Short, user-facing description of one diagnostic record's layer. */
+export function errorLayerLabel(layer: RecentError['layer']): string {
+  switch (layer) {
+    case 'runtime':
+      return 'Runtime';
+    case 'store':
+      return 'Storage';
+    case 'cloud':
+      return 'Cloud';
+    case 'adapter':
+      return 'Agent';
+    case 'router':
+      return 'Routing';
+    case 'transport':
+      return 'Relay';
+    case 'health':
+      return 'Diagnostics';
+    case 'observe':
+      return 'Observation';
+    default:
+      return 'Other';
+  }
+}
+
+export function formatErrorTime(atUnixMs: number): string {
+  if (!atUnixMs) return 'Not reported';
+  return new Intl.DateTimeFormat(undefined, {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit'
+  }).format(new Date(atUnixMs));
 }
 
 const PLAIN_REPLACEMENTS: Array<[RegExp, string]> = [

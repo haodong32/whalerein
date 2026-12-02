@@ -1,20 +1,101 @@
 import { invoke } from '@tauri-apps/api/core';
 
-/** The only window-facing service contract. No credentials, paths or endpoints cross it. */
-export type HubMode = 'cloud' | 'standalone' | null;
+/**
+ * The only window-facing service contract. No credentials, paths or endpoints
+ * cross it, except the loopback diagnostics address that Advanced reveals.
+ */
 export type ServiceMode = 'standalone' | 'cloud';
 export type CloudEnvironment = 'local' | 'staging' | 'production';
 export type PairingState = 'idle' | 'waiting' | 'paired' | 'expired' | 'error';
-export type SourceStatus =
-  'ready' | 'off' | 'notRunning' | 'needsSetup' | 'needsRestart' | 'unsupported' | 'error';
 
-export interface HubStatus {
-  mode: HubMode;
-  authorityLabel: string | null;
-  enrolled: boolean;
-  protocolVersion: number;
+/** Lifecycle of the Cloud relay connection, as reported by the runtime. */
+export type CloudState = 'disabled' | 'connecting' | 'ready' | 'degraded' | 'stopped';
+/** Runtime state of one registered agent. */
+export type SnapshotSourceState = 'attached' | 'connecting' | 'offline' | 'failed' | 'stale';
+export type ChannelState = 'open' | 'closing' | 'closed' | 'failed';
+export type WatchState = 'active' | 'replaced' | 'closed' | 'failed';
+export type ErrorLayer =
+  | 'runtime'
+  | 'store'
+  | 'cloud'
+  | 'adapter'
+  | 'router'
+  | 'transport'
+  | 'health'
+  | 'observe'
+  | 'other';
+
+/** One redacted diagnostic record from the runtime ring buffer. */
+export interface RecentError {
+  code: string;
+  layer: ErrorLayer;
+  traceId: string;
+  message: string;
+  atUnixMs: number;
+}
+
+export interface SnapshotCloud {
+  state: CloudState;
+  authority: string | null;
+  reconnects: number;
+  lastReadyUnixMs: number | null;
+  lastError: RecentError | null;
+}
+
+export interface SnapshotSource {
+  product: string;
+  label: string;
+  state: SnapshotSourceState;
+  channels: number;
+  watches: number;
+  lastAttachedUnixMs: number | null;
+  lastError: RecentError | null;
+}
+
+export interface SnapshotChannel {
+  id: string;
+  source: string;
+  state: ChannelState;
+  watches: number;
+  openedUnixMs: number;
+  lastActivityUnixMs: number | null;
+}
+
+export interface SnapshotWatch {
+  id: string;
+  channel: string;
+  source: string;
+  state: WatchState;
+  replacements: number;
+  startedUnixMs: number;
+}
+
+export interface BuildInfo {
+  name: string;
   version: string;
-  available: boolean;
+  target: string;
+  profile: string;
+  gitCommit: string | null;
+}
+
+/**
+ * Canonical runtime status. Every cloud, agent, channel, watch, build, uptime
+ * and recent-error value shown by this window comes from here.
+ */
+export interface RuntimeSnapshot {
+  schemaVersion: number;
+  generatedAtUnixMs: number;
+  startedAtUnixMs: number;
+  build: BuildInfo;
+  cloud: SnapshotCloud;
+  sources: SnapshotSource[];
+  channels: SnapshotChannel[];
+  watches: SnapshotWatch[];
+  recentErrors: RecentError[];
+}
+
+export interface DiagnosticsEndpoint {
+  endpoint: string | null;
 }
 
 export interface ServiceSettings {
@@ -39,15 +120,14 @@ export interface CloudEnrollmentStatus {
 }
 
 /**
- * One agent the owner can control from another device. `status` and
- * `remoteEnabled` are display-safe projections; `detail` is a short,
- * user-facing reason and never a path, endpoint or credential.
+ * Control projection for one agent. `list_sources` is used only for fields the
+ * runtime snapshot does not carry: what the switch may do, whether it is on,
+ * and the setup hint. Status comes from {@link RuntimeSnapshot}.
  */
-export interface Source {
+export interface SourceControl {
   id: string;
   product: string;
   label: string;
-  status: SourceStatus;
   remoteEnabled: boolean;
   canToggle: boolean;
   detail: string | null;
@@ -72,15 +152,16 @@ export interface PairingStatus {
 }
 
 export interface HubBridge {
-  status(): Promise<HubStatus>;
+  runtimeSnapshot(): Promise<RuntimeSnapshot>;
+  diagnosticsEndpoint(): Promise<DiagnosticsEndpoint>;
   serviceSettings(): Promise<ServiceSettings>;
   setServiceMode(mode: ServiceMode, cloudEnvironment: CloudEnvironment): Promise<ServiceSettings>;
   beginCloudEnrollment(cloudEnvironment: CloudEnvironment): Promise<CloudEnrollmentStart>;
   cloudEnrollmentStatus(): Promise<CloudEnrollmentStatus>;
   restartHub(): Promise<void>;
   openExternalUrl(url: string): Promise<void>;
-  listSources(): Promise<Source[]>;
-  setSourceRemoteEnabled(id: string, enabled: boolean): Promise<Source[]>;
+  listSources(): Promise<SourceControl[]>;
+  setSourceRemoteEnabled(id: string, enabled: boolean): Promise<SourceControl[]>;
   beginStandalonePairing(): Promise<PairingInfo>;
   cancelStandalonePairing(): Promise<void>;
   pairingStatus(): Promise<PairingStatus>;
@@ -110,6 +191,7 @@ export interface HubMockControl {
   readonly calls: BridgeCall[];
   setPairingState(state: PairingState, detail?: string | null): void;
   setEnrollmentState(state: string, error?: string | null): void;
+  setCloudState(state: CloudState, message?: string | null): void;
   setNetwork(state: 'ok' | 'error'): void;
   resetCalls(): void;
 }
@@ -171,17 +253,34 @@ export function safeDetail(error: unknown): string {
   return safeText(raw, 180) || 'The WhaleRein Hub service did not complete the request.';
 }
 
-const MODES = new Set<HubMode>(['cloud', 'standalone']);
 const SERVICE_MODES = new Set<ServiceMode>(['cloud', 'standalone']);
 const CLOUD_ENVIRONMENTS = new Set<CloudEnvironment>(['local', 'staging', 'production']);
-const SOURCE_STATUSES = new Set<SourceStatus>([
+const CLOUD_STATES = new Set<CloudState>([
+  'disabled',
+  'connecting',
   'ready',
-  'off',
-  'notRunning',
-  'needsSetup',
-  'needsRestart',
-  'unsupported',
-  'error'
+  'degraded',
+  'stopped'
+]);
+const SOURCE_STATES = new Set<SnapshotSourceState>([
+  'attached',
+  'connecting',
+  'offline',
+  'failed',
+  'stale'
+]);
+const CHANNEL_STATES = new Set<ChannelState>(['open', 'closing', 'closed', 'failed']);
+const WATCH_STATES = new Set<WatchState>(['active', 'replaced', 'closed', 'failed']);
+const ERROR_LAYERS = new Set<ErrorLayer>([
+  'runtime',
+  'store',
+  'cloud',
+  'adapter',
+  'router',
+  'transport',
+  'health',
+  'observe',
+  'other'
 ]);
 const PAIRING_STATES = new Set<PairingState>(['idle', 'waiting', 'paired', 'expired', 'error']);
 const RECOVERY_STATES = new Set<CloudRecovery['status']>([
@@ -190,6 +289,23 @@ const RECOVERY_STATES = new Set<CloudRecovery['status']>([
   'recovered',
   'failed'
 ]);
+
+function pick(value: Record<string, unknown>, ...names: string[]): unknown {
+  for (const name of names) if (name in value) return value[name];
+  return undefined;
+}
+
+function count(value: unknown, limit = 1_000_000): number {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number < 0) return 0;
+  return Math.min(limit, Math.trunc(number));
+}
+
+function timestamp(value: unknown): number | null {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number <= 0) return null;
+  return Math.trunc(number);
+}
 
 function safeHttpUrl(raw: unknown): string {
   if (typeof raw !== 'string') return '';
@@ -240,22 +356,168 @@ function projectEnrollmentStatus(raw: unknown): CloudEnrollmentStatus {
   };
 }
 
-function projectStatus(raw: unknown): HubStatus {
-  const value = (raw ?? {}) as Record<string, unknown>;
-  const mode = MODES.has(value.mode as HubMode) ? (value.mode as HubMode) : null;
-  const protocol = Number(value.protocolVersion);
+function projectRecentError(raw: unknown): RecentError | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const value = raw as Record<string, unknown>;
+  const code = safeText(pick(value, 'code'), 64);
+  const traceId = safeText(pick(value, 'trace_id', 'traceId'), 64);
+  if (!code && !traceId) return null;
   return {
-    mode,
-    authorityLabel: safeText(value.authorityLabel, 80) || null,
-    enrolled: value.enrolled === true,
-    protocolVersion: Number.isFinite(protocol) && protocol >= 0 ? Math.trunc(protocol) : 0,
-    version: safeText(value.version, 40) || 'unknown',
-    // Older backends do not report this field; a running service is the safe default.
-    available: value.available !== false
+    code: code || 'unknown',
+    layer: ERROR_LAYERS.has(pick(value, 'layer') as ErrorLayer)
+      ? (pick(value, 'layer') as ErrorLayer)
+      : 'other',
+    traceId,
+    message: safeText(pick(value, 'message'), 280),
+    atUnixMs: timestamp(pick(value, 'at_unix_ms', 'atUnixMs')) ?? 0
   };
 }
 
-function projectSource(raw: unknown): Source | null {
+function projectRecentErrors(raw: unknown): RecentError[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map(projectRecentError)
+    .filter((entry): entry is RecentError => entry !== null)
+    .slice(0, 20);
+}
+
+function projectBuild(raw: unknown): BuildInfo {
+  const value = (raw ?? {}) as Record<string, unknown>;
+  return {
+    name: safeText(pick(value, 'name'), 60) || 'whalerein-hub',
+    version: safeText(pick(value, 'version'), 40) || 'unknown',
+    target: safeText(pick(value, 'target'), 60) || 'unknown',
+    profile: safeText(pick(value, 'profile'), 20) || 'unknown',
+    gitCommit: safeText(pick(value, 'git_commit', 'gitCommit'), 64) || null
+  };
+}
+
+function projectCloud(raw: unknown): SnapshotCloud {
+  const value = (raw ?? {}) as Record<string, unknown>;
+  const state = pick(value, 'state');
+  return {
+    state: CLOUD_STATES.has(state as CloudState) ? (state as CloudState) : 'disabled',
+    authority: safeText(pick(value, 'authority'), 120) || null,
+    reconnects: count(pick(value, 'reconnects')),
+    lastReadyUnixMs: timestamp(pick(value, 'last_ready_unix_ms', 'lastReadyUnixMs')),
+    lastError: projectRecentError(pick(value, 'last_error', 'lastError'))
+  };
+}
+
+function projectSnapshotSource(raw: unknown): SnapshotSource | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const value = raw as Record<string, unknown>;
+  const product = safeText(pick(value, 'product'), 40);
+  const label = safeText(pick(value, 'label'), 80);
+  if (!product && !label) return null;
+  const state = pick(value, 'state');
+  return {
+    product: product || 'Agent',
+    label: label || 'Unnamed agent',
+    state: SOURCE_STATES.has(state as SnapshotSourceState)
+      ? (state as SnapshotSourceState)
+      : 'offline',
+    channels: count(pick(value, 'channels')),
+    watches: count(pick(value, 'watches')),
+    lastAttachedUnixMs: timestamp(pick(value, 'last_attached_unix_ms', 'lastAttachedUnixMs')),
+    lastError: projectRecentError(pick(value, 'last_error', 'lastError'))
+  };
+}
+
+function projectSnapshotSources(raw: unknown): SnapshotSource[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map(projectSnapshotSource)
+    .filter((source): source is SnapshotSource => source !== null)
+    .slice(0, 100);
+}
+
+function projectChannel(raw: unknown): SnapshotChannel | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const value = raw as Record<string, unknown>;
+  const id = safeText(pick(value, 'id'), 64);
+  if (!id) return null;
+  const state = pick(value, 'state');
+  return {
+    id,
+    source: safeText(pick(value, 'source'), 40),
+    state: CHANNEL_STATES.has(state as ChannelState) ? (state as ChannelState) : 'closed',
+    watches: count(pick(value, 'watches')),
+    openedUnixMs: timestamp(pick(value, 'opened_unix_ms', 'openedUnixMs')) ?? 0,
+    lastActivityUnixMs: timestamp(pick(value, 'last_activity_unix_ms', 'lastActivityUnixMs'))
+  };
+}
+
+function projectChannels(raw: unknown): SnapshotChannel[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map(projectChannel)
+    .filter((channel): channel is SnapshotChannel => channel !== null)
+    .slice(0, 200);
+}
+
+function projectWatch(raw: unknown): SnapshotWatch | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const value = raw as Record<string, unknown>;
+  const id = safeText(pick(value, 'id'), 64);
+  if (!id) return null;
+  const state = pick(value, 'state');
+  return {
+    id,
+    channel: safeText(pick(value, 'channel'), 64),
+    source: safeText(pick(value, 'source'), 40),
+    state: WATCH_STATES.has(state as WatchState) ? (state as WatchState) : 'closed',
+    replacements: count(pick(value, 'replacements')),
+    startedUnixMs: timestamp(pick(value, 'started_unix_ms', 'startedUnixMs')) ?? 0
+  };
+}
+
+function projectWatches(raw: unknown): SnapshotWatch[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map(projectWatch)
+    .filter((watch): watch is SnapshotWatch => watch !== null)
+    .slice(0, 200);
+}
+
+/** Project the canonical snapshot. Unknown or malformed values degrade safely. */
+export function projectRuntimeSnapshot(raw: unknown): RuntimeSnapshot {
+  const value = (raw ?? {}) as Record<string, unknown>;
+  return {
+    schemaVersion: count(pick(value, 'schema_version', 'schemaVersion')),
+    generatedAtUnixMs: timestamp(pick(value, 'generated_at_unix_ms', 'generatedAtUnixMs')) ?? 0,
+    startedAtUnixMs: timestamp(pick(value, 'started_at_unix_ms', 'startedAtUnixMs')) ?? 0,
+    build: projectBuild(pick(value, 'build')),
+    cloud: projectCloud(pick(value, 'cloud')),
+    sources: projectSnapshotSources(pick(value, 'sources')),
+    channels: projectChannels(pick(value, 'channels')),
+    watches: projectWatches(pick(value, 'watches')),
+    recentErrors: projectRecentErrors(pick(value, 'recent_errors', 'recentErrors'))
+  };
+}
+
+/**
+ * The diagnostics endpoint is intentionally displayable, so it bypasses the
+ * secret redactor. Only a loopback host and port are accepted.
+ */
+export function projectDiagnosticsEndpoint(raw: unknown): DiagnosticsEndpoint {
+  const value = (raw ?? {}) as Record<string, unknown>;
+  const endpoint = typeof value.endpoint === 'string' ? value.endpoint.trim() : '';
+  return { endpoint: loopbackEndpoint(endpoint) };
+}
+
+function loopbackEndpoint(value: string): string | null {
+  const match = /^(?:\[([0-9a-f:]+)\]|([0-9.]+)):(\d{1,5})$/i.exec(value);
+  if (!match) return null;
+  const host = (match[1] ?? match[2] ?? '').toLowerCase();
+  const port = Number(match[3]);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  const loopback = host === '::1' || host === '127.0.0.1' || host.startsWith('127.');
+  return loopback ? value : null;
+}
+
+/** Project the control rows used only for switch state and setup hints. */
+function projectSourceControl(raw: unknown): SourceControl | null {
   if (!raw || typeof raw !== 'object') return null;
   const value = raw as Record<string, unknown>;
   const id = typeof value.id === 'string' ? value.id.trim() : '';
@@ -274,19 +536,16 @@ function projectSource(raw: unknown): Source | null {
     id,
     product: safeText(value.product, 40) || 'Agent',
     label: safeText(value.label, 80) || 'Unnamed agent',
-    status: SOURCE_STATUSES.has(value.status as SourceStatus)
-      ? (value.status as SourceStatus)
-      : 'error',
     remoteEnabled: value.remoteEnabled === true,
     canToggle: value.canToggle === true,
-    detail: safeText(value.detail, 200) || null,
+    detail: safeText(value.detail, 220) || null,
     capabilities
   };
 }
 
-function projectSources(raw: unknown): Source[] {
+function projectSourceControls(raw: unknown): SourceControl[] {
   if (!Array.isArray(raw)) return [];
-  return raw.map(projectSource).filter((source): source is Source => source !== null);
+  return raw.map(projectSourceControl).filter((source): source is SourceControl => source !== null);
 }
 
 function projectPairingInfo(raw: unknown): PairingInfo {
@@ -325,8 +584,11 @@ function projectRecovery(raw: unknown): CloudRecovery {
 
 function createTauriBridge(): HubBridge {
   return {
-    async status() {
-      return projectStatus(await invoke<unknown>('hub_status'));
+    async runtimeSnapshot() {
+      return projectRuntimeSnapshot(await invoke<unknown>('runtime_snapshot'));
+    },
+    async diagnosticsEndpoint() {
+      return projectDiagnosticsEndpoint(await invoke<unknown>('diagnostics_endpoint'));
     },
     async serviceSettings() {
       return projectServiceSettings(await invoke<unknown>('service_settings'));
@@ -351,10 +613,12 @@ function createTauriBridge(): HubBridge {
       await invoke('open_external_url', { url });
     },
     async listSources() {
-      return projectSources(await invoke<unknown>('list_sources'));
+      return projectSourceControls(await invoke<unknown>('list_sources'));
     },
     async setSourceRemoteEnabled(id, enabled) {
-      return projectSources(await invoke<unknown>('set_source_remote_enabled', { id, enabled }));
+      return projectSourceControls(
+        await invoke<unknown>('set_source_remote_enabled', { id, enabled })
+      );
     },
     async beginStandalonePairing() {
       return projectPairingInfo(await invoke<unknown>('begin_standalone_pairing'));
@@ -409,6 +673,11 @@ type Scenario =
   | 'error'
   | 'inactive'
   | 'unavailable'
+  | 'degraded'
+  | 'connecting'
+  | 'offline'
+  | 'errors'
+  | 'no-diagnostics'
   | 'cloud'
   | 'cloud-unenrolled'
   | 'cloud-restart'
@@ -430,6 +699,11 @@ const SCENARIOS = new Set<Scenario>([
   'error',
   'inactive',
   'unavailable',
+  'degraded',
+  'connecting',
+  'offline',
+  'errors',
+  'no-diagnostics',
   'cloud',
   'cloud-unenrolled',
   'cloud-restart',
@@ -439,6 +713,9 @@ const SCENARIOS = new Set<Scenario>([
   'loading',
   'network-error'
 ]);
+
+type MockAgentState =
+  'ready' | 'off' | 'notRunning' | 'needsSetup' | 'needsRestart' | 'unsupported' | 'error';
 
 const STATUS_SCENARIOS = new Set<Scenario>([
   'ready',
@@ -450,34 +727,96 @@ const STATUS_SCENARIOS = new Set<Scenario>([
   'error'
 ]);
 
-function cloneSource(source: Source): Source {
-  return { ...source, capabilities: [...source.capabilities] };
+interface MockAgent {
+  id: string;
+  product: string;
+  label: string;
+  runtime: SnapshotSourceState | null;
+  remoteEnabled: boolean;
+  canToggle: boolean;
+  detail: string | null;
+  capabilities: string[];
+  lastError?: RecentError | null;
 }
 
-function demoStudio(): Source {
+const RESTART_DETAIL =
+  'Quit and reopen this DSH profile to finish setup. Restarting WhaleRein Hub is not enough.';
+const UNSUPPORTED_DETAIL = 'This agent type is not supported yet.';
+
+function mockError(
+  code: string,
+  layer: ErrorLayer,
+  message: string,
+  atUnixMs = Date.now() - 45_000
+): RecentError {
   return {
-    id: 'codex_studio',
-    product: 'Codex',
-    label: 'Codex · Studio Mac',
-    status: 'ready',
-    remoteEnabled: true,
-    canToggle: true,
-    detail: null,
-    capabilities: ['turns', 'approvals', 'sessions']
+    code,
+    layer,
+    traceId: `trace-${code}`,
+    message,
+    atUnixMs
   };
 }
 
-function demoFocus(status: SourceStatus): Source {
-  switch (status) {
+function cloneAgent(agent: MockAgent): MockAgent {
+  return { ...agent, capabilities: [...agent.capabilities] };
+}
+
+function stateToRuntime(state: MockAgentState, remoteEnabled: boolean): MockAgent {
+  switch (state) {
+    case 'ready':
+      return {
+        id: 'dsh_3080',
+        product: 'DSH',
+        label: 'DSH · web · :3080',
+        runtime: 'attached',
+        remoteEnabled: true,
+        canToggle: true,
+        detail: null,
+        capabilities: ['sessions', 'steer']
+      };
+    case 'off':
+      return {
+        id: 'dsh_3080',
+        product: 'DSH',
+        label: 'DSH · web · :3080',
+        runtime: 'attached',
+        remoteEnabled: false,
+        canToggle: true,
+        detail: null,
+        capabilities: ['sessions', 'steer']
+      };
     case 'notRunning':
       return {
         id: 'codex_office',
         product: 'Codex',
         label: 'Codex · Office CLI',
-        status,
+        runtime: 'offline',
         remoteEnabled: false,
         canToggle: false,
-        detail: 'Start this agent first.',
+        detail: null,
+        capabilities: []
+      };
+    case 'needsSetup':
+      return {
+        id: 'dsh_3080',
+        product: 'DSH',
+        label: 'DSH · web · :3080',
+        runtime: null,
+        remoteEnabled: false,
+        canToggle: true,
+        detail: null,
+        capabilities: []
+      };
+    case 'needsRestart':
+      return {
+        id: 'dsh_3080',
+        product: 'DSH',
+        label: 'DSH · web · :3080',
+        runtime: null,
+        remoteEnabled: false,
+        canToggle: false,
+        detail: RESTART_DETAIL,
         capabilities: []
       };
     case 'unsupported':
@@ -485,10 +824,10 @@ function demoFocus(status: SourceStatus): Source {
         id: 'preview_agent',
         product: 'Preview agent',
         label: 'Preview agent · unsupported build',
-        status,
+        runtime: null,
         remoteEnabled: false,
         canToggle: false,
-        detail: 'This agent type is not supported yet.',
+        detail: UNSUPPORTED_DETAIL,
         capabilities: []
       };
     case 'error':
@@ -496,37 +835,42 @@ function demoFocus(status: SourceStatus): Source {
         id: 'dsh_3080',
         product: 'DSH',
         label: 'DSH · web · :3080',
-        status,
+        runtime: 'failed',
         remoteEnabled: false,
         canToggle: false,
-        detail: 'This agent stopped responding. Check that it is running, then try again.',
-        capabilities: []
-      };
-    default:
-      return {
-        id: 'dsh_3080',
-        product: 'DSH',
-        label: 'DSH · web · :3080',
-        status,
-        remoteEnabled: status === 'ready',
-        canToggle: status === 'ready' || status === 'off' || status === 'needsSetup',
-        detail:
-          status === 'needsRestart'
-            ? 'Quit and reopen this agent to finish setup. Restarting WhaleRein Hub is not enough.'
-            : null,
-        capabilities: status === 'ready' ? ['sessions', 'steer'] : []
+        detail: null,
+        capabilities: [],
+        lastError: mockError(
+          'adapter_attach_failed',
+          'adapter',
+          'This agent stopped responding. Check that it is running, then try again.'
+        )
       };
   }
+  return stateToRuntime(state === 'ready' ? 'ready' : 'off', remoteEnabled);
 }
 
-function baseSources(): Source[] {
+function demoStudio(): MockAgent {
+  return {
+    id: 'codex_studio',
+    product: 'Codex',
+    label: 'Codex · Studio Mac',
+    runtime: 'attached',
+    remoteEnabled: true,
+    canToggle: true,
+    detail: null,
+    capabilities: ['turns', 'approvals', 'sessions']
+  };
+}
+
+function baseAgents(): MockAgent[] {
   return [
     demoStudio(),
     {
       id: 'dsh_default',
       product: 'DSH',
       label: 'DSH · Default profile',
-      status: 'off',
+      runtime: 'attached',
       remoteEnabled: false,
       canToggle: true,
       detail: null,
@@ -536,7 +880,7 @@ function baseSources(): Source[] {
       id: 'dsh_3080',
       product: 'DSH',
       label: 'DSH · web · :3080',
-      status: 'needsSetup',
+      runtime: null,
       remoteEnabled: false,
       canToggle: true,
       detail: null,
@@ -546,86 +890,125 @@ function baseSources(): Source[] {
       id: 'codex_workshop',
       product: 'Codex',
       label: 'Codex · Workshop iMac',
-      status: 'needsRestart',
+      runtime: null,
       remoteEnabled: false,
       canToggle: false,
-      detail:
-        'Quit and reopen this agent to finish setup. Restarting WhaleRein Hub is not enough.',
+      detail: RESTART_DETAIL,
       capabilities: []
     },
     {
       id: 'codex_annex',
       product: 'Codex',
       label: 'Codex · Annex Mac',
-      status: 'error',
+      runtime: 'failed',
       remoteEnabled: false,
       canToggle: false,
-      detail: 'This agent stopped responding. Check that it is running, then try again.',
-      capabilities: []
+      detail: null,
+      capabilities: [],
+      lastError: mockError(
+        'adapter_attach_failed',
+        'adapter',
+        'This agent stopped responding. Check that it is running, then try again.'
+      )
     },
     {
       id: 'codex_cli',
       product: 'Codex',
       label: 'Codex · Office CLI',
-      status: 'notRunning',
+      runtime: 'offline',
       remoteEnabled: false,
       canToggle: false,
-      detail: 'Start this agent first.',
+      detail: null,
       capabilities: []
     },
     {
       id: 'dsh_legacy',
       product: 'DSH',
       label: 'DSH · Legacy profile',
-      status: 'notRunning',
+      runtime: 'offline',
       remoteEnabled: true,
       canToggle: true,
-      detail: 'Start this agent first.',
+      detail: null,
       capabilities: []
     },
     {
       id: 'preview_agent',
       product: 'Preview agent',
       label: 'Preview agent · unsupported build',
-      status: 'unsupported',
+      runtime: null,
       remoteEnabled: false,
       canToggle: false,
-      detail: 'This agent type is not supported yet.',
+      detail: UNSUPPORTED_DETAIL,
       capabilities: []
     }
   ];
 }
 
-function demoSources(scenario: Scenario): Source[] {
+function demoAgents(scenario: Scenario): MockAgent[] {
   if (scenario === 'empty') return [];
   if (scenario === 'needsSetupRestart') {
-    return [demoStudio(), demoFocus('needsSetup')].map(cloneSource);
+    return [demoStudio(), stateToRuntime('needsSetup', false)].map(cloneAgent);
   }
   if (scenario === 'inactive') {
-    return [demoFocus('notRunning'), demoFocus('unsupported')].map(cloneSource);
+    return [
+      stateToRuntime('notRunning', false),
+      {
+        ...stateToRuntime('notRunning', false),
+        id: 'dsh_offline',
+        product: 'DSH',
+        label: 'DSH · Offline profile',
+        remoteEnabled: true,
+        canToggle: true
+      }
+    ].map(cloneAgent);
   }
   if (STATUS_SCENARIOS.has(scenario)) {
-    const status = scenario as SourceStatus;
-    return [demoStudio(), demoFocus(status)].map(cloneSource);
+    const status = scenario as MockAgentState;
+    return [demoStudio(), stateToRuntime(status, false)].map(cloneAgent);
   }
-  const sources = baseSources().map(cloneSource);
+  const agents = baseAgents().map(cloneAgent);
+  if (scenario === 'offline') {
+    for (const agent of agents) {
+      if (agent.id === 'codex_studio') {
+        agent.runtime = 'offline';
+        agent.remoteEnabled = true;
+        agent.canToggle = true;
+      }
+    }
+  }
+  if (scenario === 'degraded' || scenario === 'connecting') {
+    for (const agent of agents) {
+      if (agent.id === 'codex_studio') agent.label = 'Codex · Design workstation';
+      if (agent.id === 'codex_workshop') agent.label = 'Codex · Office iMac';
+      if (agent.id === 'codex_cli') agent.label = 'Codex · Office CLI';
+    }
+  }
   if (
     scenario === 'cloud' ||
     scenario === 'cloud-unenrolled' ||
     scenario === 'cloud-restart' ||
     scenario === 'enrollment-error'
   ) {
-    for (const source of sources) {
-      if (source.id === 'codex_studio') source.label = 'Codex · Design workstation';
-      if (source.id === 'codex_workshop') source.label = 'Codex · Office iMac';
-      if (source.id === 'codex_cli') source.label = 'Codex · Office CLI';
+    for (const agent of agents) {
+      if (agent.id === 'codex_studio') agent.label = 'Codex · Design workstation';
+      if (agent.id === 'codex_workshop') agent.label = 'Codex · Office iMac';
+      if (agent.id === 'codex_cli') agent.label = 'Codex · Office CLI';
     }
   }
-  return sources;
+  return agents;
 }
 
 function initialServiceSettings(scenario: Scenario): ServiceSettings {
   if (scenario === 'cloud') {
+    return {
+      mode: 'cloud',
+      cloudEnvironment: 'production',
+      configuredMode: 'cloud',
+      enrolled: true,
+      restartRequired: false
+    };
+  }
+  if (scenario === 'degraded' || scenario === 'connecting') {
     return {
       mode: 'cloud',
       cloudEnvironment: 'production',
@@ -670,7 +1053,92 @@ function initialServiceSettings(scenario: Scenario): ServiceSettings {
   };
 }
 
+interface MockCloud {
+  state: CloudState;
+  authority: string | null;
+  lastError: RecentError | null;
+  reconnects: number;
+}
+
+function initialCloud(scenario: Scenario): MockCloud {
+  if (scenario === 'cloud') {
+    return {
+      state: 'ready',
+      authority: 'cloud:northwind:design',
+      lastError: null,
+      reconnects: 3
+    };
+  }
+  if (scenario === 'degraded') {
+    return {
+      state: 'degraded',
+      authority: 'cloud:northwind:design',
+      lastError: mockError(
+        'cloud_link_degraded',
+        'cloud',
+        'The Cloud link is retrying; devices may be unable to connect.',
+        Date.now() - 20_000
+      ),
+      reconnects: 5
+    };
+  }
+  if (scenario === 'connecting') {
+    return {
+      state: 'connecting',
+      authority: 'cloud:northwind:design',
+      lastError: null,
+      reconnects: 1
+    };
+  }
+  if (scenario === 'unavailable') {
+    return {
+      state: 'stopped',
+      authority: 'Studio Mac',
+      lastError: mockError(
+        'runtime_stopped',
+        'runtime',
+        'The local service stopped. Restart WhaleRein Hub from the footer, then try again.'
+      ),
+      reconnects: 0
+    };
+  }
+  if (scenario === 'unconfigured') {
+    return { state: 'disabled', authority: null, lastError: null, reconnects: 0 };
+  }
+  return {
+    state: 'disabled',
+    authority: 'Studio Mac',
+    lastError: null,
+    reconnects: 0
+  };
+}
+
+function initialRecentErrors(scenario: Scenario): RecentError[] {
+  if (scenario !== 'errors') return [];
+  return [
+    mockError(
+      'store_write_failed',
+      'store',
+      'A local history write failed; try again.',
+      Date.now() - 150_000
+    ),
+    mockError(
+      'transport_stopped',
+      'transport',
+      'The relay transport stopped; check the broker settings and credentials.',
+      Date.now() - 90_000
+    ),
+    mockError(
+      'adapter_attach_failed',
+      'adapter',
+      'The agent could not be connected. Token=abc123 was removed.',
+      Date.now() - 40_000
+    )
+  ];
+}
+
 const MOCK_SERVICE_KEY = 'whalerein-hub.mock-service';
+const MOCK_DIAGNOSTICS_ENDPOINT = '127.0.0.1:39471';
 
 function readMockService(): { settings: ServiceSettings; configured: boolean } | null {
   try {
@@ -707,9 +1175,11 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
   const pairingLink = params.get('pairing') === 'link';
   const delayMs = scenario === 'loading' ? 650 : 0;
   const calls: BridgeCall[] = [];
+  const startedAtUnixMs = Date.now() - 2 * 60 * 60 * 1000 - 5 * 60 * 1000;
   let network: 'ok' | 'error' = scenario === 'network-error' ? 'error' : 'ok';
-  let available = scenario !== 'unavailable';
-  let sources = demoSources(scenario);
+  let agents = demoAgents(scenario);
+  let cloud = initialCloud(scenario);
+  let recentErrors = initialRecentErrors(scenario);
   let pairingState: PairingState = 'waiting';
   let pairingDetail: string | null = null;
   let activePairing = false;
@@ -750,8 +1220,76 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
     }
   }
 
-  function cloneSources() {
-    return sources.map(cloneSource);
+  function controlsWire() {
+    return agents.map((agent) => ({
+      id: agent.id,
+      product: agent.product,
+      label: agent.label,
+      remoteEnabled: agent.remoteEnabled,
+      canToggle: agent.canToggle,
+      detail: agent.detail,
+      capabilities: [...agent.capabilities]
+    }));
+  }
+
+  function cloneControls() {
+    return projectSourceControls(controlsWire());
+  }
+
+  function snapshotWire(): Record<string, unknown> {
+    const now = Date.now();
+    const sources = agents
+      .filter((agent) => agent.runtime !== null)
+      .map((agent) => ({
+        product: agent.product,
+        label: agent.label,
+        state: agent.runtime,
+        channels: agent.runtime === 'attached' ? 1 : 0,
+        watches: agent.runtime === 'attached' ? 1 : 0,
+        last_attached_unix_ms: agent.runtime === 'attached' ? now - 60_000 : null,
+        last_error: agent.lastError ?? null
+      }));
+    const channels = sources
+      .filter((source) => source.state === 'attached')
+      .map((source, index) => ({
+        id: `channel-${index + 1}`,
+        source: source.product,
+        state: 'open',
+        watches: 1,
+        opened_unix_ms: now - 60_000,
+        last_activity_unix_ms: now - 10_000
+      }));
+    const watches = channels.map((channel, index) => ({
+      id: `watch-${index + 1}`,
+      channel: channel.id,
+      source: channel.source,
+      state: 'active',
+      replacements: 0,
+      started_unix_ms: now - 50_000
+    }));
+    return {
+      schema_version: 1,
+      generated_at_unix_ms: now,
+      started_at_unix_ms: startedAtUnixMs,
+      build: {
+        name: 'whalerein-hub',
+        version: '0.1.0',
+        target: 'aarch64-macos',
+        profile: 'debug',
+        git_commit: 'deadbeef'
+      },
+      cloud: {
+        state: cloud.state,
+        authority: cloud.authority,
+        reconnects: cloud.reconnects,
+        last_ready_unix_ms: cloud.state === 'ready' ? now - 60_000 : null,
+        last_error: cloud.lastError
+      },
+      sources,
+      channels,
+      watches,
+      recent_errors: recentErrors
+    };
   }
 
   function cloneService(): ServiceSettings {
@@ -769,33 +1307,24 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
     }
   }
 
-  function currentStatus(): HubStatus {
-    const mode = available && configured ? service.mode : null;
-    return {
-      mode,
-      authorityLabel:
-        mode === 'cloud'
-          ? 'Northwind Studio · Design'
-          : mode === 'standalone'
-            ? 'Studio Mac'
-            : null,
-      enrolled: mode === null ? false : service.enrolled,
-      protocolVersion: 1,
-      version: '0.1.0',
-      available
-    };
-  }
-
   function activeModeFromConfigured(): ServiceMode {
     return service.configuredMode === 'cloud' ? 'cloud' : 'standalone';
   }
 
   const bridge: HubBridge = {
-    async status() {
-      record('hub_status');
+    async runtimeSnapshot() {
+      record('runtime_snapshot');
       await wait();
       ensureNetwork();
-      return currentStatus();
+      return projectRuntimeSnapshot(snapshotWire());
+    },
+    async diagnosticsEndpoint() {
+      record('diagnostics_endpoint');
+      await wait();
+      ensureNetwork();
+      return projectDiagnosticsEndpoint({
+        endpoint: scenario === 'no-diagnostics' ? null : MOCK_DIAGNOSTICS_ENDPOINT
+      });
     },
     async serviceSettings() {
       record('service_settings');
@@ -863,6 +1392,21 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
       service.configuredMode = service.mode;
       service.restartRequired = false;
       configured = true;
+      if (service.mode === 'cloud' && service.enrolled) {
+        cloud = {
+          state: 'ready',
+          authority: 'cloud:northwind:design',
+          lastError: null,
+          reconnects: cloud.reconnects
+        };
+      } else {
+        cloud = {
+          state: 'disabled',
+          authority: 'Studio Mac',
+          lastError: null,
+          reconnects: 0
+        };
+      }
       persistService();
     },
     async openExternalUrl(url) {
@@ -873,49 +1417,37 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
       record('list_sources');
       await wait();
       ensureNetwork();
-      return cloneSources();
+      return cloneControls();
     },
     async setSourceRemoteEnabled(id, enabled) {
       record('set_source_remote_enabled', { id, enabled });
       await new Promise((resolve) => setTimeout(resolve, 140));
       ensureNetwork();
-      const source = sources.find((item) => item.id === id);
-      if (!source) {
+      const agent = agents.find((item) => item.id === id);
+      if (!agent) {
         throw new HubBridgeError(
           'This agent is no longer available. Refresh agents and try again.'
         );
       }
-      if (!source.canToggle) {
+      if (!agent.canToggle) {
         throw new HubBridgeError('Remote control is not available for this agent right now.');
       }
       if (enabled) {
-        if (
-          source.status !== 'ready' &&
-          source.status !== 'off' &&
-          source.status !== 'needsSetup'
-        ) {
-          throw new HubBridgeError(
-            'Remote control could not be turned on for this agent. Try again.'
-          );
-        }
-        if (scenario === 'needsSetupRestart' && source.status === 'needsSetup') {
+        if (scenario === 'needsSetupRestart' && agent.runtime === null) {
           // Installing into this agent needs a restart before the switch can
           // report on, matching the backend's needsRestart outcome.
-          source.status = 'needsRestart';
-          source.remoteEnabled = false;
-          source.canToggle = false;
-          source.detail =
-          'Quit and reopen this DSH profile to finish setup. Restarting WhaleRein Hub is not enough.';
-          return cloneSources();
+          agent.remoteEnabled = false;
+          agent.canToggle = false;
+          agent.detail = RESTART_DETAIL;
+          return cloneControls();
         }
-        source.status = 'ready';
-        source.remoteEnabled = true;
+        if (agent.runtime === null) agent.runtime = 'attached';
+        agent.remoteEnabled = true;
       } else {
-        source.remoteEnabled = false;
-        if (source.status === 'ready') source.status = 'off';
-        if (source.status === 'notRunning') source.canToggle = false;
+        agent.remoteEnabled = false;
+        if (agent.runtime === 'offline') agent.canToggle = false;
       }
-      return cloneSources();
+      return cloneControls();
     },
     async beginStandalonePairing() {
       record('begin_standalone_pairing');
@@ -992,6 +1524,21 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
     setEnrollmentState(state, error = null) {
       enrollmentState = state;
       enrollmentError = error;
+    },
+    setCloudState(state, message = null) {
+      cloud = {
+        ...cloud,
+        state,
+        lastError: message
+          ? {
+              code: 'cloud_state_changed',
+              layer: 'cloud',
+              traceId: 'trace-cloud-state-changed',
+              message,
+              atUnixMs: Date.now()
+            }
+          : null
+      };
     },
     setNetwork(state) {
       network = state;

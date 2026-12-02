@@ -7,9 +7,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod runtime;
 mod service;
 mod state;
-mod supervisor;
 mod tray;
 mod windows;
 
@@ -20,7 +20,8 @@ fn main() {
     let application = tauri::Builder::default()
         .manage(state::AppState::new())
         .invoke_handler(tauri::generate_handler![
-            commands::hub_status,
+            commands::runtime_snapshot,
+            commands::diagnostics_endpoint,
             commands::list_sources,
             commands::refresh_sources,
             commands::set_source_remote_enabled,

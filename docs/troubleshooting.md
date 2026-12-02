@@ -47,9 +47,11 @@ They never include message or reasoning bodies, tool parameters, attachment
 contents or names, local paths, raw cursors or credentials. Diagnostic delivery
 is bounded and best effort so a slow stderr cannot change the command result.
 
-`whalerein doctor` reads local diagnostics; `whalerein host list` checks authorization
-and broker-derived presence. Export with `whalerein doctor --export <file>` after
-review/confirmation. Follow the [diagnostic privacy rules](security.md#diagnostics).
+`whalerein doctor` reads the selected Host's canonical runtime snapshot plus local
+unfinished-command counts; `whalerein host list` checks authorization and
+broker-derived presence, and `host status` stays on the local connection snapshot.
+Export with `whalerein doctor --export <file>` after review/confirmation. Follow the
+[diagnostic privacy rules](security.md#diagnostics).
 
 ## Symptoms
 

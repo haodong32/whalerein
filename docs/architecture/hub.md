@@ -64,11 +64,11 @@ processes keep running; Hub never stops or restarts them on exit.
 - Noise XX handshakes with a pinned device key, Split-key channels, request
   and event AAD, and the authenticated replay window;
 - encrypted query/command dispatch into the Hub for ping, capabilities, the
-  source catalog, scoped session lists, session info, model catalogs and
-  selected model state, typed history pages, pending approvals and question
-  batches, and the command family including question answers with settled
-  receipts; ListModels returns source groups and CreateSession a ready
-  lifecycle receipt; a confirmed fork registers the child alias and returns a
+  source catalog, the canonical runtime diagnostics snapshot, scoped session
+  lists, session info, model catalogs and selected model state, typed history
+  pages, pending approvals and question batches, and the command family
+  including question answers with settled receipts; ListModels returns source
+  groups and CreateSession a ready lifecycle receipt; a confirmed fork registers the child alias and returns a
   fork lifecycle receipt; GetCommandResult recovers a durable command outcome
   without re-dispatch.
 - watch baselines, sealed history/reset events on the Host event topic,

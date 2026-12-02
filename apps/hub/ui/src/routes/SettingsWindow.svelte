@@ -16,20 +16,31 @@
     safeDetail,
     type CloudEnvironment,
     type CloudRecovery,
-    type HubStatus,
+    type DiagnosticsEndpoint,
+    type RuntimeSnapshot,
     type ServiceMode,
     type ServiceSettings,
-    type Source
+    type SourceControl
   } from '../lib/bridge';
   import {
+    activeWatchCount,
+    cloudStatusLabel,
+    cloudStatusTone,
     environmentLabel,
-    isSourceActive,
+    errorLayerLabel,
+    formatErrorTime,
+    formatUptime,
+    isAgentActive,
+    mergeAgents,
+    openChannelCount,
+    plainDetail,
     remoteAccessLabel,
     remoteAccessState,
     remoteAccessTone,
     serviceModeLabel,
-    sortSources,
-    withNextAction
+    snapshotUptimeSeconds,
+    withNextAction,
+    type Agent
   } from '../lib/format';
   import SourceRow from '../components/SourceRow.svelte';
   import WindowHeader from '../components/WindowHeader.svelte';
@@ -49,10 +60,10 @@
   const ENROLLMENT_MAX_POLLS = 120;
 
   let phase = $state<'loading' | 'ready' | 'error'>('loading');
-  let status = $state<HubStatus | null>(null);
+  let snapshot = $state<RuntimeSnapshot | null>(null);
+  let controls = $state<SourceControl[]>([]);
   let settings = $state<ServiceSettings | null>(null);
   let settingsError = $state('');
-  let sources = $state<Source[]>([]);
   let errorText = $state('');
   let refreshing = $state(false);
   let pendingSourceId = $state<string | null>(null);
@@ -74,6 +85,12 @@
   let advancedOpen = $state(false);
   let connectionSection = $state<HTMLElement | null>(null);
 
+  let diagnostics = $state<DiagnosticsEndpoint | null>(null);
+  let diagnosticsLoading = $state(false);
+  let diagnosticsError = $state('');
+  let endpointCopied = $state(false);
+  let copiedTimer: ReturnType<typeof setTimeout> | null = null;
+
   let enrollmentPhase = $state<EnrollmentPhase>('idle');
   let enrollmentUrl = $state('');
   let enrollmentError = $state('');
@@ -81,16 +98,22 @@
   let enrollmentTimer: ReturnType<typeof setTimeout> | null = null;
   let enrollmentAttempt = 0;
   let sourcePoll: ReturnType<typeof setInterval> | null = null;
+  let runtimeRevision = 0;
 
-  const mode = $derived(settings?.mode ?? status?.mode ?? null);
+  const agents = $derived(mergeAgents(snapshot, controls));
+  const cloudState = $derived(snapshot?.cloud.state ?? 'disabled');
+  const cloudError = $derived(snapshot?.cloud.lastError ?? null);
+  const recentErrors = $derived(snapshot?.recentErrors ?? []);
+  const uptimeLabel = $derived(formatUptime(snapshotUptimeSeconds(snapshot)));
   const configuredMode = $derived.by((): ServiceMode | null => {
     const raw = settings?.configuredMode;
     if (raw === 'cloud' || raw === 'standalone') return raw;
-    return status?.mode ?? null;
+    return null;
   });
+  // Without a saved selection the runtime is not offering a connection yet.
+  const mode = $derived(configuredMode === null ? null : (settings?.mode ?? null));
   const savedMode = $derived((configuredMode ?? settings?.mode ?? 'standalone') as ServiceMode);
-  const enrolled = $derived(settings?.enrolled ?? status?.enrolled ?? false);
-  const available = $derived(status?.available ?? true);
+  const enrolled = $derived(settings?.enrolled ?? cloudState === 'ready');
   const dirty = $derived.by(() => {
     if (!settings) return false;
     if (draftMode !== savedMode) return true;
@@ -105,12 +128,17 @@
         !(configuredMode === 'cloud' && !enrolled))
   );
   const connectionState = $derived(
-    remoteAccessState(configuredMode, enrolled, available, restartNeeded)
+    remoteAccessState(cloudState, configuredMode, enrolled, restartNeeded)
   );
 
   const connectionDetail = $derived.by(() => {
     if (connectionState === 'error')
-      return 'Restart WhaleRein Hub from the footer, then try again.';
+      return cloudError?.message
+        ? plainDetail(cloudError.message)
+        : 'The local service stopped. Restart WhaleRein Hub from the footer, then try again.';
+    if (connectionState === 'connecting') return 'Connecting to WhaleRein Cloud…';
+    if (connectionState === 'degraded')
+      return 'The Cloud connection is degraded. Devices may be unable to connect right now.';
     if (connectionState === 'setup')
       return 'One browser approval connects this Mac to WhaleRein Cloud.';
     if (connectionState === 'restart') {
@@ -127,28 +155,22 @@
     return 'This Mac is ready. Pair a device to connect.';
   });
 
-  const activeSources = $derived(
-    sortSources(sources.filter((source) => isSourceActive(source.status)))
+  const activeAgents = $derived(agents.filter(isAgentActive));
+  const inactiveAgents = $derived(agents.filter((agent) => !isAgentActive(agent)));
+  const visibleAgents = $derived(
+    showInactive ? [...activeAgents, ...inactiveAgents] : activeAgents
   );
-  const inactiveSources = $derived(
-    sortSources(sources.filter((source) => !isSourceActive(source.status)))
-  );
-  const visibleSources = $derived(
-    showInactive ? [...activeSources, ...inactiveSources] : activeSources
-  );
-  const hiddenCount = $derived(inactiveSources.length);
+  const hiddenCount = $derived(inactiveAgents.length);
   const countLabel = $derived.by(() => {
-    const total = sources.length;
+    const total = agents.length;
     const unit = total === 1 ? 'agent' : 'agents';
-    if (visibleSources.length === total) return `${total} ${unit}`;
-    return `${visibleSources.length} of ${total} ${unit}`;
+    if (visibleAgents.length === total) return `${total} ${unit}`;
+    return `${visibleAgents.length} of ${total} ${unit}`;
   });
   const inactiveLabel = $derived(
     hiddenCount > 0 ? `Show inactive agents (${hiddenCount})` : 'Show inactive agents'
   );
-  const hiddenRemoteCount = $derived(
-    inactiveSources.filter((source) => source.remoteEnabled).length
-  );
+  const hiddenRemoteCount = $derived(inactiveAgents.filter((agent) => agent.remoteEnabled).length);
 
   function syncDraft(next: ServiceSettings) {
     draftMode =
@@ -163,18 +185,19 @@
   }
 
   async function load(quiet = false, syncDraftFromSettings = false) {
+    runtimeRevision += 1;
     if (!quiet) phase = 'loading';
     try {
-      const [nextStatus, nextSources, settingsResult] = await Promise.all([
-        bridge.status(),
+      const [nextSnapshot, nextControls, settingsResult] = await Promise.all([
+        bridge.runtimeSnapshot(),
         bridge.listSources(),
         bridge
           .serviceSettings()
           .then((value) => ({ ok: true as const, value }))
           .catch((error: unknown) => ({ ok: false as const, error }))
       ]);
-      status = nextStatus;
-      sources = nextSources;
+      snapshot = nextSnapshot;
+      controls = nextControls;
       errorText = '';
       if (settingsResult.ok) {
         settings = settingsResult.value;
@@ -190,18 +213,26 @@
     }
   }
 
+  async function refreshRuntime() {
+    const [nextSnapshot, nextControls] = await Promise.all([
+      bridge.runtimeSnapshot(),
+      bridge.listSources()
+    ]);
+    snapshot = nextSnapshot;
+    controls = nextControls;
+  }
+
   async function addOrRefresh() {
     if (refreshing) return;
+    runtimeRevision += 1;
     refreshing = true;
     try {
-      const [nextStatus, nextSources] = await Promise.all([bridge.status(), bridge.listSources()]);
-      status = nextStatus;
-      sources = nextSources;
+      await refreshRuntime();
       sourceErrors = {};
       errorText = '';
       phase = 'ready';
-      toast.success(nextSources.length ? 'Agents refreshed' : 'No agents found', {
-        description: nextSources.length
+      toast.success(agents.length ? 'Agents refreshed' : 'No agents found', {
+        description: agents.length
           ? 'Supported agents on this Mac are listed.'
           : 'Open DSH or Codex, then try again.'
       });
@@ -212,29 +243,39 @@
     }
   }
 
-  async function toggleSource(source: Source, enabled: boolean) {
+  async function toggleSource(target: Agent, enabled: boolean) {
     if (pendingSourceId) return;
-    const previousRemote = source.remoteEnabled;
-    const previousStatus = source.status;
-    pendingSourceId = source.id;
-    sourceErrors = { ...sourceErrors, [source.id]: '' };
-    source.remoteEnabled = enabled;
+    // Resolve the current row: a queued switch event can carry a stale prop.
+    const agent = agents.find((item) => item.id === target.id) ?? target;
+    runtimeRevision += 1;
+    const previousRemote = agent.remoteEnabled;
+    pendingSourceId = agent.id;
+    sourceErrors = { ...sourceErrors, [agent.id]: '' };
+    controls = controls.map((control) =>
+      control.id === agent.id ? { ...control, remoteEnabled: enabled } : control
+    );
     try {
-      const next = await bridge.setSourceRemoteEnabled(source.id, enabled);
-      sources = next;
+      const next = await bridge.setSourceRemoteEnabled(agent.id, enabled);
+      controls = next;
       sourceErrors = {};
-      const updated = next.find((item) => item.id === source.id);
+      try {
+        snapshot = await bridge.runtimeSnapshot();
+      } catch (error) {
+        sourceErrors = { ...sourceErrors, [agent.id]: friendlyError(error) };
+      }
+      const updated = next.find((item) => item.id === agent.id);
       if (enabled && updated && !updated.remoteEnabled) {
-        toast.success('Set up. Restart DSH to finish.', { description: source.label });
+        toast.success('Set up. Restart DSH to finish.', { description: agent.label });
       } else {
         toast.success(enabled ? 'Remote control on' : 'Remote control off', {
-          description: source.label
+          description: agent.label
         });
       }
     } catch (error) {
-      source.remoteEnabled = previousRemote;
-      source.status = previousStatus;
-      sourceErrors = { ...sourceErrors, [source.id]: friendlyError(error) };
+      controls = controls.map((control) =>
+        control.id === agent.id ? { ...control, remoteEnabled: previousRemote } : control
+      );
+      sourceErrors = { ...sourceErrors, [agent.id]: friendlyError(error) };
     } finally {
       pendingSourceId = null;
     }
@@ -520,6 +561,44 @@
     }
   }
 
+  async function loadDiagnostics() {
+    if (diagnosticsLoading) return;
+    diagnosticsLoading = true;
+    diagnosticsError = '';
+    try {
+      diagnostics = await bridge.diagnosticsEndpoint();
+    } catch (error) {
+      diagnosticsError = friendlyError(error);
+    } finally {
+      diagnosticsLoading = false;
+    }
+  }
+
+  async function copyEndpoint() {
+    const value = diagnostics?.endpoint;
+    if (!value) return;
+    try {
+      await navigator.clipboard.writeText(value);
+      endpointCopied = true;
+      if (copiedTimer !== null) clearTimeout(copiedTimer);
+      copiedTimer = setTimeout(() => {
+        endpointCopied = false;
+        copiedTimer = null;
+      }, 2000);
+    } catch {
+      toast.error('The diagnostics address could not be copied', {
+        description: 'Select it and copy manually.'
+      });
+    }
+  }
+
+  // The endpoint is Advanced-only, so it is not requested until that section opens.
+  $effect(() => {
+    if (advancedOpen && diagnostics === null && !diagnosticsLoading && !diagnosticsError) {
+      void loadDiagnostics();
+    }
+  });
+
   async function openPairing() {
     try {
       await bridge.openPairingWindow();
@@ -559,10 +638,13 @@
     void load(false, true);
     sourcePoll = setInterval(() => {
       if (pendingSourceId || phase !== 'ready') return;
-      void bridge
-        .listSources()
-        .then((next) => {
-          sources = next;
+      const revision = runtimeRevision;
+      void Promise.all([bridge.runtimeSnapshot(), bridge.listSources()])
+        .then(([nextSnapshot, nextControls]) => {
+          // A poll that started before a switch or reload must not overwrite it.
+          if (revision !== runtimeRevision || pendingSourceId !== null) return;
+          snapshot = nextSnapshot;
+          controls = nextControls;
         })
         .catch(() => {
           // The supervisor will recover on the next poll; keep the last view.
@@ -573,6 +655,7 @@
   onDestroy(() => {
     stopEnrollmentPolling();
     if (sourcePoll !== null) clearInterval(sourcePoll);
+    if (copiedTimer !== null) clearTimeout(copiedTimer);
   });
 </script>
 
@@ -601,7 +684,7 @@
       <Button variant="secondary" onclick={requestClose}>Close window</Button>
       <Button variant="ghost" onclick={requestQuit}>Quit WhaleRein Hub</Button>
     </div>
-  {:else if status}
+  {:else if snapshot}
     <Card class="remote-card">
       <p class="section-eyebrow">Remote access</p>
       <div class="remote-summary">
@@ -617,12 +700,28 @@
           <Button variant="secondary" size="sm" onclick={openConnectionSettings}>
             Choose connection
           </Button>
-        {:else if connectionState === 'error'}
+        {:else if connectionState === 'error' || connectionState === 'degraded'}
           <Button variant="secondary" size="sm" onclick={openConnectionSettings}>
             Connection settings
           </Button>
         {/if}
       </div>
+
+      {#if cloudError}
+        <Notice
+          tone={connectionState === 'degraded' ? 'warning' : 'danger'}
+          title={connectionState === 'degraded'
+            ? 'Cloud connection is degraded'
+            : 'Cloud connection stopped'}
+          live
+        >
+          <p>{withNextAction(cloudError.message, 'Try again in a moment.')}</p>
+          <p class="error-meta">
+            {errorLayerLabel(cloudError.layer)} · {cloudError.code}
+            {#if cloudError.traceId}· trace {cloudError.traceId}{/if}
+          </p>
+        </Notice>
+      {/if}
 
       {#if connectionState === 'setup'}
         <div class="remote-actions">
@@ -712,35 +811,35 @@
         </div>
       </div>
 
-      {#if sources.length === 0 || visibleSources.length === 0}
+      {#if agents.length === 0 || visibleAgents.length === 0}
         <div class="empty-state">
           <p class="empty-title">
-            {sources.length === 0 ? 'No agents yet' : 'No active agents'}
+            {agents.length === 0 ? 'No agents yet' : 'No active agents'}
           </p>
           <p>Open DSH or Codex, then Refresh agents.</p>
           {#if !showInactive && hiddenCount > 0}
             <p class="empty-hint">
-              {sources.length === 1
+              {agents.length === 1
                 ? 'This agent is inactive. Show inactive agents to review it.'
-                : `All ${sources.length} agents are inactive. Show inactive agents to review them.`}
+                : `All ${agents.length} agents are inactive. Show inactive agents to review them.`}
             </p>
           {/if}
         </div>
       {:else}
         <ul class="agent-list">
-          {#each visibleSources as source (source.id)}
+          {#each visibleAgents as agent (agent.id)}
             <SourceRow
-              {source}
-              pending={pendingSourceId === source.id}
+              {agent}
+              pending={pendingSourceId === agent.id}
               busy={pendingSourceId !== null}
-              error={sourceErrors[source.id] ?? ''}
+              error={sourceErrors[agent.id] ?? ''}
               onToggle={toggleSource}
             />
           {/each}
         </ul>
       {/if}
 
-      {#if !showInactive && visibleSources.length > 0 && hiddenRemoteCount > 0}
+      {#if !showInactive && visibleAgents.length > 0 && hiddenRemoteCount > 0}
         <p class="agent-footnote">
           {hiddenRemoteCount === 1
             ? 'One inactive agent still has remote control on.'
@@ -757,6 +856,8 @@
         <p class="card-sub">Finish remote access setup before devices can connect.</p>
       {:else if configuredMode === 'cloud' && connectionState === 'restart'}
         <p class="card-sub">Devices can connect after WhaleRein Hub restarts.</p>
+      {:else if configuredMode === 'cloud' && connectionState === 'degraded'}
+        <p class="card-sub">Devices can connect when the Cloud connection recovers.</p>
       {:else if configuredMode === 'cloud'}
         <p class="card-sub">Devices can use your WhaleRein Cloud account.</p>
       {:else if configuredMode === 'standalone'}
@@ -776,148 +877,245 @@
         <summary class="advanced-summary">
           Advanced{#if dirty}{' '}<span class="advanced-unsaved">· Unsaved changes</span>{/if}
         </summary>
-        <div class="advanced-body">
-          <section
-            class="advanced-section"
-            id="connection-settings"
-            tabindex="-1"
-            bind:this={connectionSection}
-            aria-labelledby="connection-heading"
-          >
-            <h3 id="connection-heading">Connection</h3>
-            {#if settings}
-              <p class="advanced-hint">Currently using {serviceModeLabel(mode)}.</p>
-              <div class="mode-field">
-                <span class="field-label" id="connection-mode-label">Connection mode</span>
-                <RadioGroup
-                  bind:value={draftMode}
-                  options={MODE_OPTIONS}
-                  label="Connection mode"
-                  name="connection-mode"
-                />
-              </div>
-
-              {#if draftMode === 'cloud'}
+        {#if advancedOpen}
+          <div class="advanced-body">
+            <section
+              class="advanced-section"
+              id="connection-settings"
+              tabindex="-1"
+              bind:this={connectionSection}
+              aria-labelledby="connection-heading"
+            >
+              <h3 id="connection-heading">Connection</h3>
+              {#if settings}
+                <p class="advanced-hint">Currently using {serviceModeLabel(mode)}.</p>
                 <div class="mode-field">
-                  <span class="field-label" id="cloud-environment-label">Cloud environment</span>
-                  <Select
-                    bind:value={draftEnvironment}
-                    options={ENVIRONMENT_OPTIONS}
-                    label="Cloud environment"
-                    id="cloud-environment"
+                  <span class="field-label" id="connection-mode-label">Connection mode</span>
+                  <RadioGroup
+                    bind:value={draftMode}
+                    options={MODE_OPTIONS}
+                    label="Connection mode"
+                    name="connection-mode"
                   />
                 </div>
-              {/if}
 
-              {#if dirty || restartNeeded}
-                <!-- One primary per state: setup owns the primary slot while it is visible. -->
-                <div class="card-actions">
+                {#if draftMode === 'cloud'}
+                  <div class="mode-field">
+                    <span class="field-label" id="cloud-environment-label">Cloud environment</span>
+                    <Select
+                      bind:value={draftEnvironment}
+                      options={ENVIRONMENT_OPTIONS}
+                      label="Cloud environment"
+                      id="cloud-environment"
+                    />
+                  </div>
+                {/if}
+
+                {#if dirty || restartNeeded}
+                  <!-- One primary per state: setup owns the primary slot while it is visible. -->
+                  <div class="card-actions">
+                    <Button
+                      variant={connectionState === 'setup' ||
+                      (connectionState === 'restart' && !dirty)
+                        ? 'secondary'
+                        : 'primary'}
+                      size="sm"
+                      loading={applying}
+                      loadingLabel="Applying…"
+                      disabled={applying}
+                      onclick={applyAndRestart}
+                    >
+                      Apply & Restart
+                    </Button>
+                    {#if dirty}
+                      <Button variant="secondary" size="sm" onclick={discardChanges}>
+                        Discard
+                      </Button>
+                    {/if}
+                  </div>
+                {/if}
+
+                {#if settings.error}
+                  <Notice tone="warning" live>
+                    {withNextAction(settings.error, 'Try again.')}
+                  </Notice>
+                {/if}
+                {#if applyError}
+                  <Notice tone="danger" live>{applyError}</Notice>
+                {/if}
+              {:else}
+                <Notice tone="warning" title="Connection settings are unavailable" live>
+                  <p>
+                    {settingsError
+                      ? withNextAction(settingsError, 'Try again.')
+                      : 'The local service did not report its connection settings. Try again.'}
+                  </p>
+                  <div class="state-actions">
+                    <Button variant="secondary" size="sm" onclick={() => load(true, true)}>
+                      Try again
+                    </Button>
+                  </div>
+                </Notice>
+              {/if}
+            </section>
+
+            <section class="advanced-section" aria-labelledby="host-heading">
+              <h3 id="host-heading">Host</h3>
+              <div class="fact-grid">
+                <div class="fact">
+                  <span class="fact-label">Host ID</span>
+                  <span class="fact-value">{snapshot.cloud.authority ?? 'Not reported'}</span>
+                </div>
+                <div class="fact">
+                  <span class="fact-label">Version</span>
+                  <span class="fact-value">WhaleRein Hub {snapshot.build.version}</span>
+                </div>
+                <div class="fact">
+                  <span class="fact-label">Build</span>
+                  <span class="fact-value">
+                    {snapshot.build.profile} · {snapshot.build.target}
+                  </span>
+                </div>
+                <div class="fact">
+                  <span class="fact-label">Uptime</span>
+                  <span class="fact-value">{uptimeLabel}</span>
+                </div>
+                <div class="fact">
+                  <span class="fact-label">Schema</span>
+                  <span class="fact-value">{snapshot.schemaVersion}</span>
+                </div>
+                <div class="fact">
+                  <span class="fact-label">Cloud</span>
+                  <span class="fact-value inline">
+                    <Badge tone={cloudStatusTone(cloudState)}>
+                      {cloudStatusLabel(cloudState)}
+                    </Badge>
+                  </span>
+                </div>
+                <div class="fact">
+                  <span class="fact-label">Remote access</span>
+                  <span class="fact-value inline">
+                    <Badge tone={remoteAccessTone(connectionState)}>
+                      {remoteAccessLabel(connectionState)}
+                    </Badge>
+                  </span>
+                </div>
+                <div class="fact">
+                  <span class="fact-label">Open channels</span>
+                  <span class="fact-value">
+                    {openChannelCount(snapshot)} of {snapshot.channels.length}
+                  </span>
+                </div>
+                <div class="fact">
+                  <span class="fact-label">Active watches</span>
+                  <span class="fact-value">
+                    {activeWatchCount(snapshot)} of {snapshot.watches.length}
+                  </span>
+                </div>
+              </div>
+            </section>
+
+            <section class="advanced-section" aria-labelledby="errors-heading">
+              <h3 id="errors-heading">Recent errors</h3>
+              {#if recentErrors.length === 0}
+                <p class="advanced-hint">No recent errors.</p>
+              {:else}
+                <ul class="error-list">
+                  {#each recentErrors.slice(0, 5) as entry (entry.traceId || entry.code)}
+                    <li class="error-item">
+                      <div class="error-head">
+                        <Badge tone="danger">{errorLayerLabel(entry.layer)}</Badge>
+                        <span class="error-code">{entry.code}</span>
+                        <span class="error-time">{formatErrorTime(entry.atUnixMs)}</span>
+                      </div>
+                      <p class="error-message">{plainDetail(entry.message, 240)}</p>
+                      {#if entry.traceId}
+                        <p class="error-trace">Trace {entry.traceId}</p>
+                      {/if}
+                    </li>
+                  {/each}
+                </ul>
+              {/if}
+            </section>
+
+            <section class="advanced-section" aria-labelledby="diagnostics-heading">
+              <h3 id="diagnostics-heading">Diagnostics</h3>
+              <p class="advanced-hint">
+                Local-only address for the runtime state page. It is never shared.
+              </p>
+              {#if diagnosticsLoading}
+                <p class="advanced-hint" aria-live="polite">Reading the diagnostics address…</p>
+              {:else if diagnostics?.endpoint}
+                <div class="endpoint-row">
+                  <code class="endpoint-value">{diagnostics.endpoint}</code>
                   <Button
-                    variant={connectionState === 'setup' ||
-                    (connectionState === 'restart' && !dirty)
-                      ? 'secondary'
-                      : 'primary'}
+                    variant="secondary"
                     size="sm"
-                    loading={applying}
-                    loadingLabel="Applying…"
-                    disabled={applying}
-                    onclick={applyAndRestart}
+                    aria-label="Copy diagnostics address"
+                    onclick={copyEndpoint}
                   >
-                    Apply & Restart
+                    {endpointCopied ? 'Copied' : 'Copy'}
                   </Button>
-                  {#if dirty}
-                    <Button variant="secondary" size="sm" onclick={discardChanges}>Discard</Button>
-                  {/if}
                 </div>
-              {/if}
-
-              {#if settings.error}
-                <Notice tone="warning" live>{withNextAction(settings.error, 'Try again.')}</Notice>
-              {/if}
-              {#if applyError}
-                <Notice tone="danger" live>{applyError}</Notice>
-              {/if}
-            {:else}
-              <Notice tone="warning" title="Connection settings are unavailable" live>
-                <p>
-                  {settingsError
-                    ? withNextAction(settingsError, 'Try again.')
-                    : 'The local service did not report its connection settings. Try again.'}
+                <p class="advanced-hint">
+                  Open <code>{diagnostics.endpoint}/debug/state</code> on this Mac.
                 </p>
-                <div class="state-actions">
-                  <Button variant="secondary" size="sm" onclick={() => load(true, true)}>
-                    Try again
-                  </Button>
-                </div>
-              </Notice>
-            {/if}
-          </section>
-
-          <section class="advanced-section" aria-labelledby="host-heading">
-            <h3 id="host-heading">Host</h3>
-            <div class="fact-grid">
-              <div class="fact">
-                <span class="fact-label">Host ID</span>
-                <span class="fact-value">{status?.authorityLabel ?? 'Not reported'}</span>
-              </div>
-              <div class="fact">
-                <span class="fact-label">Protocol</span>
-                <span class="fact-value">{status?.protocolVersion ?? 0}</span>
-              </div>
-              <div class="fact">
-                <span class="fact-label">Version</span>
-                <span class="fact-value">WhaleRein Hub {status?.version ?? 'unknown'}</span>
-              </div>
-              <div class="fact">
-                <span class="fact-label">Connection</span>
-                <span class="fact-value inline">
-                  <Badge tone={remoteAccessTone(connectionState)}>
-                    {remoteAccessLabel(connectionState)}
-                  </Badge>
-                </span>
-              </div>
-            </div>
-          </section>
-
-          <section class="advanced-section" aria-labelledby="recovery-heading">
-            <h3 id="recovery-heading">Recovery</h3>
-            <p class="privacy-note">
-              If this Hub lost its Cloud credential, approve a recovery in the browser. The
-              recovered credential is written for the next start.
-            </p>
-            <div class="form-actions">
-              <Button
-                variant="secondary"
-                size="sm"
-                loading={recovering}
-                loadingLabel="Starting…"
-                disabled={recovering}
-                onclick={recoverCredential}
-              >
-                Recover Cloud credential
-              </Button>
-              {#if recovery?.approvalUrl}
-                <Button variant="ghost" size="sm" onclick={openRecoveryApproval}>
-                  Open approval page
-                </Button>
+              {:else}
+                <p class="advanced-hint">
+                  {diagnosticsError
+                    ? withNextAction(diagnosticsError, 'Try again in a moment.')
+                    : 'The diagnostics listener is not running.'}
+                </p>
+                {#if diagnosticsError}
+                  <div class="form-actions">
+                    <Button variant="secondary" size="sm" onclick={loadDiagnostics}>
+                      Try again
+                    </Button>
+                  </div>
+                {/if}
               {/if}
-              {#if recovery}
-                <Badge
-                  tone={recovery.status === 'recovered'
-                    ? 'success'
-                    : recovery.status === 'failed'
-                      ? 'danger'
-                      : 'neutral'}
+            </section>
+
+            <section class="advanced-section" aria-labelledby="recovery-heading">
+              <h3 id="recovery-heading">Recovery</h3>
+              <p class="privacy-note">
+                If this Hub lost its Cloud credential, approve a recovery in the browser. The
+                recovered credential is written for the next start.
+              </p>
+              <div class="form-actions">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  loading={recovering}
+                  loadingLabel="Starting…"
+                  disabled={recovering}
+                  onclick={recoverCredential}
                 >
-                  {recovery.status}
-                </Badge>
+                  Recover Cloud credential
+                </Button>
+                {#if recovery?.approvalUrl}
+                  <Button variant="ghost" size="sm" onclick={openRecoveryApproval}>
+                    Open approval page
+                  </Button>
+                {/if}
+                {#if recovery}
+                  <Badge
+                    tone={recovery.status === 'recovered'
+                      ? 'success'
+                      : recovery.status === 'failed'
+                        ? 'danger'
+                        : 'neutral'}
+                  >
+                    {recovery.status}
+                  </Badge>
+                {/if}
+              </div>
+              {#if recovery?.error}
+                <Notice tone="danger" live>{withNextAction(recovery.error, 'Try again.')}</Notice>
               {/if}
-            </div>
-            {#if recovery?.error}
-              <Notice tone="danger" live>{withNextAction(recovery.error, 'Try again.')}</Notice>
-            {/if}
-          </section>
-        </div>
+            </section>
+          </div>
+        {/if}
       </details>
     </Card>
 

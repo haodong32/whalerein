@@ -1,10 +1,10 @@
-//! Background reconciliation for registered agent instances.
+//! Runtime-owned reconciliation for registered agent instances.
 //!
 //! Discovery is passive and read-only. A registered instance, however, has an
 //! owner-selected desired state (it should be usable whenever its native agent
 //! is running). The registry's `connected` flag is transient and is cleared on
-//! Hub restart, so a supervisor owns the actual connection lifecycle instead
-//! of making the UI's read path mutate state.
+//! Hub restart, so the runtime supervisor owns the actual connection lifecycle
+//! instead of making a UI read path mutate state.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -13,17 +13,35 @@ use std::time::{Duration, Instant};
 use tokio::sync::{watch, Notify};
 use whalerein_hub::{Hub, InstallState};
 
-use crate::state::AppState;
-
 const TICK: Duration = Duration::from_secs(2);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
-/// Start the reconciliation loop and attach its shutdown control to `state`.
-pub fn start(hub: Arc<Hub>, state: &AppState) {
-    let (stop, receiver) = watch::channel(false);
-    let wake = Arc::new(Notify::new());
-    state.set_supervisor(stop, Arc::clone(&wake));
-    tauri::async_runtime::spawn(run(hub, receiver, wake));
+/// Handle that keeps one reconciliation loop alive.
+pub(crate) struct SourceSupervisor {
+    stop: watch::Sender<bool>,
+    wake: Arc<Notify>,
+}
+
+impl SourceSupervisor {
+    /// Start the reconciliation loop. The caller must already be inside a
+    /// Tokio runtime, which is true for the app runtime composition and its
+    /// tests.
+    pub(crate) fn start(hub: Arc<Hub>) -> Self {
+        let (stop, receiver) = watch::channel(false);
+        let wake = Arc::new(Notify::new());
+        tokio::spawn(run(hub, receiver, Arc::clone(&wake)));
+        Self { stop, wake }
+    }
+
+    /// Ask the loop to reconcile immediately (for example after a toggle).
+    pub(crate) fn wake(&self) {
+        self.wake.notify_one();
+    }
+
+    /// Stop the loop after its current reconciliation pass.
+    pub(crate) fn stop(&self) {
+        let _ = self.stop.send(true);
+    }
 }
 
 async fn run(hub: Arc<Hub>, mut stop: watch::Receiver<bool>, wake: Arc<Notify>) {
@@ -109,5 +127,24 @@ async fn reconcile(
             }
             Err(_) => retry.failed(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_backoff_doubles_and_is_bounded() {
+        let mut retry = Retry {
+            next: Instant::now(),
+            delay: Duration::from_secs(1),
+        };
+        assert!(retry.ready());
+        for expected in [2u64, 4, 8, 16, 30, 30] {
+            retry.failed();
+            assert_eq!(retry.delay, Duration::from_secs(expected));
+        }
+        assert!(!retry.ready());
     }
 }
