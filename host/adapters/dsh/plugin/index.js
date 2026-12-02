@@ -152,7 +152,16 @@ export function apply(ctx, config = {}) {
     registrationPath = registration.path
     paths = announcementPaths(home, profile, instanceId)
     const secret = randomBytes(32).toString('hex')
-    const features = Array.isArray(config.features) ? config.features : detectFeatures(ctx)
+    // DSH composes plugins before every service is available. Waiting for the
+    // session controller avoids announcing a permanently partial bridge when
+    // the Hub attaches immediately after a profile restart.
+    let features = Array.isArray(config.features) ? config.features : detectFeatures(ctx)
+    if (!Array.isArray(config.features)) {
+      for (let attempt = 0; attempt < 100 && !features.includes('session_list'); attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 100))
+        features = detectFeatures(ctx)
+      }
+    }
     const attachment = createAttachmentHandles(() => (
       typeof ctx.get === 'function' ? ctx.get('attachments') : null
     ))
