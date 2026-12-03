@@ -50,31 +50,18 @@ database. A failed backup, unsupported schema version, or failed backfill
 aborts startup. The transaction leaves the prior schema intact if any
 migration step fails.
 
-The DSH App Server provides a profile-shared `profile_id` for the Agent key and
-a fresh `incarnation_id` for each running process. The adapter discovers live
-sockets or Windows named pipe pointers in the current user's DSH App Server runtime directory. The
-`initialize` response identifies the exact profile and its DSH home, including
-profiles running with a custom `DSH_HOME`. Codex derives its key from its
-durable profile root. An unverified profile is reported locally as
-`identity_unstable` and is ineligible for remote control.
-
-Hub can install `@whalerein/dsh-app-server` into a profile through the DSH plugin
-manager. An independent installation works when it offers protocol version 1.
-When a profile has conflicting approval plugins, Hub withholds remote control
-and offers repair. Repair removes the superseded approval plugin from that
-profile. The owner then restarts DSH when prompted. Two running processes using
-one profile require the owner to close one process.
-
-When an existing profile switches from the previous approval plugin, the App
-Server writes its own durable profile ID. Hub registers that ID as a new
-logical Agent. The owner enables sharing for the new Agent where needed.
-
-Hub checks the server's advertised capabilities and multiplexes RPCs,
-watches and approval notifications on one connection. If the connection
-closes or its heartbeat fails, the incarnation goes offline as a unit. The
-settings window refreshes Agent inventory and owner device presence while open
-and when it regains focus. See [DSH App Server](dsh-plugin.md#dsh-app-server)
-for the local transport and installation contract.
+The DSH App Server supplies a profile-shared `profile_id` as `agent_key` and a
+per-process `incarnation_id`. The adapter discovers sockets (or Windows named
+pipe pointers) in the user's DSH App Server runtime directory, identifies the
+profile and `DSH_HOME` from `initialize`, and multiplexes RPCs, watches,
+approvals and attachments on one connection; closing the connection or failing
+heartbeat takes the incarnation offline as a unit. Hub can install or repair
+`@whalerein/dsh-app-server` via the DSH plugin manager, accepts independent
+protocol-v1 installations, and withholds sharing if a legacy approval plugin
+conflicts with it. Switching from the legacy plugin creates a new durable
+`profile_id` (and therefore a new logical Agent). Codex derives `agent_key`
+from its durable profile root. Unverified profiles report `identity_unstable`
+locally and cannot be shared. See [DSH App Server](dsh-plugin.md#dsh-app-server).
 
 Agent names are `DSH · <profile>` or `Codex · <display label>`. The Host
 removes control characters, collapses whitespace, limits each display segment
@@ -178,108 +165,69 @@ with the native clients.
 
 ## Relay transport
 
-`host/hub/src/transport/` implements the Host half of the relay:
+`host/hub/src/transport/` implements the Host half of the relay (see
+[Wire contract](../../proto/v1/WIRE.md)):
 
-- one outbound MQTT 5 connection (no listener), `HostReady`, request and
-  self-status subscriptions, and `HostResult` replies;
-- Noise XX handshakes with a pinned device key, Split-key channels, request
-  and event AAD, and the authenticated replay window;
-- encrypted query/command dispatch into the Hub for ping, capabilities, the
-  source catalog, the canonical runtime diagnostics snapshot, scoped session
-  lists, session info, model catalogs and selected model state, typed history
-  pages, pending approvals and question batches, and the command family
-  including question answers with settled receipts; ListModels returns source
-  groups and CreateSession a ready lifecycle receipt; a confirmed fork registers the child alias and returns a
-  fork lifecycle receipt; GetCommandResult recovers a durable command outcome
-  without re-dispatch.
-- watch baselines, sealed history/reset events on the Host event topic,
-  version checks and unwatch; question readiness with a complete empty
-  inventory; revocation closes channels and watches;
-- referenced request bodies fetched from the Access relay directory with a
-  Host signature and verified for length and digest before decryption;
-- oversized results reserved, uploaded and finished as RESULT relay objects
-  and fetched by the device through Access; an inline fallback remains for a
-  refused reservation;
-- pairing claims: Noise hello, fingerprint confirmation, device-key proof and
-  local approval after FINISH, followed by Access activation;
-- HostReady with the Ed25519 authorization key and signed aggregate directory
-  summary.
+- one outbound MQTT 5 connection (no inbound listener) for `HostReady` (with
+  Ed25519 authorization key and signed directory summary), requests, self-status
+  and `HostResult` replies;
+- Noise XX handshakes with pinned device keys, split-key channels, request/event
+  AAD and replay windows;
+- encrypted query/command dispatch into `Hub` (catalog, canonical
+  `RuntimeSnapshot`, sessions, history, models, approvals, questions, watches,
+  durable command recovery);
+- ciphertext relay objects for oversized requests/results and attachments
+  (`access-http` or `s3` with signed Host fetches);
+- post-`FINISH` standalone pairing approval and generation-fenced revocation.
 
-The tray starts the transport only when `WHALEREIN_HUB_HOST_ID` and
-`WHALEREIN_HUB_MQTT=host:port` are provisioned, with optional
-`WHALEREIN_HUB_MQTT_USER` and `WHALEREIN_HUB_MQTT_PASSWORD`; set
-`WHALEREIN_HUB_MQTT_CA` to a PEM bundle to enable TLS. Setting
-`WHALEREIN_HUB_ACCESS` makes the tray request a signed Access invitation
-instead of minting a local Standalone one.
-
-### Owner controls in the tray
-
-The Hub summary counts enabled Agents and connected devices in the current
-authority. Each Agent row shows its name, profile, state, and number of
-clients. Open Agent details to copy its stable Agent ID or current incarnation
-ID, or to see the active endpoint type and process start time. When two
-processes use the same profile, the row indicates a conflict and remote use
-pauses until one exits.
-
-The Connections panel shows device-reported display names, platforms,
-connection duration, last activity, Agents, and session and watch counts.
-Disconnect closes the device's current connections and watches while keeping
-its grant. Standalone owners can revoke device access, after which the device
-needs a new pairing to reconnect. The paired-device list includes offline and
-revoked devices.
-
-After the device confirms the Host fingerprint and sends Noise FINISH, the
-pairing request shows its reported name and OS alongside its device key
-fingerprint. Approve grants access after commit is confirmed. Reject closes the
-claim. Both the settings and pairing windows can show pending requests. These
-owner controls are local to the Hub.
+The tray starts the transport when `WHALEREIN_HUB_HOST_ID` and
+`WHALEREIN_HUB_MQTT=host:port` are set (optional `WHALEREIN_HUB_MQTT_USER`,
+`WHALEREIN_HUB_MQTT_PASSWORD`, `WHALEREIN_HUB_MQTT_CA` for TLS;
+`WHALEREIN_HUB_ACCESS` requests signed Access invitations instead of local
+Standalone ones).
 
 ## Presence and Standalone owner actions
 
-The native owner view groups live channels by device. It shows each
-device-reported display name and platform, earliest open channel, latest
-activity, Agents, distinct sessions, and watch count. The grant stores
-`display_name`, `platform`, and last activity. The paired-device list also
-covers offline grants. An authority change clears live channels and watches.
-Disconnect closes the current channels and watches. The active grant remains
-available for a later connection.
+The local-only owner view (`OwnerSnapshot`, visible in Hub Settings and Pairing
+windows, refreshed while open and on focus) projects:
 
-The Host persists `agent_count`, `connected_clients`, `summary_at_unix_ms`
-and `route_generation` under the current authority in `host_ready_summary`.
-The durable timestamp keeps readiness monotonic through a Host restart or
-local clock adjustment. Access and Central evaluate directory freshness with
-their own observation clocks.
+- **Agents**: summary counts of enabled Agents and connected devices, per-Agent
+  name/profile/state/client count, and details with copyable stable `agent_id`,
+  current `incarnation_id`, endpoint kind and start time.
+- **Connections & paired devices**: live channels grouped by `device_id` with
+  device-reported `display_name` and `platform` (stored on the grant), earliest
+  open channel, latest activity, Agents, distinct session count and live watch
+  count; the paired-device list also includes offline and revoked grants.
+  Switching authority clears live channels and watches.
+- **Disconnect vs Revoke**: disconnect closes active channels and watches while
+  keeping the grant. Standalone revocation commits a local tombstone and
+  generation fence *before* closing channels and clearing attachment handles,
+  then durably retries a `(grant_id, grant_generation)`-signed
+  `HostGrantRevocation` to Access so delayed retries never revoke a newly
+  re-paired grant. Host refuses re-pairing while an active local grant exists.
+  Standalone has no account recovery; resetting Host state requires re-pairing
+  all devices.
 
-Standalone invitations are minted by the local owner. Only a verified Noise
-FINISH creates a pending request. The owner reviews the device-reported name
-and platform and the key fingerprint before approving or rejecting. Approval
-records the exact claim and reserved grant ID as `approved_pending_commit`.
-The Device polls within the original deadline and Access replays the commit
-after a temporary transport loss. The same grant ID survives Host restart.
-Rejection and expiry are terminal.
+The Host persists `agent_count`, `connected_clients`, `summary_at_unix_ms` and
+`route_generation` in `host_ready_summary` to keep signed `HostReady` summaries
+monotonic across restarts. Access and Central evaluate freshness using their own
+observation clocks.
 
-The `standalone_claims` row contains the scoped claim and device IDs,
-public key, credential hash, FINISH hash, invitation token hash, device name,
-platform, expiry, state, grant ID and generation. Existing grants retain
-their permissions through migration. The owner view reads pairing and client
-details through the local application command.
+Standalone invitations are minted locally. Only a verified Noise `FINISH`
+creates a pending request in `standalone_claims` (storing scoped IDs, public
+key, credential/FINISH/invitation hashes, device name/platform, expiry, state,
+grant ID and generation). The owner reviews device-reported name, OS and key
+fingerprint before approving or rejecting. Approval atomically records
+`approved_pending_commit` with the reserved `grant_id` so the Device can keep
+polling and Access can replay `COMMIT` across a temporary disconnect or Host
+restart; rejection and expiry are terminal. Existing grants retain their
+permissions verbatim through migration.
 
-Revocation commits a local tombstone and generation fence before closing
-channels and clearing attachment handles. A durable retry sends Access the
-fenced revocation for the exact grant ID and generation. An old retry leaves
-a newly paired grant active. A fresh invitation on the same Access origin
-can start re-pairing while Access still lists the old grant. The Host refuses
-a new pairing for a Device whose current local grant is active. There is no
-account recovery for Standalone.
-Resetting Host state requires every device to pair again.
-
-Remote runtime queries and the Access and Central directory carry counts.
-Owner-local identity and fingerprints never appear in diagnostics or remote
-directory summaries. Access receives only ciphertext digests for relayed
-attachments. Active and rotated Hub logs are owner-only. SQLite and its
-pre-migration backup live in the private Host state directory. Treat the
-backup as sensitive Host operational state and apply the same filesystem
-protection and retention as the active database.
+Privacy invariants: remote snapshots and directory responses carry counts only;
+owner-local client identities and fingerprints never enter diagnostics or remote
+summaries; Access sees ciphertext digests only for relayed objects; active and
+rotated logs, SQLite and its pre-migration backup are owner-only (`0600`) inside
+the private Host state directory.
 
 ## Current limits
 

@@ -5,60 +5,32 @@
 
 ## DSH App Server
 
-[`@whalerein/dsh-app-server`](../../packages/dsh-app-server) runs inside a DSH
-profile as a Cordis plugin. It exposes DSH-owned sessions, watches, models,
-pending queues, approvals, interactive questions and attachment reads to local
-clients. It runs on Node.js 26 LTS. Its npm distribution carries the Windows
-named pipe component alongside the JavaScript plugin.
+[`@whalerein/dsh-app-server`](../../packages/dsh-app-server/README.md) is a
+standalone, zero-dependency Node.js 26 LTS Cordis plugin exposing DSH sessions,
+watches, models, pending queues, approvals, interactive questions and chunked
+attachment reads over one local duplex NDJSON JSON-RPC 2.0 stream (`8 MiB` frame
+limit).
 
-Package the workspace source independently or install it from a registry
-that carries the package. Start or restart the selected profile after
-installing it with the DSH plugin manager.
+- **Discovery & transport**: owner-only `0700` non-symlink runtime directory
+  (macOS `~/.dsh-as/*.sock`, Linux `${XDG_RUNTIME_DIR:-$HOME/.cache}/dsh-as/*.sock`,
+  Windows `%LOCALAPPDATA%\dsh-app-server\run\*.pipe` backed by an Owner-DACL
+  named pipe helper; overrideable via `DSH_APP_SERVER_RUN_DIR`). Each live
+  process binds its own `0600` endpoint; opt-in loopback TCP requires an
+  owner-only bearer token.
+- **Handshake & fencing**: `initialize` (`protocol_version = 1`) returns durable
+  `profile_id`, ephemeral `incarnation_id`, `profile_dir`, `dsh_home` and live
+  `capabilities`. Mutating RPCs accept `expected_incarnation_id`; `ping` checks
+  liveness.
+- **Isolation & arbitration**: each client owns a bounded watch buffer (overflow
+  emits `session.gap` only for that client; control responses evict watch events
+  before dropping the socket), fair approval arbitration races local UI against
+  all subscribed clients with `(guard, version)`, disconnect cleans up only the
+  departing client's resources, and attachment pulls stream bounded chunks with
+  last-offset retry and terminal SHA-256.
 
-```sh
-cd packages/dsh-app-server
-npm pack
-dsh plugin --profile web add "$PWD/whalerein-dsh-app-server-1.0.0.tgz"
-dsh --profile web
-```
-
-For a registry installation, pass `@whalerein/dsh-app-server` instead of the
-archive path. The distribution includes the Cordis bundle manifest, patch,
-entry point and runtime modules. For Windows distribution, use the
-[release archive](../../packages/dsh-app-server/README.md#package-the-windows-component).
-
-The protocol uses one duplex stream carrying newline-delimited JSON-RPC 2.0
-with an 8 MiB frame limit. Start with `initialize` and send protocol version
-`1` plus the client name and version. The server returns the durable profile
-identity, the process incarnation and the capability groups available in that
-process. Pass the returned `incarnation_id` as `expected_incarnation_id` on
-mutations to reject stale requests. Clients use `ping` for connection health.
-
-On macOS, discover `*.sock` directly under `~/.dsh-as/`. On Linux, use
-`${XDG_RUNTIME_DIR}/dsh-as/` when `XDG_RUNTIME_DIR` is set, otherwise
-`~/.cache/dsh-as/`. Set `DSH_APP_SERVER_RUN_DIR` consistently for DSH and its
-clients to select another short path. The directory must be owned by the
-current user, have mode `0700`, and be a real directory. Each process binds
-a separate `0600` socket under it. On Windows, the bundled component creates
-a named pipe with an owner-only DACL and rejects remote clients. Discover its
-path in the protected `*.pipe` files under `%LOCALAPPDATA%\dsh-app-server\run`
-or `DSH_APP_SERVER_RUN_DIR`. Clients verify the directory, pointer and pipe
-ownership before calling `initialize` and ignore stale endpoints. The plugin
-provides the same protocol to Hub and independent clients.
-Optional loopback TCP on macOS and Linux requires explicit configuration
-and a local bearer credential.
-
-A watch has a per-client event buffer. If the buffer overflows, that client
-receives `session.gap` and must refresh its state and history. When an approval
-opens, subscribers receive the approval's guard and version. The first valid
-local or remote decision wins, and the resolved notification ends the pending
-approval for all subscribers. Disconnect releases only the departing client's
-watches, subscriptions and attachment handles. Attachment reads return bounded
-chunks, allow a retry of the last completed offset, and include the total size
-and SHA-256 when the transfer finishes.
-
-[WhaleRein Hub](hub.md) uses this protocol through its Rust DSH adapter. The
-direct DSH Host connector below runs as a separate product entry point.
+See the [package README](../../packages/dsh-app-server/README.md) for
+installation and Windows packaging, and [WhaleRein Hub](hub.md) for Hub's Rust
+DSH adapter. The direct DSH Host connector below runs as a separate entry point.
 
 ## Direct DSH Host connector
 
