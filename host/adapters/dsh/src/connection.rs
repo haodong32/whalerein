@@ -631,7 +631,7 @@ impl AgentConnection for DshConnection {
                 if let Some(effort) = effort {
                     params["effort"] = json!(effort);
                 }
-                ("model.select", params, format!("model:{model}"))
+                ("model.select", params, String::new())
             }
             NativeCommand::QueueEdit {
                 session,
@@ -657,11 +657,13 @@ impl AgentConnection for DshConnection {
                 Ok(child) => confirm(format!("fork:{child}")),
                 Err(_) => uncertain("DSH did not identify the resulting fork"),
             },
-            "model.select"
-                if value["selected"]["provider"].is_string()
-                    && value["selected"]["model"].is_string() =>
-            {
-                confirm(receipt)
+            "model.select" => {
+                match decode::<WireModelSelection>("model.select", value["selected"].clone()) {
+                    Ok(selected) => {
+                        confirm(format!("model:{}/{}", selected.provider, selected.model))
+                    }
+                    Err(_) => uncertain("DSH App Server did not report the selected model"),
+                }
             }
             _ => command_outcome(&value, receipt),
         })
@@ -1157,4 +1159,137 @@ fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::RpcError;
+
+    #[test]
+    fn known_rpc_failures_distinguish_rejection_from_uncertainty() {
+        let cases = [
+            (-32001, "model.select", RejectCode::Unsupported),
+            (-32002, "session.send", RejectCode::NotFound),
+            (-32003, "approval.decide", RejectCode::Conflict),
+            (-32004, "approval.decide", RejectCode::Expired),
+            (-32005, "session.cancel", RejectCode::StaleTarget),
+            (-32005, "queue.update", RejectCode::Conflict),
+            (-32010, "session.fork", RejectCode::StaleTarget),
+            (-32011, "session.fork", RejectCode::ProtocolMismatch),
+            (-32602, "session.fork", RejectCode::InvalidRequest),
+        ];
+        for (rpc, method, expected) in cases {
+            assert!(
+                matches!(command_error(method, RpcFailure::Remote(RpcError { code: rpc })),
+                ExecutionOutcome::Rejected { code, .. } if code == expected)
+            );
+        }
+        for rpc in [-32012, -32013, -32603] {
+            assert!(
+                command_error("session.send", RpcFailure::Remote(RpcError { code: rpc }))
+                    .is_unknown()
+            );
+        }
+        for (error, expected) in [
+            (RpcFailure::FrameLimit, RejectCode::InvalidRequest),
+            (RpcFailure::Busy, RejectCode::Busy),
+            (RpcFailure::Blocked, RejectCode::ScopeDenied),
+        ] {
+            assert!(matches!(command_error("session.send", error),
+                ExecutionOutcome::Rejected { code, .. } if code == expected));
+        }
+        assert!(command_outcome(&json!({"outcome":"unknown"}), String::new()).is_unknown());
+        assert!(matches!(
+            command_outcome(&json!({"outcome":"expired"}), String::new()),
+            ExecutionOutcome::Rejected {
+                code: RejectCode::Expired,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn queue_context_blocks_stay_visible_without_action_authority() {
+        let items = serde_json::from_value(json!([
+            {"id":"native:steering","rpcId":"m1","placement":"steering","content":[{"type":"text","text":"fixture"}]},
+            {"id":"native:context","rpcId":"m2","placement":"context","content":[{"type":"text","text":"private fixture"}]},
+            {"id":"native:unknown"},
+        ])).unwrap();
+        let entries = queue_entries(items);
+        assert_eq!(
+            entries[0].placement,
+            whalerein_hub::QueuePlacement::Steering
+        );
+        assert_eq!(entries[0].actions.len(), 3);
+        assert_eq!(entries[1].placement, whalerein_hub::QueuePlacement::Context);
+        assert!(entries[1].actions.is_empty());
+        assert!(entries[1].text.is_empty());
+        assert_eq!(entries[1].blocks.len(), 1);
+        assert_eq!(
+            entries[2].placement,
+            whalerein_hub::QueuePlacement::Unspecified
+        );
+    }
+
+    #[test]
+    fn interleaved_assistant_stream_preserves_live_order_and_committed_history() {
+        let mut watch = Watch {
+            id: "watch".into(),
+            session: NativeSessionId("session".into()),
+            scope: "scope".into(),
+            approval_id: None,
+            projection: Projection::default(),
+            live_revisions: HashMap::new(),
+            interests: Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        };
+        let snapshot = json!({
+            "type":"snapshot","cursor":1,"records":[{"event":{
+                "type":"user/message","seq":1,
+                "data":{"id":"m1","role":"user","source":{"kind":"user","rpcId":"original"},"content":[{"type":"text","text":"fixture"}]}
+            }}]
+        });
+        assert!(matches!(
+            watch.follow(&snapshot)[..],
+            [SourceEvent::HistoryBatch { .. }]
+        ));
+        assert!(matches!(
+            watch.follow(&json!({"type":"snapshot"}))[..],
+            [SourceEvent::Gap { .. }]
+        ));
+        assert!(matches!(
+            watch.follow(&json!({"type":"event"}))[..],
+            [SourceEvent::Gap { .. }]
+        ));
+        let live = json!({
+            "type":"assistant-stream",
+            "frame":{"type":"start","attemptId":"attempt","turn":1,"step":1,"revision":1}
+        });
+        assert!(matches!(
+            watch.follow(&live)[..],
+            [SourceEvent::Live { .. }]
+        ));
+        assert!(watch.follow(&live).is_empty());
+        assert!(watch
+            .project(Notification {
+                method: "session.event".into(),
+                params: json!({"watch_id":"other", "session_id":"session", "event":snapshot}),
+            })
+            .is_empty());
+        assert!(matches!(
+            watch.project(Notification {
+                method: "session.gap".into(),
+                params: json!({"watch_id":"watch", "session_id":"session"}),
+            })[..],
+            [SourceEvent::Gap { .. }]
+        ));
+        assert!(matches!(
+            watch.follow(&live)[..],
+            [SourceEvent::Live { .. }]
+        ));
+    }
 }

@@ -320,3 +320,103 @@ async fn write_loop(
     let _ = writer.shutdown().await;
     shared.close();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn request_frame(reader: &mut BufReader<impl AsyncRead + Unpin>) -> Value {
+        read_frame(reader).await.unwrap().unwrap()
+    }
+
+    async fn send_frame(writer: &mut (impl AsyncWrite + Unpin), value: Value) {
+        let mut frame = serde_json::to_vec(&value).unwrap();
+        frame.push(b'\n');
+        writer.write_all(&frame).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn correlates_out_of_order_replies_and_drops_cancelled_requests() {
+        let (client, peer) = tokio::io::duplex(1024);
+        let rpc = Arc::new(Transport::start(client));
+        let (reader, mut writer) = tokio::io::split(peer);
+        let mut reader = BufReader::new(reader);
+        let one = tokio::spawn({
+            let rpc = Arc::clone(&rpc);
+            async move { rpc.request("one", json!({})).await }
+        });
+        let first = request_frame(&mut reader).await;
+        let cancelled = tokio::spawn({
+            let rpc = Arc::clone(&rpc);
+            async move { rpc.request("cancelled", json!({})).await }
+        });
+        let intermediate = request_frame(&mut reader).await;
+        cancelled.abort();
+        assert!(cancelled.await.unwrap_err().is_cancelled());
+        let last = tokio::spawn({
+            let rpc = Arc::clone(&rpc);
+            async move { rpc.request("last", json!({})).await }
+        });
+        let second = request_frame(&mut reader).await;
+        for (frame, result) in [
+            (second, "last"),
+            (intermediate, "cancelled"),
+            (first, "one"),
+        ] {
+            send_frame(
+                &mut writer,
+                json!({"jsonrpc":"2.0", "id":frame["id"], "result":result}),
+            )
+            .await;
+        }
+        assert_eq!(one.await.unwrap().unwrap(), "one");
+        assert_eq!(last.await.unwrap().unwrap(), "last");
+        assert!(rpc.shared.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_outbound_and_expires_unanswered_requests() {
+        let (client, _peer) = tokio::io::duplex(1024);
+        let rpc = Transport::start(client);
+        let result = rpc
+            .request("oversize", json!({"value": "x".repeat(MAX_FRAME_BYTES)}))
+            .await;
+        assert!(matches!(result, Err(RpcFailure::FrameLimit)));
+        let result = rpc
+            .request_with_timeout("unanswered", json!({}), Duration::from_millis(1))
+            .await;
+        assert!(matches!(result, Err(RpcFailure::Timeout)));
+        assert!(rpc.shared.pending.lock().unwrap().is_empty());
+        rpc.close();
+        assert!(matches!(
+            rpc.request("closed", json!({})).await,
+            Err(RpcFailure::Closed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn invalid_envelopes_fail_closed_with_all_pending_requests() {
+        let cases = [
+            json!(null),
+            json!({"jsonrpc":"1.0","id":1,"result":null}),
+            json!({"jsonrpc":"2.0","method":"session.event","id":1,"params":{}}),
+            json!({"jsonrpc":"2.0","method":"session.event","params":[]}),
+            json!({"jsonrpc":"2.0","id":"1","result":null}),
+            json!({"jsonrpc":"2.0","id":1,"error":{"code":-32601},"result":null}),
+        ];
+        for value in cases {
+            let (client, peer) = tokio::io::duplex(1024);
+            let rpc = Arc::new(Transport::start(client));
+            let (reader, mut writer) = tokio::io::split(peer);
+            let mut reader = BufReader::new(reader);
+            let pending = tokio::spawn({
+                let rpc = Arc::clone(&rpc);
+                async move { rpc.request("pending", json!({})).await }
+            });
+            let _ = request_frame(&mut reader).await;
+            send_frame(&mut writer, value).await;
+            assert!(matches!(pending.await.unwrap(), Err(RpcFailure::Closed)));
+            assert!(*rpc.closed().borrow());
+        }
+    }
+}

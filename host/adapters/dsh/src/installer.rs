@@ -335,3 +335,210 @@ fn protocol_compatible(manifest: &Value) -> bool {
 fn manifest(path: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct FixtureRunner {
+        calls: Mutex<Vec<Vec<String>>>,
+        fail: bool,
+    }
+
+    #[async_trait]
+    impl CommandRunner for FixtureRunner {
+        async fn run(
+            &self,
+            program: &str,
+            args: &[String],
+            home: &Path,
+        ) -> Result<CommandOutput, String> {
+            assert_eq!(program, "fixture-dsh");
+            assert_eq!(&args[..3], &["plugin", "--profile", "work"]);
+            self.calls.lock().unwrap().push(args.into());
+            if !self.fail {
+                let path = profile_dir(home, "work");
+                match args[3].as_str() {
+                    "add" => {
+                        assert!(std::path::Path::new(&args[4]).join("locale").is_dir());
+                        assert!(std::path::Path::new(&args[4]).join("icon.svg").is_file());
+                        install_manifest(&path, "1.0.0", PROTOCOL_VERSION);
+                    }
+                    "remove" => {
+                        let package = path.join("node_modules").join(&args[4]);
+                        std::fs::remove_dir_all(package).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            Ok(CommandOutput {
+                success: !self.fail,
+                stdout: String::new(),
+                stderr: String::from("failed"),
+            })
+        }
+    }
+
+    fn install_manifest(profile: &Path, version: &str, protocol: u32) {
+        let dir = profile.join("node_modules").join(PLUGIN_PACKAGE);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "name": PLUGIN_PACKAGE, "version": version, "dshAppServerProtocol": protocol,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn setup(runner: Arc<FixtureRunner>) -> (tempfile::TempDir, PluginInstaller, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("dsh-home");
+        let profile = profile_dir(&home, "work");
+        std::fs::create_dir_all(&profile).unwrap();
+        let installer = PluginInstaller::new(
+            home,
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../packages/dsh-app-server"),
+            Some(root.path().join("cache")),
+            "fixture-dsh".to_string(),
+            runner,
+        );
+        (root, installer, profile)
+    }
+
+    #[tokio::test]
+    async fn fresh_install_uses_durable_bundle_and_is_idempotent() {
+        let runner = Arc::new(FixtureRunner::default());
+        let (_root, installer, profile) = setup(runner.clone());
+        assert!(matches!(
+            installer.install("work", false).await,
+            InstallOutcome::Installed {
+                restart_required: true
+            }
+        ));
+        assert!(installed_app_server(&profile).unwrap().compatible);
+        assert_eq!(
+            installer.install("work", false).await,
+            InstallOutcome::AlreadyInstalled
+        );
+        assert!(matches!(
+            installer.install("../work", false).await,
+            InstallOutcome::Unsupported { .. }
+        ));
+        let calls = runner.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0][3], "add");
+        assert!(Path::new(&calls[0][4]).is_dir());
+        installer.uninstall("work").await.unwrap();
+        assert!(installed_app_server(&profile).is_none());
+    }
+
+    #[tokio::test]
+    async fn previous_plugin_is_removed_before_adding_app_server() {
+        let runner = Arc::new(FixtureRunner::default());
+        let (_root, installer, profile) = setup(runner.clone());
+        std::fs::create_dir_all(profile.join("node_modules").join(PREVIOUS_PLUGIN)).unwrap();
+        assert!(previous_plugin_installed(&profile));
+        assert!(matches!(
+            installer.install("work", false).await,
+            InstallOutcome::Installed {
+                restart_required: true
+            }
+        ));
+        assert!(!previous_plugin_installed(&profile));
+        let calls = runner.calls.lock().unwrap();
+        assert_eq!(&calls[0][3..], &["remove", PREVIOUS_PLUGIN]);
+        assert_eq!(calls[1][3], "add");
+    }
+
+    #[tokio::test]
+    async fn compatible_independent_package_is_preserved_during_cleanup() {
+        let runner = Arc::new(FixtureRunner::default());
+        let (_root, installer, profile) = setup(runner.clone());
+        install_manifest(&profile, "41.0.0", PROTOCOL_VERSION);
+        assert_eq!(
+            installer.install("work", false).await,
+            InstallOutcome::AlreadyInstalled
+        );
+        std::fs::create_dir_all(profile.join("node_modules").join(PREVIOUS_PLUGIN)).unwrap();
+        assert!(matches!(
+            installer.install("work", false).await,
+            InstallOutcome::Installed {
+                restart_required: true
+            }
+        ));
+        assert_eq!(
+            installed_app_server(&profile).unwrap().version.as_deref(),
+            Some("41.0.0")
+        );
+        let calls = runner.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0][3], "remove");
+    }
+
+    #[tokio::test]
+    async fn failed_removal_never_adds_the_new_plugin() {
+        let runner = Arc::new(FixtureRunner {
+            fail: true,
+            ..Default::default()
+        });
+        let (_root, installer, profile) = setup(runner.clone());
+        std::fs::create_dir_all(profile.join("node_modules").join(PREVIOUS_PLUGIN)).unwrap();
+        assert!(matches!(
+            installer.install("work", false).await,
+            InstallOutcome::Failed { .. }
+        ));
+        let calls = runner.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0][3], "remove");
+    }
+
+    #[test]
+    fn detects_previous_bundle_declaration_without_installation_files() {
+        let runner = Arc::new(FixtureRunner::default());
+        let (_root, _installer, profile) = setup(runner);
+        std::fs::write(
+            profile.join("package.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "dsh": { "profile": { "bundles": [PREVIOUS_PLUGIN] } },
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(previous_plugin_installed(&profile));
+    }
+
+    #[test]
+    fn setup_errors_redact_command_output() {
+        let result = CommandOutput {
+            success: false,
+            stdout: "Already up to date".into(),
+            stderr: concat!(
+                "file:///private/fixture/dsh-app-boot/lib/index.js:1779\n",
+                "throw new Error(`cannot resolve profile bundle ${packageName}`);\n",
+                "Error: dsh: cannot resolve profile bundle \"whalerein-dsh\" from /private/fixture/profile\n",
+            ).into(),
+        };
+        let error = install_failure(&result);
+        assert!(error.contains("whalerein-dsh"));
+        assert!(error.contains("Restore that plugin"));
+        assert!(!error.contains("/private/fixture"));
+        let result = CommandOutput {
+            stdout: "ERR_PNPM_NO_PKG_MANIFEST file:///private/profile/package.json".into(),
+            stderr: String::new(),
+            ..result
+        };
+        let error = install_failure(&result);
+        assert!(error.contains("ERR_PNPM_NO_PKG_MANIFEST"));
+        assert!(!error.contains("/private/profile"));
+        let missing = CommandOutput {
+            stderr: "dsh: pnpm was not found; install pnpm and make it available on PATH.".into(),
+            ..result
+        };
+        assert!(install_failure(&missing).contains("could not find pnpm"));
+    }
+}
