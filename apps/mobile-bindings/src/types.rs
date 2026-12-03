@@ -84,6 +84,10 @@ impl From<core_api::AccountSessionInfo> for CloudAccountSessionView {
 pub struct CloudDirectoryHostView {
     pub host_id: String,
     pub display_name: String,
+    pub agent_count: u32,
+    pub connected_clients: u32,
+    pub summary_observed_at_unix_ms: i64,
+    pub summary_stale: bool,
     pub enrolled: bool,
     pub online: bool,
     pub presence: String,
@@ -98,6 +102,10 @@ impl From<core_api::AccountHost> for CloudDirectoryHostView {
         Self {
             host_id: value.host_id,
             display_name: value.display_name,
+            agent_count: value.agent_count,
+            connected_clients: value.connected_clients,
+            summary_observed_at_unix_ms: value.summary_observed_at_unix_ms,
+            summary_stale: value.summary_stale,
             enrolled: value.enrolled,
             online: value.online,
             presence: value.presence,
@@ -134,6 +142,11 @@ impl From<core_api::PairingOutcome> for CloudConnectResultView {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct HostSummary {
     pub host_id: String,
+    pub display_name: String,
+    pub agent_count: u32,
+    pub connected_clients: u32,
+    pub summary_observed_at_unix_ms: i64,
+    pub summary_stale: bool,
     pub online: bool,
     pub fingerprint: String,
     pub protocol_version: u32,
@@ -143,6 +156,11 @@ impl From<HostInfo> for HostSummary {
     fn from(value: HostInfo) -> Self {
         Self {
             host_id: value.host_id,
+            display_name: value.display_name,
+            agent_count: value.agent_count,
+            connected_clients: value.connected_clients,
+            summary_observed_at_unix_ms: value.summary_observed_at_unix_ms,
+            summary_stale: value.summary_stale,
             online: value.online,
             fingerprint: value.fingerprint,
             protocol_version: value.protocol_version,
@@ -157,6 +175,8 @@ pub struct SessionSummaryView {
     pub title: String,
     pub updated_at_unix_ms: i64,
     pub cwd: String,
+    /// Origin source instance. Empty when the Host predates routing.
+    pub instance_id: String,
     /// True while the Source reports an active turn.
     pub running: bool,
     /// The source's own default listing hides this Session. Clients hide
@@ -173,6 +193,7 @@ impl From<SessionSummary> for SessionSummaryView {
             title: value.title,
             updated_at_unix_ms: value.updated_at_unix_ms,
             cwd: value.cwd,
+            instance_id: value.instance_id,
             running: value.running,
             archived: value.archived,
             capabilities: value.source_capabilities.map(SessionCapabilitiesView::from),
@@ -263,6 +284,13 @@ fn normalize_delivery_mode(value: &str) -> String {
 }
 
 /// Host identity the user must confirm before pairing commits.
+/// Result retained for callers that cannot consume the shared event stream.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct StandalonePairingOutcomeView {
+    pub host_id: Option<String>,
+    pub code: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PairingPromptView {
     pub host_id: String,
@@ -1710,6 +1738,7 @@ mod tests {
             expires_at_unix_ms: 1,
             state,
             decision: ApprovalDecision::Unspecified,
+            instance_id: "instance-1".into(),
             review_action: "Change one file".into(),
             review_target: "Sources/App.swift".into(),
             review_impact: "Replaces the selected file content.".into(),
@@ -1729,6 +1758,7 @@ mod tests {
             expires_at_unix_ms: 11,
             state: "Pending".into(),
             decision: "Unspecified".into(),
+            instance_id: "instance-1".into(),
             review_action: "Change one file".into(),
             review_target: "Sources/App.swift".into(),
             review_impact: "Replaces the selected file content.".into(),
@@ -2255,6 +2285,7 @@ mod tests {
             online: true,
             protocol_version: 1,
             fingerprint: "f".into(),
+            ..Default::default()
         });
         assert_eq!(host.host_id, "h");
         assert!(host.online);
@@ -2270,6 +2301,7 @@ mod tests {
             blank: false,
             parent_session_id: String::new(),
             origin: "cli".into(),
+            instance_id: "instance-1".into(),
             history_cursor: "c".into(),
             source_capabilities: Some(SessionCapabilities {
                 history: true,

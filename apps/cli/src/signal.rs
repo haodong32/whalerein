@@ -158,7 +158,10 @@ mod tests {
     fn an_interrupt_after_submission_reports_unknown_and_the_retained_identity() {
         let command = Command::Send {
             session: "session-1".to_owned(),
+            image: Vec::new(),
             text: "hello".to_owned(),
+            stdin: false,
+            file: None,
             delivery: crate::cli::Delivery::EnqueueAfterRun,
             detach: false,
             timeout: None,

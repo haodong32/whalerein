@@ -14,9 +14,9 @@ import (
 	"time"
 
 	"github.com/whalerein/whalerein/access/internal/control"
-	"github.com/whalerein/whalerein/access/internal/routeproof"
 	"github.com/whalerein/whalerein/access/internal/store"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
+	"github.com/whalerein/whalerein/proto/v1/routeproof"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -43,6 +43,9 @@ type Service struct {
 	Observe func(operation string, ok bool)
 	// Pending persists retries across a process restart. It is optional.
 	Pending PendingStore
+	// Summary persists verified observations and rejects duplicate or older updates.
+	Summary       func(context.Context, string, uint64, routeproof.Summary, time.Time) (bool, error)
+	StandaloneKey func(context.Context, string) ([]byte, error)
 
 	mu              sync.Mutex
 	pending         map[string]*whalereinv1.HostRoute
@@ -50,11 +53,28 @@ type Service struct {
 	routes          map[string]*whalereinv1.HostRoute
 }
 
-// Attach validates one HostReady route proof. A Host without a route proof is
-// left alone: old clients may still connect, but they get no managed route.
+func readySummary(ready *whalereinv1.HostReady) routeproof.Summary {
+	return routeproof.Summary{
+		AuthorityID: ready.GetAuthorityId(), DisplayName: ready.GetDisplayName(),
+		AgentCount: ready.GetAgentCount(), ConnectedClients: ready.GetConnectedClients(),
+		AtUnixMs: ready.GetSummaryAtUnixMs(),
+	}
+}
+
+func (s *Service) clock() time.Time {
+	if s.Now != nil {
+		return s.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// Attach validates a Host's signed readiness and forwards managed observations.
 func (s *Service) Attach(ctx context.Context, hostID string, ready *whalereinv1.HostReady) error {
 	if s.Control == nil {
-		return nil
+		if s.StandaloneKey == nil {
+			return nil
+		}
+		return s.observeStandalone(ctx, hostID, ready)
 	}
 	if ready.GetRouteGeneration() == 0 {
 		return nil
@@ -81,18 +101,22 @@ func (s *Service) Attach(ctx context.Context, hostID string, ready *whalereinv1.
 		return errors.New("route: service and environment are required")
 	}
 	signedAt := time.UnixMilli(ready.GetRouteSignedAtUnixMs()).UTC()
-	now := time.Now().UTC()
-	if s.Now != nil {
-		now = s.Now().UTC()
-	}
+	now := s.clock()
+	summary := readySummary(ready)
 	// Bound clock error without extending the signature indefinitely.
 	if signedAt.After(now.Add(2*time.Minute)) || signedAt.Before(now.Add(-10*time.Minute)) {
 		return errors.New("route: attach signature is outside the accepted clock window")
 	}
 	if !routeproof.Verify(enrollment.HostSigningPublicKey, service, environment, hostID,
 		s.NodeID, s.Incarnation, ready.GetRouteChallenge(), ready.GetRouteGeneration(),
-		enrollment.HostNoisePublicKey, signedAt, ready.GetRouteSignature()) {
+		enrollment.HostNoisePublicKey, signedAt, summary, ready.GetRouteSignature()) {
 		return errors.New("route: attach signature is invalid")
+	}
+	if s.Summary != nil {
+		newObservation, err := s.Summary(ctx, hostID, ready.GetRouteGeneration(), summary, now)
+		if err != nil || !newObservation {
+			return err
+		}
 	}
 	attach := &whalereinv1.HostRouteAttach{
 		HostId: hostID, WorkspaceId: enrollment.WorkspaceID,
@@ -103,14 +127,22 @@ func (s *Service) Attach(ctx context.Context, hostID string, ready *whalereinv1.
 		HostSigningPublicKey: enrollment.HostSigningPublicKey,
 		HostNoisePublicKey:   enrollment.HostNoisePublicKey,
 		NodeObserved:         true, NodeIncarnation: s.Incarnation,
+		AuthorityId: summary.AuthorityID, DisplayName: summary.DisplayName,
+		AgentCount: summary.AgentCount, ConnectedClients: summary.ConnectedClients,
+		SummaryAtUnixMs: summary.AtUnixMs, SummaryReceivedAtUnixMs: now.UnixMilli(),
 	}
 	if err := s.Control.Attach(ctx, attach); err != nil {
+		if errors.Is(err, control.ErrRouteAttachRefused) {
+			return err
+		}
 		// A Host can publish HostReady before the first heartbeat bootstrap
 		// reaches Central. Registration is idempotent for this incarnation, so
 		// make one bootstrap attempt and retry the exact attach.
 		if registerErr := s.Control.Register(ctx); registerErr == nil {
 			if retryErr := s.Control.Attach(ctx, attach); retryErr != nil {
-				s.queueAttach(attach)
+				if !errors.Is(retryErr, control.ErrRouteAttachRefused) {
+					s.queueAttach(attach)
+				}
 				s.observe("attach", false)
 				return retryErr
 			}
@@ -129,13 +161,44 @@ func (s *Service) Attach(ctx context.Context, hostID string, ready *whalereinv1.
 	return nil
 }
 
+func (s *Service) observeStandalone(ctx context.Context, hostID string, ready *whalereinv1.HostReady) error {
+	if ready.GetHostId() != hostID || ready.GetRouteGeneration() != 0 || ready.GetRouteChallenge() != "" ||
+		ready.GetRouteService() != "" || ready.GetRouteEnvironment() != "" {
+		return errors.New("route: invalid standalone readiness scope")
+	}
+	key, err := s.StandaloneKey(ctx, hostID)
+	if err != nil {
+		return err
+	}
+	signedAt := time.UnixMilli(ready.GetRouteSignedAtUnixMs())
+	now := s.clock()
+	summary := readySummary(ready)
+	if signedAt.After(now.Add(2*time.Minute)) || signedAt.Before(now.Add(-10*time.Minute)) ||
+		!bytes.Equal(key, ready.GetRouteSigningPublicKey()) ||
+		!routeproof.Verify(key, "", "", hostID, "", "", "", 0, ready.GetRouteNoisePublicKey(), signedAt, summary, ready.GetRouteSignature()) {
+		return errors.New("route: invalid standalone readiness proof")
+	}
+	_, err = s.Summary(ctx, hostID, 0, summary, now)
+	return err
+}
+
 func (s *Service) rememberRoute(attach *whalereinv1.HostRouteAttach) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.routes == nil {
 		s.routes = map[string]*whalereinv1.HostRoute{}
 	}
-	s.routes[attach.GetHostId()] = &whalereinv1.HostRoute{
+	hostID := attach.GetHostId()
+	if previous := s.routes[hostID]; previous != nil {
+		if previous.GetGeneration() > attach.GetGeneration() ||
+			(previous.GetGeneration() == attach.GetGeneration() && previous.GetState() == whalereinv1.RouteState_ROUTE_CLOSED) {
+			return
+		}
+	}
+	if closing := s.pending[hostID]; closing != nil && closing.GetGeneration() >= attach.GetGeneration() {
+		return
+	}
+	s.routes[hostID] = &whalereinv1.HostRoute{
 		HostId: attach.GetHostId(), WorkspaceId: attach.GetWorkspaceId(),
 		NodeId: s.NodeID, Incarnation: s.Incarnation, Generation: attach.GetGeneration(),
 		State: whalereinv1.RouteState_ROUTE_OPEN, Challenge: attach.GetChallenge(),
@@ -149,14 +212,20 @@ func (s *Service) Route(hostID string) (*whalereinv1.HostRoute, bool) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	route, ok := s.routes[hostID]
-	return route, ok
+	route := s.routes[hostID]
+	if route.GetState() != whalereinv1.RouteState_ROUTE_OPEN {
+		return nil, false
+	}
+	return route, true
 }
 
 func (s *Service) clearAttached(attach *whalereinv1.HostRouteAttach) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if current := s.pendingAttaches[attach.GetHostId()]; current != nil && current.GetGeneration() <= attach.GetGeneration() {
+	if current := s.pendingAttaches[attach.GetHostId()]; current != nil {
+		if attachIsNewer(current, attach) {
+			return
+		}
 		delete(s.pendingAttaches, attach.GetHostId())
 	}
 	if close := s.pending[attach.GetHostId()]; close != nil && close.GetGeneration() <= attach.GetGeneration() {
@@ -198,7 +267,7 @@ func (s *Service) Close(ctx context.Context, hostID string, ready *whalereinv1.H
 	signedAt := time.UnixMilli(ready.GetRouteSignedAtUnixMs()).UTC()
 	if !routeproof.Verify(enrollment.HostSigningPublicKey, ready.GetRouteService(), ready.GetRouteEnvironment(),
 		hostID, s.NodeID, s.Incarnation, ready.GetRouteChallenge(), ready.GetRouteGeneration(),
-		enrollment.HostNoisePublicKey, signedAt, ready.GetRouteSignature()) {
+		enrollment.HostNoisePublicKey, signedAt, readySummary(ready), ready.GetRouteSignature()) {
 		return errors.New("route: attach signature is invalid")
 	}
 	close := &whalereinv1.HostRouteClose{
@@ -206,6 +275,9 @@ func (s *Service) Close(ctx context.Context, hostID string, ready *whalereinv1.H
 		Generation: ready.GetRouteGeneration(), Challenge: ready.GetRouteChallenge(),
 		Service: ready.GetRouteService(), Environment: ready.GetRouteEnvironment(),
 	}
+	s.mu.Lock()
+	s.rememberClosedLocked(hostID, ready.GetRouteGeneration())
+	s.mu.Unlock()
 	if err := s.Control.Close(ctx, close); err != nil {
 		// Central may be restarting. Keep the exact terminal tuple so the next
 		// inventory can close it without reopening or minting a new route.
@@ -218,13 +290,25 @@ func (s *Service) Close(ctx context.Context, hostID string, ready *whalereinv1.H
 	return nil
 }
 
+// Keep the local generation fence even after Central acknowledges a close.
+// An older request may still be returning a successful attach response.
+func (s *Service) rememberClosedLocked(hostID string, generation uint64) {
+	if s.routes == nil {
+		s.routes = map[string]*whalereinv1.HostRoute{}
+	}
+	if s.routes[hostID].GetGeneration() <= generation {
+		s.routes[hostID] = &whalereinv1.HostRoute{
+			HostId: hostID, Generation: generation, State: whalereinv1.RouteState_ROUTE_CLOSED,
+		}
+	}
+}
+
 func (s *Service) clearClosed(hostID string, generation uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if current := s.pending[hostID]; current != nil && current.GetGeneration() <= generation {
 		delete(s.pending, hostID)
 	}
-	delete(s.routes, hostID)
 	if attach := s.pendingAttaches[hostID]; attach != nil && attach.GetGeneration() <= generation {
 		delete(s.pendingAttaches, hostID)
 	}
@@ -233,11 +317,22 @@ func (s *Service) clearClosed(hostID string, generation uint64) {
 	}
 }
 
+func attachIsNewer(left, right *whalereinv1.HostRouteAttach) bool {
+	return left.GetGeneration() > right.GetGeneration() ||
+		(left.GetGeneration() == right.GetGeneration() && left.GetSummaryAtUnixMs() > right.GetSummaryAtUnixMs())
+}
+
 func (s *Service) queueAttach(attach *whalereinv1.HostRouteAttach) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.pendingAttaches == nil {
 		s.pendingAttaches = map[string]*whalereinv1.HostRouteAttach{}
+	}
+	if closing := s.pending[attach.GetHostId()]; closing != nil && closing.GetGeneration() >= attach.GetGeneration() {
+		return
+	}
+	if current := s.pendingAttaches[attach.GetHostId()]; current != nil && attachIsNewer(current, attach) {
+		return
 	}
 	s.pendingAttaches[attach.GetHostId()] = attach
 	if s.Pending != nil {
@@ -253,6 +348,10 @@ func (s *Service) queueAttach(attach *whalereinv1.HostRouteAttach) {
 func (s *Service) queueClose(ready *whalereinv1.HostReady, hostID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.pendingAttaches[hostID].GetGeneration() > ready.GetRouteGeneration() ||
+		s.pending[hostID].GetGeneration() > ready.GetRouteGeneration() {
+		return
+	}
 	if s.pending == nil {
 		s.pending = map[string]*whalereinv1.HostRoute{}
 	}
@@ -310,6 +409,7 @@ func (s *Service) Restore(ctx context.Context) error {
 					s.pending = map[string]*whalereinv1.HostRoute{}
 				}
 				s.pending[route.HostID] = value
+				s.rememberClosedLocked(route.HostID, value.GetGeneration())
 			}
 		}
 	}
@@ -330,16 +430,23 @@ func (s *Service) Reconcile(ctx context.Context) error {
 	s.mu.Unlock()
 	var errs []error
 	for _, attach := range attaches {
-		if err := s.Control.Attach(ctx, attach); err != nil {
-			errs = append(errs, err)
-			continue
+		receivedAt := time.UnixMilli(attach.GetSummaryReceivedAtUnixMs())
+		if !routeproof.Stale(receivedAt, s.clock(), control.DefaultInterval) {
+			err := s.Control.Attach(ctx, attach)
+			switch {
+			case err == nil:
+				s.rememberRoute(attach)
+			case !errors.Is(err, control.ErrRouteAttachRefused):
+				errs = append(errs, err)
+				continue
+			}
 		}
 		s.mu.Lock()
-		if current := s.pendingAttaches[attach.GetHostId()]; current != nil && current.GetGeneration() == attach.GetGeneration() {
+		if current := s.pendingAttaches[attach.GetHostId()]; current == attach {
 			delete(s.pendingAttaches, attach.GetHostId())
-		}
-		if s.Pending != nil {
-			_ = s.Pending.DeletePendingRoute(context.Background(), attach.GetHostId(), attach.GetGeneration())
+			if s.Pending != nil {
+				_ = s.Pending.DeletePendingRoute(context.Background(), attach.GetHostId(), attach.GetGeneration())
+			}
 		}
 		// A newer attach supersedes an older queued close.
 		if close := s.pending[attach.GetHostId()]; close != nil && close.GetGeneration() <= attach.GetGeneration() {

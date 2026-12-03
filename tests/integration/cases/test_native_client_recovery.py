@@ -8,7 +8,7 @@ import subprocess
 import pytest
 
 from client_environment import CutoverClient, isolated_keyring
-from environment import ROOT, http, wait
+from environment import ROOT, wait
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
@@ -23,9 +23,7 @@ def test_standalone_pair_restart_and_follow_reply(scenario, platform_keyring):
     """Recover interrupted pairing and the original native reply across an Access restart."""
     client = CutoverClient(scenario.directory, "standalone-instance", platform_keyring)
     session_id = scenario.create()
-    invitation = http(
-        "/v1/pairing/invitations", {"hostId": scenario.host}, scenario.admin
-    )["pairingUri"]
+    invitation = scenario.create_invitation()["pairingUri"]
     assert scenario.request("gx-hold-pair-commit-result")["armed"]
     child = None
     released = False
@@ -116,9 +114,7 @@ def test_standalone_pair_restart_and_follow_reply(scenario, platform_keyring):
 def test_native_dsh_advanced_controls(scenario, platform_keyring):
     """The new CLI creates and forks native sessions and preserves capability guards."""
     client = CutoverClient(scenario.directory, "advanced-controls", platform_keyring)
-    invitation = http(
-        "/v1/pairing/invitations", {"hostId": scenario.host}, scenario.admin
-    )["pairingUri"]
+    invitation = scenario.create_invitation()["pairingUri"]
     client.call("host", "connect", "--invite-stdin", "--yes", input_text=invitation)
     created = client.call(
         "session", "create", "--host", scenario.host, "--cwd", str(scenario.work)
@@ -219,9 +215,7 @@ def test_native_dsh_advanced_controls(scenario, platform_keyring):
 def test_native_dsh_queue_approval_question_and_interrupt(scenario, platform_keyring):
     """Exercise native pending work and guarded user input through the new CLI."""
     client = CutoverClient(scenario.directory, "guarded-controls", platform_keyring)
-    invitation = http(
-        "/v1/pairing/invitations", {"hostId": scenario.host}, scenario.admin
-    )["pairingUri"]
+    invitation = scenario.create_invitation()["pairingUri"]
     client.call("host", "connect", "--invite-stdin", "--yes", input_text=invitation)
 
     queue_session = scenario.create()

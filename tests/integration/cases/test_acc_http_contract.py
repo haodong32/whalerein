@@ -48,16 +48,7 @@ def _error(status, headers, body):
     "Additive JSON fields from a newer peer are accepted while an unknown enum name is rejected as protocol_version_incompatible without echoing it."
 )
 def test_additive_fields_are_accepted_and_unknown_enums_are_incompatible(scenario):
-    status, _, invitation = _request(
-        "POST",
-        "/v1/pairing/invitations",
-        json.dumps({"hostId": scenario.host, "futureField": {"added": True}}),
-        {
-            "Authorization": "Bearer " + scenario.admin,
-            "Content-Type": "application/json",
-        },
-    )
-    assert status == 200, invitation
+    invitation = scenario.create_invitation(approve=False, future_field={"added": True})
     assert invitation["token"]
 
     status, headers, body = _request(
@@ -70,7 +61,7 @@ def test_additive_fields_are_accepted_and_unknown_enums_are_incompatible(scenari
                 "phase": "PAIRING_PHASE_FROM_THE_FUTURE",
                 "noiseMessage": "bXNn",
                 "deviceId": "probe-device",
-                "protocolVersion": 1,
+                "protocolVersion": 2,
             }
         ),
         {"Content-Type": "application/json"},
@@ -97,6 +88,22 @@ def test_additive_fields_are_accepted_and_unknown_enums_are_incompatible(scenari
     )
     body = _error(status, headers, body)
     assert status == 415 and body["code"] == "invalid_argument", body
+
+
+@pytest.mark.description(
+    "Access rejects unsigned invitations both without credentials and with an administrator bearer."
+)
+def test_operator_bearer_cannot_mint_a_host_invitation(scenario):
+    for headers in (
+        {"Content-Type": "application/json"},
+        {"Content-Type": "application/json", "Authorization": f"Bearer {scenario.admin}"},
+    ):
+        status, returned, body = _request(
+            "POST", "/v1/pairing/invitations", json.dumps({"hostId": scenario.host}), headers
+        )
+        assert status == 401
+        assert _error(status, returned, body)["code"] == "unauthorized"
+        assert "token" not in body
 
 
 @pytest.mark.description(

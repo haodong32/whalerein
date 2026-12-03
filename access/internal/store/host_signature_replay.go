@@ -45,3 +45,20 @@ func (s *Store) ConsumeHostSignature(ctx context.Context, signatureHash []byte, 
 	}
 	return command.RowsAffected() == 1, nil
 }
+
+// ReleaseHostSignature removes one consumed signature so a Host can retry an
+// operation that failed before any durable effect. It is deliberately narrow:
+// the caller has already authenticated the signature and proved there is no
+// object or reservation to conflict with.
+func (s *Store) ReleaseHostSignature(ctx context.Context, signatureHash []byte) error {
+	if s == nil || s.db == nil {
+		return errors.New("store: no database pool")
+	}
+	if len(signatureHash) != 32 {
+		return errors.New("release host signature: signature hash must be 32 bytes")
+	}
+	if _, err := s.poolExec(ctx, `DELETE FROM host_signature_replays WHERE signature_hash = $1`, signatureHash); err != nil {
+		return fmt.Errorf("release host signature: %w", err)
+	}
+	return nil
+}

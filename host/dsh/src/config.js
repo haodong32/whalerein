@@ -225,6 +225,9 @@ export function resolveConfig(raw = {}) {
     // Snapshots. Retained as a validated compatibility key only: committed
     // history now pages over a fixed cut and never truncates to this count.
     snapshotMaxEvents: integer(raw.snapshot_max_events, 5000, { min: 1, max: 200_000, name: 'snapshot_max_events' }),
+    // Attachment object lifetime. The default is half of Access's 24h
+    // retention, so a cached object never outlives the directory row it names.
+    attachmentObjectTtlMs: integer(raw.attachment_object_ttl_ms, 43_200_000, { min: 1000, max: 86_400_000, name: 'attachment_object_ttl_ms' }),
     // Approvals
     approvalMode,
     approvalTtlMs: integer(raw.approval_ttl_ms, 300_000, { min: 1000, max: 86_400_000, name: 'approval_ttl_ms' }),

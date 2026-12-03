@@ -23,7 +23,7 @@ const DEVICE_LIVE_TOPIC = 'whalerein/v1/h/host-1/d/d1/live'
 function resultEnvelope({ body = new Uint8Array([1]), status = 'succeeded' } = {}) {
   return proto.encode('whalerein.v1.HostResult', {
     request_id: 'ready', host_id: 'host-1', device_id: 'd1', status,
-    result_body: body, protocol_version: 1, relay_version: 6,
+    result_body: body, protocol_version: 2, relay_version: 6,
   })
 }
 
@@ -80,7 +80,7 @@ function request(overrides = {}) {
     host_id: 'host-1',
     device_id: 'd1',
     kind: 'REQUEST_KIND_QUERY',
-    protocol_version: 1,
+    protocol_version: 2,
     relay_version: 6,
     body: new Uint8Array([1]),
     expires_at_unix_ms: Date.now() + 60_000,
@@ -856,6 +856,9 @@ test('a route-enabled HostReady carries a proof for the serving node', async () 
     service: 'official', environment: 'staging', hostId: 'host-1', nodeId: 'node-a',
     incarnation: 'inc-1', challenge: body.route_challenge, generation: 4,
     noiseKey, signedAtUnixMs: body.route_signed_at_unix_ms,
+    authorityId: body.authority_id, displayName: body.display_name ?? '',
+    agentCount: body.agent_count ?? 0, connectedClients: body.connected_clients ?? 0,
+    summaryAtUnixMs: body.summary_at_unix_ms,
   })
   assert.equal(ed25519.verify(body.route_signature, new TextEncoder().encode(expected), publicKey), true)
   await access.stop()

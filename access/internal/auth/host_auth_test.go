@@ -102,15 +102,21 @@ func TestHostAuthorizationKeySignsAndVerifiesRequests(t *testing.T) {
 	}
 
 	fs.grants[grantKey("h1", "d1")] = true
-	revokeAt := signedAt + 3
-	revokeMessage := hostAuthMessage(HostAuthRevoke, "h1", "d1", revokeAt)
-	if err := service.AuthenticateHostRequest(ctx, HostProof{
-		Purpose: HostAuthRevoke, HostID: "h1", DeviceID: "d1", SignedAtUnixMs: revokeAt,
-		Signature: ed25519.Sign(privateKey, revokeMessage),
-	}); err != nil {
+	revoke := HostProof{Purpose: HostAuthRevoke, HostID: "h1", DeviceID: "d1",
+		GrantID: "g1", GrantGeneration: 1, SignedAtUnixMs: signedAt + 3}
+	revoke.Signature = ed25519.Sign(privateKey, hostGrantRevocationMessage(revoke))
+	if err := service.AuthenticateHostRequest(ctx, revoke); err != nil {
 		t.Fatal(err)
 	}
-	if err := service.RevokeHostGrant(ctx, "h1", "d1"); err != nil {
+	if err := service.AuthenticateHostRequest(ctx, revoke); err != nil {
+		t.Fatalf("exact fenced retry = %v", err)
+	}
+	tampered := revoke
+	tampered.GrantGeneration++
+	if err := service.AuthenticateHostRequest(ctx, tampered); err != ErrUnauthorized {
+		t.Fatalf("tampered grant generation = %v", err)
+	}
+	if err := service.RevokeHostGrantProof(ctx, testGrantProof("h1", "d1")); err != nil {
 		t.Fatal(err)
 	}
 	if fs.grants[grantKey("h1", "d1")] {
@@ -123,7 +129,7 @@ func TestHostAuthorizationKeySignsAndVerifiesRequests(t *testing.T) {
 	if fs.grants[grantKey("h2", "d1")] != true {
 		t.Fatal("other host grant changed")
 	}
-	if err := service.RevokeHostGrant(ctx, "h1", "missing"); !errors.Is(err, store.ErrNotFound) {
+	if err := service.RevokeHostGrantProof(ctx, testGrantProof("h1", "missing")); err != nil {
 		t.Fatalf("missing grant: %v", err)
 	}
 }
@@ -134,7 +140,7 @@ func TestHostScopedRevocationPublishesTheCommittedGrantIncarnation(t *testing.T)
 	fs.pending = []store.Revocation{{HostID: "h", DeviceID: "d", GrantGeneration: 4, RevokedAt: time.Unix(10, 0)}}
 	presence.online["h"] = true
 	transport.awaitFn = successAck
-	if err := service.RevokeHostGrant(context.Background(), "h", "d"); err != nil {
+	if err := service.RevokeHostGrantProof(context.Background(), testGrantProof("h", "d")); err != nil {
 		t.Fatal(err)
 	}
 	if len(transport.awaited) != 1 {
@@ -381,4 +387,95 @@ func mustGenerateHostKey(t *testing.T) (ed25519.PrivateKey, ed25519.PublicKey) {
 		t.Fatal(err)
 	}
 	return private, public
+}
+
+func TestSupersededHostRevocationDoesNotFenceAdmission(t *testing.T) {
+	service, data, admission, _, _, enforcer := newServiceWithFakes(t)
+	ctx := context.Background()
+	var events []string
+	data.events = &events
+	admission.events = &events
+	data.grants[grantKey("h1", "d1")] = true
+	data.grantGens[grantKey("h1", "d1")] = store.AdmissionGrant{
+		HostID: "h1", DeviceID: "d1", Active: true, GrantGeneration: 2,
+	}
+	if err := service.RevokeHostGrantProof(ctx, testGrantProof("h1", "d1")); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 0 || len(enforcer.calls) != 0 {
+		t.Fatalf("superseded revocation reached admission or enforcement: %v %v", events, enforcer.calls)
+	}
+
+	proof := testGrantProof("h1", "d1")
+	proof.GrantID = ""
+	if err := service.RevokeHostGrantProof(ctx, proof); err != ErrBadRequest {
+		t.Fatalf("empty grant ID = %v", err)
+	}
+}
+
+type unavailableHostGrantStore struct {
+	Store
+	cause error
+}
+
+func (s unavailableHostGrantStore) AdmissionGrantFor(context.Context, string, string) (store.AdmissionGrant, error) {
+	return store.AdmissionGrant{}, s.cause
+}
+
+func (s unavailableHostGrantStore) HostAuthorizationKey(context.Context, string) ([]byte, error) {
+	return nil, s.cause
+}
+
+func TestHostGrantRevocationFailsClosedWhenAuthorityReadFails(t *testing.T) {
+	ctx := context.Background()
+	service, data, admission, _, _, enforcer := newServiceWithFakes(t)
+	var events []string
+	data.events, admission.events = &events, &events
+	failure := errors.New("test authority unavailable")
+	service.store = unavailableHostGrantStore{Store: data, cause: failure}
+	proof := testGrantProof("h1", "d1")
+	if err := service.RevokeHostGrantProof(ctx, proof); !errors.Is(err, failure) {
+		t.Fatalf("authority read error = %v", err)
+	}
+	if len(events) != 0 || len(enforcer.calls) != 0 {
+		t.Fatal("unverified authority changed admission or reached enforcement")
+	}
+
+	proof.Purpose = HostAuthRevoke
+	proof.SignedAtUnixMs = service.now().UnixMilli()
+	proof.Signature = make([]byte, ed25519.SignatureSize)
+	if err := service.AuthenticateHostRequest(ctx, proof); !errors.Is(err, failure) {
+		t.Fatalf("pinned key read error = %v", err)
+	}
+	proof.GrantGeneration = 0
+	if err := service.AuthenticateHostRequest(ctx, proof); err != ErrUnauthorized {
+		t.Fatalf("omitted grant generation = %v", err)
+	}
+}
+
+func TestReleasedInvitationProofAllowsOneRetry(t *testing.T) {
+	ctx := context.Background()
+	service, data, _, _ := newService(t)
+	public, private, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data.hosts["host"] = store.Host{HostID: "host"}
+	if err := service.RememberHostAuthorizationKey(ctx, "host", public); err != nil {
+		t.Fatal(err)
+	}
+	proof := HostProof{Purpose: HostAuthInvitation, HostID: "host", SignedAtUnixMs: service.now().UnixMilli()}
+	proof.Signature = ed25519.Sign(private, hostAuthMessage(proof.Purpose, proof.HostID, "", proof.SignedAtUnixMs))
+	if err := service.AuthenticateHostRequest(ctx, proof); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.ReleaseHostSignature(ctx, proof); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.AuthenticateHostRequest(ctx, proof); err != nil {
+		t.Fatalf("retry after release: %v", err)
+	}
+	if err := service.AuthenticateHostRequest(ctx, proof); err != ErrUnauthorized {
+		t.Fatalf("proof was reusable after retry: %v", err)
+	}
 }

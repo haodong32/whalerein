@@ -1,74 +1,66 @@
 # WhaleRein
 
-WhaleRein remotely operates **DeepSeek Harness (DSH)** sessions. It is not a
-remote desktop, shell, or file manager: it lets an operator view sessions and
-live output, send messages into an existing session, approve or reject tool
-calls, interrupt a task, and recover after disconnects.
+WhaleRein remotely operates local coding-agent sessions (**DSH** and **Codex**).
+It is not a remote desktop, shell, or file manager: it lets an operator view
+sessions and live output, send messages into an existing session, approve or
+reject tool calls, interrupt a task, and recover after disconnects.
 
-First version scope: one host, one CLI, one Access, one PostgreSQL, one MQTT
-broker. No control plane, user table, or multi-tenant model.
-
-Documentation: [index](docs/README.md), [testing](docs/testing.md),
-[troubleshooting](docs/troubleshooting.md), [security](docs/security.md).
+Documentation: [index](docs/README.md), [architecture](docs/architecture.md),
+[testing](docs/testing.md), [troubleshooting](docs/troubleshooting.md),
+[security](docs/security.md).
 
 ## Architecture
 
 See [the architecture overview](docs/architecture.md) for component boundaries,
-state ownership, request flows, security, and recovery behavior.
-Detailed guides cover [Core](docs/architecture/core.md),
-[CLI](docs/architecture/cli.md), [Access](docs/architecture/access.md), and
-[the DSH plugin](docs/architecture/dsh-plugin.md).
+state ownership, request flows, security, and recovery behavior. Detailed guides
+cover [Hub](docs/architecture/hub.md), [DSH App Server](packages/dsh-app-server/README.md),
+[Core](docs/architecture/core.md), [CLI](docs/architecture/cli.md),
+[Access](docs/architecture/access.md), and [DSH plugin](docs/architecture/dsh-plugin.md).
 
 ```text
-whalerein CLI (apps/cli)
-  │  HTTPS + native MQTT 5
+Clients (CLI / iOS / Android) -> WhaleRein Core (Rust)
+  │  HTTPS (commands/recovery/objects) + MQTT 5 (Noise, queries, events, previews)
   ▼
-WhaleRein Core (Rust library)
-  │
-WhaleRein Access (Go monolith) ── PostgreSQL (five tables)
+WhaleRein Access (Go) ── PostgreSQL
   │  MQTT 5
   ▼
-Mosquitto 2.1.4 ── WhaleRein for DSH plugin (Node.js) ── DSH / FakeDSH
+Mosquitto 2.1.4 ── WhaleRein Hub (host/hub) ── DSH (@whalerein/dsh-app-server) / Codex App Server
 ```
 
-- `proto/v1/whalerein.proto` is the only wire contract. HTTPS uses proto3 JSON;
-  MQTT uses binary protobuf. There is no second OpenAPI or JSON Schema.
-- After pairing, handshakes, queries, controls and sync all use
-  `POST /v1/hosts/{host_id}/requests` and results are read only by
-  `request_id`. There is no HTTP route for sessions, messages or approvals.
-- Online status is the broker's connection fact. Access owns transport grants
-  and request copies; the shared Host owns execution records; source cursors stay opaque and DSH
-  owns session content; Core runtime owns in-memory client connection state.
-- Noise XX with X25519/ChaCha20-Poly1305/SHA-256 protects everything after
-  pairing. Access and the broker only see routing and transport metadata.
+- `proto/v1/whalerein.proto` is the only wire contract: proto3 JSON over HTTPS,
+  binary protobuf over MQTT.
+- After pairing, Noise handshakes and session queries use the MQTT 5 query lane;
+  durable commands use `POST /v1/hosts/{host_id}/requests` with result reads by
+  `request_id`.
+- Noise XX (X25519 / ChaCha20-Poly1305 / SHA-256) encrypts everything after
+  pairing. Access and the broker see routing and transport metadata only.
 
 ## Repository layout
 
 ```text
 repo                     # engineering tasks (bash -> uv -> tools/repo)
+apps/hub/                # native multi-agent Hub tray app + Svelte 5 windows
 apps/cli/                # whalerein product CLI
+apps/ios/, apps/android/ # mobile clients (+ apps/mobile-bindings/)
 core/                    # Rust client core
 access/                  # Go Access service and PostgreSQL migrations
-host/                    # host-side implementation
-  runtime/               # shared Node.js host runtime
-  dsh/                   # WhaleRein for DSH connector
+host/
+  hub/                   # Rust Hub Host service (identities, grants, journal, relay)
+  adapters/              # Hub product adapters (dsh, codex)
+  runtime/, dsh/         # legacy direct Node.js Host runtime and DSH connector
+packages/
+  dsh-app-server/        # standalone zero-dependency local DSH App Server plugin
+  ui/                    # shared Soft Glass Svelte 5 UI package
 proto/v1/                # wire schema, Go/Rust bindings and fixtures
 deploy/                  # Docker Compose stack for Access, Mosquitto, and Postgres
-tests/integration/       # isolated Docker/pytest suite with FakeDSH
-tests/integration/drivers/ # Native protocol and transport integration drivers
+tests/integration/       # isolated Docker/pytest suite and native protocol drivers
 tests/fixtures/          # fixed compatibility fixtures
 tools/repo/              # Python monorepo manager (uv)
-.local-docs/plans/        # local proposals (git-ignored)
-.local-docs/acceptance/   # local validation records (git-ignored)
 ```
 
-The Compose stack lives only in `deploy/`. Core, Access and the plugin do not
-read it.
-
-The two Node.js packages share a pnpm workspace and root lockfile. Run
-`pnpm install --frozen-lockfile` at the repository root; DSH resolves Host through
-`workspace:*`. The private root `package.json` coordinates installation and pins
-pnpm; it is not a product package or a test suite. Use `./repo` for build and test.
+The Compose stack lives only in `deploy/`. Run `pnpm install --frozen-lockfile`
+at the repository root for workspace Node.js packages; use `./repo` for builds
+and tests.
 
 ## Server stack
 
@@ -205,8 +197,6 @@ Run `git config core.hooksPath tools/hooks` once to enable the `commit-msg` chec
 Real DSH, target-platform SecretStore, production TLS, and deployment behavior
 require validation in their target environments. See [testing](docs/testing.md)
 for the validation layers and commands.
-
-Shared Host modules live in [`host/runtime`](host/runtime/README.md). The current DSH connector implements the typed [Harness conversation contract](docs/architecture/harness-contract.md); no Pi connector is included.
 
 ## License
 

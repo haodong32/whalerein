@@ -1,0 +1,34 @@
+[package]
+name = "whalerein-hub-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "WhaleRein Hub native tray application"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[dependencies]
+async-trait = "0.1"
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+whalerein-hub = { path = "../../host/hub" }
+whalerein-hub-codex = { path = "../../host/adapters/codex" }
+whalerein-hub-dsh = { path = "../../host/adapters/dsh" }
+hex = { workspace = true }
+rand = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tokio = { workspace = true }
+
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSRunningApplication"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL"] }
+tempfile = { workspace = true }

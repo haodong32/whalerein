@@ -1,0 +1,144 @@
+/* Soft Glass design tokens shared by consuming apps, the standalone @whalerein/ui preview,
+   and external generated themes.
+   The wr-token-block comments are the extraction contract for theme generators;
+   keep the blocks self-contained. */
+
+/* wr-token-block light */
+:root {
+  color-scheme: light;
+  --wr-canvas: #f5f5f5;
+  --wr-surface: #ffffff;
+  --wr-muted: #eef0f4;
+  --wr-text: #242424;
+  --wr-text-muted: #666666;
+  --wr-primary: #426da8;
+  --wr-primary-hover: #3a6098;
+  --wr-primary-text: #ffffff;
+  --wr-selection: #eaf2ff;
+  --wr-selection-text: #385f97;
+  --wr-line: #dddddf;
+  --wr-field: #eef0f4;
+  --wr-glass: rgb(255 255 255 / 78%);
+  --wr-rim: rgb(255 255 255 / 90%);
+  --wr-rim-low: rgb(255 255 255 / 28%);
+  --wr-shadow:
+    0 4px 14px -4px rgb(0 0 0 / 6%), inset 0 1px 0 rgb(255 255 255 / 90%),
+    inset 0 -1px 0 rgb(0 0 0 / 3%);
+  --wr-info: #315f9b;
+  --wr-info-bg: #e9f1fa;
+  --wr-success: #1b6a4a;
+  --wr-success-bg: #e4f3ec;
+  --wr-warning: #8a5200;
+  --wr-warning-bg: #fff2d6;
+  --wr-danger: #b42336;
+  --wr-danger-bg: #fcecee;
+  --wr-control-radius: 6px;
+  --wr-icon-radius: 8px;
+  --wr-floating-radius: 14px;
+  --wr-font: 'Noto Sans SC', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+}
+/* /wr-token-block light */
+
+/* wr-token-block dark */
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --wr-canvas: #202020;
+  --wr-surface: #2b2b2b;
+  --wr-muted: #353535;
+  --wr-text: #eeeeee;
+  --wr-text-muted: #b3b3b3;
+  --wr-primary: #9ec5ff;
+  --wr-primary-hover: #81ade8;
+  --wr-primary-text: #17283d;
+  --wr-selection: #20324a;
+  --wr-selection-text: #c1d8ff;
+  --wr-line: #484848;
+  --wr-field: #3a3a3a;
+  --wr-glass: rgb(56 56 56 / 88%);
+  --wr-rim: rgb(255 255 255 / 44%);
+  --wr-rim-low: rgb(255 255 255 / 10%);
+  --wr-shadow:
+    0 4px 14px -4px rgb(0 0 0 / 18%), inset 0 1px 0 rgb(255 255 255 / 18%),
+    inset 0 -1px 0 rgb(0 0 0 / 12%);
+  --wr-info: #9ec5ff;
+  --wr-info-bg: #20374f;
+  --wr-success: #86d3b0;
+  --wr-success-bg: #173b30;
+  --wr-warning: #f0c674;
+  --wr-warning-bg: #3f321a;
+  --wr-danger: #ffacb6;
+  --wr-danger-bg: #44262f;
+}
+/* /wr-token-block dark */
+
+/* Follow the OS until a persisted explicit preference has been applied. */
+/* wr-token-block os-dark */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']):not([data-theme='dark']) {
+    color-scheme: dark;
+    --wr-canvas: #202020;
+    --wr-surface: #2b2b2b;
+    --wr-muted: #353535;
+    --wr-text: #eeeeee;
+    --wr-text-muted: #b3b3b3;
+    --wr-primary: #9ec5ff;
+    --wr-primary-hover: #81ade8;
+    --wr-primary-text: #17283d;
+    --wr-selection: #20324a;
+    --wr-selection-text: #c1d8ff;
+    --wr-line: #484848;
+    --wr-field: #3a3a3a;
+    --wr-glass: rgb(56 56 56 / 88%);
+    --wr-rim: rgb(255 255 255 / 44%);
+    --wr-rim-low: rgb(255 255 255 / 10%);
+    --wr-shadow:
+      0 4px 14px -4px rgb(0 0 0 / 18%), inset 0 1px 0 rgb(255 255 255 / 18%),
+      inset 0 -1px 0 rgb(0 0 0 / 12%);
+    --wr-info: #9ec5ff;
+    --wr-info-bg: #20374f;
+    --wr-success: #86d3b0;
+    --wr-success-bg: #173b30;
+    --wr-warning: #f0c674;
+    --wr-warning-bg: #3f321a;
+    --wr-danger: #ffacb6;
+    --wr-danger-bg: #44262f;
+  }
+}
+/* /wr-token-block os-dark */
+
+/* Shared material and interaction tokens. Theme generators copy this
+   block into each scoped host, alongside the light/dark palette. */
+/* wr-token-block material */
+:where(:root) {
+  --wr-component-font: 'Noto Sans SC Variable', var(--wr-font);
+  --wr-field-line: transparent;
+  --wr-field-hover: light-dark(#e4e9f0, #454545);
+  --wr-field-disabled: light-dark(#f3f3f3, #242424);
+  --wr-field-disabled-ink: light-dark(#8a8a8a, #828282);
+  --wr-field-invalid: light-dark(#b2343e, #f2a2ab);
+  --wr-choice-line: light-dark(#6982a3, #a0aec2);
+  --wr-choice-disabled-on: #7f8c9d;
+  --wr-switch-on-line: light-dark(rgb(255 255 255 / 60%), rgb(255 255 255 / 12%));
+  --wr-switch-on-fill: linear-gradient(to bottom right, light-dark(#426da8, #4b76b0), #3a6098);
+  --wr-switch-on-shadow: inset 0 1px 1px rgb(255 255 255 / 30%);
+  --wr-switch-thumb-on: #ffffff;
+  --wr-selected-fill: linear-gradient(to bottom right, var(--wr-primary), var(--wr-primary-hover));
+  --wr-panel-fill: light-dark(rgb(255 255 255 / 62%), rgb(56 56 56 / 58%));
+  --wr-panel-rim-start: light-dark(rgb(255 255 255 / 90%), rgb(255 255 255 / 28%));
+  --wr-panel-rim-middle: light-dark(rgb(255 255 255 / 28%), rgb(255 255 255 / 5%));
+  --wr-panel-rim-end: light-dark(rgb(255 255 255 / 68%), rgb(255 255 255 / 18%));
+  --wr-panel-shadow:
+    0 4px 14px -4px light-dark(rgb(0 0 0 / 6%), rgb(0 0 0 / 18%)),
+    inset 0 1px 1px light-dark(rgb(255 255 255 / 72%), rgb(255 255 255 / 18%)),
+    inset 0 -1px 1px light-dark(rgb(0 0 0 / 2.5%), rgb(0 0 0 / 8%));
+}
+/* /wr-token-block material */
+
+/* wr-token-block contrast */
+@media (prefers-contrast: more) {
+  :where(:root) {
+    --wr-field-line: light-dark(#767676, #909090);
+    --wr-panel-fill: var(--wr-surface);
+  }
+}
+/* /wr-token-block contrast */

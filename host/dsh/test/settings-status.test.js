@@ -152,89 +152,18 @@ test('when settings creates an invitation, it returns the URI and fingerprint wi
   }
 })
 
-test('after Access confirms the signed host-scoped revocation, settings removes the local peer and returns only its device ID', async () => {
-  const previous = globalThis.fetch
-  const seen = []
-  let confirm
-  const confirmation = new Promise(resolve => { confirm = resolve })
-  globalThis.fetch = async (url, init) => {
-    seen.push({ url: String(url), init })
-    await confirmation
-    return { ok: true, status: 204, json: async () => { throw new Error('no body') } }
-  }
+test('Standalone owner actions are gated to the local operating surface', async () => {
   const ctx = new Context()
+  let called = false
+  const service = new WhaleReinSettingsService(ctx, {
+    config: { connectionMode: 'standalone', accessUrl: 'https://access.example', hostId: 'host-1' },
+    async revokeOwnerDevice() { called = true },
+  })
   try {
-    let forgotten = ''
-    let generation = 1
-    const service = new WhaleReinSettingsService(ctx, {
-      config: { accessUrl: 'https://access.example', hostId: 'host-1' },
-      now: () => 1700000000000,
-      security: {
-        identity: { privateKey: new Uint8Array(32).fill(4) },
-        grantGeneration() {return generation},
-        forgetPairedDevice(deviceId,expectedGeneration) {assert.equal(expectedGeneration,1);forgotten = deviceId},
-      },
-    })
-    const pending = service.revoke('device-phone')
-    await new Promise(resolve => setImmediate(resolve))
-    assert.equal(seen.length, 1)
-    assert.equal(forgotten, '', 'Local authorization must remain until Access confirms revocation')
-    generation = 2
-    confirm()
-    const result = await pending
-    assert.deepEqual(result, { deviceId: 'device-phone' })
-    assert.equal(forgotten, 'device-phone')
-    assert.equal(seen[0].url, 'https://access.example/v1/hosts/host-1/devices/device-phone/revocation')
-    assert.equal(seen[0].init.method, 'POST')
-    assert.equal(seen[0].init.headers.authorization, undefined)
-    assert.equal(seen[0].init.redirect, 'error')
-    assert.equal(JSON.parse(seen[0].init.body).signedAtUnixMs, 1700000000000)
-    assert.equal(JSON.stringify(result).includes('admin-secret'), false)
-  } finally {
-    confirm()
-    globalThis.fetch = previous
-    await ctx.fiber.dispose()
-  }
-})
-
-test('when Access rejects revocation, settings maps the error without exposing the administrator token', async () => {
-  const previous = globalThis.fetch
-  const ctx = new Context()
-  const host = {
-    config: { accessUrl: 'https://access.example', hostId: 'host-1' },
-    security: { identity: { privateKey: new Uint8Array(32).fill(4) } },
-  }
-  const service = new WhaleReinSettingsService(ctx, host)
-  const cases = [
-    { status: 401, code: 'whalerein/unauthorized' },
-    { status: 403, code: 'whalerein/unauthorized' },
-    { status: 410, code: 'whalerein/unauthorized' },
-    { status: 404, code: 'whalerein/not-found' },
-    { status: 500, code: 'whalerein/unavailable' },
-    { network: true, code: 'whalerein/unavailable' },
-  ]
-  try {
-    for (const item of cases) {
-      globalThis.fetch = async () => {
-        if (item.network) throw new Error('network')
-        return { ok: false, status: item.status }
-      }
-      await assert.rejects(service.revoke('device-1'), (error) => error instanceof RemoteError && error.code === item.code && !String(error.message).includes('admin-secret'))
-    }
-    let called = false
-    globalThis.fetch = async () => {
-      called = true
-      throw new Error('unexpected')
-    }
-    await assert.rejects(service.revoke('bad id'), (error) => error instanceof RemoteError && error.code === 'whalerein/not-found' && !String(error.message).includes('admin-secret'))
-    host.security = {}
-    await assert.rejects(service.revoke('device-1'), (error) => error instanceof RemoteError && error.code === 'whalerein/host-key-missing')
-    host.security = { identity: { privateKey: new Uint8Array(32).fill(4) } }
-    host.config = { hostId: 'host-1' }
-    await assert.rejects(service.revoke('device-1'), (error) => error instanceof RemoteError && error.code === 'whalerein/server-missing')
+    await assert.rejects(service.invite(), error => error.code === 'whalerein/unsupported_capability')
+    await assert.rejects(service.revoke('device-phone'), error => error.code === 'whalerein/unsupported_capability')
     assert.equal(called, false)
   } finally {
-    globalThis.fetch = previous
     await ctx.fiber.dispose()
   }
 })

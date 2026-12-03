@@ -7,7 +7,6 @@ import {
   validateHistoryRead,
   validateMessageReply,
   validateAttachmentMetadata,
-  validateAttachmentPart,
 } from '../src/contracts/source.js'
 import {
   BROKER_PACKET_LIMIT_BYTES,
@@ -133,26 +132,26 @@ test('typed send replies separate pending, committed, input-required and uncerta
  ])assert.throws(()=>validateMessageReply(reply),e=>e.code==='invalid_argument')
 })
 
-test('attachment metadata and parts enforce bounded scope and terminal integrity',()=>{
- const metadata={session:{host_id:'h',session_id:'s'},attachment_ref:'occurrence-1',media_type:'text/plain',name:'note.txt',size:6,policy:{max_total_bytes:1048576,max_chunk_bytes:61440,max_concurrent:2,idle_timeout_ms:30000,overall_timeout_ms:120000},transfer_id:'transfer-1',expires_at_unix_ms:1700000000000}
- assert.equal(validateAttachmentMetadata(metadata).transfer_id,'transfer-1')
- const part=(fields)=>({session:{host_id:'h',session_id:'s'},attachment_ref:'occurrence-1',transfer_id:'transfer-1',offset:0,length:2,data:Uint8Array.of(1,2),final:false,...fields})
- assert.equal(validateAttachmentPart(part({}),metadata).length,2)
- assert.equal(validateAttachmentPart(part({offset:4,length:2,data:Uint8Array.of(5,6),final:true,total_size:6,sha256:new Uint8Array(32)}),metadata).final,true)
- for(const fields of [
-  {offset:0,length:2,data:Uint8Array.of(1)},
-  {offset:0,length:2,data:Uint8Array.of(1,2),final:true,total_size:3,sha256:new Uint8Array(32)},
-  {offset:0,length:2,data:Uint8Array.of(1,2),final:true,total_size:2,sha256:new Uint8Array(31)},
-  {offset:0,length:2,data:Uint8Array.of(1,2),final:false,total_size:2},
-  {offset:5,length:2,data:Uint8Array.of(1,2)},
- ])assert.throws(()=>validateAttachmentPart(part(fields),metadata),e=>['invalid_argument','payload_too_large'].includes(e.code))
+test('attachment metadata requires one relay object and enforces its exact size',()=>{
+ const object={object:{object_id:'a'.repeat(32),owner_node_id:'node-1',ciphertext_bytes:64,sha256:new Uint8Array(32),expires_at_unix_ms:1700000000000,purpose:'PAYLOAD_PURPOSE_ATTACHMENT_PART'},key:new Uint8Array(32),nonce:new Uint8Array(7),plaintext_sha256:new Uint8Array(32),plaintext_bytes:6}
+ const metadata={session:{host_id:'h',session_id:'s'},attachment_ref:'occurrence-1',media_type:'text/plain',name:'note.txt',size:6,policy:{max_total_bytes:1048576,max_chunk_bytes:61440,max_concurrent:2,idle_timeout_ms:30000,overall_timeout_ms:120000},object,expires_at_unix_ms:1700000000000}
+ assert.equal(validateAttachmentMetadata(metadata).object.object.object_id,'a'.repeat(32))
+ // The retired transfer handle is optional and never the byte path.
+ assert.equal(validateAttachmentMetadata({...metadata,transfer_id:'transfer-1'}).transfer_id,'transfer-1')
  for(const bad of [
   {...metadata,attachment_ref:''},
   {...metadata,size:1048577},
-  {...metadata,transfer_id:''},
+  {...metadata,object:undefined},
+  {...metadata,object:{...object,key:new Uint8Array(31)}},
+  {...metadata,object:{...object,nonce:new Uint8Array(6)}},
+  {...metadata,object:{...object,plaintext_sha256:new Uint8Array(31)}},
+  {...metadata,object:{...object,plaintext_bytes:7}},
+  {...metadata,object:{...object,object:{...object.object,object_id:'A'.repeat(32)}}},
+  {...metadata,object:{...object,object:{...object.object,sha256:new Uint8Array(31)}}},
+  {...metadata,object:{...object,object:{...object.object,purpose:'PAYLOAD_PURPOSE_EVENT'}}},
   {...metadata,policy:{...metadata.policy,max_chunk_bytes:0}},
   {...metadata,policy:{...metadata.policy,max_chunk_bytes:1048577}},
- ])assert.throws(()=>validateAttachmentMetadata(bad),e=>['invalid_argument','payload_too_large'].includes(e.code))
+ ])assert.throws(()=>validateAttachmentMetadata(bad),e=>['invalid_argument','payload_too_large','payload_digest_mismatch'].includes(e.code))
 })
 
 test('packaged transport profiles and receive advertisements validate together',()=>{

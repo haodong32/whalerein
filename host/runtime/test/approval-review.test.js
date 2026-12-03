@@ -24,7 +24,7 @@ function makeRequest({ deviceId = 'device-1', commandId = `review-cmd-${++serial
     payload_digest: sha256Bytes(body),
     expires_at_unix_ms: expiresAt,
     trace_id: 'trace',
-    protocol_version: 1,
+    protocol_version: 2,
     channel_id: `channel-${deviceId}`,
     body,
   }

@@ -1,15 +1,35 @@
 # WhaleRein Conversation Glossary
 
-Terms for WhaleRein's Harness-neutral conversation contract. DSH is the only
-production Source currently; these definitions do not imply support for other
-Harness integrations.
+Terms for WhaleRein's Harness-neutral conversation and Hub identity contracts
+(currently implemented for DSH and Codex).
 
 ## Language
 
 **Harness**:
 The agent execution environment that owns conversation history and actions, such
-as DSH or a future Pi integration.
+as DSH or Codex.
 _Avoid_: model provider
+
+**Hub**:
+The native local tray application (`apps/hub` + `host/hub`) that shares multiple
+local Agents under one Host identity and exposes the local-only owner view.
+_Avoid_: relay, account server
+
+**Authority**:
+One Cloud account/workspace or Standalone installation (`AuthorityId`). Grants,
+Agents, aliases, journals and presence are strictly isolated by Authority.
+_Avoid_: host id
+
+**Agent**:
+One logical, authority-scoped product profile (`agent_id`, mapped from a durable
+profile-shared `agent_key`) persisted in the Host `agents` table.
+_Avoid_: process, instance id
+
+**Incarnation**:
+One live runtime process backing an Agent (`incarnation_id`). Ephemeral;
+restarts replace it in place, while two live incarnations for one Agent trigger
+`conflict`.
+_Avoid_: Agent identity
 
 **Source**:
 A configured Harness instance that owns a conversation and decides its history
@@ -17,11 +37,13 @@ and actions.
 _Avoid_: provider (which may mean the model provider), backend
 
 **Connector**:
-The installed WhaleRein integration that exposes one Source instance remotely.
+The installed WhaleRein integration (such as `@whalerein/dsh-app-server` or a
+Host adapter) that bridges a Harness to a Host.
 _Avoid_: machine, agent engine
 
 **Host**:
-The authenticated WhaleRein endpoint representing a Connector instance.
+The authenticated WhaleRein endpoint (a Hub or direct Connector) that owns
+grants, Agents, sessions and end-to-end Noise channels.
 _Avoid_: physical computer
 
 **Session**:

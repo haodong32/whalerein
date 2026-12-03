@@ -95,7 +95,7 @@ function baseRequest(overrides = {}) {
     host_id: 'host-1',
     device_id: 'd1',
     kind: 'REQUEST_KIND_QUERY',
-    protocol_version: 1,
+    protocol_version: 2,
     relay_version: 6,
     connection_ref: DEFAULT_CONNECTION_REF,
     grant_generation: 1,
@@ -134,7 +134,7 @@ function encryptedQuery({ security, store, channel, payload, plaintext: rawPaylo
     command_id: commandId,
     payload_digest: commandId === '' ? new Uint8Array(0) : sha256Bytes(frame),
     expires_at_unix_ms: expiresAt,
-    protocol_version: 1,
+    protocol_version: 2,
     relay_version: 6,
     channel_id: channelId,
     body: frame,
@@ -162,7 +162,7 @@ test('when the host router receives an invalid envelope, it rejects it before ca
     result = await send(ctx.access, baseRequest({ request_id: 'r-host', host_id: 'other' }))
     assert.equal(result.error_code, 'forbidden')
 
-    result = await send(ctx.access, baseRequest({ request_id: 'r-version', protocol_version: 2 }))
+    result = await send(ctx.access, baseRequest({ request_id: 'r-version', protocol_version: 3 }))
     assert.equal(result.error_code, 'protocol_version_incompatible')
 
     result = await send(ctx.access, baseRequest({ request_id: 'r-expired', expires_at_unix_ms: 1 }))
@@ -464,7 +464,7 @@ test('model read response enforces the full encrypted HostResult transport budge
     ctx.adapter.describeHostCapabilities = async () => ({ model_catalog: true })
     let length = 16 * 1024 * 1024 - 1024
     ctx.adapter.listModels = async () => ({ groups: [{ id: 'p', name: 'x'.repeat(length), models: [] }] })
-    const query = () => send(ctx.access, encryptedQuery({ security: ctx.host.security, store: ctx.store, channel, payload: { list_models: {} }, overrides: { request_id: 'budget-case' } }))
+    const query = () => send(ctx.access, encryptedQuery({ security: ctx.host.security, store: ctx.store, channel, payload: { list_models: { agent_id: ctx.store.getMeta('source:agent_id') } }, overrides: { request_id: 'budget-case' } }))
     const below = await query()
     assert.equal(below.status, 'succeeded')
     const belowBytes = proto.encode('whalerein.v1.HostResult', below).length
@@ -786,7 +786,7 @@ test('local stop fences new read and watch admission before Access presence chan
     ctx.access.stop = async () => { await gate.promise; await originalStop() }
     const stopping = ctx.host.stop()
     await new Promise((resolve) => setImmediate(resolve))
-    const request = encryptedQuery({ security: ctx.host.security, store: ctx.store, channel, payload: { list_models: {} } })
+    const request = encryptedQuery({ security: ctx.host.security, store: ctx.store, channel, payload: { list_models: { agent_id: ctx.store.getMeta('source:agent_id') } } })
     const result = await send(ctx.access, request)
     assert.equal(result.status, 'rejected')
     assert.equal(result.error_code, 'unavailable')
@@ -840,7 +840,7 @@ test('disconnect releases a stalled model query and discards its late result', a
     let release
     let captured
     ctx.adapter.listModels = ({ signal }) => { captured = signal; return new Promise(resolve => { release = resolve }) }
-    const request = encryptedQuery({ security: ctx.host.security, store: ctx.store, channel, payload: { list_models: {} } })
+    const request = encryptedQuery({ security: ctx.host.security, store: ctx.store, channel, payload: { list_models: { agent_id: ctx.store.getMeta('source:agent_id') } } })
     const pending = ctx.access.handlers.onRequest(request)
     while (!release) await new Promise(resolve => setImmediate(resolve))
     ctx.access.handlers.onDisconnected()
@@ -883,7 +883,7 @@ test('idle channel cleanup preserves a sibling channel with an authenticated req
   ctx.adapter.describeHostCapabilities = async () => ({ model_catalog: true })
   ctx.adapter.listModels = () => { entered.resolve(); return gate.promise }
   const request = encryptedQuery({
-    ...options, channel: busy, payload: { list_models: {} }, overrides: { expires_at_unix_ms: now + 180_000 },
+    ...options, channel: busy, payload: { list_models: { agent_id: ctx.store.getMeta('source:agent_id') } }, overrides: { expires_at_unix_ms: now + 180_000 },
   })
   const pending = send(ctx.access, request)
   await entered.promise
@@ -1089,7 +1089,7 @@ test('when a protocol version is outside the window, the host names the side tha
   const ctx = setup()
   try {
     await ctx.host.start()
-    const newer = await send(ctx.access, baseRequest({ request_id: 'r-newer', protocol_version: 2 }))
+    const newer = await send(ctx.access, baseRequest({ request_id: 'r-newer', protocol_version: 3 }))
     assert.equal(newer.status, 'rejected')
     assert.equal(newer.error_code, 'protocol_version_incompatible')
     assert.match(newer.error_message, /upgrade this client/)
@@ -1229,7 +1229,7 @@ test('malformed request transport metadata is rejected before the source or encr
   }
 })
 
-test('typed send replies are scoped to the request and attachment transfers fail explicitly', async () => {
+test('typed send replies are scoped to the request and attachment opens fail explicitly', async () => {
   const ctx = setup()
   try {
     await ctx.host.start()
@@ -1279,9 +1279,9 @@ test('typed send replies are scoped to the request and attachment transfers fail
     assert.equal(secondReply.submitted_message_id, 'submitted-2')
 
     // The source fixture has no attachment support. Opening still resolves the
-    // occurrence through the Source seam and reports the capability explicitly;
-    // a pull or close for an unknown handle is scoped not_found. The retired
-    // flat `session_id` shape is a typed invalid_argument, never a crash.
+    // occurrence through the Source seam and reports the capability explicitly.
+    // The retired flat `session_id` shape is a typed invalid_argument, never a
+    // crash.
     const session = { host_id: 'host-1', session_id: 's1' }
     const legacy = encryptedQuery({
       security: ctx.host.security, store: ctx.store, channel,
@@ -1293,8 +1293,6 @@ test('typed send replies are scoped to the request and attachment transfers fail
     assert.equal(ctx.access.lastResult().error_code, 'invalid_argument')
     for (const [payload, code] of [
       [{ open_attachment: { session, attachment_ref: 'attachment-1' } }, 'unsupported_capability'],
-      [{ pull_attachment: { session, attachment_ref: 'attachment-1', transfer_id: 'f'.repeat(32), offset: 0, max_bytes: 1024 } }, 'not_found'],
-      [{ close_attachment: { session, attachment_ref: 'attachment-1', transfer_id: 'f'.repeat(32) } }, 'not_found'],
     ]) {
       const request = encryptedQuery({
         security: ctx.host.security, store: ctx.store, channel, payload,

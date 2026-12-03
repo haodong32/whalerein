@@ -77,6 +77,12 @@ func TestRelaySignedTextVectors(t *testing.T) {
 			fields:  RelayFields{RelayVersion: 5, HostID: "h", ObjectID: objectID, SignedAtUnixMs: 5},
 			want:    "whalerein/v1/relay|object|5|" + objectID + "|5",
 		},
+		{
+			name:    "attachment fence",
+			purpose: RelayAuthFence,
+			fields:  RelayFields{HostID: "h", AttachmentScope: "session-a", SignedAtUnixMs: 5},
+			want:    "whalerein/v1/relay|fence|h|session-a|5",
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -118,6 +124,9 @@ func TestRelaySignedTextRejectsAmbiguousFields(t *testing.T) {
 		{name: "oversize host", purpose: RelayAuthReserve, fields: with(func(f *RelayFields) { f.HostID = strings.Repeat("h", 201) })},
 		{name: "bad object id", purpose: RelayAuthUpload, fields: RelayFields{RelayVersion: 5, HostID: "h", ObjectID: strings.Repeat("AB", 16), SHA256: digest}},
 		{name: "short object id", purpose: RelayAuthObject, fields: RelayFields{RelayVersion: 5, HostID: "h", ObjectID: "abc"}},
+		{name: "missing fence scope", purpose: RelayAuthFence, fields: RelayFields{HostID: "h"}},
+		{name: "pipe in fence scope", purpose: RelayAuthFence, fields: RelayFields{HostID: "h", AttachmentScope: "a|b"}},
+		{name: "oversize fence scope", purpose: RelayAuthFence, fields: RelayFields{HostID: "h", AttachmentScope: strings.Repeat("s", 257)}},
 		{name: "unknown purpose", purpose: "delete", fields: RelayFields{RelayVersion: 5, HostID: "h", ObjectID: objectID}},
 	}
 	for _, test := range cases {

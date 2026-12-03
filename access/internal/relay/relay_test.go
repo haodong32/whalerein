@@ -86,7 +86,7 @@ func TestNewValidatesEnabledDependencies(t *testing.T) {
 	}
 	if _, err := New(Dependencies{
 		Auth: &fakeAuth{}, Store: &fakeStore{}, Payloads: &fakePayloads{},
-		Config: Config{Enabled: true, NodeID: "n", Retention: time.Minute},
+		Config: Config{Enabled: true, NodeID: "n", Retention: 10 * time.Minute},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +117,7 @@ func TestReserveHostBindsGrantAndExactScope(t *testing.T) {
 		t.Fatal("reserve was not admitted")
 	}
 	input := payloads.reserved[0]
-	if input.HostID != "host-1" || input.DeviceID != "device-1" || input.AppSession != "session-1" ||
+	if input.HostID != "host-1" || input.DeviceID != "device-1" || input.AppSession != "" ||
 		input.ChannelID != "channel-1" || input.Purpose != "PAYLOAD_PURPOSE_ATTACHMENT_PART" || input.PartID != "part-1" {
 		t.Fatalf("scope = %+v", input)
 	}
@@ -140,6 +140,50 @@ func TestReserveHostBindsGrantAndExactScope(t *testing.T) {
 	}
 	if len(authority.purposes) != 1 || authority.purposes[0] != auth.RelayAuthReserve {
 		t.Fatalf("proof purposes = %v", authority.purposes)
+	}
+}
+
+// TestAttachmentPartReservationDropsHostConversationSession proves a Host
+// conversation session never becomes the durable object's managed login
+// session. Otherwise the login-session revocation sweep would delete an
+// attachment part that remains readable by any authorized Device.
+func TestAttachmentPartReservationDropsHostConversationSession(t *testing.T) {
+	service, _, metadata, payloads := newTestService(t, true)
+	metadata.grant = testGrant()
+	request := validReserveRequest()
+	request.Purpose = whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_ATTACHMENT_PART
+	request.PartID = "part-1"
+	request.SessionID = "host-conversation-session"
+
+	if _, err := service.Reserve(context.Background(), request); err != nil {
+		t.Fatal(err)
+	}
+	if len(payloads.reserved) != 1 {
+		t.Fatal("reserve was not admitted")
+	}
+	if got := payloads.reserved[0].AppSession; got != "" {
+		t.Fatalf("attachment part login session = %q, want empty", got)
+	}
+}
+
+// TestPreAdmissionRequestBodyKeepsLoginSession keeps the explicit session
+// binding for every non-attachment durable purpose.
+func TestPreAdmissionRequestBodyKeepsLoginSession(t *testing.T) {
+	service, _, metadata, payloads := newTestService(t, true)
+	metadata.grant = testGrant()
+	request := validReserveRequest()
+	request.Purpose = whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_REQUEST
+	request.PartID = ""
+	request.SessionID = "session-1"
+
+	if _, err := service.Reserve(context.Background(), request); err != nil {
+		t.Fatal(err)
+	}
+	if len(payloads.reserved) != 1 {
+		t.Fatal("reserve was not admitted")
+	}
+	if got := payloads.reserved[0].AppSession; got != "session-1" {
+		t.Fatalf("request body login session = %q, want session-1", got)
 	}
 }
 
@@ -793,6 +837,13 @@ type fakeAuth struct {
 	proofErr     error
 	purposes     []string
 	fields       []auth.RelayFields
+	released     []auth.RelayFields
+	releaseErr   error
+}
+
+func (f *fakeAuth) ReleaseRelaySignature(_ context.Context, _ string, fields auth.RelayFields, _ []byte) error {
+	f.released = append(f.released, fields)
+	return f.releaseErr
 }
 
 func (f *fakeAuth) AuthenticateDeviceToken(context.Context, string) (auth.Identity, error) {
@@ -820,6 +871,24 @@ type fakeStore struct {
 	objects  map[string]store.PayloadObject
 	grant    store.AdmissionGrant
 	grantErr error
+	fences   map[string]int64
+}
+
+func (f *fakeStore) fenceKey(hostID, scope string) string { return hostID + "\x00" + scope }
+
+func (f *fakeStore) AttachmentFenceGeneration(_ context.Context, hostID, scope string) (int64, error) {
+	if f.fences == nil {
+		return 0, nil
+	}
+	return f.fences[f.fenceKey(hostID, scope)], nil
+}
+
+func (f *fakeStore) BumpAttachmentFence(_ context.Context, hostID, scope string, _ time.Time, _ int) (int64, error) {
+	if f.fences == nil {
+		f.fences = map[string]int64{}
+	}
+	f.fences[f.fenceKey(hostID, scope)]++
+	return f.fences[f.fenceKey(hostID, scope)], nil
 }
 
 func (f *fakeStore) GetRequest(_ context.Context, id string) (store.Request, error) {
@@ -850,6 +919,11 @@ type fakePayloads struct {
 	finishErr  error
 	opened     []payload.Ref
 	openErr    error
+	statLength int64
+	statFound  bool
+	statDigest []byte
+	statErr    error
+	statRef    payload.Ref
 	cancelled  int
 	cancelErr  error
 }
@@ -898,4 +972,9 @@ func (f *fakePayloads) Open(_ context.Context, ref payload.Ref) (io.ReadCloser, 
 func (f *fakePayloads) Cancel(context.Context, payload.Ref) error {
 	f.cancelled++
 	return f.cancelErr
+}
+
+func (f *fakePayloads) Stat(_ context.Context, ref payload.Ref) (payload.StatResult, error) {
+	f.statRef = ref
+	return payload.StatResult{Length: f.statLength, Found: f.statFound, SHA256: f.statDigest}, f.statErr
 }

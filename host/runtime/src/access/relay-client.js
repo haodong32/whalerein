@@ -14,7 +14,8 @@
 // committed object.
 
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { createReadStream, readFileSync } from 'node:fs'
+import { open, stat } from 'node:fs/promises'
 import { ed25519 } from '@noble/curves/ed25519.js'
 import { Agent } from 'undici'
 import { bytesEqual, hex, sha256Bytes } from '../security/digest.js'
@@ -34,6 +35,9 @@ const MAX_PLAN_BYTES = 64 * 1024
 const EPOCH_HEADER = 'WhaleRein-Relay-Epoch'
 const SIGNED_AT_HEADER = 'WhaleRein-Host-Signed-At-Unix-Ms'
 const SIGNATURE_HEADER = 'WhaleRein-Host-Signature'
+const HOST_ID_HEADER = 'WhaleRein-Host-Id'
+const DEVICE_ID_HEADER = 'WhaleRein-Device-Id'
+const MAX_FENCE_SCOPE_BYTES = 256
 const OBJECT_ID = /^[a-f0-9]{32}$/
 
 function b64url(bytes) {
@@ -71,6 +75,26 @@ function md5Bytes(bytes) {
   return new Uint8Array(createHash('md5').update(bytes).digest())
 }
 
+/** Ordered part lengths for one exact ciphertext size. */
+function relayPartLayout(bytes, partBytes) {
+  if (!Number.isSafeInteger(bytes) || bytes <= 0) {
+    throw new PluginError('invalid_argument', 'relay ciphertext missing')
+  }
+  if (!Number.isSafeInteger(partBytes) || partBytes <= 0) {
+    throw new PluginError('invalid_argument', 'relay part size invalid')
+  }
+  const count = Math.ceil(bytes / partBytes)
+  if (count > MAX_RELAY_PARTS) {
+    throw new PluginError('payload_too_large', 'relay ciphertext needs too many parts')
+  }
+  const lengths = []
+  for (let index = 0; index < count; index += 1) {
+    const start = index * partBytes
+    lengths.push(Math.min(partBytes, bytes - start))
+  }
+  return lengths
+}
+
 /**
  * Split one ciphertext into the epoch-6 direct-upload manifest.
  *
@@ -83,21 +107,45 @@ export function relayPartIntents(ciphertext, partBytes = RELAY_PART_BYTES) {
   if (!(ciphertext instanceof Uint8Array) || ciphertext.length === 0) {
     throw new PluginError('invalid_argument', 'relay ciphertext missing')
   }
-  if (!Number.isSafeInteger(partBytes) || partBytes <= 0) {
-    throw new PluginError('invalid_argument', 'relay part size invalid')
-  }
-  const count = Math.ceil(ciphertext.length / partBytes)
-  if (count > MAX_RELAY_PARTS) {
-    throw new PluginError('payload_too_large', 'relay ciphertext needs too many parts')
-  }
+  const lengths = relayPartLayout(ciphertext.length, partBytes)
   const intents = []
-  for (let index = 0; index < count; index += 1) {
-    const start = index * partBytes
-    const end = Math.min(start + partBytes, ciphertext.length)
-    const part = ciphertext.subarray(start, end)
+  let offset = 0
+  for (let index = 0; index < lengths.length; index += 1) {
+    const part = ciphertext.subarray(offset, offset + lengths[index])
     intents.push({ part_number: index + 1, part_bytes: part.length, md5: md5Bytes(part) })
+    offset += part.length
   }
   return intents
+}
+
+/** Read exactly one slice from an already opened spool file. */
+async function readFileSlice(handle, start, length) {
+  const buffer = Buffer.alloc(length)
+  let offset = 0
+  while (offset < length) {
+    const { bytesRead } = await handle.read(buffer, offset, length - offset, start + offset)
+    if (bytesRead === 0) throw new PluginError('invalid_argument', 'relay spool is truncated')
+    offset += bytesRead
+  }
+  return buffer
+}
+
+/** Ordered manifest for one spool file without holding the whole file. */
+async function filePartIntents(path, bytes, partBytes = RELAY_PART_BYTES) {
+  const lengths = relayPartLayout(bytes, partBytes)
+  const handle = await open(path, 'r')
+  try {
+    const intents = []
+    let offset = 0
+    for (let index = 0; index < lengths.length; index += 1) {
+      const part = await readFileSlice(handle, offset, lengths[index])
+      intents.push({ part_number: index + 1, part_bytes: part.length, md5: md5Bytes(part) })
+      offset += part.length
+    }
+    return intents
+  } finally {
+    await handle.close().catch(() => {})
+  }
 }
 
 /** Fixed signed text forms from proto/v1/WIRE.md. */
@@ -116,6 +164,17 @@ export function relaySignedText(purpose, fields) {
 
 function sign(privateKey, text) {
   return ed25519.sign(new TextEncoder().encode(text), privateKey)
+}
+
+/**
+ * Exact signed text for the Host-scoped attachment fence.
+ *
+ * The fence is a Host-local session operation, not a protobuf message, so its
+ * signature text is frozen here and in `proto/v1/WIRE.md` instead of reusing a
+ * relay object purpose.
+ */
+export function relayFenceSignedText(hostId, scope, signedAt) {
+  return `${RELAY_SIGNATURE_PREFIX}|fence|${hostId}|${scope}|${signedAt}`
 }
 
 /** Validate one opaque reference before it is fetched or published. */
@@ -306,6 +365,7 @@ export class RelayObjectClient {
         method,
         headers,
         ...(body === undefined ? {} : { body }),
+        ...(body && typeof body.pipe === 'function' ? { duplex: 'half' } : {}),
         redirect: 'error',
         signal: controller.signal,
         ...(this.dispatcher ? { dispatcher: this.dispatcher } : {}),
@@ -349,6 +409,7 @@ export class RelayObjectClient {
         method,
         headers,
         ...(body === undefined ? {} : { body }),
+        ...(body && typeof body.pipe === 'function' ? { duplex: 'half' } : {}),
         redirect: 'error',
         signal: controller.signal,
       })
@@ -410,6 +471,72 @@ export class RelayObjectClient {
   }
 
   /**
+   * Prove one attachment object still exists before a cache hit is served.
+   *
+   * The object signature does not bind a Host id, so `WhaleRein-Host-Id` is
+   * what lets Access authenticate a request whose object row is gone and
+   * answer 404 instead of the uniform anti-enumeration 401. The device header
+   * makes a mis-scoped cache entry observable to Access as well.
+   *
+   * 204 (or any 2xx) is found, 404 is missing and 409 is a dead/mismatched
+   * object. Every other status or transport failure is thrown so the caller
+   * fails closed instead of serving a stale reference.
+   */
+  async verify(objectId, { deviceId = '', signal = null } = {}) {
+    if (typeof objectId !== 'string' || !OBJECT_ID.test(objectId)) {
+      throw new PluginError('invalid_argument', 'relay object id invalid')
+    }
+    const signedAt = this.now()
+    const headers = {
+      ...this.#hostHeaders(objectId, signedAt),
+      [HOST_ID_HEADER]: this.hostId,
+    }
+    if (typeof deviceId === 'string' && deviceId !== '') headers[DEVICE_ID_HEADER] = deviceId
+    const response = await this.#request(`/v1/relay/objects/${objectId}/verify`, {
+      method: 'POST',
+      headers,
+      signal,
+      expected: [200, 204, 404, 409],
+    })
+    if (response.status === 404) return { outcome: 'missing' }
+    if (response.status === 409) return { outcome: 'mismatch' }
+    return { outcome: 'found' }
+  }
+
+  /**
+   * Fence every attachment object reserved for one conversation scope.
+   *
+   * Access bumps the Host-scoped generation; later fetches for objects
+   * reserved before the fence are rejected while later reservations stay
+   * readable. A 404 means the deployed Access predates the fence route; it is
+   * tolerated exactly like the Rust Host does.
+   */
+  async fenceScope(scope) {
+    if (typeof scope !== 'string' || scope === ''
+      || Buffer.byteLength(scope, 'utf8') > MAX_FENCE_SCOPE_BYTES) {
+      throw new PluginError('invalid_argument', 'attachment fence scope invalid')
+    }
+    const signedAt = this.now()
+    const body = JSON.stringify({
+      host_id: this.hostId,
+      scope,
+      signed_at_unix_ms: signedAt,
+      signature: b64url(sign(this.privateKey, relayFenceSignedText(this.hostId, scope, signedAt))),
+    })
+    const response = await this.#request('/v1/relay/attachments/fence', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [EPOCH_HEADER]: String(RELAY_VERSION),
+        [HOST_ID_HEADER]: this.hostId,
+      },
+      body,
+      expected: [200, 204, 404],
+    })
+    return { fenced: response.status !== 404 }
+  }
+
+  /**
    * Reserve one exact ciphertext and learn its upload instruction.
    *
    * The deployment backend is not a client input. The first attempt always
@@ -432,7 +559,8 @@ export class RelayObjectClient {
     let reservation
     try {
       reservation = await this.#reserveOnce({
-        deviceId, sessionId, channelId, purpose, partId, ciphertext, expiresAt,
+        deviceId, sessionId, channelId, purpose, partId,
+        ciphertextBytes: ciphertext.length, digest: sha256Bytes(ciphertext), expiresAt,
         requestId, connectionRef, enrollmentGeneration, partIntents, signal,
       })
     } catch (error) {
@@ -444,7 +572,8 @@ export class RelayObjectClient {
       // S3-only manifest. The refusal commits nothing, so a fresh reserve is
       // safe and the object keeps the mode Access binds on this attempt.
       reservation = await this.#reserveOnce({
-        deviceId, sessionId, channelId, purpose, partId, ciphertext, expiresAt,
+        deviceId, sessionId, channelId, purpose, partId,
+        ciphertextBytes: ciphertext.length, digest: sha256Bytes(ciphertext), expiresAt,
         requestId, connectionRef, enrollmentGeneration, partIntents: [], signal,
       })
       reservation.part_intents = []
@@ -456,11 +585,14 @@ export class RelayObjectClient {
   }
 
   async #reserveOnce({
-    deviceId, sessionId, channelId, purpose, partId, ciphertext, expiresAt,
-    requestId, connectionRef, enrollmentGeneration, partIntents, signal,
+    deviceId, sessionId, channelId, purpose, partId, ciphertextBytes, digest, expiresAt,
+    requestId, connectionRef, enrollmentGeneration, partIntents, signal, attachmentScope = '',
   }) {
+    if (!Number.isSafeInteger(ciphertextBytes) || ciphertextBytes <= 0
+      || !(digest instanceof Uint8Array) || digest.length !== 32) {
+      throw new PluginError('invalid_argument', 'relay ciphertext identity invalid')
+    }
     const signedAt = this.now()
-    const digest = sha256Bytes(ciphertext)
     const text = relaySignedText('reserve', {
       relayVersion: RELAY_VERSION,
       hostId: this.hostId,
@@ -469,7 +601,7 @@ export class RelayObjectClient {
       channelId,
       purpose,
       partId,
-      ciphertextBytes: ciphertext.length,
+      ciphertextBytes,
       sha256Hex: hex(digest),
       expiresAt,
       signedAt,
@@ -482,7 +614,7 @@ export class RelayObjectClient {
       channel_id: channelId,
       purpose,
       part_id: partId,
-      ciphertext_bytes: ciphertext.length,
+      ciphertext_bytes: ciphertextBytes,
       sha256: digest,
       expires_at_unix_ms: expiresAt,
       request_id: requestId,
@@ -494,7 +626,13 @@ export class RelayObjectClient {
     })
     const response = await this.#request('/v1/relay/objects', {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: {
+        'content-type': 'application/json',
+        // Access fences attachment objects by the owning conversation. The
+        // proto field is not recoverable from proto3 JSON, so the scope rides
+        // in this header for attachment uploads only.
+        ...(attachmentScope === '' ? {} : { 'WhaleRein-Attachment-Scope': attachmentScope }),
+      },
       body,
       signal,
       expected: [200],
@@ -505,16 +643,16 @@ export class RelayObjectClient {
     } catch (error) {
       throw error instanceof PluginError ? error : new PluginError('protocol_version_incompatible', 'reserve response invalid')
     }
-    return this.#validateReservation(reservation, ciphertext, partIntents)
+    return this.#validateReservation(reservation, ciphertextBytes, partIntents)
   }
 
-  #validateReservation(reservation, ciphertext, partIntents) {
+  #validateReservation(reservation, ciphertextBytes, partIntents) {
     if (typeof reservation.object_id !== 'string' || !OBJECT_ID.test(reservation.object_id)
       || typeof reservation.owner_node_id !== 'string' || reservation.owner_node_id === '') {
       throw new PluginError('protocol_version_incompatible', 'reserve response is missing object routing')
     }
     const maxBytes = safeInteger(reservation.max_bytes)
-    if (maxBytes === null || maxBytes !== ciphertext.length) {
+    if (maxBytes === null || maxBytes !== ciphertextBytes) {
       throw new PluginError('protocol_version_incompatible', 'reserve response length does not match the request')
     }
     const expiresAt = safeInteger(reservation.expires_at_unix_ms)
@@ -573,6 +711,151 @@ export class RelayObjectClient {
     }
     if (timeout <= 0) throw new PluginError('expired', 'reservation upload window already ended')
     return timeout
+  }
+
+  /**
+   * Spool, reserve, upload and finish one exact ciphertext file.
+   *
+   * The file is never read into one buffer: the manifest and each 8 MiB
+   * direct part are read one at a time, and the `access-http` mode streams the
+   * file as the request body. The caller owns the file and unlinks it.
+   */
+  async uploadFile({
+    path, bytes, sha256, deviceId, sessionId = '', channelId = '', purpose, partId = '',
+    expiresAt, requestId = '', connectionRef = '', enrollmentGeneration = 0,
+    timeoutMs = this.timeoutMs, signal = null,
+  }) {
+    if (typeof path !== 'string' || path === '') {
+      throw new PluginError('invalid_argument', 'relay spool path missing')
+    }
+    if (!Number.isSafeInteger(bytes) || bytes <= 0) {
+      throw new PluginError('invalid_argument', 'relay spool length invalid')
+    }
+    if (!(sha256 instanceof Uint8Array) || sha256.length !== 32) {
+      throw new PluginError('invalid_argument', 'relay spool digest invalid')
+    }
+    let info
+    try {
+      info = await stat(path)
+    } catch {
+      throw new PluginError('invalid_argument', 'relay spool is unavailable')
+    }
+    if (!info.isFile() || info.size !== bytes) {
+      throw new PluginError('invalid_argument', 'relay spool length does not match the reservation')
+    }
+    const partIntents = await filePartIntents(path, bytes)
+    let reservation
+    try {
+      reservation = await this.#reserveOnce({
+        deviceId, sessionId, channelId, purpose, partId, ciphertextBytes: bytes, digest: sha256,
+        expiresAt, requestId, connectionRef, enrollmentGeneration, partIntents, signal,
+        attachmentScope: sessionId,
+      })
+    } catch (error) {
+      const refusedForHttpMode = error instanceof PluginError
+        && (error.reason === 'backend_mismatch' || error.code === 'invalid_argument')
+      if (!refusedForHttpMode) throw error
+      // Same mode negotiation as `reserve`: one retry with no S3 manifest
+      // against the same owning Access node, after a refusal that committed
+      // nothing.
+      reservation = await this.#reserveOnce({
+        deviceId, sessionId, channelId, purpose, partId, ciphertextBytes: bytes, digest: sha256,
+        expiresAt, requestId, connectionRef, enrollmentGeneration, partIntents: [], signal,
+        attachmentScope: sessionId,
+      })
+      reservation.part_intents = []
+    }
+    this.logger?.debug('relay_object_reserved', {
+      purpose, bytes, mode: reservation.upload_parts.length > 0 ? 's3' : 'access-http',
+    })
+    const parts = reservation.upload_parts
+    const uploaded = parts.length > 0
+      ? await this.#uploadPartsFile({ reservation, parts, path, bytes, timeoutMs, signal })
+      : await this.#uploadWholeFile({ reservation, path, bytes, digest: sha256, timeoutMs, signal })
+    return await this.#finishIdentity({
+      objectId: reservation.object_id, bytes, digest: sha256,
+      completedParts: uploaded.completed_parts, signal,
+    })
+  }
+
+  async #uploadWholeFile({ reservation, path, bytes, digest, timeoutMs, signal }) {
+    if (typeof reservation.upload_path !== 'string' || reservation.upload_path === '') {
+      throw new PluginError('protocol_version_incompatible', 'reservation has no HTTP upload path')
+    }
+    const signedAt = this.now()
+    const signature = sign(this.privateKey, relaySignedText('upload', {
+      relayVersion: RELAY_VERSION,
+      objectId: reservation.object_id,
+      ciphertextBytes: bytes,
+      sha256Hex: hex(digest),
+      signedAt,
+    }))
+    await this.#request(reservation.upload_path, {
+      method: 'PUT',
+      headers: {
+        'content-type': 'application/octet-stream',
+        'content-length': String(bytes),
+        [EPOCH_HEADER]: String(RELAY_VERSION),
+        [SIGNED_AT_HEADER]: String(signedAt),
+        [SIGNATURE_HEADER]: b64url(signature),
+      },
+      body: createReadStream(path),
+      timeoutMs: this.#uploadTimeout(reservation, timeoutMs),
+      signal,
+      expected: [204],
+    })
+    return { completed_parts: [] }
+  }
+
+  async #uploadPartsFile({ reservation, parts, path, bytes, timeoutMs, signal }) {
+    const timeout = this.#uploadTimeout(reservation, timeoutMs)
+    const deadline = this.now() + timeout
+    const handle = await open(path, 'r')
+    const completed = []
+    let offset = 0
+    try {
+      for (const grant of parts) {
+        if (signal?.aborted) throw new PluginError('unavailable', 'relay upload cancelled')
+        const length = safeInteger(grant.part_bytes)
+        if (!Number.isSafeInteger(length) || length <= 0 || offset + length > bytes) {
+          throw new PluginError('protocol_version_incompatible', 'reservation part length is invalid')
+        }
+        const part = await readFileSlice(handle, offset, length)
+        const expectedMd5 = md5Base64(part)
+        if (!(grant.md5 instanceof Uint8Array) || Buffer.from(grant.md5).toString('base64') !== expectedMd5) {
+          throw new PluginError('conflict', 'reservation part digest does not match the ciphertext')
+        }
+        const headers = headerObject(grant.headers, 'reservation part')
+        const contentMd5Key = Object.keys(headers).find((name) => name.toLowerCase() === 'content-md5')
+        if (contentMd5Key === undefined || headers[contentMd5Key] !== expectedMd5) {
+          throw new PluginError('protocol_version_incompatible', 'reservation part is missing Content-MD5')
+        }
+        const grantExpiry = safeInteger(grant.expires_at_unix_ms)
+        let partTimeout = deadline - this.now()
+        if (grantExpiry !== null && grantExpiry > 0) partTimeout = Math.min(partTimeout, grantExpiry - this.now())
+        if (partTimeout <= 0) throw new PluginError('expired', 'reservation part window already ended')
+        const response = await this.#providerRequest(grant.url, {
+          method: 'PUT',
+          headers,
+          body: part,
+          timeoutMs: partTimeout,
+          signal,
+          expected: [200],
+        })
+        const etag = response.headers?.get?.('etag')
+        if (typeof etag !== 'string' || etag === '' || etag.length > 1024) {
+          throw new PluginError('unavailable', 'provider part upload returned no ETag')
+        }
+        completed.push({ part_number: safeInteger(grant.part_number), etag, part_bytes: length })
+        offset += length
+      }
+    } finally {
+      await handle.close().catch(() => {})
+    }
+    if (offset !== bytes) {
+      throw new PluginError('conflict', 'reservation part manifest does not cover the ciphertext')
+    }
+    return { completed_parts: completed }
   }
 
   /** One HTTP upload or one bounded sequence of direct part uploads. */
@@ -669,29 +952,37 @@ export class RelayObjectClient {
   }
 
   async finish({ objectId, ciphertext, completedParts = [], signal = null }) {
+    return this.#finishIdentity({
+      objectId, bytes: ciphertext.length, digest: sha256Bytes(ciphertext), completedParts, signal,
+    })
+  }
+
+  async #finishIdentity({ objectId, bytes, digest, completedParts = [], signal = null }) {
+    if (!Number.isSafeInteger(bytes) || bytes <= 0 || !(digest instanceof Uint8Array) || digest.length !== 32) {
+      throw new PluginError('invalid_argument', 'relay finish identity invalid')
+    }
     const signedAt = this.now()
-    const digest = sha256Bytes(ciphertext)
     let lastNumber = 0
     const parts = []
     for (const part of completedParts) {
       const number = safeInteger(part?.part_number)
-      const bytes = safeInteger(part?.part_bytes)
-      if (number === null || number <= lastNumber || bytes === null || bytes <= 0
+      const partBytes = safeInteger(part?.part_bytes)
+      if (number === null || number <= lastNumber || partBytes === null || partBytes <= 0
         || typeof part?.etag !== 'string' || part.etag === '') {
         throw new PluginError('invalid_argument', 'completed parts are not ascending')
       }
       lastNumber = number
-      parts.push({ part_number: number, etag: part.etag, part_bytes: bytes })
+      parts.push({ part_number: number, etag: part.etag, part_bytes: partBytes })
     }
     const request = {
       relay_version: RELAY_VERSION,
-      ciphertext_bytes: ciphertext.length,
+      ciphertext_bytes: bytes,
       sha256: digest,
       signed_at_unix_ms: signedAt,
       signature: sign(this.privateKey, relaySignedText('finish', {
         relayVersion: RELAY_VERSION,
         objectId,
-        ciphertextBytes: ciphertext.length,
+        ciphertextBytes: bytes,
         sha256Hex: hex(digest),
         signedAt,
       })),
@@ -714,7 +1005,7 @@ export class RelayObjectClient {
     if (object.object_id !== objectId) {
       throw new PluginError('protocol_version_incompatible', 'finish response object mismatch')
     }
-    this.logger?.debug('relay_object_finished', { purpose: object.purpose, bytes: ciphertext.length })
+    this.logger?.debug('relay_object_finished', { purpose: object.purpose, bytes })
     return object
   }
 

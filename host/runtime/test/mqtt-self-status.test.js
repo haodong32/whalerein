@@ -55,7 +55,7 @@ function selfStatusRequest({ grantId = 'grant-1', challenge = CHALLENGE, request
     request_id: requestId,
     host_id: HOST_ID,
     kind: 'REQUEST_KIND_SELF_STATUS',
-    protocol_version: 1,
+    protocol_version: 2,
     relay_version: 6,
     expires_at_unix_ms: Date.now() + 5_000,
     body: proto.encode('whalerein.v1.SelfStatusRequest', { grant_id: grantId, challenge }),
@@ -73,7 +73,7 @@ function selfStatusReply({ requestId = 's1', grantId = 'grant-1', active = true 
       challenge: CHALLENGE,
       active,
     }),
-    protocol_version: 1,
+    protocol_version: 2,
     relay_version: 6,
   })
 }

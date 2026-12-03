@@ -180,7 +180,7 @@ mod tests {
             whalerein_proto::UpgradeSide::None
         );
 
-        let newer = protocol_incompatible(2);
+        let newer = protocol_incompatible(PROTOCOL_VERSION + 1);
         assert_eq!(newer.code(), "protocol_version_incompatible");
         assert_eq!(newer.exit_code(), 9);
         assert_eq!(newer.action(), "upgrade");

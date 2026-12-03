@@ -57,6 +57,12 @@ var (
 	ErrPressure       = errors.New("relay storage pressure")
 	ErrDigestMismatch = errors.New("relay payload digest mismatch")
 	ErrUnavailable    = errors.New("relay directory is unavailable")
+	// ErrRateLimited reports an authenticated Host that exceeded the bounded
+	// verify budget. It is applied only after authentication.
+	ErrRateLimited = errors.New("relay verify rate limited")
+	// ErrFenceRateLimited reports an authenticated Host that exceeded the
+	// bounded attachment-fence budget. It is applied only after authentication.
+	ErrFenceRateLimited = errors.New("relay fence rate limited")
 	// ErrBackendMismatch reports a request shape or object row that belongs to
 	// the other deployment-fixed backend. There is no fallback.
 	ErrBackendMismatch = errors.New("relay object backend mismatch")
@@ -107,6 +113,23 @@ type Config struct {
 	Retention        time.Duration
 	UploadTimeout    time.Duration
 	ReadTimeout      time.Duration
+	// PresignTTL is the s3 direct-URL lifetime, used only to prove that a URL
+	// cannot outlive the retained object in the configured deployment.
+	PresignTTL time.Duration
+	// VerifyRatePerSecond and VerifyBurst bound authenticated verify calls per
+	// Host. Zero selects the 20/s, burst 40 defaults; a negative rate disables
+	// the bound. Values above zero must describe a finite token bucket.
+	VerifyRatePerSecond float64
+	VerifyBurst         int
+	// FenceRatePerSecond and FenceBurst bound authenticated attachment-fence
+	// calls per Host with the same token-bucket shape as verify. Zero selects
+	// the 20/s, burst 40 defaults; a negative rate disables the bound.
+	FenceRatePerSecond float64
+	FenceBurst         int
+	// FenceMaxPerHost bounds how many fence scopes one Host may retain. The
+	// store evicts the oldest scope first; zero selects its documented
+	// default (4096).
+	FenceMaxPerHost int
 }
 
 func (c Config) owner() string {
@@ -131,6 +154,10 @@ type AuthService interface {
 	AuthenticateDeviceToken(ctx context.Context, token string) (auth.Identity, error)
 	AuthorizeHost(ctx context.Context, identity auth.Identity, hostID string) error
 	AuthenticateRelayRequest(ctx context.Context, purpose string, fields auth.RelayFields, signature []byte) error
+	// ReleaseRelaySignature forgets one consumed signature after a transient
+	// failure that produced no durable object, so the same signed request may
+	// be retried once more inside its clock window.
+	ReleaseRelaySignature(ctx context.Context, purpose string, fields auth.RelayFields, signature []byte) error
 }
 
 // Store supplies the durable authority and metadata used by the relay.
@@ -138,6 +165,13 @@ type Store interface {
 	GetRequest(context.Context, string) (store.Request, error)
 	GetPayload(ctx context.Context, objectID string) (store.PayloadObject, error)
 	AdmissionGrantFor(ctx context.Context, hostID, deviceID string) (store.AdmissionGrant, error)
+	// AttachmentFenceGeneration reads the current fence for one Host
+	// conversation scope; zero means the scope has never been fenced.
+	AttachmentFenceGeneration(ctx context.Context, hostID, scope string) (int64, error)
+	// BumpAttachmentFence advances one Host conversation scope atomically,
+	// returns the new generation, and evicts that Host's oldest scopes beyond
+	// maxPerHost.
+	BumpAttachmentFence(ctx context.Context, hostID, scope string, at time.Time, maxPerHost int) (int64, error)
 }
 
 // Payloads is the node-local ciphertext service. access/internal/payload owns
@@ -147,6 +181,7 @@ type Payloads interface {
 	Write(ctx context.Context, ref payload.Ref, body io.Reader) error
 	Finish(ctx context.Context, ref payload.Ref) (payload.Object, error)
 	Open(ctx context.Context, ref payload.Ref) (io.ReadCloser, payload.Object, error)
+	Stat(ctx context.Context, ref payload.Ref) (payload.StatResult, error)
 	Cancel(ctx context.Context, ref payload.Ref) error
 }
 
@@ -172,15 +207,17 @@ type Dependencies struct {
 
 // Service implements the scoped ciphertext directory policy.
 type Service struct {
-	auth        AuthService
-	store       Store
-	backend     Backend
-	mode        BackendMode
-	queryScopes QueryScopes
-	config      Config
-	now         func() time.Time
-	metrics     *diagnostics.Metrics
-	observation *observation.Sink
+	auth          AuthService
+	store         Store
+	backend       Backend
+	mode          BackendMode
+	queryScopes   QueryScopes
+	config        Config
+	now           func() time.Time
+	metrics       *diagnostics.Metrics
+	observation   *observation.Sink
+	verifyLimiter *hostLimiter
+	fenceLimiter  *hostLimiter
 }
 
 // New validates the seams. A disabled directory still returns a service so the
@@ -192,6 +229,7 @@ func New(deps Dependencies) (*Service, error) {
 	if deps.Metrics == nil {
 		deps.Metrics = diagnostics.NewMetrics()
 	}
+	var verifyLimiter, fenceLimiter *hostLimiter
 	mode, err := parseBackendMode(deps.Config.Backend)
 	if err != nil {
 		return nil, err
@@ -223,6 +261,22 @@ func New(deps Dependencies) (*Service, error) {
 		if deps.Config.Retention <= 0 {
 			return nil, errors.New("relay: a positive retention is required when enabled")
 		}
+		if err := validateWindows(deps.Config, mode); err != nil {
+			return nil, err
+		}
+		rate, burst, err := verifyLimitConfig(deps.Config.VerifyRatePerSecond, deps.Config.VerifyBurst)
+		if err != nil {
+			return nil, err
+		}
+		verifyLimiter = newHostLimiter(rate, burst)
+		fenceRate, fenceBurst, err := fenceLimitConfig(deps.Config.FenceRatePerSecond, deps.Config.FenceBurst)
+		if err != nil {
+			return nil, err
+		}
+		if deps.Config.FenceMaxPerHost < 0 {
+			return nil, errors.New("relay: fence_max_per_host must not be negative")
+		}
+		fenceLimiter = newHostLimiter(fenceRate, fenceBurst)
 	}
 	if deps.Backend == nil && deps.Payloads != nil {
 		// A disabled directory still exposes routes; keep the historical
@@ -230,16 +284,94 @@ func New(deps Dependencies) (*Service, error) {
 		deps.Backend = NewAccessHTTPBackend(deps.Payloads)
 	}
 	return &Service{
-		auth:        deps.Auth,
-		store:       deps.Store,
-		backend:     deps.Backend,
-		mode:        mode,
-		queryScopes: deps.QueryScopes,
-		config:      deps.Config,
-		now:         deps.Now,
-		metrics:     deps.Metrics,
-		observation: deps.Observation,
+		auth:          deps.Auth,
+		store:         deps.Store,
+		backend:       deps.Backend,
+		mode:          mode,
+		queryScopes:   deps.QueryScopes,
+		config:        deps.Config,
+		now:           deps.Now,
+		metrics:       deps.Metrics,
+		observation:   deps.Observation,
+		verifyLimiter: verifyLimiter,
+		fenceLimiter:  fenceLimiter,
 	}, nil
+}
+
+// relayClockSkewMargin and relaySignatureWindow mirror the configuration
+// budgets. They are duplicated here so a directly constructed relay.Config
+// cannot skip the check that protects a deployment without going through the
+// YAML loader.
+const (
+	relayClockSkewMargin = time.Minute
+	relaySignatureWindow = 3 * time.Minute
+)
+
+// validateWindows rejects TTL/retention/presign/signature combinations that
+// leave no positive skew budget. A zero optional window is treated as unset.
+func validateWindows(config Config, mode BackendMode) error {
+	retention := config.Retention
+	if retention <= relaySignatureWindow+relayClockSkewMargin {
+		return fmt.Errorf("relay: retention %s must exceed the Host signature window plus %s of clock skew",
+			retention, relayClockSkewMargin)
+	}
+	if config.UploadTimeout > 0 && retention <= config.UploadTimeout+relayClockSkewMargin {
+		return fmt.Errorf("relay: retention %s must exceed upload timeout %s plus %s of clock skew",
+			retention, config.UploadTimeout, relayClockSkewMargin)
+	}
+	if config.ReadTimeout > 0 && retention <= config.ReadTimeout+relayClockSkewMargin {
+		return fmt.Errorf("relay: retention %s must exceed read timeout %s plus %s of clock skew",
+			retention, config.ReadTimeout, relayClockSkewMargin)
+	}
+	if mode == BackendS3 && config.PresignTTL > 0 && config.PresignTTL+relayClockSkewMargin > retention {
+		return fmt.Errorf("relay: presign ttl %s must leave %s of clock skew below retention %s",
+			config.PresignTTL, relayClockSkewMargin, retention)
+	}
+	return nil
+}
+
+// limitConfig resolves one optional Host budget into a concrete token bucket.
+// A negative rate disables the bound; a non-negative rate uses the documented
+// defaults for zero values. label names the configuration key in errors.
+func limitConfig(rate float64, burst int, defaultRate float64, defaultBurst int, label string) (float64, int, error) {
+	if burst < 0 {
+		return 0, 0, fmt.Errorf("relay: %s_burst must not be negative", label)
+	}
+	if math.IsNaN(rate) || math.IsInf(rate, 0) {
+		return 0, 0, fmt.Errorf("relay: %s rate must be finite", label)
+	}
+	if rate < 0 {
+		return 0, 0, nil
+	}
+	if rate == 0 {
+		rate = defaultRate
+	}
+	if burst == 0 {
+		burst = defaultBurst
+	}
+	return rate, burst, nil
+}
+
+// verifyLimitConfig resolves the verify budget.
+func verifyLimitConfig(rate float64, burst int) (float64, int, error) {
+	return limitConfig(rate, burst, defaultVerifyRatePerSecond, defaultVerifyBurst, "verify")
+}
+
+// fenceLimitConfig resolves the attachment-fence budget.
+func fenceLimitConfig(rate float64, burst int) (float64, int, error) {
+	return limitConfig(rate, burst, defaultFenceRatePerSecond, defaultFenceBurst, "fence")
+}
+
+// allowVerify consumes one verify allowance for an authenticated Host. A nil
+// limiter (disabled, or a service built without enabled dependencies) allows.
+func (s *Service) allowVerify(hostID string) bool {
+	return s.verifyLimiter.allow(hostID)
+}
+
+// allowFence consumes one fence allowance for an authenticated Host. A nil
+// limiter allows, which is how a deployment disables the bound.
+func (s *Service) allowFence(hostID string) bool {
+	return s.fenceLimiter.allow(hostID)
 }
 
 // Enabled reports whether the directory may reserve or release objects.
@@ -279,6 +411,22 @@ type ReserveRequest struct {
 	// PartIntents is the ordered direct-upload manifest. It must be empty in
 	// access-http mode and complete in s3 mode.
 	PartIntents []PartIntent
+	// AttachmentScope is the optional Host conversation scope that owns an
+	// attachment object. It is stored verbatim and fence-checked on every
+	// fetch, verify and delete; at most 256 bytes.
+	AttachmentScope string
+}
+
+// FenceRequest is one Host attachment-fence call. The Host signs
+// `whalerein/v1/relay|fence|{host_id}|{scope}|{signed_at_unix_ms}`; the
+// endpoint body carries no epoch, but the route still requires the standard
+// relay epoch header.
+type FenceRequest struct {
+	RelayVersion   uint32
+	HostID         string
+	Scope          string
+	SignedAtUnixMs int64
+	Signature      []byte
 }
 
 // Reservation is the accepted reservation returned to the caller.
@@ -298,10 +446,15 @@ type Reservation struct {
 // ObjectRequest is the shared path-header envelope for upload, finish, fetch
 // and delete. RelayVersion comes from WhaleRein-Relay-Epoch.
 type ObjectRequest struct {
-	ObjectID       string
-	RelayVersion   uint32
-	BearerToken    string
-	OwnerNode      string
+	ObjectID     string
+	RelayVersion uint32
+	BearerToken  string
+	OwnerNode    string
+	// HostID is the self-declared Host identity of a signed request. Object
+	// signatures don't bind a host id, so a row that is entirely gone cannot
+	// otherwise be attributed to a Host key. It is used only for that missing
+	// row case: an existing row always verifies against its owner.
+	HostID         string
 	SignedAtUnixMs int64
 	Signature      []byte
 }
@@ -368,6 +521,11 @@ type DeleteResult struct {
 func (s *Service) Reserve(ctx context.Context, req ReserveRequest) (reservation Reservation, err error) {
 	started := time.Now()
 	defer func() {
+		if req.Purpose == whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_ATTACHMENT_PART {
+			// One reservation attempt yields exactly one outcome; failures
+			// include validation, authorization and backend errors.
+			s.metrics.AttachmentReserved(string(s.mode), err == nil)
+		}
 		if err != nil {
 			// A failure before reservation has no object identity; the empty
 			// identity token is a stable sentinel, never a real object id.
@@ -415,6 +573,16 @@ func (s *Service) Reserve(ctx context.Context, req ReserveRequest) (reservation 
 	if err != nil {
 		return Reservation{}, err
 	}
+	// An attachment object records the fence generation observed at reserve.
+	// A later Host fence for the same (host, scope) advances the counter past
+	// this value and makes the object unreadable without touching its bytes.
+	var fenceGeneration int64
+	if req.AttachmentScope != "" {
+		fenceGeneration, err = s.store.AttachmentFenceGeneration(ctx, req.HostID, req.AttachmentScope)
+		if err != nil {
+			return Reservation{}, err
+		}
+	}
 	// Result objects have an admitted parent. A pre-admission command body or
 	// attachment part is identified by its own opaque message id.
 	messageID := objectID
@@ -441,8 +609,18 @@ func (s *Service) Reserve(ctx context.Context, req ReserveRequest) (reservation 
 		DeviceRevocationGeneration: int64Ptr(grant.DeviceRevocationGeneration),
 		EnrollmentGeneration:       enrollment,
 		ConnectionRef:              req.ConnectionRef,
+		AttachmentScope:            req.AttachmentScope,
+		AttachmentFenceGeneration:  fenceGeneration,
 	}, req.PartIntents)
 	if err != nil {
+		if strings.TrimSpace(req.BearerToken) == "" && retryableReserveFailure(err) {
+			// Authentication consumed the signature before the store work. A
+			// failure that provably produced no object releases it, so the
+			// Host's retry of the same signed request is not rejected as a
+			// replay. Definitive refusals keep the guard to prevent repeated
+			// unauthorized admissions.
+			s.releaseReserveSignature(ctx, req)
+		}
 		return Reservation{}, translate(err)
 	}
 	timeout := s.config.UploadTimeout
@@ -520,6 +698,13 @@ func (s *Service) validateReserve(req ReserveRequest) error {
 	if err := validUTF8Component("part id", req.PartID, 512); err != nil {
 		return err
 	}
+	if err := validUTF8Component("attachment scope", req.AttachmentScope, 256); err != nil {
+		return err
+	}
+	if req.AttachmentScope != "" &&
+		req.Purpose != whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_ATTACHMENT_PART {
+		return fmt.Errorf("%w: an attachment scope requires an attachment part", ErrInvalid)
+	}
 	if req.Purpose < whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_REQUEST ||
 		req.Purpose > whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_HISTORY_PAGE {
 		return fmt.Errorf("%w: unsupported payload purpose", ErrInvalid)
@@ -558,23 +743,52 @@ func (s *Service) authorizeReserve(ctx context.Context, req ReserveRequest) (sto
 		if len(req.Signature) == 0 {
 			return store.AdmissionGrant{}, ErrUnauthorized
 		}
-		if err := s.auth.AuthenticateRelayRequest(ctx, auth.RelayAuthReserve, auth.RelayFields{
-			RelayVersion:    req.RelayVersion,
-			HostID:          req.HostID,
-			DeviceID:        req.DeviceID,
-			SessionID:       req.SessionID,
-			ChannelID:       req.ChannelID,
-			Purpose:         req.Purpose,
-			PartID:          req.PartID,
-			CiphertextBytes: req.CiphertextBytes,
-			SHA256:          req.SHA256,
-			ExpiresAtUnixMs: req.ExpiresAtUnixMs,
-			SignedAtUnixMs:  req.SignedAtUnixMs,
-		}, req.Signature); err != nil {
+		if err := s.auth.AuthenticateRelayRequest(ctx, auth.RelayAuthReserve, reserveFields(req), req.Signature); err != nil {
 			return store.AdmissionGrant{}, translateAuth(err)
 		}
 	}
 	return s.activeGrant(ctx, req.HostID, req.DeviceID)
+}
+
+// reserveFields is the exact canonical-text input of a reserve signature. It is
+// shared by authentication and by the bounded release after a transient
+// failure so the two can never disagree.
+func reserveFields(req ReserveRequest) auth.RelayFields {
+	return auth.RelayFields{
+		RelayVersion:    req.RelayVersion,
+		HostID:          req.HostID,
+		DeviceID:        req.DeviceID,
+		SessionID:       req.SessionID,
+		ChannelID:       req.ChannelID,
+		Purpose:         req.Purpose,
+		PartID:          req.PartID,
+		CiphertextBytes: req.CiphertextBytes,
+		SHA256:          req.SHA256,
+		ExpiresAtUnixMs: req.ExpiresAtUnixMs,
+		SignedAtUnixMs:  req.SignedAtUnixMs,
+	}
+}
+
+// retryableReserveFailure reports a failure that left no durable reservation:
+// an unavailable store or a cancelled request before the commit. Any other
+// error may have produced state and must keep the replay guard.
+func retryableReserveFailure(err error) bool {
+	return errors.Is(err, store.ErrUnavailable) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded)
+}
+
+// releaseReserveSignature retries the release on an independent context so a
+// cancelled request can still free its own signature for the retry.
+func (s *Service) releaseReserveSignature(ctx context.Context, req ReserveRequest) {
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := s.auth.ReleaseRelaySignature(releaseCtx, auth.RelayAuthReserve, reserveFields(req), req.Signature); err != nil {
+		if s.observation != nil {
+			s.observeRelay(relayScope(req.HostID, req.DeviceID), relayRequestID(req.RequestID, ""), "",
+				observation.RelayReserve, observation.OutcomeError, 0)
+		}
+	}
 }
 
 // reservationSession derives the stored login-session scope from the verified
@@ -583,6 +797,14 @@ func (s *Service) reservationSession(ctx context.Context, req ReserveRequest, gr
 	if req.RequestID == "" {
 		if req.ConnectionRef != "" || req.EnrollmentGeneration != 0 {
 			return "", fmt.Errorf("%w: connection scope requires a request id", ErrInvalid)
+		}
+		// Attachment parts are device-grant scoped. A Host reserves them while
+		// publishing an occurrence that any authorized Device may later read,
+		// and the Host's own conversation session is not a managed login
+		// session. Recording it as one would let the login-session revocation
+		// sweep delete a durable attachment object that no Device session owns.
+		if req.Purpose == whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_ATTACHMENT_PART {
+			return "", nil
 		}
 		return req.SessionID, nil
 	}
@@ -692,7 +914,7 @@ func (s *Service) PrepareUpload(ctx context.Context, req UploadRequest) (UploadT
 			SHA256:          object.Digest,
 			SignedAtUnixMs:  req.SignedAtUnixMs,
 		})
-	}, true)
+	}, true, false)
 	if err != nil {
 		return UploadTarget{}, err
 	}
@@ -747,7 +969,7 @@ func (s *Service) Finish(ctx context.Context, req FinishRequest) (Object, error)
 			SHA256:          req.SHA256,
 			SignedAtUnixMs:  req.SignedAtUnixMs,
 		})
-	}, true)
+	}, true, false)
 	if err != nil {
 		s.observeRelay("", relayRequestID("", req.ObjectID), req.ObjectID, observation.RelayFinish, observation.OutcomeError, 0)
 		if s.metrics != nil {
@@ -804,6 +1026,11 @@ func (s *Service) Finish(ctx context.Context, req FinishRequest) (Object, error)
 		s.metrics.ObserveAccessStage("relay_verify", time.Since(verifyStarted), string(observation.OutcomeOK))
 		s.metrics.ObserveAccessStageBytes("relay_verify", int64(finished.Length))
 	}
+	if attachmentPartPurpose(object) {
+		// Publish the exact ciphertext length the backend accepted, never the
+		// larger reservation bound.
+		s.metrics.AttachmentReady(int64(finished.Length))
+	}
 	return objectResult(finished), nil
 }
 
@@ -825,6 +1052,81 @@ func (s *Service) validateFinishParts(object store.PayloadObject, parts []PartRe
 	return validateCompletedParts(parts, manifest)
 }
 
+// Verify proves a stored object is still readable at the deployment backend
+// and still has its reserved length. It uses the same Host object signature and
+// object-loading path as Fetch but never opens a stream or issues a download
+// plan, so the response carries no provider URL.
+func (s *Service) Verify(ctx context.Context, req ObjectRequest) (err error) {
+	started := time.Now()
+	defer func() {
+		if s.metrics != nil {
+			// Every verify attempt, including authentication and rate-limit
+			// failures, contributes exactly one bounded outcome.
+			s.metrics.RelayVerifyOutcome(verifyOutcome(err))
+		}
+	}()
+	object, err := s.loadObject(ctx, req, func(object store.PayloadObject) error {
+		return s.verifyHost(ctx, auth.RelayAuthObject, req, auth.RelayFields{
+			RelayVersion:   req.RelayVersion,
+			HostID:         object.HostID,
+			ObjectID:       object.ObjectID,
+			SignedAtUnixMs: req.SignedAtUnixMs,
+		})
+	}, true, true)
+	if err != nil {
+		s.observeRelay("", relayRequestID("", req.ObjectID), req.ObjectID, observation.RelayVerify, observation.OutcomeError, 0)
+		if s.metrics != nil {
+			s.metrics.ObserveAccessStage("relay_verify", time.Since(started), string(observation.OutcomeError))
+		}
+		return err
+	}
+	requestID := relayRequestID(object.RequestID, object.ObjectID)
+	isAttachment := attachmentPartPurpose(object)
+	fail := func(result string, err error) error {
+		if isAttachment {
+			s.metrics.AttachmentVerified(result)
+		}
+		s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayVerify, observation.OutcomeError, 0)
+		if s.metrics != nil {
+			s.metrics.ObserveAccessStage("relay_verify", time.Since(started), string(observation.OutcomeError))
+		}
+		return err
+	}
+	// Only a published object can be named by a reference. A reserved, expired
+	// or deleted row is indistinguishable from a missing provider object here.
+	if object.State != store.PayloadReady {
+		return fail("missing", ErrNotFound)
+	}
+	stat, err := s.backend.Stat(ctx, refFor(object))
+	if err != nil {
+		return fail("error", translate(err))
+	}
+	if !stat.Found {
+		return fail("missing", ErrNotFound)
+	}
+	if stat.Length != object.Length {
+		return fail("conflict", fmt.Errorf("%w: provider length does not match the object", ErrContractMismatch))
+	}
+	// Content, not only length, decides whether the stored object is still the
+	// object the Host reserved. A provider that cannot prove a digest is
+	// unverifiable, which is a conflict, never a success.
+	if len(stat.SHA256) == 0 {
+		return fail("unverifiable", fmt.Errorf("%w: provider has no content digest", ErrConflict))
+	}
+	if !bytes.Equal(stat.SHA256, object.Digest) {
+		return fail("mismatch", ErrDigestMismatch)
+	}
+	s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayVerify, observation.OutcomeOK, int(stat.Length))
+	if s.metrics != nil {
+		s.metrics.ObserveAccessStage("relay_verify", time.Since(started), string(observation.OutcomeOK))
+		s.metrics.ObserveAccessStageBytes("relay_verify", stat.Length)
+	}
+	if isAttachment {
+		s.metrics.AttachmentVerified("found")
+	}
+	return nil
+}
+
 // Fetch rechecks authority and opens the exact ciphertext. The caller streams
 // and closes the returned reader.
 func (s *Service) Fetch(ctx context.Context, req ObjectRequest) (FetchResult, error) {
@@ -836,7 +1138,7 @@ func (s *Service) Fetch(ctx context.Context, req ObjectRequest) (FetchResult, er
 			ObjectID:       object.ObjectID,
 			SignedAtUnixMs: req.SignedAtUnixMs,
 		})
-	}, true)
+	}, true, false)
 	if err != nil {
 		s.observeRelay("", relayRequestID("", req.ObjectID), req.ObjectID, observation.RelayFetch, observation.OutcomeError, 0)
 		if s.metrics != nil {
@@ -845,8 +1147,19 @@ func (s *Service) Fetch(ctx context.Context, req ObjectRequest) (FetchResult, er
 		return FetchResult{}, err
 	}
 	requestID := relayRequestID(object.RequestID, object.ObjectID)
+	recordFetch := func(ok bool) {
+		if attachmentPartPurpose(object) {
+			s.metrics.AttachmentFetched(ok)
+		}
+	}
+	recordPlan := func(ok bool) {
+		if attachmentPartPurpose(object) {
+			s.metrics.AttachmentPlanned(ok)
+		}
+	}
 	// A query-scoped object is releasable only after its reply was issued.
 	if object.RequestID != "" && object.ConnectionRef != "" && object.IssuedAt == nil {
+		recordFetch(false)
 		s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFetch, observation.OutcomeError, 0)
 		if s.metrics != nil {
 			s.metrics.ObserveAccessStage("relay_fetch", time.Since(started), string(observation.OutcomeError))
@@ -856,6 +1169,7 @@ func (s *Service) Fetch(ctx context.Context, req ObjectRequest) (FetchResult, er
 	if s.mode == BackendS3 {
 		plan, err := s.backend.Plan(ctx, refFor(object))
 		if err != nil {
+			recordPlan(false)
 			s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFetch, observation.OutcomeError, 0)
 			if s.metrics != nil {
 				s.metrics.ObserveAccessStage("relay_fetch", time.Since(started), string(observation.OutcomeError))
@@ -863,12 +1177,16 @@ func (s *Service) Fetch(ctx context.Context, req ObjectRequest) (FetchResult, er
 			return FetchResult{}, translate(err)
 		}
 		if err := s.normalizePlan(&plan, object); err != nil {
+			recordPlan(false)
 			s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFetch, observation.OutcomeError, 0)
 			if s.metrics != nil {
 				s.metrics.ObserveAccessStage("relay_fetch", time.Since(started), string(observation.OutcomeError))
 			}
 			return FetchResult{}, err
 		}
+		// A direct-read plan is not a completed download: count it separately
+		// and let the caller's provider GET be the download signal.
+		recordPlan(true)
 		s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFetch, observation.OutcomeOK, int(object.Length))
 		if s.metrics != nil {
 			s.metrics.ObserveAccessStage("relay_fetch", time.Since(started), string(observation.OutcomeOK))
@@ -885,25 +1203,93 @@ func (s *Service) Fetch(ctx context.Context, req ObjectRequest) (FetchResult, er
 	}
 	reader, opened, err := s.backend.Open(ctx, refFor(object))
 	if err != nil {
+		recordFetch(false)
 		s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFetch, observation.OutcomeError, 0)
 		if s.metrics != nil {
 			s.metrics.ObserveAccessStage("relay_fetch", time.Since(started), string(observation.OutcomeError))
 		}
 		return FetchResult{}, translate(err)
 	}
+	// Count the download only when the body is fully delivered. A plan or an
+	// opened stream is not yet a successful fetch.
+	body := s.trackDownload(object, reader)
 	s.observeRelay(relayScope(object.HostID, object.DeviceID), requestID, object.ObjectID, observation.RelayFetch, observation.OutcomeOK, int(opened.Length))
 	if s.metrics != nil {
 		s.metrics.ObserveAccessStage("relay_fetch", time.Since(started), string(observation.OutcomeOK))
 		s.metrics.ObserveAccessStageBytes("relay_fetch", int64(opened.Length))
 	}
 	return FetchResult{
-		Body:            reader,
+		Body:            body,
 		Mode:            BackendAccessHTTP,
 		OwnerNodeID:     opened.OwnerID,
 		Length:          opened.Length,
 		Digest:          append([]byte(nil), opened.Digest...),
 		ExpiresAtUnixMs: opened.ExpiresAt.UnixMilli(),
 	}, nil
+}
+
+// verifyOutcome maps one verify error onto a bounded metric label.
+func verifyOutcome(err error) string {
+	switch {
+	case err == nil:
+		return "found"
+	case errors.Is(err, ErrUnauthorized):
+		return "unauthorized"
+	case errors.Is(err, ErrForbidden):
+		return "forbidden"
+	case errors.Is(err, ErrNotFound):
+		return "not_found"
+	case errors.Is(err, ErrRateLimited):
+		return "rate_limited"
+	case errors.Is(err, ErrDigestMismatch):
+		return "mismatch"
+	case errors.Is(err, ErrConflict), errors.Is(err, ErrContractMismatch):
+		return "conflict"
+	default:
+		return "error"
+	}
+}
+
+// downloadTracker reports one completed attachment download exactly once. A
+// reader closed before EOF is a failed download; the reservation metadata is
+// what makes the counting attachment-scoped.
+type downloadTracker struct {
+	io.ReadCloser
+	expected int64
+	read     int64
+	done     bool
+	metrics  *diagnostics.Metrics
+}
+
+func (d *downloadTracker) Read(buffer []byte) (int, error) {
+	n, err := d.ReadCloser.Read(buffer)
+	d.read += int64(n)
+	if errors.Is(err, io.EOF) {
+		d.finish(d.read == d.expected)
+	}
+	return n, err
+}
+
+func (d *downloadTracker) Close() error {
+	d.finish(false)
+	return d.ReadCloser.Close()
+}
+
+func (d *downloadTracker) finish(ok bool) {
+	if d.done {
+		return
+	}
+	d.done = true
+	d.metrics.AttachmentFetched(ok)
+}
+
+// trackDownload wraps a local ciphertext stream so the fetch counter measures
+// bytes actually delivered, not a plan or opened descriptor.
+func (s *Service) trackDownload(object store.PayloadObject, body io.ReadCloser) io.ReadCloser {
+	if !attachmentPartPurpose(object) || s.metrics == nil {
+		return body
+	}
+	return &downloadTracker{ReadCloser: body, expected: object.Length, metrics: s.metrics}
 }
 
 // normalizePlan validates the provider plan against the authoritative object
@@ -941,7 +1327,7 @@ func (s *Service) Delete(ctx context.Context, req ObjectRequest) (DeleteResult, 
 			ObjectID:       object.ObjectID,
 			SignedAtUnixMs: req.SignedAtUnixMs,
 		})
-	}, false)
+	}, false, false)
 	if err != nil {
 		return DeleteResult{}, err
 	}
@@ -981,7 +1367,7 @@ func (s *Service) Cleanup(ctx context.Context) error {
 // object id, authentication, expiry and (optionally) the bound grant
 // revisions. The verify callback runs only for Host-authority callers and
 // builds the operation-specific canonical text.
-func (s *Service) loadObject(ctx context.Context, req ObjectRequest, verify func(store.PayloadObject) error, requireGrant bool) (store.PayloadObject, error) {
+func (s *Service) loadObject(ctx context.Context, req ObjectRequest, verify func(store.PayloadObject) error, requireGrant, limitVerify bool) (store.PayloadObject, error) {
 	if !s.Enabled() {
 		return store.PayloadObject{}, ErrDisabled
 	}
@@ -1014,6 +1400,25 @@ func (s *Service) loadObject(ctx context.Context, req ObjectRequest, verify func
 			if useDevice {
 				return store.PayloadObject{}, ErrNotFound
 			}
+			if strings.TrimSpace(req.HostID) != "" {
+				// A Host that names itself can be authenticated before the row
+				// is known to exist. Only then does a completely missing row
+				// answer 404, which lets the Host repair a lost cache entry.
+				// An unauthenticated or anonymous Host keeps the uniform 401,
+				// so object existence never leaks to a caller without a key.
+				if err := s.verifyHost(ctx, auth.RelayAuthObject, req, auth.RelayFields{
+					RelayVersion:   req.RelayVersion,
+					HostID:         req.HostID,
+					ObjectID:       req.ObjectID,
+					SignedAtUnixMs: req.SignedAtUnixMs,
+				}); err != nil {
+					return store.PayloadObject{}, err
+				}
+				if limitVerify && !s.allowVerify(req.HostID) {
+					return store.PayloadObject{}, ErrRateLimited
+				}
+				return store.PayloadObject{}, ErrNotFound
+			}
 			// A Host proof is verified against the key of the Host stored on
 			// the object, so a missing object cannot be authenticated without
 			// first learning that it exists. Answer every unauthenticated Host
@@ -1031,8 +1436,16 @@ func (s *Service) loadObject(ctx context.Context, req ObjectRequest, verify func
 			return store.PayloadObject{}, err
 		}
 	}
+	// The budget applies only after authentication and is shared by found and
+	// missing objects, so a drained budget never distinguishes existence.
+	if limitVerify && !s.allowVerify(object.HostID) {
+		return store.PayloadObject{}, ErrRateLimited
+	}
 	if !object.ExpiresAt.After(s.now()) {
 		return store.PayloadObject{}, ErrExpired
+	}
+	if err := s.checkAttachmentFence(ctx, object); err != nil {
+		return store.PayloadObject{}, err
 	}
 	if requireGrant {
 		if err := s.checkGrant(ctx, object); err != nil {
@@ -1045,6 +1458,64 @@ func (s *Service) loadObject(ctx context.Context, req ObjectRequest, verify func
 		return store.PayloadObject{}, fmt.Errorf("%w: object belongs to the %s backend", ErrBackendMismatch, objectMode(object.Backend))
 	}
 	return object, nil
+}
+
+// checkAttachmentFence rejects an attachment object reserved under a Host
+// conversation scope that the Host has since fenced. The comparison is strictly
+// less-than: an object reserved after the fence observed the new generation and
+// stays readable. Objects with no scope are never fenced.
+func (s *Service) checkAttachmentFence(ctx context.Context, object store.PayloadObject) error {
+	if object.AttachmentScope == "" {
+		return nil
+	}
+	current, err := s.store.AttachmentFenceGeneration(ctx, object.HostID, object.AttachmentScope)
+	if err != nil {
+		return err
+	}
+	if object.AttachmentFenceGeneration < current {
+		return fmt.Errorf("%w: attachment scope was fenced", ErrForbidden)
+	}
+	return nil
+}
+
+// Fence advances the Host-scoped attachment fence. It authenticates the Host
+// relay signature before writing anything, so a caller without the Host key can
+// neither bump nor observe a generation.
+func (s *Service) Fence(ctx context.Context, req FenceRequest) error {
+	if !s.Enabled() {
+		return ErrDisabled
+	}
+	if req.RelayVersion != Epoch {
+		return ErrEpoch
+	}
+	if !hostIDPattern.MatchString(req.HostID) {
+		return fmt.Errorf("%w: host id is invalid", ErrInvalid)
+	}
+	if err := validUTF8Component("attachment scope", req.Scope, 256); err != nil {
+		return err
+	}
+	if req.Scope == "" {
+		return fmt.Errorf("%w: attachment scope is required", ErrInvalid)
+	}
+	if len(req.Signature) == 0 {
+		return ErrUnauthorized
+	}
+	if err := s.auth.AuthenticateRelayRequest(ctx, auth.RelayAuthFence, auth.RelayFields{
+		HostID:          req.HostID,
+		AttachmentScope: req.Scope,
+		SignedAtUnixMs:  req.SignedAtUnixMs,
+	}, req.Signature); err != nil {
+		return translateAuth(err)
+	}
+	// The budget applies only after authentication: a caller without the Host
+	// key still sees the uniform 401 and never a 429.
+	if !s.allowFence(req.HostID) {
+		return ErrFenceRateLimited
+	}
+	if _, err := s.store.BumpAttachmentFence(ctx, req.HostID, req.Scope, s.now(), s.config.FenceMaxPerHost); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (s *Service) verifyHost(ctx context.Context, purpose string, req ObjectRequest, fields auth.RelayFields) error {
@@ -1060,17 +1531,42 @@ func (s *Service) verifyHost(ctx context.Context, purpose string, req ObjectRequ
 // checkDeviceScope binds a Device caller to the stored reservation. A Device
 // can never read another Device's object, and a session-bound object requires
 // the same managed session.
+//
+// An ATTACHMENT_PART is the one exception: the Host reserved the part under its
+// login session, but the CLI presents a Device bearer that is not session
+// scoped. The part stays bound to the same Host, Device and live grant
+// revisions, so the Device may read exactly that attachment part. Every other
+// purpose keeps the strict session equality, and no Host signature is needed on
+// the bearer path.
 func (s *Service) checkDeviceScope(ctx context.Context, identity auth.Identity, object store.PayloadObject) error {
 	if object.DeviceID == "" || identity.DeviceID != object.DeviceID {
 		return ErrForbidden
 	}
-	if (object.RequestID != "" || object.AppSession != "") && identity.SessionID != object.AppSession {
+	if (object.RequestID != "" || object.AppSession != "") &&
+		identity.SessionID != object.AppSession &&
+		!attachmentPartObject(object) {
 		return ErrForbidden
 	}
 	if err := s.auth.AuthorizeHost(ctx, identity, object.HostID); err != nil {
 		return translateAuth(err)
 	}
 	return nil
+}
+
+// attachmentPartPurpose recognizes an attachment-part occurrence by purpose
+// alone. Operational metrics use this broad test so a malformed attachment row
+// still contributes to the attachment counters; authorization keeps the
+// stricter attachmentPartObject rule below.
+func attachmentPartPurpose(object store.PayloadObject) bool {
+	return object.Purpose == whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_ATTACHMENT_PART.String()
+}
+
+// attachmentPartObject recognizes a stored attachment-part occurrence. It never
+// has a query request id; a row that claims one keeps the strict session rule.
+func attachmentPartObject(object store.PayloadObject) bool {
+	return object.Purpose == whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_ATTACHMENT_PART.String() &&
+		object.PartID != "" &&
+		object.RequestID == ""
 }
 
 // activeGrant reads the authoritative grant row, requires it to be active and

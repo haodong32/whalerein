@@ -63,6 +63,9 @@
                 "route_stale": 23,
                 "policy_denied": 24,
                 "node_unavailable": 25,
+                "selection_required": 26,
+                "instance_unavailable": 27,
+                "approval_rejected": 28,
                 "channel_replaced": 220
               }
             },
@@ -92,7 +95,18 @@
                 "PAIRING_PHASE_HELLO": 1,
                 "PAIRING_PHASE_FINISH": 2,
                 "PAIRING_PHASE_AUTHORIZE": 3,
-                "PAIRING_PHASE_COMMIT": 4
+                "PAIRING_PHASE_COMMIT": 4,
+                "PAIRING_PHASE_STATUS": 5
+              }
+            },
+            "PairingClaimStatus": {
+              "values": {
+                "PAIRING_CLAIM_STATUS_UNSPECIFIED": 0,
+                "PAIRING_CLAIM_STATUS_PENDING_APPROVAL": 1,
+                "PAIRING_CLAIM_STATUS_APPROVED_PENDING_COMMIT": 2,
+                "PAIRING_CLAIM_STATUS_COMMITTED": 3,
+                "PAIRING_CLAIM_STATUS_REJECTED": 4,
+                "PAIRING_CLAIM_STATUS_EXPIRED": 5
               }
             },
             "ApprovalState": {
@@ -865,6 +879,26 @@
                 "fingerprint": {
                   "type": "string",
                   "id": 4
+                },
+                "display_name": {
+                  "type": "string",
+                  "id": 5
+                },
+                "agent_count": {
+                  "type": "uint32",
+                  "id": 6
+                },
+                "connected_clients": {
+                  "type": "uint32",
+                  "id": 7
+                },
+                "summary_observed_at_unix_ms": {
+                  "type": "int64",
+                  "id": 8
+                },
+                "summary_stale": {
+                  "type": "bool",
+                  "id": 9
                 }
               }
             },
@@ -1014,6 +1048,10 @@
                 "grant_id": {
                   "type": "string",
                   "id": 12
+                },
+                "status": {
+                  "type": "PairingClaimStatus",
+                  "id": 13
                 }
               }
             },
@@ -1054,6 +1092,14 @@
                 "device_auth_hash": {
                   "type": "bytes",
                   "id": 9
+                },
+                "display_name": {
+                  "type": "string",
+                  "id": 10
+                },
+                "platform": {
+                  "type": "string",
+                  "id": 11
                 }
               }
             },
@@ -1090,6 +1136,10 @@
                 "grant_id": {
                   "type": "string",
                   "id": 8
+                },
+                "status": {
+                  "type": "PairingClaimStatus",
+                  "id": 9
                 }
               }
             },
@@ -1197,6 +1247,22 @@
                 "os_family": {
                   "type": "string",
                   "id": 17
+                },
+                "authority_id": {
+                  "type": "string",
+                  "id": 18
+                },
+                "agent_count": {
+                  "type": "uint32",
+                  "id": 19
+                },
+                "connected_clients": {
+                  "type": "uint32",
+                  "id": 20
+                },
+                "summary_at_unix_ms": {
+                  "type": "int64",
+                  "id": 21
                 }
               },
               "reserved": [
@@ -1216,6 +1282,14 @@
                 "signature": {
                   "type": "bytes",
                   "id": 2
+                },
+                "grant_id": {
+                  "type": "string",
+                  "id": 3
+                },
+                "grant_generation": {
+                  "type": "uint64",
+                  "id": 4
                 }
               }
             },
@@ -1261,6 +1335,10 @@
                   "type": "ReceiveAdvertisement",
                   "id": 6
                 },
+                "routing_version": {
+                  "type": "uint32",
+                  "id": 8
+                },
                 "grant_id": {
                   "type": "string",
                   "id": 7
@@ -1296,6 +1374,10 @@
                 "grant_id": {
                   "type": "string",
                   "id": 7
+                },
+                "routing_version": {
+                  "type": "uint32",
+                  "id": 8
                 }
               }
             },
@@ -1441,8 +1523,8 @@
                     "cancel_question_answer",
                     "fork_session",
                     "open_attachment",
-                    "pull_attachment",
-                    "close_attachment"
+                    "list_sources",
+                    "get_runtime_snapshot"
                   ]
                 }
               },
@@ -1567,13 +1649,13 @@
                   "type": "OpenAttachment",
                   "id": 320
                 },
-                "pull_attachment": {
-                  "type": "PullAttachment",
-                  "id": 321
+                "list_sources": {
+                  "type": "ListSources",
+                  "id": 340
                 },
-                "close_attachment": {
-                  "type": "CloseAttachment",
-                  "id": 322
+                "get_runtime_snapshot": {
+                  "type": "GetRuntimeSnapshot",
+                  "id": 360
                 }
               }
             },
@@ -1605,8 +1687,8 @@
                     "question_receipt",
                     "question_cancel_receipt",
                     "open_attachment_result",
-                    "attachment_part",
-                    "close_attachment_result"
+                    "source_catalog",
+                    "runtime_snapshot"
                   ]
                 }
               },
@@ -1707,13 +1789,13 @@
                   "type": "OpenAttachmentResult",
                   "id": 320
                 },
-                "attachment_part": {
-                  "type": "AttachmentPart",
-                  "id": 321
+                "source_catalog": {
+                  "type": "SourceCatalog",
+                  "id": 340
                 },
-                "close_attachment_result": {
-                  "type": "CloseAttachmentResult",
-                  "id": 322
+                "runtime_snapshot": {
+                  "type": "RuntimeSnapshotView",
+                  "id": 360
                 },
                 "error_code": {
                   "type": "ErrorCode",
@@ -1726,7 +1808,12 @@
               }
             },
             "GetHostCapabilities": {
-              "fields": {}
+              "fields": {
+                "agent_id": {
+                  "type": "string",
+                  "id": 1
+                }
+              }
             },
             "HostCapabilities": {
               "fields": {
@@ -1749,7 +1836,12 @@
               }
             },
             "ListModels": {
-              "fields": {}
+              "fields": {
+                "agent_id": {
+                  "type": "string",
+                  "id": 1
+                }
+              }
             },
             "ReadSessionModel": {
               "fields": {
@@ -1911,6 +2003,11 @@
                   "oneof": [
                     "effort"
                   ]
+                },
+                "_instance_id": {
+                  "oneof": [
+                    "instance_id"
+                  ]
                 }
               },
               "fields": {
@@ -1929,6 +2026,13 @@
                 "effort": {
                   "type": "string",
                   "id": 4,
+                  "options": {
+                    "proto3_optional": true
+                  }
+                },
+                "instance_id": {
+                  "type": "string",
+                  "id": 5,
                   "options": {
                     "proto3_optional": true
                   }
@@ -2010,6 +2114,10 @@
                   "options": {
                     "proto3_optional": true
                   }
+                },
+                "agent_id": {
+                  "type": "string",
+                  "id": 5
                 }
               }
             },
@@ -2085,7 +2193,38 @@
               }
             },
             "ListSessions": {
-              "fields": {}
+              "oneofs": {
+                "_instance_id": {
+                  "oneof": [
+                    "instance_id"
+                  ]
+                },
+                "_cursor": {
+                  "oneof": [
+                    "cursor"
+                  ]
+                }
+              },
+              "fields": {
+                "instance_id": {
+                  "type": "string",
+                  "id": 1,
+                  "options": {
+                    "proto3_optional": true
+                  }
+                },
+                "cursor": {
+                  "type": "string",
+                  "id": 2,
+                  "options": {
+                    "proto3_optional": true
+                  }
+                },
+                "limit": {
+                  "type": "uint32",
+                  "id": 3
+                }
+              }
             },
             "QuestionPhase": {
               "values": {
@@ -2534,6 +2673,27 @@
                 "delivery_mode": {
                   "type": "DeliveryMode",
                   "id": 3
+                },
+                "images": {
+                  "rule": "repeated",
+                  "type": "ImageInput",
+                  "id": 4
+                }
+              }
+            },
+            "ImageInput": {
+              "fields": {
+                "media_type": {
+                  "type": "string",
+                  "id": 1
+                },
+                "name": {
+                  "type": "string",
+                  "id": 2
+                },
+                "data": {
+                  "type": "bytes",
+                  "id": 3
                 }
               }
             },
@@ -2638,15 +2798,33 @@
                 "archived": {
                   "type": "bool",
                   "id": 11
+                },
+                "instance_id": {
+                  "type": "string",
+                  "id": 15
                 }
               }
             },
             "SessionList": {
+              "oneofs": {
+                "_next_cursor": {
+                  "oneof": [
+                    "next_cursor"
+                  ]
+                }
+              },
               "fields": {
                 "sessions": {
                   "rule": "repeated",
                   "type": "SessionSummary",
                   "id": 1
+                },
+                "next_cursor": {
+                  "type": "string",
+                  "id": 2,
+                  "options": {
+                    "proto3_optional": true
+                  }
                 }
               }
             },
@@ -2719,6 +2897,10 @@
                 "state": {
                   "type": "ApprovalState",
                   "id": 9
+                },
+                "instance_id": {
+                  "type": "string",
+                  "id": 20
                 },
                 "decision": {
                   "type": "ApprovalDecision",
@@ -2912,6 +3094,115 @@
                 "session_fork": {
                   "type": "bool",
                   "id": 300
+                }
+              }
+            },
+            "SourceAvailability": {
+              "values": {
+                "SOURCE_AVAILABILITY_UNSPECIFIED": 0,
+                "SOURCE_ONLINE": 1,
+                "SOURCE_OFFLINE": 2,
+                "SOURCE_STALE": 3
+              }
+            },
+            "SourceInstance": {
+              "oneofs": {
+                "_current_instance_id": {
+                  "oneof": [
+                    "current_instance_id"
+                  ]
+                }
+              },
+              "fields": {
+                "agent_id": {
+                  "type": "string",
+                  "id": 1
+                },
+                "product": {
+                  "type": "string",
+                  "id": 2
+                },
+                "name": {
+                  "type": "string",
+                  "id": 3
+                },
+                "availability": {
+                  "type": "SourceAvailability",
+                  "id": 4
+                },
+                "capabilities": {
+                  "type": "SourceCapabilities",
+                  "id": 5
+                },
+                "checked": {
+                  "type": "bool",
+                  "id": 6
+                },
+                "store_scope": {
+                  "type": "string",
+                  "id": 7
+                },
+                "profile": {
+                  "type": "string",
+                  "id": 8
+                },
+                "status": {
+                  "type": "string",
+                  "id": 9
+                },
+                "conflict": {
+                  "type": "bool",
+                  "id": 10
+                },
+                "sessions": {
+                  "type": "uint64",
+                  "id": 11
+                },
+                "clients": {
+                  "type": "uint64",
+                  "id": 12
+                },
+                "last_seen_unix_ms": {
+                  "type": "int64",
+                  "id": 13
+                },
+                "current_instance_id": {
+                  "type": "string",
+                  "id": 14,
+                  "options": {
+                    "proto3_optional": true
+                  }
+                }
+              }
+            },
+            "SourceCatalog": {
+              "fields": {
+                "visibility_generation": {
+                  "type": "uint64",
+                  "id": 1
+                },
+                "instances": {
+                  "rule": "repeated",
+                  "type": "SourceInstance",
+                  "id": 2
+                },
+                "routing_version": {
+                  "type": "uint32",
+                  "id": 3
+                }
+              }
+            },
+            "ListSources": {
+              "fields": {}
+            },
+            "GetRuntimeSnapshot": {
+              "fields": {}
+            },
+            "RuntimeSnapshotView": {
+              "fields": {
+                "snapshot": {
+                  "type": "string",
+                  "id": 1
                 }
               }
             },
@@ -3121,7 +3412,8 @@
                 "NOTICE_CATEGORY_COMPACTION": 3,
                 "NOTICE_CATEGORY_COMMAND": 4,
                 "NOTICE_CATEGORY_CONTEXT": 5,
-                "NOTICE_CATEGORY_OMISSION": 6
+                "NOTICE_CATEGORY_OMISSION": 6,
+                "NOTICE_CATEGORY_UNSUPPORTED_CONTENT": 7
               }
             },
             "NoticeState": {
@@ -3437,6 +3729,30 @@
                 }
               }
             },
+            "AttachmentObject": {
+              "fields": {
+                "object": {
+                  "type": "PayloadReference",
+                  "id": 1
+                },
+                "key": {
+                  "type": "bytes",
+                  "id": 2
+                },
+                "nonce": {
+                  "type": "bytes",
+                  "id": 3
+                },
+                "plaintext_sha256": {
+                  "type": "bytes",
+                  "id": 4
+                },
+                "plaintext_bytes": {
+                  "type": "uint64",
+                  "id": 5
+                }
+              }
+            },
             "AttachmentMetadata": {
               "fields": {
                 "session": {
@@ -3470,6 +3786,10 @@
                 "expires_at_unix_ms": {
                   "type": "int64",
                   "id": 8
+                },
+                "object": {
+                  "type": "AttachmentObject",
+                  "id": 9
                 }
               }
             },
@@ -3490,102 +3810,6 @@
                 "attachment": {
                   "type": "AttachmentMetadata",
                   "id": 1
-                }
-              }
-            },
-            "PullAttachment": {
-              "fields": {
-                "session": {
-                  "type": "SessionKey",
-                  "id": 1
-                },
-                "attachment_ref": {
-                  "type": "string",
-                  "id": 2
-                },
-                "transfer_id": {
-                  "type": "string",
-                  "id": 3
-                },
-                "offset": {
-                  "type": "uint64",
-                  "id": 4
-                },
-                "max_bytes": {
-                  "type": "uint32",
-                  "id": 5
-                }
-              }
-            },
-            "AttachmentPart": {
-              "fields": {
-                "session": {
-                  "type": "SessionKey",
-                  "id": 1
-                },
-                "attachment_ref": {
-                  "type": "string",
-                  "id": 2
-                },
-                "transfer_id": {
-                  "type": "string",
-                  "id": 3
-                },
-                "offset": {
-                  "type": "uint64",
-                  "id": 4
-                },
-                "length": {
-                  "type": "uint32",
-                  "id": 5
-                },
-                "data": {
-                  "type": "bytes",
-                  "id": 6
-                },
-                "final": {
-                  "type": "bool",
-                  "id": 7
-                },
-                "total_size": {
-                  "type": "uint64",
-                  "id": 8
-                },
-                "sha256": {
-                  "type": "bytes",
-                  "id": 9
-                }
-              }
-            },
-            "CloseAttachment": {
-              "fields": {
-                "session": {
-                  "type": "SessionKey",
-                  "id": 1
-                },
-                "attachment_ref": {
-                  "type": "string",
-                  "id": 2
-                },
-                "transfer_id": {
-                  "type": "string",
-                  "id": 3
-                },
-                "cancel": {
-                  "type": "bool",
-                  "id": 4
-                }
-              }
-            },
-            "CloseAttachmentResult": {
-              "fields": {
-                "closed": {
-                  "type": "bool",
-                  "id": 1
-                },
-                "cancelled": {
-                  "type": "bool",
-                  "id": 2
                 }
               }
             },
@@ -4240,6 +4464,30 @@
                 "node_incarnation": {
                   "type": "string",
                   "id": 14
+                },
+                "authority_id": {
+                  "type": "string",
+                  "id": 15
+                },
+                "display_name": {
+                  "type": "string",
+                  "id": 16
+                },
+                "agent_count": {
+                  "type": "uint32",
+                  "id": 17
+                },
+                "connected_clients": {
+                  "type": "uint32",
+                  "id": 18
+                },
+                "summary_at_unix_ms": {
+                  "type": "int64",
+                  "id": 19
+                },
+                "summary_received_at_unix_ms": {
+                  "type": "int64",
+                  "id": 20
                 }
               }
             },

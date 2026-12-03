@@ -186,6 +186,10 @@ func TestAttachAndClosePostTheirScopedBodies(t *testing.T) {
 	var paths []string
 	client, _ := clientFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.URL.Path)
+		if strings.HasSuffix(r.URL.Path, "/hosts/attach") {
+			_, _ = io.WriteString(w, `{"outcome":"ROUTE_COMMITTED"}`)
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 	})
 	if err := client.Attach(context.Background(), &whalereinv1.HostRouteAttach{HostId: "host"}); err != nil {
@@ -213,7 +217,10 @@ func TestAttachAndClosePostTheirScopedBodies(t *testing.T) {
 
 func TestRunRecoversWhenInitialRegistrationFailed(t *testing.T) {
 	var registered bool
-	var reports, registrations int
+	var registrations int
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	reported := make(chan struct{}, 1)
 	client, _ := clientFixture(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/nodes/register":
@@ -229,14 +236,18 @@ func TestRunRecoversWhenInitialRegistrationFailed(t *testing.T) {
 				http.Error(w, "not registered", http.StatusNotFound)
 				return
 			}
-			reports++
 			w.WriteHeader(http.StatusNoContent)
+			select {
+			case reported <- struct{}{}:
+			default:
+			}
+			cancel()
 		}
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
-	defer cancel()
 	client.Run(ctx, 5*time.Millisecond)
-	if reports == 0 {
+	select {
+	case <-reported:
+	default:
 		t.Fatal("report never recovered after registration")
 	}
 }

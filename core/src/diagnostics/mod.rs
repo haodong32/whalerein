@@ -2,6 +2,7 @@
 
 pub mod export;
 pub mod journal;
+pub mod redact;
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -90,6 +91,7 @@ pub fn build_report(cache: &Cache, address: Option<String>) -> DoctorReport {
             non_terminal,
             unknown,
         },
+        runtime: None,
     }
 }
 
@@ -127,6 +129,45 @@ const MAX_CAPTURE_METRICS: usize = 64;
 const MAX_SUMMARY_CHARS: usize = 4096;
 /// Bound for one summary value rendered into the preview.
 const MAX_SUMMARY_VALUE_CHARS: usize = 160;
+
+fn export_report(report: &DoctorReport) -> DoctorReport {
+    let mut report = report.clone();
+    if let Some(runtime) = &mut report.runtime {
+        runtime.cloud.authority = None;
+        for (index, source) in runtime.sources.iter_mut().enumerate() {
+            source.label = format!("Agent {}", index + 1);
+            source.agent_id = None;
+            source.profile = None;
+        }
+        let mut channel_labels = BTreeMap::new();
+        for (index, channel) in runtime.channels.iter_mut().enumerate() {
+            let label = format!("Channel {}", index + 1);
+            channel_labels.insert(std::mem::replace(&mut channel.id, label.clone()), label);
+            channel.source = bounded_product(&channel.source).into();
+        }
+        for (index, watch) in runtime.watches.iter_mut().enumerate() {
+            watch.id = format!("Watch {}", index + 1);
+            watch.channel = channel_labels
+                .get(&watch.channel)
+                .cloned()
+                .unwrap_or_else(|| "Unknown channel".into());
+            watch.source = bounded_product(&watch.source).into();
+        }
+        for source in &mut runtime.sources {
+            source.product = bounded_product(&source.product).into();
+        }
+    }
+    report
+}
+
+fn bounded_product(value: &str) -> &'static str {
+    match value {
+        "dsh" => "dsh",
+        "codex" => "codex",
+        "host" => "host",
+        _ => "other",
+    }
+}
 
 /// Serialize one immutable, redacted diagnostic capture from allowlisted facts.
 ///
@@ -177,7 +218,7 @@ pub fn capture(input: CaptureInput<'_>) -> CoreResult<DiagnosticsSnapshot> {
         "protocol_version": input.protocol_version,
         "capture_id": capture_id,
         "captured_at_unix_ms": capture_time_unix_ms,
-        "report": input.report,
+        "report": export_report(input.report),
         "cache_warning": input.cache_warning,
         "hosts": hosts,
         "metrics": metrics,
@@ -241,6 +282,10 @@ fn summarize(bytes: &[u8]) -> String {
     out.push_str(&format!(
         "Commands: {non_terminal} unfinished, {unknown} unknown\n"
     ));
+    match document["report"]["runtime"].as_object() {
+        Some(runtime) => summarize_runtime(runtime, &mut out),
+        None => out.push_str("Host runtime: unavailable (no Host query)\n"),
+    }
     if let Some(warning) = document["cache_warning"].as_str() {
         out.push_str(&format!(
             "Cache: {} (unfinished-command counts may be incomplete; cache-backed commands fail until it is rebuilt)\n",
@@ -305,6 +350,127 @@ fn summarize(bytes: &[u8]) -> String {
     out
 }
 
+/// Render every canonical Host runtime section. The document is produced by
+/// the Host; this function only formats the fields it already contains.
+fn summarize_runtime(runtime: &serde_json::Map<String, serde_json::Value>, out: &mut String) {
+    fn text<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+        value.get(key).and_then(serde_json::Value::as_str)
+    }
+    fn number(value: &serde_json::Value, key: &str) -> u64 {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    }
+
+    let null = serde_json::Value::Null;
+    let build = runtime.get("build").unwrap_or(&null);
+    let name = text(build, "name").unwrap_or("unknown");
+    let version = text(build, "version").unwrap_or("unknown");
+    let target = text(build, "target").unwrap_or("unknown");
+    let profile = text(build, "profile").unwrap_or("unknown");
+    let commit = text(build, "git_commit").unwrap_or("unknown");
+    out.push_str(&format!(
+        "Build: {} {} ({}, {}; commit {})\n",
+        display_value(name),
+        display_value(version),
+        display_value(target),
+        display_value(profile),
+        display_value(commit)
+    ));
+    let started = runtime
+        .get("started_at_unix_ms")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let generated = runtime
+        .get("generated_at_unix_ms")
+        .and_then(serde_json::Value::as_i64)
+        .unwrap_or(0);
+    let uptime = if started > 0 {
+        format!("{}s", generated.saturating_sub(started) / 1000)
+    } else {
+        "unavailable".into()
+    };
+    out.push_str(&format!("Uptime: {uptime}\n"));
+
+    let cloud = runtime.get("cloud").unwrap_or(&null);
+    let state = text(cloud, "state").unwrap_or("unknown");
+    let authority = text(cloud, "authority").unwrap_or("(none)");
+    let reconnects = number(cloud, "reconnects");
+    out.push_str(&format!(
+        "Cloud: {} (authority {}, {} reconnects)\n",
+        display_value(state),
+        display_value(authority),
+        reconnects
+    ));
+
+    let sources = runtime
+        .get("sources")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    out.push_str(&format!("Sources: {}\n", sources.len()));
+    for source in sources {
+        out.push_str(&format!(
+            "  - {} {}: {} (channels {}, watches {})\n",
+            display_value(text(source, "product").unwrap_or("?")),
+            display_value(text(source, "name").unwrap_or("?")),
+            display_value(text(source, "state").unwrap_or("?")),
+            number(source, "channels"),
+            number(source, "watches")
+        ));
+    }
+
+    let channels = runtime
+        .get("channels")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    out.push_str(&format!("Channels: {}\n", channels.len()));
+    for channel in channels {
+        out.push_str(&format!(
+            "  - {} {}: {} (watches {})\n",
+            display_value(text(channel, "id").unwrap_or("?")),
+            display_value(text(channel, "source").unwrap_or("?")),
+            display_value(text(channel, "state").unwrap_or("?")),
+            number(channel, "watches")
+        ));
+    }
+
+    let watches = runtime
+        .get("watches")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    out.push_str(&format!("Watches: {}\n", watches.len()));
+    for watch in watches {
+        out.push_str(&format!(
+            "  - {} {}: {} (channel {}, replacements {})\n",
+            display_value(text(watch, "id").unwrap_or("?")),
+            display_value(text(watch, "source").unwrap_or("?")),
+            display_value(text(watch, "state").unwrap_or("?")),
+            display_value(text(watch, "channel").unwrap_or("?")),
+            number(watch, "replacements")
+        ));
+    }
+
+    let errors = runtime
+        .get("recent_errors")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    out.push_str(&format!("Recent errors: {}\n", errors.len()));
+    for error in errors {
+        out.push_str(&format!(
+            "  - {} {} ({}) {}\n",
+            display_value(text(error, "code").unwrap_or("?")),
+            display_value(text(error, "layer").unwrap_or("?")),
+            display_value(text(error, "trace_id").unwrap_or("?")),
+            display_value(text(error, "message").unwrap_or(""))
+        ));
+    }
+}
+
 /// Keep a terminal summary one bounded, control-free line per value.
 fn display_value(value: &str) -> String {
     let mut bounded = value
@@ -337,9 +503,171 @@ mod tests {
                 online: true,
                 protocol_version: 1,
                 fingerprint: "f".into(),
+                ..Default::default()
             }])
             .unwrap();
         cache
+    }
+
+    #[test]
+    fn runtime_snapshot_sections_render_in_the_summary() {
+        use crate::api::{
+            RuntimeBuild, RuntimeChannel, RuntimeCloud, RuntimeError, RuntimeSnapshot,
+            RuntimeSource, RuntimeWatch,
+        };
+        let report = DoctorReport {
+            schema: "whalerein/v1".into(),
+            address: None,
+            commands: CommandDiagnostics {
+                non_terminal: 2,
+                unknown: 1,
+            },
+            runtime: Some(RuntimeSnapshot {
+                schema_version: 2,
+                connected_clients: 1,
+                generated_at_unix_ms: 1_700_000_010_000,
+                started_at_unix_ms: 1_700_000_000_000,
+                build: RuntimeBuild {
+                    name: "whalerein-hub".into(),
+                    version: "0.1.0".into(),
+                    target: "aarch64-macos".into(),
+                    profile: "debug".into(),
+                    git_commit: Some("deadbeef".into()),
+                },
+                cloud: RuntimeCloud {
+                    state: "ready".into(),
+                    authority: Some("cloud:workspace:region".into()),
+                    reconnects: 2,
+                    last_ready_unix_ms: Some(1_700_000_009_000),
+                    last_error: None,
+                },
+                sources: vec![RuntimeSource {
+                    product: "codex".into(),
+                    label: "Work".into(),
+                    agent_id: Some("private-agent-01".into()),
+                    profile: Some("private-profile-01".into()),
+                    state: "attached".into(),
+                    channels: 1,
+                    watches: 1,
+                    last_attached_unix_ms: None,
+                    last_error: None,
+                    ..Default::default()
+                }],
+                channels: vec![RuntimeChannel {
+                    id: "channel-1".into(),
+                    source: "host".into(),
+                    state: "open".into(),
+                    watches: 1,
+                    opened_unix_ms: 1_700_000_006_000,
+                    last_activity_unix_ms: None,
+                }],
+                watches: vec![RuntimeWatch {
+                    id: "watch-1".into(),
+                    channel: "channel-1".into(),
+                    source: "host".into(),
+                    state: "active".into(),
+                    replacements: 1,
+                    started_unix_ms: 1_700_000_007_000,
+                }],
+                recent_errors: vec![RuntimeError {
+                    code: "adapter_attach_failed".into(),
+                    layer: "adapter".into(),
+                    trace_id: "trace-1".into(),
+                    message: "attach failed".into(),
+                    at_unix_ms: 1_700_000_008_000,
+                }],
+            }),
+        };
+        let snapshot = capture(CaptureInput {
+            report: &report,
+            cache_warning: None,
+            failure: None,
+            hosts: &[],
+            metrics: &[],
+            protocol_version: Some(1),
+        })
+        .unwrap();
+        for identity in [
+            "cloud:workspace:region",
+            "Work",
+            "channel-1",
+            "watch-1",
+            "private-agent-01",
+            "private-profile-01",
+        ] {
+            assert!(
+                !snapshot.text.contains(identity),
+                "export leaked {identity}"
+            );
+        }
+        for section in [
+            "Build:",
+            "Uptime: 10s",
+            "Cloud: ready",
+            "Sources: 1",
+            "Channels: 1",
+            "Watches: 1",
+            "Recent errors: 1",
+        ] {
+            assert!(
+                snapshot.summary.contains(section),
+                "missing {section} in {}",
+                snapshot.summary
+            );
+        }
+        // The captured document is self-describing: every runtime field the
+        // Host-backed report writes is named in its manifest.
+        let document: serde_json::Value = serde_json::from_slice(&snapshot.bytes).unwrap();
+        let fields = document["fields"].as_array().unwrap();
+        for field in [
+            "report.runtime.schema_version",
+            "report.runtime.generated_at_unix_ms",
+            "report.runtime.connected_clients",
+            "report.runtime.started_at_unix_ms",
+            "report.runtime.build.name",
+            "report.runtime.build.version",
+            "report.runtime.build.target",
+            "report.runtime.build.profile",
+            "report.runtime.build.git_commit",
+            "report.runtime.cloud.state",
+            "report.runtime.cloud.reconnects",
+            "report.runtime.cloud.last_ready_unix_ms",
+            "report.runtime.cloud.last_error",
+            "report.runtime.sources",
+            "report.runtime.channels",
+            "report.runtime.watches",
+            "report.runtime.recent_errors",
+        ] {
+            assert!(
+                fields.iter().any(|value| value == field),
+                "manifest is missing {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_capture_without_a_host_query_says_runtime_is_unavailable() {
+        let report = DoctorReport {
+            schema: "whalerein/v1".into(),
+            address: None,
+            commands: CommandDiagnostics {
+                non_terminal: 0,
+                unknown: 0,
+            },
+            runtime: None,
+        };
+        let snapshot = capture(CaptureInput {
+            report: &report,
+            cache_warning: None,
+            failure: None,
+            hosts: &[],
+            metrics: &[],
+            protocol_version: None,
+        })
+        .unwrap();
+        assert!(snapshot
+            .summary
+            .contains("Host runtime: unavailable (no Host query)"));
     }
 
     #[test]

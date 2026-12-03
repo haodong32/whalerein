@@ -21,7 +21,7 @@ import (
 func TestJSONBodyContractDistinguishesMediaTypeSyntaxAndUnknownFields(t *testing.T) {
 	f := newAPIFixture(t)
 	handler := f.server.PublicHandler()
-	admin := map[string]string{"Authorization": "Bearer admin-token"}
+	hostProof := []byte(`{"hostId":"h1","signedAtUnixMs":"1700000000000","signature":"AQ=="}`)
 
 	for name, contentType := range map[string]string{
 		"reports an unsupported media type when the header is absent": "",
@@ -31,10 +31,7 @@ func TestJSONBodyContractDistinguishesMediaTypeSyntaxAndUnknownFields(t *testing
 	} {
 		t.Run(name, func(t *testing.T) {
 			headers := map[string]string{"Content-Type": contentType}
-			for key, value := range admin {
-				headers[key] = value
-			}
-			recorder := doRequest(t, handler, http.MethodPost, "/v1/pairing/invitations", []byte(`{"hostId":"h1"}`), headers)
+			recorder := doRequest(t, handler, http.MethodPost, "/v1/pairing/invitations", hostProof, headers)
 			assertError(t, recorder, http.StatusUnsupportedMediaType, whalereinv1.ErrorCode_invalid_argument)
 			if !strings.Contains(errorMessage(t, recorder), "application/json") {
 				t.Fatalf("message = %q", errorMessage(t, recorder))
@@ -44,17 +41,14 @@ func TestJSONBodyContractDistinguishesMediaTypeSyntaxAndUnknownFields(t *testing
 
 	// A media type with parameters and a different case is accepted.
 	headers := map[string]string{"Content-Type": "Application/JSON; charset=utf-8"}
-	for key, value := range admin {
-		headers[key] = value
-	}
-	recorder := doRequest(t, handler, http.MethodPost, "/v1/pairing/invitations", []byte(`{"hostId":"h1"}`), headers)
+	recorder := doRequest(t, handler, http.MethodPost, "/v1/pairing/invitations", hostProof, headers)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("parameterized media type status = %d body=%s", recorder.Code, recorder.Body.String())
 	}
 
 	// Malformed JSON and an unknown additive field have distinct messages and
 	// neither echoes the submitted value.
-	recorder = doRequest(t, handler, http.MethodPost, "/v1/pairing/invitations", []byte(`{"hostId":`), admin)
+	recorder = doRequest(t, handler, http.MethodPost, "/v1/pairing/invitations", []byte(`{"hostId":`), nil)
 	assertError(t, recorder, http.StatusBadRequest, whalereinv1.ErrorCode_invalid_argument)
 	syntaxMessage := errorMessage(t, recorder)
 	if !strings.Contains(syntaxMessage, "not valid JSON") {
@@ -68,7 +62,7 @@ func TestJSONBodyContractDistinguishesMediaTypeSyntaxAndUnknownFields(t *testing
 	// 400 that looks like a syntax error.
 	f.pairing.invited = ""
 	recorder = doRequest(t, handler, http.MethodPost, "/v1/pairing/invitations",
-		[]byte(`{"hostId":"h1","futureField":{"secretValue":"private-peer-data"}}`), admin)
+		[]byte(`{"hostId":"h1","signedAtUnixMs":"1700000000000","signature":"AQ==","futureField":{"secretValue":"private-peer-data"}}`), nil)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("additive field status = %d body=%s", recorder.Code, recorder.Body.String())
 	}
@@ -318,8 +312,10 @@ func TestRouteTableSnapshot(t *testing.T) {
 		"POST /v1/hosts/{host_id}/self-status",
 		"POST /v1/pairing/claims",
 		"POST /v1/pairing/invitations",
+		"POST /v1/relay/attachments/fence",
 		"POST /v1/relay/objects",
 		"POST /v1/relay/objects/{object_id}/finish",
+		"POST /v1/relay/objects/{object_id}/verify",
 		"POST /v1/requests/{request_id}/heartbeat",
 		"POST /v1/sessions/{session_id}/proof",
 		"PUT /v1/relay/objects/{object_id}",
@@ -564,11 +560,11 @@ func TestDeviceRevocationIsDeterministicForAdminAndDeviceCallers(t *testing.T) {
 	assertError(t, recorder, http.StatusNotFound, whalereinv1.ErrorCode_not_found)
 }
 
-func TestHostSignedRevocationIsIdempotentForFreshProofsAndRejectsReplay(t *testing.T) {
+func TestHostSignedRevocationAcceptsFencedRetriesAndRejectsUnauthenticatedProof(t *testing.T) {
 	f := newAPIFixture(t)
 	handler := f.server.PublicHandler()
 	body := func(signedAt string) []byte {
-		return []byte(`{"signedAtUnixMs":"` + signedAt + `","signature":"AQ=="}`)
+		return []byte(`{"signedAtUnixMs":"` + signedAt + `","signature":"AQ==","grantId":"grant-a","grantGeneration":"1"}`)
 	}
 	// A fresh signed revocation of an already-revoked grant reaches the same
 	// end state instead of failing.
@@ -578,8 +574,7 @@ func TestHostSignedRevocationIsIdempotentForFreshProofsAndRejectsReplay(t *testi
 	if recorder := doRequest(t, handler, http.MethodPost, "/v1/hosts/h1/devices/d1/revocation", body("1700000000002"), nil); recorder.Code != http.StatusNoContent {
 		t.Fatalf("fresh repeat status = %d", recorder.Code)
 	}
-	// Replaying the exact same signature is rejected as unauthorized so an old
-	// proof cannot revoke a later re-pairing.
+	// An invalid Host proof still cannot use the fenced revocation route.
 	f.auth.hostErr = auth.ErrUnauthorized
 	recorder := doRequest(t, handler, http.MethodPost, "/v1/hosts/h1/devices/d1/revocation", body("1700000000003"), nil)
 	assertError(t, recorder, http.StatusUnauthorized, whalereinv1.ErrorCode_unauthorized)

@@ -1,0 +1,651 @@
+//! Outbound MQTT 5 client for the Host relay.
+//!
+//! The Host opens one connection and no listener. Access publishes
+//! `HostRequest` messages on the Host request topic; this loop routes them and
+//! publishes `HostResult` on the result topic. Connection loss is retried with
+//! backoff; channel state is cleared so a replacement connection can never
+//! revive an old observation.
+
+use std::time::Duration;
+
+use prost::Message as _;
+use rumqttc::v5::mqttbytes::QoS;
+use rumqttc::v5::{AsyncClient, Event, Incoming, MqttOptions};
+use rumqttc::Transport;
+use std::sync::Arc;
+use tokio::sync::{watch, Semaphore};
+use whalerein_proto::{HostReady, HostRequest, HostResult, OnlineStatus, RequestKind};
+
+use crate::observe::logging::{self, LogFields};
+
+use super::router::HostRouter;
+
+fn outgoing_epoch() -> u32 {
+    super::router::relay_version()
+}
+
+/// Default number of attachment (and other request) handlers that may run off
+/// the MQTT event loop at once.
+const DEFAULT_REQUEST_CONCURRENCY: usize = 8;
+
+fn parse_request_concurrency(raw: Option<&str>) -> usize {
+    raw.map(str::trim)
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_REQUEST_CONCURRENCY)
+}
+
+fn request_concurrency() -> usize {
+    parse_request_concurrency(
+        std::env::var("WHALEREIN_HUB_ATTACHMENT_CONCURRENCY")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Await one task while holding a concurrency permit.
+///
+/// The MQTT loop must keep polling keepalives and presence while a slow upload
+/// runs, so every inbound request is dispatched to its own task. The semaphore
+/// bounds how many run at once; excess requests wait instead of starving MQTT.
+async fn run_with_permit<T>(
+    permits: Arc<Semaphore>,
+    task: impl std::future::Future<Output = T>,
+) -> T {
+    let _permit = permits.acquire_owned().await;
+    task.await
+}
+
+/// One MQTT endpoint. Credentials stay in memory and never appear in logs.
+#[derive(Clone)]
+pub struct MqttConfig {
+    pub host: String,
+    pub port: u16,
+    pub client_id: String,
+    pub username: String,
+    pub password: String,
+    pub keep_alive: Duration,
+    pub tls: Option<Transport>,
+}
+
+impl std::fmt::Debug for MqttConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MqttConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("client_id", &self.client_id)
+            .field("tls", &self.tls.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// TLS using a deployment-provided CA bundle and system trust.
+pub fn tls_with_ca(ca: Vec<u8>) -> Transport {
+    tls_with_ca_alpn(ca, None)
+}
+
+/// TLS transport with an explicit ALPN protocol (the Cloud ingress routes
+/// `mqtt` ALPN to the regional broker).
+pub fn tls_with_ca_alpn(ca: Vec<u8>, alpn: Option<Vec<Vec<u8>>>) -> Transport {
+    Transport::Tls(rumqttc::TlsConfiguration::Simple {
+        ca,
+        alpn,
+        client_auth: None,
+    })
+}
+
+/// TLS for Cloud ingress using the platform trust store and MQTT ALPN.
+pub fn tls_with_native_roots_alpn() -> Result<Transport, String> {
+    use rumqttc::tokio_rustls::rustls::{ClientConfig, RootCertStore};
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    if roots.is_empty() {
+        return Err("No platform TLS root certificates are available for Cloud MQTT".into());
+    }
+    let mut config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"mqtt".to_vec()];
+    Ok(Transport::Tls(config.into()))
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum MqttError {
+    #[error("mqtt client failed: {0}")]
+    Client(String),
+}
+
+pub fn topics(host_id: &str) -> Topics {
+    Topics::new(host_id)
+}
+
+#[derive(Clone, Debug)]
+pub struct Topics {
+    pub request: String,
+    pub result: String,
+    pub event: String,
+    pub self_status_request: String,
+    pub self_status_reply: String,
+    pub presence: String,
+}
+
+impl Topics {
+    pub fn new(host_id: &str) -> Self {
+        Self {
+            request: format!("whalerein/v1/h/{host_id}/request"),
+            result: format!("whalerein/v1/h/{host_id}/result"),
+            event: format!("whalerein/v1/h/{host_id}/event"),
+            self_status_request: format!("whalerein/v1/h/{host_id}/svc/self-status/request"),
+            self_status_reply: format!("whalerein/v1/h/{host_id}/svc/self-status/reply"),
+            presence: format!("whalerein/v1/h/{host_id}/presence"),
+        }
+    }
+}
+
+fn outbound_message(
+    outbound: super::router::Outbound,
+    host_id: &str,
+    event_topic: &str,
+) -> (String, QoS, Vec<u8>) {
+    match outbound {
+        super::router::Outbound::Event { envelope, .. } => (
+            event_topic.to_string(),
+            QoS::AtLeastOnce,
+            envelope.encode_to_vec(),
+        ),
+        super::router::Outbound::Live {
+            device_id,
+            envelope,
+            ..
+        } => (
+            format!("whalerein/v1/h/{host_id}/d/{device_id}/live"),
+            QoS::AtMostOnce,
+            envelope.encode_to_vec(),
+        ),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct PresenceEvent {
+    event: String,
+    device_id: String,
+    connection_ref: String,
+}
+
+impl PresenceEvent {
+    fn closed_connection(bytes: &[u8]) -> Option<Self> {
+        let notice: Self = serde_json::from_slice(bytes).ok()?;
+        (notice.event == "connection_closed").then_some(notice)
+    }
+}
+
+fn summary_due(elapsed: Duration, changed: bool) -> bool {
+    elapsed >= Duration::from_secs(9) || (changed && elapsed >= Duration::from_secs(1))
+}
+
+/// Run the MQTT transport until `shutdown` changes.
+pub async fn run(
+    router: Arc<HostRouter>,
+    config: MqttConfig,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<(), MqttError> {
+    let revocation_router = Arc::downgrade(&router);
+    let mut revocations = tokio::task::JoinSet::new();
+    revocations.spawn(async move {
+        let mut retry = tokio::time::interval(Duration::from_secs(2));
+        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            retry.tick().await;
+            let Some(router) = revocation_router.upgrade() else {
+                break;
+            };
+            router.flush_owner_revocations().await;
+        }
+    });
+    let permits = Arc::new(Semaphore::new(request_concurrency()));
+    let topics = Topics::new(router.host_id());
+    let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::unbounded_channel();
+    router.set_outbox(outbound_tx);
+    let mut reconnecting = false;
+    // One outage produces one diagnostic, not one per retry attempt.
+    let mut reported_connection_failure = false;
+    loop {
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        // A channel is scoped to the broker connection that authenticated it.
+        // Clear the previous connection's channels and watches before any new
+        // connection can be mistaken for them. The first connection owns no
+        // earlier state.
+        if reconnecting {
+            router.reset_connection();
+        }
+        reconnecting = true;
+        let mut options = MqttOptions::new(&config.client_id, &config.host, config.port);
+        options.set_keep_alive(config.keep_alive);
+        options.set_clean_start(false);
+        if !config.username.is_empty() {
+            options.set_credentials(&config.username, &config.password);
+        }
+        if let Some(transport) = config.tls.clone() {
+            options.set_transport(transport);
+        }
+        let (client, mut eventloop) = AsyncClient::new(options, 64);
+        // One stable generation identifies this broker connection; every
+        // HostReady advertisement for it (connect, presence, closing) reuses
+        // it while a reconnect mints the next monotonic value.
+        let connection_generation = super::router::next_receive_generation();
+        let mut ready = false;
+        let mut presence = tokio::time::interval(Duration::from_millis(1500));
+        let mut last_presence = None;
+        let mut last_counts = (0, 0);
+        presence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                Some(outbound) = outbound_rx.recv() => {
+                    if ready {
+                        let (topic, qos, body) = outbound_message(outbound, router.host_id(), &topics.event);
+                        let _ = client.publish(&topic, qos, false, body).await;
+                    }
+                }
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        let closing = HostResult {
+                            request_id: String::new(),
+                            host_id: router.host_id().to_string(),
+                            status: OnlineStatus::Succeeded as i32,
+                            result_body: host_ready(&router, true, connection_generation).encode_to_vec(),
+                            protocol_version: super::router::APPLICATION_PROTOCOL,
+                            relay_version: outgoing_epoch(),
+                            completed_at_unix_ms: crate::util::now_unix_ms(),
+                            ..Default::default()
+                        };
+                        let _ = client
+                            .publish(&topics.result, QoS::AtLeastOnce, false, closing.encode_to_vec())
+                            .await;
+                        let _ = client.disconnect().await;
+                        return Ok(());
+                    }
+                }
+                _ = presence.tick() => {
+                    // Release channels (and their watches) once a disconnected
+                    // Device's channel expires, even if no new handshake arrives.
+                    router.prune_expired();
+                    let now = tokio::time::Instant::now();
+                    let counts = router.presence_counts();
+                    if ready && last_presence.is_none_or(|last| {
+                        summary_due(now.duration_since(last), counts != last_counts)
+                    }) {
+                        let ready_body = host_ready(&router, false, connection_generation);
+                        last_counts = (ready_body.agent_count, ready_body.connected_clients);
+                        last_presence = Some(now);
+                        let result = HostResult {
+                            request_id: String::new(),
+                            host_id: router.host_id().to_string(),
+                            status: OnlineStatus::Succeeded as i32,
+                            result_body: ready_body.encode_to_vec(),
+                            protocol_version: super::router::APPLICATION_PROTOCOL,
+                            relay_version: outgoing_epoch(),
+                            completed_at_unix_ms: crate::util::now_unix_ms(),
+                            ..Default::default()
+                        };
+                        let _ = client
+                            .publish(&topics.result, QoS::AtLeastOnce, false, result.encode_to_vec())
+                            .await;
+                    }
+                }
+                event = eventloop.poll() => {
+                    match event {
+                        Ok(Event::Incoming(Incoming::ConnAck(_))) => {
+                            // The Host is connected but has not yet replayed
+                            // the authoritative revocations for this broker
+                            // connection. Fence handshakes before subscribing.
+                            router.note_broker_connected();
+                            if let Err(error) = client.subscribe(&topics.request, QoS::AtLeastOnce).await {
+                                return Err(MqttError::Client(error.to_string()));
+                            }
+                            let _ = client.subscribe(&topics.self_status_request, QoS::AtLeastOnce).await;
+                            if let Err(error) = client.subscribe(&topics.presence, QoS::AtLeastOnce).await {
+                                return Err(MqttError::Client(error.to_string()));
+                            }
+                            ready = true;
+                            reported_connection_failure = false;
+                            router.note_cloud_ready();
+                            let ready_body = host_ready(&router, false, connection_generation);
+                            last_counts = (ready_body.agent_count, ready_body.connected_clients);
+                            last_presence = Some(tokio::time::Instant::now());
+                            let result = HostResult {
+                                request_id: String::new(),
+                                host_id: router.host_id().to_string(),
+                                status: OnlineStatus::Succeeded as i32,
+                                result_body: ready_body.encode_to_vec(),
+                                protocol_version: super::router::APPLICATION_PROTOCOL,
+                                relay_version: outgoing_epoch(),
+                                completed_at_unix_ms: crate::util::now_unix_ms(),
+                                ..Default::default()
+                            };
+                            if client
+                                .publish(&topics.result, QoS::AtLeastOnce, false, result.encode_to_vec())
+                                .await
+                                .is_err()
+                            {
+                                // The broker error can carry an endpoint, so
+                                // log only its bounded class.
+                                logging::warn(
+                                    LogFields::new("transport", "ready_publish_failed")
+                                        .with_error_code("transport_ready_publish_failed"),
+                                    "the HostReady announcement could not be published",
+                                );
+                                router.record_transport_error(
+                                    "transport_ready_publish_failed",
+                                    "the HostReady announcement could not be published",
+                                );
+                            }
+                        }
+                        Ok(Event::Incoming(Incoming::Publish(publish))) => {
+                            if publish.topic == topics.presence {
+                                if let Some(notice) = PresenceEvent::closed_connection(&publish.payload) {
+                                    router.close_device_connection(&notice.device_id, &notice.connection_ref);
+                                }
+                                continue;
+                            }
+                            if publish.topic == topics.request
+                                || publish.topic == topics.self_status_request
+                            {
+                                let Ok(request) = HostRequest::decode(publish.payload.as_ref()) else {
+                                    continue;
+                                };
+                                // Revocation replay is a control-plane batch:
+                                // apply notices in receive order on the loop
+                                // so a final notice can never overtake an
+                                // earlier one and open the fence early.
+                                if RequestKind::try_from(request.kind)
+                                    == Ok(RequestKind::Revocation)
+                                {
+                                    if let Some(result) = router.handle(request).await {
+                                        let _ = client
+                                            .publish(
+                                                &topics.result,
+                                                QoS::AtLeastOnce,
+                                                false,
+                                                result.encode_to_vec(),
+                                            )
+                                            .await;
+                                    }
+                                    continue;
+                                }
+                                // Never run any other request inline: a 16 MiB
+                                // attachment upload can take tens of seconds on
+                                // a slow uplink and would stop the
+                                // keepalive/presence polling.
+                                let router = Arc::clone(&router);
+                                let client = client.clone();
+                                let permits = Arc::clone(&permits);
+                                let result_topic = topics.result.clone();
+                                tokio::spawn(async move {
+                                    let Some(result) =
+                                        run_with_permit(permits, router.handle(request)).await
+                                    else {
+                                        return;
+                                    };
+                                    let _ = client
+                                        .publish(
+                                            &result_topic,
+                                            QoS::AtLeastOnce,
+                                            false,
+                                            result.encode_to_vec(),
+                                        )
+                                        .await;
+                                });
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            logging::warn(
+                                LogFields::new("transport", "connection_failed")
+                                    .with_error_code("transport_connection_failed"),
+                                &format!(
+                                    "the relay MQTT connection failed class={}",
+                                    mqtt_error_class(&error)
+                                ),
+                            );
+                            router.note_cloud_lost();
+                            if !reported_connection_failure {
+                                router.record_transport_error(
+                                    "transport_connection_failed",
+                                    "the relay connection failed; retrying",
+                                );
+                                reported_connection_failure = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = ready;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Bounded class for a rumqttc error. The raw error can name a broker or TLS
+/// endpoint, which must never reach the log.
+fn mqtt_error_class(error: &rumqttc::v5::ConnectionError) -> &'static str {
+    use rumqttc::v5::ConnectionError as E;
+    match error {
+        E::MqttState(_) => "mqtt_state",
+        E::Timeout(_) => "timeout",
+        E::Io(_) => "io",
+        E::ConnectionRefused(_) => "connection_refused",
+        E::NotConnAck(_) => "not_connack",
+        E::RequestsDone => "requests_done",
+        _ => "other",
+    }
+}
+
+fn host_ready(router: &HostRouter, closing: bool, connection_generation: u64) -> HostReady {
+    let mut ready = HostReady {
+        host_id: router.host_id().to_string(),
+        connected_at_unix_ms: crate::util::now_unix_ms(),
+        authorization_public_key: router.authorization_public_key().to_vec(),
+        receive: Some(whalerein_proto::ReceiveAdvertisement {
+            profile: whalerein_proto::TransportProfile::Default as i32,
+            budget: Some(whalerein_proto::TransportBudget {
+                packet_bytes: 65536,
+                envelope_bytes: 16 * 1024 * 1024,
+                bulk_concurrency: 4,
+                reserved_bytes: 32 * 1024 * 1024,
+                transfer_timeout_ms: 120_000,
+            }),
+            connection_generation,
+            relay_version: outgoing_epoch(),
+        }),
+        relay_version: outgoing_epoch(),
+        route_closing: closing,
+        display_name: std::env::var("WHALEREIN_HUB_DISPLAY_NAME").unwrap_or_default(),
+        os_family: std::env::var("WHALEREIN_HUB_OS").unwrap_or_default(),
+        ..Default::default()
+    };
+    router.sign_readiness(&mut ready);
+    ready
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presence_only_accepts_a_connection_close_with_its_exact_scope() {
+        let closed = PresenceEvent::closed_connection(
+            br#"{"event":"connection_closed","device_id":"fixture","connection_ref":"0123:old"}"#,
+        )
+        .unwrap();
+        assert_eq!(closed.device_id, "fixture");
+        assert_eq!(closed.connection_ref, "0123:old");
+        for other in [
+            &br#"{"event":"request_stale","device_id":"fixture","connection_ref":"0123:old"}"#[..],
+            &br#"{"event":"connection_closed","device_id":"fixture"}"#[..],
+            &b"invalid"[..],
+        ] {
+            assert!(PresenceEvent::closed_connection(other).is_none());
+        }
+    }
+
+    #[test]
+    fn readiness_coalesces_count_changes_and_refreshes_unchanged_counts() {
+        assert!(!summary_due(Duration::from_millis(900), true));
+        assert!(summary_due(Duration::from_millis(1500), true));
+        assert!(!summary_due(Duration::from_millis(1500), false));
+        assert!(summary_due(Duration::from_secs(9), false));
+    }
+
+    #[test]
+    fn topics_are_host_scoped() {
+        let topics = Topics::new("host-1");
+        assert_eq!(topics.request, "whalerein/v1/h/host-1/request");
+        assert_eq!(topics.result, "whalerein/v1/h/host-1/result");
+        assert_eq!(
+            topics.self_status_request,
+            "whalerein/v1/h/host-1/svc/self-status/request"
+        );
+        let config = MqttConfig {
+            host: "h".into(),
+            port: 1,
+            client_id: "c".into(),
+            username: "u".into(),
+            password: "secret".into(),
+            keep_alive: Duration::from_secs(5),
+            tls: None,
+        };
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("secret"));
+        assert!(debug.contains("tls"));
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn request_concurrency_defaults_to_eight_and_rejects_zero() {
+        assert_eq!(super::parse_request_concurrency(None), 8);
+        assert_eq!(super::parse_request_concurrency(Some("3")), 3);
+        assert_eq!(super::parse_request_concurrency(Some("0")), 8);
+        assert_eq!(super::parse_request_concurrency(Some("not-a-number")), 8);
+    }
+
+    #[tokio::test]
+    async fn a_slow_upload_does_not_block_another_request() {
+        let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+        let slow = tokio::spawn(super::run_with_permit(
+            std::sync::Arc::clone(&permits),
+            async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                "upload"
+            },
+        ));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let fast = tokio::spawn(super::run_with_permit(
+            std::sync::Arc::clone(&permits),
+            async { "keepalive" },
+        ));
+        let fast = tokio::time::timeout(Duration::from_millis(100), fast)
+            .await
+            .expect("a second request must be serviced while the upload runs")
+            .unwrap();
+        assert_eq!(fast, "keepalive");
+        assert_eq!(slow.await.unwrap(), "upload");
+    }
+
+    #[tokio::test]
+    async fn the_request_semaphore_bounds_concurrency() {
+        let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let first = tokio::spawn(super::run_with_permit(
+            std::sync::Arc::clone(&permits),
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                1
+            },
+        ));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let second = tokio::spawn(super::run_with_permit(
+            std::sync::Arc::clone(&permits),
+            async { 2 },
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !second.is_finished(),
+            "the second task waits for the permit"
+        );
+        assert_eq!(first.await.unwrap(), 1);
+        assert_eq!(second.await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_broker_retries_until_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = crate::Hub::open(crate::HubConfig::new(dir.path().join("hub"))).unwrap();
+        hub.set_authority(
+            crate::AuthorityId::cloud("a", "w").unwrap(),
+            crate::ServiceMode::Cloud,
+        )
+        .unwrap();
+        let router = HostRouter::new(
+            Arc::clone(&hub),
+            "host-1",
+            crate::transport::crypto::HostIdentity::generate(),
+        );
+        let generation = crate::transport::router::next_receive_generation();
+        assert_eq!(
+            host_ready(&router, true, generation)
+                .receive
+                .expect("receive advertisement")
+                .connection_generation,
+            generation
+        );
+        assert!(host_ready(&router, true, generation).route_closing);
+        assert!(!host_ready(&router, false, generation).route_closing);
+        let (sender, receiver) = watch::channel(false);
+        let config = MqttConfig {
+            host: "127.0.0.1".into(),
+            port: 1,
+            client_id: "c".into(),
+            username: String::new(),
+            password: String::new(),
+            keep_alive: Duration::from_secs(5),
+            tls: None,
+        };
+        let task = tokio::spawn(run(Arc::new(router), config, receiver));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = sender.send(true);
+        let result = tokio::time::timeout(Duration::from_secs(5), task).await;
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn live_outbound_uses_the_device_live_topic_and_qos_zero() {
+        let envelope = whalerein_proto::EventEnvelope::default();
+        let (topic, qos, _) = outbound_message(
+            super::super::router::Outbound::Live {
+                device_id: "d1".into(),
+                envelope: envelope.clone(),
+            },
+            "h1",
+            "whalerein/v1/h/h1/event",
+        );
+        assert_eq!(topic, "whalerein/v1/h/h1/d/d1/live");
+        assert_eq!(qos, QoS::AtMostOnce);
+        let (topic, qos, _) = outbound_message(
+            super::super::router::Outbound::Event {
+                device_id: "d1".into(),
+                envelope,
+            },
+            "h1",
+            "whalerein/v1/h/h1/event",
+        );
+        assert_eq!(topic, "whalerein/v1/h/h1/event");
+        assert_eq!(qos, QoS::AtLeastOnce);
+    }
+}

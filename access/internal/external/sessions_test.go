@@ -68,7 +68,7 @@ func TestDeviceSessionPermitVerifiesEveryScopeBeforeInstall(t *testing.T) {
 	data := &sessionFixture{}
 	broker := &sessionEnforcerFixture{}
 	service := &Service{trust: trust, now: func() time.Time { return issued }}
-	WithDeviceSessions(data, broker, true)(service)
+	configureDeviceSessions(service, data, broker, true)
 	ctx := context.Background()
 	digest := sha256.Sum256([]byte("fixture credentials"))
 	authorization := func() *whalereinv1.ExternalAuthorization {
@@ -144,7 +144,7 @@ func TestDeviceSessionRevocationPersistsBeforeBrokerAcknowledgment(t *testing.T)
 	data := &sessionFixture{}
 	broker := &sessionEnforcerFixture{refusal: errors.New("broker unavailable")}
 	service := &Service{}
-	WithDeviceSessions(data, broker, true)(service)
+	configureDeviceSessions(service, data, broker, true)
 	ctx := context.Background()
 	if err := service.RevokeDeviceSession(ctx, "session-a", 0); !errors.Is(err, ErrAuthorizationMismatch) {
 		t.Fatalf("invalid revision: %v", err)

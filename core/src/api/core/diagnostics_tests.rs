@@ -81,7 +81,7 @@ async fn diagnostics_preview_is_redacted_json_and_writes_no_file() {
     let value: serde_json::Value = serde_json::from_str(&preview).unwrap();
     assert_eq!(value["schema"], "whalerein/v1");
     assert!(!value["core_version"].as_str().unwrap().is_empty());
-    assert_eq!(value["protocol_version"], 1);
+    assert_eq!(value["protocol_version"], whalerein_proto::PROTOCOL_VERSION);
     assert_eq!(value["capture_id"], snapshot.capture_id);
     assert!(value["captured_at_unix_ms"].is_number());
     assert_eq!(value["report"]["address"], core.access_address().unwrap());
@@ -520,4 +520,294 @@ fn directory_names(path: &std::path::Path) -> Vec<String> {
         .collect::<Vec<_>>();
     names.sort();
     names
+}
+
+#[tokio::test]
+async fn a_local_capture_is_replaced_by_a_host_aware_capture() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+
+    let local = core.diagnostics_snapshot().unwrap();
+    let local_document: serde_json::Value = serde_json::from_slice(&local.bytes).unwrap();
+    assert!(local_document["report"]["runtime"].is_null());
+
+    // A local-only capture cannot satisfy a Host-aware request: it is replaced.
+    let host = core.diagnostics_snapshot_for_host("host-1").await.unwrap();
+    assert_ne!(host.capture_id, local.capture_id);
+    let document: serde_json::Value = serde_json::from_slice(&host.bytes).unwrap();
+    assert_eq!(
+        document["report"]["runtime"]["build"]["name"],
+        "whalerein-hub"
+    );
+    assert_eq!(document["report"]["runtime"]["cloud"]["state"], "ready");
+    assert!(host.summary.contains("Build:"));
+
+    // Repeating the same Host returns exactly the same immutable capture.
+    let repeated = core.diagnostics_snapshot_for_host("host-1").await.unwrap();
+    assert_eq!(repeated.capture_id, host.capture_id);
+    assert_eq!(repeated.bytes, host.bytes);
+}
+
+#[tokio::test]
+async fn a_capture_for_another_host_is_replaced_instead_of_reused() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    {
+        let mut host = access.host.lock().unwrap();
+        host.extra_host = true;
+        host.extra_host_online = true;
+    }
+    let mut config = core.current_config().unwrap();
+    config
+        .host_fingerprints
+        .insert("host-2".into(), config.host_fingerprint.clone().unwrap());
+    core.config_store().save(&config).unwrap();
+    *core.config.write().unwrap() = Some(config);
+
+    let first = core.diagnostics_snapshot_for_host("host-1").await.unwrap();
+
+    // The fake Host serves one document; changing it proves a second query was
+    // made instead of returning host-1's cached capture.
+    let mut second_document: serde_json::Value =
+        serde_json::from_str(&crate::api::test_support::default_runtime_snapshot_json()).unwrap();
+    second_document["build"]["name"] = serde_json::json!("whalerein-hub-host-2");
+    access.host.lock().unwrap().runtime_snapshot = Some(second_document.to_string());
+
+    let second = core.diagnostics_snapshot_for_host("host-2").await.unwrap();
+    assert_ne!(second.capture_id, first.capture_id);
+    let document: serde_json::Value = serde_json::from_slice(&second.bytes).unwrap();
+    assert_eq!(
+        document["report"]["runtime"]["build"]["name"],
+        "whalerein-hub-host-2"
+    );
+}
+
+#[tokio::test]
+async fn doctor_for_host_consumes_the_canonical_runtime_snapshot() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+
+    let report = core.doctor_for_host("host-1").await.unwrap();
+    let runtime = report.runtime.expect("host runtime");
+    assert_eq!(runtime.build.name, "whalerein-hub");
+    assert_eq!(runtime.cloud.state, "ready");
+    assert_eq!(runtime.sources[0].product, "codex");
+    assert_eq!(runtime.channels[0].id, "channel-1");
+    assert_eq!(runtime.watches[0].id, "watch-1");
+    assert_eq!(runtime.uptime_seconds(), Some(10));
+    assert_eq!(runtime.recent_errors[0].code, "adapter_attach_failed");
+}
+
+#[tokio::test]
+async fn runtime_snapshot_redacts_host_supplied_text_and_reports_unavailable() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+
+    let mut snapshot: serde_json::Value =
+        serde_json::from_str(&crate::api::test_support::default_runtime_snapshot_json()).unwrap();
+    let label = "OPENSSH PRIVATE KEY";
+    snapshot["recent_errors"][0]["message"] = serde_json::json!(format!(
+        "attach failed password=hunter2 Authorization: Bearer top-secret\n-----BEGIN {label}-----\n\
+         b3BlbnNzaC1rZXktdjEAAAAA-private-body\n-----END {label}-----"
+    ));
+    access.host.lock().unwrap().runtime_snapshot = Some(snapshot.to_string());
+
+    let runtime = core.runtime_snapshot("host-1").await.unwrap();
+    assert!(!runtime.recent_errors[0].message.contains("hunter2"));
+    assert!(!runtime.recent_errors[0].message.contains("top-secret"));
+    assert!(!runtime.recent_errors[0]
+        .message
+        .contains("b3BlbnNzaC1rZXktdjEAAAAA-private-body"));
+    assert!(runtime.recent_errors[0].message.contains("[REDACTED]"));
+    assert!(runtime.recent_errors[0]
+        .message
+        .contains("[REDACTED PRIVATE KEY]"));
+
+    access.host.lock().unwrap().set_query_unavailable(true);
+    let error = core.runtime_snapshot("host-1").await.unwrap_err();
+    assert_eq!(error.code(), "unavailable");
+}
+
+#[tokio::test]
+async fn diagnostic_capture_and_export_never_contain_private_key_material() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+
+    let body = "MIIEowIBAAKCAQEA-private-export-body";
+    let mut snapshot: serde_json::Value =
+        serde_json::from_str(&crate::api::test_support::default_runtime_snapshot_json()).unwrap();
+    let label = "RSA PRIVATE KEY";
+    snapshot["recent_errors"][0]["message"] = serde_json::json!(format!(
+        "-----BEGIN {label}-----\n{body}\n-----END {label}-----"
+    ));
+    access.host.lock().unwrap().runtime_snapshot = Some(snapshot.to_string());
+
+    let captured = core.diagnostics_snapshot_for_host("host-1").await.unwrap();
+    assert!(!captured.text.contains(body), "{}", captured.text);
+    assert!(!captured.summary.contains(body), "{}", captured.summary);
+    assert!(captured.text.contains("[REDACTED PRIVATE KEY]"));
+
+    let path = dir.path().join("pem-report.json");
+    let manifest = core
+        .write_diagnostics_snapshot(&captured, &path, DiagnosticExportMode::CreateNew)
+        .unwrap();
+    assert_eq!(manifest.capture_id, captured.capture_id);
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(!written.contains(body), "{written}");
+    assert!(written.contains("[REDACTED PRIVATE KEY]"));
+}
+
+#[tokio::test]
+async fn exported_doctor_bundle_redacts_build_and_free_form_secrets() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+
+    let mqtt_user = "bundle-broker-user-3a7";
+    let mqtt_secret = "bundle-broker-secret-9f2";
+    let proxy_secret = "dXNlcjpwYXNz";
+    let commit_secret = "bundle-commit-secret-5c8";
+    let camel_secret = "bundle-camel-secret-6e1";
+    let multiline_secret = "bundle-multiline-secret-2d4";
+    let mut snapshot: serde_json::Value =
+        serde_json::from_str(&crate::api::test_support::default_runtime_snapshot_json()).unwrap();
+    snapshot["build"]["target"] = serde_json::json!(format!(
+        "mqtt://{mqtt_user}:{mqtt_secret}@broker.example:8883"
+    ));
+    snapshot["build"]["profile"] =
+        serde_json::json!(format!("debug Proxy-Authorization: Basic {proxy_secret}"));
+    snapshot["build"]["git_commit"] = serde_json::json!(format!("clientSecret={commit_secret}"));
+    snapshot["cloud"]["authority"] =
+        serde_json::json!(format!("cloud:region?accessToken={camel_secret}"));
+    snapshot["recent_errors"][0]["message"] =
+        serde_json::json!(format!("attach failed password:\n  {multiline_secret}"));
+    access.host.lock().unwrap().runtime_snapshot = Some(snapshot.to_string());
+
+    let captured = core.diagnostics_snapshot_for_host("host-1").await.unwrap();
+    let path = dir.path().join("doctor-bundle.json");
+    let manifest = core
+        .write_diagnostics_snapshot(&captured, &path, DiagnosticExportMode::CreateNew)
+        .unwrap();
+    assert_eq!(manifest.capture_id, captured.capture_id);
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(written, captured.text);
+    assert!(written.contains("[REDACTED]"));
+    for secret in [
+        mqtt_user,
+        mqtt_secret,
+        proxy_secret,
+        commit_secret,
+        camel_secret,
+        multiline_secret,
+    ] {
+        assert!(!written.contains(secret), "{secret} leaked into {written}");
+        assert!(
+            !captured.text.contains(secret),
+            "{secret} leaked into the text"
+        );
+        assert!(
+            !captured.summary.contains(secret),
+            "{secret} leaked into the summary"
+        );
+    }
+
+    let document: serde_json::Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(
+        document["report"]["runtime"]["build"]["target"],
+        "mqtt://[REDACTED]@broker.example:8883"
+    );
+    assert!(
+        !document["report"]["runtime"]["recent_errors"][0]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(multiline_secret)
+    );
+}
+
+#[tokio::test]
+async fn a_runtime_snapshot_schema_mismatch_is_protocol_incompatible() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    access.host.lock().unwrap().runtime_snapshot =
+        Some(r#"{"schema_version":1,"generated_at_unix_ms":1}"#.into());
+
+    let error = core.runtime_snapshot("host-1").await.unwrap_err();
+    assert_eq!(error.code(), "protocol_version_incompatible");
+    assert_eq!(error.exit_code(), 9);
+    assert_eq!(error.action(), "upgrade");
+    // A Host-aware doctor and capture surface the same typed failure.
+    let doctor_error = core.doctor_for_host("host-1").await.unwrap_err();
+    assert_eq!(doctor_error.code(), "protocol_version_incompatible");
+    let capture_error = core
+        .diagnostics_snapshot_for_host("host-1")
+        .await
+        .unwrap_err();
+    assert_eq!(capture_error.code(), "protocol_version_incompatible");
+}
+
+#[tokio::test]
+async fn export_manifest_names_capture_id_and_last_failure_trace_id() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    core.save_failure("timeout").unwrap();
+
+    let snapshot = core.diagnostics_snapshot_for_host("host-1").await.unwrap();
+    let document: serde_json::Value = serde_json::from_slice(&snapshot.bytes).unwrap();
+    let trace_id = document["last_failure"]["trace_id"]
+        .as_str()
+        .expect("captured failure trace")
+        .to_owned();
+    assert_eq!(trace_id, core.diagnostic_id());
+
+    let path = dir.path().join("manifest.json");
+    let manifest = core
+        .write_diagnostics_snapshot(&snapshot, &path, DiagnosticExportMode::CreateNew)
+        .unwrap();
+    for field in [
+        "capture_id",
+        "last_failure.trace_id",
+        "last_failure.recorded_at_unix_ms",
+    ] {
+        assert!(
+            manifest.fields.iter().any(|value| value == field),
+            "manifest omits {field}"
+        );
+    }
+    let bundle: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(bundle["capture_id"], manifest.capture_id);
+    assert_eq!(bundle["last_failure"]["trace_id"], trace_id);
+    assert!(bundle["last_failure"]["recorded_at_unix_ms"]
+        .as_i64()
+        .is_some_and(|value| value > 0));
 }

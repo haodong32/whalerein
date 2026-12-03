@@ -43,6 +43,8 @@ const MAX_LABEL_LENGTH = 128
 const OPERATION_RIGHTS = Object.freeze({
   // Read scope.
   list_sessions: 'read',
+  list_sources: 'read',
+  get_runtime_snapshot: 'read',
   get_session: 'read',
   get_command_result: 'read',
   list_approvals: 'read',
@@ -59,8 +61,6 @@ const OPERATION_RIGHTS = Object.freeze({
   list_questions: 'read',
   get_question: 'read',
   open_attachment: 'read',
-  pull_attachment: 'read',
-  close_attachment: 'read',
   // Mutating scope.
   send_message: 'write',
   interrupt: 'write',
@@ -488,6 +488,7 @@ export class DeviceTrustStore {
     grantableRights = [],
     addDevice = false,
     approver,
+    approvedGrantId = null,
     now = this.#now(),
   }) {
     const at = safeTimestamp(now, 'clock')
@@ -498,6 +499,10 @@ export class DeviceTrustStore {
     if (!approver || typeof approver !== 'object') throw new PluginError('invalid_argument', 'approver missing')
     const approverKind = approver.kind
     if (approverKind !== 'owner' && approverKind !== 'sponsor') throw new PluginError('invalid_argument', 'approver kind invalid')
+    if (approvedGrantId !== null) {
+      if (approverKind !== 'owner') throw new PluginError('forbidden', 'reserved grant requires owner')
+      boundedString(approvedGrantId, 'reserved grant id')
+    }
     if (approverKind === 'sponsor') boundedString(approver.grantId, 'approver grant id')
     if (approver.revision !== undefined && approver.revision !== null) safeRevision(approver.revision, 'approver revision')
 
@@ -521,6 +526,9 @@ export class DeviceTrustStore {
 
       if (candidate.state !== 'pending') {
         if (!bytesEqual(candidate.requestDigest, digest)) throw new PluginError('conflict', 'candidate already decided for another request')
+        if (approvedGrantId !== null && candidate.grantId !== approvedGrantId) {
+          throw new PluginError('conflict', 'reserved grant id changed')
+        }
         return this.#decisionResult(candidate)
       }
       if (!bytesEqual(candidate.requestDigest, digest)) throw new PluginError('conflict', 'candidate request changed')
@@ -555,7 +563,7 @@ export class DeviceTrustStore {
       const active = this.findActiveGrant({ hostKeyFingerprint: candidate.hostKeyFingerprint, devicePublicKey: candidate.candidatePublicKey })
       if (active) throw new PluginError('conflict', 'device key already has an active grant')
 
-      const grantId = generateGrantId()
+      const grantId = approvedGrantId ?? generateGrantId()
       this.#insertGrant({
         grantId,
         candidate,

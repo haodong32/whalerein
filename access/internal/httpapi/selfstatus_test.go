@@ -114,7 +114,7 @@ func TestSelfStatusRouteRejectsOrdinaryEnvelopeFieldsAndWrongClaims(t *testing.T
 		"rejects a channel id":                 {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS, Body: frame, ChannelId: "ch1"},
 		"rejects a body reference":             {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS, Body: frame, BodyReference: &whalereinv1.PayloadReference{ObjectId: "o1"}},
 		"rejects a foreign host claim":         {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS, Body: frame, HostId: "h2"},
-		"rejects an unsupported protocol":      {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS, Body: frame, ProtocolVersion: 2},
+		"rejects an unsupported protocol":      {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS, Body: frame, ProtocolVersion: 1},
 		"rejects a foreign relay epoch":        {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS, Body: frame, RelayVersion: 4},
 		"rejects a missing frame body":         {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS},
 	}

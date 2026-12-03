@@ -758,20 +758,48 @@ fn expanded_conversation_attachment_and_transport_shapes_are_typed() {
     assert!(exact_read.exact.is_some());
     assert!(exact_read.page.is_none());
 
-    let part = AttachmentPart {
-        session: exact_read.exact.and_then(|reference| reference.session),
-        attachment_ref: "occurrence-1".into(),
-        transfer_id: "transfer-1".into(),
-        offset: 0,
-        length: 4,
-        data: vec![1, 2, 3, 4],
-        r#final: true,
-        total_size: 4,
-        sha256: vec![0; 32],
+    let object = AttachmentObject {
+        object: Some(PayloadReference {
+            object_id: "object-1".into(),
+            owner_node_id: "access".into(),
+            ciphertext_bytes: 4,
+            sha256: vec![0; 32],
+            expires_at_unix_ms: 1_700_000_000_000,
+            purpose: PayloadPurpose::AttachmentPart as i32,
+        }),
+        key: vec![7; 32],
+        nonce: vec![9; 7],
+        plaintext_sha256: vec![1; 32],
+        plaintext_bytes: 4,
     };
-    assert!(part.r#final);
-    assert_eq!(part.data.len(), part.length as usize);
-    assert_eq!(part.sha256.len(), 32);
+    assert_eq!(object.key.len(), 32);
+    assert_eq!(object.nonce.len(), 7);
+    let opened = OpenAttachmentResult {
+        attachment: Some(AttachmentMetadata {
+            session: exact_read.exact.and_then(|reference| reference.session),
+            attachment_ref: "occurrence-1".into(),
+            media_type: "application/octet-stream".into(),
+            name: "note.bin".into(),
+            size: 4,
+            policy: Some(AttachmentPolicy {
+                max_total_bytes: 4,
+                max_chunk_bytes: 4,
+                max_concurrent: 1,
+                idle_timeout_ms: 1,
+                overall_timeout_ms: 1,
+            }),
+            transfer_id: String::new(),
+            expires_at_unix_ms: 1_700_000_000_000,
+            object: Some(object),
+        }),
+    };
+    let metadata = opened.attachment.expect("attachment metadata");
+    let object = metadata.object.expect("attachment object");
+    assert_eq!(object.plaintext_bytes, metadata.size);
+    assert_eq!(
+        object.object.as_ref().map(|value| value.object_id.as_str()),
+        Some("object-1")
+    );
 
     let transport = RequestTransportMetadata {
         result_max_bytes: 16 * 1024 * 1024,

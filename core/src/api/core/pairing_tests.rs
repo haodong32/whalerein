@@ -12,11 +12,16 @@ async fn pair_again_keeps_a_live_grant() {
         .pair(&access.pairing_uri(), |_| PairingDecision::approve())
         .await
         .unwrap();
+    access.host.lock().unwrap().fence_pair_finish_once = true;
     let error = core
         .pair(&access.pairing_uri(), |_| PairingDecision::approve())
         .await
         .unwrap_err();
-    assert!(matches!(error, CoreError::Conflict(_)));
+    assert!(matches!(error, CoreError::PairingFenced));
+    assert!(core
+        .load_pending_pairing(&outcome.device_id)
+        .unwrap()
+        .is_none());
     assert_eq!(
         access.host.lock().unwrap().device_id(),
         Some(outcome.device_id)
@@ -931,22 +936,95 @@ async fn a_channel_ready_grant_echo_must_match_the_authenticated_hello() {
 }
 
 #[tokio::test]
-async fn a_legacy_empty_host_grant_leaves_the_profile_unset_and_sends_nothing() {
+async fn a_committed_pairing_without_a_grant_is_rejected() {
     let access = FakeAccess::start().await;
+    access.host.lock().unwrap().pair_grant_id.clear();
     let dir = tempfile::tempdir().unwrap();
     let (core, _) = core(dir.path());
-    let outcome = core
+    let error = core
         .pair(&access.pairing_uri(), |_| PairingDecision::approve())
         .await
+        .unwrap_err();
+    assert!(matches!(error, CoreError::Security(_)));
+    assert!(core.current_config().is_none());
+}
+
+#[tokio::test]
+async fn standalone_owner_approval_reuses_the_retained_claim_and_commits_only_on_activation() {
+    use whalerein_proto::PairingClaimStatus;
+
+    let access = FakeAccess::start().await;
+    access.host.lock().unwrap().standalone_pairing_status =
+        Some(PairingClaimStatus::PendingApproval);
+    let dir = tempfile::tempdir().unwrap();
+    let (client, secrets) = core(dir.path());
+    let uri = access.pairing_uri();
+    let mut pairing = Box::pin(client.pair(&uri, |_| PairingDecision::approve()));
+    tokio::select! {
+        result = &mut pairing => panic!("pairing ended before approval: {result:?}"),
+        _ = async {
+            loop {
+                if access.host.lock().unwrap().standalone_pair_status_calls > 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        } => {}
+        _ = tokio::time::sleep(Duration::from_secs(4)) => panic!("claim was not polled"),
+    }
+    assert!(client.current_config().is_none());
+    let (operation, _) = client.pending_standalone_pairing().unwrap().unwrap();
+    drop(pairing);
+    drop(client);
+
+    let restarted = Core::new(CoreOptions {
+        data_dir: dir.path().to_path_buf(),
+        secrets,
+    })
+    .unwrap();
+    access.host.lock().unwrap().standalone_pairing_status =
+        Some(PairingClaimStatus::ApprovedPendingCommit);
+    let mut recovery = Box::pin(restarted.recover_standalone_pairing(&operation));
+    tokio::select! {
+        result = &mut recovery => panic!("pairing ended before Access committed: {result:?}"),
+        _ = async {
+            loop {
+                if access.host.lock().unwrap().standalone_pair_status_calls > 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        } => {}
+        _ = tokio::time::sleep(Duration::from_secs(4)) => panic!("recovery did not poll retained claim"),
+    }
+    assert!(restarted.current_config().is_none());
+    access.host.lock().unwrap().standalone_pairing_status = Some(PairingClaimStatus::Committed);
+    let outcome = tokio::time::timeout(Duration::from_secs(4), recovery)
+        .await
+        .unwrap()
         .unwrap();
-    assert!(outcome.host_grant_id.is_none());
-    let config = core.current_config().unwrap();
-    assert!(config.host_grant_id.is_none());
-    assert_eq!(config.host_grant_id_for("host-1"), None);
-    let encoded = std::fs::read_to_string(dir.path().join("config.json")).unwrap();
-    assert!(!encoded.contains("host_grant"));
-    core.ensure_channel("host-1", true).await.unwrap();
-    assert!(access.host.lock().unwrap().last_hello_grant_id.is_empty());
+    assert_eq!(outcome.operation_id.as_deref(), Some(operation.as_str()));
+    assert!(restarted.current_config().is_some());
+    let host = access.host.lock().unwrap();
+    assert_eq!(host.pair_hello_calls, 1);
+    assert_eq!(host.pair_finish_calls, 1);
+}
+
+#[tokio::test]
+async fn a_rejected_owner_decision_clears_the_retained_claim_without_pairing() {
+    use whalerein_proto::PairingClaimStatus;
+
+    let access = FakeAccess::start().await;
+    access.host.lock().unwrap().standalone_pairing_status = Some(PairingClaimStatus::Rejected);
+    let dir = tempfile::tempdir().unwrap();
+    let (client, _) = core(dir.path());
+    let error = client
+        .pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "approval_rejected");
+    assert!(client.current_config().is_none());
+    assert!(client.pending_standalone_pairing().unwrap().is_none());
 }
 
 #[tokio::test]

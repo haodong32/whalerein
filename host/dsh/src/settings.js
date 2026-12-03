@@ -7,7 +7,7 @@
 
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { validateTopicId } from 'whalerein-host/config.js'
-import { createInvitation, revokeDevice } from './pairing.js'
+import { createInvitation } from './pairing.js'
 import { testConnection } from './connection-test.js'
 import { SERVICES } from './service-config.js'
 
@@ -366,6 +366,9 @@ export class WhaleReinSettingsService extends TypertRemoteService {
   async invite() {
     this._requirePairing()
     const config = this.host?.config ?? {}
+    if (config.connectionMode === 'standalone') {
+      throw new RemoteError('whalerein/unsupported_capability', 'create Standalone invitations in the local Hub')
+    }
     const invitation = await createInvitation({
       accessUrl: config.accessUrl,
       hostId: config.hostId,
@@ -381,19 +384,13 @@ export class WhaleReinSettingsService extends TypertRemoteService {
 
   async revoke(deviceId) {
     this._requirePairing()
-    const generation = this.host?.security?.grantGeneration?.(deviceId) ?? 0
-    const config = this.host?.config ?? {}
-    const result = await revokeDevice({
-      accessUrl: config.accessUrl,
-      hostId: config.hostId,
-      deviceId,
-      privateKey: this.host?.security?.identity?.privateKey,
-      now: this.host?.now,
-    })
-    // Access already committed this host's grant. Drop the local peer now;
-    // the host does not wait for a revocation notice it would send to itself.
-    this.host?.security?.forgetPairedDevice?.(result.deviceId, generation)
-    return result
+    if (this.host?.config?.connectionMode === 'standalone') {
+      throw new RemoteError('whalerein/unsupported_capability', 'revoke Standalone devices in the local Hub')
+    }
+    if (!this.host?.revokeOwnerDevice) {
+      throw new RemoteError('whalerein/unsupported_capability', 'the local Host is unavailable')
+    }
+    return this.host.revokeOwnerDevice(deviceId)
   }
 }
 

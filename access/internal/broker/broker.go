@@ -616,7 +616,7 @@ func (s *Service) registerHostAdvertisement(hostID string, advertisement *whaler
 		s.logger.Warn("host receive advertisement rejected", "host", s.masker.Host(hostID), "code", transportCodeOf(err))
 		return false
 	}
-	if !s.receivers.Register(route, connID, generation, budget) {
+	if !s.receivers.RegisterHost(route, connID, generation, budget) {
 		s.logger.Warn("stale host receive advertisement ignored", "host", s.masker.Host(hostID), "code", transportCodeBudgetBad)
 		return false
 	}
@@ -746,7 +746,7 @@ func (s *Service) publishAccessReady(hostID string, advertisement *whalereinv1.R
 		HostId:          hostID,
 		Kind:            whalereinv1.RequestKind_REQUEST_KIND_ACCESS_READY,
 		Body:            body,
-		ProtocolVersion: 1,
+		ProtocolVersion: config.MinSupportedProtocolVersion,
 		RelayVersion:    RelayEpoch,
 		ExpiresAtUnixMs: s.now().Add(5 * time.Minute).UnixMilli(),
 	}

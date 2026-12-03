@@ -211,6 +211,7 @@ impl TransportBudget {
             client_nonce: "nonce".into(),
             receive: Some(self.advertisement(1)?),
             grant_id: String::new(),
+            routing_version: crate::runtime::ROUTING_VERSION,
         };
         let ready = ChannelReady {
             host_id: "host".into(),
@@ -220,6 +221,7 @@ impl TransportBudget {
             host_nonce: "nonce".into(),
             receive: Some(self.advertisement(1)?),
             grant_id: String::new(),
+            routing_version: crate::runtime::ROUTING_VERSION,
         };
         for (name, encoded) in [
             ("channel hello", hello.encoded_len()),
@@ -423,6 +425,14 @@ pub fn validate_host_result_representation(
     result: &whalerein_proto::HostResult,
 ) -> Result<(), AccessError> {
     require_relay_epoch(result.relay_version)?;
+    // A non-zero code this build cannot decode comes from a peer with a newer
+    // error vocabulary. Reporting it as a generic rejection would hide the
+    // upgrade contract, so it is a protocol version mismatch (exit 9).
+    if result.error_code != 0 && ErrorCode::try_from(result.error_code).is_err() {
+        return Err(protocol_incompatible(
+            "query reply carries an unknown Host error code",
+        ));
+    }
     if result.request_id.is_empty() {
         return Err(invalid("query reply request identity is required"));
     }
@@ -682,6 +692,29 @@ mod tests {
         let mut access_ready = request(RequestKind::AccessReady);
         access_ready.body = b"advertisement".to_vec();
         assert!(validate_request_representation(&access_ready).is_ok());
+    }
+
+    #[test]
+    fn an_unknown_host_error_code_requires_a_peer_upgrade() {
+        let result = whalerein_proto::HostResult {
+            request_id: "r".into(),
+            host_id: "h".into(),
+            device_id: "d".into(),
+            relay_version: RELAY_EPOCH_V6,
+            error_code: 999,
+            ..Default::default()
+        };
+        let error = validate_host_result_representation(&result).unwrap_err();
+        assert_eq!(error.code, Some(ErrorCode::ProtocolVersionIncompatible));
+        let error: crate::api::CoreError = error.into();
+        assert_eq!(error.code(), "protocol_version_incompatible");
+        assert_eq!(error.action(), "upgrade");
+        assert_eq!(error.exit_code(), 9);
+
+        // Zero means "no error code" and stays valid.
+        let mut result = result;
+        result.error_code = 0;
+        assert!(validate_host_result_representation(&result).is_ok());
     }
 
     #[test]

@@ -20,7 +20,9 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"path"
 	"regexp"
 	"strconv"
@@ -30,6 +32,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go/middleware"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/whalerein/whalerein/access/internal/store"
 )
 
@@ -93,6 +97,10 @@ type Config struct {
 	// HTTPClient is optional and exists so tests can point the SDK at an
 	// in-process fake. A nil client keeps the SDK default transport.
 	HTTPClient *http.Client
+	// providerOrigin is the pinned scheme://host of every signed URL and
+	// provider request. It is derived from Endpoint or the provider default and
+	// never comes from a caller.
+	providerOrigin string
 }
 
 // PartIntent is one declared multipart part. MD5 is the 16-byte MD5 of the
@@ -131,6 +139,21 @@ type DownloadPlan struct {
 	Digest    []byte
 }
 
+// ObjectStat is the provider-backed length and recorded ciphertext digest of
+// one object. SHA256 is empty when the provider exposes no digest metadata, so
+// the caller can distinguish "absent" from "unverifiable".
+type ObjectStat struct {
+	Length int64
+	Found  bool
+	SHA256 []byte
+}
+
+// digestMetadataKey is the provider metadata key that records the ciphertext
+// SHA-256 at multipart creation. AWS-style providers expose it as
+// x-amz-meta-whalerein-sha256 and COS as x-cos-meta-whalerein-sha256; the SDK
+// strips the provider prefix and hands the suffix back in Metadata.
+const digestMetadataKey = "whalerein-sha256"
+
 // ReserveInput is one S3 admission request. The identity fields are persisted
 // unchanged; expiry is the hard object lifetime.
 type ReserveInput struct {
@@ -155,14 +178,20 @@ type ReserveInput struct {
 	DeviceRevocationGeneration *int64
 	EnrollmentGeneration       *int64
 	ConnectionRef              string
+	// AttachmentScope and AttachmentFenceGeneration bind an attachment object
+	// to one Host conversation scope and the fence counter read at reserve.
+	AttachmentScope           string
+	AttachmentFenceGeneration int64
 }
 
 // CleanupResult reports one bounded cleanup pass. ReclaimedBytes counts charges
 // released in this pass; an uncertain provider outcome never increments it.
 type CleanupResult struct {
-	Expired        int
-	Deleted        int
-	Failed         int
+	Expired int
+	Deleted int
+	Failed  int
+	// Swept counts incomplete multipart uploads aborted by the age sweep.
+	Swept          int
 	ReclaimedBytes int64
 }
 
@@ -227,6 +256,7 @@ func New(ctx context.Context, cfg Config, st *store.Store, logger *slog.Logger) 
 		Region:       normalized.Region,
 		Credentials:  credentials.NewStaticCredentialsProvider(normalized.AccessKeyID, normalized.SecretAccessKey, normalized.SessionToken),
 		UsePathStyle: normalized.ForcePathStyle,
+		APIOptions:   []func(*middleware.Stack) error{promoteCOSMetadata},
 	}
 	if normalized.Endpoint != "" {
 		options.BaseEndpoint = aws.String(normalized.Endpoint)
@@ -278,10 +308,70 @@ func normalizeConfig(cfg Config) (Config, error) {
 	if cfg.ReadTimeout <= 0 {
 		cfg.ReadTimeout = 30 * time.Second
 	}
+	if cfg.Endpoint != "" {
+		parsed, err := url.Parse(cfg.Endpoint)
+		if err != nil || parsed.Host == "" {
+			return Config{}, fmt.Errorf("%w: endpoint is not a valid url", ErrInvalid)
+		}
+		switch {
+		case parsed.Scheme == "https":
+		case parsed.Scheme == "http" && loopbackProviderHost(parsed.Hostname()):
+			// Loopback test endpoints are explicitly allowed; a plaintext
+			// provider URL anywhere else is a downgrade and rejected.
+		default:
+			return Config{}, fmt.Errorf("%w: endpoint must use https", ErrInvalid)
+		}
+		host := parsed.Host
+		// Virtual-hosted addressing puts the bucket in front of the configured
+		// service endpoint, so the pinned origin must include it. Path-style
+		// keeps the service endpoint exactly.
+		if !cfg.ForcePathStyle && !strings.HasPrefix(strings.ToLower(host), strings.ToLower(cfg.Bucket)+".") {
+			host = cfg.Bucket + "." + host
+		}
+		cfg.providerOrigin = parsed.Scheme + "://" + host
+	} else {
+		host := "s3." + cfg.Region + ".amazonaws.com"
+		if !cfg.ForcePathStyle {
+			host = cfg.Bucket + "." + host
+		}
+		cfg.providerOrigin = "https://" + host
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
 	return cfg, nil
+}
+
+// loopbackProviderHost allows a plaintext provider origin only for a local test
+// endpoint. It never relaxes a production URL.
+func loopbackProviderHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// providerOriginOf returns the scheme://host of one URL.
+func providerOriginOf(parsed *url.URL) string {
+	return parsed.Scheme + "://" + parsed.Host
+}
+
+// validateProviderURL pins every issued provider URL to the configured origin
+// and refuses a plaintext non-loopback URL. It runs on both upload-part and
+// download URLs before they are returned to a caller.
+func (s *Service) validateProviderURL(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return fmt.Errorf("%w: provider url is invalid", ErrUnavailable)
+	}
+	if s.config.providerOrigin != "" && providerOriginOf(parsed) != s.config.providerOrigin {
+		return fmt.Errorf("%w: provider url left the configured origin", ErrUnavailable)
+	}
+	if parsed.Scheme != "https" && !(parsed.Scheme == "http" && loopbackProviderHost(parsed.Hostname())) {
+		return fmt.Errorf("%w: provider url must use https", ErrUnavailable)
+	}
+	return nil
 }
 
 func validPrefix(prefix string) bool {
@@ -467,3 +557,49 @@ func (s *Service) providerContext(ctx context.Context, timeout time.Duration) (c
 }
 
 func formatInt64(value int64) string { return strconv.FormatInt(value, 10) }
+
+// ProviderOrigin returns the pinned scheme://host a deployment signs and
+// requests. It is exported so the relay adapter can enforce the same origin on
+// direct part uploads; the value never comes from a request.
+func ProviderOrigin(cfg Config) (string, error) {
+	normalized, err := normalizeConfig(cfg)
+	if err != nil {
+		return "", err
+	}
+	return normalized.providerOrigin, nil
+}
+
+// cosDigestHeader is the COS spelling of the custom digest metadata. A
+// compatible provider may echo x-amz-meta-* as x-cos-meta-*; the AWS SDK only
+// deserializes the former, so the middleware below promotes the raw header into
+// the typed Metadata map before the adapter reads it.
+const cosDigestHeader = "x-cos-meta-" + digestMetadataKey
+
+// promoteCOSMetadata copies a COS custom metadata digest into the HeadObject
+// Metadata map. It never invents a digest: a missing or malformed header leaves
+// the object unverifiable.
+func promoteCOSMetadata(stack *middleware.Stack) error {
+	return stack.Deserialize.Add(middleware.DeserializeMiddlewareFunc("PromoteCOSMetadata",
+		func(ctx context.Context, in middleware.DeserializeInput, next middleware.DeserializeHandler) (middleware.DeserializeOutput, middleware.Metadata, error) {
+			out, metadata, err := next.HandleDeserialize(ctx, in)
+			if err != nil {
+				return out, metadata, err
+			}
+			response, ok := out.RawResponse.(*smithyhttp.Response)
+			if !ok || response == nil {
+				return out, metadata, nil
+			}
+			value := strings.TrimSpace(response.Header.Get(cosDigestHeader))
+			head, ok := out.Result.(*s3.HeadObjectOutput)
+			if value == "" || !ok || head == nil {
+				return out, metadata, nil
+			}
+			if head.Metadata == nil {
+				head.Metadata = map[string]string{}
+			}
+			if _, exists := head.Metadata[digestMetadataKey]; !exists {
+				head.Metadata[digestMetadataKey] = value
+			}
+			return out, metadata, nil
+		}), middleware.Before)
+}

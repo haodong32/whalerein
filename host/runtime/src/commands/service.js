@@ -213,13 +213,20 @@ export class CommandService {
    * @param {object} [options.security] authenticated channel authority for attachments.
    * @param {object} [options.attachmentPolicy] Host attachment policy overrides.
    * @param {object} [options.attachments] injected transfer service (tests).
+   * @param {object} [options.relay] relay object client for attachment objects.
+   * @param {number} [options.attachmentTtlMs] attachment object lifetime.
+   * @param {string} [options.spoolDir] encrypted attachment spool directory (tests).
+   * @param {string} [options.stateDir] Host state directory; its hash names the
+   *   per-Host attachment spool directory under `TMPDIR`.
    */
   constructor({
     store, adapter, events, hostId, logger, now = Date.now, onAccepted = async () => {},
     codec = defaultCodec, security = null, attachmentPolicy = null, attachments = null,
-    transportProfile = DEFAULT_TRANSPORT_PROFILE, observation = null,
+    transportProfile = DEFAULT_TRANSPORT_PROFILE, observation = null, relay = null,
+    attachmentTtlMs = null, spoolDir = null, stateDir = null, agent = null,
   }) {
     this.hostId = hostId
+    this.agent = agent
     this.store = store
     this.adapter = adapter
     this.events = events
@@ -256,6 +263,10 @@ export class CommandService {
       policy: attachmentPolicy,
       transportProfile,
       envelopeBytes,
+      relay,
+      ttlMs: attachmentTtlMs,
+      spoolDir,
+      stateDir,
     })
   }
 
@@ -304,6 +315,11 @@ export class CommandService {
   revokeDevice(deviceId) {
     this.#cancelScopes(entry => entry.deviceId === deviceId, 'revoked')
     this.attachments.revokeDevice(deviceId)
+  }
+
+  /** End one conversation: evict cached attachment objects and fence Access. */
+  revokeScope(sessionId) {
+    return this.attachments.revokeScope(sessionId)
   }
 
   #cancelScopes(matches, reason) {
@@ -391,7 +407,7 @@ export class CommandService {
     for (const wait of this.waits.values()) wait.controller.abort()
   }
 
-  closeAttachments() {
+  disposeAttachments() {
     return this.attachments.disposeAll('host_stop')
   }
 
@@ -535,9 +551,48 @@ export class CommandService {
 
   // --- queries ------------------------------------------------------------
 
+  #validateAgent(agentId) {
+    if (!this.agent) return
+    if (!agentId) throw new AdapterError('invalid_argument')
+    if (agentId !== this.agent.id) throw new AdapterError('not_found')
+  }
+
+  #sessionSummary(session) {
+    const summary = summaryToProto(session)
+    if (this.agent) summary.instance_id = this.agent.id
+    return summary
+  }
+
+  #sourceStatus(sessions) {
+    return {
+      agent_id: this.agent.id, name: this.agent.name, product: 'dsh', profile: this.agent.profile,
+      status: 'ready', conflict: false, sessions, clients: this.agent.presenceSummary().connectedClients,
+      last_seen_unix_ms: this.now(),
+    }
+  }
+
   async #query(request, payload, questionResponseBudget, scope) {
     try {
+      if (this.agent && payload.list_sources) {
+        const sessions = await this.adapter.listSessions()
+        const status = this.#sourceStatus(sessions.length)
+        return { status: 'succeeded', response: { source_catalog: {
+          visibility_generation: 1, routing_version: 1,
+          instances: [{ ...status, availability: 'SOURCE_ONLINE', current_instance_id: this.agent.incarnation, checked: true }],
+        } } }
+      }
+      if (this.agent && payload.get_runtime_snapshot) {
+        const sessions = await this.adapter.listSessions()
+        return { status: 'succeeded', response: { runtime_snapshot: { snapshot: JSON.stringify({
+          schema_version: 2, generated_at_unix_ms: this.now(),
+          build: { name: 'whalerein-host', version: '', target: process.platform, profile: '' },
+          cloud: { state: 'ready' },
+          sources: [{ ...this.#sourceStatus(sessions.length), state: 'attached' }],
+          connected_clients: this.agent.presenceSummary().connectedClients,
+        }) } } }
+      }
       if (payload.get_host_capabilities) {
+        this.#validateAgent(payload.get_host_capabilities.agent_id)
         return { status: 'succeeded', response: { host_capabilities: await this.adapter.describeHostCapabilities() } }
       }
       if (payload.list_models || payload.read_session_model) return await this.#modelQuery(request, payload)
@@ -563,11 +618,11 @@ export class CommandService {
       }
       if (payload.list_sessions) {
         const sessions = await this.adapter.listSessions()
-        return { status: 'succeeded', response: { session_list: { sessions: sessions.map(summaryToProto) } } }
+        return { status: 'succeeded', response: { session_list: { sessions: sessions.map(session => this.#sessionSummary(session)) } } }
       }
       if (payload.get_session) {
         const session = await this.adapter.getSession(payload.get_session.session_id)
-        return { status: 'succeeded', response: { session_info: summaryToProto(session) } }
+        return { status: 'succeeded', response: { session_info: this.#sessionSummary(session) } }
       }
       if (payload.read_pending_queue) {
         await this.#requireQueueCapability(payload.read_pending_queue.session_id, 'pending_queue_read', scope)
@@ -638,40 +693,7 @@ export class CommandService {
         this.#assertScope(scope)
         return { status: 'succeeded', response: { open_attachment_result: { attachment: metadata } } }
       }
-      if (payload.pull_attachment) {
-        const pull = payload.pull_attachment
-        if (!request.device_id || !request.channel_id || !pull?.session) return failed('invalid_argument')
-        if (pull.session.host_id && pull.session.host_id !== this.hostId) return failed('forbidden')
-        const part = await this.attachments.pull({
-          request,
-          deviceId: request.device_id,
-          channelId: request.channel_id,
-          sessionId: pull.session.session_id,
-          attachmentRef: pull.attachment_ref,
-          transferId: pull.transfer_id,
-          offset: Number(pull.offset ?? 0),
-          maxBytes: pull.max_bytes === undefined ? undefined : Number(pull.max_bytes),
-          signal: scope.controller.signal,
-        })
-        this.#assertScope(scope)
-        return { status: 'succeeded', response: { attachment_part: part } }
-      }
-      if (payload.close_attachment) {
-        const close = payload.close_attachment
-        if (!request.device_id || !request.channel_id || !close?.session) return failed('invalid_argument')
-        if (close.session.host_id && close.session.host_id !== this.hostId) return failed('forbidden')
-        const result = await this.attachments.close({
-          request,
-          deviceId: request.device_id,
-          channelId: request.channel_id,
-          sessionId: close.session.session_id,
-          attachmentRef: close.attachment_ref,
-          transferId: close.transfer_id,
-          cancel: close.cancel === true,
-        })
-        this.#assertScope(scope)
-        return { status: 'succeeded', response: { close_attachment_result: result } }
-      }
+
       if (payload.watch_session) {
         const watch = payload.watch_session
         const interests = watch.interests
@@ -867,6 +889,7 @@ export class CommandService {
         const capabilities = await this.adapter.describeHostCapabilities()
         controller.signal.throwIfAborted()
         if (payload.list_models) {
+          this.#validateAgent(payload.list_models.agent_id)
           if (!capabilities?.model_catalog) throw new AdapterError('unsupported_capability')
           return { model_catalog: await this.adapter.listModels({ signal: controller.signal }) }
         }
@@ -1472,6 +1495,7 @@ export class CommandService {
       return this.#noteLifecycleOutcome('fork', request, mapped)
     }
     if (operation.create) {
+      this.#validateAgent(operation.create.agent_id)
       const capabilities = await this.adapter.describeHostCapabilities()
       this.#assertFresh(request, scope)
       if (!capabilities?.session_create) throw new DefinitiveExecutionError('unsupported_capability')

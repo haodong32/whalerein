@@ -164,7 +164,7 @@ type startupStoreOps struct {
 	open    func(context.Context, string) (*store.Store, error)
 	migrate func(context.Context, *store.Store) error
 	close   func(*store.Store)
-	cleanup func(context.Context, cleanupStore, time.Duration, time.Duration, *slog.Logger, *diagnostics.Metrics)
+	cleanup func(context.Context, cleanupStore, time.Duration, time.Duration, time.Duration, *slog.Logger, *diagnostics.Metrics)
 }
 
 func defaultStartupStoreOps() startupStoreOps {
@@ -312,7 +312,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			return fmt.Errorf("object transport binding: %w", err)
 		}
 		s3Backend, err := relay.NewS3Backend(ctx, s3Config, db, payloadLimits(cfg),
-			cfg.Storage.NodeID, ownerNodeID(cfg), logger)
+			cfg.Storage.NodeID, ownerNodeID(cfg), metrics, logger)
 		if err != nil {
 			return fmt.Errorf("s3 payload storage: %w", err)
 		}
@@ -414,6 +414,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		return err
 	}
 
+	var authorityPublications *authority.Tracker
 	authDeps := auth.Dependencies{
 		Store:     db.Control(),
 		Admission: admissionService,
@@ -437,7 +438,9 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		},
 	}
 	if cfg.Mode == "external" {
+		authorityPublications = authority.NewTracker()
 		authDeps.Sessions = db.Control()
+		authDeps.AuthorityDelivery = authorityPublications
 	}
 	authService, err := auth.New(authDeps)
 	if err != nil {
@@ -460,6 +463,13 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			Retention:        cfg.Storage.Retention.D(),
 			UploadTimeout:    cfg.Storage.UploadTimeout.D(),
 			ReadTimeout:      cfg.Storage.ReadTimeout.D(),
+			PresignTTL:       cfg.Storage.S3.PresignTTL.D(),
+
+			VerifyRatePerSecond: cfg.Storage.VerifyRatePerSecond,
+			VerifyBurst:         cfg.Storage.VerifyBurst,
+			FenceRatePerSecond:  cfg.Storage.FenceRatePerSecond,
+			FenceBurst:          cfg.Storage.FenceBurst,
+			FenceMaxPerHost:     cfg.Storage.FenceMaxPerHost,
 		},
 	})
 	if err != nil {
@@ -585,8 +595,14 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	readiness.Add("database", diagnostics.DatabaseReadiness(db))
 	serverready.AddChecks(readiness, service, presence, storageChecks)
 
-	if cfg.Mode == "external" && cfg.External.SessionAuthorityRevision != "" {
+	if cfg.Mode == "external" {
+		// Cloud mode has managed sessions and one explicit broker policy
+		// publisher. A missing publisher must stop startup, not surface as a
+		// runtime reconcile error.
 		lineManager.SetSessionPolicy(authService.ManagedBrokerPolicy)
+		if err := lineManager.ValidateManagedSessions(); err != nil {
+			return fmt.Errorf("external mode: %w", err)
+		}
 	}
 	var externalService *external.Service
 	if cfg.Mode == "external" {
@@ -594,13 +610,27 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		if err != nil {
 			return err
 		}
-		externalService = external.New(trust, db, cfg.External.MQTTURL,
-			external.WithNodeIdentity(cfg.External.NodeID, cfg.External.Incarnation),
-			authorityOptions(trust),
-			external.WithHostEnforcer(authService),
-			external.WithDeviceGrants(pairingService, db, authService),
-			external.WithHostClients(db, service, presence),
-			external.WithDeviceSessions(db, service, cfg.External.RequireDeviceSession))
+		externalService, err = external.New(external.Dependencies{
+			Trust:                 trust,
+			Store:                 db,
+			MQTTURL:               cfg.External.MQTTURL,
+			NodeID:                cfg.External.NodeID,
+			Incarnation:           cfg.External.Incarnation,
+			AuthorityPublicKey:    authorityPublicKey(trust),
+			HostEnforcer:          authService,
+			DevicePairing:         pairingService,
+			DeviceGrants:          db,
+			DeviceEnforcer:        authService,
+			HostClientGrants:      db,
+			HostClientProbe:       service,
+			HostPresence:          presence,
+			DeviceSessions:        db,
+			DeviceSessionEnforcer: service,
+			RequireDeviceSession:  cfg.External.RequireDeviceSession,
+		})
+		if err != nil {
+			return fmt.Errorf("external service: %w", err)
+		}
 		logger.Info("external account mode enabled", "issuer", trust.Issuer, "region", trust.Region)
 	}
 
@@ -611,7 +641,10 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		Enrollments: db, Control: controlClient,
 		NodeID: cfg.External.NodeID, Incarnation: cfg.External.Incarnation,
 		Observe: func(operation string, ok bool) { observeRoute(metrics, operation, ok) },
-		Pending: db,
+		Pending: db, Summary: db.SetHostSummary,
+	}
+	if cfg.Mode == "standalone" {
+		routeService.StandaloneKey = db.HostAuthorizationKey
 	}
 	if err := routeService.Restore(ctx); err != nil {
 		logger.Warn("restore pending route operations failed", "error", err.Error())
@@ -708,7 +741,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 			if externalService != nil {
 				publisher = externalService
 			}
-			startAuthorityWorker(runCtx, controlClient, db, routeService, publisher, cfg, logger)
+			startAuthorityWorker(runCtx, controlClient, db, routeService, publisher, authorityPublications, cfg, logger)
 			if storageEnabled {
 				go relay.RunObjectStorage(runCtx, storageWorker(storageService, relayService), stager, cfg.Storage.CleanupInterval.D(), logger)
 			}
@@ -726,25 +759,30 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 					}
 				}
 			}()
-			ops.cleanup(runCtx, db, cfg.Cleanup.Interval.D(), cfg.Cleanup.PairingTokenRetention.D(), logger, metrics)
+			ops.cleanup(runCtx, db, cfg.Cleanup.Interval.D(), cfg.Cleanup.PairingTokenRetention.D(), cfg.Storage.FenceRetention.D(), logger, metrics)
 		}, logger, 10*time.Second)
 }
 
-func authorityOptions(trust external.Trust) external.Option {
+func authorityPublicKey(trust external.Trust) []byte {
 	if len(trust.Keys) == 0 {
-		return external.WithAuthorityPublicKey(nil)
+		return nil
 	}
-	return external.WithAuthorityPublicKey(trust.Keys[0].PublicKey)
+	return trust.Keys[0].PublicKey
 }
 
 func startAuthorityWorker(ctx context.Context, client *control.Client, db *store.Store,
-	routes *route.Service, publisher authority.Publisher, cfg config.Config, logger *slog.Logger) {
+	routes *route.Service, publisher authority.Publisher, publications *authority.Tracker,
+	cfg config.Config, logger *slog.Logger) {
 	if client == nil || cfg.External.SessionEnvironment == "" {
 		return
 	}
+	if publications == nil {
+		publications = authority.NewTracker()
+	}
 	worker := &authority.Worker{
 		Scopes: db, Routes: routes, Control: client, Publisher: publisher,
-		NodeID: cfg.External.NodeID, Incarnation: cfg.External.Incarnation,
+		Publications: publications,
+		NodeID:       cfg.External.NodeID, Incarnation: cfg.External.Incarnation,
 		Environment: cfg.External.SessionEnvironment, Logger: logger,
 	}
 	go worker.Run(ctx)
@@ -906,6 +944,7 @@ type cleanupStore interface {
 	ClearExpiredBodies(context.Context, time.Time) (int64, error)
 	DeleteExpiredPairingTokens(context.Context, time.Time) (int64, error)
 	DeleteExpiredQueries(context.Context, time.Time) (int64, error)
+	DeleteExpiredAttachmentFences(context.Context, time.Time) (int64, error)
 }
 
 // maxCleanupRounds bounds one operation's catch-up work in a single tick, so a
@@ -923,12 +962,17 @@ type cleanupTask struct {
 	run    func(context.Context, time.Time) (int64, error)
 }
 
-func runCleanup(ctx context.Context, db cleanupStore, interval, retention time.Duration, logger *slog.Logger, metrics *diagnostics.Metrics) {
+func runCleanup(ctx context.Context, db cleanupStore, interval, retention, fenceRetention time.Duration, logger *slog.Logger, metrics *diagnostics.Metrics) {
 	if interval <= 0 {
 		interval = time.Minute
 	}
 	if retention <= 0 {
 		retention = 24 * time.Hour
+	}
+	if fenceRetention <= 0 {
+		// Must stay longer than the default 24h object retention so cleanup
+		// never drops a fence that still rejects a live object.
+		fenceRetention = store.DefaultAttachmentFenceRetention
 	}
 	tasks := []cleanupTask{
 		{operation: "bodies", success: "expired request bodies cleared", failure: "expired request body cleanup failed",
@@ -945,6 +989,14 @@ func runCleanup(ctx context.Context, db cleanupStore, interval, retention time.D
 			cutoff: func(now time.Time) time.Time { return now.Add(-24 * time.Hour) },
 			run: func(ctx context.Context, cutoff time.Time) (int64, error) {
 				return db.DeleteExpiredQueries(ctx, cutoff)
+			}},
+		// Fence rows are safe to prune only after every object they could
+		// reject has expired. The configuration enforces fence_retention >
+		// storage.retention; this is the same bounded drain as payloads.
+		{operation: "fences", success: "expired attachment fences deleted", failure: "attachment fence cleanup failed",
+			cutoff: func(now time.Time) time.Time { return now.Add(-fenceRetention) },
+			run: func(ctx context.Context, cutoff time.Time) (int64, error) {
+				return db.DeleteExpiredAttachmentFences(ctx, cutoff)
 			}},
 	}
 	ticker := time.NewTicker(interval)

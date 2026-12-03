@@ -1,0 +1,302 @@
+//! Product adapter and live-instance contract.
+//!
+//! The Host owns this interface. A product adapter registers one implementation,
+//! discovers candidates, verifies a candidate and returns a live connection.
+//! Authorization, routing, journaling and presentation never dispatch on the
+//! product key.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use tokio::sync::mpsc;
+
+use crate::types::{
+    ApprovalRequest, CapabilitySet, Completeness, Decision, HistoryCursor, HistoryPage,
+    InstanceIdentity, Interests, NativeCommand, NativeSessionId, QuestionAnswer, QuestionRequest,
+    QueueSnapshot, RuntimeState, SessionPage, SessionSummary, SourceEvent, StoreKind,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallState {
+    Installed,
+    /// Discoverable but not yet integrated (e.g. DSH before its plugin exists).
+    InstalledWithoutPlugin,
+    NotInstalled,
+    Unsupported,
+}
+
+/// A read-only discovery result. It carries no authority; attaching is a
+/// separate verified step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentCandidate {
+    pub product: String,
+    /// Product-local durable profile identity. An empty value means discovery
+    /// could not prove a stable identity and sharing is unavailable.
+    pub agent_key: String,
+    pub profile: String,
+    pub locator: Option<String>,
+    pub display_hint: String,
+    pub instance_id: Option<String>,
+    /// Adapter-private attachment proof. This may change on each launch and
+    /// never participates in logical Agent identity.
+    pub registration_key: String,
+    pub label: String,
+    pub endpoint: EndpointRef,
+    pub store: StoreKind,
+    pub install: InstallState,
+    /// True when the candidate's runtime is active right now.
+    pub live: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndpointRef {
+    /// Internal fingerprint used to deduplicate and to prove continuity. Never
+    /// placed in a public identifier or diagnostic payload.
+    pub fingerprint: String,
+    /// Opaque adapter-private descriptor (path, socket or URL).
+    pub descriptor: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SourceFeatures {
+    pub live_text: bool,
+    pub live_reasoning: bool,
+    pub tool_activity: bool,
+    pub conversation_notices: bool,
+    pub attachments: bool,
+}
+
+impl SourceFeatures {
+    pub fn names(self) -> Vec<&'static str> {
+        [
+            (self.live_text, "live_text"),
+            (self.live_reasoning, "live_reasoning"),
+            (self.tool_activity, "tool_activity"),
+            (self.conversation_notices, "conversation_notices"),
+            (self.attachments, "attachments"),
+        ]
+        .into_iter()
+        .filter_map(|(enabled, name)| enabled.then_some(name))
+        .collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceAttachment {
+    pub native_handle: String,
+    pub media_type: String,
+    pub name: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceAttachmentChunk {
+    pub data: Vec<u8>,
+    pub offset: u64,
+    pub total_size: u64,
+    pub final_chunk: bool,
+    pub sha256: Option<Vec<u8>>,
+}
+
+#[derive(Clone)]
+pub struct AttachedInstance {
+    pub identity: InstanceIdentity,
+    pub capabilities: CapabilitySet,
+    pub features: SourceFeatures,
+    pub connection: Arc<dyn AgentConnection>,
+}
+
+#[async_trait]
+pub trait AgentAdapter: Send + Sync {
+    /// Stable product lookup key used for presentation and registration only.
+    fn product_key(&self) -> &'static str;
+
+    /// Read-only discovery of installed/supported products and running sources.
+    async fn discover(&self) -> Result<Vec<AgentCandidate>, AdapterError>;
+
+    /// True when attachment may start this adapter's own managed runtime.
+    fn can_start(&self, _candidate: &AgentCandidate) -> bool {
+        false
+    }
+
+    /// Verify a candidate and return one live incarnation. The adapter must not
+    /// attach to a runtime it cannot prove.
+    async fn attach(&self, candidate: &AgentCandidate) -> Result<AttachedInstance, AdapterError>;
+}
+
+/// A live source connection. Dropping it detaches; it never stops native work.
+#[async_trait]
+pub trait AgentConnection: Send + Sync {
+    fn identity(&self) -> &InstanceIdentity;
+
+    fn capabilities(&self) -> &CapabilitySet;
+
+    fn supports(&self, capability: &crate::types::OperationKind) -> bool {
+        self.capabilities().contains(capability)
+    }
+
+    /// One page of the session inventory. The final complete page for a scope
+    /// carries `Completeness::Complete`.
+    async fn list_sessions(&self, cursor: Option<String>) -> Result<SessionPage, AdapterError>;
+
+    /// Probe the existing runtime connection before replacing an incarnation.
+    async fn probe_live(&self) -> bool {
+        self.list_sessions(None).await.is_ok()
+    }
+
+    async fn read_history(
+        &self,
+        session: &NativeSessionId,
+        cursor: Option<HistoryCursor>,
+        limit: usize,
+    ) -> Result<HistoryPage, AdapterError>;
+
+    async fn read_state(&self, session: &NativeSessionId) -> Result<RuntimeState, AdapterError>;
+
+    async fn watch(
+        &self,
+        session: &NativeSessionId,
+        interests: Interests,
+    ) -> Result<WatchStream, AdapterError>;
+
+    async fn models(&self, _session: &NativeSessionId) -> Result<ModelCatalog, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+
+    /// Create one session on this exact instance. The target is already
+    /// authorized and selected by the Host.
+    async fn create_session(
+        &self,
+        _request: CreateRequest,
+    ) -> Result<CreatedSession, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+
+    async fn queue(&self, _session: &NativeSessionId) -> Result<QueueSnapshot, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+
+    async fn approvals(
+        &self,
+        _session: Option<&NativeSessionId>,
+    ) -> Result<Vec<ApprovalRequest>, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+
+    async fn questions(
+        &self,
+        _session: Option<&NativeSessionId>,
+    ) -> Result<Vec<QuestionRequest>, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+
+    /// Execute one exact, already-authorized native command. This must not
+    /// retry: a transport loss after invocation is reported as `Unknown`.
+    async fn execute(
+        &self,
+        command: NativeCommand,
+    ) -> Result<crate::types::ExecutionOutcome, AdapterError>;
+
+    /// Resolve an exact native approval after validating the native guard.
+    async fn resolve_approval(
+        &self,
+        _request: &ApprovalRequest,
+        _decision: Decision,
+    ) -> Result<crate::types::ExecutionOutcome, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+
+    /// Answer an exact native question after validating the native guard.
+    async fn answer_question(
+        &self,
+        _request: &QuestionRequest,
+        _answer: QuestionAnswer,
+    ) -> Result<crate::types::ExecutionOutcome, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+
+    async fn open_attachment(
+        &self,
+        _session: &NativeSessionId,
+        _reference: &crate::NativeAttachmentRef,
+    ) -> Result<SourceAttachment, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+
+    async fn pull_attachment(
+        &self,
+        _handle: &str,
+        _offset: u64,
+        _max_bytes: u32,
+    ) -> Result<SourceAttachmentChunk, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+
+    async fn close_attachment(&self, _handle: &str, _cancel: bool) -> Result<(), AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+}
+
+/// Events for one attached watch. Dropping the receiver detaches the watch.
+pub struct WatchStream {
+    pub events: mpsc::Receiver<SourceEvent>,
+}
+
+/// Parameters for creating one session on a selected instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateRequest {
+    /// Client-minted identity for correlating the accepted creation.
+    pub request_id: String,
+    pub cwd: Option<String>,
+    pub workspace: Option<String>,
+    pub preset: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatedSession {
+    pub native_id: NativeSessionId,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModelCatalog {
+    pub models: Vec<ModelOption>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModelOption {
+    pub id: String,
+    pub label: String,
+    pub efforts: Vec<String>,
+    pub default_effort: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AdapterError {
+    #[error("transport failed: {0}")]
+    Transport(String),
+    #[error("protocol violation: {0}")]
+    Protocol(String),
+    #[error("source does not support this operation")]
+    Unsupported,
+    #[error("source rejected attachment: {0}")]
+    AttachmentRejected(String),
+    #[error("adapter failed: {0}")]
+    Internal(String),
+}
+
+/// Default capability advertisement for sources that expose only observation.
+pub fn observation_only() -> CapabilitySet {
+    use crate::types::OperationKind::*;
+    [ListSessions, ReadHistory, ReadState, Watch]
+        .into_iter()
+        .collect()
+}
+
+pub fn complete_page(sessions: Vec<SessionSummary>) -> SessionPage {
+    SessionPage {
+        sessions,
+        next_cursor: None,
+        completeness: Completeness::Complete,
+    }
+}

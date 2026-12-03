@@ -1,0 +1,2120 @@
+//! Live Codex App Server connection and thread/turn/item mapping.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures_util::{stream, StreamExt, TryStreamExt};
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, mpsc, Mutex};
+
+use crate::approval::{
+    approval_guard, newcomer_approval_id, newcomer_question_id, question_guard, rejected,
+    ApprovalRegistry, QuestionRegistry, ResolveAction,
+};
+use crate::discovery::store_id_for;
+use crate::identity::now_unix_ms;
+use crate::protocol::{
+    method, notification, AgentMessageDeltaParams, CommandApprovalParams, ErrorNotificationParams,
+    FileChangeApprovalParams, InitializeResult, ItemNotificationParams, JsonId, ModelListResult,
+    NativeItem, NativeQuestion, NativeThread, ServerRequestResolvedParams, ThreadForkResult,
+    ThreadListResult, ThreadLoadedListResult, ThreadNameUpdatedParams, ThreadReadResult,
+    ThreadResumeResult, ThreadStartedParams, ThreadStatusChangedParams, ToolUserInputParams,
+    TurnNotificationParams, TurnStartResult, TurnSteerResult, TurnsListResult, UserInput,
+};
+use crate::rpc::{RpcClient, RpcFailure, ServerRequest};
+use crate::types::{
+    ApprovalRequest, CapabilitySet, Completeness, Decision, ExecutionOutcome, HistoryCursor,
+    HistoryMessage, HistoryPage, InstanceIdentity, Interests, NativeCommand, NativeSessionId,
+    NativeTurnId, QuestionAnswer, QuestionOption, QuestionRequest, Receipt, RejectCode,
+    RuntimeState, ScopeProof, SessionPage, SessionSummary, SourceEvent, StoreKind, TurnInput,
+};
+use crate::WatchStream;
+use crate::{AdapterError, ModelCatalog, ModelOption};
+
+/// Fixed inventory cut. The Host reconciles membership only from a final page
+/// for the same scope and generation.
+pub(crate) const SESSION_PAGE_SIZE: u32 = 25;
+pub(crate) const MODEL_PAGE_SIZE: u32 = 50;
+const MAX_HISTORY_LIMIT: usize = 100;
+const DEFAULT_HISTORY_LIMIT: usize = 50;
+
+pub(crate) struct ConnectionConfig {
+    pub approval_ttl: Duration,
+    pub read_only: bool,
+}
+
+pub(crate) struct ScopeEvidence {
+    pub store: StoreKind,
+    pub store_id: String,
+    pub codex_home: PathBuf,
+}
+
+struct ThreadMeta {
+    summary: SessionSummary,
+    indexed: bool,
+    status: String,
+    active_turn: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+struct State {
+    threads: Mutex<HashMap<String, ThreadMeta>>,
+    /// Threads created through this exact connection in a shared store.
+    created: std::sync::RwLock<HashSet<String>>,
+    seen_items: Mutex<HashSet<String>>,
+    deltas: Mutex<HashMap<String, String>>,
+    approvals: ApprovalRegistry,
+    questions: QuestionRegistry,
+    events: broadcast::Sender<SourceEvent>,
+    version: AtomicI64,
+}
+
+pub(crate) struct CodexConnection {
+    identity: InstanceIdentity,
+    capabilities: CapabilitySet,
+    rpc: Arc<RpcClient>,
+    state: Arc<State>,
+    scope: ScopeEvidence,
+    models: Mutex<Option<Vec<ModelOption>>>,
+    config: ConnectionConfig,
+}
+
+impl CodexConnection {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start(
+        identity: InstanceIdentity,
+        capabilities: CapabilitySet,
+        rpc: Arc<RpcClient>,
+        requests: mpsc::Receiver<ServerRequest>,
+        scope: ScopeEvidence,
+        config: ConnectionConfig,
+        _init: InitializeResult,
+    ) -> Arc<Self> {
+        let (events, _) = broadcast::channel::<SourceEvent>(512);
+        let state = Arc::new(State {
+            threads: Mutex::new(HashMap::new()),
+            created: std::sync::RwLock::new(HashSet::new()),
+            seen_items: Mutex::new(HashSet::new()),
+            deltas: Mutex::new(HashMap::new()),
+            approvals: ApprovalRegistry::default(),
+            questions: QuestionRegistry::default(),
+            events,
+            version: AtomicI64::new(1),
+        });
+        let connection = Arc::new(Self {
+            identity,
+            capabilities,
+            rpc: Arc::clone(&rpc),
+            state: Arc::clone(&state),
+            scope,
+            models: Mutex::new(None),
+            config,
+        });
+
+        let handler = Arc::clone(&connection);
+        let mut notifications = rpc.subscribe();
+        tokio::spawn(async move {
+            handler.run_notifications(&mut notifications).await;
+        });
+        let requests_handler = Arc::clone(&connection);
+        tokio::spawn(async move {
+            requests_handler.run_requests(requests).await;
+        });
+        let cleanup = Arc::clone(&connection);
+        tokio::spawn(async move {
+            cleanup.rpc.wait_closed().await;
+            cleanup.state.approvals.retire_all().await;
+            cleanup.state.questions.retire_all().await;
+        });
+        connection
+    }
+
+    fn next_version(&self) -> i64 {
+        self.state.version.fetch_add(1, Ordering::SeqCst)
+    }
+
+    fn expires_at(&self) -> i64 {
+        now_unix_ms().saturating_add(self.config.approval_ttl.as_millis() as i64)
+    }
+
+    async fn run_requests(self: Arc<Self>, mut requests: mpsc::Receiver<ServerRequest>) {
+        while let Some(request) = requests.recv().await {
+            if self.config.read_only {
+                continue;
+            }
+            match request.method.as_str() {
+                crate::protocol::server_request::COMMAND_EXECUTION_APPROVAL => {
+                    match serde_json::from_value::<CommandApprovalParams>(request.params) {
+                        Ok(params) => self.on_command_approval(request.id, params).await,
+                        Err(error) => {
+                            self.reject_server_request(request.id, error.to_string())
+                                .await
+                        }
+                    }
+                }
+                crate::protocol::server_request::FILE_CHANGE_APPROVAL => {
+                    match serde_json::from_value::<FileChangeApprovalParams>(request.params) {
+                        Ok(params) => self.on_file_change_approval(request.id, params).await,
+                        Err(error) => {
+                            self.reject_server_request(request.id, error.to_string())
+                                .await
+                        }
+                    }
+                }
+                crate::protocol::server_request::TOOL_USER_INPUT => {
+                    match serde_json::from_value::<ToolUserInputParams>(request.params) {
+                        Ok(params) => self.on_tool_user_input(request.id, params).await,
+                        Err(error) => {
+                            self.reject_server_request(request.id, error.to_string())
+                                .await
+                        }
+                    }
+                }
+                other => {
+                    // Only methods present in the pinned schema are answered;
+                    // anything else is a protocol violation.
+                    self.reject_server_request(
+                        request.id,
+                        format!("unsupported server request {other}"),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    async fn reject_server_request(&self, id: JsonId, detail: String) {
+        let _ = self
+            .rpc
+            .respond_error(&id, -32601, &format!("unsupported: {detail}"))
+            .await;
+    }
+
+    async fn on_command_approval(&self, id: JsonId, params: CommandApprovalParams) {
+        let version = self.next_version();
+        let native_id = newcomer_approval_id(
+            "commandExecution",
+            &params.thread_id,
+            &params.turn_id,
+            &params.item_id,
+            &id,
+            params.approval_id.as_deref(),
+        );
+        let mut request = ApprovalRequest {
+            native_id,
+            session: NativeSessionId(params.thread_id),
+            turn: Some(NativeTurnId(params.turn_id)),
+            tool_name: "commandExecution".into(),
+            call_id: params.item_id,
+            reason: params
+                .reason
+                .or(params.command)
+                .or(params.cwd)
+                .unwrap_or_default(),
+            version,
+            expires_at_unix_ms: self.expires_at(),
+            native_guard: String::new(),
+        };
+        request.native_guard = approval_guard(&request);
+        self.state.approvals.insert(request.clone(), id).await;
+        self.publish(SourceEvent::ApprovalRequested(request));
+    }
+
+    async fn on_file_change_approval(&self, id: JsonId, params: FileChangeApprovalParams) {
+        let version = self.next_version();
+        let native_id = newcomer_approval_id(
+            "fileChange",
+            &params.thread_id,
+            &params.turn_id,
+            &params.item_id,
+            &id,
+            None,
+        );
+        let mut request = ApprovalRequest {
+            native_id,
+            session: NativeSessionId(params.thread_id),
+            turn: Some(NativeTurnId(params.turn_id)),
+            tool_name: "fileChange".into(),
+            call_id: params.item_id,
+            reason: params.reason.or(params.grant_root).unwrap_or_default(),
+            version,
+            expires_at_unix_ms: self.expires_at(),
+            native_guard: String::new(),
+        };
+        request.native_guard = approval_guard(&request);
+        self.state.approvals.insert(request.clone(), id).await;
+        self.publish(SourceEvent::ApprovalRequested(request));
+    }
+
+    async fn on_tool_user_input(&self, id: JsonId, params: ToolUserInputParams) {
+        let questions = params.questions.clone();
+        for question in questions {
+            self.on_question(id.clone(), &params, question).await;
+        }
+    }
+
+    async fn on_question(
+        &self,
+        id: JsonId,
+        params: &ToolUserInputParams,
+        question: NativeQuestion,
+    ) {
+        let version = self.next_version();
+        let native_id = newcomer_question_id(
+            &params.thread_id,
+            &params.turn_id,
+            &params.item_id,
+            &id,
+            &question.id,
+        );
+        let options: Vec<QuestionOption> = question
+            .options
+            .unwrap_or_default()
+            .into_iter()
+            .map(|option| QuestionOption {
+                id: option.label.clone(),
+                label: option.label,
+            })
+            .collect();
+        let option_ids: Vec<String> = options.iter().map(|option| option.id.clone()).collect();
+        let prompt = if question.header.is_empty() {
+            question.question.clone()
+        } else {
+            format!("{}: {}", question.header, question.question)
+        };
+        let mut request = QuestionRequest {
+            native_id,
+            session: NativeSessionId(params.thread_id.clone()),
+            turn: Some(NativeTurnId(params.turn_id.clone())),
+            prompt,
+            options,
+            allows_free_text: question.is_other,
+            answers: Some(1),
+            version,
+            expires_at_unix_ms: self.expires_at(),
+            native_guard: String::new(),
+        };
+        request.native_guard = question_guard(&request);
+        self.state
+            .questions
+            .insert(request.clone(), id, option_ids, question.id.clone())
+            .await;
+        self.publish(SourceEvent::QuestionRequested(request));
+    }
+
+    fn publish(&self, event: SourceEvent) {
+        let _ = self.state.events.send(event);
+    }
+
+    fn publish_notice(
+        &self,
+        thread_id: Option<&str>,
+        category: crate::NoticeCategory,
+        state: crate::NoticeState,
+        summary: &str,
+    ) {
+        let Some(thread_id) = thread_id.filter(|thread| !thread.is_empty()) else {
+            return;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_millis())
+            .unwrap_or_default();
+        self.publish(SourceEvent::HistoryBatch {
+            session: NativeSessionId(thread_id.to_string()),
+            from: None,
+            messages: vec![HistoryMessage {
+                message_id: format!("notice-{now}"),
+                role: "notice".into(),
+                blocks: vec![whalerein_hub::HistoryBlock::Notice(crate::NoticeContent {
+                    category,
+                    state,
+                    summary: Some(summary.to_string()),
+                })],
+                text: String::new(),
+            }],
+            cursor: HistoryCursor(format!("notice:{now}")),
+        });
+    }
+
+    async fn run_notifications(
+        self: Arc<Self>,
+        notifications: &mut broadcast::Receiver<crate::rpc::Notification>,
+    ) {
+        loop {
+            match notifications.recv().await {
+                Ok(notification) => self.on_notification(notification).await,
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    self.publish(SourceEvent::Gap {
+                        scope: "codex".into(),
+                        reason: format!("notification stream skipped {skipped} frames"),
+                    });
+                }
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
+
+    async fn on_notification(&self, notification: crate::rpc::Notification) {
+        match notification.method.as_str() {
+            notification::THREAD_STARTED => {
+                if let Ok(params) =
+                    serde_json::from_value::<ThreadStartedParams>(notification.params)
+                {
+                    let summary = self.summarize(&params.thread);
+                    self.cache_thread(&params.thread, summary.clone()).await;
+                    self.publish(SourceEvent::SessionUpserted(summary));
+                }
+            }
+            notification::THREAD_STATUS_CHANGED => {
+                if let Ok(params) =
+                    serde_json::from_value::<ThreadStatusChangedParams>(notification.params)
+                {
+                    let mut threads = self.state.threads.lock().await;
+                    if let Some(meta) = threads.get_mut(&params.thread_id) {
+                        meta.status = params.status.wire_name().to_string();
+                        if !params.status.is_active() {
+                            meta.active_turn = None;
+                        }
+                        let summary = meta.summary.clone();
+                        drop(threads);
+                        self.publish(SourceEvent::SessionUpserted(summary));
+                    }
+                }
+            }
+            notification::THREAD_NAME_UPDATED => {
+                if let Ok(params) =
+                    serde_json::from_value::<ThreadNameUpdatedParams>(notification.params)
+                {
+                    let mut threads = self.state.threads.lock().await;
+                    if let Some(meta) = threads.get_mut(&params.thread_id) {
+                        if let Some(name) = params.name {
+                            meta.summary.title = truncate_title(&name);
+                            let summary = meta.summary.clone();
+                            drop(threads);
+                            self.publish(SourceEvent::SessionUpserted(summary));
+                        }
+                    }
+                }
+            }
+            notification::TURN_STARTED => {
+                if let Ok(params) =
+                    serde_json::from_value::<TurnNotificationParams>(notification.params)
+                {
+                    self.cache_active_turn(&params.thread_id, &params.turn.id)
+                        .await;
+                    self.publish(SourceEvent::Live {
+                        session: NativeSessionId(params.thread_id.clone()),
+                        attempt: params.turn.id.clone(),
+                        update: crate::LiveUpdate::Started { turn: 0, step: 0 },
+                    });
+                    self.publish_thread(&params.thread_id).await;
+                }
+            }
+            notification::TURN_COMPLETED => {
+                if let Ok(params) =
+                    serde_json::from_value::<TurnNotificationParams>(notification.params)
+                {
+                    self.cache_active_turn(&params.thread_id, "").await;
+                    self.publish(SourceEvent::Live {
+                        session: NativeSessionId(params.thread_id.clone()),
+                        attempt: params.turn.id.clone(),
+                        update: crate::LiveUpdate::Ended {
+                            committed: params.turn.status == "completed",
+                            committed_seq: None,
+                        },
+                    });
+                    self.emit_turn_items(&params.thread_id, &params.turn).await;
+                    self.publish_thread(&params.thread_id).await;
+                }
+            }
+            notification::ITEM_STARTED => {
+                if let Ok(params) =
+                    serde_json::from_value::<ItemNotificationParams>(notification.params)
+                {
+                    self.cache_active_turn(&params.thread_id, &params.turn_id)
+                        .await;
+                    self.emit_tool_started(&params.thread_id, &params.item)
+                        .await;
+                }
+            }
+            notification::ITEM_COMPLETED => {
+                if let Ok(params) =
+                    serde_json::from_value::<ItemNotificationParams>(notification.params)
+                {
+                    self.emit_item(&params.thread_id, &params.item).await;
+                }
+            }
+            notification::AGENT_MESSAGE_DELTA | notification::LEGACY_AGENT_MESSAGE_DELTA => {
+                if let Ok(params) =
+                    serde_json::from_value::<AgentMessageDeltaParams>(notification.params)
+                {
+                    if !params.thread_id.is_empty()
+                        && !params.item_id.is_empty()
+                        && !params.delta.is_empty()
+                    {
+                        self.publish(SourceEvent::Live {
+                            session: NativeSessionId(params.thread_id.clone()),
+                            attempt: params.turn_id.clone(),
+                            update: crate::LiveUpdate::Delta {
+                                block_id: params.item_id.clone(),
+                                kind: crate::LiveBlockKind::Text,
+                                text: params.delta.clone(),
+                            },
+                        });
+                    }
+                    // Provisional text is also retained for diagnostics.
+                    let mut deltas = self.state.deltas.lock().await;
+                    deltas
+                        .entry(params.item_id.clone())
+                        .or_default()
+                        .push_str(&params.delta);
+                    if deltas.len() > 256 {
+                        deltas.clear();
+                    }
+                }
+            }
+            notification::SERVER_REQUEST_RESOLVED => {
+                if let Ok(params) =
+                    serde_json::from_value::<ServerRequestResolvedParams>(notification.params)
+                {
+                    if let Some(request_id) = params.request_id {
+                        let thread = params.thread_id.as_deref();
+                        if self
+                            .state
+                            .approvals
+                            .native_resolved(&request_id, thread)
+                            .await
+                        {
+                            self.publish(SourceEvent::ApprovalResolved {
+                                native_id: format!("request:{request_id}"),
+                            });
+                        } else if self
+                            .state
+                            .questions
+                            .native_resolved(&request_id, thread)
+                            .await
+                        {
+                            self.publish(SourceEvent::QuestionResolved {
+                                native_id: format!("request:{request_id}"),
+                            });
+                        }
+                    }
+                }
+            }
+            notification::ERROR => {
+                let params = serde_json::from_value::<ErrorNotificationParams>(notification.params)
+                    .unwrap_or_default();
+                if params
+                    .thread_id
+                    .as_deref()
+                    .is_some_and(|thread| !thread.is_empty())
+                {
+                    self.publish_notice(
+                        params.thread_id.as_deref(),
+                        crate::NoticeCategory::Omission,
+                        crate::NoticeState::Failed,
+                        "Codex reported an error",
+                    );
+                } else {
+                    self.publish(SourceEvent::Gap {
+                        scope: "codex".into(),
+                        reason: "native error".into(),
+                    });
+                }
+            }
+            notification::WARNING => {
+                self.publish_notice(
+                    notification.params.get("threadId").and_then(Value::as_str),
+                    crate::NoticeCategory::Context,
+                    crate::NoticeState::Completed,
+                    "Codex warning",
+                );
+            }
+            "__protocol/error" => {
+                self.publish(SourceEvent::Gap {
+                    scope: "codex".into(),
+                    reason: notification
+                        .params
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .unwrap_or("protocol error")
+                        .to_string(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    async fn cache_active_turn(&self, thread: &str, turn: &str) {
+        let mut threads = self.state.threads.lock().await;
+        if let Some(meta) = threads.get_mut(thread) {
+            meta.active_turn = (!turn.is_empty()).then(|| turn.to_string());
+            meta.status = if turn.is_empty() { "idle" } else { "active" }.to_string();
+        }
+    }
+
+    async fn publish_thread(&self, thread: &str) {
+        let threads = self.state.threads.lock().await;
+        if let Some(meta) = threads.get(thread) {
+            self.publish(SourceEvent::SessionUpserted(meta.summary.clone()));
+        }
+    }
+
+    async fn emit_tool_started(&self, thread: &str, item: &NativeItem) {
+        let NativeItem::CommandExecution { id, command, .. } = item else {
+            return;
+        };
+        self.publish(SourceEvent::HistoryBatch {
+            session: NativeSessionId(thread.to_string()),
+            from: None,
+            messages: vec![whalerein_hub::HistoryMessage {
+                message_id: format!("tool-start-{id}"),
+                role: "tool".into(),
+                blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
+                    whalerein_hub::ToolActivity {
+                        call_id: id.clone(),
+                        name: "Tool".into(),
+                        summary: Some(command.clone()),
+                        progress: None,
+                        stages: vec![whalerein_hub::ToolStage::Preparation],
+                        result: Vec::new(),
+                        outcome: whalerein_hub::ToolOutcome::Unspecified,
+                        failure_code: None,
+                    },
+                )],
+                text: String::new(),
+            }],
+            cursor: HistoryCursor(format!("tool-start:{id}")),
+        });
+    }
+
+    async fn emit_item(&self, thread: &str, item: &NativeItem) {
+        let mut seen = self.state.seen_items.lock().await;
+        let Some(id) = item.id() else {
+            return;
+        };
+        if !seen.insert(id.to_string()) {
+            return;
+        }
+        drop(seen);
+        if let Some(message) = item_to_message(item) {
+            self.publish(SourceEvent::HistoryBatch {
+                session: NativeSessionId(thread.to_string()),
+                from: None,
+                messages: vec![message],
+                cursor: HistoryCursor(format!("item:{id}")),
+            });
+        }
+    }
+
+    async fn emit_turn_items(&self, thread: &str, turn: &crate::protocol::NativeTurn) {
+        for item in &turn.items {
+            self.emit_item(thread, item).await;
+        }
+    }
+
+    fn summarize(&self, thread: &NativeThread) -> SessionSummary {
+        // An isolated managed root proves instance membership. A shared store
+        // proves store-level visibility only: exposing the wider store needs an
+        // explicit owner choice, and a mutation needs a target this exact
+        // connection created.
+        let (proved, verified) = match &self.scope.store {
+            StoreKind::Isolated => (true, true),
+            StoreKind::Shared { .. } => {
+                let created = self
+                    .state
+                    .created
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .contains(&thread.id);
+                (false, created)
+            }
+        };
+        let evidence = match &self.scope.store {
+            StoreKind::Isolated => "managed App Server with an isolated data root".to_string(),
+            StoreKind::Shared { .. } if verified => {
+                "shared store; created on this runtime".to_string()
+            }
+            StoreKind::Shared { .. } => {
+                let inside = thread
+                    .path
+                    .as_deref()
+                    .map(|path| Path::new(path).starts_with(&self.scope.codex_home))
+                    .unwrap_or(false);
+                if inside {
+                    "shared store; explicit owner consent required".to_string()
+                } else {
+                    "session rollout is outside the configured Codex home".to_string()
+                }
+            }
+        };
+        SessionSummary {
+            native_id: NativeSessionId(thread.id.clone()),
+            title: thread_title(thread),
+            cwd: thread.cwd.clone(),
+            updated_at_unix_ms: thread.updated_at.saturating_mul(1000),
+            scope: ScopeProof {
+                store_id: Some(self.scope.store_id.clone()),
+                proved_membership: proved,
+                evidence,
+            },
+            verified_target: verified,
+        }
+    }
+
+    async fn cache_thread(&self, thread: &NativeThread, summary: SessionSummary) {
+        let mut threads = self.state.threads.lock().await;
+        let entry = threads
+            .entry(thread.id.clone())
+            .or_insert_with(|| ThreadMeta {
+                summary: summary.clone(),
+                indexed: false,
+                status: thread.status.wire_name().to_string(),
+                active_turn: None,
+                model: None,
+                effort: None,
+            });
+        entry.summary = summary;
+        entry.status = thread.status.wire_name().to_string();
+    }
+
+    async fn loaded_unindexed_sessions(&self) -> Result<Vec<SessionSummary>, AdapterError> {
+        // A new thread is live before it appears in thread/list. Recover these
+        // threads on a new Hub connection too, but never pull in other clients'
+        // loaded threads from a shared Codex home.
+        let owned = match &self.scope.store {
+            StoreKind::Isolated => None,
+            StoreKind::Shared { .. } => {
+                let created = self
+                    .state
+                    .created
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if created.is_empty() {
+                    return Ok(Vec::new());
+                }
+                Some(created.clone())
+            }
+        };
+        let mut candidates = HashSet::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..20 {
+            let mut params = json!({"limit": 100});
+            if let Some(value) = &cursor {
+                params["cursor"] = json!(value);
+            }
+            let value = self
+                .rpc
+                .request(method::THREAD_LOADED_LIST, params)
+                .await
+                .map_err(failure_to_error)?
+                .map_err(rpc_reject_to_error)?;
+            let page: ThreadLoadedListResult = serde_json::from_value(value)
+                .map_err(|error| AdapterError::Protocol(error.to_string()))?;
+            candidates.extend(
+                page.data
+                    .into_iter()
+                    .filter(|id| owned.as_ref().is_none_or(|owned| owned.contains(id))),
+            );
+            let Some(next) = page.next_cursor else {
+                let threads = self.state.threads.lock().await;
+                candidates.retain(|id| !threads.get(id).is_some_and(|entry| entry.indexed));
+                drop(threads);
+                let results: Vec<_> = stream::iter(candidates)
+                    .map(|id| self.read_loaded_summary(id))
+                    .buffer_unordered(8)
+                    .try_collect()
+                    .await?;
+                return Ok(results.into_iter().flatten().collect());
+            };
+            if cursor.as_ref() == Some(&next) {
+                break;
+            }
+            cursor = Some(next);
+        }
+        Err(AdapterError::Protocol(
+            "loaded thread inventory did not converge".into(),
+        ))
+    }
+
+    async fn read_loaded_summary(
+        &self,
+        id: String,
+    ) -> Result<Option<SessionSummary>, AdapterError> {
+        let reply = self
+            .rpc
+            .request(
+                method::THREAD_READ,
+                json!({"threadId": id, "includeTurns": false}),
+            )
+            .await
+            .map_err(failure_to_error)?;
+        let value = match reply {
+            Ok(value) => value,
+            Err(error)
+                if crate::protocol::reject_code_for(&error.message) == RejectCode::NotFound =>
+            {
+                // The thread may close between discovery and the read.
+                return Ok(None);
+            }
+            Err(error) => return Err(rpc_reject_to_error(error)),
+        };
+        let read: ThreadReadResult = serde_json::from_value(value)
+            .map_err(|error| AdapterError::Protocol(error.to_string()))?;
+        if read.thread.id != id {
+            return Err(AdapterError::Protocol(
+                "loaded thread read returned another thread".into(),
+            ));
+        }
+        let summary = self.summarize(&read.thread);
+        self.cache_thread(&read.thread, summary.clone()).await;
+        Ok(Some(summary))
+    }
+
+    async fn cache_selection(&self, thread: &str, model: Option<String>, effort: Option<String>) {
+        let mut threads = self.state.threads.lock().await;
+        if let Some(meta) = threads.get_mut(thread) {
+            if model.is_some() {
+                meta.model = model;
+            }
+            if effort.is_some() {
+                meta.effort = effort;
+            }
+        }
+    }
+
+    async fn ensure_thread(&self, thread: &str) -> Result<(), AdapterError> {
+        if self.state.threads.lock().await.contains_key(thread) {
+            return Ok(());
+        }
+        let result = self
+            .rpc
+            .request(
+                method::THREAD_RESUME,
+                json!({"threadId": thread, "excludeTurns": true}),
+            )
+            .await
+            .map_err(failure_to_error)?;
+        match result {
+            Ok(value) => {
+                let resume: ThreadResumeResult = serde_json::from_value(value)
+                    .map_err(|error| AdapterError::Protocol(error.to_string()))?;
+                let summary = self.summarize(&resume.thread);
+                self.cache_thread(&resume.thread, summary).await;
+                self.cache_selection(thread, Some(resume.model), resume.reasoning_effort)
+                    .await;
+                Ok(())
+            }
+            Err(error) => {
+                // A thread with no persisted rollout is readable as empty; it
+                // is not a transport failure.
+                if crate::protocol::reject_code_for(&error.message) == RejectCode::NotFound {
+                    Ok(())
+                } else {
+                    Err(AdapterError::Protocol(error.message))
+                }
+            }
+        }
+    }
+
+    async fn catalog(&self) -> Result<Vec<ModelOption>, AdapterError> {
+        if let Some(models) = self.models.lock().await.as_ref() {
+            return Ok(models.clone());
+        }
+        let mut models = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..20 {
+            let mut params = json!({"limit": MODEL_PAGE_SIZE});
+            if let Some(cursor) = &cursor {
+                params["cursor"] = json!(cursor);
+            }
+            let result = self
+                .rpc
+                .request(method::MODEL_LIST, params)
+                .await
+                .map_err(failure_to_error)?;
+            let value = result.map_err(rpc_reject_to_error)?;
+            let page: ModelListResult = serde_json::from_value(value)
+                .map_err(|error| AdapterError::Protocol(error.to_string()))?;
+            for model in page.data {
+                models.push(ModelOption {
+                    id: model.id,
+                    label: model.display_name,
+                    efforts: model
+                        .supported_reasoning_efforts
+                        .into_iter()
+                        .map(|effort| effort.reasoning_effort)
+                        .collect(),
+                    default_effort: Some(model.default_reasoning_effort),
+                });
+            }
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        *self.models.lock().await = Some(models.clone());
+        Ok(models)
+    }
+
+    async fn write_resolution(&self, action: ResolveAction) -> ExecutionOutcome {
+        let ResolveAction::Write {
+            json_id,
+            result,
+            receipt,
+        } = action;
+        match self.rpc.respond(&json_id, result).await {
+            Ok(()) => ExecutionOutcome::Confirmed(Receipt {
+                native_receipt: receipt,
+            }),
+            Err(failure) => ExecutionOutcome::Unknown {
+                detail: format!("native response was not written: {}", failure.detail),
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl crate::AgentConnection for CodexConnection {
+    fn identity(&self) -> &InstanceIdentity {
+        &self.identity
+    }
+
+    fn capabilities(&self) -> &CapabilitySet {
+        &self.capabilities
+    }
+
+    async fn list_sessions(&self, cursor: Option<String>) -> Result<SessionPage, AdapterError> {
+        let mut params = json!({"limit": SESSION_PAGE_SIZE});
+        if let Some(cursor) = &cursor {
+            params["cursor"] = json!(cursor);
+        }
+        let result = self
+            .rpc
+            .request(method::THREAD_LIST, params)
+            .await
+            .map_err(failure_to_error)?;
+        let value = result.map_err(rpc_reject_to_error)?;
+        let page: ThreadListResult = serde_json::from_value(value)
+            .map_err(|error| AdapterError::Protocol(error.to_string()))?;
+        let mut sessions = Vec::with_capacity(page.data.len());
+        for thread in &page.data {
+            let summary = self.summarize(thread);
+            self.cache_thread(thread, summary.clone()).await;
+            sessions.push(summary);
+        }
+        {
+            let mut threads = self.state.threads.lock().await;
+            for thread in &page.data {
+                if let Some(meta) = threads.get_mut(&thread.id) {
+                    meta.indexed = true;
+                }
+            }
+        }
+        let completeness = if page.next_cursor.is_some() {
+            Completeness::Partial
+        } else {
+            sessions.extend(self.loaded_unindexed_sessions().await?);
+            Completeness::Complete
+        };
+        Ok(SessionPage {
+            sessions,
+            next_cursor: page.next_cursor,
+            completeness,
+        })
+    }
+
+    async fn read_history(
+        &self,
+        session: &NativeSessionId,
+        cursor: Option<HistoryCursor>,
+        limit: usize,
+    ) -> Result<HistoryPage, AdapterError> {
+        if !self.config.read_only {
+            self.ensure_thread(&session.0).await?;
+        }
+        let limit = if limit == 0 {
+            DEFAULT_HISTORY_LIMIT
+        } else {
+            limit
+        }
+        .clamp(1, MAX_HISTORY_LIMIT) as u32;
+        let mut params = json!({
+            "threadId": session.0,
+            "limit": limit,
+            "itemsView": "full",
+            "sortDirection": "asc",
+        });
+        if let Some(cursor) = &cursor {
+            params["cursor"] = json!(cursor.0);
+        }
+        let result = self
+            .rpc
+            .request(method::THREAD_TURNS_LIST, params)
+            .await
+            .map_err(failure_to_error)?;
+        match result {
+            Ok(value) => {
+                let page: TurnsListResult = serde_json::from_value(value)
+                    .map_err(|error| AdapterError::Protocol(error.to_string()))?;
+                Ok(history_page(page))
+            }
+            Err(error) => {
+                if error.message.contains("not materialized") {
+                    return Ok(HistoryPage {
+                        messages: Vec::new(),
+                        next_cursor: None,
+                        complete: true,
+                    });
+                }
+                if error.message.contains("requires experimentalApi") {
+                    return self.read_history_fallback(session, cursor, limit).await;
+                }
+                Err(rpc_reject_to_error(error))
+            }
+        }
+    }
+
+    async fn read_state(&self, session: &NativeSessionId) -> Result<RuntimeState, AdapterError> {
+        if self.config.read_only {
+            return Err(AdapterError::Unsupported);
+        }
+        self.ensure_thread(&session.0).await?;
+        let threads = self.state.threads.lock().await;
+        let meta = threads.get(&session.0);
+        Ok(RuntimeState {
+            session: session.clone(),
+            phase: meta
+                .map(|meta| meta.status.clone())
+                .unwrap_or_else(|| "idle".into()),
+            turn: meta
+                .and_then(|meta| meta.active_turn.clone())
+                .map(NativeTurnId),
+            selected_model: meta.and_then(|meta| meta.model.clone()),
+            selected_effort: meta.and_then(|meta| meta.effort.clone()),
+        })
+    }
+
+    async fn watch(
+        &self,
+        session: &NativeSessionId,
+        _interests: Interests,
+    ) -> Result<WatchStream, AdapterError> {
+        if !self
+            .capabilities
+            .contains(&crate::types::OperationKind::Watch)
+        {
+            return Err(AdapterError::Unsupported);
+        }
+        let mut receiver = self.state.events.subscribe();
+        let resume = self
+            .rpc
+            .request(
+                method::THREAD_RESUME,
+                json!({"threadId": session.0, "excludeTurns": true}),
+            )
+            .await;
+        if self.config.read_only {
+            // This connection observes a thread owned by the same server.
+            // Report a failed subscription instead of acknowledging a watch
+            // that cannot receive any events.
+            let value = resume
+                .map_err(failure_to_error)?
+                .map_err(rpc_reject_to_error)?;
+            let response: ThreadResumeResult = serde_json::from_value(value)
+                .map_err(|error| AdapterError::Protocol(error.to_string()))?;
+            if response.thread.id != session.0 {
+                return Err(AdapterError::Protocol(
+                    "resume returned another thread".into(),
+                ));
+            }
+            let summary = self.summarize(&response.thread);
+            self.cache_thread(&response.thread, summary).await;
+        }
+        let (sender, events) = mpsc::channel(256);
+        let session = session.clone();
+        tokio::spawn(async move {
+            loop {
+                let event = tokio::select! {
+                    event = receiver.recv() => event,
+                    _ = sender.closed() => break,
+                };
+                match event {
+                    Ok(event) => {
+                        if !event_matches(&event, &session) {
+                            continue;
+                        }
+                        if sender.send(event).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        let gap = SourceEvent::Gap {
+                            scope: session.0.clone(),
+                            reason: format!("watch skipped {skipped} events"),
+                        };
+                        if sender.send(gap).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+        Ok(WatchStream { events })
+    }
+
+    async fn create_session(
+        &self,
+        request: whalerein_hub::CreateRequest,
+    ) -> Result<whalerein_hub::CreatedSession, AdapterError> {
+        if self.config.read_only {
+            return Err(AdapterError::Unsupported);
+        }
+        let mut params = json!({});
+        if let Some(cwd) = request.cwd {
+            params["cwd"] = json!(cwd);
+        }
+        if let Some(preset) = request.preset {
+            params["config"] = json!({ "preset": preset });
+        }
+        let result = self
+            .rpc
+            .request(method::THREAD_START, params)
+            .await
+            .map_err(failure_to_error)?;
+        match result {
+            Ok(value) => {
+                let start: ThreadResumeResult = serde_json::from_value(value)
+                    .map_err(|error| AdapterError::Protocol(error.to_string()))?;
+                if start.thread.id.is_empty() {
+                    return Err(AdapterError::Protocol(
+                        "thread/start returned no thread id".into(),
+                    ));
+                }
+                self.state
+                    .created
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .insert(start.thread.id.clone());
+                let summary = self.summarize(&start.thread);
+                let title = summary.title.clone();
+                self.cache_thread(&start.thread, summary).await;
+                self.cache_selection(&start.thread.id, Some(start.model), start.reasoning_effort)
+                    .await;
+                Ok(whalerein_hub::CreatedSession {
+                    native_id: NativeSessionId(start.thread.id),
+                    title,
+                })
+            }
+            Err(error) => Err(AdapterError::Protocol(error.message)),
+        }
+    }
+
+    async fn models(&self, _session: &NativeSessionId) -> Result<ModelCatalog, AdapterError> {
+        Ok(ModelCatalog {
+            models: self.catalog().await?,
+        })
+    }
+
+    async fn queue(
+        &self,
+        _session: &NativeSessionId,
+    ) -> Result<whalerein_hub::QueueSnapshot, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+
+    async fn approvals(
+        &self,
+        session: Option<&NativeSessionId>,
+    ) -> Result<Vec<ApprovalRequest>, AdapterError> {
+        Ok(self.state.approvals.snapshot(session).await)
+    }
+
+    async fn questions(
+        &self,
+        session: Option<&NativeSessionId>,
+    ) -> Result<Vec<QuestionRequest>, AdapterError> {
+        Ok(self.state.questions.snapshot(session).await)
+    }
+
+    async fn execute(&self, command: NativeCommand) -> Result<ExecutionOutcome, AdapterError> {
+        if self.config.read_only {
+            return Err(AdapterError::Unsupported);
+        }
+        match command {
+            NativeCommand::Send {
+                request_id,
+                session,
+                input,
+            } => {
+                let (method_name, params) = match &input {
+                    TurnInput::Text(text) => (
+                        method::TURN_START,
+                        json!({
+                            "threadId": session.0,
+                            "input": [{"type": "text", "text": text}],
+                        }),
+                    ),
+                    TurnInput::WithImages { text, images } => {
+                        use base64::Engine as _;
+                        let mut input = vec![serde_json::json!({"type": "text", "text": text})];
+                        for image in images {
+                            input.push(serde_json::json!({
+                                "type": "image",
+                                "url": format!(
+                                    "data:{};base64,{}",
+                                    image.media_type,
+                                    base64::engine::general_purpose::STANDARD.encode(&image.data)
+                                ),
+                            }));
+                        }
+                        (
+                            method::TURN_START,
+                            json!({"threadId": session.0, "input": input}),
+                        )
+                    }
+                    TurnInput::Steer { turn, text } => (
+                        method::TURN_STEER,
+                        json!({
+                            "threadId": session.0,
+                            "expectedTurnId": turn.0,
+                            "input": [{"type": "text", "text": text}],
+                        }),
+                    ),
+                };
+                let result = self
+                    .rpc
+                    .request(method_name, params)
+                    .await
+                    .map_err(failure_to_error);
+                let result = match result {
+                    Ok(result) => result,
+                    Err(_failure) => {
+                        return Ok(ExecutionOutcome::Unknown {
+                            detail: format!(
+                                "transport failed after {method_name} was dispatched; request {request_id} must not be resent"
+                            ),
+                        })
+                    }
+                };
+                match result {
+                    Ok(value) => {
+                        if method_name == method::TURN_START {
+                            let response: TurnStartResult = serde_json::from_value(value)
+                                .map_err(|error| AdapterError::Protocol(error.to_string()))?;
+                            self.cache_active_turn(&session.0, &response.turn.id).await;
+                            Ok(ExecutionOutcome::Confirmed(Receipt {
+                                native_receipt: response.turn.id,
+                            }))
+                        } else {
+                            let response: TurnSteerResult = serde_json::from_value(value)
+                                .map_err(|error| AdapterError::Protocol(error.to_string()))?;
+                            self.cache_active_turn(&session.0, &response.turn_id).await;
+                            Ok(ExecutionOutcome::Confirmed(Receipt {
+                                native_receipt: response.turn_id,
+                            }))
+                        }
+                    }
+                    Err(error) => Ok(rejected(
+                        crate::protocol::reject_code_for(&error.message),
+                        error.message,
+                    )),
+                }
+            }
+            NativeCommand::Interrupt { session, turn } => {
+                let turn = match turn {
+                    Some(turn) => Some(turn),
+                    None => self
+                        .state
+                        .threads
+                        .lock()
+                        .await
+                        .get(&session.0)
+                        .and_then(|meta| meta.active_turn.clone())
+                        .map(NativeTurnId),
+                };
+                let Some(turn) = turn else {
+                    return Ok(rejected(
+                        RejectCode::InvalidRequest,
+                        "interrupt requires the exact native turn id",
+                    ));
+                };
+                let result = self
+                    .rpc
+                    .request(
+                        method::TURN_INTERRUPT,
+                        json!({"threadId": session.0, "turnId": turn.0}),
+                    )
+                    .await
+                    .map_err(failure_to_error);
+                let result = match result {
+                    Ok(result) => result,
+                    Err(_) => {
+                        return Ok(ExecutionOutcome::Unknown {
+                            detail: "transport failed after turn/interrupt was dispatched".into(),
+                        })
+                    }
+                };
+                match result {
+                    Ok(_) => Ok(ExecutionOutcome::Confirmed(Receipt {
+                        native_receipt: turn.0,
+                    })),
+                    Err(error) => Ok(rejected(
+                        crate::protocol::reject_code_for(&error.message),
+                        error.message,
+                    )),
+                }
+            }
+            NativeCommand::Fork { session, from_turn } => {
+                let mut params = json!({"threadId": session.0});
+                if let Some(turn) = from_turn {
+                    // The pinned schema has no "from turn" fork boundary; a
+                    // requested boundary is reported as unsupported rather
+                    // than silently forking at the head.
+                    let _ = turn;
+                    return Ok(rejected(
+                        RejectCode::Unsupported,
+                        "app-server 0.130.0 forks at the persisted head only",
+                    ));
+                }
+                params["excludeTurns"] = json!(false);
+                let result = self
+                    .rpc
+                    .request(method::THREAD_FORK, params)
+                    .await
+                    .map_err(failure_to_error);
+                let result = match result {
+                    Ok(result) => result,
+                    Err(_) => {
+                        return Ok(ExecutionOutcome::Unknown {
+                            detail: "transport failed after thread/fork was dispatched".into(),
+                        })
+                    }
+                };
+                match result {
+                    Ok(value) => {
+                        let response: ThreadForkResult = serde_json::from_value(value)
+                            .map_err(|error| AdapterError::Protocol(error.to_string()))?;
+                        if response.thread.id == session.0 {
+                            return Ok(rejected(
+                                RejectCode::Internal,
+                                "thread/fork returned the parent identity",
+                            ));
+                        }
+                        let summary = self.summarize(&response.thread);
+                        self.cache_thread(&response.thread, summary.clone()).await;
+                        self.cache_selection(
+                            &response.thread.id,
+                            Some(response.model),
+                            response.reasoning_effort,
+                        )
+                        .await;
+                        self.publish(SourceEvent::SessionUpserted(summary));
+                        Ok(ExecutionOutcome::Confirmed(Receipt {
+                            native_receipt: response.thread.id,
+                        }))
+                    }
+                    Err(error) => Ok(rejected(
+                        crate::protocol::reject_code_for(&error.message),
+                        error.message,
+                    )),
+                }
+            }
+            NativeCommand::SetModel {
+                session,
+                model,
+                effort,
+            } => {
+                if effort.is_some() {
+                    return Ok(rejected(
+                        RejectCode::Unsupported,
+                        "app-server 0.130.0 exposes reasoning effort only as a turn/start override",
+                    ));
+                }
+                let catalog = self.catalog().await?;
+                if !catalog.iter().any(|option| option.id == model) {
+                    return Ok(rejected(
+                        RejectCode::InvalidRequest,
+                        format!("model {model} is not in the advertised catalog"),
+                    ));
+                }
+                let result = self
+                    .rpc
+                    .request(
+                        method::THREAD_RESUME,
+                        json!({"threadId": session.0, "excludeTurns": true, "model": model}),
+                    )
+                    .await
+                    .map_err(failure_to_error);
+                let result = match result {
+                    Ok(result) => result,
+                    Err(_) => {
+                        return Ok(ExecutionOutcome::Unknown {
+                            detail: "transport failed after thread/resume selection".into(),
+                        })
+                    }
+                };
+                match result {
+                    Ok(value) => {
+                        let response: ThreadResumeResult = serde_json::from_value(value)
+                            .map_err(|error| AdapterError::Protocol(error.to_string()))?;
+                        if response.model == model {
+                            self.cache_selection(&session.0, Some(model.clone()), None)
+                                .await;
+                            Ok(ExecutionOutcome::Confirmed(Receipt {
+                                native_receipt: response.model,
+                            }))
+                        } else {
+                            Ok(rejected(
+                                RejectCode::Conflict,
+                                format!(
+                                    "native thread kept model {}; 0.130.0 applies a loaded thread's selection on its next turn",
+                                    response.model
+                                ),
+                            ))
+                        }
+                    }
+                    Err(error) => Ok(rejected(
+                        crate::protocol::reject_code_for(&error.message),
+                        error.message,
+                    )),
+                }
+            }
+            NativeCommand::QueueList { .. }
+            | NativeCommand::QueueEdit { .. }
+            | NativeCommand::QueueRemove { .. }
+            | NativeCommand::QueuePromote { .. } => Ok(rejected(
+                RejectCode::Unsupported,
+                "codex-cli 0.130.0 has no authoritative pending-input queue verb",
+            )),
+            NativeCommand::AttachmentOpen { .. }
+            | NativeCommand::AttachmentPull { .. }
+            | NativeCommand::AttachmentClose { .. } => Ok(rejected(
+                RejectCode::Unsupported,
+                "the Codex connector does not expose attachments",
+            )),
+        }
+    }
+
+    async fn resolve_approval(
+        &self,
+        request: &ApprovalRequest,
+        decision: Decision,
+    ) -> Result<ExecutionOutcome, AdapterError> {
+        match self
+            .state
+            .approvals
+            .resolve(request, decision, now_unix_ms())
+            .await
+        {
+            Ok(action) => {
+                let outcome = self.write_resolution(action).await;
+                let written = matches!(outcome, ExecutionOutcome::Confirmed(_));
+                self.state
+                    .approvals
+                    .finish(&request.native_id, written)
+                    .await;
+                Ok(outcome)
+            }
+            Err(outcome) => Ok(outcome),
+        }
+    }
+
+    async fn answer_question(
+        &self,
+        request: &QuestionRequest,
+        answer: QuestionAnswer,
+    ) -> Result<ExecutionOutcome, AdapterError> {
+        match self
+            .state
+            .questions
+            .answer(request, &answer, now_unix_ms())
+            .await
+        {
+            Ok(action) => {
+                let outcome = self.write_resolution(action).await;
+                let written = matches!(outcome, ExecutionOutcome::Confirmed(_));
+                self.state
+                    .questions
+                    .finish(&request.native_id, written)
+                    .await;
+                Ok(outcome)
+            }
+            Err(outcome) => Ok(outcome),
+        }
+    }
+}
+
+impl CodexConnection {
+    async fn read_history_fallback(
+        &self,
+        session: &NativeSessionId,
+        cursor: Option<HistoryCursor>,
+        limit: u32,
+    ) -> Result<HistoryPage, AdapterError> {
+        let result = self
+            .rpc
+            .request(
+                method::THREAD_READ,
+                json!({"threadId": session.0, "includeTurns": true}),
+            )
+            .await
+            .map_err(failure_to_error)?;
+        let value = result.map_err(rpc_reject_to_error)?;
+        let read: ThreadReadResult = serde_json::from_value(value)
+            .map_err(|error| AdapterError::Protocol(error.to_string()))?;
+        let offset = cursor
+            .as_ref()
+            .and_then(|cursor| cursor.0.strip_prefix("read:"))
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut messages = Vec::new();
+        for turn in &read.thread.turns {
+            for item in &turn.items {
+                if let Some(message) = item_to_message(item) {
+                    messages.push(message);
+                }
+            }
+        }
+        let total = messages.len();
+        let end = offset.saturating_add(limit as usize).min(total);
+        let page_messages = messages
+            .get(offset.min(total)..end)
+            .unwrap_or_default()
+            .to_vec();
+        let next = (end < total).then(|| HistoryCursor(format!("read:{end}")));
+        Ok(HistoryPage {
+            messages: page_messages,
+            complete: next.is_none(),
+            next_cursor: next,
+        })
+    }
+}
+
+fn history_page(page: TurnsListResult) -> HistoryPage {
+    let mut messages = Vec::new();
+    for turn in &page.data {
+        for item in &turn.items {
+            if let Some(message) = item_to_message(item) {
+                messages.push(message);
+            }
+        }
+    }
+    let next_cursor = page.next_cursor.map(HistoryCursor);
+    HistoryPage {
+        messages,
+        complete: next_cursor.is_none(),
+        next_cursor,
+    }
+}
+
+fn item_to_message(item: &NativeItem) -> Option<HistoryMessage> {
+    match item {
+        NativeItem::UserMessage { id, content } => {
+            let text = content
+                .iter()
+                .filter_map(|input| match input {
+                    UserInput::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some(HistoryMessage {
+                message_id: id.clone(),
+                role: "user".into(),
+                blocks: vec![whalerein_hub::HistoryBlock::Text { text: text.clone() }],
+                text,
+            })
+        }
+        NativeItem::AgentMessage { id, text } => Some(HistoryMessage {
+            message_id: id.clone(),
+            role: "assistant".into(),
+            blocks: vec![whalerein_hub::HistoryBlock::Text { text: text.clone() }],
+            text: text.clone(),
+        }),
+        NativeItem::CommandExecution {
+            id,
+            command,
+            aggregated_output,
+        } => {
+            let text = aggregated_output
+                .clone()
+                .filter(|output| !output.is_empty())
+                .unwrap_or_else(|| command.clone());
+            Some(HistoryMessage {
+                message_id: id.clone(),
+                role: "tool".into(),
+                blocks: vec![whalerein_hub::HistoryBlock::ToolActivity(
+                    whalerein_hub::ToolActivity {
+                        call_id: id.clone(),
+                        name: "commandExecution".into(),
+                        summary: None,
+                        progress: None,
+                        stages: vec![
+                            whalerein_hub::ToolStage::Execution,
+                            whalerein_hub::ToolStage::Settlement,
+                        ],
+                        result: vec![whalerein_hub::ToolResultPart::Text { text: text.clone() }],
+                        outcome: whalerein_hub::ToolOutcome::Unknown,
+                        failure_code: None,
+                    },
+                )],
+                text,
+            })
+        }
+        NativeItem::Plan { id, text } => Some(HistoryMessage {
+            message_id: id.clone(),
+            role: "assistant".into(),
+            blocks: vec![whalerein_hub::HistoryBlock::Text { text: text.clone() }],
+            text: text.clone(),
+        }),
+        NativeItem::Reasoning { id, summary } => {
+            let text = summary.join("\n");
+            if text.trim().is_empty() {
+                return None;
+            }
+            Some(HistoryMessage {
+                message_id: id.clone(),
+                role: "assistant".into(),
+                blocks: vec![whalerein_hub::HistoryBlock::Reasoning { text: text.clone() }],
+                text,
+            })
+        }
+        NativeItem::Other => None,
+    }
+}
+
+fn thread_title(thread: &NativeThread) -> String {
+    match &thread.name {
+        Some(name) if !name.is_empty() => truncate_title(name),
+        _ => truncate_title(&thread.preview),
+    }
+}
+
+fn truncate_title(title: &str) -> String {
+    let first = title
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    let mut title: String = first.trim().chars().take(160).collect();
+    if title.is_empty() {
+        title = "Untitled".into();
+    }
+    title
+}
+
+fn event_matches(event: &SourceEvent, session: &NativeSessionId) -> bool {
+    match event {
+        SourceEvent::SessionUpserted(summary) => &summary.native_id == session,
+        SourceEvent::SessionWithdrawn { native_id } => native_id == session,
+        SourceEvent::HistoryBatch { session: event, .. } => event == session,
+        SourceEvent::HistoryReset { session: event, .. } => event == session,
+        SourceEvent::Live { session: event, .. } => event == session,
+        SourceEvent::ApprovalRequested(request) => &request.session == session,
+        SourceEvent::QuestionRequested(request) => &request.session == session,
+        // Resolved events only carry the native reference; the Host maps it
+        // back. Deliver them to every watcher rather than dropping the signal.
+        SourceEvent::ApprovalResolved { .. } | SourceEvent::QuestionResolved { .. } => true,
+        SourceEvent::QueueChanged { session: event, .. } => event == session,
+        SourceEvent::Gap { scope, .. } => scope.as_str() == session.0 || scope == "codex",
+    }
+}
+
+fn failure_to_error(failure: RpcFailure) -> AdapterError {
+    let kind = match failure.kind {
+        crate::rpc::FailureKind::Timeout => "timeout",
+        crate::rpc::FailureKind::Transport => "transport",
+    };
+    AdapterError::Transport(format!("{kind}: {}", failure.detail))
+}
+
+fn rpc_reject_to_error(error: crate::protocol::RpcError) -> AdapterError {
+    let code = crate::protocol::reject_code_for(&error.message);
+    match code {
+        RejectCode::Unsupported => AdapterError::Unsupported,
+        RejectCode::NotFound => AdapterError::Protocol(error.message),
+        _ => AdapterError::Protocol(format!("{} ({})", error.message, code.wire_code())),
+    }
+}
+
+/// Compute the store id for a data root so attach can build `ScopeEvidence`.
+pub(crate) fn store_id(codex_home: &Path) -> String {
+    store_id_for(codex_home)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{
+        ApprovalRequest, HistoryCursor, HistoryMessage, NativeSessionId, NativeTurnId,
+        QuestionOption, QuestionRequest, ScopeProof, SessionSummary, SourceEvent,
+    };
+    use crate::AgentConnection;
+
+    fn item_id(id: &str) -> NativeItem {
+        NativeItem::AgentMessage {
+            id: id.into(),
+            text: String::new(),
+        }
+    }
+
+    #[test]
+    fn item_mapping_covers_each_native_shape() {
+        let user = NativeItem::UserMessage {
+            id: "u".into(),
+            content: vec![
+                crate::protocol::UserInput::Text { text: "one".into() },
+                crate::protocol::UserInput::Text { text: "two".into() },
+                crate::protocol::UserInput::Image {
+                    url: "https://example.invalid".into(),
+                },
+            ],
+        };
+        let message = item_to_message(&user).unwrap();
+        assert_eq!(message.role, "user");
+        assert_eq!(message.text, "one\ntwo");
+
+        let empty_user = NativeItem::UserMessage {
+            id: "u2".into(),
+            content: vec![crate::protocol::UserInput::Image {
+                url: "https://example.invalid".into(),
+            }],
+        };
+        assert_eq!(item_to_message(&empty_user).unwrap().text, "");
+
+        let agent = NativeItem::AgentMessage {
+            id: "a".into(),
+            text: "hi".into(),
+        };
+        let message = item_to_message(&agent).unwrap();
+        assert_eq!(message.role, "assistant");
+        assert_eq!(message.text, "hi");
+
+        let command = NativeItem::CommandExecution {
+            id: "c".into(),
+            command: "ls".into(),
+            aggregated_output: Some("files".into()),
+        };
+        let command_message = item_to_message(&command).unwrap();
+        assert_eq!(command_message.text, "files");
+        match &command_message.blocks[0] {
+            whalerein_hub::HistoryBlock::ToolActivity(activity) => {
+                assert_eq!(activity.call_id, "c");
+                assert_eq!(activity.name, "commandExecution");
+                assert_eq!(
+                    activity.stages,
+                    vec![
+                        whalerein_hub::ToolStage::Execution,
+                        whalerein_hub::ToolStage::Settlement
+                    ]
+                );
+                assert_eq!(
+                    activity.result,
+                    vec![whalerein_hub::ToolResultPart::Text {
+                        text: "files".into()
+                    }]
+                );
+            }
+            other => panic!("expected tool activity, got {other:?}"),
+        }
+        let reasoning = NativeItem::Reasoning {
+            id: "r".into(),
+            summary: vec!["why".into(), "because".into()],
+        };
+        let reasoning = item_to_message(&reasoning).unwrap();
+        assert_eq!(reasoning.text, "why\nbecause");
+        assert!(matches!(
+            reasoning.blocks[0],
+            whalerein_hub::HistoryBlock::Reasoning { ref text } if text == "why\nbecause"
+        ));
+        let empty_output = NativeItem::CommandExecution {
+            id: "c2".into(),
+            command: "pwd".into(),
+            aggregated_output: Some(String::new()),
+        };
+        assert_eq!(item_to_message(&empty_output).unwrap().text, "pwd");
+        let no_output = NativeItem::CommandExecution {
+            id: "c3".into(),
+            command: "whoami".into(),
+            aggregated_output: None,
+        };
+        let message = item_to_message(&no_output).unwrap();
+        assert_eq!(message.role, "tool");
+        assert_eq!(message.text, "whoami");
+
+        let plan = NativeItem::Plan {
+            id: "p".into(),
+            text: "step".into(),
+        };
+        assert_eq!(item_to_message(&plan).unwrap().text, "step");
+
+        let reasoning = NativeItem::Reasoning {
+            id: "r".into(),
+            summary: vec![],
+        };
+        assert!(item_to_message(&reasoning).is_none());
+        assert!(item_to_message(&NativeItem::Other).is_none());
+        assert_eq!(item_id("x").id(), Some("x"));
+    }
+
+    #[test]
+    fn titles_prefer_the_native_name_and_truncate_to_one_line() {
+        let thread = crate::protocol::NativeThread {
+            id: "t".into(),
+            name: Some("  named thread\nsecond line".into()),
+            preview: "preview".into(),
+            ..Default::default()
+        };
+        assert_eq!(thread_title(&thread), "named thread");
+        let unnamed = crate::protocol::NativeThread {
+            id: "t".into(),
+            name: Some(String::new()),
+            preview: "first preview line\nmore".into(),
+            ..Default::default()
+        };
+        assert_eq!(thread_title(&unnamed), "first preview line");
+        let blank = crate::protocol::NativeThread {
+            id: "t".into(),
+            name: None,
+            preview: "\n   \n".into(),
+            ..Default::default()
+        };
+        assert_eq!(thread_title(&blank), "Untitled");
+        let long = "x".repeat(200);
+        assert_eq!(truncate_title(&long).len(), 160);
+    }
+
+    #[test]
+    fn history_pages_report_the_native_cursor_and_message_roles() {
+        let page = TurnsListResult {
+            data: vec![crate::protocol::NativeTurn {
+                id: "t".into(),
+                items: vec![
+                    NativeItem::UserMessage {
+                        id: "u".into(),
+                        content: vec![crate::protocol::UserInput::Text { text: "q".into() }],
+                    },
+                    NativeItem::Reasoning {
+                        id: "r".into(),
+                        summary: vec![],
+                    },
+                ],
+                ..Default::default()
+            }],
+            next_cursor: Some("next".into()),
+        };
+        let history = history_page(page);
+        assert!(!history.complete);
+        assert_eq!(history.next_cursor, Some(HistoryCursor("next".into())));
+        assert_eq!(history.messages.len(), 1);
+        assert_eq!(history.messages[0].role, "user");
+
+        let empty = history_page(TurnsListResult::default());
+        assert!(empty.complete);
+        assert!(empty.next_cursor.is_none());
+    }
+
+    fn summary(id: &str) -> SessionSummary {
+        SessionSummary {
+            native_id: NativeSessionId(id.into()),
+            title: "title".into(),
+            cwd: None,
+            updated_at_unix_ms: 0,
+            scope: ScopeProof {
+                store_id: None,
+                proved_membership: false,
+                evidence: String::new(),
+            },
+            verified_target: false,
+        }
+    }
+
+    fn approval(session: &str) -> ApprovalRequest {
+        ApprovalRequest {
+            native_id: "a".into(),
+            session: NativeSessionId(session.into()),
+            turn: None,
+            tool_name: "commandExecution".into(),
+            call_id: "item".into(),
+            reason: "run".into(),
+            version: 1,
+            expires_at_unix_ms: 1,
+            native_guard: String::new(),
+        }
+    }
+
+    fn question(session: &str) -> QuestionRequest {
+        QuestionRequest {
+            native_id: "q".into(),
+            session: NativeSessionId(session.into()),
+            turn: None,
+            prompt: "pick".into(),
+            options: vec![QuestionOption {
+                id: "yes".into(),
+                label: "Yes".into(),
+            }],
+            allows_free_text: false,
+            answers: Some(1),
+            version: 1,
+            expires_at_unix_ms: 1,
+            native_guard: String::new(),
+        }
+    }
+
+    #[test]
+    fn event_matching_routes_session_scoped_and_global_events() {
+        let target = NativeSessionId("s1".into());
+        let other = NativeSessionId("s2".into());
+
+        assert!(event_matches(
+            &SourceEvent::SessionUpserted(summary("s1")),
+            &target
+        ));
+        assert!(!event_matches(
+            &SourceEvent::SessionUpserted(summary("s2")),
+            &target
+        ));
+        assert!(event_matches(
+            &SourceEvent::SessionWithdrawn {
+                native_id: target.clone()
+            },
+            &target
+        ));
+        assert!(event_matches(
+            &SourceEvent::HistoryBatch {
+                session: target.clone(),
+                from: None,
+                messages: vec![HistoryMessage {
+                    message_id: "m".into(),
+                    role: "user".into(),
+                    text: "t".into(),
+                    blocks: Vec::new(),
+                }],
+                cursor: HistoryCursor("c".into()),
+            },
+            &target
+        ));
+        assert!(!event_matches(
+            &SourceEvent::HistoryReset {
+                session: other.clone(),
+                reason: "x".into()
+            },
+            &target
+        ));
+        assert!(event_matches(
+            &SourceEvent::ApprovalRequested(approval("s1")),
+            &target
+        ));
+        assert!(!event_matches(
+            &SourceEvent::QuestionRequested(question("s2")),
+            &target
+        ));
+        assert!(event_matches(
+            &SourceEvent::ApprovalResolved {
+                native_id: "request:1".into()
+            },
+            &other
+        ));
+        assert!(event_matches(
+            &SourceEvent::QuestionResolved {
+                native_id: "request:2".into()
+            },
+            &other
+        ));
+        assert!(event_matches(
+            &SourceEvent::QueueChanged {
+                session: target.clone(),
+                entries: vec![]
+            },
+            &target
+        ));
+        assert!(event_matches(
+            &SourceEvent::Gap {
+                scope: "s1".into(),
+                reason: "x".into()
+            },
+            &target
+        ));
+        assert!(event_matches(
+            &SourceEvent::Gap {
+                scope: "codex".into(),
+                reason: "x".into()
+            },
+            &target
+        ));
+        assert!(!event_matches(
+            &SourceEvent::Gap {
+                scope: "other".into(),
+                reason: "x".into()
+            },
+            &target
+        ));
+        assert!(HistoryCursor("c".into()) == HistoryCursor("c".into()));
+        assert_ne!(NativeTurnId("a".into()), NativeTurnId("b".into()));
+    }
+
+    struct PendingReader;
+
+    #[async_trait]
+    impl crate::transport::JsonReader for PendingReader {
+        async fn read(
+            &mut self,
+        ) -> Result<Option<serde_json::Value>, crate::transport::TransportError> {
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+    }
+
+    struct CollectingWriter {
+        sender: mpsc::UnboundedSender<serde_json::Value>,
+    }
+
+    #[async_trait]
+    impl crate::transport::JsonWriter for CollectingWriter {
+        async fn write(
+            &mut self,
+            value: serde_json::Value,
+        ) -> Result<(), crate::transport::TransportError> {
+            let _ = self.sender.send(value);
+            Ok(())
+        }
+
+        async fn close(&mut self) {}
+    }
+
+    struct FailingWriter;
+
+    #[async_trait]
+    impl crate::transport::JsonWriter for FailingWriter {
+        async fn write(
+            &mut self,
+            _value: serde_json::Value,
+        ) -> Result<(), crate::transport::TransportError> {
+            Err(crate::transport::TransportError::Closed)
+        }
+
+        async fn close(&mut self) {}
+    }
+
+    fn test_connection(
+        writer: Box<dyn crate::transport::JsonWriter>,
+        reader: Box<dyn crate::transport::JsonReader>,
+    ) -> Arc<CodexConnection> {
+        let (rpc, requests) =
+            crate::rpc::RpcClient::start(writer, reader, Duration::from_millis(200));
+        CodexConnection::start(
+            InstanceIdentity {
+                product_key: "codex".into(),
+                registration: "registration".into(),
+                incarnation: "incarnation".into(),
+                label: "test".into(),
+                store: StoreKind::Isolated,
+            },
+            CapabilitySet::new(),
+            rpc,
+            requests,
+            ScopeEvidence {
+                store: StoreKind::Isolated,
+                store_id: "store".into(),
+                codex_home: PathBuf::from("/tmp"),
+            },
+            ConnectionConfig {
+                approval_ttl: Duration::from_secs(60),
+                read_only: false,
+            },
+            InitializeResult {
+                codex_home: "/tmp".into(),
+                user_agent: "test".into(),
+                platform_family: "unix".into(),
+                platform_os: "macos".into(),
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn write_resolution_maps_a_lost_write_to_an_unknown_outcome() {
+        let connection = test_connection(Box::new(FailingWriter), Box::new(PendingReader));
+        assert_eq!(connection.identity().registration, "registration");
+        assert!(connection.capabilities().is_empty());
+        let outcome = connection
+            .write_resolution(ResolveAction::Write {
+                json_id: JsonId::Number(1),
+                result: serde_json::json!({"decision": "accept"}),
+                receipt: "approval:a".into(),
+            })
+            .await;
+        assert!(matches!(
+            outcome,
+            ExecutionOutcome::Unknown { detail } if detail.contains("not written")
+        ));
+    }
+
+    #[tokio::test]
+    async fn write_resolution_confirms_after_the_native_write() {
+        let (sender, mut frames) = mpsc::unbounded_channel();
+        let connection = test_connection(
+            Box::new(CollectingWriter { sender }),
+            Box::new(PendingReader),
+        );
+        let outcome = connection
+            .write_resolution(ResolveAction::Write {
+                json_id: JsonId::Text("r".into()),
+                result: serde_json::json!({"decision": "decline"}),
+                receipt: "approval:b".into(),
+            })
+            .await;
+        assert!(matches!(
+            outcome,
+            ExecutionOutcome::Confirmed(receipt) if receipt.native_receipt == "approval:b"
+        ));
+        let frame = frames.recv().await.unwrap();
+        assert_eq!(frame["id"], serde_json::json!("r"));
+        assert_eq!(frame["result"]["decision"], serde_json::json!("decline"));
+    }
+
+    #[test]
+    fn failures_map_to_transport_errors_and_native_rejects() {
+        let timeout = failure_to_error(crate::rpc::RpcFailure {
+            kind: crate::rpc::FailureKind::Timeout,
+            detail: "late".into(),
+        });
+        assert!(matches!(timeout, AdapterError::Transport(detail) if detail == "timeout: late"));
+        let transport = failure_to_error(crate::rpc::RpcFailure {
+            kind: crate::rpc::FailureKind::Transport,
+            detail: "lost".into(),
+        });
+        assert!(
+            matches!(transport, AdapterError::Transport(detail) if detail == "transport: lost")
+        );
+
+        let unsupported = rpc_reject_to_error(crate::protocol::RpcError {
+            code: -1,
+            message: "requires experimentalApi".into(),
+            data: None,
+        });
+        assert!(matches!(unsupported, AdapterError::Unsupported));
+        let not_found = rpc_reject_to_error(crate::protocol::RpcError {
+            code: -1,
+            message: "thread not found".into(),
+            data: None,
+        });
+        assert!(
+            matches!(not_found, AdapterError::Protocol(detail) if detail == "thread not found")
+        );
+        let internal = rpc_reject_to_error(crate::protocol::RpcError {
+            code: -1,
+            message: "unsupported model".into(),
+            data: None,
+        });
+        assert!(
+            matches!(internal, AdapterError::Protocol(detail) if detail.contains("unsupported model"))
+        );
+    }
+}

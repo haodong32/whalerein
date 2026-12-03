@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
+	"github.com/whalerein/whalerein/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/access/internal/payload"
 	"github.com/whalerein/whalerein/access/internal/s3payload"
 	"github.com/whalerein/whalerein/access/internal/store"
@@ -23,21 +26,25 @@ type s3Service interface {
 	Reserve(ctx context.Context, in s3payload.ReserveInput, parts []s3payload.PartIntent, limits store.PayloadLimits) (store.PayloadObject, []s3payload.PartGrant, error)
 	Finish(ctx context.Context, objectID string, parts []s3payload.PartResult, now time.Time) (store.PayloadObject, error)
 	Plan(ctx context.Context, objectID string, now time.Time) (s3payload.DownloadPlan, error)
+	Stat(ctx context.Context, objectID string, now time.Time) (s3payload.ObjectStat, error)
 	Cancel(ctx context.Context, objectID string, now time.Time) error
 	Recover(ctx context.Context) error
 	Cleanup(ctx context.Context) (s3payload.CleanupResult, error)
+	Stats(ctx context.Context) (s3payload.Stats, error)
 }
 
 // S3Backend adapts access/internal/s3payload to the relay Backend seam. Access
 // validates and authorizes every request first; this adapter only performs the
 // physical multipart and direct-read work and translates its typed outcomes.
 type S3Backend struct {
-	service s3Service
-	limits  store.PayloadLimits
-	nodeID  string
-	ownerID string
-	now     func() time.Time
-	client  *http.Client
+	service        s3Service
+	limits         store.PayloadLimits
+	nodeID         string
+	ownerID        string
+	now            func() time.Time
+	client         *http.Client
+	metrics        *diagnostics.Metrics
+	providerOrigin string
 }
 
 // NewS3Backend opens the deployment-fixed S3 transport. NodeID and OwnerID are
@@ -46,7 +53,7 @@ type S3Backend struct {
 // satisfies Backend, so relay.New can take it as Dependencies.Backend while the
 // startup path can call Ready before serving traffic.
 func NewS3Backend(ctx context.Context, cfg s3payload.Config, st *store.Store, limits store.PayloadLimits,
-	nodeID, ownerID string, logger *slog.Logger) (*S3Backend, error) {
+	nodeID, ownerID string, metrics *diagnostics.Metrics, logger *slog.Logger) (*S3Backend, error) {
 	service, err := s3payload.New(ctx, cfg, st, logger)
 	if err != nil {
 		return nil, err
@@ -59,14 +66,74 @@ func NewS3Backend(ctx context.Context, cfg s3payload.Config, st *store.Store, li
 	if timeout <= 0 {
 		timeout = 2 * time.Minute
 	}
+	origin, err := s3payload.ProviderOrigin(cfg)
+	if err != nil {
+		return nil, err
+	}
 	return &S3Backend{
-		service: service,
-		limits:  limits,
-		nodeID:  nodeID,
-		ownerID: ownerID,
-		now:     now,
-		client:  &http.Client{Timeout: timeout},
+		service:        service,
+		limits:         limits,
+		nodeID:         nodeID,
+		ownerID:        ownerID,
+		now:            now,
+		client:         newProviderHTTPClient(timeout),
+		metrics:        metrics,
+		providerOrigin: origin,
 	}, nil
+}
+
+// newProviderHTTPClient pins every redirect to the original provider origin and
+// refuses an https-to-http downgrade. A signed provider URL never needs to
+// leave its origin; following a foreign redirect would send signed headers and
+// ciphertext to another host.
+func newProviderHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(request *http.Request, via []*http.Request) error {
+			if len(via) == 0 {
+				return nil
+			}
+			if len(via) >= 5 {
+				return fmt.Errorf("provider redirect limit exceeded")
+			}
+			origin := via[0].URL
+			if request.URL.Scheme != origin.Scheme || request.URL.Host != origin.Host {
+				return fmt.Errorf("cross-origin provider redirect")
+			}
+			if origin.Scheme == "https" && request.URL.Scheme != "https" {
+				return fmt.Errorf("provider redirect downgraded https")
+			}
+			return nil
+		},
+	}
+}
+
+// validatePartURL applies the same origin and transport pin to a directly
+// issued part grant before any bytes or signed headers leave Access.
+func (b *S3Backend) validatePartURL(raw string) error {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return fmt.Errorf("%w: part grant url is invalid", ErrProviderUnavailable)
+	}
+	if b.providerOrigin != "" {
+		if parsed.Scheme+"://"+parsed.Host != b.providerOrigin {
+			return fmt.Errorf("%w: part grant left the configured provider origin", ErrProviderUnavailable)
+		}
+	}
+	if parsed.Scheme != "https" && !(parsed.Scheme == "http" && loopbackProviderHost(parsed.Hostname())) {
+		return fmt.Errorf("%w: part grant must use https", ErrProviderUnavailable)
+	}
+	return nil
+}
+
+// loopbackProviderHost mirrors the s3payload rule: a plaintext origin is only
+// acceptable for a local test endpoint.
+func loopbackProviderHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // Enabled reports that the provider adapter is wired, so readiness can include
@@ -114,6 +181,8 @@ func (b *S3Backend) Reserve(ctx context.Context, in payload.ReserveInput, parts 
 		DeviceRevocationGeneration: in.DeviceRevocationGeneration,
 		EnrollmentGeneration:       in.EnrollmentGeneration,
 		ConnectionRef:              in.ConnectionRef,
+		AttachmentScope:            in.AttachmentScope,
+		AttachmentFenceGeneration:  in.AttachmentFenceGeneration,
 	}
 	object, grants, err := b.service.Reserve(ctx, input, s3PartIntents(parts), b.limits)
 	if err != nil {
@@ -131,6 +200,9 @@ func (b *S3Backend) Write(context.Context, payload.Ref, io.Reader) error {
 func (b *S3Backend) UploadPart(ctx context.Context, grant PartGrant, body io.Reader) (PartResult, error) {
 	if strings.TrimSpace(grant.URL) == "" {
 		return PartResult{}, fmt.Errorf("%w: part grant has no url", ErrProviderUnavailable)
+	}
+	if err := b.validatePartURL(grant.URL); err != nil {
+		return PartResult{}, err
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPut, grant.URL, body)
 	if err != nil {
@@ -173,6 +245,14 @@ func (b *S3Backend) Open(context.Context, payload.Ref) (io.ReadCloser, payload.O
 	return nil, payload.Object{}, ErrBackendMismatch
 }
 
+func (b *S3Backend) Stat(ctx context.Context, ref payload.Ref) (payload.StatResult, error) {
+	stat, err := b.service.Stat(ctx, ref.ObjectID, b.now())
+	if err != nil {
+		return payload.StatResult{}, translateS3Error(err)
+	}
+	return payload.StatResult{Length: stat.Length, Found: stat.Found, SHA256: stat.SHA256}, nil
+}
+
 func (b *S3Backend) Plan(ctx context.Context, ref payload.Ref) (DownloadPlan, error) {
 	plan, err := b.service.Plan(ctx, ref.ObjectID, b.now())
 	if err != nil {
@@ -192,12 +272,35 @@ func (b *S3Backend) Cancel(ctx context.Context, ref payload.Ref) error {
 }
 
 func (b *S3Backend) Recover(ctx context.Context) error {
-	return translateS3Error(b.service.Recover(ctx))
+	err := translateS3Error(b.service.Recover(ctx))
+	b.publishStorage(ctx)
+	return err
 }
 
 func (b *S3Backend) Cleanup(ctx context.Context) error {
-	_, err := b.service.Cleanup(ctx)
+	result, err := b.service.Cleanup(ctx)
+	// Cleanup outcomes are metrics, not discarded evidence: a provider delete
+	// that failed stays charged and must be visible to an operator.
+	if b.metrics != nil {
+		b.metrics.PayloadCleanup(result.Deleted, result.ReclaimedBytes, result.Failed)
+	}
+	b.publishStorage(ctx)
 	return translateS3Error(err)
+}
+
+// publishStorage updates the S3-mode capacity gauges. A stats read failure
+// leaves the previous snapshot in place rather than publishing a false zero.
+func (b *S3Backend) publishStorage(ctx context.Context) {
+	if b.metrics == nil || b.service == nil {
+		return
+	}
+	stats, err := b.service.Stats(ctx)
+	if err != nil {
+		return
+	}
+	b.metrics.S3PayloadStorage(stats.ReadyBytes, stats.ReservedBytes, stats.ExpiredBytes,
+		stats.ChargedBytes, stats.ReadyObjects, stats.ReservedObjects, stats.ActiveUploads,
+		stats.PendingCleanup, stats.OldestExpiredBacklog.Seconds())
 }
 
 func s3PartIntents(parts []PartIntent) []s3payload.PartIntent {

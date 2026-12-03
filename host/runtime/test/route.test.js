@@ -121,9 +121,11 @@ test('route attach canonical bytes and signature match the wire contract', () =>
     service: 'official', environment: 'staging', hostId: 'host-a', nodeId: 'node-b',
     incarnation: 'inc-1', challenge: 'challenge-1', generation: 9,
     noiseKey, signedAtUnixMs: 1760000000000,
+    authorityId: 'scope', displayName: 'Studio | Mac', agentCount: 2, connectedClients: 3,
+    summaryAtUnixMs: 1760000000001,
   }
   const expected = 'whalerein/v1/host-route|attach|official|staging|host-a|node-b|inc-1|challenge-1|9|' +
-    Buffer.from(noiseKey).toString('base64url') + '|1760000000000'
+    Buffer.from(noiseKey).toString('base64url') + '|1760000000000|c2NvcGU|U3R1ZGlvIHwgTWFj|2|3|1760000000001'
   assert.equal(attachInput(tuple), expected)
   const signature = signRouteAttach(privateKey, tuple)
   assert.equal(ed25519.verify(signature, new TextEncoder().encode(expected), publicKey), true)

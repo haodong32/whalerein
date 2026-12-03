@@ -107,10 +107,15 @@ func TestCloudDevicePairingActivationRecoveryAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	service := external.New(external.Trust{
+	deps := externalDependencies(external.Trust{
 		Issuer: issuerID, ServiceIdentity: serviceURL, Region: regionID,
 		Keys: []external.VerificationKey{{ID: provider.key.id, PublicKey: provider.key.public}},
-	}, database, "mqtts://access.fixture.test:443", external.WithDeviceGrants(claims, database, enforcement))
+	}, database, "mqtts://access.fixture.test:443")
+	deps.DevicePairing, deps.DeviceGrants, deps.DeviceEnforcer = claims, database, enforcement
+	service, err := external.New(deps)
+	if err != nil {
+		t.Fatal(err)
+	}
 	api, err := httpapi.New(httpapi.Dependencies{
 		Auth: &acceptAdmin{}, Pairing: claims, Requests: stubRequests{}, External: service,
 		Readiness: diagnostics.NewReadiness(),

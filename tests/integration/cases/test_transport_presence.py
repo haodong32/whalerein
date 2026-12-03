@@ -172,7 +172,9 @@ def test_broker_reconnect_window_queues_and_recovers(scenario, paired_device):
     "A Host broker connection without HostReady subscription confirmation is not treated as online; pairing is refused instead of publishing into a topic with no subscriber."
 )
 def test_connected_but_unready_host_is_not_online(scenario):
-    host = "host-" + uuid.uuid4().hex[:16]
+    host = scenario.host
+    invitation = scenario.create_invitation(approve=False)
+    scenario.plugin.close()
     probe = _start_probe(
         [
             "hold",
@@ -183,9 +185,6 @@ def test_connected_but_unready_host_is_not_online(scenario):
     )
     try:
         assert _read_line(probe) == "probe ready"
-        invitation = http(
-            "/v1/pairing/invitations", {"hostId": host}, scenario.admin
-        )
         device = Device(scenario.directory, "unready-client")
         started = time.monotonic()
         code, values = device.invoke(
@@ -275,9 +274,7 @@ def test_two_host_presence_fanout_and_scoped_revocation(scenario, paired_device)
             ),
             timeout=30,
         )
-        invitation = http(
-            "/v1/pairing/invitations", {"hostId": second_host}, scenario.admin
-        )
+        invitation = scenario.create_invitation(second_host)
         paired_device.call('host', 'connect', '--invite-stdin', '--yes', stdin_text=invitation["pairingUri"])
         online = {
             row["host_id"]: row["online"] for row in paired_device.hosts()

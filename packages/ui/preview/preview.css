@@ -1,0 +1,9 @@
+/* Standalone `@whalerein/ui` preview stylesheet.
+   `@tailwindcss/vite` compiles this entry so the shared `@utility` recipes in
+   `../src/recipes.css` and the `@apply` bindings in `../src/styles.css` resolve
+   identically to consuming application builds.
+
+   This file intentionally does not import `tailwindcss`: consuming apps own
+   their Tailwind preflight/theme import, and the standalone preview and its
+   pixel goldens must stay preflight-free. */
+@import '../src/styles.css';

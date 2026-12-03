@@ -11,7 +11,7 @@ The application protocol version is carried as `protocol_version` on
 `HostRequest`, `HostResult`, `CapabilitySet`, `ChannelHello`, `ChannelReady`,
 `PairingHello`, `PairingHelloReply`, `PairingClaimRequest` and
 `PairingClaimResponse`. This build supports the closed window
-**1..=1** (`MIN_SUPPORTED_PROTOCOL_VERSION`..`MAX_SUPPORTED_PROTOCOL_VERSION`).
+**2..=2** (`MIN_SUPPORTED_PROTOCOL_VERSION`..`MAX_SUPPORTED_PROTOCOL_VERSION`).
 A zero or absent version is not a wildcard; it is an old peer that must
 upgrade. `proto/v1/error_codes.json` and `proto/v1/compat/` are checked-in
 golden artifacts and `tests/integration/drivers/protobuf/proto_compat.py`
@@ -20,7 +20,7 @@ JSON name, changes oneof membership, or reuses an enum number.
 
 The MQTT relay carries a separate, required `relay_version` whose only
 supported value is **6** (`RELAY_EPOCH_V6`). It is independent of the
-application protocol version, which stays 1. `relay_version` appears on
+application protocol version. This release requires application protocol 2. `relay_version` appears on
 `HostRequest`, `HostResult`, `EventEnvelope`, `HostReady`,
 `ReceiveAdvertisement`, `RelayObjectReserveRequest`,
 `RelayObjectFinishRequest`, `RequestStateNotice` and the relay
@@ -122,16 +122,20 @@ AAD inputs ambiguous. The shared validator is `whalerein_proto::validate_id`.
 | `request_id`, `command_id`, `channel_id`, `claim_id`, `approval_id`, `delivery_id`, `message_id`, `block_id`, `batch_id`, `item_id`, `call_id`, `transfer_id`, `projection_id` | 128 | printable ASCII, no `|`; `command_id` may be empty |
 | `host_id`, `device_id` | 200 | printable ASCII, no `|` |
 | `trace_id`, `watch_id`, `wait_id` | 64 | printable ASCII, no `|` |
-| `session_id`, `attachment_ref`, `part_id` | 512 | UTF-8 without control characters or `|` |
+| `session_id`, `part_id` | 512 | UTF-8 without control characters or `|` |
+| `attachment_ref` | 2048 | UTF-8 without control characters or `|` |
 | `object_id` | 32 | exactly 32 lowercase hexadecimal characters |
 | `owner_node_id` | 128 | printable ASCII, no `|` |
 | History cursor, `source_locator`, `continuation` | 4096 | UTF-8 without control characters or `|`; a cursor may be empty at the origin |
 
 `attachment_ref` is an opaque Source occurrence identity, not a path or digest.
-`source_locator` and `continuation` are opaque Core/Source evidence and are never
-parsed by a client. A transfer is additionally bound to the authenticated
-device, Host, session, channel and occurrence by the Host; the transfer handle
-alone is never authority.
+A Host may use a Host-scoped handle that carries the Host, authority, instance,
+session and Device scope plus the native occurrence reference; that is why its
+bound is wider than a bare session id. It remains opaque evidence and never
+authority. `source_locator` and `continuation` are opaque Core/Source evidence
+and are never parsed by a client. An attachment object is additionally bound to
+the authenticated device, Host, session, channel and occurrence by the Host;
+the reference alone is never authority.
 
 `object_id`, `owner_node_id`, a digest and a length locate an object only. They
 never authorize a read, replace a grant, or extend an expiry. Access resolves
@@ -242,16 +246,14 @@ computed from the live grants row; a revoked grant denies both HTTP and MQTT.
 
 ## Pairing
 
-`POST /v1/pairing/invitations` has two callers. A host sends no bearer token.
+The local owner asks the Host to send `POST /v1/pairing/invitations`. The Host sends no bearer token.
 It signs `whalerein/v1/host-auth|invitation|{host_id}||{signed_at_unix_ms}`
 with Ed25519, using its Noise X25519 private key as the seed, and puts
 `signedAtUnixMs` and `signature` on `PairingInvitationRequest`. Access checks
 that signature against the Ed25519 public key from the host's latest
 `HostReady` (`authorization_public_key`) on the already-authenticated MQTT
-session. The first key is kept. An administrator sends the configured admin
-bearer and may name any existing host; the signature is ignored. A bearer
-that is present but invalid is rejected and does not fall through to the host
-signature. On the host path, a missing host or a missing key is unauthorized.
+session. The first key is kept. Access requires the Host proof for this route.
+A missing Host or key is unauthorized.
 The signature time must fall between two minutes in the past and one minute
 in the future. Reuse inside that window is unauthorized. An Access restart
 can accept a signature that is still inside the window. The database has no
@@ -259,7 +261,7 @@ user table. The invitation token is random (32 bytes, base64url), stored only
 as `SHA-256(token)`, bound to one `host_id`, expires after a few minutes, and
 is rejected after a bounded number of failed claims.
 
-`HostReady.display_name` (at most 64 characters, controls stripped) and
+`HostReady.display_name` (at most 64 UTF-8 bytes, controls stripped) and
 `os_family` (at most 16, `[A-Za-z0-9 ._-]`) are advisory directory metadata.
 They never derive the Host id, route, fingerprint or any grant. Access persists
 them for the ready Host and exposes them before pairing through
@@ -274,9 +276,10 @@ them for pinning, authority or a pairing decision.
 A host revokes one of its own grants with
 `POST /v1/hosts/{host_id}/devices/{device_id}/revocation` and
 `HostGrantRevocation`. The signed message is
-`whalerein/v1/host-auth|revoke|{host_id}|{device_id}|{signed_at_unix_ms}`.
-That route revokes the one grant and disconnects the device. It does not use
-the admin bearer and publishes an incarnation-bound notice to an online host. Global
+`whalerein/v1/host-auth|revoke|{host_id}|{device_id}|{grant_id}|{grant_generation}|{signed_at_unix_ms}`.
+The Host closes the exact grant locally first and retries signed delivery.
+Access revokes and disconnects the exact matching current grant. A retry for a
+grant replaced by a newer generation is acknowledged without changing it. Global
 `DELETE /v1/devices/{device_id}` stays the administrator and device
 self-revoke path.
 
@@ -326,6 +329,13 @@ The Host completes XX, checks the credential hash against the encrypted FINISH,
 and returns the authenticated key and hash. It durably stages the peer and
 FINISH replay binding without activating the peer. Changed FINISH ciphertext,
 invitation hash or credential hash cannot reuse that staged receipt.
+
+In Standalone, HELLO creates no owner prompt. Verified FINISH records
+`pending_approval` and returns that status immediately. The client polls with
+`phase=STATUS` and the original claim, credential and FINISH bytes until the
+claim deadline. The owner may reject the claim, which terminates polling with
+`approval_rejected`. Approval durably binds a new grant ID to the claim and
+key as `approved_pending_commit`. No usable grant exists at this point.
 
 After AUTHORIZE confirms the staged peer, Access atomically consumes the
 invitation, writes identity/credential/grant state, saves the request digest and
@@ -482,7 +492,7 @@ accepted on this epoch.
 
 `POST /v1/hosts/{host_id}/requests` accepts a `HostRequest` from an authorized
 device for the durable command lane. Every request validates the application
-`protocol_version` (1) and `relay_version` (6). A non-matching relay epoch is
+`protocol_version` (2) and `relay_version` (6). A non-matching relay epoch is
 rejected with `protocol_version_incompatible` before admission; Access never
 accepts a v2 frame in place of a `HostRequest`. The retired post-pairing HTTPS
 handshake and session-query path is not an alternative ingress: `HANDSHAKE` and
@@ -581,12 +591,20 @@ at enrollment (`node_id`, `incarnation`). It keeps a durable monotonic
 `route_signing_public_key` and `route_noise_public_key`.
 
 The signature is Ed25519 over the UTF-8 canonical string
-`whalerein/v1/host-route|attach|service|environment|host_id|node_id|incarnation|challenge|generation|base64url(noise_public_key)|signed_at_unix_ms`.
-Access verifies the announced keys against the Host enrollment, fills its own
-node identity and forwards `HostRouteAttach` to Central. Central re-verifies the
-signature and owns the route decision; Access never invents or caches one. A
-`HostReady` without route fields is still accepted for older Hosts but creates
-no managed route.
+`whalerein/v1/host-route|attach|service|environment|host_id|node_id|incarnation|challenge|generation|base64url(noise_public_key)|signed_at_unix_ms|base64url(authority_id)|base64url(display_name)|agent_count|connected_clients|summary_at_unix_ms`.
+
+Base64url values omit padding. The wire authority ID is an opaque scope
+digest. Standalone proofs use an empty managed route tuple and generation
+zero. Agents are counted per enabled logical Agent and clients per distinct
+connected device. The Host coalesces changed counts and refreshes them on the
+readiness heartbeat. Access verifies the keys and the signature, rejects
+timestamps that move backward or repeat in the same generation, records its
+receipt time, and forwards the exact managed proof and receipt time in
+`HostRouteAttach`. Central verifies the current enrollment binding and records
+its own observation time. Directory `HostInfo` exposes `display_name`,
+`agent_count`, `connected_clients`, `summary_observed_at_unix_ms`, and
+`summary_stale`. Freshness uses the reporting server's observation clock and
+the lesser of twice the heartbeat interval and 120 seconds.
 
 ### Result notices
 
@@ -615,6 +633,52 @@ control message or an authoritative read repairs it. A stale notice never
 reopens expired content, a revoked scope or a closed execution. No new plaintext
 content is added to MQTT; previews remain sealed, notices carry metadata only,
 and complete bodies travel inline when they fit or through the HTTPS directory.
+
+## Routed source contract
+
+A Hub serves one external Host identity per service authority and may expose
+several checked source instances through it. The routed contract is negotiated
+independently of the application protocol: `ChannelHello.routing_version` and
+`ChannelReady.routing_version` carry it, and the Hub rejects an unknown value
+before disclosure or dispatch.
+
+- `ListSources` returns `SourceCatalog` for a device with read rights, scoped
+  to the current authority's checked Agents. Each row identifies a stable,
+  Host-owned `agent_id` and gives `product`, `name`, `profile`, `status`,
+  `conflict`, `sessions`, group-level `clients`, and `last_seen_unix_ms`.
+  `conflict` is true exactly when `status` is `conflict`. An attached Agent may
+  also report its ephemeral `current_instance_id`. Visibility generation
+  advances when the checked set, incarnation, or conflict fence changes.
+- `SessionSummary.instance_id` is the owning logical Agent ID. Public session
+  identifiers are Hub-issued and unique within the authority, allowing
+  `(host_id, session_id)` to address sessions even when native IDs collide.
+- `CreateSession.agent_id`, `ListModels.agent_id`, and
+  `GetHostCapabilities.agent_id` are required. A missing ID yields
+  `invalid_argument`, an unknown ID yields `not_found`, an offline Agent
+  yields `unavailable`, and a conflicted Agent yields `conflict`. The Host
+  resolves the exact logical Agent before native dispatch.
+- `ListSessions.instance_id`, `SelectSessionModel.instance_id`, and
+  `Approval.instance_id` refer to the logical Agent where those fields are
+  present. `ListSessions` without a selector requires exactly one
+  checked Agent. With several Agents, it returns `selection_required`.
+- `SourceCapabilities` describes what the selected instance can prove.
+  Capability discovery grants no read, mutation or approval right; the Host
+  grant and the owner's checked set are intersected separately.
+- Inventory is per instance. Only the final complete page for the current
+  scope and visibility generation replaces membership. A partial page keeps
+  previously authorized rows marked stale. Unsharing removes the instance's
+  rows immediately, including during an outage.
+
+### Approval identities
+
+The Hub mints a public approval id bound to one enrolled instance, its runtime
+incarnation, the routed session and the exact native request. Devices verify
+the approval digest over the **public** approval and session ids, the displayed
+review fields, version and expiry. The routed contract uses the
+`whalerein/v2/approval` domain and the vectors in
+`proto/v1/approval_digest_v2_vectors.json`. The adapter retains the native
+guard separately and checks it at native resolution; a public digest is never
+forwarded as the native guard.
 
 ## Query lane
 
@@ -850,6 +914,7 @@ POST   /v1/relay/objects               Host authority or Device bearer token
 PUT    /v1/relay/objects/{object_id}   Host authority or Device bearer token
 POST   /v1/relay/objects/{object_id}/finish  Host authority or Device bearer token
 GET    /v1/relay/objects/{object_id}   Host authority or Device bearer token
+POST   /v1/relay/objects/{object_id}/verify  Host authority
 DELETE /v1/relay/objects/{object_id}   Host authority or Device bearer token
 GET    /healthz
 GET    /readyz
@@ -871,10 +936,11 @@ the sealed ciphertext.
 | `PUT /v1/relay/objects/{object_id}` | raw ciphertext, exact `Content-Length` | `204` | `access-http` only: upload exactly the reserved length |
 | `POST /v1/relay/objects/{object_id}/finish` | `RelayObjectFinishRequest` | `RelayObject` | Publish the object only after complete validated upload; in `s3` mode Access completes the provider manifest |
 | `GET /v1/relay/objects/{object_id}` | no body | ciphertext stream (`access-http`) or `RelayObjectDownloadPlan` (`s3`) | Fetch the complete object |
+| `POST /v1/relay/objects/{object_id}/verify` | no body | `204` | Host-only provider-backed existence and exact-length check; never returns a download plan |
 | `DELETE /v1/relay/objects/{object_id}` | no body | `RelayObjectDeleteResult` | Bounded cancel and release |
 
 Every request carries the relay epoch. `POST`/`finish` carry it in the JSON
-body; `PUT`/`GET`/`DELETE` require `WhaleRein-Relay-Epoch: 6`. A missing or
+body; `PUT`/`GET`/`DELETE`/`verify` require `WhaleRein-Relay-Epoch: 6`. A missing or
 different value is `protocol_version_incompatible`; epoch-5 and older requests
 are rejected before any dispatch.
 
@@ -904,7 +970,7 @@ Authentication is one of:
 
 The checked purposes are `REQUEST` (complete query/command body), `RESULT`
 (complete result body), `EVENT` (complete control event payload),
-`ATTACHMENT_PART` (one bounded attachment part) and `HISTORY_PAGE` (one
+`ATTACHMENT_PART` (one complete attachment object ciphertext) and `HISTORY_PAGE` (one
 complete history page). A fetch for a different purpose is denied.
 
 ### Deployment backend
@@ -947,7 +1013,7 @@ The reservation binds the object to `host_id`, `device_id`, `session_id`,
 reservation additionally carries `request_id = 13`, `enrollment_generation =
 14` and `connection_ref = 15`; these bind a referenced query result to the
 original admitted waiter and Broker connection. They are empty for durable
-command objects and attachment parts. `sha256` and `ciphertext_bytes` describe
+command objects and attachment objects. `sha256` and `ciphertext_bytes` describe
 the ciphertext, never plaintext. `finish` requires the uploaded bytes (or the
 provider manifest) to equal the reserved length and digest; in `s3` mode Access
 re-HEADs the completed object and requires its exact length. On every ciphertext
@@ -1085,6 +1151,9 @@ and Host mappings and must stay identical to it.
 | `route_stale` | 8 | `refresh` | The serving route is closed or superseded; refresh the directory and retry on the current node. |
 | `policy_denied` | 4 | `reauth` | Current managed policy denies this exact scope; do not retry on another node. |
 | `node_unavailable` | 5 | `retry` | The authenticated node is not accepting placements or has no current Host authority. |
+| `selection_required` | 2 | `fix_input` | Several eligible source instances exist and the request did not name one. |
+| `instance_unavailable` | 8 | `resync` | The named source instance is unknown, unchecked, offline or stale. |
+| `approval_rejected` | 4 | `restart_pairing` | The local Host owner rejected this standalone pairing request. |
 | `channel_replaced` | 8 | `retry` | The Host replaced the channel that owned the observation. |
 
 `upgrade` is terminal for the current attempt: a client must surface an upgrade
@@ -1278,36 +1347,92 @@ query/result path:
 
 | Query | Result | Purpose |
 |---|---|---|
-| `OpenAttachment{session, attachment_ref}` | `OpenAttachmentResult{attachment}` | Authorize the exact occurrence and return authoritative metadata plus a short-lived transfer handle. |
-| `PullAttachment{session, attachment_ref, transfer_id, offset, max_bytes}` | `AttachmentPart` | Read one contiguous bounded part. |
-| `CloseAttachment{session, attachment_ref, transfer_id, cancel}` | `CloseAttachmentResult` | Dispose or cancel the transfer. |
+| `OpenAttachment{session, attachment_ref}` | `OpenAttachmentResult{attachment}` | Authorize the exact occurrence and return authoritative metadata plus one encrypted relay object. |
 
 `AttachmentMetadata` returns `SessionKey`, `attachment_ref`, `media_type`, a
 display-only `name`, authoritative `size`, the effective `AttachmentPolicy`
-(total bytes, chunk bytes, concurrent reads, idle and overall time) and the
-expires-at timestamp of the opaque `transfer_id`. The effective chunk is the
-smallest of attachment policy and the directional encoded transport, relay,
-HTTP representation and receiver limits. A declared size above the effective
-total fails with `payload_too_large` before any native byte read; unsupported or
-missing native storage is `unsupported_capability` or `not_found`.
+(total bytes, chunk bytes, concurrent reads, idle and overall time), the
+expires-at timestamp and a required `AttachmentObject`. The object names its
+Access `PayloadReference` and carries the 32-byte symmetric key, the 7-byte
+fragmented-STREAM nonce (or the legacy 12-byte whole-object nonce), the
+plaintext SHA-256 and the plaintext length. The referenced ciphertext is fetched
+through the ordinary relay-object path; the reference's `ciphertext_bytes` and
+`sha256` describe ciphertext, never plaintext. Transfer-only metadata (a
+`transfer_id` without an object) is retired: a peer that emits it is rejected as
+a security failure before any byte is read.
 
-Each `AttachmentPart` echoes the session, occurrence and transfer, and carries
-`offset`, declared `length` and `data`. Only one read is in flight per transfer.
-A duplicate of the last completed offset is the only idempotent retry; every
-other gap, overlap or conflicting part is `conflict`, and an offset or length
-outside the effective budget is `invalid_argument`. The final part carries
-terminal `total_size` and `sha256`; before final those fields are absent. A
-duplicate, gap, wrong length or wrong digest is `payload_digest_mismatch` and the
-client publishes no completed file. Cancel, channel loss, revocation, idle
-expiry or deadline disposes the iterator and releases reservations; an explicit
-fresh read starts again at offset zero.
+A declared `size` of zero means the Host could not report a native byte count
+(old history). In that case `AttachmentObject.plaintext_bytes` is the
+authoritative total for the progress total, the policy check and the final
+length/digest verification. A nonzero `size` must equal `plaintext_bytes`; a
+mismatch is `payload_digest_mismatch` before any read.
 
-The transfer is scoped to the authenticated device, Host, session, channel and
-occurrence. Substituting any of them fails with a stable scoped error and reaches
-no native byte read. The Host-verified occurrence is resolved in hot or cold
-session history before the reader opens. Filenames are display suggestions; the
-client validates a safe local name, stages data under its own temporary file and
-only publishes the final name after a successful save. A failed save preserves
+#### Attachment object STREAM profile v4
+
+The attachment object profile is version 4. Its AEAD is ChaCha20-Poly1305 over
+the 7-byte nonce and the STREAM construction:
+
+```text
+frame_nonce = nonce7 || uint32_be(counter) || last_flag
+```
+
+`counter` counts completed non-final frames and `last_flag` is `0x00` for
+`encrypt_next`/`decrypt_next` and `0x01` for the final frame. The associated
+data for every frame is one UTF-8 string:
+
+```text
+whalerein/attachment/v4|{nonce_hex}|{plaintext_bytes}
+```
+
+`nonce_hex` is the lowercase hex of the 7-byte nonce and `plaintext_bytes` is
+the decimal effective total (never the ciphertext length).
+
+The relay object is a sequence of frames:
+
+```text
+u32_be(ciphertext_len) || ciphertext
+```
+
+Every non-final frame carries exactly 1 MiB of plaintext, so its ciphertext is
+`1048576 + 16 = 1048592` bytes and the frame is 1048596 bytes on the wire. Only
+the final frame may be shorter, including an empty final frame (ciphertext 16
+bytes). The decoder rejects a short non-final frame, a frame that overruns the
+declared ciphertext, trailing bytes after the final frame, and a plaintext
+length or SHA-256 that differs from the metadata. `ciphertext_bytes` is the sum
+of all `4 + ciphertext_len` values.
+
+The legacy 12-byte one-shot profile remains decodable for older Hosts and
+fixtures, but only through an `AttachmentObject`: its AAD is
+`whalerein/attachment/v2|{attachment_ref}|{plaintext_bytes}` and the whole
+ciphertext is one ChaCha20-Poly1305 record. It is never selected without an
+object.
+
+`proto/v1/testdata/attachment_stream_v4.json` is the shared golden vector,
+generated by an independent Python `cryptography` implementation. It pins the
+plaintext, key, nonce, AAD, frame lengths and ciphertext SHA-256 for a final
+frame and an empty final frame, plus one legacy object, so Host and Core tests
+decode the same bytes rather than each other's encoder.
+
+The client authenticates each frame with the AAD above, verifies the effective
+plaintext length and SHA-256, and publishes no completed file when either
+differs (`payload_digest_mismatch`). A declared size above the effective total
+fails with `payload_too_large` before any native byte read; unsupported or
+missing native storage is `unsupported_capability` or `not_found`. A missing
+object is a security failure, not a fallback to another read path.
+
+A relay read has no application-level close or cancel message: cancelling or
+timing out the download drops the authorized HTTP response, which aborts the
+body read at the transport. Any staging file is removed on every failure path,
+including cancellation and a mid-stream frame, length or digest failure, and a
+download never publishes a final name unless the stream ended exactly on its
+final frame with the declared plaintext length and SHA-256.
+
+The object is scoped to the authenticated device, Host, session and occurrence.
+Substituting any of them fails with a stable scoped error and reaches no native
+byte read. The Host-verified occurrence is resolved in hot or cold session
+history before the reader opens. Filenames are display suggestions; the client
+validates a safe local name, stages data under its own temporary file and only
+publishes the final name after a successful save. A failed save preserves
 existing data and removes only the download's temporary data.
 
 ### Contract surface snapshot
@@ -1612,7 +1737,7 @@ a revoke stays fenced after that Host-scoped revoke, which bumps only
 and can release. No positive release decision is cached, and the comparison
 uses the two integer revisions rather than a packed or cached revision.
 
-A QUERY, including attachment parts, whose request metadata is missing either
+A QUERY, including attachment objects, whose request metadata is missing either
 revision fails closed and releases no ciphertext. A COMMAND applies the same
 no-body rule on a missing or unequal stamp but keeps metadata-only recovery:
 status, error code, command ID and payload digest stay readable so
@@ -1661,7 +1786,7 @@ The cutover is one coordinated hard cut to epoch 6:
   a Device or Host advertisement with any other epoch, including epochs 3 and
   4. Admission of a `HostRequest`, `HostResult`, `EventEnvelope`,
   `RequestStateNotice`, query-lane message or relay object request requires the
-  matching epoch and application `protocol_version=1`; direct live delivery
+  matching epoch and application `protocol_version=2`; direct live delivery
   additionally requires an active grant for the receiving Device and a current
   Broker connection reference.
 - **Legacy artifact rejection.** An older Access, Host, Core, CLI, mobile build
@@ -1670,7 +1795,7 @@ The cutover is one coordinated hard cut to epoch 6:
   retired Host `.../live` topic fails explicitly with
   `protocol_version_incompatible` before business delivery. A mixed artifact
   set is not a supported release.
-- **Unchanged application version.** The application protocol version stays 1.
+- **Separate application version.** The application protocol is version 2 and the relay epoch remains 6.
   The epoch is the transport cut: it changes the query ingress, removes the
   preview relay and watch renewal, and does not change the semantics of grants,
   keys, sessions, history, approvals or command identity. Existing pairing

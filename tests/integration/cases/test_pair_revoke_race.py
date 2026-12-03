@@ -9,7 +9,7 @@ from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import pytest
-from environment import Device, ROOT, http
+from environment import Device, ROOT
 from native_environment import NativeScenario
 
 pytestmark = pytest.mark.__getattr__('native-dsh')
@@ -54,15 +54,16 @@ def test_secondary_finish_cannot_reactivate_after_global_revoke(scenario):
     other.env = scenario.env.copy()
     process = None
     def invitation(host):
-        raw = http('/v1/pairing/invitations', {'hostId':host}, scenario.admin)['pairingUri']
+        raw = (scenario if host == scenario.host else other).create_invitation()['pairingUri']
         uri = urllib.parse.urlsplit(raw)
         query = dict(urllib.parse.parse_qsl(uri.query))
         query['access'] = f'http://127.0.0.1:{proxy.server_port}'
         return urllib.parse.urlunsplit(uri._replace(query=urllib.parse.urlencode(query)))
     def counts(device):
-        query = f"SELECT count(*) FILTER (WHERE revoked_at IS NULL) FROM {scenario.schema}.grants WHERE device_id='{device.identity['device_id']}'"
-        result = subprocess.run(['psql','-h','127.0.0.1','-p','55432','-U','postgres','-d','whalerein_test','-tAc',query],check=True,capture_output=True,text=True,timeout=5)
-        return int(result.stdout.strip())
+        return sum(
+            row[0] == device.identity["device_id"]
+            for row in scenario.query("SELECT device_id FROM grants WHERE revoked_at IS NULL")
+        )
     try:
         other.start_native()
         device = Device(scenario.directory)

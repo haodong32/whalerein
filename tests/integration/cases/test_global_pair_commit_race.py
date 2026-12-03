@@ -2,7 +2,7 @@
 import json
 import subprocess
 import pytest
-from environment import ROOT, http, wait
+from environment import ROOT, wait
 from native_environment import NativeScenario
 
 pytestmark = pytest.mark.__getattr__('native-dsh')
@@ -17,11 +17,13 @@ def test_old_pairing_reply_cannot_restore_credentials_after_global_revoke(scenar
     env = paired_device.env()
     common = paired_device.args("--yes")
     def active_grants():
-        query=f"SELECT count(*) FROM {scenario.schema}.grants WHERE device_id='{paired_device.identity['device_id']}' AND revoked_at IS NULL"
-        return int(subprocess.run(['psql','-h','127.0.0.1','-p','55432','-U','postgres','-d','whalerein_test','-tAc',query],check=True,capture_output=True,text=True,timeout=5).stdout.strip())
+        return sum(
+            row[0] == paired_device.identity["device_id"]
+            for row in scenario.query("SELECT device_id FROM grants WHERE revoked_at IS NULL")
+        )
     try:
         other.start_native()
-        invite=http('/v1/pairing/invitations',{'hostId':other.host},scenario.admin)['pairingUri']
+        invite=other.create_invitation()['pairingUri']
         pair_process=subprocess.Popen([*common, 'host', 'connect', '--invite-stdin'],cwd=ROOT,env={**env,'WHALEREIN_TEST_PAIR_BEFORE_CONFIG_BARRIER':str(barrier)},stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         pair_process.stdin.write(invite)
         pair_process.stdin.close()
@@ -64,7 +66,7 @@ def test_forget_cannot_replace_identity_during_revocation_cleanup(scenario, pair
         assert process.returncode == 0 and json.loads(output)['data']['revoked']
         forgotten = subprocess.run([*common, 'device', 'forget', '--local-only'], cwd=ROOT, env=env, capture_output=True, text=True, timeout=15)
         assert forgotten.returncode == 0
-        invitation = http('/v1/pairing/invitations', {'hostId': scenario.host}, scenario.admin)['pairingUri']
+        invitation = scenario.create_invitation()['pairingUri']
         paired = subprocess.run([*common, 'host', 'connect', '--invite-stdin'], cwd=ROOT, env=env, input=invitation, capture_output=True, text=True, timeout=25)
         assert paired.returncode == 0
         new_device = json.loads(paired.stdout)['data']['device_id']
@@ -89,7 +91,7 @@ def test_revoke_then_ordinary_forget_allows_a_new_pairing(scenario, paired_devic
         'remote_grant_may_remain': False,
     }
     assert not (paired_device.data_dir / 'regional.json').exists()
-    invitation = http('/v1/pairing/invitations', {'hostId': scenario.host}, scenario.admin)
+    invitation = scenario.create_invitation()
     paired = subprocess.run([*common, 'host', 'connect', '--invite-stdin'], cwd=ROOT, env=env, input=invitation['pairingUri'], capture_output=True, text=True, timeout=25)
     assert paired.returncode == 0
     assert json.loads(paired.stdout)['data']['device_id'] != paired_device.identity['device_id']

@@ -7,6 +7,7 @@
 // Channels: one Noise XX handshake over two HostRequest calls, bounded
 //           concurrent channels per device, and frame AAD as defined in WIRE.md.
 
+import { PROTOCOL_VERSION } from '../config.js'
 import {
   NoiseXX,
   NoiseError,
@@ -23,7 +24,7 @@ import { codec as defaultCodec, resolveCodec } from '../protocol.js'
 import { PluginError } from '../errors.js'
 import { sanitizeDisplayName } from '../display-name.js'
 import { sanitizeOs } from '../os.js'
-import { DeviceTrustStore } from './grants.js'
+import { generateGrantId, DeviceTrustStore } from './grants.js'
 import {
   RELAY_VERSION,
   resolveTransportProfile,
@@ -137,7 +138,7 @@ export class SecurityManager {
     logger,
     now = Date.now,
     pendingTtlMs = PENDING_TTL_MS,
-    protocolVersion = 1,
+    protocolVersion = PROTOCOL_VERSION,
     maxPending = 32,
     codec = defaultCodec,
     channelIdleMs = CHANNEL_IDLE_MS,
@@ -147,6 +148,7 @@ export class SecurityManager {
     onRevokedDevices = () => {},
     onRevokedChannels = () => {},
     trust = null,
+    requireOwnerApproval = false,
     resolveEnrollmentApprover = null,
     receiveAdvertisement = () => defaultReceiveAdvertisement(1),
   }) {
@@ -157,6 +159,7 @@ export class SecurityManager {
     this.now = now
     this.pendingTtlMs = pendingTtlMs
     this.protocolVersion = protocolVersion
+    this.requireOwnerApproval = requireOwnerApproval
     this.maxPending = maxPending
     this.codec = resolveCodec(codec)
     this.channelIdleMs = channelIdleMs
@@ -385,8 +388,36 @@ export class SecurityManager {
     }
     if (phase === 'PAIRING_PHASE_HELLO') return this.#pairingHello({ request, claim, claimId })
     if (phase === 'PAIRING_PHASE_FINISH') return this.#pairingFinish({ request, claim, claimId })
+    if (phase === 'PAIRING_PHASE_STATUS' && this.requireOwnerApproval) {
+      if (this.#revocationsPending) throw new PluginError('revocations_pending', 'revocation replay pending')
+      const staged = this.store.getPendingPeer(claimId)
+      if (!staged || !staged.approvalState) throw new PluginError('expired', 'pairing claim expired')
+      return this.#pairingFinish({ request, claim, claimId })
+    }
     if (phase === 'PAIRING_PHASE_AUTHORIZE' || phase === 'PAIRING_PHASE_COMMIT') return this.#pairingAuthorize({ claim, claimId })
     throw new PluginError('invalid_argument', 'pairing phase invalid')
+  }
+
+  /** Called only by a local Host owner control surface. */
+  pendingOwnerPairings() {
+    if (!this.requireOwnerApproval) return []
+    return this.store.pendingOwnerPairings().map(({ publicKey, ...entry }) => ({
+      ...entry, keyFingerprint: fingerprint(publicKey),
+    }))
+  }
+
+  decideOwnerPairing(claimId, approved) {
+    if (!this.requireOwnerApproval) throw new PluginError('forbidden', 'standalone owner required')
+    this.store.decideOwnerPairing(claimId, approved === true, approved ? generateGrantId() : '')
+  }
+
+  #ownerPairingStatus(staged) {
+    if (staged.approvalState === 'rejected') return 'PAIRING_CLAIM_STATUS_REJECTED'
+    if (staged.approvalState !== 'approved') return 'PAIRING_CLAIM_STATUS_PENDING_APPROVAL'
+    const grant = this.trust.getGrant(staged.approvalGrantId)
+    if (!grant) return 'PAIRING_CLAIM_STATUS_APPROVED_PENDING_COMMIT'
+    if (grant.state !== 'active') throw new PluginError('pairing_committed_unavailable', 'pairing grant revoked')
+    return 'PAIRING_CLAIM_STATUS_COMMITTED'
   }
 
   #pairingHello({ request, claim, claimId }) {
@@ -459,15 +490,21 @@ export class SecurityManager {
   }
 
   #pairingFinish({ request, claim, claimId }) {
-    const staged=this.#completedPairings.get(claimId) ?? this.store.getPendingPeer(claimId)
+    const staged = this.requireOwnerApproval ? this.store.getPendingPeer(claimId)
+      : this.#completedPairings.get(claimId) ?? this.store.getPendingPeer(claimId)
     if (staged) {
       if (staged.deviceId!==claim.device_id || staged.tokenHash!==claim.token_hash ||
           !bytesEqual(staged.finishHash,sha256Bytes(claim.noise_message)) || !bytesEqual(staged.authHash,claim.device_auth_hash) ||
           (claim.device_public_key?.length && !bytesEqual(staged.publicKey, claim.device_public_key))) {
         throw new PluginError('unauthorized','pairing retry binding mismatch')
       }
-      return {device_id:staged.deviceId,device_public_key:staged.publicKey,device_auth_hash:staged.authHash,
+      const result = {device_id:staged.deviceId,device_public_key:staged.publicKey,device_auth_hash:staged.authHash,
         host_public_key:this.identity.publicKey,host_fingerprint:this.hostFingerprint}
+      if (this.requireOwnerApproval) {
+        result.status = this.#ownerPairingStatus(staged)
+        if (staged.approvalGrantId) result.grant_id = staged.approvalGrantId
+      }
+      return result
     }
     const pending = this.#pendingPairings.get(claimId)
     if (!pending) throw new PluginError('invalid_argument', 'pairing claim unknown')
@@ -500,6 +537,10 @@ export class SecurityManager {
         throw new PluginError('unauthorized', 'device key does not match the approved scope')
       }
     }
+    if (this.requireOwnerApproval && (this.store.getPeerKey(pending.deviceId) ||
+        this.trust.findActiveGrant({ hostKeyFingerprint: this.hostFingerprint, devicePublicKey }))) {
+      throw new PluginError('pairing_fenced', 'an active grant already authorizes this device')
+    }
     this.#completedPairings.set(claimId, {
       deviceId: pending.deviceId,
       displayName: pending.displayName ?? '',
@@ -508,7 +549,8 @@ export class SecurityManager {
       finishHash: sha256Bytes(claim.noise_message),
       authHash: finish.device_auth_hash,
       tokenHash: claim.token_hash,
-      expiresAt: this.now() + this.pendingTtlMs,
+      expiresAt: Math.min(pending.expiresAt, Number(claim.expires_at_unix_ms) || pending.expiresAt),
+      approvalState: this.requireOwnerApproval ? 'pending' : '',
     })
     try { this.store.stagePeer({ claimId, ...this.#completedPairings.get(claimId) }) }
     catch (error) { this.#completedPairings.delete(claimId); throw error }
@@ -519,6 +561,7 @@ export class SecurityManager {
       device_auth_hash: finish.device_auth_hash,
       host_public_key: this.identity.publicKey,
       host_fingerprint: this.hostFingerprint,
+      ...(this.requireOwnerApproval ? { status: 'PAIRING_CLAIM_STATUS_PENDING_APPROVAL' } : {}),
     }
   }
 
@@ -536,7 +579,12 @@ export class SecurityManager {
         throw new PluginError('unauthorized','pairing grant superseded or revoked')
       }
     }
-    const completed = this.#completedPairings.get(claimId) ?? this.store.getPendingPeer(claimId)
+    const completed = this.requireOwnerApproval ? this.store.getPendingPeer(claimId)
+      : this.#completedPairings.get(claimId) ?? this.store.getPendingPeer(claimId)
+    if (this.requireOwnerApproval && completed?.approvalState !== 'approved') {
+      const code = completed?.approvalState === 'rejected' ? 'approval_rejected' : 'pairing_fenced'
+      throw new PluginError(code, 'pairing approval missing')
+    }
     if (!completed) {
       // An exact COMMIT retry arrives after the staged row was consumed. It is
       // authorized only by the durable decision AND the same still-active Host
@@ -574,12 +622,15 @@ export class SecurityManager {
     if (!(claim.device_public_key instanceof Uint8Array) || !bytesEqual(claim.device_public_key, completed.publicKey)) {
       throw new PluginError('unauthorized', 'device key mismatch')
     }
+    if (this.requireOwnerApproval && !bytesEqual(claim.device_auth_hash, completed.authHash)) {
+      throw new PluginError('unauthorized', 'pairing credential binding mismatch')
+    }
     const existing = this.store.getPeerKey(deviceId)
     if (existing && !bytesEqual(existing.publicKey, completed.publicKey)) throw new PluginError('unauthorized', 'device identity cannot be rebound')
     // AUTHORIZE validates and stages only. COMMIT follows Access's transaction.
     if (claim.phase === 'PAIRING_PHASE_AUTHORIZE') {
       this.store.stagePeer({claimId,...completed,expiresAt:claim.expires_at_unix_ms || completed.expiresAt})
-      return { authorized: true, device_id: deviceId }
+      return { authorized: true, device_id: deviceId, grant_id: completed.approvalGrantId || undefined }
     }
 
     // COMMIT is the Host grant writer. One authenticated candidate commits
@@ -603,7 +654,7 @@ export class SecurityManager {
       this.onRevokedChannels(closed, [deviceId])
     }
     this.#completedPairings.delete(claimId)
-    this.store.deletePendingPeer(claimId)
+    if (!this.requireOwnerApproval) this.store.deletePendingPeer(claimId)
     this.logger?.info('pairing_authorized', { device: deviceId })
     return {
       authorized: true,
@@ -690,6 +741,7 @@ export class SecurityManager {
       grantableRights: enrollment.grantableRights,
       addDevice: enrollment.addDevice,
       approver: enrollment.approver,
+      approvedGrantId: completed.approvalGrantId || null,
       now: this.now(),
     })
     if (!outcome.grant || outcome.grant.state !== 'active'

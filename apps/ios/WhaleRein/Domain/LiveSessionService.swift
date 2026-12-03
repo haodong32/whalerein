@@ -168,6 +168,21 @@ final class LiveSessionService: SessionService {
                 scope: SessionContext(hostId: session.hostId, sessionId: session.sessionId)
             )
             return
+        case .watchEnded:
+            // The consumer stops the watch before Core emits this event, so it
+            // must be delivered without the active-watch guard. Its scope still
+            // names the watch that ended.
+            if let watchScope {
+                broadcast(
+                    .watchEnded(reason: "ended"),
+                    scope: SessionContext(
+                        hostId: watchScope.hostId,
+                        sessionId: watchScope.sessionId
+                    ),
+                    watchScope: watchScope
+                )
+            }
+            return
         default:
             break
         }
@@ -349,7 +364,7 @@ final class LiveSessionService: SessionService {
             try core.pairingDecide(approved: approved, expectedFingerprint: expectedFingerprint)
         }
         guard approved else { return }
-        let outcome = try await awaitPairingOutcome(timeout: .seconds(30))
+        let outcome = try await awaitPairingOutcome(timeout: .seconds(610))
         guard let hostId = outcome.hostId, !hostId.isEmpty else {
             throw SessionServiceError(Self.map(pairingCode: outcome.code))
         }
@@ -403,7 +418,12 @@ final class LiveSessionService: SessionService {
                 hostId: host.hostId,
                 online: host.online,
                 fingerprint: host.fingerprint,
-                protocolVersion: String(host.protocolVersion)
+                protocolVersion: String(host.protocolVersion),
+                displayName: host.displayName,
+                agentCount: host.agentCount,
+                connectedClients: host.connectedClients,
+                summaryObservedAtUnixMs: host.summaryObservedAtUnixMs,
+                summaryStale: host.summaryStale
             )
         }
     }
@@ -1185,7 +1205,7 @@ final class LiveSessionService: SessionService {
         case "succeeded", "confirmed": return .confirmed
         case "received", "host_accepted", "accepted": return .accepted
         case "rejected": return .rejected
-        case "cancelled": return .cancelled
+        case "cancelled", "approval_rejected": return .cancelled
         default: return .uncertain
         }
     }

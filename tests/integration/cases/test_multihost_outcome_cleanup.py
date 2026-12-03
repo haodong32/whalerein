@@ -6,9 +6,11 @@ import urllib.parse
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
+
+from journey_helpers import committed_pairing_reply
 import subprocess
 from pathlib import Path
-from environment import Device, http
+from environment import Device
 from native_environment import NativeScenario
 
 pytestmark = pytest.mark.__getattr__('native-dsh')
@@ -61,7 +63,7 @@ def _exercise_committed_outcome_cleanup(revoke_host, retain_operation, scenario,
                 response = upstream.getresponse()
                 payload = response.read()
                 claim = json.loads(body) if self.path == '/v1/pairing/claims' else {}
-                if claim.get('phase') == 'PAIRING_PHASE_FINISH' and response.status == 200 and not allow_finish.is_set():
+                if committed_pairing_reply(claim, response.status, payload) and not allow_finish.is_set():
                     lost.set()
                     self.connection.shutdown(socket.SHUT_RDWR)
                     self.connection.close()
@@ -86,7 +88,7 @@ def _exercise_committed_outcome_cleanup(revoke_host, retain_operation, scenario,
     other.http_port = 3110
     other.env = scenario.env.copy()
     def invitation(host):
-        raw = http('/v1/pairing/invitations', {'hostId':host}, scenario.admin)['pairingUri']
+        raw = (scenario if host == scenario.host else other).create_invitation()['pairingUri']
         uri = urllib.parse.urlsplit(raw)
         query = dict(urllib.parse.parse_qsl(uri.query))
         query['access'] = f'http://127.0.0.1:{proxy.server_port}'
@@ -112,23 +114,23 @@ def _exercise_committed_outcome_cleanup(revoke_host, retain_operation, scenario,
                 # ACK. An unknown result can be recovered explicitly without
                 # putting the row back into the received-only forward queue.
                 assert other.request('arm-pair-commit-replay-count')['armed']
-                query = f"UPDATE {scenario.schema}.requests SET result_body=''::bytea,status='unknown',forward_state='none' WHERE request_id=(SELECT commit_request_id FROM {scenario.schema}.pairing_operations WHERE host_id='{other.host}' AND device_id='{device.identity['device_id']}')"
+                query = f"UPDATE requests SET result_body=X'',status='unknown',forward_state='none' WHERE request_id=(SELECT commit_request_id FROM pairing_operations WHERE host_id='{other.host}' AND device_id='{device.identity['device_id']}')"
             else:
-                query = f"UPDATE {scenario.schema}.requests SET request_body=''::bytea, result_body=''::bytea,bodies_cleared=true WHERE request_id=(SELECT commit_request_id FROM {scenario.schema}.pairing_operations WHERE host_id='{other.host}' AND device_id='{device.identity['device_id']}')"
+                query = f"UPDATE requests SET request_body=X'', result_body=X'',bodies_cleared=true WHERE request_id=(SELECT commit_request_id FROM pairing_operations WHERE host_id='{other.host}' AND device_id='{device.identity['device_id']}')"
             if unproven:
-                query += f"; UPDATE {scenario.schema}.pairing_outcomes SET host_confirmed=true,commit_binding_verified=false,host_confirmation_verified=false WHERE host_id='{other.host}' AND device_id='{device.identity['device_id']}'"
+                query += f"; UPDATE pairing_outcomes SET host_confirmed=true,commit_binding_verified=false,host_confirmation_verified=false WHERE host_id='{other.host}' AND device_id='{device.identity['device_id']}'"
         else:
-            query = f"DELETE FROM {scenario.schema}.pairing_operations WHERE host_id='{other.host}' AND device_id='{device.identity['device_id']}'; DELETE FROM {scenario.schema}.pairing_tokens WHERE host_id='{other.host}'"
-        subprocess.run(['psql','-h','127.0.0.1','-p','55432','-U','postgres','-d','whalerein_test','-c',query],check=True,capture_output=True,timeout=5)
+            query = f"DELETE FROM pairing_operations WHERE host_id='{other.host}' AND device_id='{device.identity['device_id']}'; DELETE FROM pairing_tokens WHERE host_id='{other.host}'"
+        scenario.sql_script(query)
         stage('body-cleared')
         allow_finish.set()
         if not revoke_host:
             operation_id, _ = device.call('operation', 'list')['pending_pairing']
         if replay_commit:
             stage('replay-generation-start')
-            generation_query = f"SELECT grant_generation FROM {scenario.schema}.grants WHERE host_id='{other.host}' AND device_id='{device.identity['device_id']}'"
+            generation_query = f"SELECT grant_generation FROM grants WHERE host_id='{other.host}' AND device_id='{device.identity['device_id']}'"
             def generation():
-                return subprocess.run(['psql','-h','127.0.0.1','-p','55432','-U','postgres','-d','whalerein_test','-tAc',generation_query],check=True,capture_output=True,text=True,timeout=5).stdout.strip()
+                return scenario.sql(generation_query)
             before = generation()
             assert other.request('pair-commit-replay-count')['calls'] == 0
             stage('replay-resume-start')

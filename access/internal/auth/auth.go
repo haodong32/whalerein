@@ -13,11 +13,11 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/whalerein/whalerein/access/internal/authority"
 	"github.com/whalerein/whalerein/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/access/internal/policy"
 	"github.com/whalerein/whalerein/access/internal/store"
@@ -64,10 +64,14 @@ type BrokerIdentity struct {
 
 // HostView is the device-visible host record plus broker presence.
 type HostView struct {
-	HostID          string
-	Fingerprint     string
-	ProtocolVersion uint32
-	Online          bool
+	HostID                  string
+	Fingerprint             string
+	ProtocolVersion         uint32
+	DisplayName             string
+	AgentCount              uint32
+	ConnectedClients        uint32
+	SummaryObservedAtUnixMs int64
+	Online                  bool
 }
 
 // Store is the subset of store.Store used by auth.
@@ -83,7 +87,7 @@ type Store interface {
 	ListDeviceGrants(ctx context.Context, deviceID string) ([]store.AdmissionGrant, error)
 	ListHostGrants(ctx context.Context, hostID string) ([]store.AdmissionGrant, error)
 	RevokeDeviceGrants(ctx context.Context, deviceID string, at time.Time) ([]string, bool, error)
-	RevokeGrant(ctx context.Context, hostID, deviceID string, at time.Time) error
+	RevokeExactGrant(ctx context.Context, hostID, deviceID, grantID string, generation uint64, at time.Time, beforeWrite func()) (bool, error)
 	// RevokeGrantGeneration revokes only the frozen grant generation. It
 	// reports whether this generation was current, so a delayed retry cannot
 	// revoke a newer authorization.
@@ -124,6 +128,13 @@ type LineEnforcer interface {
 	RevokeHost(ctx context.Context, scope store.RevocationScope) (store.EnforcementReceipt, error)
 }
 
+// AuthorityDelivery exposes the observable publication state of a managed
+// session's Host authority. A managed policy is only usable after every
+// current grant has been delivered to its Host.
+type AuthorityDelivery interface {
+	Publication(hostID, deviceID, sessionID string) (authority.Publication, bool)
+}
+
 // Presence is broker-derived host connectivity. It never reads the database.
 type Presence interface {
 	IsHostOnline(ctx context.Context, hostID string) bool
@@ -162,24 +173,26 @@ type Config struct {
 
 // Dependencies wires the auth service.
 type Dependencies struct {
-	Store     Store
-	Sessions  DeviceSessionStore
-	Admission Admission
-	Enforcer  LineEnforcer
-	Observer  PolicyObserver
-	Presence  Presence
-	Transport Transport
-	Config    Config
-	Metrics   *diagnostics.Metrics
-	Masker    *diagnostics.Masker
-	Logger    *slog.Logger
-	Now       func() time.Time
+	Store             Store
+	Sessions          DeviceSessionStore
+	AuthorityDelivery AuthorityDelivery
+	Admission         Admission
+	Enforcer          LineEnforcer
+	Observer          PolicyObserver
+	Presence          Presence
+	Transport         Transport
+	Config            Config
+	Metrics           *diagnostics.Metrics
+	Masker            *diagnostics.Masker
+	Logger            *slog.Logger
+	Now               func() time.Time
 }
 
 // Service implements transport authorization and revocation.
 type Service struct {
 	store     Store
 	sessions  DeviceSessionStore
+	authority AuthorityDelivery
 	admission Admission
 	enforcer  LineEnforcer
 	observer  PolicyObserver
@@ -212,6 +225,9 @@ func New(deps Dependencies) (*Service, error) {
 	if deps.Transport == nil {
 		return nil, errors.New("auth: transport is required")
 	}
+	if deps.Sessions != nil && deps.AuthorityDelivery == nil {
+		return nil, errors.New("auth: managed session authority delivery is required")
+	}
 	if deps.Now == nil {
 		deps.Now = func() time.Time { return time.Now().UTC() }
 	}
@@ -227,6 +243,7 @@ func New(deps Dependencies) (*Service, error) {
 	return &Service{
 		store:     deps.Store,
 		sessions:  deps.Sessions,
+		authority: deps.AuthorityDelivery,
 		admission: deps.Admission,
 		enforcer:  deps.Enforcer,
 		observer:  deps.Observer,
@@ -351,10 +368,14 @@ func (s *Service) ListHosts(ctx context.Context, identity Identity, limit, offse
 			continue
 		}
 		views = append(views, HostView{
-			HostID:          host.HostID,
-			Fingerprint:     host.Fingerprint,
-			ProtocolVersion: host.ProtocolVersion,
-			Online:          s.presence.IsHostOnline(ctx, host.HostID),
+			HostID:                  host.HostID,
+			Fingerprint:             host.Fingerprint,
+			ProtocolVersion:         host.ProtocolVersion,
+			DisplayName:             host.DisplayName,
+			AgentCount:              host.AgentCount,
+			ConnectedClients:        host.ConnectedClients,
+			SummaryObservedAtUnixMs: host.SummaryReceivedAtUnixMs,
+			Online:                  s.presence.IsHostOnline(ctx, host.HostID),
 		})
 	}
 	return views, truncated, nil
@@ -513,31 +534,20 @@ func (s *Service) BrokerPolicy(ctx context.Context, identity BrokerIdentity) (po
 	if identity.Kind != KindDevice {
 		return policy.Build(string(identity.Kind), identity.HostID, identity.DeviceID, nil), nil
 	}
+	if identity.SessionID != "" {
+		result := s.ManagedBrokerPolicy(ctx, identity.SessionID, identity.DeviceID)
+		switch result.Outcome {
+		case policy.ManagedAuthorized:
+			return result.Connection, nil
+		case policy.ManagedDenied:
+			return policy.Connection{}, ErrUnauthorized
+		default:
+			return policy.Connection{}, ErrUnavailable
+		}
+	}
 	grants, err := s.store.ListDeviceGrants(ctx, identity.DeviceID)
 	if err != nil {
 		return policy.Connection{}, fmt.Errorf("broker policy: %w", err)
-	}
-	if identity.SessionID != "" {
-		permission, hosts, err := s.sessionHosts(ctx, Identity{DeviceID: identity.DeviceID, SessionID: identity.SessionID})
-		if err != nil {
-			return policy.Connection{}, err
-		}
-		scoped := make([]store.AdmissionGrant, 0, len(hosts))
-		for _, grant := range grants {
-			if hosts[grant.HostID] {
-				scoped = append(scoped, grant)
-			}
-		}
-		connection := policy.Build(string(identity.Kind), identity.HostID, identity.DeviceID, scoped)
-		connection.SessionID = identity.SessionID
-		connection.SessionRevision = permission.Revision
-		connection.SessionExpiresAt = permission.ExpiresAt.UnixMilli()
-		// A managed session never sends a Device-wide offline event.
-		connection.Will = ""
-		connection.Entries = slices.DeleteFunc(connection.Entries, func(entry policy.Entry) bool {
-			return entry.HostID == ""
-		})
-		return connection, nil
 	}
 	connection := policy.Build(string(identity.Kind), identity.HostID, identity.DeviceID, grants)
 	if s.observer != nil {

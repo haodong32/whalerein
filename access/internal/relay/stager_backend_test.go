@@ -110,19 +110,19 @@ func TestStagerCheckPayloadWorksInS3Mode(t *testing.T) {
 func TestNewStagerValidatesBackendMode(t *testing.T) {
 	metadata := &fakeStore{objects: map[string]store.PayloadObject{}}
 	_, err := NewStagerWithBackend(metadata, NewAccessHTTPBackend(&stagerPayloads{}), StagerConfig{
-		Enabled: true, Backend: string(BackendS3), NodeID: "node-1", Retention: time.Minute,
+		Enabled: true, Backend: string(BackendS3), NodeID: "node-1", Retention: 10 * time.Minute,
 	})
 	if err == nil {
 		t.Fatal("s3 config with an access-http payload service must fail")
 	}
 	_, err = NewStagerWithBackend(metadata, &fakeBackend{mode: BackendAccessHTTP}, StagerConfig{
-		Enabled: true, Backend: string(BackendS3), NodeID: "node-1", Retention: time.Minute,
+		Enabled: true, Backend: string(BackendS3), NodeID: "node-1", Retention: 10 * time.Minute,
 	})
 	if err == nil {
 		t.Fatal("configured and injected stager backend mismatch must fail")
 	}
 	_, err = NewStagerWithBackend(metadata, &fakeBackend{mode: BackendS3}, StagerConfig{
-		Enabled: true, Backend: string(BackendS3), NodeID: "node-1", Retention: time.Minute,
+		Enabled: true, Backend: string(BackendS3), NodeID: "node-1", Retention: 10 * time.Minute,
 	})
 	if err != nil {
 		t.Fatal(err)

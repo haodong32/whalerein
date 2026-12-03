@@ -93,13 +93,12 @@ def fields(scenario):
     "Ctrl-C at the fingerprint prompt sends no FINISH and a retry creates exactly one grant"
 )
 def test_fingerprint_prompt_ctrl_c_then_retry_creates_one_grant(scenario):
-    invitation = http(
-        "/v1/pairing/invitations", {"hostId": scenario.host}, scenario.admin
-    )
+    invitation = scenario.create_invitation()
     device = Device(scenario.directory, "client")
     code = interactive_pair(device, invitation["pairingUri"], "sigint")
     assert code != 0
     assert fields(scenario) == ("0", "0"), "Ctrl-C sent a FINISH or created a grant"
+    assert scenario.owner_request(scenario.host, "owner-pending") == []
     assert not (device.data_dir / "regional.json").exists()
 
     device.identity = device.call('host', 'connect', '--invite-stdin', '--yes', stdin_text=invitation["pairingUri"])
@@ -119,9 +118,7 @@ def test_fingerprint_prompt_ctrl_c_then_retry_creates_one_grant(scenario):
     "and the same invitation still pairs once"
 )
 def test_fingerprint_prompt_refusals_send_no_finish(scenario):
-    invitation = http(
-        "/v1/pairing/invitations", {"hostId": scenario.host}, scenario.admin
-    )
+    invitation = scenario.create_invitation()
     device = Device(scenario.directory, "client")
     for action in (b"n\n", b"\n", "eof"):
         code = interactive_pair(device, invitation["pairingUri"], action)

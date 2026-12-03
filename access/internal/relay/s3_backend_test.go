@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/whalerein/whalerein/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/access/internal/payload"
 	"github.com/whalerein/whalerein/access/internal/s3payload"
 	"github.com/whalerein/whalerein/access/internal/store"
@@ -35,11 +37,20 @@ type fakeS3Service struct {
 	planErr error
 	planID  string
 
+	statLength int64
+	statFound  bool
+	statDigest []byte
+	statErr    error
+	statID     string
+	statNow    time.Time
+
 	cancelErr  error
 	cancelID   string
 	recoverErr error
 	cleanup    s3payload.CleanupResult
 	cleanupErr error
+	stats      s3payload.Stats
+	statsErr   error
 	readyErr   error
 }
 
@@ -64,6 +75,12 @@ func (f *fakeS3Service) Plan(_ context.Context, objectID string, _ time.Time) (s
 	return f.plan, f.planErr
 }
 
+func (f *fakeS3Service) Stat(_ context.Context, objectID string, now time.Time) (s3payload.ObjectStat, error) {
+	f.statID = objectID
+	f.statNow = now
+	return s3payload.ObjectStat{Length: f.statLength, Found: f.statFound, SHA256: f.statDigest}, f.statErr
+}
+
 func (f *fakeS3Service) Cancel(_ context.Context, objectID string, _ time.Time) error {
 	f.cancelID = objectID
 	return f.cancelErr
@@ -73,6 +90,10 @@ func (f *fakeS3Service) Recover(context.Context) error { return f.recoverErr }
 
 func (f *fakeS3Service) Cleanup(context.Context) (s3payload.CleanupResult, error) {
 	return f.cleanup, f.cleanupErr
+}
+
+func (f *fakeS3Service) Stats(context.Context) (s3payload.Stats, error) {
+	return f.stats, f.statsErr
 }
 
 func TestS3BackendConversionsAndDelegation(t *testing.T) {
@@ -175,7 +196,7 @@ func TestNewS3BackendAndReady(t *testing.T) {
 	}
 	backend, err := NewS3Backend(context.Background(), cfg, &store.Store{},
 		store.PayloadLimits{MaxObjectBytes: 1, MaxHostBytes: 2, MaxNodeBytes: 3, MaxObjects: 4, MaxActiveUploads: 1},
-		"node-1", "owner-1", nil)
+		"node-1", "owner-1", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,6 +320,28 @@ func TestS3PartConversionHelpers(t *testing.T) {
 	}
 }
 
+func TestS3BackendStatUsesProviderMetadata(t *testing.T) {
+	now := testNow.Add(time.Minute)
+	fake := &fakeS3Service{statLength: 7, statFound: true}
+	backend := &S3Backend{service: fake, now: func() time.Time { return now }}
+	stat, err := backend.Stat(context.Background(), payload.Ref{ObjectID: "0123456789abcdef0123456789abcdef"})
+	if err != nil || !stat.Found || stat.Length != 7 {
+		t.Fatalf("stat = %+v %v", stat, err)
+	}
+	if fake.statID != "0123456789abcdef0123456789abcdef" || !fake.statNow.Equal(now) {
+		t.Fatalf("stat delegation = %q %v", fake.statID, fake.statNow)
+	}
+
+	fake.statErr = s3payload.ErrNotFound
+	if _, err := backend.Stat(context.Background(), payload.Ref{ObjectID: "0123456789abcdef0123456789abcdef"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("not found stat = %v", err)
+	}
+	fake.statErr = s3payload.ErrUnavailable
+	if _, err := backend.Stat(context.Background(), payload.Ref{ObjectID: "0123456789abcdef0123456789abcdef"}); !errors.Is(err, ErrProviderUnavailable) {
+		t.Fatalf("unavailable stat = %v", err)
+	}
+}
+
 func TestAccessHTTPBackendUnsupportedOperations(t *testing.T) {
 	backend := NewAccessHTTPBackend(&fakePayloads{})
 	if backend.Mode() != BackendAccessHTTP {
@@ -321,5 +364,82 @@ func TestAccessHTTPBackendUnsupportedOperations(t *testing.T) {
 	}
 	if err := backend.Cleanup(context.Background()); err != nil {
 		t.Fatalf("cleanup = %v", err)
+	}
+}
+
+// TestS3BackendCleanupPublishesResultAndGauges proves S3 cleanup outcomes are
+// counted instead of discarded, and that S3-mode capacity gauges are exported.
+func TestS3BackendCleanupPublishesResultAndGauges(t *testing.T) {
+	metrics := diagnostics.NewMetrics()
+	fake := &fakeS3Service{
+		cleanup: s3payload.CleanupResult{Expired: 1, Deleted: 2, Failed: 3, ReclaimedBytes: 8},
+		stats: s3payload.Stats{
+			ReadyBytes: 11, ReservedBytes: 12, ExpiredBytes: 13, ChargedBytes: 36,
+			ReadyObjects: 2, ReservedObjects: 3, ActiveUploads: 1,
+			PendingCleanup: 4, OldestExpiredBacklog: 90 * time.Second,
+		},
+	}
+	backend := &S3Backend{service: fake, now: func() time.Time { return testNow }, metrics: metrics}
+	if err := backend.Cleanup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := testutil.ToFloat64(metrics.PayloadCleanupDeleted); got != 2 {
+		t.Fatalf("cleanup deleted = %v, want 2", got)
+	}
+	if got := testutil.ToFloat64(metrics.PayloadCleanupRetries); got != 3 {
+		t.Fatalf("cleanup retries = %v, want 3", got)
+	}
+	if got := testutil.ToFloat64(metrics.PayloadCleanupReclaimed); got != 8 {
+		t.Fatalf("cleanup reclaimed = %v, want 8", got)
+	}
+	if got := testutil.ToFloat64(metrics.S3PayloadReadyBytes); got != 11 {
+		t.Fatalf("s3 ready bytes = %v, want 11", got)
+	}
+	if got := testutil.ToFloat64(metrics.S3PayloadReservedBytes); got != 12 {
+		t.Fatalf("s3 reserved bytes = %v, want 12", got)
+	}
+	if got := testutil.ToFloat64(metrics.S3PayloadPendingCleanup); got != 4 {
+		t.Fatalf("s3 pending cleanup = %v, want 4", got)
+	}
+	if got := testutil.ToFloat64(metrics.S3PayloadObjects.WithLabelValues("reserved")); got != 3 {
+		t.Fatalf("s3 reserved objects = %v, want 3", got)
+	}
+	if got := testutil.ToFloat64(metrics.S3PayloadExpiredBacklog); got != 90 {
+		t.Fatalf("s3 backlog = %v, want 90", got)
+	}
+}
+
+// TestS3BackendUploadPartPinsOriginAndRedirects proves a direct part PUT can
+// only reach the configured provider origin and cannot follow a redirect to a
+// foreign host.
+func TestS3BackendUploadPartPinsOriginAndRedirects(t *testing.T) {
+	backend := &S3Backend{
+		client:         newProviderHTTPClient(2 * time.Second),
+		providerOrigin: "https://provider.example",
+	}
+	if _, err := backend.UploadPart(context.Background(), PartGrant{
+		Number: 1, Bytes: 4, URL: "https://evil.example/part",
+	}, strings.NewReader("body")); !errors.Is(err, ErrProviderUnavailable) {
+		t.Fatalf("cross-origin grant = %v, want ErrProviderUnavailable", err)
+	}
+	if _, err := backend.UploadPart(context.Background(), PartGrant{
+		Number: 1, Bytes: 4, URL: "http://provider.example/part",
+	}, strings.NewReader("body")); !errors.Is(err, ErrProviderUnavailable) {
+		t.Fatalf("plaintext grant = %v, want ErrProviderUnavailable", err)
+	}
+
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("part PUT reached the redirect target")
+	}))
+	defer target.Close()
+	redirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/part", http.StatusTemporaryRedirect)
+	}))
+	defer redirect.Close()
+	origin := &S3Backend{client: newProviderHTTPClient(2 * time.Second), providerOrigin: redirect.URL}
+	if _, err := origin.UploadPart(context.Background(), PartGrant{
+		Number: 1, Bytes: 4, URL: redirect.URL + "/part",
+	}, strings.NewReader("body")); err == nil {
+		t.Fatal("cross-origin redirect was followed")
 	}
 }

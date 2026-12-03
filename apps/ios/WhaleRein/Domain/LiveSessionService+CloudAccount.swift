@@ -88,7 +88,11 @@ extension LiveSessionService: CloudAccountService {
                 observation: view.observation,
                 enrollmentState: view.enrollmentState,
                 pairingEligible: view.pairingEligible,
-                deviceAccess: view.deviceAccess
+                deviceAccess: view.deviceAccess,
+                agentCount: view.agentCount,
+                connectedClients: view.connectedClients,
+                summaryObservedAtUnixMs: view.summaryObservedAtUnixMs,
+                summaryStale: view.summaryStale
             )
         }
     }

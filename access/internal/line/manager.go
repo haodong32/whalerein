@@ -40,9 +40,13 @@ type Config struct {
 	Timeout time.Duration
 }
 
+// SessionPolicy projects the explicit managed Device policy for one broker
+// session. A missing publisher is a startup error, never a silent projection.
+type SessionPolicy func(context.Context, string, string) policy.ManagedResult
+
 // Manager owns broker policy projection and reconciliation.
 type Manager struct {
-	sessionPolicy func(context.Context, string, string) (policy.Connection, error)
+	sessionPolicy SessionPolicy
 	store         Store
 	control       *broker.Control
 	applier       Applier
@@ -102,8 +106,17 @@ func New(deps Dependencies) (*Manager, error) {
 }
 
 // SetSessionPolicy wires managed projection before the broker starts.
-func (m *Manager) SetSessionPolicy(project func(context.Context, string, string) (policy.Connection, error)) {
+func (m *Manager) SetSessionPolicy(project SessionPolicy) {
 	m.sessionPolicy = project
+}
+
+// ValidateManagedSessions fails closed when external mode was configured
+// without a managed broker policy publisher.
+func (m *Manager) ValidateManagedSessions() error {
+	if m == nil || m.sessionPolicy == nil {
+		return errors.New("line: managed broker policy publisher is required")
+	}
+	return nil
 }
 
 func (m *Manager) request(ctx context.Context, op string, fields ...string) (*broker.ControlReply, error) {
@@ -160,15 +173,22 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 			if m.sessionPolicy == nil {
 				return errors.New("line: managed connection without a session policy source")
 			}
-			connection, err := m.sessionPolicy(ctx, client.SessionID, client.DeviceID)
-			if err != nil {
-				return fmt.Errorf("line: project managed connection: %w", err)
-			}
-			if connection.SessionID == "" {
+			result := m.sessionPolicy(ctx, client.SessionID, client.DeviceID)
+			switch result.Outcome {
+			case policy.ManagedAuthorized:
+			case policy.ManagedDenied:
 				if _, err := m.request(ctx, "session_absent", "session "+client.SessionID); err != nil {
 					return err
 				}
 				continue
+			case policy.ManagedUnavailable:
+				return fmt.Errorf("line: managed session authority unavailable: %s", result.Reason)
+			default:
+				return fmt.Errorf("line: unknown managed session outcome %q", result.Outcome)
+			}
+			connection := result.Connection
+			if connection.SessionID == "" {
+				return errors.New("line: authorized managed policy has no session identity")
 			}
 			if !renewed[client.SessionID] {
 				if _, err := m.request(ctx, "renew_session", "session "+client.SessionID,

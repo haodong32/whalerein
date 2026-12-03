@@ -72,6 +72,7 @@ export async function startHarness(options = {}) {
   await access.waitForHostReady(5000)
   await waitFor(() => host.security.revocationsPending === false, 5000)
 
+  access.approvePairing = claimId => host.security.decideOwnerPairing(claimId, true)
   const devices = new Set()
   const tokenHash = pairingTokenHash(hostToken)
 
@@ -118,6 +119,7 @@ export async function startHarness(options = {}) {
     adapter,
     broker,
     access,
+    relay,
     codec,
     config,
     stateDir,

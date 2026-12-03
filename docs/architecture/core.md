@@ -122,6 +122,52 @@ or repeat the exact FINISH. An operation begun under an earlier Cloud session
 is reconciled through Access using current authorization. Connecting to
 another Host remains available while an earlier operation is unresolved.
 
+### Routed source instances
+
+A Host may share several source instances through one authority. Core advertises
+`routing_version = 1` in `ChannelHello` and stores the version the Host echoes in
+`ChannelReady`. Zero means the peer predates routed sources: base session
+operations keep working, while every routed operation fails with
+`protocol_version_incompatible` before dispatch. A Host advertising a newer
+version than this Core understands is refused at the handshake.
+
+`list_sources` requires the routed contract and the device read right, and
+returns the authority-scoped `SourceCatalog` (visibility generation, routing
+version, and the checked instance list with product, label, availability,
+checked state, store scope and capabilities). Core caches the newest catalog per
+Host; a delayed response from an older visibility generation never rolls the
+cached view back. The catalog is presentation and routing data only: fetching it
+grants no mutation, approval or history right.
+
+`CreateSession`, `ListSessions`, `ListModels` and `SelectSessionModel` accept an
+optional public instance id. Core resolves the selector before dispatch:
+
+| Eligible checked instances | Empty selector | Named selector |
+| --- | --- | --- |
+| zero | `instance_unavailable` | `instance_unavailable` |
+| one | used directly | validated and used |
+| several | `selection_required` | validated and used |
+
+An unchecked, offline, stale or unknown instance is
+`instance_unavailable`. A selector against a peer with no routed contract is
+`protocol_version_incompatible`. Missing model or create capabilities still fail
+with `unsupported_capability` before the source call. An unclassified request
+payload is denied before any I/O.
+
+`SessionSummary.instance_id` and `Approval.instance_id` are origin metadata.
+Session rows and cached messages stay keyed by `(host_id, public_session_id)`;
+Core never receives or caches a native session id, so colliding native ids in
+two instances remain distinct public rows. Catalog capabilities never confer a
+right.
+
+For routed approvals the client re-reads the approval and checks its public
+instance against the current catalog, the expected version, and the public
+`whalerein/v2/approval` digest over the Hub-issued approval and session ids and
+the displayed facts. A forged, stale or legacy reviewed-facts digest is
+`payload_digest_mismatch` and no decision is sent. The Host keeps the native
+guard separate and checks it at native resolution; Core never treats the public
+digest as that guard. Legacy peers keep the previous approval path.
+
 ### Session keys
 
 A SessionKey is `(host_id, session_id)`. Resolve an unqualified session ID
@@ -174,7 +220,10 @@ seconds Core issues one read-only `CheckVersions{session_id}` query per actively
 observed Host, with at most one check in flight; Host coalesces overlapping
 checks by session and facet and returns `VersionChecks`. A lost final
 notification is therefore repaired from authoritative markers without
-subsequent event traffic, and the check never extends the observation.
+subsequent event traffic, and the check never extends the observation. A managed
+observation also reads its Access authority every five seconds with a
+three-second request budget. A terminal grant, App session, or Host enrollment
+decision ends the observation even if a version query is still in flight.
 For the comprehensive CLI observation, a cold-cache snapshot is committed
 locally without being reported as new output.
 Changes after the synchronized cut and later live updates are delivered.
@@ -445,16 +494,25 @@ safe capture ID, the Access address already exposed by doctor, command counts,
 ordinal Host labels with in-process connection state, aggregate metrics, the
 retained failure's trace ID and bounded stages, and the field/redaction
 manifest. `text` is exactly those bytes decoded and `summary` is a bounded
-view rendered from the same bytes. `refresh_diagnostics()` is the only way to
-replace the capture; a failed refresh drops the previous snapshot so no stale
-preview or save action remains. `diagnostics_preview()` reads local state only
-and never writes a file or opens a channel. `export_diagnostics()` writes the
-same bytes through a staged, private local write. Message content, tool
-parameters, drafts, credentials, invitation and device tokens, private keys,
-directory names and Host/device identities are excluded. The snapshot also
-carries a local-only label-to-Host mapping for authorized directory
-decoration; those Host references are never serialized into `bytes`, `text` or
-`summary` and must not be logged or shared.
+view rendered from the same bytes. `diagnostics_snapshot_for_host()` is keyed by
+Host: it queries the Host's canonical runtime document once, and a local-only
+capture or a capture for another Host is replaced rather than reused. Repeating
+the same Host returns its captured bytes. `refresh_diagnostics()` is the only
+other way to replace the capture; a failed refresh drops the previous snapshot
+so no stale preview or save action remains. `diagnostics_preview()` reads local
+state only and never writes a file or opens a channel. `export_diagnostics()`
+writes the same bytes through a staged, private local write. The manifest names
+the `report.runtime.*` sections as well as the local fields. Message content,
+tool parameters, drafts, credentials, invitation and device tokens, PEM
+private-key blocks, directory names and Host/device identities are excluded.
+The snapshot also carries a local-only label-to-Host mapping for authorized
+directory decoration; those Host references are never serialized into `bytes`,
+`text` or `summary` and must not be logged or shared.
+
+A Host runtime document that Core cannot decode against the diagnostics schema
+is `protocol_version_incompatible` (exit 9, action `upgrade`), the same terminal
+classification as any other unsupported peer contract; it is never reported as
+an internal or retryable failure.
 
 
 Use a fresh instance for the cutover. Its identity, pins and operation history

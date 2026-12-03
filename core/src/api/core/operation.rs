@@ -25,8 +25,8 @@ impl Core {
 
     pub async fn select_default_host(&self, host: &str) -> CoreResult<()> {
         self.ensure_authorized_host(host)?;
-        // Only publish a target after its own round trip succeeds.
-        self.host_capabilities(host).await?;
+        // Only publish a target after its own authenticated query succeeds.
+        self.runtime_snapshot(host).await?;
         self.set_default_host(host)
     }
 
@@ -71,6 +71,27 @@ impl Core {
         }
         self.ensure_authorized_host(&selected.host_id)?;
         Ok(selected.host_id.clone())
+    }
+
+    /// Select a Host for one Agent catalog, requiring an explicit or default
+    /// Host when multiple authorized Hosts are in the directory.
+    pub async fn resolve_agent_host(&self, explicit: Option<&str>) -> CoreResult<String> {
+        if explicit.is_some() || self.default_host()?.is_some() {
+            return self.resolve_operation_host(explicit).await;
+        }
+        let hosts = self.inspect_regional_hosts().await?;
+        let mut eligible = hosts
+            .into_iter()
+            .filter(|host| self.ensure_authorized_host(&host.host_id).is_ok());
+        let selected = eligible.next().ok_or_else(|| {
+            CoreError::Unavailable("no authorized Host; inspect host list or select --host".into())
+        })?;
+        if eligible.next().is_some() {
+            return Err(CoreError::Conflict(
+                "multiple Hosts; select one with --host".into(),
+            ));
+        }
+        Ok(selected.host_id)
     }
 
     pub async fn operation_session_key(
@@ -171,15 +192,52 @@ impl Core {
         text: &str,
         mode: DeliveryMode,
     ) -> CoreResult<SendOperation> {
+        self.submit_message_operation_with_images(operation_id, key, text, mode, &[])
+            .await
+    }
+
+    pub async fn submit_message_operation_with_images(
+        &self,
+        operation_id: &str,
+        key: &SessionKey,
+        text: &str,
+        mode: DeliveryMode,
+        images: &[whalerein_proto::ImageInput],
+    ) -> CoreResult<SendOperation> {
         self.authorized_session(key)?;
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && images.is_empty() {
             return Err(CoreError::InvalidInput("message is empty".into()));
+        }
+        if images.len() > 4 {
+            return Err(CoreError::InvalidInput(
+                "at most four images may be attached".into(),
+            ));
+        }
+        let mut total = 0usize;
+        for image in images {
+            if !image.media_type.starts_with("image/") || image.data.is_empty() {
+                return Err(CoreError::InvalidInput("invalid image attachment".into()));
+            }
+            total = total.saturating_add(image.data.len());
+        }
+        if total > 8 * 1024 * 1024 {
+            return Err(CoreError::InvalidInput(
+                "image attachments exceed the 8 MiB budget".into(),
+            ));
         }
         let config = self.require_config()?;
         let path = self.send_record_path(operation_id)?;
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(format!("{}\n{text}", mode.as_str_name()));
+        for image in images {
+            digest.update(image.media_type.as_bytes());
+            digest.update([0]);
+            digest.update(Sha256::digest(&image.data));
+        }
         let intent = self
             .cache()?
-            .send_intent_digest(&format!("{}\n{text}", mode.as_str_name()));
+            .send_intent_digest(&format!("{:x}", digest.finalize()));
         let mut record = SendRecord {
             outcome: SendOperation {
                 operation_id: operation_id.to_owned(),
@@ -221,6 +279,7 @@ impl Core {
                     session_id: key.session_id.clone(),
                     text: text.to_owned(),
                     delivery_mode: whalerein_proto::DeliveryMode::from(mode) as i32,
+                    images: images.to_vec(),
                 },
             )),
         };
@@ -888,6 +947,14 @@ mod tests {
             host.extra_host_online = false;
         }
         assert_eq!(core.resolve_operation_host(None).await.unwrap(), "host-1");
+        assert!(matches!(
+            core.resolve_agent_host(None).await,
+            Err(CoreError::Conflict(_))
+        ));
+        assert_eq!(
+            core.resolve_agent_host(Some("host-1")).await.unwrap(),
+            "host-1"
+        );
         access.host.lock().unwrap().extra_host_online = true;
         assert!(matches!(
             core.resolve_operation_host(None).await,

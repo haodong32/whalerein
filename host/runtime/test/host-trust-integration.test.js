@@ -119,7 +119,7 @@ function request({ channel, payload, kind = 'REQUEST_KIND_QUERY', commandId = ''
     command_id: commandId,
     payload_digest: commandId === '' ? new Uint8Array(0) : sha256Bytes(frame),
     expires_at_unix_ms: deadline,
-    protocol_version: 1,
+    protocol_version: 2,
     relay_version: 6,
     channel_id: channel.channelId,
     body: frame,
@@ -168,8 +168,8 @@ function beginChannel({ security, deviceId, identity, channelId, grantId = '' })
   const hello = proto.encode('whalerein.v1.ChannelHello', {
     device_id: deviceId,
     host_id: 'host-1',
-    protocol_version: 1,
-    capabilities: { capabilities: ['sessions'], protocol_version: 1 },
+    protocol_version: 2,
+    capabilities: { capabilities: ['sessions'], protocol_version: 2 },
     client_nonce: 'nonce',
     ...(grantId ? { grant_id: grantId } : {}),
   })
@@ -177,7 +177,7 @@ function beginChannel({ security, deviceId, identity, channelId, grantId = '' })
     connection_ref: DEFAULT_CONNECTION_REF,
     channel_id: channelId,
     device_id: deviceId,
-    protocol_version: 1,
+    protocol_version: 2,
     body: noise.writeMessage(hello),
   })
   const ready = proto.decode('whalerein.v1.ChannelReady', noise.readMessage(reply))
@@ -189,7 +189,7 @@ function finishChannel(security, pending) {
     connection_ref: DEFAULT_CONNECTION_REF,
     channel_id: pending.channelId,
     device_id: pending.deviceId,
-    protocol_version: 1,
+    protocol_version: 2,
     body: pending.noise.writeMessage(new Uint8Array(0)),
   })
 }
@@ -608,7 +608,7 @@ test('an admission that expires during native preflight admits no native handoff
       return { identity: { session_id: 'created' } }
     }
     const frame = request({
-      channel, payload: { create_session: { cwd: '/' } },
+      channel, payload: { create_session: { cwd: '/', agent_id: ctx.host.store.getMeta('source:agent_id') } },
       kind: 'REQUEST_KIND_COMMAND', commandId: 'create-late', expiresAt: Date.now() + 2000,
     })
     const result = await send(ctx, frame)

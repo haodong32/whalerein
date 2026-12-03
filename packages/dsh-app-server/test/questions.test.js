@@ -1,0 +1,117 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import { ERROR } from '../src/constants.js'
+import { createSessions } from '../src/sessions.js'
+
+function setup() {
+  const client = { signal: new AbortController().signal, cleanups: new Set() }
+  const session = { session_id: 'fixture' }
+  const questions = [{ id: 'choice', question: 'Choose a value', options: [{ label: 'One' }, { label: 'Two' }] }]
+  const answer = { answers: [{ id: 'choice', selected: ['One'] }] }
+  const timers = { claims: 0 }
+  const scope = {}
+  const view = { active: [], settled: [] }
+  const agent = { id: session.session_id, session: { id: session.session_id } }
+  const controller = {
+    list: async () => ({ items: [{ sessionId: session.session_id }] }),
+    projections: async () => ({ kind: 'sequenced', values: { userQuestions: view } }),
+  }
+  const agents = { get: () => agent, roots: () => [agent] }
+  const userQuestions = {
+    async *attachWait() {
+      timers.claims += 1
+      try { yield { remainingMs: 100 } } finally { timers.claims -= 1 }
+    },
+    answer(agent, callId, data) {
+      view.settled.push({ callId, answers: data.answers })
+      return true
+    },
+  }
+  const app = createSessions({
+    sessionController: controller, agents, userQuestions,
+    on(name, listener, options) {
+      assert.equal(name, 'user-questions/request')
+      assert.deepEqual(options, { global: true, prepend: true })
+      scope.capture = listener
+      return () => { scope.capture = null }
+    },
+  })
+  return {
+    ...app, questions, agent, answer, view, controller, timers, scope, userQuestions,
+    call: (method, params = {}) => app.methods[method](params, client),
+    capture: (options, next = () => new Promise(() => {})) => scope.capture({ agent, questions, ...options }, next),
+    list: async params => (await app.methods['question.list'](params ?? session, client)).items,
+  }
+}
+
+test('a local answer can win and open requests use guarded, complete answer batches', async () => {
+  const { answer, call, capture, close, list } = setup()
+  const local = Promise.withResolvers()
+  const request = capture({}, () => local.promise)
+  const [item] = await list()
+  const { question_id, guard } = item
+  assert.equal(item.state, 'open')
+  await assert.rejects(call('question.answer', { question_id, guard: 'stale', answer }), { code: ERROR.GUARD_MISMATCH })
+  await assert.rejects(call('question.answer', { question_id, guard, answer: { answers: [] } }), { code: ERROR.INVALID_PARAMS })
+  await assert.rejects(call('question.answer', { question_id, guard, answer: { answers: [{ id: 'choice', selected: ['Missing'] }] } }), {
+    code: ERROR.INVALID_PARAMS,
+  })
+  local.resolve(answer)
+  assert.deepEqual(await request, answer)
+  assert.deepEqual(await list(), [])
+  assert.deepEqual(await call('question.answer', { question_id, guard, answer }), { outcome: 'already_resolved' })
+  close()
+})
+
+test('a remote answer holds a timed claim only through one arbitration and observes the committed answer', async () => {
+  const { answer, call, capture, close, list, timers, view } = setup()
+  const request = capture({ wait: { timed: true, callId: 'timed-call' } }).then(value => {
+    view.settled.push({ callId: 'timed-call', answers: value.answers })
+    return value
+  })
+  const [item] = await list({})
+  const { question_id, guard } = item
+  const winner = call('question.answer', { question_id, guard, answer })
+  const loser = call('question.answer', { question_id, guard, answer })
+  assert.deepEqual(await winner, { outcome: 'confirmed' })
+  assert.deepEqual(await loser, { outcome: 'already_resolved' })
+  assert.deepEqual(await request, answer)
+  assert.equal(timers.claims, 0)
+  assert.deepEqual(await list(), [])
+  close()
+})
+
+test('open cancellation, caller abort, and plugin detachment settle only the owned request', async () => {
+  const { answer, call, capture, close, list, scope } = setup()
+  const cancelled = assert.rejects(capture({}), { code: 'ASK_CANCELLED' })
+  const [open] = await list()
+  assert.deepEqual(await call('question.cancel', open), { outcome: 'cancelled' })
+  await cancelled
+  const abort = new AbortController()
+  const interrupted = assert.rejects(capture({ signal: abort.signal }), { message: 'fixture interrupted' })
+  abort.abort(new Error('fixture interrupted'))
+  await interrupted
+  const local = Promise.withResolvers()
+  const request = capture({}, () => local.promise)
+  close()
+  assert.equal(scope.capture, null)
+  local.resolve(answer)
+  assert.deepEqual(await request, answer)
+})
+
+test('continued answers use the exact live root and report native availability', async () => {
+  const { answer, call, close, controller, list, questions, view, userQuestions } = setup()
+  view.active.push({ callId: 'persisted-call', questions, state: 'continued' })
+  const [item] = await list()
+  assert.equal(item.state, 'continued')
+  await assert.rejects(call('question.cancel', item), { code: ERROR.UNSUPPORTED_CAPABILITY })
+  assert.deepEqual(await call('question.answer', { ...item, answer }), { outcome: 'confirmed' })
+  userQuestions.answer = () => false
+  assert.deepEqual(await call('question.answer', { ...item, answer }), { outcome: 'already_resolved' })
+  controller.projections = async () => null
+  await assert.rejects(call('question.list', { session_id: 'absent' }), { code: ERROR.NOT_FOUND })
+  controller.projections = async () => ({ kind: 'cached' })
+  assert.deepEqual(await call('question.list'), { availability: 'unavailable', items: [] })
+  close()
+})

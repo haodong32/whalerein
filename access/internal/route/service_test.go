@@ -14,9 +14,9 @@ import (
 	"time"
 
 	"github.com/whalerein/whalerein/access/internal/control"
-	"github.com/whalerein/whalerein/access/internal/routeproof"
 	"github.com/whalerein/whalerein/access/internal/store"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
+	"github.com/whalerein/whalerein/proto/v1/routeproof"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -49,13 +49,25 @@ func fixture(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey, []byte, store
 func readyProof(signing ed25519.PrivateKey, noise []byte, now time.Time) *whalereinv1.HostReady {
 	const service, environment, hostID, nodeID, incarnation, challenge = "svc", "env", "host", "node-a", "inc-1", "challenge"
 	generation := uint64(3)
-	signature := ed25519.Sign(signing, []byte(routeproof.Canonical(service, environment, hostID, nodeID, incarnation, challenge, generation, noise, now)))
+	summary := routeproof.Summary{AuthorityID: "authority", DisplayName: "Test Studio", AgentCount: 2, ConnectedClients: 1, AtUnixMs: now.UnixMilli()}
+	signature := ed25519.Sign(signing, []byte(routeproof.Canonical(service, environment, hostID, nodeID, incarnation, challenge, generation, noise, now, summary)))
 	return &whalereinv1.HostReady{
+		AuthorityId: summary.AuthorityID, DisplayName: summary.DisplayName,
+		AgentCount: summary.AgentCount, ConnectedClients: summary.ConnectedClients, SummaryAtUnixMs: summary.AtUnixMs,
 		HostId: hostID, RouteGeneration: generation, RouteChallenge: challenge,
 		RouteSignedAtUnixMs: now.UnixMilli(), RouteSignature: signature,
 		RouteService: service, RouteEnvironment: environment,
 		RouteSigningPublicKey: signing.Public().(ed25519.PublicKey), RouteNoisePublicKey: noise,
 	}
+}
+
+func writeControlFixtureResponse(w http.ResponseWriter, r *http.Request) {
+	if strings.HasSuffix(r.URL.Path, "/hosts/attach") {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"outcome":"ROUTE_COMMITTED"}`)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func controlFixture(t *testing.T) (*control.Client, *[]byte) {
@@ -64,7 +76,7 @@ func controlFixture(t *testing.T) (*control.Client, *[]byte) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
 		body = raw
-		w.WriteHeader(http.StatusNoContent)
+		writeControlFixtureResponse(w, r)
 	}))
 	t.Cleanup(server.Close)
 	client, err := control.New(control.Config{BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1"}, nil)
@@ -88,6 +100,10 @@ func TestAttachVerifiesAndForwardsTheExactTuple(t *testing.T) {
 	}
 	if attach.GetNodeId() != "node-a" || attach.GetGeneration() != 3 || !attach.GetNodeObserved() || attach.GetWorkspaceId() != "workspace" {
 		t.Fatalf("forwarded attach = %#v", attach)
+	}
+	if attach.GetAgentCount() != 2 || attach.GetConnectedClients() != 1 || attach.GetDisplayName() != "Test Studio" ||
+		attach.GetSummaryAtUnixMs() != now.UnixMilli() || attach.GetSummaryReceivedAtUnixMs() != now.UnixMilli() {
+		t.Fatalf("forwarded summary = %#v", attach)
 	}
 	if string(attach.GetHostNoisePublicKey()) != string(noise) || string(attach.GetHostSigningPublicKey()) != string(signing) {
 		t.Fatal("forwarded keys changed")
@@ -175,9 +191,9 @@ func TestAttachBootstrapsRegistrationAfterAnEarlyAttachFailure(t *testing.T) {
 				http.Error(w, "not registered", http.StatusNotFound)
 				return
 			}
-			w.WriteHeader(http.StatusNoContent)
+			writeControlFixtureResponse(w, r)
 		case "/api/v1/nodes/register":
-			w.WriteHeader(http.StatusNoContent)
+			writeControlFixtureResponse(w, r)
 		default:
 			t.Errorf("unexpected path %s", r.URL.Path)
 		}
@@ -320,7 +336,7 @@ func TestCloseQueuesAndReconcilesThroughInventory(t *testing.T) {
 			_, _ = w.Write(payload)
 			return
 		}
-		w.WriteHeader(http.StatusNoContent)
+		writeControlFixtureResponse(w, r)
 	}))
 	defer server.Close()
 	client, err := control.New(control.Config{BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1"}, nil)
@@ -412,7 +428,7 @@ func TestAttachQueuesAndRetriesAfterCentralRecovery(t *testing.T) {
 			http.Error(w, "no inventory expected", http.StatusInternalServerError)
 			return
 		}
-		w.WriteHeader(http.StatusNoContent)
+		writeControlFixtureResponse(w, r)
 	}))
 	defer server.Close()
 	client, err := control.New(control.Config{BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1"}, nil)
@@ -473,7 +489,7 @@ func TestPendingOperationsSurviveRestoreAndRetry(t *testing.T) {
 			http.Error(w, "central restarting", http.StatusServiceUnavailable)
 			return
 		}
-		w.WriteHeader(http.StatusNoContent)
+		writeControlFixtureResponse(w, r)
 	}))
 	defer server.Close()
 	client, err := control.New(control.Config{BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1"}, nil)
@@ -525,7 +541,7 @@ func TestSuccessfulCloseClearsAnEarlierPendingRetry(t *testing.T) {
 	_, private, noise, enrollment := fixture(t)
 	now := time.Now().UTC()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
+		writeControlFixtureResponse(w, r)
 	}))
 	defer server.Close()
 	client, err := control.New(control.Config{BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1"}, nil)
@@ -568,7 +584,141 @@ func TestOpenRouteIsRememberedAndRemovedOnClose(t *testing.T) {
 	if err := service.Close(context.Background(), "host", ready); err != nil {
 		t.Fatal(err)
 	}
+	service.rememberRoute(&whalereinv1.HostRouteAttach{HostId: "host", Generation: 3})
 	if _, ok := service.Route("host"); ok {
 		t.Fatal("closed route remained open")
+	}
+}
+
+func TestStandaloneHostSummaryUsesPinnedKeyAndServerClock(t *testing.T) {
+	signing, private, noise, _ := fixture(t)
+	receivedAt := time.Now().UTC()
+	hostTime := receivedAt.Add(-5 * time.Minute)
+	proof := &whalereinv1.HostReady{
+		HostId: "host", AuthorityId: "authority", DisplayName: "Test Studio",
+		AgentCount: 2, ConnectedClients: 1, SummaryAtUnixMs: hostTime.UnixMilli(),
+		RouteSigningPublicKey: signing, RouteNoisePublicKey: noise, RouteSignedAtUnixMs: hostTime.UnixMilli(),
+	}
+	proof.RouteSignature = ed25519.Sign(private, []byte(routeproof.Canonical("", "", "host", "", "", "", 0, noise, hostTime, readySummary(proof))))
+	saved := false
+	service := &Service{
+		StandaloneKey: func(context.Context, string) ([]byte, error) { return signing, nil },
+		Summary: func(_ context.Context, hostID string, generation uint64, summary routeproof.Summary, observedAt time.Time) (bool, error) {
+			saved = true
+			if hostID != "host" || generation != 0 || observedAt != receivedAt ||
+				summary.AgentCount != 2 || summary.ConnectedClients != 1 || summary.AtUnixMs != hostTime.UnixMilli() {
+				t.Fatalf("verified summary = %#v at %v", summary, observedAt)
+			}
+			return true, nil
+		},
+		Now: func() time.Time { return receivedAt },
+	}
+	wrongScope := proto.Clone(proof).(*whalereinv1.HostReady)
+	wrongScope.RouteGeneration++
+	if err := service.Attach(context.Background(), "host", wrongScope); err == nil || saved {
+		t.Fatal("managed generation reached the standalone directory")
+	}
+	service.StandaloneKey = func(context.Context, string) ([]byte, error) { return nil, store.ErrNotFound }
+	if err := service.Attach(context.Background(), "host", proof); !errors.Is(err, store.ErrNotFound) || saved {
+		t.Fatalf("unavailable pinned key reached the directory: %v", err)
+	}
+	service.StandaloneKey = func(context.Context, string) ([]byte, error) { return signing, nil }
+	tampered := proto.Clone(proof).(*whalereinv1.HostReady)
+	tampered.AgentCount++
+	if err := service.Attach(context.Background(), "host", tampered); err == nil || saved {
+		t.Fatal("unsigned count change reached the directory")
+	}
+	if err := service.Attach(context.Background(), "host", proof); err != nil || !saved {
+		t.Fatalf("clock-skewed signed summary was not saved: %v", err)
+	}
+}
+
+func TestReconcileDiscardsExpiredOrRefusedHostSummaries(t *testing.T) {
+	now := time.Now().UTC()
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if r.URL.Path != "/api/v1/nodes/hosts/attach" {
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+		_, _ = io.WriteString(w, `{"outcome":"ROUTE_STALE"}`)
+	}))
+	defer server.Close()
+	client, err := control.New(control.Config{BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{
+		Control: client, Now: func() time.Time { return now },
+		pendingAttaches: map[string]*whalereinv1.HostRouteAttach{
+			"expired": {HostId: "expired", Generation: 1, SummaryReceivedAtUnixMs: now.Add(-time.Minute).UnixMilli()},
+			"refused": {HostId: "refused", Generation: 1, SummaryReceivedAtUnixMs: now.UnixMilli()},
+		},
+	}
+	if err := service.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if requests != 1 || service.PendingCount() != 0 {
+		t.Fatalf("requests=%d pending=%d", requests, service.PendingCount())
+	}
+	if _, ok := service.Route("refused"); ok {
+		t.Fatal("refused route became spendable")
+	}
+}
+
+func TestRefusedAttachIsNeverQueuedAndDoesNotReplaceNewerRoute(t *testing.T) {
+	_, private, noise, enrollment := fixture(t)
+	now := time.Now().UTC()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/nodes/hosts/attach" {
+			t.Errorf("definite refusal triggered %s", r.URL.Path)
+		}
+		_, _ = io.WriteString(w, `{"outcome":"ROUTE_STALE"}`)
+	}))
+	defer server.Close()
+	client, err := control.New(control.Config{BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{
+		Enrollments: enrollmentFake{enrollment: enrollment}, Control: client,
+		NodeID: "node-a", Incarnation: "inc-1", Now: func() time.Time { return now },
+	}
+	unavailable := errors.New("directory write failed")
+	service.Summary = func(context.Context, string, uint64, routeproof.Summary, time.Time) (bool, error) {
+		return false, unavailable
+	}
+	if err := service.Attach(context.Background(), "host", readyProof(private, noise, now)); !errors.Is(err, unavailable) {
+		t.Fatalf("attach result after directory write failure = %v", err)
+	}
+	service.Summary = nil
+	service.rememberRoute(&whalereinv1.HostRouteAttach{HostId: "host", Generation: 4})
+	if err := service.Attach(context.Background(), "host", readyProof(private, noise, now)); !errors.Is(err, control.ErrRouteAttachRefused) {
+		t.Fatalf("attach failure = %v", err)
+	}
+	service.rememberRoute(&whalereinv1.HostRouteAttach{HostId: "host", Generation: 3})
+	service.clearClosed("host", 3)
+	route, ok := service.Route("host")
+	if service.PendingCount() != 0 || !ok || route.GetGeneration() != 4 {
+		t.Fatalf("older result changed route (generation %d, pending %d)", route.GetGeneration(), service.PendingCount())
+	}
+}
+
+func TestQueueCoalescesLatestSummaryAndKeepsItsGenerationFence(t *testing.T) {
+	now := time.Now().UTC().UnixMilli()
+	data := &pendingFake{}
+	service := &Service{Pending: data}
+	older := &whalereinv1.HostRouteAttach{HostId: "host", Generation: 2, SummaryAtUnixMs: now}
+	latest := &whalereinv1.HostRouteAttach{HostId: "host", Generation: 2, SummaryAtUnixMs: now + 1}
+	service.queueAttach(latest)
+	service.queueAttach(older)
+	service.clearAttached(older)
+	if service.PendingCount() != 1 || len(data.routes) != 1 {
+		t.Fatalf("newest queued observation was lost: count=%d, durable=%d", service.PendingCount(), len(data.routes))
+	}
+	service.pending = map[string]*whalereinv1.HostRoute{"host": {HostId: "host", Generation: 3}}
+	service.queueAttach(&whalereinv1.HostRouteAttach{HostId: "host", Generation: 3, SummaryAtUnixMs: now + 2})
+	if len(data.routes) != 1 {
+		t.Fatal("an attach was queued against a terminal generation")
 	}
 }

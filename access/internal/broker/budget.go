@@ -306,6 +306,17 @@ func (b *ReceiverBudgets) NoteConnection(route receiverRoute, connID uint64, cli
 // current connections for that device; an old generation never refreshes a
 // newer one.
 func (b *ReceiverBudgets) Register(route receiverRoute, connID, generation uint64, budget config.TransportEffective) bool {
+	return b.register(route, connID, generation, budget, false)
+}
+
+// RegisterHost is the idempotent Host form: a repeated HostReady carrying the
+// same connection generation refreshes the same advertisement instead of being
+// reported as a stale replacement. A lower generation is still rejected.
+func (b *ReceiverBudgets) RegisterHost(route receiverRoute, connID, generation uint64, budget config.TransportEffective) bool {
+	return b.register(route, connID, generation, budget, true)
+}
+
+func (b *ReceiverBudgets) register(route receiverRoute, connID, generation uint64, budget config.TransportEffective, allowEqual bool) bool {
 	if b == nil || generation == 0 {
 		return false
 	}
@@ -326,7 +337,8 @@ func (b *ReceiverBudgets) Register(route receiverRoute, connID, generation uint6
 		entries = map[uint64]receiverEntry{}
 		b.entries[key] = entries
 	}
-	if existing, ok := entries[entryKey]; ok && existing.generation >= generation {
+	if existing, ok := entries[entryKey]; ok &&
+		(existing.generation > generation || (!allowEqual && existing.generation == generation)) {
 		return false
 	}
 	// Bound one route's receivers. A Device may use a fresh local generation

@@ -298,7 +298,7 @@ In `s3` mode the provider settings replace the payload directory:
 |---|---|---|
 | `storage.s3.bucket` / `region` | env placeholders | Required bucket and region. |
 | `storage.s3.endpoint` | empty | Provider default; set an absolute URL for an S3-compatible provider. |
-| `storage.s3.force_path_style` | `false` | Enable when the provider requires path-style addressing. |
+| `storage.s3.force_path_style` | `false` | Enable only for an S3-compatible provider that requires path style. Tencent COS rejects it (`PathStyleDomainForbidden`). |
 | `storage.s3.prefix` | `whalerein-relay` | Printable object-key prefix; no leading `/` and no `..`. |
 | `storage.s3.presign_ttl` | `10m` | Signed part/read URL lifetime; positive and at most 7 days. |
 | `storage.s3.access_key_id` / `secret_access_key` | env placeholders | Required provider credentials; never logged. |
@@ -314,13 +314,20 @@ verify a real provider. Run the provider acceptance described by the change
 before serving production traffic, and keep the provider credentials out of
 tracked files and logs.
 
-The five routes are:
+For Tencent COS the endpoint must be the regional virtual-hosted endpoint, for
+example `https://cos.ap-beijing.myqcloud.com`, with
+`storage.s3.force_path_style: false`. Path-style URLs fail at the provider with
+`PathStyleDomainForbidden`; `-check-config` cannot prove provider addressing, so
+treat this as an operator gate and use the acceptance harness check.
+
+The six routes are:
 
 ```text
 POST   /v1/relay/objects
 PUT    /v1/relay/objects/{object_id}
 POST   /v1/relay/objects/{object_id}/finish
 GET    /v1/relay/objects/{object_id}
+POST   /v1/relay/objects/{object_id}/verify
 DELETE /v1/relay/objects/{object_id}
 ```
 
@@ -338,6 +345,16 @@ Access owns Complete/Abort against the provider. A reference or download plan is
 published only after the exact ciphertext is readable. A wrong-node request
 returns `409 conflict` with `reason=wrong_owner_path` and the authoritative
 `WhaleRein-Owner-Node` header.
+
+`POST .../verify` is the host-signed cache revalidation route. Access answers
+`204` when the provider still serves the committed length/digest and `404` when
+it is definitively gone; the Host then drops its cache row and re-materializes.
+It never returns a plan, URL or body. Attachment-specific deployment steps (COS
+permissions, all five storage actions plus `ListMultipartUploads`, Host metrics,
+alerts and troubleshooting) are in
+[attachment transport operations](../docs/operations/attachments.md); manual
+fault drills are in
+[attachment fault drills](../docs/operations/attachment-drills.md).
 
 Revocation fences new authorization and future plan issuance, but an S3 URL
 already issued before revocation can remain usable until its `presign_ttl`

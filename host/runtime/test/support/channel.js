@@ -123,14 +123,14 @@ export function establishChannel({
   const hello = codec.encode('whalerein.v1.ChannelHello', {
     device_id: deviceId,
     host_id: hostId,
-    protocol_version: 1,
-    capabilities: { capabilities: ['sessions', 'events'], protocol_version: 1 },
+    protocol_version: 2,
+    capabilities: { capabilities: ['sessions', 'events'], protocol_version: 2 },
     client_nonce: 'client-nonce',
     ...(omitReceive ? {} : { receive }),
     ...(helloGrantId ? { grant_id: helloGrantId } : {}),
   })
   const reply = security.handleChannelHandshake({
-    channel_id: channelId, device_id: deviceId, protocol_version: 1,
+    channel_id: channelId, device_id: deviceId, protocol_version: 2,
     connection_ref: connectionRef,
     grant_generation: grantGeneration,
     enrollment_generation: enrollmentGeneration,
@@ -138,7 +138,7 @@ export function establishChannel({
   })
   const ready = codec.decode('whalerein.v1.ChannelReady', noise.readMessage(reply))
   security.handleChannelHandshake({
-    channel_id: channelId, device_id: deviceId, protocol_version: 1,
+    channel_id: channelId, device_id: deviceId, protocol_version: 2,
     connection_ref: connectionRef,
     grant_generation: grantGeneration,
     enrollment_generation: enrollmentGeneration,

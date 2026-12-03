@@ -1,0 +1,54 @@
+//! WhaleRein Hub host.
+//!
+//! One Hub manages one service authority at a time. Within that authority it
+//! owns the checked-instance set, the routing catalog, opaque public session
+//! and approval identities, the durable command journal and the adapter
+//! connections. Agent products and their sessions keep their own lifetime.
+//!
+//! The Host keeps grants, the journal, registry state and inventory private to
+//! itself. Adapters receive one exact native command or native request; they
+//! never see authority state, public identifiers or receipts.
+
+pub mod adapter;
+pub mod authority;
+pub mod cloud;
+pub mod error;
+pub mod grants;
+pub mod inventory;
+pub mod isolation;
+pub mod lock;
+pub mod observe;
+pub mod registry;
+pub mod router;
+pub mod runtime;
+mod state_acl;
+pub mod store;
+pub mod synthetic;
+pub mod transport;
+pub mod types;
+pub mod util;
+
+pub use adapter::{
+    AdapterError, AgentAdapter, AgentCandidate, AgentConnection, AttachedInstance, CreateRequest,
+    CreatedSession, EndpointRef, InstallState, ModelCatalog, ModelOption, SourceAttachment,
+    SourceAttachmentChunk, SourceFeatures, WatchStream,
+};
+pub use authority::{AuthorityBinding, AuthorityManager, AuthorityNamespace};
+pub use error::{HubError, HubResult};
+pub use grants::{Grant, Grants, PairingInvitation, PublicKeyRef};
+pub use inventory::{Inventory, InventoryApply};
+pub use isolation::{Isolation, IsolationConfig};
+pub use lock::StateLock;
+pub use registry::{RegisteredInstance, Registry};
+pub use router::{
+    Catalog, CatalogInstance, CatalogSelection, DiscoveredSource, Hub, HubConfig, InventoryRefresh,
+    OperationPayload, OperationReceipt, OperationTarget, OwnerAgentIncarnation, ReceiptState,
+    RoutedApproval, RoutedEvent, RoutedOperation, RoutedQuestion, ServiceStatus, SessionList,
+    VisibleSession, WatchHandle,
+};
+pub use store::{Availability, JournalState, Store, StoreError};
+pub use synthetic::{
+    session as synthetic_session, Gate, InventoryMode, SyntheticAdapter, SyntheticInstanceSpec,
+};
+pub use transport::router::OwnerSnapshot;
+pub use types::*;

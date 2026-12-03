@@ -2,8 +2,8 @@
 
 use prost::Message;
 use whalerein_proto::{
-    request_payload::Payload, Capability, CapabilitySet, ChannelHello, ChannelReady, HostRequest,
-    RequestKind, RequestPayload,
+    request_payload::Payload, Capability, CapabilitySet, ChannelHello, ChannelReady, ErrorCode,
+    HostRequest, RequestKind, RequestPayload,
 };
 
 use super::{HandshakePhase, Runtime};
@@ -240,6 +240,7 @@ async fn ensure_channel_guarded(
             // The capability set is read from `ChannelReady` once, next to the
             // channel it belongs to; gating reads it back from the Runtime.
             runtime.set_capabilities(host_id, established.capabilities);
+            runtime.set_routing_version(host_id, established.routing_version);
             runtime.set_channel_receive(
                 host_id,
                 established.receive,
@@ -263,6 +264,8 @@ struct Established {
     /// The capability set the Host advertised in `ChannelReady`. An absent
     /// field decodes to the empty set, which advertises nothing.
     capabilities: CapabilitySet,
+    /// Routed-source contract version negotiated by this handshake.
+    routing_version: u32,
     receive: crate::access::transport::TransportBudget,
     receive_generation: u64,
 }
@@ -298,6 +301,7 @@ async fn handshake(
         // The caller supplies the current Host grant identity once known. An
         // unset/legacy profile sends an empty field and fabricates nothing.
         grant_id: grant_id.unwrap_or_default().to_owned(),
+        routing_version: super::ROUTING_VERSION,
     };
     let msg1 = noise.write(&hello.encode_to_vec())?;
     let msg2 = send_handshake(
@@ -314,6 +318,12 @@ async fn handshake(
     let ready = ChannelReady::decode(ready_payload.as_slice())
         .map_err(|_| CoreError::Security("invalid ChannelReady payload".into()))?;
     if ready.protocol_version != PROTOCOL_VERSION {
+        return Err(CoreError::ProtocolIncompatible);
+    }
+    // Routing is negotiated separately. A peer that advertises zero keeps the
+    // legacy base contract; a peer that advertises a newer routed contract
+    // than this client understands must not be dispatched to.
+    if ready.routing_version > super::ROUTING_VERSION {
         return Err(CoreError::ProtocolIncompatible);
     }
     if !ready.host_id.is_empty() && ready.host_id != host_id {
@@ -389,6 +399,7 @@ async fn handshake(
     Ok(Established {
         channel,
         capabilities,
+        routing_version: ready.routing_version,
         receive: host_receive,
         receive_generation: host_receive_generation,
     })
@@ -429,10 +440,12 @@ pub fn required_capability(payload: &RequestPayload) -> Option<Capability> {
         Payload::WaitSession(_) | Payload::CancelSessionWait(_) | Payload::ReadWaitState(_) => {
             Some(Capability::Sync)
         }
+        // The catalog reveals the checked set and instance labels, so it
+        // requires the same read capability as session data. It grants no
+        // mutation or approval right by itself.
+        Payload::ListSources(_) | Payload::GetRuntimeSnapshot(_) => Some(Capability::Sessions),
         Payload::ReadMessageReply(_) => None,
-        Payload::OpenAttachment(_) | Payload::PullAttachment(_) | Payload::CloseAttachment(_) => {
-            Some(Capability::Messages)
-        }
+        Payload::OpenAttachment(_) => Some(Capability::Messages),
         Payload::Ping(_) | Payload::GetHostCapabilities(_) => None,
     }
 }
@@ -517,7 +530,7 @@ async fn send_handshake(
     match OnlineStatus::from_proto(result.status) {
         Some(OnlineStatus::Succeeded) => Ok(result.result_body),
         Some(OnlineStatus::HostOffline) => Err(CoreError::HostOffline),
-        Some(OnlineStatus::Rejected) => Err(CoreError::HostRejected),
+        Some(OnlineStatus::Rejected) => Err(rejection_error(result.error_code)),
         Some(OnlineStatus::Failed)
             if result.error_code == whalerein_proto::ErrorCode::Unavailable as i32 =>
         {
@@ -560,9 +573,27 @@ async fn send_handshake_http(access: &AccessClient, request: HostRequest) -> Cor
             Ok(body.unwrap_or_default())
         }
         Some(OnlineStatus::HostOffline) => Err(CoreError::HostOffline),
-        Some(OnlineStatus::Rejected) => Err(CoreError::HostRejected),
+        Some(OnlineStatus::Rejected) => Err(rejection_error(state.error_code)),
         Some(OnlineStatus::Failed) | Some(OnlineStatus::Unknown) => Err(CoreError::UnknownResult),
         _ => Err(CoreError::Internal("handshake did not complete".into())),
+    }
+}
+
+/// Preserve a Host rejection's wire error code.
+///
+/// Collapsing every rejection to [`CoreError::HostRejected`] would erase the
+/// stable code/action contract: `revocations_pending` must stay retryable
+/// (exit 8), `unauthorized`/`forbidden` must stay reauth (exit 4), and so on.
+/// A non-zero code this build does not know can only come from a newer peer,
+/// so it is an upgrade contract rather than a generic rejection.
+fn rejection_error(error_code: i32) -> CoreError {
+    match ErrorCode::try_from(error_code) {
+        Ok(ErrorCode::Unspecified) => CoreError::HostRejected,
+        Ok(code) => CoreError::Host {
+            code: Some(code),
+            message: "host rejected the handshake".into(),
+        },
+        Err(_) => CoreError::ProtocolIncompatible,
     }
 }
 
@@ -881,7 +912,10 @@ mod fake_host_tests {
 
         // An advertised capability on the same channel is still accepted.
         let list = RequestPayload {
-            payload: Some(Payload::ListSessions(ListSessions {})),
+            payload: Some(Payload::ListSessions(ListSessions {
+                instance_id: None,
+                ..Default::default()
+            })),
         };
         assert!(
             require_payload_capability(&runtime, "host-1", &list, &Diagnostics::default()).is_ok()
@@ -925,7 +959,10 @@ mod fake_host_tests {
 
         let gated = [
             RequestPayload {
-                payload: Some(Payload::ListSessions(ListSessions {})),
+                payload: Some(Payload::ListSessions(ListSessions {
+                    instance_id: None,
+                    ..Default::default()
+                })),
             },
             RequestPayload {
                 payload: Some(Payload::WatchSession(WatchSession {
@@ -941,6 +978,7 @@ mod fake_host_tests {
                     session_id: "session-1".into(),
                     text: "hello".into(),
                     delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
+                    images: Vec::new(),
                 })),
             },
             RequestPayload {
@@ -985,7 +1023,10 @@ mod fake_host_tests {
                 "d-1",
                 &channel,
                 RequestPayload {
-                    payload: Some(Payload::ListSessions(ListSessions {})),
+                    payload: Some(Payload::ListSessions(ListSessions {
+                        instance_id: None,
+                        ..Default::default()
+                    })),
                 },
             )
             .await
@@ -994,6 +1035,56 @@ mod fake_host_tests {
             response.payload,
             Some(whalerein_proto::response_payload::Payload::SessionList(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn revocations_pending_handshake_rejection_stays_retryable() {
+        let access = FakeAccess::start().await;
+        access.host.lock().unwrap().handshake_rejection = Some(ErrorCode::RevocationsPending);
+        let client = AccessClient::new(access.url(), Some("device-token".into())).unwrap();
+        let identity = StaticIdentity::generate();
+        let runtime = Runtime::new();
+        let error = ensure_channel(
+            &runtime, &client, &identity, "host-1", "d-1", false, None, None,
+        )
+        .await
+        .unwrap_err();
+        // A rejected handshake must not erase the Host's typed code: the
+        // caller has to keep retrying until the Host replays revocations.
+        assert!(matches!(
+            &error,
+            CoreError::Host {
+                code: Some(ErrorCode::RevocationsPending),
+                ..
+            }
+        ));
+        assert_eq!(error.code(), "revocations_pending");
+        assert_eq!(error.action(), "retry");
+        assert_eq!(error.exit_code(), 8);
+        assert_eq!(error.source_layer(), "host");
+        assert_eq!(runtime.handshake_phase("host-1"), HandshakePhase::Failed);
+        assert_eq!(
+            runtime.recent_errors(),
+            vec!["revocations_pending".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn unauthorized_handshake_rejection_keeps_the_reauth_contract() {
+        let access = FakeAccess::start().await;
+        access.host.lock().unwrap().handshake_rejection = Some(ErrorCode::Forbidden);
+        let client = AccessClient::new(access.url(), Some("device-token".into())).unwrap();
+        let identity = StaticIdentity::generate();
+        let runtime = Runtime::new();
+        let error = ensure_channel(
+            &runtime, &client, &identity, "host-1", "d-1", false, None, None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "forbidden");
+        assert_eq!(error.action(), "reauth");
+        assert_eq!(error.exit_code(), 4);
+        assert!(error.device_authorization_lost());
     }
 
     #[tokio::test]

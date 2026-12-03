@@ -1,7 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { AttachmentService } from '../src/attachments/service.js'
 import { AttachmentTestSource } from './support/attachment-source.js'
+import { fakeAttachmentRelay } from './support/attachment-relay.js'
 
 // Branch-focused coverage for attachment declaration binding and terminal
 // failure paths. Every case asserts the externally visible wire code and that
@@ -16,6 +20,8 @@ function fixture({ adapterPolicy, policy = null, receiveEnvelope = 16 * 1024 * 1
     store: { isRevoked: () => false },
     logger: { info() {}, warn() {}, error() {} },
     now: () => now, policy, envelopeBytes: 16 * 1024 * 1024, timers: false,
+    relay: fakeAttachmentRelay(),
+    spoolDir: mkdtempSync(join(tmpdir(), 'whalerein-spool-')),
   })
   return { service, adapter, advance: ms => { now += ms } }
 }
@@ -90,64 +96,6 @@ test('open contains a throwing iterator close and unsupported adapters', async (
     delete opened.reader
     return opened
   }
-  unsupported.adapter.pullAttachment = undefined
   await assert.rejects(unsupported.service.open(args()), error => error.code === 'unsupported_capability')
   assert.equal(unsupported.service.activeTransfers, 0)
-})
-
-test('pull and close reject malformed bounds and preserve the retired lifecycle', async () => {
-  const { service, adapter, advance } = fixture({ policy: {
-    max_total_bytes: 64, max_chunk_bytes: 10, max_concurrent: 2,
-    idle_timeout_ms: 100, overall_timeout_ms: 1000,
-  } })
-  adapter.attach({ ref: 'a1', bytes: Buffer.from('abcdefghij') })
-  const opened = await service.open(args())
-  const base = {
-    request: args().request, deviceId: 'device-1', channelId: 'channel-1',
-    sessionId: 's1', attachmentRef: 'a1', transferId: opened.transfer_id,
-  }
-  await assert.rejects(service.pull({ ...base, offset: -1, maxBytes: 3 }), error => error.code === 'invalid_argument')
-  await assert.rejects(service.pull({ ...base, offset: 0, maxBytes: -1 }), error => error.code === 'invalid_argument')
-  await assert.rejects(service.pull({ ...base, offset: 0, maxBytes: 0x1_0000_0000 }), error => error.code === 'invalid_argument')
-  await assert.rejects(service.pull({ ...base, offset: 0, maxBytes: 3, transferId: 'unknown-transfer' }), error => error.code === 'not_found')
-  await assert.rejects(service.close({ ...base, cancel: 'yes' }), error => error.code === 'invalid_argument')
-
-  // An aborted pull retires the handle instead of leaving a live transfer.
-  const aborted = new AbortController()
-  aborted.abort('caller_gone')
-  await assert.rejects(service.pull({ ...base, offset: 0, maxBytes: 3, signal: aborted.signal }), error => error.code === 'unavailable')
-  assert.equal(service.activeTransfers, 0)
-  assert.equal((await service.close(base)).closed, true, 'an aborted transfer still closes idempotently')
-})
-
-test('a stalled or malformed native read retires the transfer with a stable code', async () => {
-  const stalled = fixture()
-  stalled.adapter.attach({ ref: 'a1', bytes: Buffer.from('abcdefghij') })
-  const originalRead = stalled.adapter.openAttachment.bind(stalled.adapter)
-  stalled.adapter.openAttachment = async (...call) => {
-    const opened = await originalRead(...call)
-    opened.reader.read = async () => ({ bytes: new Uint8Array(0), eof: false })
-    return opened
-  }
-  const stalledTransfer = await stalled.service.open(args())
-  await assert.rejects(stalled.service.pull({
-    request: args().request, deviceId: 'device-1', channelId: 'channel-1',
-    sessionId: 's1', attachmentRef: 'a1', transferId: stalledTransfer.transfer_id, offset: 0, maxBytes: 4,
-  }), error => error.code === 'invalid_argument')
-  assert.equal(stalled.service.activeTransfers, 0)
-
-  const malformed = fixture()
-  malformed.adapter.attach({ ref: 'a1', bytes: Buffer.from('abcdefghij') })
-  const read = malformed.adapter.openAttachment.bind(malformed.adapter)
-  malformed.adapter.openAttachment = async (...call) => {
-    const opened = await read(...call)
-    opened.reader.read = async () => null
-    return opened
-  }
-  const malformedTransfer = await malformed.service.open(args())
-  await assert.rejects(malformed.service.pull({
-    request: args().request, deviceId: 'device-1', channelId: 'channel-1',
-    sessionId: 's1', attachmentRef: 'a1', transferId: malformedTransfer.transfer_id, offset: 0, maxBytes: 4,
-  }), error => error.code === 'invalid_argument')
-  assert.equal(malformed.service.activeTransfers, 0)
 })

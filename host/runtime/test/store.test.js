@@ -244,7 +244,7 @@ test('a version-four journal upgrades without losing peer or command identity', 
     db.close()
     const restored=new StateStore({path})
     try {
-      assert.equal(restored.getMeta('schema_version'),'7')
+      assert.equal(restored.getMeta('schema_version'),'8')
       assert.equal(restored.getPeerKey('fixture-device').fingerprint,'fixture-pin')
       assert.equal(restored.getCommand('fixture-device','fixture-command').status,'accepted')
       // The approval ledger is additive; an older journal upgrades empty.
@@ -335,3 +335,68 @@ test('the approval ledger records guard identity, terminal revisions and bounded
   assert.equal(store.getApprovalRecord('a2').state, 'pending')
   store.close()
 })
+
+test('the attachment scope index records device/session pairs, forgets them and rejects empty keys', () => {
+  const store = memoryStore()
+  try {
+    assert.equal(store.rememberAttachmentScope('d1', 's1', 10), true)
+    assert.equal(store.rememberAttachmentScope('d2', 's1', 20), true)
+    assert.equal(store.rememberAttachmentScope('d1', 's2', 30), true)
+    // Re-recording the same pair refreshes its timestamp without duplicating it.
+    assert.equal(store.rememberAttachmentScope('d1', 's1', 40), true)
+    assert.deepEqual(store.attachmentScopesForDevice('d1'), ['s1', 's2'])
+    assert.deepEqual(store.attachmentScopesForScope('s1'), ['d1', 'd2'])
+    assert.equal(store.rememberAttachmentScope('', 's1'), false)
+    assert.equal(store.rememberAttachmentScope('d1', ''), false)
+    assert.equal(store.rememberAttachmentScope('d1', 's1', -1), false)
+    assert.deepEqual(store.attachmentScopesForDevice(''), [])
+    assert.deepEqual(store.attachmentScopesForScope(''), [])
+    assert.deepEqual(store.attachmentScopesForDevice('missing'), [])
+    assert.deepEqual(store.attachmentScopesForScope('missing'), [])
+    assert.equal(store.forgetAttachmentScope('d1', 's1'), 1)
+    assert.equal(store.forgetAttachmentScope('d1', 's1'), 0)
+    assert.equal(store.forgetAttachmentScope('', 's1'), 0)
+    assert.equal(store.forgetAttachmentScope('d1', ''), 0)
+    assert.equal(store.forgetAttachmentScopeEverywhere('s1'), 1)
+    assert.equal(store.forgetAttachmentScopeEverywhere(''), 0)
+    assert.equal(store.forgetAttachmentScopeEverywhere('s1'), 0)
+  } finally { store.close() }
+})
+
+test('the attachment scope index is bounded and drops the oldest rows first', () => {
+  const store = memoryStore()
+  try {
+    const limit = 4096
+    for (let index = 0; index < limit + 3; index += 1) {
+      store.rememberAttachmentScope('d', `s${index}`, index + 1)
+    }
+    const scopes = store.attachmentScopesForDevice('d')
+    assert.equal(scopes.length, limit)
+    assert.equal(scopes.includes('s0'), false)
+    assert.equal(scopes.includes('s2'), false)
+    assert.equal(scopes.includes('s3'), true)
+    assert.equal(scopes.includes(`s${limit + 2}`), true)
+  } finally { store.close() }
+})
+
+test('a version-seven journal gains the attachment scope table without losing identity', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'whalerein-v7-'))
+  const path = join(dir, 'state.sqlite')
+  try {
+    const first = new StateStore({ path })
+    first.upsertPeerKey({ deviceId: 'fixture-device', publicKey: new Uint8Array([2]), fingerprint: 'fixture-pin' })
+    first.setMeta('schema_version', '7')
+    first.close()
+    const db = new DatabaseSync(path)
+    db.exec('DROP TABLE attachment_scopes')
+    db.close()
+    const restored = new StateStore({ path })
+    try {
+      assert.equal(restored.getMeta('schema_version'), '8')
+      assert.equal(restored.getPeerKey('fixture-device').fingerprint, 'fixture-pin')
+      assert.equal(restored.rememberAttachmentScope('fixture-device', 'fixture-session', 5), true)
+      assert.deepEqual(restored.attachmentScopesForDevice('fixture-device'), ['fixture-session'])
+    } finally { restored.close() }
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+

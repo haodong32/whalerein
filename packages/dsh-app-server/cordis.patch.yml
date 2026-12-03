@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-app-server
+      name: '@whalerein/dsh-app-server'
+      config: {}

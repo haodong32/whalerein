@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/base64"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -56,7 +57,7 @@ func TestParseMinimalConfigurationAppliesDefaults(t *testing.T) {
 	if cfg.Pairing.InvitationTTL.D() != 10*time.Minute || cfg.Requests.Lease.D() != 30*time.Second {
 		t.Fatalf("defaults not applied: %+v", cfg)
 	}
-	if cfg.HTTP.MaxBodyBytes != 24<<20 || cfg.Requests.MaxResultBytes != 16<<20 || cfg.Protocol.Version != 1 || cfg.Log.Level != "info" {
+	if cfg.HTTP.MaxBodyBytes != 24<<20 || cfg.Requests.MaxResultBytes != 16<<20 || cfg.Protocol.Version != MinSupportedProtocolVersion || cfg.Log.Level != "info" {
 		t.Fatalf("defaults not applied: %+v", cfg)
 	}
 	if cfg.Line.PolicyTTL.D() != 10*time.Second || cfg.Line.HeartbeatInterval.D() != 5*time.Second {
@@ -64,6 +65,9 @@ func TestParseMinimalConfigurationAppliesDefaults(t *testing.T) {
 	}
 	if cfg.Admission.MaxEntries != 10000 || cfg.Admission.TTL.D() != 5*time.Minute || cfg.Admission.MaxBackgroundLoads != 64 {
 		t.Fatalf("admission defaults not applied: %+v", cfg.Admission)
+	}
+	if cfg.Storage.FenceRetention.D() != 30*24*time.Hour || cfg.Storage.FenceMaxPerHost != 4096 {
+		t.Fatalf("fence defaults not applied: retention=%s max=%d", cfg.Storage.FenceRetention.D(), cfg.Storage.FenceMaxPerHost)
 	}
 }
 
@@ -174,6 +178,18 @@ func TestValidateRejectsInvalidConfigurationValues(t *testing.T) {
 		{"rejects nonpositive revocation acknowledgement timeout", func(c *Config) { c.Revocation.AckTimeout = 0 }, "ack_timeout"},
 		{"rejects nonpositive presence cache TTL", func(c *Config) { c.Presence.CacheTTL = 0 }, "presence.cache_ttl"},
 		{"rejects nonpositive cleanup interval", func(c *Config) { c.Cleanup.Interval = 0 }, "cleanup durations"},
+		{"rejects negative verify burst", func(c *Config) { c.Storage.Backend = StorageBackendAccessHTTP; c.Storage.VerifyBurst = -1 }, "verify_burst"},
+		{"rejects nonfinite verify rate", func(c *Config) {
+			c.Storage.Backend = StorageBackendAccessHTTP
+			c.Storage.VerifyRatePerSecond = math.Inf(1)
+		}, "verify_rate_per_second"},
+		{"rejects negative fence burst", func(c *Config) { c.Storage.FenceBurst = -1 }, "fence_burst"},
+		{"rejects nonfinite fence rate", func(c *Config) { c.Storage.FenceRatePerSecond = math.Inf(1) }, "fence_rate_per_second"},
+		{"rejects negative fence cap", func(c *Config) { c.Storage.FenceMaxPerHost = -1 }, "fence_max_per_host"},
+		{"rejects fence retention below object retention", func(c *Config) {
+			c.Storage.Retention = Duration(48 * time.Hour)
+			c.Storage.FenceRetention = Duration(24 * time.Hour)
+		}, "fence_retention must exceed"},
 		{"rejects unsupported protocol version", func(c *Config) { c.Protocol.Version = 0 }, "protocol.version"},
 		{"rejects nonpositive broker keepalive", func(c *Config) { c.Broker.KeepAlive = 0 }, "broker durations"},
 		{"rejects unsupported log level", func(c *Config) { c.Log.Level = "trace" }, "log.level"},
@@ -410,18 +426,18 @@ Q6JHSiYHnCFnvQ==
 `
 
 func TestProtocolVersionOutsideTheSupportedRangeFailsConfiguration(t *testing.T) {
-	for _, version := range []uint32{0, 2, 3} {
+	for _, version := range []uint32{0, MinSupportedProtocolVersion - 1, MaxSupportedProtocolVersion + 1} {
 		t.Run("rejects protocol version", func(t *testing.T) {
 			cfg := validConfig(t)
 			cfg.Protocol.Version = version
 			err := cfg.Validate()
-			if err == nil || !strings.Contains(err.Error(), "supported versions: 1-1") {
+			if err == nil || !strings.Contains(err.Error(), "supported versions: 2-2") {
 				t.Fatalf("version %d err = %v", version, err)
 			}
 		})
 	}
 	cfg := validConfig(t)
-	cfg.Protocol.Version = 1
+	cfg.Protocol.Version = MinSupportedProtocolVersion
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("supported version rejected: %v", err)
 	}

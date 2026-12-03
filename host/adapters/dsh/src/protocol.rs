@@ -1,0 +1,240 @@
+//! DSH App Server v1 wire types and native DSH projections.
+
+use std::path::PathBuf;
+
+use serde::Deserialize;
+use serde_json::Value;
+use whalerein_hub::{CapabilitySet, OperationKind, SourceFeatures};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct Initialize {
+    pub protocol_version: u32,
+    pub server_version: String,
+    pub profile: String,
+    pub profile_id: String,
+    pub profile_dir: PathBuf,
+    pub dsh_home: PathBuf,
+    pub incarnation_id: String,
+    pub capabilities: Vec<String>,
+    pub features: Features,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct Features {
+    pub live_text: bool,
+    pub live_reasoning: bool,
+    pub tool_activity: bool,
+    pub conversation_notices: bool,
+    pub attachments: bool,
+}
+
+impl Initialize {
+    pub fn supports(&self, method: &str) -> bool {
+        self.capabilities
+            .iter()
+            .any(|capability| capability == method)
+    }
+
+    pub fn operations(&self) -> CapabilitySet {
+        use OperationKind::*;
+        [
+            ("session.list", ListSessions),
+            ("session.create", CreateSession),
+            ("session.history", ReadHistory),
+            ("session.state", ReadState),
+            ("session.watch", Watch),
+            ("session.send", Send),
+            ("session.cancel", Interrupt),
+            ("session.fork", Fork),
+            ("model.list", ListModels),
+            ("model.select", SetModel),
+            ("approval.decide", Approve),
+            ("question.answer", AnswerQuestion),
+            ("queue.read", QueueList),
+            ("queue.update", QueueEdit),
+            ("queue.update", QueueRemove),
+            ("queue.update", QueuePromote),
+            ("attachment.open", AttachmentOpen),
+            ("attachment.pull", AttachmentPull),
+            ("attachment.close", AttachmentClose),
+        ]
+        .into_iter()
+        .filter(|(method, _)| self.supports(method))
+        .map(|(_, operation)| operation)
+        .collect()
+    }
+
+    pub fn source_features(&self) -> SourceFeatures {
+        SourceFeatures {
+            live_text: self.features.live_text && self.supports("session.watch"),
+            live_reasoning: self.features.live_reasoning && self.supports("session.watch"),
+            tool_activity: self.features.tool_activity,
+            conversation_notices: self.features.conversation_notices,
+            attachments: self.features.attachments
+                && self.supports("attachment.open")
+                && self.supports("attachment.pull")
+                && self.supports("attachment.close"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Notification {
+    pub method: String,
+    pub params: Value,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct RpcError {
+    pub code: i32,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct HistoryResult {
+    pub events: Vec<WireSessionEvent>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct ApprovalItem {
+    pub approval_id: String,
+    pub session_id: String,
+    pub turn_id: Option<String>,
+    pub tool_name: String,
+    pub call_id: String,
+    pub reason: String,
+    pub version: i64,
+    pub expires_at_unix_ms: i64,
+    pub guard: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct QuestionItem {
+    pub question_id: String,
+    pub session_id: String,
+    pub guard: String,
+    pub version: i64,
+    pub expires_at_unix_ms: Option<i64>,
+    pub questions: Vec<WireQuestionItem>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct WireSessionSummary {
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    #[serde(rename = "updatedAt", default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub projections: Option<WireProjectionHints>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct WireProjectionHints {
+    #[serde(default)]
+    pub values: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct WireSessionList {
+    pub items: Vec<WireSessionSummary>,
+    pub next_cursor: Option<String>,
+    pub complete: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct WireSessionEvent {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub seq: i64,
+    #[serde(default)]
+    pub data: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct WireSessionState {
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(rename = "turnId", default)]
+    pub turn_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct WireQueuedItem {
+    pub id: String,
+    #[serde(default)]
+    pub placement: String,
+    #[serde(rename = "rpcId", default)]
+    pub rpc_id: Option<String>,
+    #[serde(default)]
+    pub content: Vec<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct WireModelCatalog {
+    #[serde(default)]
+    pub groups: Vec<WireModelGroup>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct WireModelGroup {
+    pub id: String,
+    #[serde(default)]
+    pub models: Vec<WireModel>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct WireModel {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub reasoning: Option<WireReasoning>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct WireReasoning {
+    #[serde(default)]
+    pub efforts: Vec<WireEffort>,
+    #[serde(rename = "defaultEffort", default)]
+    pub default_effort: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct WireEffort {
+    pub id: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct WireModelSelection {
+    pub provider: String,
+    pub model: String,
+    #[serde(alias = "reasoningEffort", default)]
+    pub effort: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct WireQuestionItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<WireQuestionOption>,
+    #[serde(rename = "multiSelect", default)]
+    pub multi_select: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct WireQuestionOption {
+    #[serde(default)]
+    pub label: String,
+}

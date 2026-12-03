@@ -780,7 +780,7 @@
     },
     {
       "caseId": "typed-attachment-metadata",
-      "description": "When {language} round-trips attachment metadata, declared size, media type, effective policy and the short-lived transfer handle survive.",
+      "description": "When {language} round-trips attachment metadata, declared size, policy and the encrypted relay object reference, key and nonce survive.",
       "name": "whalerein.v1.ResponsePayload",
       "json": {
         "openAttachmentResult": {
@@ -801,50 +801,25 @@
               "overallTimeoutMs": 120000
             },
             "transferId": "transfer-1",
-            "expiresAtUnixMs": "1700000000000"
+            "expiresAtUnixMs": "1700000000000",
+            "object": {
+              "object": {
+                "objectId": "0123456789abcdef0123456789abcdef",
+                "ownerNodeId": "access-node-1",
+                "ciphertextBytes": "20",
+                "sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "expiresAtUnixMs": "1700000060000",
+                "purpose": "PAYLOAD_PURPOSE_ATTACHMENT_PART"
+              },
+              "key": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=",
+              "nonce": "CQkJCQkJCQk=",
+              "plaintextSha256": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+              "plaintextBytes": "4"
+            }
           }
         }
       },
-      "hex": "8214570a550a060a0168120173120c6f6363757272656e63652d311a0a746578742f706c61696e22086e6f74652e74787428043212088080401080e003180220b0ea0128c0a9073a0a7472616e736665722d314080d095ffbc31"
-    },
-    {
-      "caseId": "typed-attachment-part",
-      "description": "When {language} round-trips a final attachment part, contiguous offset, declared length, bytes and terminal integrity metadata survive.",
-      "name": "whalerein.v1.ResponsePayload",
-      "json": {
-        "attachmentPart": {
-          "session": {
-            "hostId": "h",
-            "sessionId": "s"
-          },
-          "attachmentRef": "occurrence-1",
-          "transferId": "transfer-1",
-          "offset": "4",
-          "length": 2,
-          "data": "BQY=",
-          "final": true,
-          "totalSize": "6",
-          "sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-        }
-      },
-      "hex": "8a14500a060a0168120173120c6f6363757272656e63652d311a0a7472616e736665722d312004280232020506380140064a200000000000000000000000000000000000000000000000000000000000000000"
-    },
-    {
-      "caseId": "typed-attachment-close",
-      "description": "When {language} round-trips an attachment close query, the transfer scope and explicit cancellation remain distinct.",
-      "name": "whalerein.v1.RequestPayload",
-      "json": {
-        "closeAttachment": {
-          "session": {
-            "hostId": "h",
-            "sessionId": "s"
-          },
-          "attachmentRef": "occurrence-1",
-          "transferId": "transfer-1",
-          "cancel": true
-        }
-      },
-      "hex": "9214240a060a0168120173120c6f6363757272656e63652d311a0a7472616e736665722d312001"
+      "hex": "82148b020a88020a060a0168120173120c6f6363757272656e63652d311a0a746578742f706c61696e22086e6f74652e74787428043212088080401080e003180220b0ea0128c0a9073a0a7472616e736665722d314080d095ffbc314ab0010a5e0a203031323334353637383961626364656630313233343536373839616263646566120d6163636573732d6e6f64652d3118142220000000000000000000000000000000000000000000000000000000000000000028e0a499ffbc313004122007070707070707070707070707070707070707070707070707070707070707071a080909090909090909222001010101010101010101010101010101010101010101010101010101010101012804"
     },
     {
       "caseId": "typed-request-transport",

@@ -373,3 +373,65 @@ func TestCleanupMetricsRecordBatchesAndBacklog(t *testing.T) {
 	nilMetrics.CleanupBatch("bodies", 1)
 	nilMetrics.CleanupBacklog()
 }
+
+func TestHTTPRouteMetricsClassifyStatusAndBoundUnknownRoutes(t *testing.T) {
+	metrics := NewMetrics()
+	const route = "/v1/hosts/{host_id}"
+	metrics.ObserveHTTPRoute(route, 200, time.Millisecond)
+	metrics.ObserveHTTPRoute(route, 304, time.Millisecond)
+	metrics.ObserveHTTPRoute(route, 404, time.Millisecond)
+	metrics.ObserveHTTPRoute(route, 503, time.Millisecond)
+	metrics.ObserveHTTPRoute("", 100, time.Millisecond)
+	for _, class := range []string{"2xx", "3xx", "4xx", "5xx"} {
+		if value := testutil.ToFloat64(metrics.HTTPRouteResponses.WithLabelValues(route, class)); value != 1 {
+			t.Errorf("responses in %s = %v, want 1", class, value)
+		}
+	}
+	if value := testutil.ToFloat64(metrics.HTTPRouteResponses.WithLabelValues("unmatched", "other")); value != 1 {
+		t.Errorf("unmatched responses = %v, want 1", value)
+	}
+	if count := testutil.CollectAndCount(metrics.HTTPRouteDuration); count != 2 {
+		t.Errorf("route latency series = %d, want 2", count)
+	}
+}
+
+func TestRelayMetricsReportOnlyBoundedOutcomesAndAggregateWork(t *testing.T) {
+	metrics := NewMetrics()
+	metrics.AttachmentPlanned(true)
+	metrics.AttachmentPlanned(false)
+	metrics.RelayVerifyOutcome("mismatch")
+	metrics.RelayVerifyOutcome("unexpected-value")
+	metrics.S3PayloadStorage(8, 4, -1, 12, 2, 1, 3, 4, -0.5)
+	metrics.NoticeBacklog(3, 2)
+	if value := testutil.ToFloat64(metrics.NoticeOldestAge); value != 2 {
+		t.Errorf("age of oldest notice = %v, want 2", value)
+	}
+	metrics.NoticeBacklog(-1, -1)
+	metrics.NoticePublishRetry()
+	for _, item := range []struct {
+		name  string
+		value float64
+		want  float64
+	}{
+		{"attachment plan success", testutil.ToFloat64(metrics.AttachmentPlans.WithLabelValues("ok")), 1},
+		{"attachment plan failure", testutil.ToFloat64(metrics.AttachmentPlans.WithLabelValues("error")), 1},
+		{"verification mismatch", testutil.ToFloat64(metrics.RelayVerifyOutcomes.WithLabelValues("mismatch")), 1},
+		{"normalized verification failure", testutil.ToFloat64(metrics.RelayVerifyOutcomes.WithLabelValues("error")), 1},
+		{"S3 ready bytes", testutil.ToFloat64(metrics.S3PayloadReadyBytes), 8},
+		{"S3 reserved bytes", testutil.ToFloat64(metrics.S3PayloadReservedBytes), 4},
+		{"S3 charged bytes", testutil.ToFloat64(metrics.S3PayloadChargedBytes), 12},
+		{"S3 expired bytes", testutil.ToFloat64(metrics.S3PayloadExpiredBytes), 0},
+		{"S3 ready objects", testutil.ToFloat64(metrics.S3PayloadObjects.WithLabelValues("ready")), 2},
+		{"S3 reserved objects", testutil.ToFloat64(metrics.S3PayloadObjects.WithLabelValues("reserved")), 1},
+		{"S3 active uploads", testutil.ToFloat64(metrics.S3PayloadActiveUploads), 3},
+		{"S3 pending cleanup", testutil.ToFloat64(metrics.S3PayloadPendingCleanup), 4},
+		{"S3 backlog seconds", testutil.ToFloat64(metrics.S3PayloadExpiredBacklog), 0},
+		{"pending notices", testutil.ToFloat64(metrics.NoticePending), 0},
+		{"oldest notice seconds", testutil.ToFloat64(metrics.NoticeOldestAge), 0},
+		{"notice publication retries", testutil.ToFloat64(metrics.NoticePublishRetries), 1},
+	} {
+		if item.value != item.want {
+			t.Errorf("%s = %v, want %v", item.name, item.value, item.want)
+		}
+	}
+}

@@ -40,7 +40,7 @@ internal fun guardParts(guard: Guard): Pair<Long, String>? {
 
 internal class ModelsQueueAdapter(private val owner: AndroidCore) : ModelsQueuePort {
     override suspend fun modelCatalog(scope: SessionRef): Outcome<ModelCatalog> = outcomeOf {
-        val catalog = owner.core().modelCatalog(scope.host.hostId.value)
+        val catalog = owner.core().sessionModelCatalog(scope.host.hostId.value, scope.sessionId.value)
         val models = catalog.providers.flatMap { provider ->
             provider.models.map { model ->
                 ModelInfo(

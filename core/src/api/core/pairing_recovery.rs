@@ -1,7 +1,9 @@
 //! The only retained FINISH request lives in SecretStore, never config or logs.
 use super::*;
 use serde::{Deserialize, Serialize};
-use whalerein_proto::{PairingClaimRequest, PairingPhase};
+use whalerein_proto::{
+    ErrorCode, PairingClaimRequest, PairingClaimResponse, PairingClaimStatus, PairingPhase,
+};
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct PendingPairing {
@@ -33,11 +35,14 @@ fn pairing_terminal(error: &CoreError) -> bool {
         || matches!(
             error,
             CoreError::Api {
-                code: Some(whalerein_proto::ErrorCode::Expired),
+                code: Some(ErrorCode::Expired | ErrorCode::ApprovalRejected),
                 ..
             }
         )
 }
+
+const PAIRING_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const PAIRING_POLL_LIMIT: Duration = Duration::from_secs(600);
 
 impl Core {
     /// Return minimal durable records of pairings that committed but can no longer be recovered.
@@ -95,6 +100,82 @@ impl Core {
         records.retain(|item| !(item.host_id == host_id && item.status == "confirmed"));
         if records.len() != before {
             let _ = self.save_pairing_history(device_id, &mut records);
+        }
+    }
+
+    /// Replay only the retained FINISH until we get its first answer, then
+    /// observe the same authenticated claim without submitting Noise again.
+    pub(super) async fn await_standalone_approval(
+        &self,
+        access: &AccessClient,
+        pending: &PendingPairing,
+    ) -> CoreResult<PairingClaimResponse> {
+        let mut request = pending.finish.clone();
+        let mut deadline = tokio::time::Instant::now() + PAIRING_POLL_LIMIT;
+        loop {
+            let response = tokio::time::timeout_at(deadline, access.pair_claim(&request)).await;
+            match response {
+                Ok(Ok(reply)) => {
+                    if reply.claim_id != request.claim_id
+                        || reply.host_id != pending.config.host_id
+                        || reply.device_id != request.device_id
+                        || reply.phase != request.phase
+                    {
+                        return Err(CoreError::Security(
+                            "pairing status response mismatch".into(),
+                        ));
+                    }
+                    if reply.protocol_version != whalerein_proto::PROTOCOL_VERSION {
+                        return Err(CoreError::ProtocolIncompatible);
+                    }
+                    match PairingClaimStatus::try_from(reply.status).unwrap_or_default() {
+                        PairingClaimStatus::Committed => return Ok(reply),
+                        PairingClaimStatus::Rejected => {
+                            return Err(CoreError::Api {
+                                code: Some(ErrorCode::ApprovalRejected),
+                                message: "the Host owner rejected the pairing request".into(),
+                            });
+                        }
+                        PairingClaimStatus::Expired => {
+                            return Err(CoreError::Api {
+                                code: Some(ErrorCode::Expired),
+                                message: "the pairing request expired".into(),
+                            });
+                        }
+                        PairingClaimStatus::PendingApproval
+                        | PairingClaimStatus::ApprovedPendingCommit => {
+                            if request.phase == PairingPhase::Finish as i32 {
+                                let remaining = reply
+                                    .expires_at_unix_ms
+                                    .saturating_sub(crate::util::now_unix_ms())
+                                    .max(0) as u64;
+                                deadline = deadline.min(
+                                    tokio::time::Instant::now() + Duration::from_millis(remaining),
+                                );
+                            }
+                        }
+                        PairingClaimStatus::Unspecified => {
+                            return Err(CoreError::ProtocolIncompatible);
+                        }
+                    }
+                }
+                Ok(Err(error)) => {
+                    let retryable = error.is_retryable_transport();
+                    let error = CoreError::from_pairing_access(error);
+                    let polling = request.phase == PairingPhase::Status as i32;
+                    if !polling
+                        || (!retryable && !matches!(error, CoreError::PairingCommittedUnconfirmed))
+                    {
+                        return Err(error);
+                    }
+                }
+                Err(_) => return Err(CoreError::Timeout),
+            }
+            request.phase = PairingPhase::Status as i32;
+            if tokio::time::Instant::now() + PAIRING_POLL_INTERVAL >= deadline {
+                return Err(CoreError::Timeout);
+            }
+            tokio::time::sleep(PAIRING_POLL_INTERVAL).await;
         }
     }
 
@@ -498,10 +579,9 @@ impl Core {
             roots.as_deref(),
             self.diagnostics.clone(),
         )?;
-        let reply = match access.pair_claim(&pending.finish).await {
+        let reply = match self.await_standalone_approval(&access, &pending).await {
             Ok(reply) => reply,
             Err(error) => {
-                let error = CoreError::from_pairing_access(error);
                 self.settle_pairing_terminal(&pending, &error)?;
                 return Err(error);
             }
@@ -510,7 +590,6 @@ impl Core {
             || reply.host_id != pending.config.host_id
             || reply.device_id != identity.device_id
             || reply.device_token != pending.finish.device_token
-            || reply.phase != PairingPhase::Finish as i32
             || reply.protocol_version != whalerein_proto::PROTOCOL_VERSION
             || reply.device_public_key != pending.device_public_key
         {
@@ -518,7 +597,7 @@ impl Core {
                 "pairing recovery response mismatch".into(),
             ));
         }
-        if !crate::pairing::is_valid_host_grant_id(&reply.grant_id) {
+        if reply.grant_id.is_empty() || !crate::pairing::is_valid_host_grant_id(&reply.grant_id) {
             return Err(crate::pairing::PairingError::InvalidGrantId.into());
         }
         self.record_pairing_confirmation_if_observed(&pending)?;

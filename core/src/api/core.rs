@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use url::Url;
 use whalerein_proto::{
-    ApprovalDecision, GetApproval, GetSession, Interrupt, ListSessions, RequestPayload,
-    ResolveApproval, ResponsePayload, SendMessage,
+    ApprovalDecision, GetApproval, GetSession, Interrupt, ListModels, ListSessions, ListSources,
+    RequestPayload, ResolveApproval, ResponsePayload, SendMessage,
 };
 
 use super::config::{ConfigStore, PersistedConfig};
@@ -22,7 +22,8 @@ use super::types::{
     HostCapabilities, HostInfo, ModelCatalog, ModelChoice, ModelSelectionReceipt, OnlineStatus,
     PairingOutcome, PairingPrompt, PendingCommand, PendingQueue, PendingQueueAction,
     QuestionAnswer, QuestionBatchInfo, QuestionPageInfo, QuestionPhase, RevocationOutcome,
-    RevocationRetention, SessionList, SessionModel, SessionSummary,
+    RevocationRetention, RuntimeSnapshot, SessionList, SessionModel, SessionSummary, SourceCatalog,
+    SourceInstance,
 };
 use crate::access::{AccessClient, HostDirectoryPreview, MqttSettings};
 use crate::api::{
@@ -111,6 +112,45 @@ fn bounded_approval_host_candidates(hosts: &[HostInfo]) -> String {
     shown
 }
 
+/// Deny an operation this client has not classified before any dispatch.
+///
+/// New routed operations are added to the classification set explicitly. An
+/// empty payload is the only representable unclassified request, and it must
+/// never reach a Host.
+fn require_classified_payload(payload: &RequestPayload) -> CoreResult<()> {
+    if payload.payload.is_none() {
+        return Err(CoreError::Unsupported);
+    }
+    Ok(())
+}
+
+/// Bounded, secret-free candidate list for an ambiguous instance choice.
+fn bounded_instance_candidates(instances: &[&SourceInstance]) -> String {
+    const MAX_INSTANCES: usize = 8;
+    const MAX_CHARS: usize = 64;
+    let mut shown = instances
+        .iter()
+        .take(MAX_INSTANCES)
+        .map(|instance| {
+            let label = if instance.name.trim().is_empty() {
+                instance.agent_id.as_str()
+            } else {
+                instance.name.as_str()
+            };
+            format!(
+                "{} ({})",
+                instance.agent_id,
+                label.chars().take(MAX_CHARS).collect::<String>()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if instances.len() > MAX_INSTANCES {
+        shown.push_str(&format!(" and {} more", instances.len() - MAX_INSTANCES));
+    }
+    shown
+}
+
 /// Convert a Core question phase to its wire value for a guarded answer.
 fn wire_question_phase(phase: QuestionPhase) -> i32 {
     match phase {
@@ -121,6 +161,17 @@ fn wire_question_phase(phase: QuestionPhase) -> i32 {
     }
 }
 
+/// One redacted capture plus the Host whose runtime facts it includes.
+///
+/// The capture is keyed by Host so a later request for a different Host cannot
+/// reuse a previous Host's runtime view, and a local-only capture (no Host
+/// query) cannot satisfy a Host-aware request.
+struct DiagnosticCapture {
+    /// `Some` only when this capture queried that Host's runtime snapshot.
+    host_id: Option<String>,
+    snapshot: Arc<DiagnosticsSnapshot>,
+}
+
 #[derive(Clone)]
 pub struct Core {
     options: CoreOptions,
@@ -128,7 +179,7 @@ pub struct Core {
     pub(crate) runtime: Arc<Runtime>,
     pub(crate) diagnostics: Arc<Diagnostics>,
     /// The one immutable redacted capture consumed by preview, save and share.
-    diagnostic_capture: Arc<Mutex<Option<Arc<DiagnosticsSnapshot>>>>,
+    diagnostic_capture: Arc<Mutex<Option<DiagnosticCapture>>>,
     #[cfg(any(test, feature = "test-support"))]
     fail_diagnostic_capture: Arc<AtomicBool>,
     identity: Arc<Mutex<Option<Arc<crate::security::device::DeviceIdentity>>>>,
@@ -138,6 +189,10 @@ pub struct Core {
     /// One device connection per Host, independent of any session.
     connections: Arc<crate::connection::HostConnections>,
     pub(crate) attachments: Arc<crate::attachments::Downloads>,
+    /// Latest `SourceCatalog` per Host. The catalog is authority-scoped and
+    /// keyed by Host plus its advertised visibility generation; an older
+    /// generation can never roll a newer cached view back.
+    source_catalogs: Arc<Mutex<std::collections::HashMap<String, SourceCatalog>>>,
     instance: Option<Arc<Instance>>,
     /// Platform anchors supplied as data by a client that must extract them
     /// from a store Rust cannot enumerate. System mode uses them instead of
@@ -245,6 +300,11 @@ impl Core {
     /// Create or replace a validated configuration using the shared typed contract.
     pub fn write_config(config_path: &Path, config: &ClientConfig) -> CoreResult<()> {
         Instance::write(config_path, config)
+    }
+
+    /// Initialize a configuration without overwriting a concurrently created file.
+    pub fn create_config(config_path: &Path, config: &ClientConfig) -> CoreResult<bool> {
+        Instance::create(config_path, config)
     }
 
     /// Validate one configuration with the same rules as [`Core::open`].
@@ -372,6 +432,7 @@ impl Core {
             watch_active: Arc::new(AtomicBool::new(false)),
             connections: Arc::new(crate::connection::HostConnections::new()),
             attachments: Arc::new(crate::attachments::Downloads::new()),
+            source_catalogs: Arc::new(Mutex::new(std::collections::HashMap::new())),
             instance,
             platform_roots: platform_roots.map(Arc::new),
             #[cfg(test)]
@@ -915,7 +976,24 @@ impl Core {
         .with_cloud_session(region.id, self.options.secrets.clone()))
     }
 
-    async fn access_client(&self) -> CoreResult<AccessClient> {
+    pub(crate) async fn check_managed_host_authority(
+        &self,
+        host_id: &str,
+        region: crate::account::native::RegionalSession,
+    ) -> CoreResult<()> {
+        let origin = region
+            .permission
+            .as_ref()
+            .ok_or(CoreError::AuthenticationRequired)?
+            .access_origin
+            .clone();
+        self.regional_access(origin, region)?
+            .host_authority(host_id)
+            .await
+            .map_err(CoreError::from)
+    }
+
+    pub(crate) async fn access_client(&self) -> CoreResult<AccessClient> {
         let config = self.require_config()?;
         let base = Url::parse(&config.access_url)
             .map_err(|_| CoreError::Config("invalid Access URL".into()))?;
@@ -1471,6 +1549,71 @@ impl Core {
         }
     }
 
+    /// A new managed App session may reach the broker before its first
+    /// signed Host authority arrives. Retry only an explicit broker refusal
+    /// while Access still confirms the exact Host grant.
+    pub(crate) async fn ready_host_transport<T>(
+        &self,
+        host_id: &str,
+        regional: Option<crate::account::native::RegionalSession>,
+        cancellation: &Cancellation,
+        prepare: impl Fn(&Arc<crate::connection::HostConnection>) -> T,
+    ) -> CoreResult<(Arc<crate::connection::HostConnection>, T)> {
+        let expected = self.cloud_session_id()?;
+        let connection = self.host_connection_with(host_id, regional.clone()).await?;
+        let prepared = prepare(&connection);
+        let Some(regional) = regional else {
+            self.wait_host_transport(host_id, &connection, cancellation)
+                .await?;
+            return Ok((connection, prepared));
+        };
+        match connection.wait_ready(cancellation).await {
+            Ok(()) => return Ok((connection, prepared)),
+            Err(CoreError::Unauthorized) => {}
+            Err(error) => return Err(error),
+        }
+        drop(prepared);
+        let pending = async {
+            let mut delays = [250, 500, 1000, 2000, 3000].into_iter();
+            loop {
+                if self.cloud_session_id()? != expected {
+                    return Err(CoreError::AuthenticationRequired);
+                }
+                self.check_managed_host_authority(host_id, regional.clone())
+                    .await?;
+                let Some(delay) = delays.next() else {
+                    return Err(CoreError::Unavailable(
+                        "waiting for the Hub to receive this Device's broker authorization".into(),
+                    ));
+                };
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                if self.cloud_session_id()? != expected {
+                    return Err(CoreError::AuthenticationRequired);
+                }
+                let connection = self
+                    .host_connection_with(host_id, Some(regional.clone()))
+                    .await?;
+                let prepared = prepare(&connection);
+                match connection.wait_ready(cancellation).await {
+                    Ok(()) if self.cloud_session_id()? == expected => {
+                        return Ok((connection, prepared));
+                    }
+                    Ok(()) => return Err(CoreError::AuthenticationRequired),
+                    Err(CoreError::Unauthorized) => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        tokio::select! {
+            _ = cancellation.cancelled() => Err(CoreError::Cancelled),
+            result = tokio::time::timeout(Duration::from_secs(9), pending) => {
+                result.unwrap_or_else(|_| Err(CoreError::Unavailable(
+                    "waiting for the Hub to receive this Device's broker authorization".into(),
+                )))
+            }
+        }
+    }
+
     pub(crate) async fn ensure_channel(
         &self,
         host_id: &str,
@@ -1530,8 +1673,13 @@ impl Core {
             // Ordering: the authorized MQTT subscription and receive-budget
             // readiness come first; pinned Noise then travels on the same
             // connection's query/reply lane.
-            let connection = self.host_connection(host_id).await?;
-            self.wait_host_transport(host_id, &connection, &Cancellation::new())
+            let (connection, ()) = self
+                .ready_host_transport(
+                    host_id,
+                    self.cloud_transport().await?,
+                    &Cancellation::new(),
+                    |_| (),
+                )
                 .await
                 .inspect_err(|error| {
                     self.diagnostics.record_stage(
@@ -1605,6 +1753,7 @@ impl Core {
         let expected_session = self.cloud_session_id()?;
         let result = async {
             self.ensure_authorized_host(host_id)?;
+            require_classified_payload(&payload)?;
             let config = self.require_config()?;
             let channel = self.ensure_channel(host_id, false).await?;
             require_payload_capability(&self.runtime, host_id, &payload, &self.diagnostics)?;
@@ -1669,6 +1818,10 @@ impl Core {
     fn request_payload_name(payload: &RequestPayload) -> &'static str {
         match payload.payload {
             Some(whalerein_proto::request_payload::Payload::ListSessions(_)) => "list_sessions",
+            Some(whalerein_proto::request_payload::Payload::ListSources(_)) => "list_sources",
+            Some(whalerein_proto::request_payload::Payload::GetRuntimeSnapshot(_)) => {
+                "get_runtime_snapshot"
+            }
             Some(whalerein_proto::request_payload::Payload::GetSession(_)) => "get_session",
             Some(whalerein_proto::request_payload::Payload::GetApproval(_)) => "get_approval",
             Some(whalerein_proto::request_payload::Payload::GetCommandResult(_)) => {
@@ -1718,10 +1871,6 @@ impl Core {
             }
             Some(whalerein_proto::request_payload::Payload::ForkSession(_)) => "fork_session",
             Some(whalerein_proto::request_payload::Payload::OpenAttachment(_)) => "open_attachment",
-            Some(whalerein_proto::request_payload::Payload::PullAttachment(_)) => "pull_attachment",
-            Some(whalerein_proto::request_payload::Payload::CloseAttachment(_)) => {
-                "close_attachment"
-            }
             None => "unspecified",
         }
     }
@@ -1750,6 +1899,7 @@ impl Core {
         let expected_session = self.cloud_session_id()?;
         let submitted_ns = self.diagnostics.bench().now_ns();
         let result = async {
+            require_classified_payload(&payload)?;
             let config = self.require_config()?;
             let channel = self.ensure_channel(host_id, false).await?;
             require_payload_capability(&self.runtime, host_id, &payload, &self.diagnostics)?;
@@ -2106,10 +2256,10 @@ impl Core {
             let config = self.require_config()?;
             load_or_create_cache_key(&self.options.secrets, &config.device_id)?;
             match self.hosts().await {
-                Ok(hosts)
-                    if parsed.access_url.as_str() == config.access_url
-                        && (parsed.host_id != config.host_id
-                            || !hosts.iter().any(|host| host.host_id == parsed.host_id)) => {}
+                // A signed invitation on the same Access origin starts a
+                // fresh proof. The Host decides whether its old grant is
+                // active, even while Access is awaiting the revocation.
+                Ok(_) if parsed.access_url.as_str() == config.access_url => {}
                 Ok(_) => return Err(CoreError::Conflict("client is already paired".into())),
                 Err(CoreError::Revoked | CoreError::RevokedRetentionUnverified) => {
                     self.runtime.accept_pairing()
@@ -2280,14 +2430,20 @@ impl Core {
             admission_epoch: pairing_epoch.clone(),
         };
         self.save_pending_pairing(&pending, pairing_marker.as_deref())?;
-        let finish_response = match access.pair_claim(&finish).await {
+        let finish_response = match self.await_standalone_approval(&access, &pending).await {
             Ok(reply) => reply,
             Err(error) => {
-                let error = CoreError::from_pairing_access(error);
                 self.settle_pairing_terminal(&pending, &error)?;
                 return Err(error);
             }
         };
+        if finish_response.device_public_key != pending.device_public_key
+            || finish_response.grant_id.is_empty()
+        {
+            return Err(CoreError::Security(
+                "pairing activation response mismatch".into(),
+            ));
+        }
         let completion = session.complete(&finish_response)?;
         #[cfg(feature = "protocol-testing")]
         if let Some(path) = std::env::var_os("WHALEREIN_TEST_PAIR_BEFORE_CONFIG_BARRIER") {
@@ -2445,6 +2601,48 @@ impl Core {
         }
     }
 
+    /// Wait for an already-paired Host to admit the Device over MQTT and
+    /// establish its authenticated Host channel. Timing out leaves the durable
+    /// pairing available for another connection attempt.
+    pub async fn await_paired_host_ready(
+        &self,
+        host_id: &str,
+        timeout: Duration,
+    ) -> CoreResult<()> {
+        self.ensure_authorized_host(host_id)?;
+        tokio::time::timeout(timeout, async {
+            self.ready_host_transport(
+                host_id,
+                self.cloud_transport().await?,
+                &Cancellation::new(),
+                |_| (),
+            )
+            .await?;
+            self.ensure_channel(host_id, false).await?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| CoreError::Timeout)?
+    }
+
+    /// Refresh the authoritative connection of one Host for presentation.
+    ///
+    /// This is the single resolution path for `host list` and `host status`:
+    /// the live probe runs first, and a failed probe yields the last-known
+    /// snapshot instead of discarding a real state. The returned error code is
+    /// the probe failure, if any. `(None, None)` means the Host was neither
+    /// probed nor ever connected, so callers must present `unknown`; they must
+    /// never substitute the Cloud directory's presence.
+    pub async fn observe_host_connection(
+        &self,
+        host_id: &str,
+    ) -> (Option<ConnectionSnapshot>, Option<&'static str>) {
+        match self.connect_host(host_id).await {
+            Ok(snapshot) => (Some(snapshot), None),
+            Err(error) => (self.connection_snapshot(host_id), Some(error.code())),
+        }
+    }
+
     /// Open the connection without waiting for it, for a background monitor.
     /// Test-only: exercise the production MQTT query lane.
     #[cfg(test)]
@@ -2525,50 +2723,180 @@ impl Core {
     }
 
     pub async fn sessions(&self, host_id: &str) -> CoreResult<SessionList> {
+        self.sessions_for(host_id, None).await
+    }
+
+    /// List sessions, optionally filtered to one shared instance. The filter
+    /// is resolved and validated before the request leaves the device; the
+    /// cache still keys rows by `(host_id, public session_id)`.
+    pub async fn sessions_for(
+        &self,
+        host_id: &str,
+        instance_id: Option<&str>,
+    ) -> CoreResult<SessionList> {
         self.ensure_authorized_host(host_id)?;
-        let payload = RequestPayload {
-            payload: Some(whalerein_proto::request_payload::Payload::ListSessions(
-                ListSessions {},
-            )),
-        };
-        match self.query(host_id, payload).await {
-            Ok(response) => {
-                let list = match response.payload {
-                    Some(whalerein_proto::response_payload::Payload::SessionList(list)) => list,
-                    _ => return Err(CoreError::Internal("unexpected query response".into())),
-                };
-                let mut sessions: Vec<SessionSummary> =
-                    list.sessions.into_iter().map(Into::into).collect();
-                crate::cache::sort_sessions(&mut sessions);
-                // A complete remote listing replaces the cached one, so
-                // deleted/archived sessions cannot survive offline.
-                self.cache()?
-                    .replace_sessions(host_id, &sessions, "remote", true)?;
-                Ok(SessionList {
-                    sessions,
-                    source: "remote".into(),
-                    complete: true,
-                })
-            }
-            Err(error)
-                if matches!(
-                    error,
-                    CoreError::HostOffline | CoreError::Timeout | CoreError::Unavailable(_)
-                ) =>
-            {
-                let sync = self.sync_service()?;
-                let sessions = sync.load_sessions(host_id)?;
-                if sessions.is_empty() {
-                    return Err(error);
+        if let Some(selector) = instance_id {
+            let id = match self.list_sources(host_id).await {
+                Ok(catalog) => catalog.resolve_agent(selector)?.agent_id.clone(),
+                Err(error) if session_inventory_unavailable(&error) => {
+                    let cached_id = self.cached_sources(host_id).and_then(|catalog| {
+                        catalog
+                            .resolve_agent(selector)
+                            .ok()
+                            .map(|agent| agent.agent_id.clone())
+                    });
+                    return self.cached_session_inventory(
+                        host_id,
+                        cached_id.as_deref().or(Some(selector)),
+                        error,
+                    );
                 }
+                Err(error) => return Err(error),
+            };
+            return self.query_sessions(host_id, Some(&id)).await;
+        }
+        match self.query_sessions(host_id, None).await {
+            Err(error) if matches!(error.code(), "selection_required" | "instance_unavailable") => {
+                let catalog = self.list_sources(host_id).await?;
+                let mut sessions = Vec::new();
+                let mut complete = true;
+                let mut remote = false;
+                let mut cached = false;
+                for instance in &catalog.instances {
+                    match self.query_sessions(host_id, Some(&instance.agent_id)).await {
+                        Ok(list) => {
+                            remote |= list.source == "remote";
+                            cached |= list.source == "cache";
+                            complete &= list.complete;
+                            sessions.extend(list.sessions);
+                        }
+                        Err(error)
+                            if session_inventory_unavailable(&error)
+                                || error.code() == "instance_unavailable" =>
+                        {
+                            complete = false
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                if !remote && !cached && !complete {
+                    return Err(CoreError::Unavailable(
+                        "No Agent session inventory could be read".into(),
+                    ));
+                }
+                crate::cache::sort_sessions(&mut sessions);
+                let source = match (remote, cached) {
+                    (true, true) => "mixed",
+                    (false, true) => "cache",
+                    _ => "remote",
+                };
                 Ok(SessionList {
                     sessions,
-                    source: "cache".into(),
-                    complete: false,
+                    source: source.into(),
+                    complete,
                 })
             }
-            Err(error) => Err(error),
+            result => result,
         }
+    }
+
+    fn cached_session_inventory(
+        &self,
+        host_id: &str,
+        agent_id: Option<&str>,
+        error: CoreError,
+    ) -> CoreResult<SessionList> {
+        let mut sessions = self.sync_service()?.load_sessions(host_id)?;
+        if let Some(agent_id) = agent_id {
+            sessions.retain(|session| session.instance_id == agent_id);
+        }
+        if sessions.is_empty() {
+            return Err(error);
+        }
+        Ok(SessionList {
+            sessions,
+            source: "cache".into(),
+            complete: false,
+        })
+    }
+
+    async fn query_sessions(
+        &self,
+        host_id: &str,
+        instance_filter: Option<&str>,
+    ) -> CoreResult<SessionList> {
+        let mut all_sessions = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut first_page = true;
+        for _ in 0..100 {
+            let payload = RequestPayload {
+                payload: Some(whalerein_proto::request_payload::Payload::ListSessions(
+                    ListSessions {
+                        instance_id: instance_filter.map(str::to_owned),
+                        cursor: cursor.clone(),
+                        limit: 200,
+                    },
+                )),
+            };
+            match self.query(host_id, payload).await {
+                Ok(response) => {
+                    let list = match response.payload {
+                        Some(whalerein_proto::response_payload::Payload::SessionList(list)) => list,
+                        _ => return Err(CoreError::Internal("unexpected query response".into())),
+                    };
+                    if instance_filter.is_some_and(|agent_id| {
+                        list.sessions
+                            .iter()
+                            .any(|session| session.instance_id != agent_id)
+                    }) {
+                        return Err(CoreError::Internal(
+                            "session inventory crossed Agent scope".into(),
+                        ));
+                    }
+                    all_sessions.extend(list.sessions.into_iter().map(Into::into));
+                    let next = list.next_cursor.filter(|next| {
+                        !next.is_empty() && cursor.as_deref() != Some(next.as_str())
+                    });
+                    match next {
+                        Some(next) => {
+                            cursor = Some(next);
+                            first_page = false;
+                        }
+                        None => {
+                            let mut sessions: Vec<SessionSummary> = all_sessions;
+                            crate::cache::sort_sessions(&mut sessions);
+                            // A complete remote listing replaces the cached one, so
+                            // deleted/archived sessions cannot survive offline.
+                            let cache = self.cache()?;
+                            match instance_filter {
+                                Some(agent_id) => cache.replace_sessions_for(
+                                    host_id,
+                                    Some(agent_id),
+                                    &sessions,
+                                    "remote",
+                                    true,
+                                )?,
+                                None => {
+                                    cache.replace_sessions(host_id, &sessions, "remote", true)?
+                                }
+                            }
+                            return Ok(SessionList {
+                                sessions,
+                                source: "remote".into(),
+                                complete: true,
+                            });
+                        }
+                    }
+                }
+                Err(error) if first_page && session_inventory_unavailable(&error) => {
+                    return self.cached_session_inventory(host_id, instance_filter, error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(CoreError::Internal(
+            "session list pagination did not converge".into(),
+        ))
     }
 
     /// Alias kept for the architecture's `listSessions()` shape.
@@ -2577,14 +2905,209 @@ impl Core {
         self.sessions(host_id).await
     }
 
+    /// Negotiated routed-source contract version for one Host.
+    ///
+    /// Zero means the peer advertised no routed contract; base session
+    /// operations keep working against it, but routed operations refuse.
+    #[must_use]
+    pub fn routing_version(&self, host_id: &str) -> u32 {
+        self.runtime.routing_version(host_id)
+    }
+
+    /// Cached catalog for one Host, or `None` when none was fetched in this
+    /// process. The value is authority-scoped and never shared across Hosts.
+    #[must_use]
+    pub fn cached_sources(&self, host_id: &str) -> Option<SourceCatalog> {
+        self.source_catalogs
+            .lock()
+            .expect("source catalog lock")
+            .get(host_id)
+            .cloned()
+    }
+
+    /// Store a catalog only when it advances the visibility generation.
+    ///
+    /// A delayed page from an older generation can never roll back the view
+    /// this client already has for the Host.
+    fn store_source_catalog(&self, host_id: &str, catalog: SourceCatalog) -> SourceCatalog {
+        let mut catalogs = self.source_catalogs.lock().expect("source catalog lock");
+        if let Some(current) = catalogs.get(host_id) {
+            if current.visibility_generation > catalog.visibility_generation {
+                return current.clone();
+            }
+        }
+        catalogs.insert(host_id.to_owned(), catalog.clone());
+        catalog
+    }
+
+    /// Fetch the checked source catalog from one Host and cache it.
+    ///
+    /// The catalog requires the caller's read right and the routed contract;
+    /// a peer that advertises no routed contract fails before any source
+    /// disclosure. Fetching a catalog grants no mutation or approval right.
+    pub async fn list_sources(&self, host_id: &str) -> CoreResult<SourceCatalog> {
+        self.ensure_authorized_host(host_id)?;
+        let negotiated = self.ensure_routing_version(host_id).await?;
+        if negotiated == 0 {
+            return Err(CoreError::ProtocolIncompatible);
+        }
+        let response = self
+            .query(
+                host_id,
+                RequestPayload {
+                    payload: Some(whalerein_proto::request_payload::Payload::ListSources(
+                        ListSources {},
+                    )),
+                },
+            )
+            .await
+            .map_err(|error| match error.code() {
+                // A routed peer that cannot answer its own catalog is speaking
+                // an unsupported contract, not exposing a transient failure.
+                "unsupported_capability" | "invalid_argument" => CoreError::ProtocolIncompatible,
+                _ => error,
+            })?;
+        let catalog = match response.payload {
+            Some(whalerein_proto::response_payload::Payload::SourceCatalog(catalog)) => {
+                SourceCatalog::from(catalog)
+            }
+            _ => {
+                return Err(CoreError::Internal(
+                    "unexpected source catalog response".into(),
+                ))
+            }
+        };
+        // The catalog must name the contract this channel negotiated. A
+        // mismatch is rejected before any instance is used.
+        if catalog.routing_version != negotiated {
+            return Err(CoreError::ProtocolIncompatible);
+        }
+        Ok(self.store_source_catalog(host_id, catalog))
+    }
+
+    /// Read the Host's canonical, display-safe runtime snapshot.
+    ///
+    /// This is one diagnostics query: the returned value is the exact document
+    /// the Host serves to `/debug/state`, not a client probe or directory
+    /// inference. A Host that cannot answer is an explicit `unavailable` or
+    /// protocol error rather than an empty report.
+    pub async fn runtime_snapshot(&self, host_id: &str) -> CoreResult<RuntimeSnapshot> {
+        let response = self
+            .query(
+                host_id,
+                RequestPayload {
+                    payload: Some(
+                        whalerein_proto::request_payload::Payload::GetRuntimeSnapshot(
+                            whalerein_proto::GetRuntimeSnapshot {},
+                        ),
+                    ),
+                },
+            )
+            .await?;
+        let view = match response.payload {
+            Some(whalerein_proto::response_payload::Payload::RuntimeSnapshot(view)) => view,
+            None => {
+                return Err(CoreError::Internal(
+                    "Host returned no runtime snapshot".into(),
+                ))
+            }
+            _ => {
+                return Err(CoreError::Internal(
+                    "unexpected Host runtime snapshot response".into(),
+                ))
+            }
+        };
+        RuntimeSnapshot::from_wire_json(&view.snapshot)
+            // A Host that serves a document this Core cannot decode is speaking
+            // an unsupported diagnostics contract, not experiencing a transient
+            // internal failure. Terminal `protocol_version_incompatible` (exit
+            // 9, `upgrade`) tells the user to align client and Host versions.
+            .map_err(|_| CoreError::ProtocolIncompatible)
+    }
+
+    /// Ensure the channel is negotiated and return its routed version.
+    async fn ensure_routing_version(&self, host_id: &str) -> CoreResult<u32> {
+        self.ensure_authorized_host(host_id)?;
+        let _ = self.ensure_channel(host_id, false).await?;
+        Ok(self.runtime.routing_version(host_id))
+    }
+
+    /// Resolve an optional instance selector before any source dispatch.
+    ///
+    /// * A legacy peer (`routing_version = 0`) accepts only an empty selector;
+    ///   a named instance is a protocol mismatch.
+    /// * A routed peer resolves zero (unavailable), one (used directly) or
+    ///   several (selection required) eligible instances.
+    /// * A named instance must exist in the checked catalog and be online.
+    async fn select_instance(
+        &self,
+        host_id: &str,
+        selector: Option<&str>,
+    ) -> CoreResult<Option<String>> {
+        let version = self.ensure_routing_version(host_id).await?;
+        let selector = selector.map(str::trim).filter(|value| !value.is_empty());
+        let Some(selector) = selector else {
+            if version == 0 {
+                return Ok(None);
+            }
+            let catalog = self.list_sources(host_id).await?;
+            let eligible = catalog.eligible();
+            return match eligible.as_slice() {
+                [] => Err(CoreError::InstanceUnavailable {
+                    instance_id: "none eligible".into(),
+                }),
+                [single] => Ok(Some(single.agent_id.clone())),
+                many => Err(CoreError::SelectionRequired {
+                    candidates: bounded_instance_candidates(many),
+                }),
+            };
+        };
+        if version == 0 {
+            return Err(CoreError::ProtocolIncompatible);
+        }
+        let catalog = self.list_sources(host_id).await?;
+        let instance = catalog
+            .resolve_agent(selector)
+            .map_err(|error| match error {
+                CoreError::NotFound(_) => CoreError::InstanceUnavailable {
+                    instance_id: selector.to_owned(),
+                },
+                error => error,
+            })?;
+        if !instance.eligible() {
+            return Err(CoreError::InstanceUnavailable {
+                instance_id: selector.to_owned(),
+            });
+        }
+        Ok(Some(instance.agent_id.clone()))
+    }
+
     pub async fn get_session(&self, key: &SessionKey) -> CoreResult<SessionSummary> {
         self.authorized_session(key)?;
-        let host = key.host_id.as_str();
-        let session_id = key.session_id.as_str();
-        let cache = self.cache()?;
-        if let Some(session) = cache.get_session(key)? {
+        if let Some(session) = self.cache()?.get_session(key)? {
             return Ok(session);
         }
+        self.fetch_session(key).await
+    }
+
+    /// Read the live summary, falling back to an authorized cached session
+    /// only when the Host cannot answer a read.
+    pub async fn session_details(&self, key: &SessionKey) -> CoreResult<(SessionSummary, bool)> {
+        self.authorized_session(key)?;
+        match self.fetch_session(key).await {
+            Ok(summary) => Ok((summary, false)),
+            Err(error) if session_inventory_unavailable(&error) => self
+                .cache()?
+                .get_session(key)?
+                .map(|summary| (summary, true))
+                .ok_or(error),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn fetch_session(&self, key: &SessionKey) -> CoreResult<SessionSummary> {
+        let host = key.host_id.as_str();
+        let session_id = key.session_id.as_str();
         let response = self
             .query(
                 host,
@@ -2608,46 +3131,86 @@ impl Core {
         Ok(summary)
     }
 
-    /// Read optional host operations. Older peers safely report no operations.
-    pub async fn host_capabilities(&self, host_id: &str) -> CoreResult<HostCapabilities> {
-        let result = self
+    async fn agent_capabilities(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+    ) -> CoreResult<whalerein_proto::HostCapabilities> {
+        let response = self
             .query(
                 host_id,
                 RequestPayload {
                     payload: Some(
                         whalerein_proto::request_payload::Payload::GetHostCapabilities(
-                            whalerein_proto::GetHostCapabilities {},
+                            whalerein_proto::GetHostCapabilities {
+                                agent_id: agent_id.to_owned(),
+                            },
                         ),
                     ),
                 },
             )
-            .await;
-        match result {
-            Ok(response) => match response.payload {
-                Some(whalerein_proto::response_payload::Payload::HostCapabilities(caps)) => {
-                    Ok(caps.into())
+            .await
+            .map_err(|error| {
+                if error.code() == "unsupported_capability" {
+                    CoreError::Unsupported
+                } else {
+                    error
                 }
-                None => Ok(HostCapabilities {
-                    model_catalog: false,
-                    model_read: false,
-                }),
-                _ => Err(CoreError::Internal(
-                    "unexpected host capabilities response".into(),
-                )),
-            },
-            Err(error) if matches!(error.code(), "unsupported_capability" | "invalid_argument") => {
-                Ok(HostCapabilities {
-                    model_catalog: false,
-                    model_read: false,
-                })
-            }
-            Err(error) => Err(error),
+            })?;
+        match response.payload {
+            Some(whalerein_proto::response_payload::Payload::HostCapabilities(caps)) => Ok(caps),
+            None => Ok(whalerein_proto::HostCapabilities::default()),
+            _ => Err(CoreError::Internal(
+                "unexpected Agent capabilities response".into(),
+            )),
         }
+    }
+
+    /// Read optional operations for the selected Agent.
+    pub async fn host_capabilities(&self, host_id: &str) -> CoreResult<HostCapabilities> {
+        let agent_id = self.required_agent(host_id, None).await?;
+        self.agent_capabilities(host_id, &agent_id)
+            .await
+            .map(Into::into)
+    }
+
+    async fn required_agent(&self, host_id: &str, selector: Option<&str>) -> CoreResult<String> {
+        self.select_instance(host_id, selector)
+            .await?
+            .ok_or(CoreError::ProtocolIncompatible)
     }
 
     /// Fetch current source catalog. Offline values are never served from cache.
     pub async fn list_models(&self, host_id: &str) -> CoreResult<ModelCatalog> {
-        if !self.host_capabilities(host_id).await?.model_catalog {
+        self.list_models_in(host_id, None).await
+    }
+
+    /// Fetch the model catalog for one explicit source instance.
+    ///
+    /// The selector is resolved before dispatch, so zero/several eligible
+    /// instances, a named unavailable instance, a legacy contract and an
+    /// unsupported capability all fail before any source call.
+    pub async fn list_models_in(
+        &self,
+        host_id: &str,
+        instance_id: Option<&str>,
+    ) -> CoreResult<ModelCatalog> {
+        let agent_id = self.required_agent(host_id, instance_id).await?;
+        self.list_agent_models(host_id, agent_id).await
+    }
+
+    /// Read the catalog for the Agent that owns the selected session.
+    pub async fn list_session_models(&self, key: &SessionKey) -> CoreResult<ModelCatalog> {
+        let agent_id = self.required_session_agent(key).await?;
+        self.list_agent_models(&key.host_id, agent_id).await
+    }
+
+    async fn list_agent_models(&self, host_id: &str, agent_id: String) -> CoreResult<ModelCatalog> {
+        if !self
+            .agent_capabilities(host_id, &agent_id)
+            .await?
+            .model_catalog
+        {
             return Err(CoreError::Unsupported);
         }
         let response = self
@@ -2655,7 +3218,7 @@ impl Core {
                 host_id,
                 RequestPayload {
                     payload: Some(whalerein_proto::request_payload::Payload::ListModels(
-                        whalerein_proto::ListModels {},
+                        ListModels { agent_id },
                     )),
                 },
             )
@@ -2670,14 +3233,30 @@ impl Core {
         }
     }
 
+    async fn required_session_agent(&self, key: &SessionKey) -> CoreResult<String> {
+        let agent_id = self.get_session(key).await?.instance_id;
+        if agent_id.is_empty() {
+            return Err(CoreError::ProtocolIncompatible);
+        }
+        Ok(agent_id)
+    }
+
+    async fn session_agent_capabilities(
+        &self,
+        key: &SessionKey,
+    ) -> CoreResult<whalerein_proto::HostCapabilities> {
+        let agent_id = self.required_session_agent(key).await?;
+        self.agent_capabilities(&key.host_id, &agent_id).await
+    }
+
     /// Fetch a passive source observation without activating the session.
     pub async fn read_session_model(&self, key: &SessionKey) -> CoreResult<SessionModel> {
         self.authorized_session(key)?;
-        let host = key.host_id.as_str();
-        let session_id = key.session_id.as_str();
-        if !self.host_capabilities(host).await?.model_read {
+        if !self.session_agent_capabilities(key).await?.model_read {
             return Err(CoreError::Unsupported);
         }
+        let host = key.host_id.as_str();
+        let session_id = key.session_id.as_str();
         let response = self
             .query(
                 host,
@@ -2708,8 +3287,28 @@ impl Core {
         model: &str,
         effort: Option<&str>,
     ) -> CoreResult<CommandHandle> {
+        self.select_session_model_in(key, provider, model, effort, None)
+            .await
+    }
+
+    /// Select a session model through one explicit source instance.
+    ///
+    /// The existing per-session `model_selection` capability is still checked
+    /// before submission; a catalog capability alone never grants the write.
+    pub async fn select_session_model_in(
+        &self,
+        key: &SessionKey,
+        provider: &str,
+        model: &str,
+        effort: Option<&str>,
+        instance_id: Option<&str>,
+    ) -> CoreResult<CommandHandle> {
         self.authorized_session(key)?;
         let host = key.host_id.as_str();
+        let explicit_agent = match instance_id {
+            Some(id) => Some(self.required_agent(host, Some(id)).await?),
+            None => None,
+        };
         let session_id = key.session_id.as_str();
         let response = self
             .query(
@@ -2723,16 +3322,30 @@ impl Core {
                 },
             )
             .await?;
-        match response.payload {
+        let agent_id = match response.payload {
             Some(whalerein_proto::response_payload::Payload::SessionInfo(session))
                 if session
                     .source_capabilities
                     .as_ref()
-                    .is_some_and(|capabilities| capabilities.model_selection) => {}
+                    .is_some_and(|capabilities| capabilities.model_selection) =>
+            {
+                session.instance_id
+            }
             Some(whalerein_proto::response_payload::Payload::SessionInfo(_)) => {
                 return Err(CoreError::Unsupported);
             }
             _ => return Err(CoreError::Internal("unexpected session response".into())),
+        };
+        if agent_id.is_empty() {
+            return Err(CoreError::ProtocolIncompatible);
+        }
+        if explicit_agent
+            .as_ref()
+            .is_some_and(|explicit| *explicit != agent_id)
+        {
+            return Err(CoreError::Conflict(
+                "the selected Agent does not own this session".into(),
+            ));
         }
         // Re-selecting the effective next model is a no-op: returning a
         // synthesized receipt here avoids journaling a second indistinguishable
@@ -2777,6 +3390,7 @@ impl Core {
                                 provider: provider.to_owned(),
                                 model: model.to_owned(),
                                 effort: effort.map(str::to_owned),
+                                instance_id: Some(agent_id),
                             },
                         ),
                     ),
@@ -2793,35 +3407,28 @@ impl Core {
     // Commands
     // -----------------------------------------------------------------
 
-    /// Query capabilities before submitting any source-owned Host operation.
-    pub async fn session_create_supported(&self, host_id: &str) -> CoreResult<bool> {
-        let response = self
-            .query(
-                host_id,
-                RequestPayload {
-                    payload: Some(
-                        whalerein_proto::request_payload::Payload::GetHostCapabilities(
-                            whalerein_proto::GetHostCapabilities {},
-                        ),
-                    ),
-                },
-            )
-            .await;
-        match response {
-            Ok(value) => match value.payload {
-                Some(whalerein_proto::response_payload::Payload::HostCapabilities(caps)) => {
-                    Ok(caps.session_create)
-                }
-                None => Ok(false),
-                _ => Err(CoreError::Internal(
-                    "unexpected host capabilities response".into(),
-                )),
-            },
-            Err(error) if matches!(error.code(), "unsupported_capability" | "invalid_argument") => {
-                Ok(false)
+    /// Read the currently eligible Agents that advertise session creation.
+    pub async fn session_create_agents(&self, host_id: &str) -> CoreResult<Vec<SourceInstance>> {
+        let catalog = self.list_sources(host_id).await?;
+        let mut agents = Vec::new();
+        for agent in catalog
+            .instances
+            .into_iter()
+            .filter(SourceInstance::eligible)
+        {
+            if self
+                .agent_capabilities(host_id, &agent.agent_id)
+                .await?
+                .session_create
+            {
+                agents.push(agent);
             }
-            Err(error) => Err(error),
         }
+        Ok(agents)
+    }
+
+    pub async fn session_create_supported(&self, host_id: &str) -> CoreResult<bool> {
+        Ok(!self.session_create_agents(host_id).await?.is_empty())
     }
 
     /// Reject create values the Host would reject in preflight.
@@ -2865,8 +3472,27 @@ impl Core {
         host_id: &str,
         input: CreateSessionInput,
     ) -> CoreResult<CommandHandle> {
+        self.create_session_in(host_id, input, None).await
+    }
+
+    /// Create a session on one explicit source instance.
+    ///
+    /// The selector resolves before any create command is journaled: zero
+    /// eligible instances are unavailable, one is used directly and several
+    /// require an explicit choice. A legacy peer accepts no selector.
+    pub async fn create_session_in(
+        &self,
+        host_id: &str,
+        input: CreateSessionInput,
+        instance_id: Option<&str>,
+    ) -> CoreResult<CommandHandle> {
         Self::validate_create_input(&input)?;
-        if !self.session_create_supported(host_id).await? {
+        let agent_id = self.required_agent(host_id, instance_id).await?;
+        if !self
+            .agent_capabilities(host_id, &agent_id)
+            .await?
+            .session_create
+        {
             return Err(CoreError::Unsupported);
         }
         let handle = self
@@ -2879,6 +3505,7 @@ impl Core {
                             workspace_id: input.workspace_id,
                             agent_preset: input.agent_preset,
                             preferred_session_id: input.preferred_session_id,
+                            agent_id,
                         },
                     )),
                 },
@@ -2946,38 +3573,11 @@ impl Core {
 
     async fn fork_session_receipt(&self, key: &SessionKey) -> CoreResult<CommandHandle> {
         self.authorized_session(key)?;
+        if !self.session_agent_capabilities(key).await?.session_fork {
+            return Err(CoreError::Unsupported);
+        }
         let host = key.host_id.as_str();
         let session_id = key.session_id.as_str();
-        let response = self
-            .query(
-                host,
-                RequestPayload {
-                    payload: Some(
-                        whalerein_proto::request_payload::Payload::GetHostCapabilities(
-                            whalerein_proto::GetHostCapabilities {},
-                        ),
-                    ),
-                },
-            )
-            .await;
-        match response {
-            Ok(response) => match response.payload {
-                Some(whalerein_proto::response_payload::Payload::HostCapabilities(c))
-                    if c.session_fork => {}
-                Some(whalerein_proto::response_payload::Payload::HostCapabilities(_)) => {
-                    return Err(CoreError::Unsupported);
-                }
-                _ => {
-                    return Err(CoreError::Internal(
-                        "unexpected host capabilities response".into(),
-                    ));
-                }
-            },
-            Err(error) if matches!(error.code(), "unsupported_capability" | "invalid_argument") => {
-                return Err(CoreError::Unsupported);
-            }
-            Err(error) => return Err(error),
-        }
         let handle = self
             .control(
                 host,
@@ -3147,6 +3747,7 @@ impl Core {
                             session_id: session_id.to_owned(),
                             text: text.to_owned(),
                             delivery_mode: whalerein_proto::DeliveryMode::from(mode) as i32,
+                            images: Vec::new(),
                         },
                     )),
                 },
@@ -3632,6 +4233,48 @@ impl Core {
         expected_version: i64,
     ) -> CoreResult<CommandHandle> {
         self.ensure_authorized_host(host_id)?;
+        let routing_version = self.ensure_routing_version(host_id).await?;
+        if routing_version > 0 {
+            // Routed approvals are addressed by public instance and session
+            // ids. Re-read the live approval and verify the public v2 digest
+            // against the reviewed facts before any decision is dispatched.
+            // The legacy reviewed-facts digest is never accepted here.
+            let current = self.get_approval(host_id, approval_id).await?;
+            if current.instance_id.is_empty() {
+                return Err(CoreError::ProtocolIncompatible);
+            }
+            let catalog = self.list_sources(host_id).await?;
+            match catalog.instance(&current.instance_id) {
+                Some(instance) if instance.eligible() => {}
+                _ => {
+                    return Err(CoreError::InstanceUnavailable {
+                        instance_id: current.instance_id.clone(),
+                    })
+                }
+            }
+            if current.version != expected_version {
+                return Err(CoreError::Host {
+                    code: Some(whalerein_proto::ErrorCode::ApprovalVersionMismatch),
+                    message: "approval version changed; refresh before deciding".into(),
+                });
+            }
+            let public_digest = crate::security::approval_digest(
+                &current.approval_id,
+                &current.session_id,
+                &current.tool_name,
+                &current.call_id,
+                &current.reason,
+                &current.review_action,
+                &current.review_target,
+                &current.review_impact,
+                &current.review_availability,
+                current.version,
+                current.expires_at_unix_ms,
+            );
+            if current.digest != public_digest || expected_digest != public_digest {
+                return Err(CoreError::ApprovalDigestMismatch);
+            }
+        }
         self.control(
             host_id,
             RequestPayload {
@@ -4552,6 +5195,17 @@ impl Core {
         self.doctor_with_cache_status().map(|(report, _)| report)
     }
 
+    /// Complete doctor report for one Host.
+    ///
+    /// Local disk facts are read once, then the Host is asked for its canonical
+    /// [`RuntimeSnapshot`]. A Host that cannot answer is reported as an error;
+    /// this method never substitutes a client-side probe or directory presence.
+    pub async fn doctor_for_host(&self, host_id: &str) -> CoreResult<DoctorReport> {
+        let (mut report, _) = self.doctor_with_cache_status()?;
+        report.runtime = Some(self.runtime_snapshot(host_id).await?);
+        Ok(report)
+    }
+
     /// Snapshot stored on disk plus an explicit local-cache warning.
     ///
     /// A corrupt `cache.sqlite3` must not make diagnostics unavailable: the
@@ -4587,15 +5241,63 @@ impl Core {
             .diagnostic_capture
             .lock()
             .expect("diagnostic capture lock");
-        if let Some(snapshot) = capture.as_ref() {
-            return Ok((**snapshot).clone());
+        if let Some(existing) = capture.as_ref() {
+            return Ok((*existing.snapshot).clone());
         }
         let snapshot = Arc::new(self.build_diagnostic_snapshot()?);
-        *capture = Some(snapshot.clone());
+        *capture = Some(DiagnosticCapture {
+            host_id: None,
+            snapshot: snapshot.clone(),
+        });
         Ok((*snapshot).clone())
     }
 
-    /// Take a new capture, replacing any previous snapshot.
+    /// The diagnostic capture for one Host, including its runtime snapshot.
+    ///
+    /// The capture is keyed by Host. Repeating the same Host returns the exact
+    /// captured bytes; a local-only capture or a capture for another Host is
+    /// replaced by a fresh one for `host_id`. Only an explicit
+    /// [`Core::refresh_diagnostics`] replaces it again.
+    pub async fn diagnostics_snapshot_for_host(
+        &self,
+        host_id: &str,
+    ) -> CoreResult<DiagnosticsSnapshot> {
+        {
+            let capture = self
+                .diagnostic_capture
+                .lock()
+                .expect("diagnostic capture lock");
+            if let Some(existing) = capture
+                .as_ref()
+                .filter(|existing| existing.host_id.as_deref() == Some(host_id))
+            {
+                return Ok((*existing.snapshot).clone());
+            }
+        }
+        let (mut report, cache_warning) = self.doctor_with_cache_status()?;
+        report.runtime = Some(self.runtime_snapshot(host_id).await?);
+        let snapshot = Arc::new(self.build_diagnostic_snapshot_with(report, cache_warning)?);
+        let mut capture = self
+            .diagnostic_capture
+            .lock()
+            .expect("diagnostic capture lock");
+        // Another caller may have captured this same Host while this one was
+        // building; keep that immutable capture. A capture for a different Host
+        // never satisfies this request and is replaced.
+        if let Some(existing) = capture
+            .as_ref()
+            .filter(|existing| existing.host_id.as_deref() == Some(host_id))
+        {
+            return Ok((*existing.snapshot).clone());
+        }
+        *capture = Some(DiagnosticCapture {
+            host_id: Some(host_id.to_owned()),
+            snapshot: snapshot.clone(),
+        });
+        Ok((*snapshot).clone())
+    }
+
+    /// Take a new local capture, replacing any previous snapshot.
     ///
     /// A failed capture clears the previous snapshot before returning the
     /// error, so no stale preview or share action can expose older bytes.
@@ -4606,18 +5308,29 @@ impl Core {
             .expect("diagnostic capture lock");
         *capture = None;
         let snapshot = Arc::new(self.build_diagnostic_snapshot()?);
-        *capture = Some(snapshot.clone());
+        *capture = Some(DiagnosticCapture {
+            host_id: None,
+            snapshot: snapshot.clone(),
+        });
         Ok((*snapshot).clone())
     }
 
     fn build_diagnostic_snapshot(&self) -> CoreResult<DiagnosticsSnapshot> {
+        let (report, cache_warning) = self.doctor_with_cache_status()?;
+        self.build_diagnostic_snapshot_with(report, cache_warning)
+    }
+
+    fn build_diagnostic_snapshot_with(
+        &self,
+        report: DoctorReport,
+        cache_warning: Option<&'static str>,
+    ) -> CoreResult<DiagnosticsSnapshot> {
         #[cfg(any(test, feature = "test-support"))]
         if self.fail_diagnostic_capture.load(Ordering::Relaxed) {
             return Err(CoreError::Internal(
                 "diagnostic capture could not be produced".into(),
             ));
         }
-        let (report, cache_warning) = self.doctor_with_cache_status()?;
         let failure = diagnostics::journal::load_failure(&self.options.data_dir);
         let config = self.current_config();
         let mut host_ids = Vec::new();
@@ -4791,6 +5504,45 @@ impl Core {
             expires_at_unix_ms,
         ))
     }
+
+    /// Public routed-approval digest over Hub-issued approval and session ids.
+    ///
+    /// Clients compute this from the displayed facts to verify a routed
+    /// approval. It is deliberately a different value from the legacy
+    /// reviewed-facts digest; the Host keeps the native guard separate.
+    /// Public routed-approval digest over Hub-issued approval and session ids.
+    ///
+    /// The displayed review facts are part of the canonical value, so a
+    /// changed target or impact invalidates a decision made after review.
+    #[allow(clippy::too_many_arguments)]
+    pub fn approval_digest_v2_hex(
+        &self,
+        approval_id: &str,
+        session_id: &str,
+        tool_name: &str,
+        call_id: &str,
+        reason: &str,
+        review_action: &str,
+        review_target: &str,
+        review_impact: &str,
+        review_availability: &str,
+        version: i64,
+        expires_at_unix_ms: i64,
+    ) -> String {
+        hex::encode(crate::security::approval_digest(
+            approval_id,
+            session_id,
+            tool_name,
+            call_id,
+            reason,
+            review_action,
+            review_target,
+            review_impact,
+            review_availability,
+            version,
+            expires_at_unix_ms,
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -4806,6 +5558,9 @@ mod queue_tests;
 
 #[cfg(test)]
 mod cache_tests;
+
+#[cfg(test)]
+mod routing_tests;
 
 #[cfg(test)]
 mod session_tests;
@@ -4840,3 +5595,10 @@ mod pairing_recovery;
 
 #[path = "wait.rs"]
 mod wait;
+
+fn session_inventory_unavailable(error: &CoreError) -> bool {
+    matches!(
+        error,
+        CoreError::HostOffline | CoreError::Timeout | CoreError::Unavailable(_)
+    )
+}

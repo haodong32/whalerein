@@ -31,6 +31,7 @@ function makeSecurity(overrides = {}) {
     now: overrides.now ?? (() => 1000),
     pendingTtlMs: overrides.pendingTtlMs ?? 60_000,
     maxPending: overrides.maxPending ?? 32,
+    requireOwnerApproval: overrides.requireOwnerApproval,
     channelIdleMs: overrides.channelIdleMs,
     maxDeviceChannels: overrides.maxDeviceChannels,
     maxHostChannels: overrides.maxHostChannels,
@@ -64,8 +65,8 @@ function pairingStart({ deviceId = 'device-1', tokenHash = 'ab'.repeat(32), clai
   const hello = codec.encode('whalerein.v1.PairingHello', {
     device_id: deviceId,
     host_id: hostId,
-    protocol_version: 1,
-    capabilities: { capabilities: [...HOST_CAPABILITIES], protocol_version: 1 },
+    protocol_version: 2,
+    capabilities: { capabilities: [...HOST_CAPABILITIES], protocol_version: 2 },
     device_nonce: 'nonce',
     display_name: 'device',
     os: 'Linux',
@@ -85,7 +86,7 @@ function helloClaim(start, overrides = {}) {
   }
 }
 
-function finishPairing({ security, start, request = {}, fingerprintOverride = null, approvedKey }) {
+function finishPairing({ security, start, request = {}, fingerprintOverride = null, approvedKey, capture }) {
   const finish = codec.encode('whalerein.v1.PairingFinish', {
     device_id: start.deviceId,
     host_id: hostId,
@@ -93,8 +94,9 @@ function finishPairing({ security, start, request = {}, fingerprintOverride = nu
     device_auth_hash: new Uint8Array(32).fill(7),
   })
   const msg3 = start.noise.writeMessage(finish)
+  capture?.(msg3)
   return security.handlePairingClaim({
-    request: { device_id: start.deviceId, protocol_version: 1, ...request },
+    request: { device_id: start.deviceId, protocol_version: 2, ...request },
     claim: {
       claim_id: start.claimId,
       token_hash: start.tokenHash,
@@ -112,7 +114,7 @@ test('when HELLO/FINISH learns a device key, it remains transient until AUTHORIZ
   const { security, store, identity } = makeSecurity()
   const start = pairingStart()
   const hello = security.handlePairingClaim({
-    request: { device_id: start.deviceId, protocol_version: 1 },
+    request: { device_id: start.deviceId, protocol_version: 2 },
     claim: helloClaim(start),
   })
   assert.equal(hello.device_id, start.deviceId)
@@ -128,7 +130,7 @@ test('when HELLO/FINISH learns a device key, it remains transient until AUTHORIZ
   assert.equal(store.getPeerKey(start.deviceId), null)
 
   const authorized = security.handlePairingClaim({
-    request: { device_id: start.deviceId, protocol_version: 1 },
+    request: { device_id: start.deviceId, protocol_version: 2 },
     claim: {
       claim_id: start.claimId,
       phase: 'PAIRING_PHASE_AUTHORIZE',
@@ -139,7 +141,7 @@ test('when HELLO/FINISH learns a device key, it remains transient until AUTHORIZ
   })
   assert.equal(authorized.authorized, true)
   assert.equal(store.getPeerKey(start.deviceId), null)
-  security.handlePairingClaim({ request: { device_id: start.deviceId, protocol_version: 1 }, claim: { claim_id: start.claimId, phase: 'PAIRING_PHASE_COMMIT', device_id: start.deviceId, device_public_key: start.identity.publicKey } })
+  security.handlePairingClaim({ request: { device_id: start.deviceId, protocol_version: 2 }, claim: { claim_id: start.claimId, phase: 'PAIRING_PHASE_COMMIT', device_id: start.deviceId, device_public_key: start.identity.publicKey } })
   const stored = store.getPeerKey(start.deviceId)
   assert.deepEqual([...stored.publicKey], [...start.identity.publicKey])
   assert.equal(stored.fingerprint, fingerprint(start.identity.publicKey))
@@ -150,7 +152,7 @@ test('when HELLO/FINISH learns a device key, it remains transient until AUTHORIZ
 test('when Cloud approves a Device key, the Host repeats the exact HELLO and verifies the Noise peer', () => {
   const { security, store } = makeSecurity()
   const start = pairingStart()
-  const request = { device_id: start.deviceId, protocol_version: 1 }
+  const request = { device_id: start.deviceId, protocol_version: 2 }
   const approvedKey = start.identity.publicKey
   const claim = helloClaim(start, { device_public_key: approvedKey })
   const reply = security.handlePairingClaim({ request, claim })
@@ -165,7 +167,7 @@ test('when Cloud approves a Device key, the Host repeats the exact HELLO and ver
 
   const mismatched = pairingStart({ claimId: 'wrong-key' })
   const mismatchedKey = generateKeypair().publicKey
-  const otherRequest = { device_id: mismatched.deviceId, protocol_version: 1 }
+  const otherRequest = { device_id: mismatched.deviceId, protocol_version: 2 }
   const otherReply = security.handlePairingClaim({
     request: otherRequest,
     claim: helloClaim(mismatched, { device_public_key: mismatchedKey }),
@@ -182,14 +184,14 @@ test('when Cloud approves a Device key, the Host repeats the exact HELLO and ver
 test('when a pairing token, claim, version, fingerprint, or step order is invalid, pairing is rejected', () => {
   const { security } = makeSecurity()
   const start = pairingStart()
-  const request = { device_id: start.deviceId, protocol_version: 1 }
+  const request = { device_id: start.deviceId, protocol_version: 2 }
   assert.throws(() => security.handlePairingClaim({ request, claim: helloClaim(start, { token_hash: 'zz' }) }), (error) => error.code === 'invalid_argument')
   assert.throws(() => security.handlePairingClaim({ request, claim: helloClaim(start, { claim_id: '' }) }), (error) => error.code === 'invalid_argument')
   assert.throws(() => security.handlePairingClaim({ request, claim: helloClaim(start, { expires_at_unix_ms: 1 }) }), (error) => error.code === 'expired')
   assert.throws(() => security.handlePairingClaim({ request, claim: helloClaim(start, { noise_message: new Uint8Array(0) }) }), (error) => error.code === 'invalid_argument')
   assert.throws(() => security.handlePairingClaim({ request, claim: helloClaim(start, { phase: 'PAIRING_PHASE_UNSPECIFIED' }) }), (error) => error.code === 'invalid_argument')
   assert.throws(() => security.handlePairingClaim({ request, claim: helloClaim(start, { device_id: 'other' }) }), (error) => error.code === 'forbidden')
-  assert.throws(() => security.handlePairingClaim({ request: { device_id: 'other', protocol_version: 1 }, claim: helloClaim(start) }), (error) => error.code === 'forbidden')
+  assert.throws(() => security.handlePairingClaim({ request: { device_id: 'other', protocol_version: 2 }, claim: helloClaim(start) }), (error) => error.code === 'forbidden')
 
   const acceptedHello = security.handlePairingClaim({ request, claim: helloClaim(start) })
   start.noise.readMessage(acceptedHello.noise_message)
@@ -216,10 +218,10 @@ test('when pairing identity mismatches or revocation is pending, the manager blo
   const wrongHostHello = codec.encode('whalerein.v1.PairingHello', {
     device_id: start.deviceId,
     host_id: 'other-host',
-    protocol_version: 1,
+    protocol_version: 2,
   })
   assert.throws(() => security.handlePairingClaim({
-    request: { device_id: start.deviceId, protocol_version: 1 },
+    request: { device_id: start.deviceId, protocol_version: 2 },
     claim: helloClaim(start, { noise_message: wrongHostNoise.writeMessage(wrongHostHello) }),
   }), (error) => error.code === 'forbidden')
 
@@ -231,19 +233,19 @@ test('when pairing identity mismatches or revocation is pending, the manager blo
   const wrongVersionHello = codec.encode('whalerein.v1.PairingHello', {
     device_id: start.deviceId,
     host_id: hostId,
-    protocol_version: 2,
+    protocol_version: 3,
   })
   assert.throws(() => security.handlePairingClaim({
-    request: { device_id: start.deviceId, protocol_version: 1 },
+    request: { device_id: start.deviceId, protocol_version: 2 },
     claim: helloClaim(start, { noise_message: wrongVersionNoise.writeMessage(wrongVersionHello) }),
   }), (error) => error.code === 'protocol_version_incompatible')
 
   security.setRevocationsPending(true)
-  assert.throws(() => security.handlePairingClaim({ request: { device_id: start.deviceId, protocol_version: 1 }, claim: helloClaim(start) }), (error) => error.code === 'revocations_pending')
+  assert.throws(() => security.handlePairingClaim({ request: { device_id: start.deviceId, protocol_version: 2 }, claim: helloClaim(start) }), (error) => error.code === 'revocations_pending')
   security.setRevocationsPending(false)
 
   assert.throws(() => security.handlePairingClaim({
-    request: { device_id: start.deviceId, protocol_version: 1 },
+    request: { device_id: start.deviceId, protocol_version: 2 },
     claim: helloClaim(start, { noise_message: new Uint8Array(32) }),
   }), (error) => error.code === 'invalid_argument')
 })
@@ -252,7 +254,7 @@ test('when AUTHORIZE has a mismatched device key or expired claim, the manager r
   let now = 1000
   const { security } = makeSecurity({ now: () => now, pendingTtlMs: 10 })
   const start = pairingStart()
-  const request = { device_id: start.deviceId, protocol_version: 1 }
+  const request = { device_id: start.deviceId, protocol_version: 2 }
   security.handlePairingClaim({ request, claim: helloClaim(start) })
   now += 20
   assert.throws(() => security.handlePairingClaim({
@@ -273,7 +275,7 @@ test('when pending pairing claims exceed the limit, the manager rejects addition
   const { security } = makeSecurity({ maxPending: 1 })
   const first = pairingStart()
   const second = pairingStart({ claimId: 'claim-2' })
-  const request = { device_id: first.deviceId, protocol_version: 1 }
+  const request = { device_id: first.deviceId, protocol_version: 2 }
   security.handlePairingClaim({ request, claim: helloClaim(first) })
   assert.throws(() => security.handlePairingClaim({ request, claim: helloClaim(second) }), (error) => error.code === 'rate_limited')
 })
@@ -310,10 +312,10 @@ test('when a channel handshake succeeds, it installs the envelope ID and rejects
   const hello = codec.encode('whalerein.v1.ChannelHello', {
     device_id: 'device-4',
     host_id: hostId,
-    protocol_version: 2,
+    protocol_version: 3,
   })
   assert.throws(() => security.handleChannelHandshake({ connection_ref: '0123456789abcdef:test',
-    channel_id: channelId, device_id: 'device-4', protocol_version: 1,
+    channel_id: channelId, device_id: 'device-4', protocol_version: 2,
     body: noise.writeMessage(hello),
   }), (error) => error.code === 'protocol_version_incompatible')
 })
@@ -325,7 +327,7 @@ test('when revocation replay, message shape, or TTL checks fail, the channel han
   persistPeerWithGrant(security, store, { deviceId: 'device-1', identity })
   const channelId = 'channel-1'
   const noise = new NoiseXX({ initiator: true, staticKeypair: identity, prologue: channelPrologue({ hostId, deviceId: 'device-1', channelId }) })
-  const hello = codec.encode('whalerein.v1.ChannelHello', { device_id: 'device-1', host_id: hostId, protocol_version: 1 })
+  const hello = codec.encode('whalerein.v1.ChannelHello', { device_id: 'device-1', host_id: hostId, protocol_version: 2 })
 
   security.setRevocationsPending(true)
   assert.throws(() => security.handleChannelHandshake({ connection_ref: '0123456789abcdef:test',
@@ -360,7 +362,7 @@ test('when request frame channel/MAC/AAD checks pass, results are sealed to that
     command_id: '',
     expires_at_unix_ms: 5000,
     channel_id: device.channelId,
-    protocol_version: 1,
+    protocol_version: 2,
     relay_version: 6,
     connection_ref: device.connectionRef,
     grant_generation: device.grantGeneration,
@@ -438,7 +440,7 @@ test('when a record is replayed or uses a retired nonce, the channel rejects it 
     command_id: '',
     expires_at_unix_ms: 5000,
     channel_id: device.channelId,
-    protocol_version: 1,
+    protocol_version: 2,
     relay_version: 6,
     connection_ref: device.connectionRef,
     grant_generation: device.grantGeneration,
@@ -480,7 +482,7 @@ test('a query admitted on a retired client key is rejected after rotation', asyn
     const request = {
       request_id: requestId, host_id: hostId, device_id: 'device-1', kind: 'REQUEST_KIND_QUERY',
       command_id: '', expires_at_unix_ms: 5000, channel_id: channel.channelId,
-      protocol_version: 1, relay_version: 6, connection_ref: channel.connectionRef,
+      protocol_version: 2, relay_version: 6, connection_ref: channel.connectionRef,
       grant_generation: channel.grantGeneration, enrollment_generation: channel.enrollmentGeneration,
     }
     const aad = requestAad({
@@ -585,8 +587,8 @@ test('after Access-confirmed host revocation, local peer cleanup closes its chan
   const reconnect = new NoiseXX({ initiator: true, staticKeypair: channel.identity, prologue: channelPrologue({ hostId, deviceId: 'device-1', channelId: 'revoked-reconnect' }) })
   security.setRevocationsPending(false)
   assert.throws(() => security.handleChannelHandshake({ connection_ref: '0123456789abcdef:test',
-    channel_id: 'revoked-reconnect', device_id: 'device-1', protocol_version: 1,
-    body: reconnect.writeMessage(codec.encode('whalerein.v1.ChannelHello', { host_id: hostId, device_id: 'device-1', protocol_version: 1 })),
+    channel_id: 'revoked-reconnect', device_id: 'device-1', protocol_version: 2,
+    body: reconnect.writeMessage(codec.encode('whalerein.v1.ChannelHello', { host_id: hostId, device_id: 'device-1', protocol_version: 2 })),
   }), error => error.code === 'unauthorized' || error.code === 'forbidden')
   assert.equal(security.forgetPairedDevice(''), null)
 })
@@ -636,10 +638,52 @@ test('when host identity is created, credentials retain the private key and SQLi
   await assert.rejects(loadOrCreateHostIdentity({ credentials: badAdapter, store: new StateStore({ path: ':memory:' }) }), (error) => error.code === 'internal')
 })
 
+test('a standalone pairing needs owner approval and resumes the reserved grant after restart', () => {
+  const first = makeSecurity({ requireOwnerApproval: true })
+  const start = pairingStart()
+  const request = { device_id: start.deviceId, protocol_version: 2 }
+  const hello = first.security.handlePairingClaim({ request, claim: helloClaim(start) })
+  assert.equal(first.security.pendingOwnerPairings().length, 0)
+  start.noise.readMessage(hello.noise_message)
+  let finish
+  const pending = finishPairing({ security: first.security, start, capture: bytes => { finish = bytes } })
+  assert.equal(pending.status, 'PAIRING_CLAIM_STATUS_PENDING_APPROVAL')
+  assert.equal(first.security.pendingOwnerPairings()[0].displayName, 'device')
+  const status = {
+    claim_id: start.claimId, device_id: start.deviceId, token_hash: start.tokenHash,
+    noise_message: finish, device_auth_hash: new Uint8Array(32).fill(7), phase: 'PAIRING_PHASE_STATUS',
+  }
+  const commit = {
+    ...status, phase: 'PAIRING_PHASE_COMMIT', device_public_key: start.identity.publicKey, grant_generation: 1,
+  }
+  assert.throws(() => first.security.handlePairingClaim({ request, claim: commit }),
+    error => error.code === 'pairing_fenced')
+  assert.equal(first.store.getPeerKey(start.deviceId), null)
+  first.security.decideOwnerPairing(start.claimId, true)
+  const restarted = new SecurityManager({ hostId, identity: first.identity, store: first.store, codec,
+    now: () => 1000, requireOwnerApproval: true })
+  const approved = restarted.handlePairingClaim({ request, claim: status })
+  assert.equal(approved.status, 'PAIRING_CLAIM_STATUS_APPROVED_PENDING_COMMIT')
+  assert.ok(approved.grant_id)
+  assert.equal(first.store.getPeerKey(start.deviceId), null)
+  assert.equal(restarted.handlePairingClaim({ request, claim: commit }).grant_id, approved.grant_id)
+  assert.equal(restarted.handlePairingClaim({ request, claim: commit }).grant_id, approved.grant_id)
+  assert.equal(restarted.handlePairingClaim({ request, claim: status }).status, 'PAIRING_CLAIM_STATUS_COMMITTED')
+  const duplicate = pairingStart({
+    identity: start.identity, deviceId: start.deviceId, claimId: 'duplicate',
+    tokenHash: 'cd'.repeat(32),
+  })
+  const duplicateHello = restarted.handlePairingClaim({ request, claim: helloClaim(duplicate) })
+  duplicate.noise.readMessage(duplicateHello.noise_message)
+  assert.throws(() => finishPairing({ security: restarted, start: duplicate }), error => error.code === 'pairing_fenced')
+  assert.equal(restarted.pendingOwnerPairings().length, 0)
+  assert.equal(first.store.countPeerKeys(), 1)
+})
+
 test('when a prepared pairing survives manager restart, repeated COMMIT persists it only once', () => {
   const first=makeSecurity()
   const start=pairingStart()
-  const request={device_id:start.deviceId,protocol_version:1}
+  const request={device_id:start.deviceId,protocol_version:2}
   const hello=first.security.handlePairingClaim({request,claim:helloClaim(start)})
   start.noise.readMessage(hello.noise_message)
   finishPairing({security:first.security,start})
@@ -655,7 +699,7 @@ test('when a prepared pairing survives manager restart, repeated COMMIT persists
 })
 
 test('when revocation arrives before delayed pairing commit, the prepared pairing is cancelled', () => {
-  const first=makeSecurity();const start=pairingStart();const request={device_id:start.deviceId,protocol_version:1}
+  const first=makeSecurity();const start=pairingStart();const request={device_id:start.deviceId,protocol_version:2}
   const hello=first.security.handlePairingClaim({request,claim:helloClaim(start)});start.noise.readMessage(hello.noise_message)
   finishPairing({security:first.security,start})
   first.security.handleRevocation({notice:{replay_id:'cancel',device_ids:[start.deviceId],final:true,revoked_at_unix_ms:1000}})
@@ -667,7 +711,7 @@ test('a revoked grant cannot reactivate and stale revocations do not clear a rep
  const {security,store}=makeSecurity()
  try {
   const start=pairingStart()
-  const request={device_id:start.deviceId,protocol_version:1}
+  const request={device_id:start.deviceId,protocol_version:2}
   const hello=security.handlePairingClaim({request,claim:helloClaim(start)})
   start.noise.readMessage(hello.noise_message)
   finishPairing({security,start})
@@ -736,7 +780,7 @@ test('an expired staged peer cannot be activated by a late COMMIT after restart'
   let now = 1000
   const first = makeSecurity({now:()=>now, pendingTtlMs:50})
   const start = pairingStart()
-  const request = {device_id:start.deviceId,protocol_version:1}
+  const request = {device_id:start.deviceId,protocol_version:2}
   const hello = first.security.handlePairingClaim({request,claim:helloClaim(start)})
   start.noise.readMessage(hello.noise_message)
   finishPairing({security:first.security,start})
@@ -854,11 +898,11 @@ test('an absent channel receive advertisement adds no cap and a malformed one fa
       const prologue = channelPrologue({ hostId, deviceId: 'device-1', channelId })
       const noise = new NoiseXX({ initiator: true, staticKeypair: identity, prologue })
       const hello = codec.encode('whalerein.v1.ChannelHello', {
-        device_id: 'device-1', host_id: hostId, protocol_version: 1,
-        capabilities: { capabilities: ['sessions'], protocol_version: 1 }, client_nonce: 'nonce',
+        device_id: 'device-1', host_id: hostId, protocol_version: 2,
+        capabilities: { capabilities: ['sessions'], protocol_version: 2 }, client_nonce: 'nonce',
         receive,
       })
-      return () => security.handleChannelHandshake({ connection_ref: '0123456789abcdef:test', channel_id: channelId, device_id: 'device-1', protocol_version: 1, body: noise.writeMessage(hello) })
+      return () => security.handleChannelHandshake({ connection_ref: '0123456789abcdef:test', channel_id: channelId, device_id: 'device-1', protocol_version: 2, body: noise.writeMessage(hello) })
     }
     // A per-leg generation is accepted without any cross-leg comparison.
     assert.ok(attempt({ profile: 'TRANSPORT_PROFILE_DEFAULT', budget: transportProfileBudget('default'), connection_generation: 2, relay_version: 6 })() instanceof Uint8Array)
@@ -876,7 +920,7 @@ test('an absent channel receive advertisement adds no cap and a malformed one fa
 
 function prepareFinish(security, start, { finishOverrides = {}, claimOverrides = {} } = {}) {
   const hello = security.handlePairingClaim({
-    request: { device_id: start.deviceId, protocol_version: 1 },
+    request: { device_id: start.deviceId, protocol_version: 2 },
     claim: helloClaim(start),
   })
   start.noise.readMessage(hello.noise_message)
@@ -903,38 +947,38 @@ test('a FINISH with an unknown claim, wrong scope, host, or fingerprint is rejec
   const { security, store } = makeSecurity()
   try {
     assert.throws(() => security.handlePairingClaim({
-      request: { device_id: 'device-1', protocol_version: 1 },
+      request: { device_id: 'device-1', protocol_version: 2 },
       claim: { claim_id: 'unknown', token_hash: 'ab'.repeat(32), phase: 'PAIRING_PHASE_FINISH', noise_message: new Uint8Array(1), device_id: 'device-1' },
     }), (error) => error.code === 'invalid_argument')
 
     const wrongClaimDevice = pairingStart({ claimId: 'wrong-claim-device' })
     const claim = prepareFinish(security, wrongClaimDevice, { claimOverrides: { device_id: 'other-device' } })
     assert.throws(() => security.handlePairingClaim({
-      request: { device_id: wrongClaimDevice.deviceId, protocol_version: 1 }, claim,
+      request: { device_id: wrongClaimDevice.deviceId, protocol_version: 2 }, claim,
     }), (error) => error.code === 'forbidden')
 
     const wrongRequestDevice = pairingStart({ claimId: 'wrong-request-device' })
     const requestClaim = prepareFinish(security, wrongRequestDevice)
     assert.throws(() => security.handlePairingClaim({
-      request: { device_id: 'other-device', protocol_version: 1 }, claim: requestClaim,
+      request: { device_id: 'other-device', protocol_version: 2 }, claim: requestClaim,
     }), (error) => error.code === 'forbidden')
 
     const wrongFinishDevice = pairingStart({ claimId: 'wrong-finish-device' })
     const finishClaim = prepareFinish(security, wrongFinishDevice, { finishOverrides: { device_id: 'other-device' } })
     assert.throws(() => security.handlePairingClaim({
-      request: { device_id: wrongFinishDevice.deviceId, protocol_version: 1 }, claim: finishClaim,
+      request: { device_id: wrongFinishDevice.deviceId, protocol_version: 2 }, claim: finishClaim,
     }), (error) => error.code === 'forbidden')
 
     const wrongHost = pairingStart({ claimId: 'wrong-host' })
     const hostClaim = prepareFinish(security, wrongHost, { finishOverrides: { host_id: 'other-host' } })
     assert.throws(() => security.handlePairingClaim({
-      request: { device_id: wrongHost.deviceId, protocol_version: 1 }, claim: hostClaim,
+      request: { device_id: wrongHost.deviceId, protocol_version: 2 }, claim: hostClaim,
     }), (error) => error.code === 'forbidden')
 
     const wrongFingerprint = pairingStart({ claimId: 'wrong-fingerprint' })
     const fingerprintClaim = prepareFinish(security, wrongFingerprint, { finishOverrides: { host_fingerprint: '00' } })
     assert.throws(() => security.handlePairingClaim({
-      request: { device_id: wrongFingerprint.deviceId, protocol_version: 1 }, claim: fingerprintClaim,
+      request: { device_id: wrongFingerprint.deviceId, protocol_version: 2 }, claim: fingerprintClaim,
     }), (error) => error.code === 'unauthorized')
 
     // A storage failure while staging is surfaced and never leaves a reusable
@@ -945,7 +989,7 @@ test('a FINISH with an unknown claim, wrong scope, host, or fingerprint is rejec
     store.stagePeer = () => { throw new Error('storage unavailable') }
     try {
       assert.throws(() => security.handlePairingClaim({
-        request: { device_id: staging.deviceId, protocol_version: 1 }, claim: stagingClaim,
+        request: { device_id: staging.deviceId, protocol_version: 2 }, claim: stagingClaim,
       }), /storage unavailable/)
     } finally {
       store.stagePeer = stagePeer
@@ -963,8 +1007,8 @@ function startChannelHello(security, store, { deviceId = 'device-1', channelId =
   const message = codec.encode('whalerein.v1.ChannelHello', {
     device_id: deviceId,
     host_id: hostId,
-    protocol_version: 1,
-    capabilities: { capabilities: ['sessions'], protocol_version: 1 },
+    protocol_version: 2,
+    capabilities: { capabilities: ['sessions'], protocol_version: 2 },
     client_nonce: 'nonce',
     ...hello,
   })

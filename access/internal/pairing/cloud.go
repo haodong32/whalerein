@@ -45,7 +45,7 @@ func (s *Service) ClaimCloud(ctx context.Context, request *whalereinv1.PairingCl
 	if request.GetToken() != "" || request.GetClaimId() != scope.OperationID || request.GetDeviceId() != scope.DeviceID {
 		return nil, ErrInvalidClaim
 	}
-	return s.claim(ctx, request, &scope)
+	return s.claim(ctx, request, &scope, false)
 }
 
 func (s *Service) prepareCloudClaim(ctx context.Context, scope *CloudScope, hash []byte, now time.Time) error {

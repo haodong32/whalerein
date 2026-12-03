@@ -41,7 +41,7 @@ function hostResult({ body = new Uint8Array([1, 2, 3, 4]), status = 'succeeded',
     result_body: reference ? new Uint8Array(0) : body,
     ...(reference ? { result_reference: reference } : {}),
     channel_id: CHANNEL,
-    protocol_version: 1,
+    protocol_version: 2,
     relay_version: RELAY_VERSION,
   })
 }
@@ -330,7 +330,7 @@ test('receiveRequest resolves an inline request body directly and validates its 
   const sender = transport()
   const request = proto.encode('whalerein.v1.HostRequest', {
     request_id: 'r1', host_id: HOST, device_id: DEVICE, kind: 'REQUEST_KIND_QUERY',
-    body: new Uint8Array([9, 9]), protocol_version: 1, relay_version: RELAY_VERSION,
+    body: new Uint8Array([9, 9]), protocol_version: 2, relay_version: RELAY_VERSION,
   })
   const resolved = await sender.receiveRequest(request)
   assert.equal(resolved.kind, 'REQUEST_KIND_QUERY')
@@ -338,13 +338,13 @@ test('receiveRequest resolves an inline request body directly and validates its 
 
   const old = proto.encode('whalerein.v1.HostRequest', {
     request_id: 'r1', host_id: HOST, device_id: DEVICE, kind: 'REQUEST_KIND_QUERY',
-    body: new Uint8Array([9]), protocol_version: 1,
+    body: new Uint8Array([9]), protocol_version: 2,
   })
   await assert.rejects(sender.receiveRequest(old), (error) => error.code === 'protocol_version_incompatible')
   await assert.rejects(
     sender.receiveRequest(proto.encode('whalerein.v1.HostRequest', {
       request_id: 'r1', host_id: HOST, device_id: DEVICE, kind: 'REQUEST_KIND_COMMAND',
-      protocol_version: 1, relay_version: RELAY_VERSION,
+      protocol_version: 2, relay_version: RELAY_VERSION,
     })),
     (error) => error.code === 'invalid_argument',
   )
@@ -367,7 +367,7 @@ test('receiveRequest resolves a reference to the same complete body', async () =
   }
   const request = proto.encode('whalerein.v1.HostRequest', {
     request_id: 'r1', host_id: HOST, device_id: DEVICE, kind: 'REQUEST_KIND_COMMAND',
-    body_reference: reference, protocol_version: 1, relay_version: RELAY_VERSION,
+    body_reference: reference, protocol_version: 2, relay_version: RELAY_VERSION,
   })
   await assert.rejects(transport().receiveRequest(request), (error) => error.code === 'unavailable')
   const resolved = await sender.receiveRequest(request)
@@ -393,7 +393,7 @@ test('a reference that cannot fit the envelope budget is rejected before any fet
       sha256: new Uint8Array(32), expires_at_unix_ms: Date.now() + 60_000,
       purpose: 'PAYLOAD_PURPOSE_REQUEST',
     },
-    protocol_version: 1, relay_version: RELAY_VERSION,
+    protocol_version: 2, relay_version: RELAY_VERSION,
   })
   await assert.rejects(sender.receiveRequest(request), (error) => error.code === 'payload_too_large')
   assert.equal(relay.calls.length, 0)

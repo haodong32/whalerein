@@ -146,11 +146,30 @@ storage:
   max_active_uploads: 16
   free_space_reserve_bytes: 1073741824
   # Hard lifetime cap. A parent request/transfer deadline can only shorten it.
+  # Keep this at least the Host attachment object TTL (the planned override is
+  # WHALEREIN_ATTACHMENT_OBJECT_TTL_MS); Access rejects a reservation whose
+  # expiry exceeds this retention.
   retention: 24h
   cleanup_interval: 30s
   cleanup_batch: 100
   upload_timeout: 2m
   read_timeout: 60s
+  # Authenticated Host verify budget. Zero selects the 20/s, burst 40 defaults;
+  # a negative rate disables the bound. Only a caller that proved its Host key
+  # consumes a token, so an unauthenticated probe cannot use 429 to learn
+  # whether an object exists.
+  verify_rate_per_second: 20
+  verify_burst: 40
+  # Authenticated attachment-fence budget. A fence row is tiny but a buggy or
+  # compromised Host must not grow the table without bound. Zero selects the
+  # 20/s, burst 40 defaults; a negative rate disables the bound.
+  fence_rate_per_second: 20
+  fence_burst: 40
+  # Fence retention must outlive the longest object retention so pruning never
+  # makes a still-live object readable again. The per-Host cap evicts the
+  # oldest scope when a single Host exceeds it.
+  fence_retention: 720h
+  fence_max_per_host: 4096
   # s3 only; ignored when backend is access-http. SQLite still owns object
   # lifecycle, quota, completion and abort. Credentials are env placeholders:
   # never write key material in this file. Session tokens are optional and only
@@ -162,6 +181,10 @@ storage:
     bucket: "${WHALEREIN_S3_BUCKET:-}"
     region: "${WHALEREIN_S3_REGION:-}"
     endpoint: ""
+    # Tencent COS requires virtual-hosted addressing. Path-style requests fail
+    # with PathStyleDomainForbidden: keep this false and use
+    # https://cos.<region>.myqcloud.com as the endpoint. Enable it only for an
+    # S3-compatible provider (for example MinIO) that requires path style.
     force_path_style: false
     prefix: "whalerein-relay"
     # Signed part and read URL lifetime. Must be positive and at most 7 days.
@@ -171,7 +194,7 @@ storage:
     session_token: "${WHALEREIN_S3_SESSION_TOKEN:-}"
 
 protocol:
-  version: 1
+  version: 2
 
 log:
   level: "info"

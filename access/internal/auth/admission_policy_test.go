@@ -60,7 +60,7 @@ func TestRevokeHostGrantFencesAdmissionBeforeWriteAndCallsEnforcerWithGrantScope
 	fs.hosts["h1"] = store.Host{HostID: "h1"}
 	fs.grants[grantKey("h1", "d1")] = true
 
-	if err := service.RevokeHostGrant(ctx, "h1", "d1"); err != nil {
+	if err := service.RevokeHostGrantProof(ctx, testGrantProof("h1", "d1")); err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(events, []string{"admission.deny", "store.revoke_grant", "admission.finish_grant_revoke"}) {
@@ -74,7 +74,7 @@ func TestRevokeHostGrantFencesAdmissionBeforeWriteAndCallsEnforcerWithGrantScope
 	// cannot use the grant being revoked.
 	fs.grants[grantKey("h2", "d1")] = true
 	service.store = failedGrantRevocation{fs}
-	if err := service.RevokeHostGrant(ctx, "h2", "d1"); err == nil {
+	if err := service.RevokeHostGrantProof(ctx, testGrantProof("h2", "d1")); err == nil {
 		t.Fatal("expected durable write failure")
 	}
 	if !admission.denied[grantKey("h2", "d1")] {
@@ -91,7 +91,7 @@ func TestRevokeHostGrantPropagatesEnforcerFailureAfterDurableRevocation(t *testi
 	fs.hosts["h1"] = store.Host{HostID: "h1"}
 	fs.grants[grantKey("h1", "d1")] = true
 	enforcer.err = errors.New("broker policy unavailable")
-	if err := service.RevokeHostGrant(ctx, "h1", "d1"); err == nil {
+	if err := service.RevokeHostGrantProof(ctx, testGrantProof("h1", "d1")); err == nil {
 		t.Fatal("expected enforcer error")
 	}
 	if fs.grants[grantKey("h1", "d1")] {

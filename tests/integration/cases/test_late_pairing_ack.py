@@ -4,7 +4,7 @@ import os
 import subprocess
 import pytest
 from pathlib import Path
-from environment import ROOT, http, wait
+from environment import ROOT, wait
 from native_environment import NativeScenario
 
 pytestmark = pytest.mark.__getattr__('native-dsh')
@@ -20,15 +20,12 @@ def test_late_pairing_ack_recovers_after_cleanup_without_client_retry(scenario, 
     other.env = scenario.env.copy()
     process = None
     released = False
-    def sql(statement):
-        result=subprocess.run(['psql','-h','127.0.0.1','-p','55432','-U','postgres','-d','whalerein_test','-tAc',f'SET search_path TO {scenario.schema}; {statement}'],check=True,capture_output=True,text=True,timeout=5)
-        return result.stdout.strip()
     try:
         scenario.access.close()
         scenario.config.write_text(scenario.config.read_text() + "\npairing:\n  claim_timeout: 2s\n")
         scenario.start_access()
         other.start_native()
-        invite=http('/v1/pairing/invitations',{'hostId':other.host},scenario.admin)['pairingUri']
+        invite=other.create_invitation()['pairingUri']
         assert other.request('gx-hold-pair-commit-result')['armed']
         process = subprocess.Popen(paired_device.args("host", "connect", "--invite-stdin", "--yes"), cwd=ROOT, env=paired_device.env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         process.stdin.write(invite)
@@ -41,9 +38,9 @@ def test_late_pairing_ack_recovers_after_cleanup_without_client_retry(scenario, 
         assert process.returncode != 0 and json.loads(output)['error']['code']=='unavailable'
         assert other.request('gx-release-pair-commit-result')['released']
         released=True
-        wait(lambda:sql("SELECT status FROM requests WHERE host_id='host-integration-2' AND request_id LIKE 'pair-commit-%' ORDER BY created_at DESC LIMIT 1").endswith('succeeded'),timeout=20)
+        wait(lambda:scenario.sql("SELECT status FROM requests WHERE host_id='host-integration-2' AND request_id LIKE 'pair-commit-%' ORDER BY created_at DESC LIMIT 1").endswith('succeeded'),timeout=20)
         Path('/reports/late-stage').write_text('ack-stored')
-        sql("DELETE FROM pairing_operations WHERE host_id='host-integration-2'; DELETE FROM pairing_tokens WHERE host_id='host-integration-2'; UPDATE requests SET request_body=''::bytea,result_body=''::bytea WHERE host_id='host-integration-2' AND request_id LIKE 'pair-commit-%'")
+        scenario.sql_script("DELETE FROM pairing_operations WHERE host_id='host-integration-2'; DELETE FROM pairing_tokens WHERE host_id='host-integration-2'; UPDATE requests SET request_body=X'',result_body=X'' WHERE host_id='host-integration-2' AND request_id LIKE 'pair-commit-%'")
         Path('/reports/late-stage').write_text('cleaned')
         operation_id, _ = paired_device.call('operation', 'list')['pending_pairing']
         code,values=paired_device.invoke('operation', 'recover', operation_id,success=False)

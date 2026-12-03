@@ -1,0 +1,30 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "WhaleRein Hub",
+  "version": "0.1.0",
+  "identifier": "com.whalerein.hub",
+  "build": {
+    "frontendDist": "ui/dist"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app"],
+    "resources": {
+      "../../packages/dsh-app-server/package.json": "dsh-app-server/package.json",
+      "../../packages/dsh-app-server/index.js": "dsh-app-server/index.js",
+      "../../packages/dsh-app-server/cordis.patch.yml": "dsh-app-server/cordis.patch.yml",
+      "../../packages/dsh-app-server/icon.svg": "dsh-app-server/icon.svg",
+      "../../packages/dsh-app-server/locale": "dsh-app-server/locale",
+      "../../packages/dsh-app-server/src": "dsh-app-server/src"
+    },
+    "category": "Utility",
+    "shortDescription": "WhaleRein Hub",
+    "longDescription": "Connects paired devices to local agent instances."
+  }
+}

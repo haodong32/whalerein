@@ -529,7 +529,7 @@ func confirmPairingHostTx(ctx context.Context, tx pgx.Tx, claimID, hostID, devic
 			return false, ErrConflict
 		}
 	}
-	result, err := tx.Exec(ctx, `UPDATE pairing_outcomes SET device_public_key=$5,protocol_version=$6,commit_binding_verified=true,host_confirmed=CASE WHEN $7 THEN true ELSE host_confirmed END,host_confirmation_verified=CASE WHEN $7 THEN true ELSE host_confirmation_verified END,grant_id=CASE WHEN $8<>'' THEN $8 ELSE grant_id END WHERE claim_id=$1 AND host_id=$2 AND device_id=$3 AND commit_request_id=$4`, claimID, hostID, deviceID, requestID, publicKey, protocol, markConfirmed, grantID)
+	result, err := tx.Exec(ctx, `UPDATE pairing_outcomes SET device_public_key=$5,protocol_version=$6,commit_binding_verified=true,host_confirmed=CASE WHEN $7 THEN true ELSE host_confirmed END,host_confirmation_verified=CASE WHEN $7 THEN true ELSE host_confirmation_verified END,grant_id=CASE WHEN $8<>'' THEN $8 ELSE grant_id END WHERE claim_id=$1 AND host_id=$2 AND device_id=$3 AND commit_request_id=$4 AND ($8='' OR grant_id IS NULL OR grant_id=$8)`, claimID, hostID, deviceID, requestID, publicKey, protocol, markConfirmed, grantID)
 	if err != nil {
 		return false, err
 	}

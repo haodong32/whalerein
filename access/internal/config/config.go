@@ -12,6 +12,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -272,7 +273,24 @@ type StorageConfig struct {
 	CleanupBatch          int      `yaml:"cleanup_batch"`
 	UploadTimeout         Duration `yaml:"upload_timeout"`
 	ReadTimeout           Duration `yaml:"read_timeout"`
-	S3                    S3Config `yaml:"s3"`
+	// VerifyRatePerSecond and VerifyBurst bound authenticated verify calls per
+	// Host. Zero selects the 20/s, burst 40 defaults; a negative rate disables
+	// the bound. The values are never client-selectable.
+	VerifyRatePerSecond float64 `yaml:"verify_rate_per_second"`
+	VerifyBurst         int     `yaml:"verify_burst"`
+	// FenceRatePerSecond and FenceBurst bound authenticated attachment-fence
+	// calls per Host with the same token-bucket shape. Zero selects the 20/s,
+	// burst 40 defaults; a negative rate disables the bound.
+	FenceRatePerSecond float64 `yaml:"fence_rate_per_second"`
+	FenceBurst         int     `yaml:"fence_burst"`
+	// FenceRetention prunes fence rows that are no longer needed by a live
+	// object. It must stay longer than Storage.Retention (objects expire after
+	// that window); zero selects the 30 day default.
+	FenceRetention Duration `yaml:"fence_retention"`
+	// FenceMaxPerHost caps how many fence scopes one Host may retain. The
+	// oldest scope is evicted first; zero selects the 4096 default.
+	FenceMaxPerHost int      `yaml:"fence_max_per_host"`
+	S3              S3Config `yaml:"s3"`
 }
 
 // S3Config holds the S3-compatible object provider settings. Credentials are
@@ -305,8 +323,8 @@ var envPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(:-([^}]*))?\}`
 // Access successfully and then reject every real client, so configuration
 // rejects it before any listener opens.
 const (
-	MinSupportedProtocolVersion = 1
-	MaxSupportedProtocolVersion = 1
+	MinSupportedProtocolVersion = 2
+	MaxSupportedProtocolVersion = 2
 )
 
 // Storage backends. One deployment uses exactly one backend for every object;
@@ -318,6 +336,14 @@ const (
 
 // MaxS3PresignTTL bounds how long an issued part or read URL can stay valid.
 const MaxS3PresignTTL = 7 * 24 * time.Hour
+
+// Relay clock-skew budgets. A retention shorter than a transfer window plus a
+// minute cannot distinguish a slow transfer from an expired object, and a
+// retained object must outlive the whole Host signature acceptance window.
+const (
+	RelayClockSkewMargin = time.Minute
+	RelaySignatureWindow = 3 * time.Minute
+)
 
 // tlsBrokerSchemes are the broker URL schemes that require TLS verification.
 func tlsBrokerScheme(scheme string) bool {
@@ -414,13 +440,15 @@ func Default() Config {
 			CleanupBatch:          100,
 			UploadTimeout:         Duration(2 * time.Minute),
 			ReadTimeout:           Duration(60 * time.Second),
+			FenceRetention:        Duration(30 * 24 * time.Hour),
+			FenceMaxPerHost:       4096,
 			S3: S3Config{
 				Prefix:     "whalerein-relay",
 				PresignTTL: Duration(10 * time.Minute),
 			},
 		},
 		Transport: TransportConfig{Profile: whalereinv1.DefaultTransportProfile},
-		Protocol:  ProtocolConfig{Version: 1},
+		Protocol:  ProtocolConfig{Version: MinSupportedProtocolVersion},
 		Log:       LogConfig{Level: "info"},
 	}
 }
@@ -757,16 +785,50 @@ func (c Config) Validate() error {
 // validateStorage selects exactly one deployment-fixed object backend and
 // checks only the settings that backend reads.
 func (c Config) validateStorage() []string {
+	problems := c.validateVerifyLimit()
 	switch c.Storage.Backend {
 	case StorageBackendAccessHTTP:
-		return c.validateHTTPStorage()
+		return append(problems, c.validateHTTPStorage()...)
 	case StorageBackendS3:
-		return c.validateS3Storage()
+		return append(problems, c.validateS3Storage()...)
 	case "":
-		return []string{`storage.backend is required and must be "access-http" or "s3"`}
+		return append(problems, `storage.backend is required and must be "access-http" or "s3"`)
 	default:
-		return []string{`storage.backend must be exactly "access-http" or "s3"`}
+		return append(problems, `storage.backend must be exactly "access-http" or "s3"`)
 	}
+}
+
+// validateVerifyLimit checks the Host budgets shared by both backends. A
+// negative rate disables the corresponding bound; zero selects the defaults; a
+// burst is only meaningful together with an enabled rate.
+func (c Config) validateVerifyLimit() []string {
+	var problems []string
+	rate := c.Storage.VerifyRatePerSecond
+	if math.IsNaN(rate) || math.IsInf(rate, 0) {
+		problems = append(problems, "storage.verify_rate_per_second must be finite")
+	}
+	if c.Storage.VerifyBurst < 0 {
+		problems = append(problems, "storage.verify_burst must not be negative")
+	}
+	fenceRate := c.Storage.FenceRatePerSecond
+	if math.IsNaN(fenceRate) || math.IsInf(fenceRate, 0) {
+		problems = append(problems, "storage.fence_rate_per_second must be finite")
+	}
+	if c.Storage.FenceBurst < 0 {
+		problems = append(problems, "storage.fence_burst must not be negative")
+	}
+	if c.Storage.FenceMaxPerHost < 0 {
+		problems = append(problems, "storage.fence_max_per_host must not be negative")
+	}
+	if c.Storage.FenceRetention < 0 {
+		problems = append(problems, "storage.fence_retention must not be negative")
+	}
+	// TTL must outlive every object the fence could still reject. Zero selects
+	// the 30 day default, which is longer than the default 24h retention.
+	if fence := c.Storage.FenceRetention.D(); fence > 0 && fence <= c.Storage.Retention.D() {
+		problems = append(problems, "storage.fence_retention must exceed storage.retention")
+	}
+	return problems
 }
 
 // validateHTTPStorage checks the temporary ciphertext quota settings and proves
@@ -802,8 +864,12 @@ func (c Config) validateHTTPStorage() []string {
 	add(c.Storage.CleanupBatch <= 0, "storage.cleanup_batch must be positive")
 	add(c.Storage.UploadTimeout <= 0, "storage.upload_timeout must be positive")
 	add(c.Storage.ReadTimeout <= 0, "storage.read_timeout must be positive")
-	add(c.Storage.UploadTimeout.D() > c.Storage.Retention.D(),
-		"storage.upload_timeout must not exceed storage.retention")
+	add(c.Storage.Retention.D() <= c.Storage.UploadTimeout.D()+RelayClockSkewMargin,
+		"storage.retention must exceed storage.upload_timeout by at least the clock-skew margin")
+	add(c.Storage.Retention.D() <= c.Storage.ReadTimeout.D()+RelayClockSkewMargin,
+		"storage.retention must exceed storage.read_timeout by at least the clock-skew margin")
+	add(c.Storage.Retention.D() <= RelaySignatureWindow+RelayClockSkewMargin,
+		"storage.retention must exceed the Host signature window by at least the clock-skew margin")
 	if len(problems) == 0 {
 		if err := ensureStorageRoot(c.Storage.RootDir); err != nil {
 			problems = append(problems, "storage.root_dir: "+err.Error())
@@ -833,6 +899,15 @@ func (c Config) validateS3Storage() []string {
 	add(s3.PresignTTL.D() > MaxS3PresignTTL, "storage.s3.presign_ttl must not exceed 7 days")
 	add(c.Storage.UploadTimeout <= 0, "storage.upload_timeout must be positive")
 	add(c.Storage.ReadTimeout <= 0, "storage.read_timeout must be positive")
+	add(c.Storage.Retention <= 0, "storage.retention must be positive")
+	add(c.Storage.Retention.D() <= c.Storage.UploadTimeout.D()+RelayClockSkewMargin,
+		"storage.retention must exceed storage.upload_timeout by at least the clock-skew margin")
+	add(c.Storage.Retention.D() <= c.Storage.ReadTimeout.D()+RelayClockSkewMargin,
+		"storage.retention must exceed storage.read_timeout by at least the clock-skew margin")
+	add(c.Storage.Retention.D() <= RelaySignatureWindow+RelayClockSkewMargin,
+		"storage.retention must exceed the Host signature window by at least the clock-skew margin")
+	add(s3.PresignTTL.D()+RelayClockSkewMargin > c.Storage.Retention.D(),
+		"storage.s3.presign_ttl must leave a positive clock-skew budget below storage.retention")
 	return problems
 }
 
@@ -949,6 +1024,8 @@ func (c Config) Redacted() map[string]any {
 		"storage_max_active_uploads":     c.Storage.MaxActiveUploads,
 		"storage_free_space_reserve":     c.Storage.FreeSpaceReserveBytes,
 		"storage_retention":              c.Storage.Retention.D().String(),
+		"storage_fence_retention":        c.Storage.FenceRetention.D().String(),
+		"storage_fence_max_per_host":     c.Storage.FenceMaxPerHost,
 		"storage_s3_bucket":              c.Storage.S3.Bucket,
 		"storage_s3_region":              c.Storage.S3.Region,
 		"storage_s3_endpoint":            c.Storage.S3.Endpoint,

@@ -52,6 +52,8 @@ func (s *Service) Reserve(ctx context.Context, in ReserveInput, parts []PartInte
 		DeviceRevocationGeneration: in.DeviceRevocationGeneration,
 		EnrollmentGeneration:       in.EnrollmentGeneration,
 		ConnectionRef:              in.ConnectionRef,
+		AttachmentScope:            in.AttachmentScope,
+		AttachmentFenceGeneration:  in.AttachmentFenceGeneration,
 		Backend:                    store.ObjectBackendS3,
 		UploadKey:                  uploadKey,
 		Destination:                s.destination,
@@ -64,7 +66,7 @@ func (s *Service) Reserve(ctx context.Context, in ReserveInput, parts []PartInte
 		if errors.Is(err, store.ErrPayloadDuplicate) || errors.Is(err, store.ErrConflict) {
 			return store.PayloadObject{}, nil, fmt.Errorf("%w", ErrDuplicate)
 		}
-		return store.PayloadObject{}, nil, fmt.Errorf("%w: reservation failed", ErrUnavailable)
+		return store.PayloadObject{}, nil, fmt.Errorf("%w: reservation failed: %w", ErrUnavailable, err)
 	}
 	if admission.Reason != "" {
 		switch admission.Reason {
@@ -78,7 +80,7 @@ func (s *Service) Reserve(ctx context.Context, in ReserveInput, parts []PartInte
 	}
 	object := admission.Object
 
-	uploadID, err := s.createUpload(ctx, uploadKey)
+	uploadID, err := s.createUpload(ctx, uploadKey, in.Digest)
 	if err != nil {
 		s.scheduleCleanup(object.ObjectID)
 		return store.PayloadObject{}, nil, err

@@ -577,6 +577,7 @@ impl Cache {
                 online: false,
                 protocol_version: row.get(1)?,
                 fingerprint: row.get(2)?,
+                ..Default::default()
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -615,13 +616,38 @@ impl Cache {
         source: &str,
         complete: bool,
     ) -> Result<(), CacheError> {
+        self.replace_sessions_for(host_id, None, sessions, source, complete)
+    }
+
+    pub fn replace_sessions_for(
+        &self,
+        host_id: &str,
+        agent_id: Option<&str>,
+        sessions: &[SessionSummary],
+        source: &str,
+        complete: bool,
+    ) -> Result<(), CacheError> {
         let sealed = self.sealed_sessions(host_id, sessions)?;
         let mut conn = self.conn.lock().expect("cache mutex");
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM sessions WHERE host_id=?1", params![host_id])?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        match agent_id {
+            None => {
+                tx.execute("DELETE FROM sessions WHERE host_id=?1", params![host_id])?;
+            }
+            Some(agent_id) => {
+                for previous in self.read_sessions(&tx, host_id)? {
+                    if previous.instance_id == agent_id {
+                        tx.execute(
+                            "DELETE FROM sessions WHERE host_id=?1 AND session_id=?2",
+                            params![host_id, previous.session_id],
+                        )?;
+                    }
+                }
+            }
+        }
         for (id, body) in sealed {
             tx.execute(
-                "INSERT INTO sessions VALUES(?1,?2,?3,?4,?5,?6)",
+                "INSERT OR REPLACE INTO sessions VALUES(?1,?2,?3,?4,?5,?6)",
                 params![
                     host_id,
                     id,
@@ -659,6 +685,14 @@ impl Cache {
 
     pub fn load_sessions(&self, host_id: &str) -> Result<Vec<SessionSummary>, CacheError> {
         let conn = self.conn.lock().expect("cache mutex");
+        self.read_sessions(&conn, host_id)
+    }
+
+    fn read_sessions(
+        &self,
+        conn: &rusqlite::Connection,
+        host_id: &str,
+    ) -> Result<Vec<SessionSummary>, CacheError> {
         let mut statement = conn.prepare(
             "SELECT session_id,summary FROM sessions WHERE host_id=?1 ORDER BY session_id",
         )?;
@@ -1301,6 +1335,7 @@ mod tests {
                 online: true,
                 protocol_version: 1,
                 fingerprint: "fixture".into(),
+                ..Default::default()
             }])
             .unwrap();
         assert!(!cache.load_hosts().unwrap()[0].online);

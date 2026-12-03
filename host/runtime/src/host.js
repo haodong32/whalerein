@@ -1,6 +1,7 @@
 // Plugin lifecycle and the single HostRequest router. It owns start/stop/
 // reload, wires the security/command/event/access modules, and accesses native Harness APIs only through the injected SourceAdapter.
 
+import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { hostname } from 'node:os'
 import { createLogger, createLogSalt } from './log.js'
@@ -13,7 +14,7 @@ import { isExpired } from './contracts/time.js'
 import { lockInstance } from './state/instance-lock.js'
 import { StateStore } from './state/store.js'
 import { SecurityManager, defaultReceiveAdvertisement } from './security/manager.js'
-import { authorizationPublicKey } from './security/host-auth.js'
+import { authorizationPublicKey, signHostGrantRevocation } from './security/host-auth.js'
 import { AuthorityStore } from './security/authority-store.js'
 import { verifySessionProof } from './security/authority.js'
 import { bytesEqual, sha256Bytes } from './security/digest.js'
@@ -133,6 +134,9 @@ export class HostRuntime {
   #monotonicNow = null
   #readyRetryTimer = null
   #readyRetryAttempt = 0
+  #summaryTimer = null
+  #ownerRevocationTimer = null
+  #ownerRevocationFlush = null
   #channelPruneTimer = null
   #config
 
@@ -222,6 +226,55 @@ export class HostRuntime {
 
 
 
+  /** Revoke a Standalone grant from the local Host owner surface. */
+  async revokeOwnerDevice(deviceId) {
+    if (this.#config.connectionMode !== 'standalone') throw new PluginError('forbidden', 'standalone owner required')
+    const peer = this.#store.getPeerKey(deviceId)
+    if (!peer?.grantId) throw new PluginError('not_found', 'paired device not found')
+    if (peer.grantGeneration > 0) this.#store.enqueueOwnerRevocation({
+      deviceId, grantId: peer.grantId, grantGeneration: peer.grantGeneration,
+    })
+    this.#security.revokeGrants({ grantIds: [peer.grantId], reason: 'owner' })
+    return { deviceId }
+  }
+
+  async #flushOwnerRevocations() {
+    if (!this.#config.accessUrl || this.#ownerRevocationFlush) return
+    const store = this.#store
+    const hostId = this.#config.hostId
+    const privateKey = this.#security.identity.privateKey
+    this.#ownerRevocationFlush = (async () => {
+      for (const intent of store.ownerRevocations()) {
+        if (this.#stopping) break
+        // A restart may have interrupted the local step after the intent was
+        // recorded. Revoking the exact grant is safe to repeat.
+        this.#security.revokeGrants({ grantIds: [intent.grantId], reason: 'owner' })
+        const signedAtUnixMs = this.now()
+        const signature = signHostGrantRevocation(privateKey, { ...intent, hostId, signedAtUnixMs })
+        try {
+          const response = await fetch(new URL(
+            `/v1/hosts/${encodeURIComponent(hostId)}/devices/${encodeURIComponent(intent.deviceId)}/revocation`,
+            this.#config.accessUrl,
+          ), {
+            method: 'POST',
+            redirect: 'error',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              grantId: intent.grantId, grantGeneration: intent.grantGeneration,
+              signedAtUnixMs, signature: Buffer.from(signature).toString('base64'),
+            }),
+            signal: AbortSignal.timeout(2000),
+          })
+          if (response.ok && !this.#stopping) store.acknowledgeOwnerRevocation(intent.grantId)
+        } catch {
+          // Retry the durable, exact grant on the next pass.
+        }
+      }
+    })()
+    try { await this.#ownerRevocationFlush }
+    finally { this.#ownerRevocationFlush = null }
+  }
+
   async start() {
     if (this.#started) return this
     if (this.#starting) return this.#starting
@@ -258,6 +311,15 @@ export class HostRuntime {
       // adapter is created before enrollment, so publish the resolved id once
       // the runtime knows it.
       if (this.#config.hostId) this.#adapter.hostId = this.#config.hostId
+      const agentId = this.#store.getMeta('source:agent_id') ?? randomUUID()
+      this.#store.setMeta('source:agent_id', agentId)
+      const profile = Array.from(String(this.#config.instanceLabel || 'default')
+        .replace(/\p{Cc}/gu, '').trim().replace(/\s+/gu, ' ')).slice(0, 64).join('') || 'default'
+      const incarnation = randomUUID()
+      const presenceSummary = () => ({
+        agentCount: 1,
+        connectedClients: new Set(this.#security.listChannels().map(channel => channel.deviceId)).size,
+      })
       const identity = await loadOrCreateHostIdentity({ credentials: this.credentials, store: this.#store, logger: this.#logger })
       // One Host-owned grant store and one command journal over the existing
       // state store. Every trust write shares the store's IMMEDIATE transaction.
@@ -270,6 +332,7 @@ export class HostRuntime {
         logger: this.#logger,
         now: this.now,
         protocolVersion: PROTOCOL_VERSION,
+        requireOwnerApproval: this.#config.connectionMode === 'standalone',
         codec: this.#codec,
         trust: this.#trust,
         onClosedChannels: (channels, reason) => {
@@ -303,6 +366,7 @@ export class HostRuntime {
         osFamily: this.#config.osFamily || hostOsFamily(),
         authorizationPublicKey: authorizationPublicKey(identity.privateKey),
         authorizationPrivateKey: identity.privateKey,
+        routeNoisePublicKey: identity.publicKey,
         accessOrigin: this.#config.accessUrl ?? '',
         caFile: this.#config.caFile,
         reconnectMinMs: this.#config.reconnectMinMs,
@@ -325,19 +389,27 @@ export class HostRuntime {
         now: this.now,
         codec: this.#codec,
         observation: this.observation,
+        // A watch that proves its session is gone (session_deleted/not_found)
+        // fences the conversation's cached attachment objects. `#commands` is
+        // assigned immediately below; the closure resolves it at call time.
+        onSessionGone: (sessionId) => this.#commands?.revokeScope(sessionId),
       })
       this.#commands = new CommandService({
         hostId: this.#config.hostId,
         store: this.#store,
         adapter: this.#nativeGuardedAdapter(this.#adapter),
+        agent: { id: agentId, name: `DSH · ${profile}`, profile, incarnation, presenceSummary },
         events: this.#events,
         logger: this.#logger,
         now: this.now,
         codec: this.#codec,
         security: this.#security,
         attachmentPolicy: this.#config.attachmentPolicy ?? null,
+        attachmentTtlMs: this.#config.attachmentObjectTtlMs ?? null,
         transportProfile: this.#config.transportProfile ?? 'default',
         observation: this.observation,
+        stateDir: this.#config.stateDir,
+        relay: this.#access?.relayObjectClient ?? null,
         onAccepted: (request) => this.#reply(request, { status: 'host_accepted' }),
       })
       // Crash recovery happens before any request is accepted. A reservation
@@ -352,7 +424,43 @@ export class HostRuntime {
       this.#events.start()
       this.#channelPruneTimer = setInterval(() => this.#security.pruneIdleChannels(), 30_000)
       this.#channelPruneTimer.unref?.()
+      let previousCounts = Object.values(presenceSummary()).join(':')
+      let lastSummary = this.now()
+      let publishing = false
+      this.#summaryTimer = setInterval(async () => {
+        if (publishing || !this.#access?.connected || typeof this.#access.publishReady !== 'function') return
+        const now = this.now()
+        const counts = Object.values(presenceSummary()).join(':')
+        if (now - lastSummary < 9_000 && counts === previousCounts) return
+        publishing = true
+        try {
+          await this.#access.publishReady()
+          previousCounts = counts
+          lastSummary = now
+        } catch {
+          // The next interval or transport reconnect resends the current summary.
+        } finally {
+          publishing = false
+        }
+      }, 1_500)
+      this.#summaryTimer.unref?.()
+      if (this.#config.connectionMode === 'standalone') {
+        // Close locally revoked grants before admitting any broker request.
+        for (const intent of this.#store.ownerRevocations()) {
+          this.#security.revokeGrants({ grantIds: [intent.grantId], reason: 'owner' })
+        }
+        this.#ownerRevocationTimer = setInterval(() => {
+          this.#flushOwnerRevocations().catch(() => {})
+        }, 2000)
+        this.#ownerRevocationTimer.unref?.()
+      }
       this.#access.start({
+        presenceSummary,
+        nextSummaryTime: now => {
+          const next = Math.max(now, Number(this.#store.getMeta('summary_at_unix_ms') ?? 0) + 1)
+          this.#store.setMeta('summary_at_unix_ms', String(next))
+          return next
+        },
         // The private self-status lane answers on its own reply topic and never
         // enters the ordinary request router or its result topic.
         onSelfStatus: (request) => this.#track(this.#handleSelfStatus(request)),
@@ -534,6 +642,11 @@ export class HostRuntime {
   }
 
   async #teardown({ closeStore, force }) {
+    clearInterval(this.#ownerRevocationTimer)
+    this.#ownerRevocationTimer = null
+    await this.#ownerRevocationFlush
+    clearInterval(this.#summaryTimer)
+    this.#summaryTimer = null
     clearInterval(this.#channelPruneTimer)
     this.#channelPruneTimer = null
     if (this.#readyRetryTimer !== null) {
@@ -545,7 +658,7 @@ export class HostRuntime {
     this.#commands?.closeWaits()
     this.#commands?.closeQuestionAnswers()
     this.#commands?.closeModelQueries()
-    this.#commands?.closeAttachments()
+    this.#commands?.disposeAttachments()
     try {
       await this.#access?.stop()
     } catch {

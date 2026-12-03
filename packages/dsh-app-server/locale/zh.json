@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSH 应用服务器",
+    "description": "允许本机应用通过私有连接使用此 DSH 配置。"
+  }
+}

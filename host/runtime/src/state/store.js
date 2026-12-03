@@ -1,8 +1,9 @@
 // Plugin-owned SQLite state. This is the only datastore in the plugin: host
 // public identity reference, peer public keys, applied revocations, command
 // dedupe/status/results, a bounded approval identity/terminal-state ledger,
-// per-session sequence bases, and the bounded ciphertext outbox. Message
-// content, approval reasons, private keys, and a second event log never enter it.
+// the bounded attachment device/scope index, and the bounded ciphertext
+// outbox. Message content, approval reasons, attachment metadata, private
+// keys, and a second event log never enter it.
 
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
@@ -10,10 +11,14 @@ import { DatabaseSync } from 'node:sqlite'
 import { PluginError } from '../errors.js'
 import { migrateGrantsSchema } from './grants-schema.js'
 
-const SCHEMA_VERSION = 7
+const SCHEMA_VERSION = 8
 // Versions this module can upgrade in place. A version outside this list and
 // below SCHEMA_VERSION is not guessed at.
-const LEGACY_SCHEMA_VERSIONS = ['1', '2', '3', '4', '5', '6']
+const LEGACY_SCHEMA_VERSIONS = ['1', '2', '3', '4', '5', '6', '7']
+// One revoked-device scope inventory must stay small enough that a corrupt or
+// hostile writer cannot grow the state file without bound. Oldest rows fall
+// off first; the Access object TTL is far shorter than that horizon.
+const ATTACHMENT_SCOPE_LIMIT = 4096
 
 function blob(value) {
   if (value === null || value === undefined) return null
@@ -150,12 +155,16 @@ export class StateStore {
       CREATE INDEX IF NOT EXISTS commands_status ON commands (status);
       CREATE INDEX IF NOT EXISTS commands_result_expiry ON commands(expires_at)
         WHERE result_payload IS NOT NULL AND status IN ('succeeded','failed');
+      CREATE TABLE IF NOT EXISTS owner_revocations (
+        grant_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, generation INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS pending_peers (
         claim_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, public_key BLOB NOT NULL,
         display_name TEXT NOT NULL, os TEXT NOT NULL, expires_at INTEGER NOT NULL
       );
     `)
-    for (const [name,type] of [['finish_hash','BLOB'],['auth_hash','BLOB'],['token_hash','TEXT']]) {
+    for (const [name,type] of [['finish_hash','BLOB'],['auth_hash','BLOB'],['token_hash','TEXT'],
+      ['approval_state',"TEXT NOT NULL DEFAULT ''"],['approval_grant_id',"TEXT NOT NULL DEFAULT ''"]]) {
       if (!this.#db.prepare('PRAGMA table_info(pending_peers)').all().some(column=>column.name===name)) {
         this.#db.exec(`ALTER TABLE pending_peers ADD COLUMN ${name} ${type}`)
       }
@@ -216,6 +225,19 @@ export class StateStore {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS event_outbox_device ON event_outbox (device_id, id);
+    `)
+    // Attachment revoke evidence: which device uploaded in which conversation.
+    // The row is only an index for a later fence. No attachment metadata, key,
+    // name, byte count or object id is stored here.
+    this.#db.exec(`
+      CREATE TABLE IF NOT EXISTS attachment_scopes (
+        device_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY(device_id, session_id)
+      );
+      CREATE INDEX IF NOT EXISTS attachment_scopes_session ON attachment_scopes (session_id);
+      CREATE INDEX IF NOT EXISTS attachment_scopes_updated ON attachment_scopes (updated_at);
     `)
     this.#db.exec('DROP TABLE IF EXISTS session_seqs; DROP TABLE IF EXISTS session_seq_points;')
     // Host-owned device trust: grants, enrollment decisions, recovery
@@ -296,18 +318,56 @@ export class StateStore {
     }
   }
 
-  stagePeer({ claimId, deviceId, publicKey, displayName = '', os = '', expiresAt, finishHash = null, authHash = null, tokenHash = null }) {
+  stagePeer({ claimId, deviceId, publicKey, displayName = '', os = '', expiresAt, finishHash = null, authHash = null, tokenHash = null, approvalState = '' }) {
     this.#db.prepare('DELETE FROM pending_peers WHERE expires_at <= ?').run(this.#now())
     const existing = this.getPendingPeer(claimId)
     if (existing && (existing.deviceId !== deviceId || !Buffer.from(existing.publicKey).equals(publicKey))) throw new PluginError('conflict', 'pending pairing identity changed')
+    if (approvalState && !existing && this.#db.prepare(
+      'SELECT 1 FROM pending_peers WHERE token_hash = ? AND approval_state != ?'
+    ).get(tokenHash, '')) throw new PluginError('pairing_fenced', 'invitation already claimed')
     const count = this.#db.prepare('SELECT count(*) AS count FROM pending_peers').get().count
     if (count >= 64 && !this.getPendingPeer(claimId)) throw new PluginError('rate_limited', 'pending pairing budget exhausted')
-    this.#db.prepare(`INSERT INTO pending_peers (claim_id,device_id,public_key,display_name,os,expires_at,finish_hash,auth_hash,token_hash) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(claim_id) DO UPDATE SET expires_at=excluded.expires_at`).run(claimId,deviceId,blob(publicKey),displayName,os,expiresAt,blob(finishHash),blob(authHash),tokenHash)
+    this.#db.prepare(`INSERT INTO pending_peers (claim_id,device_id,public_key,display_name,os,expires_at,finish_hash,auth_hash,token_hash,approval_state) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(claim_id) DO UPDATE SET expires_at=excluded.expires_at`).run(claimId,deviceId,blob(publicKey),displayName,os,expiresAt,blob(finishHash),blob(authHash),tokenHash,approvalState)
   }
 
   getPendingPeer(claimId) {
     const row = this.#db.prepare('SELECT * FROM pending_peers WHERE claim_id=? AND expires_at>?').get(claimId,this.#now())
-    return row ? {deviceId:row.device_id,publicKey:Buffer.from(row.public_key),displayName:row.display_name,os:row.os,expiresAt:row.expires_at,finishHash:row.finish_hash?Buffer.from(row.finish_hash):null,authHash:row.auth_hash?Buffer.from(row.auth_hash):null,tokenHash:row.token_hash} : null
+    return row ? {deviceId:row.device_id,publicKey:Buffer.from(row.public_key),displayName:row.display_name,os:row.os,expiresAt:row.expires_at,finishHash:row.finish_hash?Buffer.from(row.finish_hash):null,authHash:row.auth_hash?Buffer.from(row.auth_hash):null,tokenHash:row.token_hash,approvalState:row.approval_state,approvalGrantId:row.approval_grant_id} : null
+  }
+
+  enqueueOwnerRevocation({ deviceId, grantId, grantGeneration }) {
+    this.#db.prepare('INSERT OR IGNORE INTO owner_revocations VALUES (?, ?, ?)')
+      .run(grantId, deviceId, grantGeneration)
+  }
+
+  ownerRevocations() {
+    return this.#db.prepare(`SELECT grant_id AS grantId, device_id AS deviceId,
+      generation AS grantGeneration FROM owner_revocations ORDER BY generation`).all()
+  }
+
+  acknowledgeOwnerRevocation(grantId) {
+    this.#db.prepare('DELETE FROM owner_revocations WHERE grant_id = ?').run(grantId)
+  }
+
+  pendingOwnerPairings() {
+    return this.#db.prepare(`SELECT claim_id AS claimId, device_id AS deviceId, public_key AS publicKey,
+      display_name AS displayName, os, expires_at AS expiresAt FROM pending_peers
+      WHERE approval_state = 'pending' AND expires_at > ? ORDER BY expires_at, claim_id`).all(this.#now())
+  }
+
+  decideOwnerPairing(claimId, approved, grantId) {
+    const result = this.#db.prepare(`UPDATE pending_peers SET approval_state = ?, approval_grant_id = ?
+      WHERE claim_id = ? AND expires_at > ? AND approval_state = 'pending'
+        AND (NOT ? OR (
+          NOT EXISTS (SELECT 1 FROM device_grants active
+            WHERE active.device_id = pending_peers.device_id AND active.state = 'active')
+          AND NOT EXISTS (SELECT 1 FROM pending_peers other
+            WHERE other.device_id = pending_peers.device_id AND other.approval_state = 'approved'
+              AND other.expires_at > ?)
+        ))`)
+      .run(approved ? 'approved' : 'rejected', approved ? grantId : '', claimId, this.#now(),
+        Number(approved), this.#now())
+    if (result.changes !== 1) throw new PluginError('expired', 'pairing request is no longer pending')
   }
 
   deletePendingPeer(claimId) { this.#db.prepare('DELETE FROM pending_peers WHERE claim_id=?').run(claimId) }
@@ -638,6 +698,70 @@ export class StateStore {
     return Number(aged.changes) + Number(bounded.changes)
   }
 
+
+  // --- attachment scope index -------------------------------------------
+
+  /**
+   * Remember that one device uploaded in one conversation. The row is a
+   * fence hint only: no attachment metadata, key, name, byte count or object
+   * id is ever written here. The oldest rows fall off beyond the fixed bound.
+   */
+  rememberAttachmentScope(deviceId, sessionId, updatedAt = this.#now()) {
+    if (typeof deviceId !== 'string' || deviceId === '') return false
+    if (typeof sessionId !== 'string' || sessionId === '') return false
+    if (!Number.isSafeInteger(updatedAt) || updatedAt < 0) return false
+    this.#tx(() => {
+      this.#db.prepare(`
+        INSERT INTO attachment_scopes (device_id, session_id, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(device_id, session_id) DO UPDATE SET updated_at = excluded.updated_at
+      `).run(deviceId, sessionId, updatedAt)
+      const total = this.#db.prepare('SELECT COUNT(*) AS n FROM attachment_scopes').get().n
+      const excess = total - ATTACHMENT_SCOPE_LIMIT
+      if (excess > 0) {
+        this.#db.prepare(`
+          DELETE FROM attachment_scopes WHERE rowid IN (
+            SELECT rowid FROM attachment_scopes ORDER BY updated_at ASC, rowid ASC LIMIT ?
+          )
+        `).run(excess)
+      }
+    })
+    return true
+  }
+
+  /** Conversations one device uploaded in, newest first. */
+  attachmentScopesForDevice(deviceId) {
+    if (typeof deviceId !== 'string' || deviceId === '') return []
+    return this.#db.prepare(`
+      SELECT session_id FROM attachment_scopes WHERE device_id = ?
+      ORDER BY updated_at DESC, session_id ASC
+    `).all(deviceId).map((row) => row.session_id)
+  }
+
+  /** Devices that uploaded in one conversation. */
+  attachmentScopesForScope(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId === '') return []
+    return this.#db.prepare(`
+      SELECT device_id FROM attachment_scopes WHERE session_id = ?
+      ORDER BY updated_at DESC, device_id ASC
+    `).all(sessionId).map((row) => row.device_id)
+  }
+
+  /** Drop one device/scope row after its fence or when the scope is shared. */
+  forgetAttachmentScope(deviceId, sessionId) {
+    if (typeof deviceId !== 'string' || deviceId === '') return 0
+    if (typeof sessionId !== 'string' || sessionId === '') return 0
+    const info = this.#db.prepare('DELETE FROM attachment_scopes WHERE device_id = ? AND session_id = ?')
+      .run(deviceId, sessionId)
+    return Number(info.changes)
+  }
+
+  /** Drop every device row for one conversation on the session-gone path. */
+  forgetAttachmentScopeEverywhere(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId === '') return 0
+    const info = this.#db.prepare('DELETE FROM attachment_scopes WHERE session_id = ?').run(sessionId)
+    return Number(info.changes)
+  }
 
   // --- bounded ciphertext outbox -----------------------------------------
 

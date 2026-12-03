@@ -86,7 +86,9 @@ func TestStorageValidationRejectsUnsafeSettings(t *testing.T) {
 		{"zero batch", func(c *Config) { c.Storage.CleanupBatch = 0 }, "cleanup_batch"},
 		{"zero upload timeout", func(c *Config) { c.Storage.UploadTimeout = 0 }, "upload_timeout"},
 		{"zero read timeout", func(c *Config) { c.Storage.ReadTimeout = 0 }, "read_timeout"},
-		{"upload beyond retention", func(c *Config) { c.Storage.UploadTimeout = c.Storage.Retention + 1 }, "must not exceed"},
+		{"upload beyond retention", func(c *Config) { c.Storage.UploadTimeout = c.Storage.Retention + 1 }, "must exceed"},
+		{"read timeout without skew budget", func(c *Config) { c.Storage.ReadTimeout = c.Storage.Retention }, "must exceed"},
+		{"retention inside signature window", func(c *Config) { c.Storage.Retention = Duration(3 * time.Minute) }, "signature window"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

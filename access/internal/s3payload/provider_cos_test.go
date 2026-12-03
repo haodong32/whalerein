@@ -11,35 +11,87 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/whalerein/whalerein/access/internal/store"
 )
 
+// cosProviderConfig resolves the real COS acceptance settings from the same
+// environment names the e2e harness exports. The WHALEREIN_S3_* names are the
+// canonical deployment variables; the COS_* and WHALEREIN_COS_* spellings stay
+// accepted for older local runs. A missing region derives the standard COS
+// endpoint, so the harness only has to export credentials and the bucket.
+func cosProviderConfig(getenv func(string) string) (Config, error) {
+	pick := func(names ...string) string {
+		for _, name := range names {
+			if value := strings.TrimSpace(getenv(name)); value != "" {
+				return value
+			}
+		}
+		return ""
+	}
+	cfg := Config{
+		Bucket:          pick("WHALEREIN_S3_BUCKET", "COS_BUCKET", "WHALEREIN_COS_BUCKET"),
+		Region:          pick("WHALEREIN_S3_REGION", "COS_REGION", "WHALEREIN_COS_REGION"),
+		Endpoint:        pick("WHALEREIN_S3_ENDPOINT", "COS_ENDPOINT", "WHALEREIN_COS_ENDPOINT"),
+		AccessKeyID:     pick("WHALEREIN_S3_ACCESS_KEY_ID", "COS_SECRET_ID"),
+		SecretAccessKey: pick("WHALEREIN_S3_SECRET_ACCESS_KEY", "COS_SECRET_KEY"),
+		SessionToken:    pick("WHALEREIN_S3_SESSION_TOKEN", "COS_SESSION_TOKEN"),
+		Prefix:          fmt.Sprintf("whalerein-acceptance/%d", time.Now().UnixNano()),
+		PresignTTL:      15 * time.Minute,
+		UploadTimeout:   time.Minute,
+		ReadTimeout:     time.Minute,
+	}
+	if cfg.Endpoint == "" && cfg.Region != "" {
+		cfg.Endpoint = "https://cos." + cfg.Region + ".myqcloud.com"
+	}
+	var missing []string
+	if cfg.Bucket == "" {
+		missing = append(missing, "WHALEREIN_S3_BUCKET")
+	}
+	if cfg.Region == "" {
+		missing = append(missing, "WHALEREIN_S3_REGION")
+	}
+	if cfg.AccessKeyID == "" {
+		missing = append(missing, "COS_SECRET_ID")
+	}
+	if cfg.SecretAccessKey == "" {
+		missing = append(missing, "COS_SECRET_KEY")
+	}
+	if len(missing) > 0 {
+		return Config{}, fmt.Errorf("real COS acceptance is missing %s", strings.Join(missing, ", "))
+	}
+	return cfg, nil
+}
+
 // TestCOSProviderContract exercises the real Access S3 adapter against a real
 // private COS bucket. It is skipped unless the deployment supplies a bucket and
-// credentials, so normal unit runs never touch a provider.
+// credentials, so normal unit runs never touch a provider. Setting
+// WHALEREIN_REQUIRE_COS_TESTS=1 turns a missing configuration into a failure so
+// a CI job cannot silently pass without running the provider contract.
 //
-// Required environment:
+// Required environment (harness names):
 //
-//	WHALEREIN_COS_TEST=1
-//	WHALEREIN_COS_BUCKET, WHALEREIN_COS_REGION, WHALEREIN_COS_ENDPOINT
+//	WHALEREIN_COS_TEST=1 (or WHALEREIN_REQUIRE_COS_TESTS=1)
+//	WHALEREIN_S3_BUCKET, WHALEREIN_S3_REGION
 //	COS_SECRET_ID, COS_SECRET_KEY
+//	optional: WHALEREIN_S3_ENDPOINT, WHALEREIN_S3_SESSION_TOKEN
 //
 // The test uses one randomized prefix and removes every object and multipart
 // upload it creates. It never logs a URL, key, credential or object id.
 func TestCOSProviderContract(t *testing.T) {
-	if os.Getenv("WHALEREIN_COS_TEST") != "1" {
+	required := os.Getenv("WHALEREIN_REQUIRE_COS_TESTS") == "1"
+	if os.Getenv("WHALEREIN_COS_TEST") != "1" && !required {
 		t.Skip("set WHALEREIN_COS_TEST=1 and provider credentials to run real COS acceptance")
 	}
-	bucket := os.Getenv("WHALEREIN_COS_BUCKET")
-	region := os.Getenv("WHALEREIN_COS_REGION")
-	endpoint := os.Getenv("WHALEREIN_COS_ENDPOINT")
-	id := os.Getenv("COS_SECRET_ID")
-	key := os.Getenv("COS_SECRET_KEY")
-	if bucket == "" || region == "" || endpoint == "" || id == "" || key == "" {
-		t.Fatal("real COS acceptance requires bucket, region, endpoint and credentials")
+	cfg, err := cosProviderConfig(os.Getenv)
+	if err != nil {
+		if required {
+			t.Fatalf("%v (WHALEREIN_REQUIRE_COS_TESTS=1)", err)
+		}
+		t.Skip(err)
 	}
 
 	ctx := context.Background()
@@ -51,13 +103,7 @@ func TestCOSProviderContract(t *testing.T) {
 	if err := data.Migrate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	prefix := fmt.Sprintf("whalerein-acceptance/%d", time.Now().UnixNano())
-	service, err := New(ctx, Config{
-		Bucket: bucket, Region: region, Endpoint: endpoint, Prefix: prefix,
-		PresignTTL:  15 * time.Minute,
-		AccessKeyID: id, SecretAccessKey: key,
-		UploadTimeout: time.Minute, ReadTimeout: time.Minute,
-	}, data, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	service, err := New(ctx, cfg, data, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,4 +304,47 @@ func cosCode(body []byte) string {
 		return "provider-error"
 	}
 	return ""
+}
+
+// TestCOSProviderConfigAcceptsHarnessVariableNames proves the provider test
+// reads the same variables the e2e harness exports and reports a missing
+// configuration instead of a silent skip.
+func TestCOSProviderConfigAcceptsHarnessVariableNames(t *testing.T) {
+	environ := map[string]string{
+		"WHALEREIN_S3_BUCKET":            "harness-bucket",
+		"WHALEREIN_S3_REGION":            "ap-beijing",
+		"WHALEREIN_S3_ACCESS_KEY_ID":     "harness-id",
+		"WHALEREIN_S3_SECRET_ACCESS_KEY": "harness-key",
+		"WHALEREIN_S3_SESSION_TOKEN":     "harness-token",
+	}
+	cfg, err := cosProviderConfig(func(name string) string { return environ[name] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Bucket != "harness-bucket" || cfg.Region != "ap-beijing" ||
+		cfg.AccessKeyID != "harness-id" || cfg.SecretAccessKey != "harness-key" ||
+		cfg.SessionToken != "harness-token" {
+		t.Fatalf("harness config = %+v", cfg)
+	}
+	if cfg.Endpoint != "https://cos.ap-beijing.myqcloud.com" {
+		t.Fatalf("derived endpoint = %q", cfg.Endpoint)
+	}
+
+	legacy := map[string]string{
+		"COS_BUCKET": "legacy-bucket", "COS_REGION": "ap-shanghai",
+		"COS_ENDPOINT":  "https://cos.ap-shanghai.myqcloud.com",
+		"COS_SECRET_ID": "legacy-id", "COS_SECRET_KEY": "legacy-key",
+	}
+	cfg, err = cosProviderConfig(func(name string) string { return legacy[name] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Bucket != "legacy-bucket" || cfg.Endpoint != "https://cos.ap-shanghai.myqcloud.com" {
+		t.Fatalf("legacy config = %+v", cfg)
+	}
+
+	if _, err := cosProviderConfig(func(string) string { return "" }); err == nil ||
+		!strings.Contains(err.Error(), "WHALEREIN_S3_BUCKET") {
+		t.Fatalf("missing config error = %v", err)
+	}
 }

@@ -64,6 +64,7 @@ fn pair(core: &MobileCore, access: &FakeAccess) -> String {
 fn paired_core(dir: &tempfile::TempDir) -> (std::sync::Arc<MobileCore>, FakeAccess, String) {
     let runtime = Box::leak(Box::new(tokio::runtime::Runtime::new().unwrap()));
     let access = runtime.block_on(FakeAccess::start());
+    access.host.lock().unwrap().routing_version = 1;
     let core = new_core(dir.path());
     let host_id = pair(&core, &access);
     (core, access, host_id)
@@ -71,6 +72,7 @@ fn paired_core(dir: &tempfile::TempDir) -> (std::sync::Arc<MobileCore>, FakeAcce
 
 fn create_input() -> SessionCreateInputView {
     SessionCreateInputView {
+        agent_id: Some("test-agent".into()),
         cwd: None,
         workspace_id: None,
         agent_preset: None,
@@ -83,8 +85,23 @@ fn create_input() -> SessionCreateInputView {
 fn create_returns_the_native_identity_and_forwards_inputs_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let (core, access, host_id) = paired_core(&dir);
-    access.host.lock().unwrap().session_create_supported = true;
+    {
+        let mut host = access.host.lock().unwrap();
+        host.session_create_supported = true;
+        let mut alternate = host.sources[0].clone();
+        alternate.agent_id = "other-agent".into();
+        alternate.name = "DSH · workspace".into();
+        host.sources.push(alternate);
+    }
     assert!(core.session_create_supported(host_id.clone()).unwrap());
+    let agents = core.session_create_agents(host_id.clone()).unwrap();
+    assert_eq!(
+        agents
+            .iter()
+            .map(|agent| agent.agent_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["test-agent", "other-agent"]
+    );
 
     let result = core
         .create_session(host_id.clone(), create_input())
@@ -96,6 +113,10 @@ fn create_returns_the_native_identity_and_forwards_inputs_unchanged() {
     assert!(!result.receipt.command_id.is_empty());
     let host = access.host.lock().unwrap();
     assert_eq!(host.create_calls, 1);
+    assert_eq!(
+        host.last_create_input.as_ref().unwrap().agent_id,
+        "test-agent"
+    );
     assert_eq!(
         host.last_create_input
             .as_ref()
@@ -116,6 +137,7 @@ fn create_forwards_workspace_path_and_preset_unchanged() {
         .create_session(
             host_id.clone(),
             SessionCreateInputView {
+                agent_id: None,
                 cwd: None,
                 workspace_id: Some("workspace-1".into()),
                 agent_preset: Some("reviewer".into()),
@@ -136,6 +158,7 @@ fn create_forwards_workspace_path_and_preset_unchanged() {
         .create_session(
             host_id,
             SessionCreateInputView {
+                agent_id: None,
                 cwd: Some("/work/tree".into()),
                 workspace_id: None,
                 agent_preset: None,

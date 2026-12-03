@@ -11,7 +11,11 @@ use crate::security::{
     channel_prologue, pairing_prologue, NoiseSession, SecureChannel, StaticIdentity,
 };
 use crate::util::{sha256, sha256_hex};
+use chacha20poly1305::aead::stream::EncryptorBE32;
+use chacha20poly1305::aead::{Aead as _, Payload as AeadPayload};
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit as _, Nonce};
 use prost::Message;
+use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use whalerein_proto::{
@@ -245,6 +249,12 @@ pub struct FakeAttachmentObject {
     pub name: String,
     pub bytes: Vec<u8>,
     pub policy: whalerein_proto::AttachmentPolicy,
+    /// Overrides `AttachmentMetadata.size` without changing the object's
+    /// `plaintext_bytes`. `Some(0)` reproduces an old history row whose declared
+    /// size is unknown.
+    pub metadata_size: Option<u64>,
+    /// Emits transfer-only metadata (no `object`) to exercise the retired path.
+    pub transfer_only: bool,
 }
 
 impl FakeAttachmentObject {
@@ -267,22 +277,104 @@ impl FakeAttachmentObject {
                 idle_timeout_ms: 30_000,
                 overall_timeout_ms: 120_000,
             },
+            metadata_size: None,
+            transfer_only: false,
         }
     }
 }
 
-struct FakeAttachmentTransfer {
-    session_id: String,
-    attachment_ref: String,
-    attachment: FakeAttachmentObject,
-    next_offset: u64,
-    parts: usize,
-    last_part: Option<whalerein_proto::AttachmentPart>,
+/// Host-side STREAM frame size for the segmented attachment object.
+const FAKE_ATTACHMENT_FRAME_BYTES: usize = 1024 * 1024;
+
+/// Encrypt one attachment plaintext with the Host's fragmented STREAM profile.
+fn encrypt_attachment_frames(
+    key: &[u8; 32],
+    nonce: &[u8; 7],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Vec<u8> {
+    let mut encryptor = EncryptorBE32::<ChaCha20Poly1305>::new(
+        chacha20poly1305::aead::generic_array::GenericArray::from_slice(key),
+        chacha20poly1305::aead::generic_array::GenericArray::from_slice(nonce),
+    );
+    let mut output = Vec::new();
+    let mut rest = plaintext;
+    while rest.len() > FAKE_ATTACHMENT_FRAME_BYTES {
+        let (frame, tail) = rest.split_at(FAKE_ATTACHMENT_FRAME_BYTES);
+        let sealed = encryptor
+            .encrypt_next(AeadPayload { msg: frame, aad })
+            .unwrap();
+        output.extend_from_slice(&(sealed.len() as u32).to_be_bytes());
+        output.extend_from_slice(&sealed);
+        rest = tail;
+    }
+    let sealed = encryptor
+        .encrypt_last(AeadPayload { msg: rest, aad })
+        .unwrap();
+    output.extend_from_slice(&(sealed.len() as u32).to_be_bytes());
+    output.extend_from_slice(&sealed);
+    output
 }
 
 pub struct HistoryReadGate {
     pub entered: tokio::sync::oneshot::Sender<()>,
     pub release: tokio::sync::oneshot::Receiver<()>,
+}
+
+/// Canonical runtime snapshot fixture served by the fake Host.
+pub fn default_runtime_snapshot_json() -> String {
+    serde_json::json!({
+        "schema_version": 2,
+        "generated_at_unix_ms": 1_700_000_010_000_i64,
+        "started_at_unix_ms": 1_700_000_000_000_i64,
+        "build": {
+            "name": "whalerein-hub",
+            "version": "0.1.0",
+            "target": "aarch64-macos",
+            "profile": "debug",
+            "git_commit": "deadbeef"
+        },
+        "cloud": {
+            "state": "ready",
+            "authority": "cloud:workspace:region",
+            "reconnects": 2,
+            "last_ready_unix_ms": 1_700_000_009_000_i64,
+            "last_error": null
+        },
+        "sources": [{
+            "product": "codex",
+            "name": "Work",
+            "state": "attached",
+            "channels": 1,
+            "watches": 1,
+            "last_attached_unix_ms": 1_700_000_005_000_i64,
+            "last_error": null
+        }],
+        "channels": [{
+            "id": "channel-1",
+            "source": "host",
+            "state": "open",
+            "watches": 1,
+            "opened_unix_ms": 1_700_000_006_000_i64,
+            "last_activity_unix_ms": 1_700_000_009_500_i64
+        }],
+        "watches": [{
+            "id": "watch-1",
+            "channel": "channel-1",
+            "source": "host",
+            "state": "active",
+            "replacements": 1,
+            "started_unix_ms": 1_700_000_007_000_i64
+        }],
+        "recent_errors": [{
+            "code": "adapter_attach_failed",
+            "layer": "adapter",
+            "trace_id": "0123456789abcdef0123456789abcdef",
+            "message": "adapter attach failed",
+            "at_unix_ms": 1_700_000_008_000_i64
+        }]
+    })
+    .to_string()
 }
 
 pub struct FakeHost {
@@ -304,6 +396,10 @@ pub struct FakeHost {
     /// a legacy Host that predates Host-owned grants.
     pub pair_grant_id: String,
     pub pair_finish_calls: usize,
+    pub standalone_pairing_status: Option<whalerein_proto::PairingClaimStatus>,
+    pub standalone_pair_status_calls: usize,
+    standalone_finish_request: Option<PairingClaimRequest>,
+    standalone_finish_reply: Option<PairingClaimResponse>,
     pub pair_hello_calls: usize,
     pub pair_hello_delay_ms: u64,
     pub hello_terminal_response: Option<(ErrorCode, u16)>,
@@ -318,6 +414,7 @@ pub struct FakeHost {
     pub hosts_delay_ms: u64,
     /// Advisory pre-pair directory values served by the fake Access route.
     pub directory_display_name: String,
+    pub directory_connected_clients: u32,
     pub directory_os_family: String,
     /// Force the directory route to fail with this status.
     pub directory_status: Option<u16>,
@@ -330,6 +427,9 @@ pub struct FakeHost {
     /// Test-only switch that answers a queue read with an unrelated payload.
     pub pending_queue_wrong_payload: bool,
     pub query_error: Option<ErrorCode>,
+    /// Exact canonical runtime snapshot document served for diagnostics.
+    /// `None` serves the fixture in [`default_runtime_snapshot_json`].
+    pub runtime_snapshot: Option<String>,
     pub legacy_capabilities_error: Option<ErrorCode>,
     pub wait_timeouts: usize,
     pub wait_queries: usize,
@@ -369,6 +469,10 @@ pub struct FakeHost {
     pending_wait_delay_ms: u64,
     pub drop_channel_after_command: bool,
     pub reject_channel_handshakes: bool,
+    /// Reject handshake attempts as a terminal `Rejected` result carrying this
+    /// wire code, so a caller can prove the code and its action/exit contract
+    /// survive the rejection path.
+    pub handshake_rejection: Option<ErrorCode>,
     /// Overrides the capabilities the fake Host advertises in `ChannelReady`.
     /// `None` advertises the production default set.
     pub channel_capabilities: Option<whalerein_proto::CapabilitySet>,
@@ -378,6 +482,26 @@ pub struct FakeHost {
     pub last_hello_grant_id: String,
     /// Forces a different grant echo in `ChannelReady`, for mismatch tests.
     pub ready_grant_override: Option<String>,
+    /// Routed-source contract version advertised in `ChannelReady`. Zero
+    /// keeps the legacy base contract.
+    pub routing_version: u32,
+    /// Routed-source contract version the device sent in `ChannelHello`.
+    pub last_hello_routing_version: u32,
+    /// Instances served by `ListSources`.
+    pub sources: Vec<whalerein_proto::SourceInstance>,
+    /// Visibility generation served with the catalog.
+    pub visibility_generation: u64,
+    /// Forces `ListSources` to fail with this code.
+    pub list_sources_error: Option<ErrorCode>,
+    /// Number of `ListSources` queries served.
+    pub list_sources_calls: usize,
+    /// Instance filter received by the latest `ListSessions`.
+    pub last_list_sessions_instance: Option<String>,
+    pub require_session_list_agent: bool,
+    /// Instance selector received by the latest `ListModels`.
+    pub last_list_models_instance: Option<String>,
+    /// Instance selector received by the latest `SelectSessionModel`.
+    pub last_select_model_instance: Option<String>,
     /// Overrides the Host receive advertisement in `ChannelReady`.
     pub channel_receive: Option<whalerein_proto::ReceiveAdvertisement>,
     /// Omits the Host receive advertisement to exercise the explicit failure.
@@ -424,23 +548,18 @@ pub struct FakeHost {
     pub attachment_objects: HashMap<(String, String), FakeAttachmentObject>,
     pub attachment_unsupported: bool,
     pub attachment_open_error: Option<ErrorCode>,
-    pub attachment_pull_error: Option<ErrorCode>,
-    pub attachment_pull_error_after: Option<(usize, ErrorCode)>,
     pub attachment_open_calls: usize,
-    pub attachment_pull_calls: usize,
-    pub attachment_close_calls: usize,
     pub attachment_open_delay_ms: u64,
-    pub attachment_pull_delay_ms: u64,
-    pub attachment_duplicate_part_at: Option<usize>,
-    pub attachment_gap_part_at: Option<usize>,
-    pub attachment_overlap_part_at: Option<usize>,
-    pub attachment_wrong_length_part_at: Option<usize>,
-    pub attachment_stalled_part_at: Option<usize>,
-    pub attachment_wrong_digest: bool,
-    pub attachment_wrong_total: bool,
-    pub attachment_missing_final: bool,
-    pub attachment_pull_offsets: Vec<u64>,
-    attachment_transfers: HashMap<String, FakeAttachmentTransfer>,
+    /// Emit the segmented STREAM object (7-byte nonce) instead of the legacy
+    /// one-shot object (12-byte nonce).
+    pub attachment_streaming: bool,
+    /// Replace the declared plaintext SHA-256 for verification tests.
+    pub attachment_plaintext_sha256: Option<Vec<u8>>,
+    /// Truncate the framed ciphertext before deriving the reference. The
+    /// reference then matches the short body while the frame stream is cut.
+    pub attachment_truncate_ciphertext: Option<usize>,
+    /// Delay before the relay object body is served.
+    pub attachment_relay_delay_ms: u64,
     attachment_counter: usize,
     pub history_cut: String,
     /// Active content projection served with history pages.
@@ -481,6 +600,14 @@ pub struct FakeHost {
     /// bulk transfer.
     pub relay_objects: HashMap<String, (Vec<u8>, u64)>,
     pub relay_object_reads: usize,
+    /// Force the object-read route to answer with this status/code.
+    pub relay_status_override: Option<(u16, ErrorCode)>,
+    /// Serve bytes that do not match the reference digest or length.
+    pub relay_tamper: bool,
+    /// Serve only a prefix of the stored object while keeping the reference.
+    pub relay_truncate_to: Option<usize>,
+    /// Override the object reference expiry.
+    pub object_expires_at_unix_ms: Option<i64>,
 }
 
 impl FakeHost {
@@ -541,19 +668,79 @@ impl FakeHost {
         {
             return Err(ErrorCode::PayloadTooLarge);
         }
-        self.attachment_counter += 1;
-        let transfer_id = format!("transfer-{:08x}", self.attachment_counter);
-        self.attachment_transfers.insert(
-            transfer_id.clone(),
-            FakeAttachmentTransfer {
-                session_id: session.session_id.clone(),
-                attachment_ref: open.attachment_ref.clone(),
-                attachment: attachment.clone(),
-                next_offset: 0,
-                parts: 0,
-                last_part: None,
-            },
+        let mut key = [7u8; 32];
+        key[0] = (self.attachment_counter & 0xff) as u8;
+        let (nonce, mut ciphertext) = if self.attachment_streaming {
+            let mut nonce = [9u8; 7];
+            nonce[0] = (self.attachment_counter & 0xff) as u8;
+            let aad = format!(
+                "whalerein/attachment/v4|{}|{}",
+                hex::encode(nonce),
+                attachment.bytes.len()
+            );
+            (
+                nonce.to_vec(),
+                encrypt_attachment_frames(&key, &nonce, aad.as_bytes(), &attachment.bytes),
+            )
+        } else {
+            let mut nonce = [9u8; 12];
+            nonce[0] = (self.attachment_counter & 0xff) as u8;
+            let aad = format!(
+                "whalerein/attachment/v2|{}|{}",
+                open.attachment_ref,
+                attachment.bytes.len()
+            );
+            let cipher = ChaCha20Poly1305::new((&key).into());
+            let ciphertext = cipher
+                .encrypt(
+                    Nonce::from_slice(&nonce),
+                    AeadPayload {
+                        msg: &attachment.bytes,
+                        aad: aad.as_bytes(),
+                    },
+                )
+                .unwrap();
+            (nonce.to_vec(), ciphertext)
+        };
+        if let Some(keep) = self.attachment_truncate_ciphertext {
+            ciphertext.truncate(keep.min(ciphertext.len()));
+        }
+        let ciphertext_sha = Sha256::digest(&ciphertext).to_vec();
+        let object_id = hex::encode(&ciphertext_sha[..16]);
+        self.relay_objects.insert(
+            object_id.clone(),
+            (ciphertext.clone(), self.attachment_relay_delay_ms),
         );
+        self.attachment_counter += 1;
+        let plaintext_sha256 = self
+            .attachment_plaintext_sha256
+            .clone()
+            .unwrap_or_else(|| Sha256::digest(&attachment.bytes).to_vec());
+        let declared_size = attachment
+            .metadata_size
+            .unwrap_or(attachment.bytes.len() as u64);
+        let expires_at_unix_ms = self
+            .object_expires_at_unix_ms
+            .unwrap_or_else(|| crate::util::now_unix_ms() + 120_000);
+        let object = (!attachment.transfer_only).then(|| whalerein_proto::AttachmentObject {
+            object: Some(whalerein_proto::PayloadReference {
+                object_id,
+                owner_node_id: "access".into(),
+                ciphertext_bytes: ciphertext.len() as u64,
+                sha256: ciphertext_sha,
+                expires_at_unix_ms,
+                purpose: whalerein_proto::PayloadPurpose::AttachmentPart as i32,
+            }),
+            key: key.to_vec(),
+            nonce: nonce.to_vec(),
+            plaintext_sha256,
+            plaintext_bytes: attachment.bytes.len() as u64,
+        });
+        let transfer_id = if attachment.transfer_only {
+            "transfer-1".to_owned()
+        } else {
+            String::new()
+        };
         Ok(ResponsePayload {
             payload: Some(
                 whalerein_proto::response_payload::Payload::OpenAttachmentResult(
@@ -563,160 +750,12 @@ impl FakeHost {
                             attachment_ref: open.attachment_ref,
                             media_type: attachment.media_type,
                             name: attachment.name,
-                            size: attachment.bytes.len() as u64,
+                            size: declared_size,
                             policy: Some(attachment.policy),
                             transfer_id,
                             expires_at_unix_ms: crate::util::now_unix_ms() + 120_000,
+                            object,
                         }),
-                    },
-                ),
-            ),
-            ..Default::default()
-        })
-    }
-
-    fn attachment_pull(
-        &mut self,
-        pull: whalerein_proto::PullAttachment,
-    ) -> Result<ResponsePayload, ErrorCode> {
-        self.attachment_pull_calls += 1;
-        self.attachment_pull_offsets.push(pull.offset);
-        if self.attachment_pull_delay_ms > 0 {
-            self.pending_wait_delay_ms = self
-                .pending_wait_delay_ms
-                .max(self.attachment_pull_delay_ms);
-        }
-        if let Some(code) = self.attachment_pull_error.take() {
-            return Ok(error_payload(code, "attachment part rejected"));
-        }
-        let session = pull.session.clone().ok_or(ErrorCode::InvalidArgument)?;
-        if session.host_id != "host-1" {
-            return Err(ErrorCode::Forbidden);
-        }
-        let transfer = match self.attachment_transfers.get(&pull.transfer_id) {
-            Some(transfer) => transfer,
-            None => return Err(ErrorCode::NotFound),
-        };
-        if transfer.session_id != session.session_id
-            || transfer.attachment_ref != pull.attachment_ref
-        {
-            return Err(ErrorCode::Forbidden);
-        }
-        if let Some((after, code)) = self.attachment_pull_error_after {
-            if transfer.parts >= after {
-                self.attachment_transfers.remove(&pull.transfer_id);
-                return Ok(error_payload(code, "attachment part rejected"));
-            }
-        }
-        if let Some(index) = self.attachment_duplicate_part_at {
-            if transfer.parts == index {
-                if let Some(last) = transfer.last_part.clone() {
-                    self.attachment_duplicate_part_at = None;
-                    return Ok(ResponsePayload {
-                        payload: Some(whalerein_proto::response_payload::Payload::AttachmentPart(
-                            last,
-                        )),
-                        ..Default::default()
-                    });
-                }
-            }
-        }
-        let transfer_id = pull.transfer_id.clone();
-        let attachment_ref = pull.attachment_ref.clone();
-        let session_id = session.session_id.clone();
-        let requested =
-            u64::from(pull.max_bytes).min(u64::from(transfer.attachment.policy.max_chunk_bytes));
-        let start = transfer.next_offset;
-        let end = start
-            .saturating_add(requested)
-            .min(transfer.attachment.bytes.len() as u64);
-        let stalled = self.attachment_stalled_part_at == Some(transfer.parts);
-        let data = if stalled {
-            self.attachment_stalled_part_at = None;
-            Vec::new()
-        } else {
-            transfer.attachment.bytes[start as usize..end as usize].to_vec()
-        };
-        let mut offset = start;
-        if self.attachment_gap_part_at == Some(transfer.parts) {
-            offset = start.saturating_add(1);
-            self.attachment_gap_part_at = None;
-        }
-        if self.attachment_overlap_part_at == Some(transfer.parts) {
-            offset = start.saturating_sub(1);
-            self.attachment_overlap_part_at = None;
-        }
-        let mut length = data.len() as u32;
-        if self.attachment_wrong_length_part_at == Some(transfer.parts) {
-            length = length.saturating_add(1);
-            self.attachment_wrong_length_part_at = None;
-        }
-        let final_part =
-            end == transfer.attachment.bytes.len() as u64 && !self.attachment_missing_final;
-        let mut total_size = if final_part { end } else { 0 };
-        if self.attachment_wrong_total && final_part {
-            total_size = total_size.saturating_add(1);
-            self.attachment_wrong_total = false;
-        }
-        let mut digest = if final_part {
-            crate::util::sha256(&transfer.attachment.bytes).to_vec()
-        } else {
-            Vec::new()
-        };
-        if self.attachment_wrong_digest && final_part {
-            if let Some(byte) = digest.first_mut() {
-                *byte ^= 1;
-            }
-            self.attachment_wrong_digest = false;
-        }
-        let part = whalerein_proto::AttachmentPart {
-            session: Some(session),
-            attachment_ref,
-            transfer_id: transfer_id.clone(),
-            offset,
-            length,
-            data,
-            r#final: final_part,
-            total_size,
-            sha256: digest,
-        };
-        if let Some(transfer) = self.attachment_transfers.get_mut(&transfer_id) {
-            transfer.next_offset = end;
-            transfer.parts += 1;
-            transfer.last_part = Some(part.clone());
-            let _ = session_id;
-        }
-        Ok(ResponsePayload {
-            payload: Some(whalerein_proto::response_payload::Payload::AttachmentPart(
-                part,
-            )),
-            ..Default::default()
-        })
-    }
-
-    fn attachment_close(
-        &mut self,
-        close: whalerein_proto::CloseAttachment,
-    ) -> Result<ResponsePayload, ErrorCode> {
-        self.attachment_close_calls += 1;
-        let session = close.session.ok_or(ErrorCode::InvalidArgument)?;
-        if session.host_id != "host-1" {
-            return Err(ErrorCode::Forbidden);
-        }
-        if let Some(transfer) = self.attachment_transfers.get(&close.transfer_id) {
-            if transfer.session_id != session.session_id
-                || transfer.attachment_ref != close.attachment_ref
-            {
-                return Err(ErrorCode::Forbidden);
-            }
-        }
-        self.attachment_transfers.remove(&close.transfer_id);
-        Ok(ResponsePayload {
-            payload: Some(
-                whalerein_proto::response_payload::Payload::CloseAttachmentResult(
-                    whalerein_proto::CloseAttachmentResult {
-                        closed: true,
-                        cancelled: close.cancel,
                     },
                 ),
             ),
@@ -746,8 +785,12 @@ impl FakeHost {
             fail_revoke_before: false,
             drop_revoke_receipt: false,
             drop_pair_finish_once: false,
-            pair_grant_id: String::new(),
+            pair_grant_id: "grant-1".into(),
             pair_finish_calls: 0,
+            standalone_pairing_status: None,
+            standalone_pair_status_calls: 0,
+            standalone_finish_request: None,
+            standalone_finish_reply: None,
             pair_hello_calls: 0,
             pair_hello_delay_ms: 0,
             hello_terminal_response: None,
@@ -760,6 +803,7 @@ impl FakeHost {
             forbid_hosts: false,
             hosts_delay_ms: 0,
             directory_display_name: "Studio Mac".into(),
+            directory_connected_clients: 0,
             directory_os_family: "macos".into(),
             directory_status: None,
             directory_body: None,
@@ -768,6 +812,7 @@ impl FakeHost {
             pending_queue_session_override: None,
             pending_queue_wrong_payload: false,
             query_error: None,
+            runtime_snapshot: None,
             legacy_capabilities_error: None,
             wait_timeouts: 0,
             wait_queries: 0,
@@ -803,7 +848,26 @@ impl FakeHost {
             pending_wait_delay_ms: 0,
             drop_channel_after_command: false,
             reject_channel_handshakes: false,
+            handshake_rejection: None,
             channel_capabilities: None,
+            routing_version: 0,
+            last_hello_routing_version: 0,
+            sources: vec![whalerein_proto::SourceInstance {
+                agent_id: "test-agent".into(),
+                name: "DSH · default".into(),
+                product: "dsh".into(),
+                status: "ready".into(),
+                checked: true,
+                availability: whalerein_proto::SourceAvailability::SourceOnline as i32,
+                ..Default::default()
+            }],
+            visibility_generation: 1,
+            list_sources_error: None,
+            list_sources_calls: 0,
+            last_list_sessions_instance: None,
+            require_session_list_agent: false,
+            last_list_models_instance: None,
+            last_select_model_instance: None,
             last_hello_receive: None,
             last_hello_grant_id: String::new(),
             ready_grant_override: None,
@@ -845,23 +909,12 @@ impl FakeHost {
             attachment_objects: HashMap::new(),
             attachment_unsupported: false,
             attachment_open_error: None,
-            attachment_pull_error: None,
-            attachment_pull_error_after: None,
             attachment_open_calls: 0,
-            attachment_pull_calls: 0,
-            attachment_close_calls: 0,
             attachment_open_delay_ms: 0,
-            attachment_pull_delay_ms: 0,
-            attachment_duplicate_part_at: None,
-            attachment_gap_part_at: None,
-            attachment_overlap_part_at: None,
-            attachment_wrong_length_part_at: None,
-            attachment_stalled_part_at: None,
-            attachment_wrong_digest: false,
-            attachment_wrong_total: false,
-            attachment_missing_final: false,
-            attachment_pull_offsets: Vec::new(),
-            attachment_transfers: HashMap::new(),
+            attachment_streaming: false,
+            attachment_plaintext_sha256: None,
+            attachment_truncate_ciphertext: None,
+            attachment_relay_delay_ms: 0,
             attachment_counter: 0,
             history_cut: "bookmark:committed".into(),
             history_projection: "projection-1".into(),
@@ -893,6 +946,10 @@ impl FakeHost {
             command_results: HashMap::new(),
             relay_objects: HashMap::new(),
             relay_object_reads: 0,
+            relay_status_override: None,
+            relay_tamper: false,
+            relay_truncate_to: None,
+            object_expires_at_unix_ms: None,
         }
     }
 
@@ -909,12 +966,31 @@ impl FakeHost {
                     return error_response(401, ErrorCode::Unauthorized, "unauthorized");
                 }
                 self.relay_object_reads += 1;
+                if let Some((status, code)) = self.relay_status_override {
+                    return error_response(status, code, "overridden");
+                }
                 match self.relay_objects.get(*object_id) {
-                    Some((body, delay_ms)) => MockResponse {
-                        status: 200,
-                        body: body.clone(),
-                        delay_ms: *delay_ms,
-                    },
+                    Some((body, delay_ms)) => {
+                        let body = if self.relay_tamper {
+                            let mut body = body.clone();
+                            match body.last_mut() {
+                                Some(last) => *last ^= 1,
+                                None => body.push(1),
+                            }
+                            body
+                        } else {
+                            body.clone()
+                        };
+                        let body = match self.relay_truncate_to {
+                            Some(keep) => body[..keep.min(body.len())].to_vec(),
+                            None => body,
+                        };
+                        MockResponse {
+                            status: 200,
+                            body,
+                            delay_ms: *delay_ms,
+                        }
+                    }
                     None => error_response(404, ErrorCode::NotFound, "not found"),
                 }
             }
@@ -938,6 +1014,15 @@ impl FakeHost {
                                 online: self.host_online,
                                 protocol_version: PROTOCOL_VERSION,
                                 fingerprint: sha256_hex(self.identity.public_key()),
+                                display_name: self.directory_display_name.clone(),
+                                agent_count: self
+                                    .sources
+                                    .iter()
+                                    .filter(|source| source.checked)
+                                    .count() as u32,
+                                connected_clients: self.directory_connected_clients,
+                                summary_observed_at_unix_ms: 1_700_000_000_000,
+                                ..Default::default()
                             })
                             .into_iter()
                             .chain(self.extra_host.then(|| HostInfo {
@@ -945,6 +1030,7 @@ impl FakeHost {
                                 online: self.extra_host_online,
                                 protocol_version: PROTOCOL_VERSION,
                                 fingerprint: sha256_hex(self.identity.public_key()),
+                                ..Default::default()
                             }))
                             .collect(),
                     },
@@ -1117,6 +1203,7 @@ impl FakeHost {
                 cwd: "/work-child".into(),
                 parent_session_id: parent,
                 origin: "fork".into(),
+                instance_id: "test-agent".into(),
                 source_capabilities: Some(whalerein_proto::SourceCapabilities {
                     session_fork: self.session_fork_supported,
                     ..Default::default()
@@ -1152,6 +1239,41 @@ impl FakeHost {
         };
         if claim.token != self.token {
             return error_response(401, ErrorCode::Unauthorized, "invalid token");
+        }
+        if self.standalone_pairing_status.is_some() {
+            let phase = PairingPhase::try_from(claim.phase).unwrap_or_default();
+            if phase == PairingPhase::Finish
+                && self.standalone_finish_request.as_ref() != Some(&claim)
+            {
+                let response =
+                    self.pairing_claim_with_hash(claim.clone(), &sha256_hex(self.token.as_bytes()));
+                if response.status != 200 {
+                    return response;
+                }
+                self.standalone_finish_request = Some(claim.clone());
+                self.standalone_finish_reply = serde_json::from_slice(&response.body).ok();
+            }
+            if matches!(phase, PairingPhase::Finish | PairingPhase::Status) {
+                let mut exact_finish = claim.clone();
+                exact_finish.phase = PairingPhase::Finish as i32;
+                if self.standalone_finish_request.as_ref() != Some(&exact_finish) {
+                    return error_response(403, ErrorCode::Forbidden, "claim proof mismatch");
+                }
+                if phase == PairingPhase::Status {
+                    self.standalone_pair_status_calls += 1;
+                }
+                let status = self.standalone_pairing_status.unwrap();
+                let mut reply = self.standalone_finish_reply.clone().unwrap();
+                reply.phase = phase as i32;
+                reply.status = status as i32;
+                reply.expires_at_unix_ms = crate::util::now_unix_ms() + 10_000;
+                if status != whalerein_proto::PairingClaimStatus::Committed {
+                    reply.device_token.clear();
+                    reply.device_public_key.clear();
+                    reply.grant_id.clear();
+                }
+                return MockResponse::json(200, &reply);
+            }
         }
         self.pairing_claim_with_hash(claim, &sha256_hex(self.token.as_bytes()))
     }
@@ -1234,6 +1356,7 @@ impl FakeHost {
                         device_public_key: noise.remote_static().unwrap().to_vec(),
                         protocol_version: PROTOCOL_VERSION,
                         grant_id: self.pair_grant_id.clone(),
+                        status: whalerein_proto::PairingClaimStatus::Committed as i32,
                         ..Default::default()
                     },
                 )
@@ -1314,10 +1437,17 @@ impl FakeHost {
 
         let mut error_code = 0;
         let (status, result_body) = match RequestKind::try_from(request.kind).unwrap_or_default() {
-            RequestKind::Handshake => match self.handshake(&request) {
-                Ok((status, body)) => (status, body),
-                Err(code) => return error_response(400, code, "handshake failed"),
-            },
+            RequestKind::Handshake => {
+                if let Some(code) = self.handshake_rejection {
+                    error_code = code as i32;
+                    (OnlineStatus::Rejected, Vec::new())
+                } else {
+                    match self.handshake(&request) {
+                        Ok((status, body)) => (status, body),
+                        Err(code) => return error_response(400, code, "handshake failed"),
+                    }
+                }
+            }
             RequestKind::Query => match self.query(&request) {
                 Ok(mut body) => {
                     if let Some(code) = self.pending_source_error.take() {
@@ -1438,6 +1568,7 @@ impl FakeHost {
             ChannelHello::decode(payload.as_slice()).map_err(|_| ErrorCode::InvalidArgument)?;
         self.last_hello_receive = hello.receive;
         self.last_hello_grant_id = hello.grant_id.clone();
+        self.last_hello_routing_version = hello.routing_version;
         if hello.protocol_version != PROTOCOL_VERSION {
             return Err(ErrorCode::ProtocolVersionIncompatible);
         }
@@ -1466,6 +1597,7 @@ impl FakeHost {
                 .ready_grant_override
                 .clone()
                 .unwrap_or_else(|| hello.grant_id.clone()),
+            routing_version: self.routing_version,
         };
         let message = noise
             .write(&ready.encode_to_vec())
@@ -1519,18 +1651,57 @@ impl FakeHost {
     ) -> Result<ResponsePayload, ErrorCode> {
         use whalerein_proto::request_payload::Payload;
         let response = match payload.payload {
-            Some(Payload::ListSessions(_)) => ResponsePayload {
-                payload: Some(whalerein_proto::response_payload::Payload::SessionList(
-                    SessionList {
-                        sessions: if host_id == "host-2" {
-                            vec![self.extra_host_summary()]
-                        } else {
-                            self.sessions
-                                .clone()
-                                .into_iter()
-                                .map(|session| self.session_with_capabilities(session))
-                                .collect()
+            Some(Payload::ListSessions(list)) => {
+                self.last_list_sessions_instance = list.instance_id.clone();
+                if self.require_session_list_agent && list.instance_id.is_none() {
+                    return Err(ErrorCode::SelectionRequired);
+                }
+                ResponsePayload {
+                    payload: Some(whalerein_proto::response_payload::Payload::SessionList(
+                        SessionList {
+                            next_cursor: None,
+                            sessions: if host_id == "host-2" {
+                                vec![self.extra_host_summary()]
+                            } else {
+                                self.sessions
+                                    .clone()
+                                    .into_iter()
+                                    .filter(|session| {
+                                        list.instance_id.as_deref().is_none_or(|id| {
+                                            id.is_empty() || session.instance_id == id
+                                        })
+                                    })
+                                    .map(|session| self.session_with_capabilities(session))
+                                    .collect()
+                            },
                         },
+                    )),
+                    ..Default::default()
+                }
+            }
+            Some(Payload::ListSources(_)) => {
+                if let Some(code) = self.list_sources_error {
+                    return Err(code);
+                }
+                self.list_sources_calls += 1;
+                ResponsePayload {
+                    payload: Some(whalerein_proto::response_payload::Payload::SourceCatalog(
+                        whalerein_proto::SourceCatalog {
+                            visibility_generation: self.visibility_generation,
+                            instances: self.sources.clone(),
+                            routing_version: self.routing_version,
+                        },
+                    )),
+                    ..Default::default()
+                }
+            }
+            Some(Payload::GetRuntimeSnapshot(_)) => ResponsePayload {
+                payload: Some(whalerein_proto::response_payload::Payload::RuntimeSnapshot(
+                    whalerein_proto::RuntimeSnapshotView {
+                        snapshot: self
+                            .runtime_snapshot
+                            .clone()
+                            .unwrap_or_else(default_runtime_snapshot_json),
                     },
                 )),
                 ..Default::default()
@@ -1692,8 +1863,6 @@ impl FakeHost {
                 }
             }
             Some(Payload::OpenAttachment(open)) => return self.attachment_open(open),
-            Some(Payload::PullAttachment(pull)) => return self.attachment_pull(pull),
-            Some(Payload::CloseAttachment(close)) => return self.attachment_close(close),
             Some(Payload::ReadHistory(read)) => {
                 use whalerein_proto::*;
                 self.history_reads += 1;
@@ -2125,21 +2294,24 @@ impl FakeHost {
                 ),
                 ..Default::default()
             },
-            Some(Payload::ListModels(_)) => ResponsePayload {
-                payload: Some(whalerein_proto::response_payload::Payload::ModelCatalog(
-                    whalerein_proto::ModelCatalog {
-                        default_selection: Some(whalerein_proto::ModelChoice {
-                            provider: "provider".into(),
-                            model: "model".into(),
-                            effort: None,
-                        }),
-                        effect_scope: "session_and_source_default_attempt".into(),
-                        complete: true,
-                        ..Default::default()
-                    },
-                )),
-                ..Default::default()
-            },
+            Some(Payload::ListModels(list)) => {
+                self.last_list_models_instance = Some(list.agent_id.clone());
+                ResponsePayload {
+                    payload: Some(whalerein_proto::response_payload::Payload::ModelCatalog(
+                        whalerein_proto::ModelCatalog {
+                            default_selection: Some(whalerein_proto::ModelChoice {
+                                provider: "provider".into(),
+                                model: "model".into(),
+                                effort: None,
+                            }),
+                            effect_scope: "session_and_source_default_attempt".into(),
+                            complete: true,
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                }
+            }
             Some(Payload::ReadSessionModel(_)) => ResponsePayload {
                 payload: Some(whalerein_proto::response_payload::Payload::SessionModel(
                     whalerein_proto::SessionModel {
@@ -2270,6 +2442,7 @@ impl FakeHost {
                     whalerein_proto::response_payload::Payload::LifecycleReceipt(receipt)
                 }
                 Some(whalerein_proto::request_payload::Payload::SelectSessionModel(selection)) => {
+                    self.last_select_model_instance = selection.instance_id.clone();
                     whalerein_proto::response_payload::Payload::ModelSelectionReceipt(
                         whalerein_proto::ModelSelectionReceipt {
                             selected: Some(whalerein_proto::ModelChoice {
@@ -2366,6 +2539,7 @@ pub struct FakeBroker {
 
 struct BrokerShared {
     host: Arc<Mutex<FakeHost>>,
+    admitting: tokio::sync::watch::Sender<bool>,
     state: Mutex<BrokerState>,
     ready: tokio::sync::Notify,
 }
@@ -2388,6 +2562,7 @@ impl FakeBroker {
         let url = format!("mqtt://{}", listener.local_addr().unwrap());
         let shared = Arc::new(BrokerShared {
             host,
+            admitting: tokio::sync::watch::channel(true).0,
             state: Mutex::new(BrokerState {
                 next_conn: 1,
                 next_pkid: 1,
@@ -2412,6 +2587,10 @@ impl FakeBroker {
 
     pub fn url(&self) -> String {
         self.url.clone()
+    }
+
+    pub fn set_admitting(&self, admitting: bool) {
+        self.shared.admitting.send_replace(admitting);
     }
 
     /// Wait until one device session has acknowledged its reply subscription.
@@ -2522,6 +2701,10 @@ async fn serve_broker_connection(shared: Arc<BrokerShared>, stream: tokio::net::
         };
         match packet {
             Packet::Connect(..) => {
+                let mut admitting = shared.admitting.subscribe();
+                if admitting.wait_for(|ready| *ready).await.is_err() {
+                    return;
+                }
                 let id = {
                     let mut state = shared.state.lock().unwrap();
                     let id = state.next_conn;
@@ -2933,6 +3116,7 @@ fn fake_session_summary(session_id: &str) -> SessionSummary {
         cwd: "/work".into(),
         running: true,
         agent_available: true,
+        instance_id: "test-agent".into(),
         source_capabilities: Some(whalerein_proto::SourceCapabilities {
             model_selection: true,
             ..Default::default()
@@ -2951,14 +3135,6 @@ pub fn history_message(message_id: &str, text: &str) -> whalerein_proto::Convers
                 whalerein_proto::TextContent { text: text.into() },
             )),
         }],
-        ..Default::default()
-    }
-}
-
-fn error_payload(code: ErrorCode, message: &str) -> ResponsePayload {
-    ResponsePayload {
-        error_code: code as i32,
-        error_detail: message.to_owned(),
         ..Default::default()
     }
 }

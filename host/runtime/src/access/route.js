@@ -14,9 +14,16 @@ export const ROUTE_ATTACH_PREFIX = 'whalerein/v1/host-route|attach'
 
 // The canonical bytes are shared with Access and Central. Field order and
 // separators are a wire contract.
-export function attachInput({ service, environment, hostId, nodeId, incarnation, challenge, generation, noiseKey, signedAtUnixMs }) {
-  const noise = Buffer.from(noiseKey).toString('base64url')
-  return `${ROUTE_ATTACH_PREFIX}|${service}|${environment}|${hostId}|${nodeId}|${incarnation}|${challenge}|${generation}|${noise}|${signedAtUnixMs}`
+export function attachInput({
+  service, environment, hostId, nodeId, incarnation, challenge, generation, noiseKey, signedAtUnixMs,
+  authorityId, displayName, agentCount, connectedClients, summaryAtUnixMs,
+}) {
+  const encode = value => Buffer.from(value).toString('base64url')
+  return [
+    ROUTE_ATTACH_PREFIX, service, environment, hostId, nodeId, incarnation, challenge, generation,
+    encode(noiseKey), signedAtUnixMs, encode(authorityId), encode(displayName),
+    agentCount, connectedClients, summaryAtUnixMs,
+  ].join('|')
 }
 
 export function signRouteAttach(privateKey, tuple) {

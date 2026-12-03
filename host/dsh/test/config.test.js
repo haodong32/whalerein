@@ -25,7 +25,7 @@ test('when configuration values are supplied or omitted, explicit values and saf
   assert.equal(config.approvalMode, 'claim')
   assert.equal(config.pendingQueueEnabled, true)
   assert.equal(config.enableOpenQuestionBroker, true)
-  assert.equal(config.protocolVersion, 1)
+  assert.equal(config.protocolVersion, 2)
 })
 
 test('when resolving configuration, values come only from the supplied profile document', () => {

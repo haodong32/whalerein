@@ -1,0 +1,658 @@
+mod common;
+
+use std::time::Duration;
+
+use whalerein_hub::{
+    Decision, PublicSessionId, QuestionAnswer, ReceiptState, Rights, SourceEvent,
+    SyntheticInstanceSpec,
+};
+
+use common::*;
+
+fn approval_spec(registration: &str, fingerprint: &str) -> SyntheticInstanceSpec {
+    SyntheticInstanceSpec::new(registration, registration, fingerprint, isolated_store())
+        .with_send()
+        .with_session(session("native-shared", "Session", true, true, None))
+        .with_approval(approval_fixture("approval-1", "native-shared", "guard-1"))
+}
+
+async fn emit_and_read(
+    fixture: &Fixture,
+    registration: &str,
+    session: &PublicSessionId,
+    request: whalerein_hub::ApprovalRequest,
+) -> (
+    whalerein_hub::RoutedApproval,
+    tokio::sync::mpsc::Receiver<whalerein_hub::RoutedEvent>,
+) {
+    let mut events = watch_session(&fixture.hub, &device(PHONE), session).await;
+    fixture
+        .adapter
+        .emit(registration, SourceEvent::ApprovalRequested(request));
+    let approval = next_approval(&mut events).await;
+    (approval, events)
+}
+
+#[tokio::test]
+async fn ac26_same_native_approval_id_on_two_instances_gets_distinct_public_ids_and_decisions() {
+    let fixture = fixture(vec![
+        approval_spec("reg-a", "fp-a"),
+        approval_spec("reg-b", "fp-b"),
+    ])
+    .await;
+    let a = attach_shared(&fixture, "reg-a").await;
+    let b = attach_shared(&fixture, "reg-b").await;
+    let session_a = session_id(
+        &fixture
+            .hub
+            .sessions(&device(PHONE), &a.public_id)
+            .expect("a"),
+    );
+    let session_b = session_id(
+        &fixture
+            .hub
+            .sessions(&device(PHONE), &b.public_id)
+            .expect("b"),
+    );
+    let (approval_a, _events_a) = emit_and_read(
+        &fixture,
+        "reg-a",
+        &session_a,
+        approval_fixture("approval-1", "native-shared", "guard-1"),
+    )
+    .await;
+    let (approval_b, _events_b) = emit_and_read(
+        &fixture,
+        "reg-b",
+        &session_b,
+        approval_fixture("approval-1", "native-shared", "guard-1"),
+    )
+    .await;
+    assert_ne!(approval_a.approval_id, approval_b.approval_id);
+    assert_ne!(approval_a.session, approval_b.session);
+
+    let digest_a = approval_digest(&approval_a);
+    let approved = fixture
+        .hub
+        .dispatch(
+            &device(PHONE),
+            approval_op(&approval_a, Decision::Approve, &digest_a, 1, "op-approve-a"),
+        )
+        .await
+        .expect("approve a");
+    assert_eq!(approved.state, ReceiptState::Confirmed);
+    assert_eq!(fixture.adapter.resolve_count("reg-a"), 1);
+    assert_eq!(fixture.adapter.resolve_count("reg-b"), 0);
+
+    let digest_b = approval_digest(&approval_b);
+    let rejected = fixture
+        .hub
+        .dispatch(
+            &device(PHONE),
+            approval_op(&approval_b, Decision::Reject, &digest_b, 1, "op-reject-b"),
+        )
+        .await
+        .expect("reject b");
+    assert_eq!(rejected.state, ReceiptState::Confirmed);
+    assert_eq!(fixture.adapter.resolve_count("reg-a"), 1);
+    assert_eq!(fixture.adapter.resolve_count("reg-b"), 1);
+}
+
+#[tokio::test]
+async fn ac26_public_digest_and_version_are_checked_before_dispatch() {
+    let fixture = fixture(vec![approval_spec("reg-a", "fp-a")]).await;
+    let instance = attach_shared(&fixture, "reg-a").await;
+    let session = session_id(
+        &fixture
+            .hub
+            .sessions(&device(PHONE), &instance.public_id)
+            .expect("sessions"),
+    );
+    let (approval, _events) = emit_and_read(
+        &fixture,
+        "reg-a",
+        &session,
+        approval_fixture("approval-1", "native-shared", "guard-1"),
+    )
+    .await;
+    let digest = approval_digest(&approval);
+    let wrong_digest = fixture
+        .hub
+        .dispatch(
+            &device(PHONE),
+            approval_op(
+                &approval,
+                Decision::Approve,
+                &"0".repeat(64),
+                1,
+                "op-wrong-digest",
+            ),
+        )
+        .await
+        .expect("denied");
+    assert_eq!(wrong_digest.state, ReceiptState::Denied);
+    assert_eq!(
+        wrong_digest.detail.as_deref(),
+        Some("approval_guard_mismatch")
+    );
+    let wrong_version = fixture
+        .hub
+        .dispatch(
+            &device(PHONE),
+            approval_op(&approval, Decision::Approve, &digest, 2, "op-wrong-version"),
+        )
+        .await
+        .expect("denied");
+    assert_eq!(wrong_version.state, ReceiptState::Denied);
+    assert_eq!(fixture.adapter.resolve_count("reg-a"), 0);
+
+    let approved = fixture
+        .hub
+        .dispatch(
+            &device(PHONE),
+            approval_op(&approval, Decision::Approve, &digest, 1, "op-correct"),
+        )
+        .await
+        .expect("approved");
+    assert_eq!(approved.state, ReceiptState::Confirmed);
+    assert_eq!(fixture.adapter.resolve_count("reg-a"), 1);
+}
+
+#[tokio::test]
+async fn ac26_a_stale_native_guard_is_rejected_by_the_adapter_owned_check() {
+    let fixture = fixture(vec![approval_spec("reg-a", "fp-a")]).await;
+    let instance = attach_shared(&fixture, "reg-a").await;
+    let session = session_id(
+        &fixture
+            .hub
+            .sessions(&device(PHONE), &instance.public_id)
+            .expect("sessions"),
+    );
+    let (approval, _events) = emit_and_read(
+        &fixture,
+        "reg-a",
+        &session,
+        approval_fixture("approval-1", "native-shared", "guard-1"),
+    )
+    .await;
+    fixture
+        .adapter
+        .rotate_native_guard("reg-a", "approval-1", "guard-2");
+    let digest = approval_digest(&approval);
+    let rejected = fixture
+        .hub
+        .dispatch(
+            &device(PHONE),
+            approval_op(&approval, Decision::Approve, &digest, 1, "op-stale-guard"),
+        )
+        .await
+        .expect("rejected");
+    assert_eq!(rejected.state, ReceiptState::Rejected);
+    assert_eq!(fixture.adapter.resolve_count("reg-a"), 0);
+}
+
+#[tokio::test]
+async fn ac26_one_decision_only_and_duplicate_recovery_returns_the_original_outcome() {
+    let fixture = fixture(vec![approval_spec("reg-a", "fp-a")]).await;
+    let instance = attach_shared(&fixture, "reg-a").await;
+    let session = session_id(
+        &fixture
+            .hub
+            .sessions(&device(PHONE), &instance.public_id)
+            .expect("sessions"),
+    );
+    let (approval, _events) = emit_and_read(
+        &fixture,
+        "reg-a",
+        &session,
+        approval_fixture("approval-1", "native-shared", "guard-1"),
+    )
+    .await;
+    let digest = approval_digest(&approval);
+    let first = fixture
+        .hub
+        .dispatch(
+            &device(PHONE),
+            approval_op(&approval, Decision::Approve, &digest, 1, "op-decide"),
+        )
+        .await
+        .expect("decided");
+    assert_eq!(first.state, ReceiptState::Confirmed);
+    let second = fixture
+        .hub
+        .dispatch(
+            &device(PHONE),
+            approval_op(&approval, Decision::Reject, &digest, 1, "op-decide-again"),
+        )
+        .await
+        .expect("denied");
+    assert_eq!(second.state, ReceiptState::Denied);
+    assert_eq!(fixture.adapter.resolve_count("reg-a"), 1);
+    let duplicate = fixture
+        .hub
+        .dispatch(
+            &device(PHONE),
+            approval_op(&approval, Decision::Approve, &digest, 1, "op-decide"),
+        )
+        .await
+        .expect("duplicate");
+    assert_eq!(duplicate.state, ReceiptState::Confirmed);
+    assert_eq!(fixture.adapter.resolve_count("reg-a"), 1);
+    assert_eq!(
+        fixture
+            .hub
+            .recover(&device(PHONE), "op-decide")
+            .expect("recover")
+            .expect("row")
+            .state,
+        ReceiptState::Confirmed
+    );
+}
+
+#[tokio::test]
+async fn ac26_restart_retires_old_public_ids_and_new_incarnations_mint_new_ones() {
+    let fixture = fixture(vec![approval_spec("reg-a", "fp-a")]).await;
+    let instance = attach_shared(&fixture, "reg-a").await;
+    let session = session_id(
+        &fixture
+            .hub
+            .sessions(&device(PHONE), &instance.public_id)
+            .expect("sessions"),
+    );
+    let (old_approval, _events) = emit_and_read(
+        &fixture,
+        "reg-a",
+        &session,
+        approval_fixture("approval-1", "native-shared", "guard-1"),
+    )
+    .await;
+
+    fixture.adapter.set_incarnation("reg-a", "inc-2");
+    let candidate = fixture.adapter.candidate("reg-a").expect("candidate");
+    let reattached = fixture
+        .hub
+        .attach_candidate(PRODUCT, &candidate)
+        .await
+        .expect("reattach");
+    fixture
+        .hub
+        .refresh_inventory(&reattached.public_id)
+        .await
+        .expect("refresh");
+    let new_session = session_id(
+        &fixture
+            .hub
+            .sessions(&device(PHONE), &reattached.public_id)
+            .expect("sessions"),
+    );
+    let digest = approval_digest(&old_approval);
+    let denied = fixture
+        .hub
+        .dispatch(
+            &device(PHONE),
+            approval_op(&old_approval, Decision::Approve, &digest, 1, "op-old-id"),
+        )
+        .await
+        .expect("denied");
+    assert_eq!(denied.state, ReceiptState::Denied);
+
+    let mut events = watch_session(&fixture.hub, &device(PHONE), &new_session).await;
+    fixture.adapter.emit(
+        "reg-a",
+        SourceEvent::ApprovalRequested(approval_fixture("approval-1", "native-shared", "guard-1")),
+    );
+    let new_approval = next_approval(&mut events).await;
+    assert_ne!(new_approval.approval_id, old_approval.approval_id);
+    let new_digest = approval_digest(&new_approval);
+    assert_eq!(
+        fixture
+            .hub
+            .dispatch(
+                &device(PHONE),
+                approval_op(
+                    &new_approval,
+                    Decision::Approve,
+                    &new_digest,
+                    1,
+                    "op-new-id"
+                ),
+            )
+            .await
+            .expect("new approval")
+            .state,
+        ReceiptState::Confirmed
+    );
+}
+
+#[tokio::test]
+async fn ac26_expired_or_unshared_approvals_are_denied_before_native_resolution() {
+    let fixture = fixture(vec![approval_spec("reg-a", "fp-a")]).await;
+    let instance = attach_shared(&fixture, "reg-a").await;
+    let session = session_id(
+        &fixture
+            .hub
+            .sessions(&device(PHONE), &instance.public_id)
+            .expect("sessions"),
+    );
+    let mut expired = approval_fixture("approval-1", "native-shared", "guard-1");
+    expired.expires_at_unix_ms = whalerein_hub::util::now_unix_ms() - 1_000;
+    let (expired_approval, _events) = emit_and_read(&fixture, "reg-a", &session, expired).await;
+    let digest = approval_digest(&expired_approval);
+    let denied = fixture
+        .hub
+        .dispatch(
+            &device(PHONE),
+            approval_op(
+                &expired_approval,
+                Decision::Approve,
+                &digest,
+                1,
+                "op-expired",
+            ),
+        )
+        .await
+        .expect("denied");
+    assert_eq!(denied.state, ReceiptState::Denied);
+    assert_eq!(fixture.adapter.resolve_count("reg-a"), 0);
+
+    let (approval, _events) = emit_and_read(
+        &fixture,
+        "reg-a",
+        &session,
+        approval_fixture("approval-2", "native-shared", "guard-2"),
+    )
+    .await;
+    fixture
+        .hub
+        .set_checked(&instance.public_id, false)
+        .expect("uncheck");
+    let digest = approval_digest(&approval);
+    let unshared = fixture
+        .hub
+        .dispatch(
+            &device(PHONE),
+            approval_op(&approval, Decision::Approve, &digest, 1, "op-unshared"),
+        )
+        .await
+        .expect("denied");
+    assert_eq!(unshared.state, ReceiptState::Denied);
+    assert_eq!(fixture.adapter.resolve_count("reg-a"), 0);
+}
+
+#[tokio::test]
+async fn ac26_question_answers_are_bound_and_taken_once() {
+    let spec = SyntheticInstanceSpec::new("reg-a", "Instance A", "fp-a", isolated_store())
+        .with_send()
+        .with_session(session("native-shared", "Session", true, true, None))
+        .with_question(question_fixture("question-1", "native-shared", "q-guard"));
+    let fixture = fixture(vec![spec]).await;
+    let instance = attach_shared(&fixture, "reg-a").await;
+    let session = session_id(
+        &fixture
+            .hub
+            .sessions(&device(PHONE), &instance.public_id)
+            .expect("sessions"),
+    );
+    let mut events = watch_session(&fixture.hub, &device(PHONE), &session).await;
+    fixture.adapter.emit(
+        "reg-a",
+        SourceEvent::QuestionRequested(question_fixture("question-1", "native-shared", "q-guard")),
+    );
+    let question = next_question(&mut events).await;
+    let invalid = fixture
+        .hub
+        .dispatch(
+            &device(PHONE),
+            question_op(
+                &question.question_id,
+                &session,
+                QuestionAnswer {
+                    selected: vec!["a".into(), "b".into()],
+                    free_text: None,
+                },
+                "op-invalid-answer",
+            ),
+        )
+        .await;
+    assert!(invalid.is_err());
+    let answered = fixture
+        .hub
+        .dispatch(
+            &device(PHONE),
+            question_op(
+                &question.question_id,
+                &session,
+                QuestionAnswer {
+                    selected: vec!["a".into()],
+                    free_text: None,
+                },
+                "op-answer",
+            ),
+        )
+        .await
+        .expect("answered");
+    assert_eq!(answered.state, ReceiptState::Confirmed);
+    assert_eq!(fixture.adapter.answer_count("reg-a"), 1);
+    let duplicate = fixture
+        .hub
+        .dispatch(
+            &device(PHONE),
+            question_op(
+                &question.question_id,
+                &session,
+                QuestionAnswer {
+                    selected: vec!["a".into()],
+                    free_text: None,
+                },
+                "op-answer",
+            ),
+        )
+        .await
+        .expect("duplicate");
+    assert_eq!(duplicate.state, ReceiptState::Confirmed);
+    let second = fixture
+        .hub
+        .dispatch(
+            &device(PHONE),
+            question_op(
+                &question.question_id,
+                &session,
+                QuestionAnswer {
+                    selected: vec!["b".into()],
+                    free_text: None,
+                },
+                "op-answer-2",
+            ),
+        )
+        .await
+        .expect("denied");
+    assert_eq!(second.state, ReceiptState::Denied);
+    assert_eq!(fixture.adapter.answer_count("reg-a"), 1);
+}
+
+#[tokio::test]
+async fn ac26_a_grant_without_approve_right_cannot_resolve() {
+    let fixture = fixture(vec![approval_spec("reg-a", "fp-a")]).await;
+    fixture
+        .hub
+        .admit_cloud_device(
+            &device("reader"),
+            key("reader"),
+            Rights {
+                read: true,
+                watch: true,
+                ..Rights::NONE
+            },
+        )
+        .expect("reader");
+    let instance = attach_shared(&fixture, "reg-a").await;
+    let session = session_id(
+        &fixture
+            .hub
+            .sessions(&device(PHONE), &instance.public_id)
+            .expect("sessions"),
+    );
+    let (approval, _events) = emit_and_read(
+        &fixture,
+        "reg-a",
+        &session,
+        approval_fixture("approval-1", "native-shared", "guard-1"),
+    )
+    .await;
+    let digest = approval_digest(&approval);
+    let denied = fixture
+        .hub
+        .dispatch(
+            &device("reader"),
+            approval_op(&approval, Decision::Approve, &digest, 1, "op-no-right"),
+        )
+        .await
+        .expect("denied");
+    assert_eq!(denied.state, ReceiptState::Denied);
+    let _ = Duration::from_secs(1);
+}
+
+#[tokio::test]
+async fn ac26_a_recycled_native_approval_id_supersedes_the_old_public_mapping() {
+    let fixture = fixture(vec![approval_spec("reg-a", "fp-a")]).await;
+    let instance = attach_shared(&fixture, "reg-a").await;
+    let session = session_id(
+        &fixture
+            .hub
+            .sessions(&device(PHONE), &instance.public_id)
+            .expect("sessions"),
+    );
+    let (old_approval, mut events) = emit_and_read(
+        &fixture,
+        "reg-a",
+        &session,
+        approval_fixture("approval-1", "native-shared", "guard-1"),
+    )
+    .await;
+    let mut recycled = approval_fixture("approval-1", "native-shared", "guard-2");
+    recycled.version = 2;
+    fixture
+        .adapter
+        .emit("reg-a", SourceEvent::ApprovalRequested(recycled));
+    let new_approval = next_approval(&mut events).await;
+    assert_ne!(new_approval.approval_id, old_approval.approval_id);
+    assert_eq!(new_approval.version, 2);
+
+    let old_digest = approval_digest(&old_approval);
+    let old = fixture
+        .hub
+        .dispatch(
+            &device(PHONE),
+            approval_op(
+                &old_approval,
+                Decision::Approve,
+                &old_digest,
+                1,
+                "op-old-recycled",
+            ),
+        )
+        .await
+        .expect("denied");
+    assert_eq!(old.state, ReceiptState::Denied);
+    assert_eq!(fixture.adapter.resolve_count("reg-a"), 0);
+
+    fixture
+        .adapter
+        .rotate_native_guard("reg-a", "approval-1", "guard-2");
+    let new_digest = approval_digest(&new_approval);
+    let new = fixture
+        .hub
+        .dispatch(
+            &device(PHONE),
+            approval_op(
+                &new_approval,
+                Decision::Approve,
+                &new_digest,
+                2,
+                "op-new-recycled",
+            ),
+        )
+        .await
+        .expect("approved");
+    assert_eq!(new.state, ReceiptState::Confirmed);
+    assert_eq!(fixture.adapter.resolve_count("reg-a"), 1);
+}
+
+#[tokio::test]
+async fn ac26_same_native_question_id_on_two_instances_stays_distinct() {
+    let question_spec = |registration: &str, fingerprint: &str| {
+        SyntheticInstanceSpec::new(registration, registration, fingerprint, isolated_store())
+            .with_send()
+            .with_session(session("native-q", "Session", true, true, None))
+            .with_question(question_fixture("question-1", "native-q", "q-guard"))
+    };
+    let fixture = fixture(vec![
+        question_spec("reg-a", "fp-a"),
+        question_spec("reg-b", "fp-b"),
+    ])
+    .await;
+    let a = attach_shared(&fixture, "reg-a").await;
+    let b = attach_shared(&fixture, "reg-b").await;
+    let session_a = session_id(
+        &fixture
+            .hub
+            .sessions(&device(PHONE), &a.public_id)
+            .expect("a"),
+    );
+    let session_b = session_id(
+        &fixture
+            .hub
+            .sessions(&device(PHONE), &b.public_id)
+            .expect("b"),
+    );
+    let mut events_a = watch_session(&fixture.hub, &device(PHONE), &session_a).await;
+    let mut events_b = watch_session(&fixture.hub, &device(PHONE), &session_b).await;
+    fixture.adapter.emit(
+        "reg-a",
+        SourceEvent::QuestionRequested(question_fixture("question-1", "native-q", "q-guard")),
+    );
+    fixture.adapter.emit(
+        "reg-b",
+        SourceEvent::QuestionRequested(question_fixture("question-1", "native-q", "q-guard")),
+    );
+    let question_a = next_question(&mut events_a).await;
+    let question_b = next_question(&mut events_b).await;
+    assert_ne!(question_a.question_id, question_b.question_id);
+
+    let answer = QuestionAnswer {
+        selected: vec!["a".into()],
+        free_text: None,
+    };
+    assert_eq!(
+        fixture
+            .hub
+            .dispatch(
+                &device(PHONE),
+                question_op(
+                    &question_a.question_id,
+                    &session_a,
+                    answer.clone(),
+                    "op-q-a"
+                ),
+            )
+            .await
+            .expect("a")
+            .state,
+        ReceiptState::Confirmed
+    );
+    assert_eq!(fixture.adapter.answer_count("reg-a"), 1);
+    assert_eq!(fixture.adapter.answer_count("reg-b"), 0);
+    assert_eq!(
+        fixture
+            .hub
+            .dispatch(
+                &device(PHONE),
+                question_op(&question_b.question_id, &session_b, answer, "op-q-b"),
+            )
+            .await
+            .expect("b")
+            .state,
+        ReceiptState::Confirmed
+    );
+    assert_eq!(fixture.adapter.answer_count("reg-b"), 1);
+}

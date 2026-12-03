@@ -1,127 +1,79 @@
-"""Standalone pairing interrupted before the Access grant commit."""
-import os
+"""Recover the same proved Standalone pairing after a pre-COMMIT disconnect."""
+
 import subprocess
+
 import pytest
-from environment import ROOT, http, wait
+
+from environment import ROOT, wait
+from journey_helpers import PairingInterruption
 from native_environment import NativeScenario
 
-pytestmark = pytest.mark.__getattr__('native-dsh')
-COMPANION = 'host-integration-2'
-
-
-def carry_invitation(scenario, host):
-    return http('/v1/pairing/invitations', {'hostId': host}, scenario.admin)['pairingUri']
-
-
-def companion(scenario):
-    directory = scenario.directory / 'second-native'
-    directory.mkdir()
-    other = NativeScenario(directory, scenario.schema)
-    other.host = COMPANION
-    other.http_port = 3110
-    other.env = scenario.env.copy()
-    return other
-
-
-def sql(schema, statement):
-    result = subprocess.run(
-        ['psql', '-h', '127.0.0.1', '-p', '55432', '-U', 'postgres',
-         '-d', 'whalerein_test', '-tAc', f'SET search_path TO {schema}; {statement}'],
-        check=True, capture_output=True, text=True, timeout=5)
-    # `SET` echoes its own status line, so the value is the last non-empty line.
-    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-    return lines[-1] if lines else ''
-
-
-def live_grants(schema, device_id):
-    return int(sql(schema, f"SELECT count(*) FROM grants WHERE device_id='{device_id}' AND revoked_at IS NULL"))
-
-
-def fence_key(device_id):
-    return f"hashtextextended('whalerein-device:' || '{device_id}', 0)"
-
-
-def hold_device_fence(schema, device_id):
-    """Hold the Access device advisory fence in a dedicated session.
-
-    The pairing commit takes `pg_advisory_xact_lock` for the same key, so this
-    holder pauses the commit deterministically instead of by timing.
-    """
-    statement = (f'SET search_path TO {schema}; '
-                 f'SELECT pg_advisory_lock({fence_key(device_id)}); '
-                 f'SELECT pg_sleep(180)')
-    holder = subprocess.Popen(
-        ['psql', '-h', '127.0.0.1', '-p', '55432', '-U', 'postgres',
-         '-d', 'whalerein_test', '-tAc', statement],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-
-    def held():
-        if holder.poll() is not None:
-            raise AssertionError('device fence holder exited before holding the lock')
-        probe = subprocess.run(
-            ['psql', '-h', '127.0.0.1', '-p', '55432', '-U', 'postgres',
-             '-d', 'whalerein_test', '-tAc',
-             f'SET search_path TO {schema}; SELECT pg_try_advisory_lock({fence_key(device_id)})'],
-            capture_output=True, text=True, timeout=5)
-        lines = [line.strip() for line in probe.stdout.splitlines() if line.strip()]
-        return probe.returncode == 0 and lines[-1:] == ['f']
-
-    try:
-        wait(held, timeout=15)
-    except Exception:
-        release_fence(holder)
-        raise
-    return holder
-
-
-def release_fence(holder):
-    if holder.poll() is None:
-        holder.kill()
-    holder.communicate(timeout=10)
+pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
 def test_interrupted_commit_leaves_original_grant_and_recovers(scenario, paired_device):
-    """A pairing killed while its Access commit waits on the device fence commits no new grant and leaves the original grant intact."""
-    schema = scenario.schema
+    """A disconnected CLI preserves the prior grant and resumes the same approved claim."""
     device = paired_device
-    device_id = device.identity['device_id']
-    first = scenario.create()
-    other = companion(scenario)
+    device_id = device.identity["device_id"]
+    first_session = scenario.create()
+    directory = scenario.directory / "second-native"
+    directory.mkdir()
+    other = NativeScenario(directory, scenario.schema)
+    other.host = "host-integration-2"
+    other.http_port = 3110
+    other.env = scenario.env.copy()
+    fault = PairingInterruption(drop_at="status")
+    process = None
+
+    def grants():
+        return {
+            host_id for host_id, grant_device in scenario.query(
+                "SELECT host_id, device_id FROM grants WHERE revoked_at IS NULL"
+            ) if grant_device == device_id
+        }
+
     try:
         other.start_native()
-        holder = hold_device_fence(schema, device_id)
-        try:
-            attempt = subprocess.Popen(
-                device.args("host", "connect", "--invite-stdin", "--yes"),
-                cwd=ROOT, env=device.env(), stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            attempt.stdin.write(carry_invitation(scenario, other.host))
-            attempt.stdin.close()
-            attempt.stdin = None
-            # The commit is parked on the fence, so no second grant can exist yet.
-            wait(lambda: attempt.poll() is None, timeout=10)
-            assert live_grants(schema, device_id) == 1
-            attempt.kill()
-            attempt.communicate(timeout=10)
-        finally:
-            release_fence(holder)
-        # The interrupted commit must not leave a grant or a half-bound peer.
-        wait(lambda: live_grants(schema, device_id) == 1, timeout=15)
-        assert live_grants(schema, device_id) == 1
-        assert scenario.host in {row['host_id'] for row in device.hosts()}
-        assert other.host not in {row['host_id'] for row in device.hosts()}
-        assert [row['session_id'] for row in device.sessions(scenario.host)] == [first]
-        # The Host durably stages the interrupted attempt's peer binding, so the
-        # same endpoint refuses a different ciphertext for it, even after a Host
-        # restart. Recovery needs explicit operator revocation and a fresh
-        # pairing, which is what the wire guide documents.
-        code, envelopes = device.invoke(
-            'host', 'connect', '--invite-stdin', '--yes', stdin_text=carry_invitation(scenario, other.host), success=False)
-        assert code != 0 and envelopes[-1]['error']['code'] == 'forbidden'
-        other.close()
+        invitation = fault.route(other.create_invitation()["pairingUri"])
+        process = subprocess.Popen(
+            device.args("host", "connect", "--invite-stdin", "--yes"),
+            cwd=ROOT,
+            env=device.env(),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        process.stdin.write(invitation)
+        process.stdin.close()
+        process.stdin = None
+        assert fault.lost.wait(15), "CLI did not poll the proved FINISH"
+        wait(
+            lambda: other.request("owner-approval-state", claimId=fault.blocked_claim) == "approved",
+            timeout=10,
+        )
+        assert grants() == {scenario.host}
+        process.kill()
+        process.communicate(timeout=10)
+        assert process.returncode != 0
+        assert grants() == {scenario.host}
+        assert [row["session_id"] for row in device.sessions(scenario.host)] == [first_session]
+
+        pending = device.call("operation", "list")["pending_pairing"]
+        operation_id, host_id = pending
+        assert host_id == other.host and operation_id
+        # Retain the on-disk owner decision across a Host restart.
+        other.native.close()
         other.start_native()
-        code, envelopes = device.invoke(
-            'host', 'connect', '--invite-stdin', '--yes', stdin_text=carry_invitation(scenario, other.host), success=False)
-        assert code != 0 and envelopes[-1]['error']['code'] == 'forbidden'
+        assert other.request("owner-approval-state", claimId=fault.blocked_claim) == "approved"
+        fault.drop_at = None
+        recovered = device.call("operation", "recover", operation_id)
+        assert recovered["connection"]["host_id"] == other.host
+        assert device.call("operation", "list")["pending_pairing"] is None
+        assert grants() == {scenario.host, other.host}
     finally:
+        if process and process.poll() is None:
+            process.kill()
+            process.communicate(timeout=5)
+        fault.close()
         other.close()

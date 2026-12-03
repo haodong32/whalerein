@@ -1,0 +1,151 @@
+import { randomBytes } from 'node:crypto'
+import { ERROR, rpcError } from './constants.js'
+
+const LOCAL_OUTCOMES = new Set(['allowed-once', 'allowed-always', 'rejected', 'cancelled'])
+const MAX_PENDING = 128
+const MAX_RECEIPTS = 256
+const MAX_SUBSCRIPTIONS = 16
+
+function randomId() {
+  return randomBytes(16).toString('hex')
+}
+
+function text(value, limit) {
+  return typeof value === 'string' ? value.slice(0, limit) : ''
+}
+
+export function createArbiter({ ttlMs = 300_000 } = {}) {
+  const pending = new Map()
+  const recent = new Map()
+  const subscriptions = new Map()
+  let closed = false
+
+  function notify(entry, kind, receipt) {
+    for (const [subscription_id, subscription] of subscriptions) {
+      if (!subscription.session || subscription.session === entry.item.session_id) {
+        subscription.client.notify('approval.changed', { subscription_id, kind, approval: entry.item, ...receipt })
+      }
+    }
+  }
+
+  function list({ session_id }) {
+    if (session_id !== undefined && (typeof session_id !== 'string' || !session_id)) {
+      throw rpcError(ERROR.INVALID_PARAMS, 'invalid_params')
+    }
+    return { items: [...pending.values()].map(entry => entry.item).filter(item => !session_id || item.session_id === session_id) }
+  }
+
+  function unsubscribe({ subscription_id }, client) {
+    const subscription = subscriptions.get(subscription_id)
+    if (subscription?.client === client) {
+      subscriptions.delete(subscription_id)
+      client.cleanups.delete(subscription.cleanup)
+    }
+    return { ok: true }
+  }
+
+  function subscribe(params, client) {
+    const { items } = list(params)
+    let count = 0
+    for (const subscription of subscriptions.values()) {
+      if (subscription.client === client) count++
+    }
+    if (count >= MAX_SUBSCRIPTIONS) throw rpcError(ERROR.LIMIT_EXCEEDED, 'limit_exceeded')
+    const subscription_id = randomId()
+    const cleanup = () => unsubscribe({ subscription_id }, client)
+    subscriptions.set(subscription_id, { client, session: params.session_id, cleanup })
+    client.cleanups.add(cleanup)
+    return { subscription_id, pending: items }
+  }
+
+  function finish(entry, kind, outcome, winner) {
+    if (!pending.delete(entry.item.approval_id)) return
+    clearTimeout(entry.timer)
+    entry.signal?.removeEventListener('abort', entry.abort)
+    const receipt = {
+      winner,
+      decision: outcome === 'allowed-once' || outcome === 'allowed-always' ? 'approve' : 'reject',
+      settled_at_unix_ms: Date.now(),
+    }
+    recent.set(entry.item.approval_id, { item: entry.item, kind, receipt })
+    if (recent.size > MAX_RECEIPTS) recent.delete(recent.keys().next().value)
+    notify(entry, kind, receipt)
+    entry.resolve(outcome)
+    return receipt
+  }
+
+  function decide({ approval_id, guard, version, decision }) {
+    if (decision !== 'approve' && decision !== 'reject') throw rpcError(ERROR.INVALID_PARAMS, 'invalid_params')
+    const entry = pending.get(approval_id)
+    const settled = recent.get(approval_id)
+    const item = entry?.item ?? settled?.item
+    if (!item) throw rpcError(ERROR.NOT_FOUND, 'not_found')
+    if (guard !== item.guard || version !== item.version) throw rpcError(ERROR.GUARD_MISMATCH, 'guard_mismatch')
+    if (settled) return { outcome: settled.kind === 'expired' ? 'expired' : 'already_resolved', ...settled.receipt }
+    if (Date.now() >= item.expires_at_unix_ms) {
+      return { outcome: 'expired', ...finish(entry, 'expired', 'unavailable', null) }
+    }
+    return {
+      outcome: 'confirmed',
+      ...finish(entry, 'resolved', decision === 'approve' ? 'allowed-once' : 'rejected', 'remote'),
+    }
+  }
+
+  function findAuditId(session, request) {
+    const events = session.snapshotEvents?.(Math.max(0, session.seq - 8)) ?? []
+    const event = events.findLast(event => {
+      const data = event.data
+      const alreadyAssigned = entry => entry.item.session_id === session.id && entry.item.audit_id === data.id
+      return event.type === 'approval/asked' && data?.toolName === request.toolName
+        && (data.callId ?? '') === (request.callId ?? '') && (data.reason ?? '') === (request.reason ?? '')
+        && !pending.values().some(alreadyAssigned) && !recent.values().some(alreadyAssigned)
+    })
+    return event?.data?.id
+  }
+
+  function requestApproval(request, next) {
+    const session = request.agent?.session
+    if (closed || !session?.id || pending.size >= MAX_PENDING) return next()
+    if (request.signal?.aborted) return 'cancelled'
+    const created = Date.now()
+    const item = {
+      approval_id: randomId(),
+      session_id: session.id,
+      tool_name: text(request.toolName, 128),
+      call_id: text(request.callId, 128),
+      reason: text(request.reason, 512),
+      audit_id: findAuditId(session, request),
+      guard: randomId(),
+      version: 1,
+      created_at_unix_ms: created,
+      expires_at_unix_ms: created + ttlMs,
+    }
+    const { promise, resolve } = Promise.withResolvers()
+    const entry = { item, resolve, signal: request.signal }
+    entry.abort = () => finish(entry, 'cancelled', 'cancelled', null)
+    entry.timer = setTimeout(() => finish(entry, 'expired', 'unavailable', null), ttlMs).unref()
+    request.signal?.addEventListener('abort', entry.abort, { once: true })
+    pending.set(item.approval_id, entry)
+    notify(entry, 'asked')
+    void Promise.resolve().then(next).then(outcome => {
+      if (LOCAL_OUTCOMES.has(outcome)) finish(entry, outcome === 'cancelled' ? 'cancelled' : 'resolved', outcome, 'local')
+    }).catch(() => {
+      // The remote decision window stays open if no local answerer succeeds.
+    })
+    return promise
+  }
+
+  function close() {
+    closed = true
+    for (const entry of pending.values()) finish(entry, 'cancelled', 'unavailable', null)
+    for (const [id, subscription] of subscriptions) unsubscribe({ subscription_id: id }, subscription.client)
+  }
+
+  return {
+    requestApproval, close,
+    methods: {
+      'approval.list': list, 'approval.subscribe': subscribe,
+      'approval.unsubscribe': unsubscribe, 'approval.decide': decide,
+    },
+  }
+}

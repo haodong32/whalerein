@@ -29,6 +29,10 @@ func (integrationAuth) AuthenticateDeviceToken(context.Context, string) (auth.Id
 
 func (integrationAuth) AuthorizeHost(context.Context, auth.Identity, string) error { return nil }
 
+func (integrationAuth) ReleaseRelaySignature(context.Context, string, auth.RelayFields, []byte) error {
+	return nil
+}
+
 func (integrationAuth) AuthenticateRelayRequest(context.Context, string, auth.RelayFields, []byte) error {
 	return nil
 }

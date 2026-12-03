@@ -194,7 +194,7 @@ def test_pairing_through_the_second_node_consumes_the_invitation_once(scenario):
     node = second_node(scenario)
     await_ready(node, scenario)
     device = Device(scenario.directory)
-    invitation = http('/v1/pairing/invitations', {'hostId': scenario.host}, scenario.admin)
+    invitation = scenario.create_invitation()
     uri = invitation['pairingUri'].replace('18080', str(NODE_B))
     device.identity = device.call('host', 'connect', '--invite-stdin', '--yes', stdin_text=uri)
     assert device.identity['host_id'] == scenario.host
@@ -211,7 +211,7 @@ def test_pairing_through_the_second_node_consumes_the_invitation_once(scenario):
                 'claimId': 'replayed-claim',
                 'deviceId': 'replayed-device',
                 'noiseMessage': 'AAAA',
-                'protocolVersion': 1,
+                'protocolVersion': 2,
             })
 
 

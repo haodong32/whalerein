@@ -1,0 +1,205 @@
+// Local client for live DSH App Server acceptance. Logs only public test facts.
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { once } from 'node:events'
+import { lstat, readdir } from 'node:fs/promises'
+import net from 'node:net'
+import { resolve } from 'node:path'
+import { createInterface } from 'node:readline'
+import { pathToFileURL } from 'node:url'
+
+export async function connectAppServer(endpoint) {
+  const socket = net.createConnection(endpoint)
+  socket.setTimeout(10_000, () => socket.destroy())
+  try {
+    await once(socket, 'connect')
+    const lines = createInterface({ input: socket })[Symbol.asyncIterator]()
+    let nextId = 0
+    const received = []
+    async function frameFor(criteria) {
+      const index = received.findIndex(criteria)
+      if (index >= 0) return received.splice(index, 1)[0]
+      for (let line = await lines.next(); !line.done; line = await lines.next()) {
+        const frame = JSON.parse(line.value)
+        assert.equal(frame.jsonrpc, '2.0')
+        if (criteria(frame)) return frame
+        if (received.length >= 512) throw new Error('Fixture notification limit exceeded')
+        received.push(frame)
+      }
+      throw new Error('DSH App Server closed during a fixture assertion')
+    }
+    return {
+      async request(method, params = {}) {
+        const id = ++nextId
+        socket.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
+        const frame = await frameFor(value => value.id === id)
+        if (frame.error) {
+          throw Object.assign(new Error(`${method} failed (${frame.error.code})`), { code: frame.error.code })
+        }
+        return frame.result
+      },
+      async notification(method, predicate) {
+        return (await frameFor(value => value.method === method && predicate(value.params))).params
+      },
+      close() { socket.destroy() },
+    }
+  } catch (error) {
+    socket.destroy()
+    throw error
+  }
+}
+
+const initialize = client => client.request('initialize', {
+  client: { name: 'whalerein-e2e', version: '1' },
+  protocol_version: 1,
+})
+
+export async function liveProfiles(directory, profile) {
+  assert.ok(directory, 'DSH_APP_SERVER_RUN_DIR is required')
+  const parent = await lstat(directory)
+  assert.ok(parent.isDirectory(), 'Runtime directory must be a real directory')
+  assert.equal(parent.mode & 0o777, 0o700)
+  assert.equal(parent.uid, process.getuid())
+  const results = []
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    if (!entry.isSocket() || !entry.name.endsWith('.sock')) continue
+    const endpoint = resolve(directory, entry.name)
+    let client
+    try {
+      const stat = await lstat(endpoint)
+      assert.equal(stat.mode & 0o777, 0o600)
+      assert.equal(stat.uid, process.getuid())
+      client = await connectAppServer(endpoint)
+      const identity = await initialize(client)
+      assert.equal(identity.protocol_version, 1)
+      assert.ok(identity.profile_id)
+      assert.ok(identity.incarnation_id)
+      assert.ok(Array.isArray(identity.capabilities))
+      if (identity.profile !== profile) continue
+      if (process.env.DSH_HOME) {
+        assert.equal(resolve(identity.dsh_home), resolve(process.env.DSH_HOME))
+      }
+      const ping = await client.request('ping')
+      assert.equal(ping.ok, true)
+      assert.equal(ping.incarnation_id, identity.incarnation_id)
+      const inventory = await client.request('session.list', { limit: 1 })
+      assert.ok(Array.isArray(inventory.items))
+      assert.equal(typeof inventory.complete, 'boolean')
+      results.push({ endpoint, profile_id: identity.profile_id, incarnation_id: identity.incarnation_id })
+    } catch (error) {
+      if (!['ENOENT', 'ECONNREFUSED'].includes(error.code)) throw error
+    } finally {
+      client?.close()
+    }
+  }
+  return results
+}
+
+async function checkAttachment(client, session_id, watch_id) {
+  const result = await client.notification('session.event', value =>
+    value.watch_id === watch_id && value.event?.event?.type === 'tool/result')
+  const attachment_ref = result.event.event.data.message.content.find(part => part.type === 'file')?.attachment
+  assert.ok(attachment_ref, 'Native tool result should contain the fixture file')
+  const { handle, size, name } = await client.request('attachment.open', { session_id, attachment_ref })
+  assert.equal(size, 10 * 1024 * 1024)
+  assert.equal(name, 'dsh-app-server-fixture.bin')
+  const hash = createHash('sha256')
+  const expected = Buffer.alloc(1024 * 1024, 0x1a)
+  for (let offset = 0; offset < size; offset += expected.length) {
+    const chunk = await client.request('attachment.pull', { handle, offset })
+    assert.equal(chunk.offset, offset)
+    assert.equal(chunk.length, expected.length)
+    assert.equal(chunk.final, offset + expected.length === size)
+    const bytes = Buffer.from(chunk.data_base64, 'base64')
+    assert.equal(bytes.equals(expected), true)
+    hash.update(bytes)
+    if (offset === 0) {
+      const replayed = await client.request('attachment.pull', { handle, offset })
+      assert.equal(replayed.offset, 0)
+      assert.equal(replayed.data_base64 === chunk.data_base64, true)
+    }
+    if (chunk.final) {
+      assert.equal(chunk.total_size, size)
+      assert.equal(chunk.sha256_hex, hash.digest('hex'))
+    }
+  }
+  assert.equal((await client.request('attachment.close', { handle })).ok, true)
+}
+
+async function exercise(endpoint, cwd) {
+  const left = await connectAppServer(endpoint)
+  let right
+  try {
+    right = await connectAppServer(endpoint)
+    const [{ incarnation_id: expected_incarnation_id }] = await Promise.all([
+      initialize(left), initialize(right),
+    ])
+    const { session_id } = await left.request('session.create', { cwd, expected_incarnation_id })
+    assert.ok(session_id)
+    const fence = { session_id, expected_incarnation_id }
+    const initial = await left.request('session.list')
+    assert.ok(initial.items.some(item => (item.session_id ?? item.sessionId) === session_id))
+    const { watch_id } = await left.request('session.watch', { session_id, interests: [] })
+    const [{ subscription_id: leftId }, { subscription_id: rightId }] = await Promise.all([
+      left.request('approval.subscribe', { session_id }),
+      right.request('approval.subscribe', { session_id }),
+    ])
+
+    await assert.rejects(left.request('session.send', {
+      ...fence, expected_incarnation_id: 'stale-fixture-incarnation', content: 'Stale fixture.',
+    }), { code: -32010 })
+    const sent = await left.request('session.send', { ...fence, content: 'App Server approval fixture.' })
+    assert.equal(sent.outcome, 'accepted')
+    await left.notification('session.event', value =>
+      value.watch_id === watch_id && value.event?.event?.type === 'turn/start')
+    const [asked] = await Promise.all([
+      left.notification('approval.changed', value => value.subscription_id === leftId && value.kind === 'asked'),
+      right.notification('approval.changed', value => value.subscription_id === rightId && value.kind === 'asked'),
+    ])
+
+    const queued = await left.request('session.send', { ...fence, content: 'App Server queue fixture.' })
+    assert.equal(queued.outcome, 'accepted')
+    const queue = await left.request('queue.read', { session_id })
+    assert.equal(queue.items.length, 1)
+    const updated = await left.request('queue.update', {
+      ...fence, item_id: queue.items[0].id, op: 'remove', expected_version: queue.version,
+    })
+    assert.equal(updated.outcome, 'accepted')
+    assert.deepEqual(updated.items, [])
+    assert.notEqual(updated.version, queue.version)
+
+    const { approval_id, guard, version } = asked.approval
+    const approval = { approval_id, guard, version, expected_incarnation_id, decision: 'approve' }
+    const decisions = await Promise.all([
+      left.request('approval.decide', approval), right.request('approval.decide', approval),
+    ])
+    assert.deepEqual(decisions.map(decision => decision.outcome).sort(), ['already_resolved', 'confirmed'])
+    await Promise.all([
+      left.notification('approval.changed', value => value.subscription_id === leftId && value.kind === 'resolved'),
+      right.notification('approval.changed', value => value.subscription_id === rightId && value.kind === 'resolved'),
+    ])
+    await checkAttachment(left, session_id, watch_id)
+    assert.equal((await left.request('session.unwatch', { watch_id })).ok, true)
+  } finally {
+    left.close()
+    right?.close()
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    const results = await liveProfiles(process.env.DSH_APP_SERVER_RUN_DIR, process.argv[2])
+    if (process.argv[3] === 'exercise') {
+      assert.equal(results.length, 1)
+      await exercise(results[0].endpoint, process.argv[4])
+    } else if (results.length !== Number(process.argv[3])) {
+      process.exitCode = 1
+    } else {
+      process.stdout.write(JSON.stringify(results.map(({ profile_id, incarnation_id }) =>
+        ({ profile_id, incarnation_id }))) + '\n')
+    }
+  } catch (error) {
+    process.stderr.write(`DSH App Server probe failed: ${error.code ?? error.name} at ${error.stack?.split('\n')[1]?.trim() ?? 'startup'}\n`)
+    process.exitCode = 1
+  }
+}

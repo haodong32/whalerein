@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type fakePart struct {
@@ -30,8 +31,9 @@ type fakePart struct {
 }
 
 type fakeUpload struct {
-	key   string
-	parts map[int32]fakePart
+	key       string
+	parts     map[int32]fakePart
+	initiated time.Time
 }
 
 type fakeS3 struct {
@@ -46,11 +48,18 @@ type fakeS3 struct {
 	uploads  map[string]*fakeUpload
 	objects  map[string][]byte
 	etags    map[string]string
-	nextID   int
-	failures int
+	metadata map[string]map[string]string
+	// omitMetadata hides recorded custom metadata from HeadObject, modelling a
+	// provider or object that was written before content digests were stored.
+	omitMetadata    bool
+	cosOnlyMetadata bool
+	nextID          int
+	failures        int
 
 	// Fault injection. Tests toggle these between calls.
 	failCreate         bool
+	failPart           bool
+	partHangup         bool
 	failDelete         bool
 	failHead           bool
 	failList           bool
@@ -70,11 +79,14 @@ type fakeS3 struct {
 	hideObject   bool
 	forgedLength *int64
 
-	createCalls  int
-	completeCall int
-	abortCalls   int
-	deleteCalls  int
-	partCalls    int
+	createCalls        int
+	completeCall       int
+	abortCalls         int
+	deleteCalls        int
+	deleteObjectsCalls int
+	partCalls          int
+	headCalls          int
+	getCalls           int
 }
 
 func newFakeS3(t *testing.T) *fakeS3 {
@@ -87,6 +99,7 @@ func newFakeS3(t *testing.T) *fakeS3 {
 		uploads:   map[string]*fakeUpload{},
 		objects:   map[string][]byte{},
 		etags:     map[string]string{},
+		metadata:  map[string]map[string]string{},
 	}
 	fake.server = httptest.NewServer(fake)
 	t.Cleanup(fake.server.Close)
@@ -136,6 +149,31 @@ func (f *fakeS3) setHeadHook(hook func()) {
 	f.onHead = hook
 }
 
+// setCOSOnlyMetadata makes HeadObject expose custom metadata only through the
+// COS x-cos-meta-* spelling, which the AWS SDK does not deserialize natively.
+func (f *fakeS3) setCOSOnlyMetadata(cosOnly bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cosOnlyMetadata = cosOnly
+}
+
+func (f *fakeS3) setOmitMetadata(omit bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.omitMetadata = omit
+}
+
+// setMetadataDigest rewrites the recorded content digest for one key, modelling
+// a provider whose stored metadata no longer matches the reserved object.
+func (f *fakeS3) setMetadataDigest(key, value string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.metadata[key] == nil {
+		f.metadata[key] = map[string]string{}
+	}
+	f.metadata[key]["whalerein-sha256"] = value
+}
+
 func (f *fakeS3) setHideObject(hidden bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -154,19 +192,54 @@ func (f *fakeS3) counters() (create, complete, abort, part int) {
 	return f.createCalls, f.completeCall, f.abortCalls, f.partCalls
 }
 
+// upload returns one provider multipart upload by id.
+func (f *fakeS3) upload(uploadID string) (*fakeUpload, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	upload, ok := f.uploads[uploadID]
+	return upload, ok
+}
+
 func (f *fakeS3) uploadCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.uploads)
 }
 
+// deleteCounts reports single-key DeleteObject calls separately from bucket
+// batch DeleteObjects calls, which the adapter must never use.
+func (f *fakeS3) deleteCounts() (single, batch int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.deleteCalls, f.deleteObjectsCalls
+}
+
+// readCounts reports metadata-only HeadObject calls and object-body GET calls
+// separately so a verify path can prove it never downloads.
+func (f *fakeS3) readCounts() (head, get int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.headCalls, f.getCalls
+}
+
 func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	// DeleteObjects is a bucket-level POST with a "delete" query parameter. It
+	// is counted (and accepted) so a test can prove the adapter never uses it.
+	if r.Method == http.MethodPost && query.Has("delete") {
+		f.deleteObjects(w)
+		return
+	}
+	// ListMultipartUploads is a bucket-level GET with "uploads".
+	if r.Method == http.MethodGet && query.Has("uploads") {
+		f.listUploads(w, r)
+		return
+	}
 	bucket, key, ok := splitPath(r.URL.Path)
 	if !ok || bucket != f.bucket {
 		writeS3Error(w, http.StatusNotFound, "NoSuchBucket")
 		return
 	}
-	query := r.URL.Query()
 	switch {
 	case r.Method == http.MethodPost && query.Has("uploads"):
 		f.create(w, r, key)
@@ -211,7 +284,17 @@ func (f *fakeS3) create(w http.ResponseWriter, r *http.Request, key string) {
 	}
 	f.nextID++
 	id := fmt.Sprintf("upload-%d", f.nextID)
-	f.uploads[id] = &fakeUpload{key: key, parts: map[int32]fakePart{}}
+	f.uploads[id] = &fakeUpload{key: key, parts: map[int32]fakePart{}, initiated: time.Now()}
+	recorded := map[string]string{}
+	for name, values := range r.Header {
+		lower := strings.ToLower(name)
+		if strings.HasPrefix(lower, "x-amz-meta-") && len(values) > 0 {
+			recorded[strings.TrimPrefix(lower, "x-amz-meta-")] = values[0]
+		}
+	}
+	if len(recorded) > 0 {
+		f.metadata[key] = recorded
+	}
 	f.createCalls++
 	callback := f.onCreate
 	f.mu.Unlock()
@@ -225,6 +308,18 @@ func (f *fakeS3) create(w http.ResponseWriter, r *http.Request, key string) {
 func (f *fakeS3) uploadPart(w http.ResponseWriter, r *http.Request, key string, query url.Values) {
 	if !f.verifyPresign(r) {
 		writeS3Error(w, http.StatusForbidden, "SignatureDoesNotMatch")
+		return
+	}
+	f.mu.Lock()
+	failPart := f.failPart
+	partHangup := f.partHangup
+	f.mu.Unlock()
+	if failPart {
+		writeS3Error(w, http.StatusInternalServerError, "InternalError")
+		return
+	}
+	if partHangup {
+		closeConnection(w)
 		return
 	}
 	signed := strings.Split(query.Get("X-Amz-SignedHeaders"), ";")
@@ -451,6 +546,7 @@ func (f *fakeS3) headObject(w http.ResponseWriter, r *http.Request, key string) 
 		writeS3Error(w, http.StatusInternalServerError, "InternalError")
 		return
 	}
+	f.headCalls++
 	body, ok := f.objects[key]
 	hidden := f.hideObject
 	forged := f.forgedLength
@@ -469,6 +565,15 @@ func (f *fakeS3) headObject(w http.ResponseWriter, r *http.Request, key string) 
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(length))
 	w.Header().Set("ETag", f.etags[key])
+	if !f.omitMetadata {
+		prefix := "x-amz-meta-"
+		if f.cosOnlyMetadata {
+			prefix = "x-cos-meta-"
+		}
+		for name, value := range f.metadata[key] {
+			w.Header().Set(prefix+name, value)
+		}
+	}
 	w.WriteHeader(http.StatusOK)
 	f.mu.Unlock()
 	if callback != nil {
@@ -477,6 +582,9 @@ func (f *fakeS3) headObject(w http.ResponseWriter, r *http.Request, key string) 
 }
 
 func (f *fakeS3) getObject(w http.ResponseWriter, r *http.Request, key string) {
+	f.mu.Lock()
+	f.getCalls++
+	f.mu.Unlock()
 	if !f.verifyPresign(r) {
 		writeS3Error(w, http.StatusForbidden, "SignatureDoesNotMatch")
 		return
@@ -515,6 +623,17 @@ func (f *fakeS3) delete(w http.ResponseWriter, r *http.Request, key string) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// deleteObjects models the bucket-batch API the adapter must avoid. A call is
+// recorded rather than rejected so a regression is visible in the counter.
+func (f *fakeS3) deleteObjects(w http.ResponseWriter) {
+	f.mu.Lock()
+	f.deleteObjectsCalls++
+	f.mu.Unlock()
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(http.StatusOK)
+	fmt.Fprint(w, `<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"></DeleteResult>`)
+}
+
 func writeS3Error(w http.ResponseWriter, status int, code string) {
 	w.Header().Set("Content-Type", "application/xml")
 	w.WriteHeader(status)
@@ -535,6 +654,56 @@ func closeConnection(w http.ResponseWriter) {
 // verifyAuth checks a header-signed management request. It verifies the
 // credential scope and signature shape; payload hashing is not reimplemented
 // because the presigned reads and writes above already prove SigV4 correctness.
+// setUploadInitiated backdates one provider upload so the age sweep can see it
+// as stale without sleeping.
+func (f *fakeS3) setUploadInitiated(uploadID string, initiated time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if upload, ok := f.uploads[uploadID]; ok {
+		upload.initiated = initiated
+	}
+}
+
+type listUploadsResult struct {
+	XMLName            xml.Name     `xml:"ListMultipartUploadsResult"`
+	Bucket             string       `xml:"Bucket"`
+	KeyMarker          string       `xml:"KeyMarker"`
+	UploadIDMarker     string       `xml:"UploadIdMarker"`
+	NextKeyMarker      string       `xml:"NextKeyMarker,omitempty"`
+	NextUploadIDMarker string       `xml:"NextUploadIdMarker,omitempty"`
+	IsTruncated        bool         `xml:"IsTruncated"`
+	Uploads            []listUpload `xml:"Upload"`
+}
+
+type listUpload struct {
+	Key       string `xml:"Key"`
+	UploadID  string `xml:"UploadId"`
+	Initiated string `xml:"Initiated,omitempty"`
+}
+
+func (f *fakeS3) listUploads(w http.ResponseWriter, r *http.Request) {
+	if !f.verifyAuth(r) {
+		writeS3Error(w, http.StatusForbidden, "SignatureDoesNotMatch")
+		return
+	}
+	f.mu.Lock()
+	ids := make([]string, 0, len(f.uploads))
+	for id := range f.uploads {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	result := listUploadsResult{Bucket: f.bucket, IsTruncated: false}
+	for _, id := range ids {
+		upload := f.uploads[id]
+		result.Uploads = append(result.Uploads, listUpload{
+			Key: upload.key, UploadID: id, Initiated: upload.initiated.UTC().Format(time.RFC3339),
+		})
+	}
+	f.mu.Unlock()
+	w.Header().Set("Content-Type", "application/xml")
+	_ = xml.NewEncoder(w).Encode(result)
+}
+
 func (f *fakeS3) verifyAuth(r *http.Request) bool {
 	header := r.Header.Get("Authorization")
 	if !strings.HasPrefix(header, "AWS4-HMAC-SHA256 ") {

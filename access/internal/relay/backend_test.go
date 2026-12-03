@@ -42,6 +42,13 @@ type fakeBackend struct {
 	openErr error
 	openRef payload.Ref
 
+	statLength int64
+	statFound  bool
+	statDigest []byte
+	statErr    error
+	statCalls  int
+	statRef    payload.Ref
+
 	plan    DownloadPlan
 	planErr error
 
@@ -136,6 +143,12 @@ func (f *fakeBackend) Open(_ context.Context, ref payload.Ref) (io.ReadCloser, p
 
 func (f *fakeBackend) Plan(_ context.Context, _ payload.Ref) (DownloadPlan, error) {
 	return f.plan, f.planErr
+}
+
+func (f *fakeBackend) Stat(_ context.Context, ref payload.Ref) (payload.StatResult, error) {
+	f.statCalls++
+	f.statRef = ref
+	return payload.StatResult{Length: f.statLength, Found: f.statFound, SHA256: f.statDigest}, f.statErr
 }
 
 func (f *fakeBackend) Cancel(context.Context, payload.Ref) error {
@@ -523,7 +536,7 @@ func TestDeleteRecoverAndCleanupDelegateToBackend(t *testing.T) {
 func TestNewValidatesBackendWiring(t *testing.T) {
 	_, err := New(Dependencies{
 		Auth: &fakeAuth{}, Store: &fakeStore{objects: map[string]store.PayloadObject{}},
-		Config: Config{Enabled: true, Backend: string(BackendS3), NodeID: "n", Retention: time.Minute},
+		Config: Config{Enabled: true, Backend: string(BackendS3), NodeID: "n", Retention: 10 * time.Minute},
 	})
 	if err == nil {
 		t.Fatal("s3 mode without an s3 backend must fail")
@@ -531,7 +544,7 @@ func TestNewValidatesBackendWiring(t *testing.T) {
 	_, err = New(Dependencies{
 		Auth: &fakeAuth{}, Store: &fakeStore{objects: map[string]store.PayloadObject{}},
 		Payloads: &fakePayloads{}, Backend: &fakeBackend{mode: BackendS3},
-		Config: Config{Enabled: true, Backend: string(BackendAccessHTTP), NodeID: "n", Retention: time.Minute},
+		Config: Config{Enabled: true, Backend: string(BackendAccessHTTP), NodeID: "n", Retention: 10 * time.Minute},
 	})
 	if err == nil {
 		t.Fatal("configured and injected backend mismatch must fail")
@@ -591,7 +604,7 @@ func TestRunObjectStorageDrivesBackendCleanup(t *testing.T) {
 	backend := &fakeBackend{mode: BackendS3}
 	service, _, metadata := newBackendService(t, backend)
 	stager, err := NewStagerWithBackend(metadata, backend, StagerConfig{
-		Enabled: true, Backend: string(BackendS3), NodeID: "node-1", Retention: time.Minute,
+		Enabled: true, Backend: string(BackendS3), NodeID: "node-1", Retention: 10 * time.Minute,
 	})
 	if err != nil {
 		t.Fatal(err)

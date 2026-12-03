@@ -40,6 +40,44 @@ path = "apps/android/state"
 kind = "kotlin"
 
 [[projects]]
+id = "hub"
+path = "host/hub"
+kind = "rust"
+
+[[projects]]
+id = "hub-codex"
+depends_on = ["hub"]
+path = "host/adapters/codex"
+kind = "rust"
+
+[[projects]]
+id = "dsh-app-server"
+path = "packages/dsh-app-server"
+kind = "node"
+
+[[projects]]
+id = "hub-dsh"
+depends_on = ["hub", "dsh-app-server"]
+path = "host/adapters/dsh"
+kind = "rust"
+
+[[projects]]
+id = "hub-app"
+depends_on = ["hub", "hub-codex", "hub-dsh"]
+path = "apps/hub"
+kind = "rust"
+
+[[projects]]
+id = "ui"
+path = "packages/ui"
+kind = "node"
+
+[[projects]]
+id = "hub-ui"
+path = "apps/hub/ui"
+kind = "node"
+
+[[projects]]
 id = "access"
 path = "."
 kind = "go"

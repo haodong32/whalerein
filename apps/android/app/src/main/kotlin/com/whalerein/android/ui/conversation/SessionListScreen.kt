@@ -18,6 +18,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -37,6 +38,7 @@ import com.whalerein.android.R
 import com.whalerein.android.state.conversation.CreateSessionInput
 import com.whalerein.android.state.conversation.CreateSessionUiState
 import com.whalerein.android.state.conversation.ForkSessionUiState
+import com.whalerein.android.state.conversation.SessionAgentChoice
 import com.whalerein.android.state.conversation.SessionDetails
 import com.whalerein.android.state.conversation.SessionDetailsUiState
 import com.whalerein.android.state.conversation.SessionListStatus
@@ -138,6 +140,7 @@ fun SessionListScreen(
             if (state.createFormVisible) {
                 CreateSessionDialog(
                     input = state.createInput,
+                    agents = state.agents,
                     state = state.create,
                     onChange = onCreateInputChange,
                     onCreate = onCreate,
@@ -310,6 +313,7 @@ private fun DetailRow(label: String, value: String?) {
 @Composable
 fun CreateSessionDialog(
     input: CreateSessionInput,
+    agents: List<SessionAgentChoice>,
     state: CreateSessionUiState,
     onChange: (CreateSessionInput) -> Unit,
     onCreate: () -> Unit,
@@ -319,11 +323,24 @@ fun CreateSessionDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.conversation_create_title)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+            ) {
                 Text(
                     text = stringResource(R.string.conversation_create_hint),
                     style = MaterialTheme.typography.bodySmall,
                 )
+                if (agents.isNotEmpty()) {
+                    Text(stringResource(R.string.conversation_create_agent))
+                    agents.forEach { agent ->
+                        FilterChip(
+                            selected = agents.size == 1 || agent.id == input.agentId,
+                            onClick = { onChange(input.copy(agentId = agent.id)) },
+                            label = { Text(agent.name) },
+                        )
+                    }
+                }
                 InputField(
                     value = input.workingDirectory.orEmpty(),
                     label = stringResource(R.string.conversation_create_working_directory),
@@ -352,7 +369,8 @@ fun CreateSessionDialog(
         confirmButton = {
             TextButton(
                 onClick = onCreate,
-                enabled = state !is CreateSessionUiState.InFlight,
+                enabled = state !is CreateSessionUiState.InFlight &&
+                    (agents.size < 2 || agents.any { it.id == input.agentId }),
             ) {
                 Text(stringResource(R.string.conversation_create_action))
             }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"github.com/jackc/pgx/v5"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
+	"github.com/whalerein/whalerein/proto/v1/routeproof"
 	"google.golang.org/protobuf/proto"
 	"time"
 	"unicode"
@@ -79,6 +80,22 @@ func (s *Store) SetHostDirectory(ctx context.Context, hostID, displayName, osFam
 		return ErrNotFound
 	}
 	return nil
+}
+
+// SetHostSummary updates the directory only for a new signed observation.
+// An equal timestamp is a retry and retains the original receipt time.
+func (s *Store) SetHostSummary(ctx context.Context, hostID string, generation uint64, summary routeproof.Summary, receivedAt time.Time) (bool, error) {
+	cmd, err := s.db.Exec(ctx, `
+		UPDATE hosts SET summary_authority_id=$2, summary_display_name=$3, summary_generation=$4,
+			summary_at_unix_ms=$5, summary_received_at_unix_ms=$6, agent_count=$7, connected_clients=$8
+		WHERE host_id=$1 AND (summary_generation < $4 OR
+			(summary_generation = $4 AND summary_at_unix_ms < $5))`,
+		hostID, summary.AuthorityID, summary.DisplayName, int64(generation),
+		summary.AtUnixMs, receivedAt.UnixMilli(), int64(summary.AgentCount), int64(summary.ConnectedClients))
+	if err != nil {
+		return false, fmt.Errorf("persist host summary: %w", err)
+	}
+	return cmd.RowsAffected() == 1, nil
 }
 
 // HostDirectory returns the display metadata for the exact unfinished
@@ -223,7 +240,8 @@ func (s *Store) ListAuthorizedHostsPage(ctx context.Context, deviceID string, li
 		return nil, errors.New("list authorized hosts: offset must not be negative")
 	}
 	rows, err := s.db.Query(ctx, `
-		SELECT h.host_id, h.fingerprint, h.protocol_version, h.created_at, h.updated_at
+		SELECT h.host_id, h.fingerprint, h.protocol_version, h.created_at, h.updated_at, h.summary_display_name,
+			   h.agent_count, h.connected_clients, h.summary_received_at_unix_ms
 		FROM hosts h
 		JOIN grant_authority g ON g.host_id = h.host_id
 		WHERE g.device_id = $1 AND g.active
@@ -235,10 +253,13 @@ func (s *Store) ListAuthorizedHostsPage(ctx context.Context, deviceID string, li
 	defer rows.Close()
 	hosts := make([]Host, 0, limit)
 	for rows.Next() {
-		host, err := scanHost(rows)
-		if err != nil {
-			return nil, err
+		var host Host
+		var protocol int32
+		if err := rows.Scan(&host.HostID, &host.Fingerprint, &protocol, &host.CreatedAt, &host.UpdatedAt,
+			&host.DisplayName, &host.AgentCount, &host.ConnectedClients, &host.SummaryReceivedAtUnixMs); err != nil {
+			return nil, wrapRequestScan(err)
 		}
+		host.ProtocolVersion = uint32(protocol)
 		hosts = append(hosts, host)
 	}
 	if err := rows.Err(); err != nil {
@@ -271,7 +292,7 @@ func (s *Store) ActiveDeviceByAuthHash(ctx context.Context, authHash []byte) (De
 		  AND EXISTS (SELECT 1 FROM grant_authority g WHERE g.device_id = d.device_id AND g.active)
 		  AND NOT EXISTS (
 			SELECT 1 FROM pairing_outcomes p
-			WHERE p.device_id=d.device_id AND p.auth_hash=c.auth_hash AND octet_length(p.token_hash)=33
+			WHERE p.device_id=d.device_id AND p.auth_hash=c.auth_hash AND (octet_length(p.token_hash)=33 OR p.grant_id IS NOT NULL)
 			AND NOT (p.host_confirmed AND p.host_confirmation_verified AND p.commit_binding_verified)
 		  )`,
 		authHash)
@@ -378,6 +399,19 @@ func revokeGrant(ctx context.Context, begin func(context.Context) (pgx.Tx, error
 // retry after re-pairing leaves the newer generation untouched and reports
 // false. It is idempotent for the same generation.
 func (s *Store) RevokeGrantGeneration(ctx context.Context, hostID, deviceID string, grantGeneration uint64, at time.Time) (bool, error) {
+	return s.revokeGrantGeneration(ctx, hostID, deviceID, "", grantGeneration, at, nil)
+}
+
+// RevokeExactGrant revokes an Access grant only when the signed Host-owned ID
+// and Access generation identify the same durable outcome.
+func (s *Store) RevokeExactGrant(ctx context.Context, hostID, deviceID, grantID string, grantGeneration uint64, at time.Time, beforeWrite func()) (bool, error) {
+	if grantID == "" || grantGeneration == 0 {
+		return false, ErrConflict
+	}
+	return s.revokeGrantGeneration(ctx, hostID, deviceID, grantID, grantGeneration, at, beforeWrite)
+}
+
+func (s *Store) revokeGrantGeneration(ctx context.Context, hostID, deviceID, grantID string, grantGeneration uint64, at time.Time, beforeWrite func()) (bool, error) {
 	tx, err := s.poolBegin(ctx)
 	if err != nil {
 		return false, err
@@ -388,7 +422,28 @@ func (s *Store) RevokeGrantGeneration(ctx context.Context, hostID, deviceID stri
 	}
 	var lockedID string
 	if err := tx.QueryRow(ctx, "SELECT device_id FROM devices WHERE device_id=$1 FOR UPDATE", deviceID).Scan(&lockedID); err != nil {
+		if grantID != "" && errors.Is(err, pgx.ErrNoRows) {
+			return false, tx.Commit(ctx)
+		}
 		return false, wrapRequestScan(err)
+	}
+	if grantID != "" {
+		var exact bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(
+			SELECT 1 FROM grants g JOIN pairing_outcomes p
+				ON p.host_id=g.host_id AND p.device_id=g.device_id AND p.grant_generation=g.grant_generation
+			WHERE g.host_id=$1 AND g.device_id=$2 AND g.grant_generation=$3 AND p.grant_id=$4)`,
+			hostID, deviceID, int64(grantGeneration), grantID).Scan(&exact); err != nil {
+			return false, fmt.Errorf("check exact grant: %w", err)
+		}
+		if !exact {
+			return false, tx.Commit(ctx)
+		}
+	}
+	if beforeWrite != nil {
+		// The device transaction serializes authorization replacement while
+		// the caller fences in-process dispatch for the matched grant.
+		beforeWrite()
 	}
 	cmd, err := tx.Exec(ctx, `
 		UPDATE grants
@@ -715,6 +770,13 @@ func commitPairing(ctx context.Context, begin func(context.Context) (pgx.Tx, err
 		  VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,true)`, op.ClaimID, tokenHash, hostID, deviceID, op.FinishHash, generation, authHash, notice.RequestId, response.DevicePublicKey, response.ProtocolVersion)
 		if err != nil {
 			return false, err
+		}
+		// Bind the Host-approved ID before activation so an intervening
+		// revocation can fence this exact generation.
+		if response.GrantId != "" {
+			if _, err := tx.Exec(ctx, "UPDATE pairing_outcomes SET grant_id=$2 WHERE claim_id=$1", op.ClaimID, response.GrantId); err != nil {
+				return false, err
+			}
 		}
 	}
 	// The device fence and other PostgreSQL row locks may have delayed this

@@ -1,6 +1,7 @@
 package s3payload
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -256,15 +257,24 @@ func (s *Service) Cleanup(ctx context.Context) (CleanupResult, error) {
 			result.ReclaimedBytes += object.Reserved
 		}
 	}
+	// Startup/periodic backstop: provider multipart uploads whose durable owner
+	// is gone or expired are aborted instead of waiting for a provider
+	// lifecycle rule.
+	swept, sweepErr := s.SweepIncompleteUploads(ctx, now)
+	result.Swept = swept
+	if sweepErr != nil {
+		errs = append(errs, sweepErr)
+	}
 	if _, err := s.store.S3DeletePayloadTombstones(ctx, now.Add(-tombstoneRetention), cleanupBatch); err != nil {
 		errs = append(errs, fmt.Errorf("%w: tombstone sweep failed", ErrUnavailable))
 	}
-	if result.Expired > 0 || result.Deleted > 0 || result.Failed > 0 {
+	if result.Expired > 0 || result.Deleted > 0 || result.Failed > 0 || result.Swept > 0 {
 		// Aggregate counts only: no object id, key, URL or provider body.
 		s.logger.Info("s3 payload cleanup pass",
 			"expired", result.Expired,
 			"deleted", result.Deleted,
 			"failed", result.Failed,
+			"swept_uploads", result.Swept,
 			"reclaimed_bytes", result.ReclaimedBytes)
 	}
 	return result, errors.Join(errs...)
@@ -283,19 +293,23 @@ func (s *Service) Recover(ctx context.Context) error {
 	if _, err := s.store.S3ExpirePayloads(ctx, now, cleanupBatch); err != nil {
 		errs = append(errs, fmt.Errorf("%w: expiry pass failed", ErrUnavailable))
 	}
+	if _, err := s.SweepIncompleteUploads(ctx, now); err != nil {
+		errs = append(errs, err)
+	}
 	pending, err := s.store.S3PendingUploads(ctx, recoverBatch*recoverRounds)
 	if err != nil {
 		return fmt.Errorf("%w: reconciliation query failed", ErrUnavailable)
 	}
 	repairs := 0
 	for _, object := range pending {
-		length, found, err := s.headObject(ctx, object.UploadKey)
+		head, found, err := s.headObject(ctx, object.UploadKey)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
 		if found {
-			if object.State == store.PayloadReserved && object.ExpiresAt.After(now) && length == object.Length {
+			if object.State == store.PayloadReserved && object.ExpiresAt.After(now) &&
+				head.Length == object.Length && len(head.Digest) > 0 && bytes.Equal(head.Digest, object.Digest) {
 				if _, err := s.confirmObject(ctx, object, now); err == nil {
 					repairs++
 					continue

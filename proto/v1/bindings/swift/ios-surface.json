@@ -141,6 +141,16 @@
       "swiftCase": "Unavailable",
       "wireAction": "retry",
       "status": "mapped"
+    },
+    "selection_required": {
+      "swiftCase": "InvalidInput",
+      "wireAction": "fix_input",
+      "status": "mapped"
+    },
+    "instance_unavailable": {
+      "swiftCase": "Unavailable",
+      "wireAction": "resync",
+      "status": "mapped"
     }
   },
   "comment": "Current Swift-visible surface. A status of follow-up means the wire action cannot be represented yet; the check fails when a new wire code is unclassified, not when a recorded follow-up exists."

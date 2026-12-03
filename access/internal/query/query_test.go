@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/whalerein/whalerein/access/internal/broker"
+	"github.com/whalerein/whalerein/access/internal/config"
 	"github.com/whalerein/whalerein/access/internal/store"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"google.golang.org/protobuf/proto"
@@ -178,7 +179,7 @@ func (h *harness) queryMessage(t *testing.T, mutate func(*whalereinv1.HostReques
 		DeviceId:        testDevice,
 		Kind:            whalereinv1.RequestKind_REQUEST_KIND_QUERY,
 		Body:            []byte("ciphertext"),
-		ProtocolVersion: 1,
+		ProtocolVersion: config.MinSupportedProtocolVersion,
 		RelayVersion:    broker.RelayEpoch,
 		ChannelId:       "channel-1",
 		ExpiresAtUnixMs: h.now.Add(40 * time.Second).UnixMilli(),
@@ -411,7 +412,7 @@ func TestQueryReplyAffinityAndExpiredPublish(t *testing.T) {
 	result := &whalereinv1.HostResult{
 		RequestId: "request-1", HostId: testHost, DeviceId: testDevice,
 		Status: whalereinv1.OnlineStatus_succeeded, ChannelId: "channel-1",
-		ResultBody: []byte("answer"), ProtocolVersion: 1, RelayVersion: broker.RelayEpoch,
+		ResultBody: []byte("answer"), ProtocolVersion: config.MinSupportedProtocolVersion, RelayVersion: broker.RelayEpoch,
 	}
 	expiry := uint32(20)
 	message := broker.Message{

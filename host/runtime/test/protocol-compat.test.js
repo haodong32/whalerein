@@ -109,17 +109,17 @@ test('when a oneof carries no known variant, it is an error instead of an empty 
 })
 
 test('when peers disagree on a protocol version, the window names which side upgrades', () => {
-  assert.deepEqual(PROTOCOL_WINDOW, { min: 1, max: 1 })
-  assert.equal(protocolVersionCompatibility(1).compatible, true)
-  assert.equal(protocolVersionCompatibility(1).side, 'none')
+  assert.deepEqual(PROTOCOL_WINDOW, { min: 2, max: 2 })
+  assert.equal(protocolVersionCompatibility(2).compatible, true)
+  assert.equal(protocolVersionCompatibility(2).side, 'none')
   const missing = protocolVersionCompatibility(0)
   assert.equal(missing.compatible, false)
   assert.equal(missing.side, 'peer')
   assert.match(missing.message, /upgrade the older peer/)
-  const newer = protocolVersionCompatibility(2)
+  const newer = protocolVersionCompatibility(3)
   assert.equal(newer.side, 'local')
   assert.match(newer.message, /upgrade this client/)
-  assert.equal(protocolVersionCompatibility('2').side, 'local')
+  assert.equal(protocolVersionCompatibility('3').side, 'local')
   assert.equal(protocolVersionCompatibility('x').side, 'peer')
 })
 

@@ -26,6 +26,12 @@ fn invocation(config: &Path) -> Command {
     command
 }
 
+fn human_invocation(config: &Path) -> Command {
+    let mut command = binary();
+    command.arg("--config").arg(config);
+    command
+}
+
 fn outcome(result: &Output, code: i32) -> Value {
     assert_eq!(result.status.code(), Some(code), "{result:?}");
     let stdout = std::str::from_utf8(&result.stdout).unwrap();
@@ -332,7 +338,7 @@ fn removed_surfaces_are_usage_errors() {
         vec!["account-status"],
         vec!["pair", "-"],
         vec!["hosts"],
-        vec!["send", "--session", "s", "text"],
+        vec!["send", "s", "text"],
         vec!["--environment", "local", "status"],
         vec!["--data-dir", "legacy", "status"],
         vec!["--host", "h", "session", "list"],
@@ -342,6 +348,57 @@ fn removed_surfaces_are_usage_errors() {
         let value = outcome(&result, 2);
         assert_eq!(value["error"]["code"], "invalid_argument", "{args:?}");
     }
+}
+
+#[test]
+fn a_named_profile_can_be_selected_without_signing_in_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path().join(".whalerein/profiles/work");
+    std::fs::create_dir_all(&profile).unwrap();
+    let path = profile.join("config.toml");
+    std::fs::write(
+        &path,
+        "version=1\nservice='whalerein_cloud'\ndata_dir='./state'\n",
+    )
+    .unwrap();
+
+    let command = || {
+        let mut command = binary();
+        command
+            .env("HOME", temp.path())
+            .env("USERPROFILE", temp.path());
+        command.arg("--json");
+        command
+    };
+    let before = command().arg("status").output().unwrap();
+    assert_eq!(outcome(&before, 0)["data"]["account_state"], "signed_out");
+    let switched = command().args(["profile", "use", "work"]).output().unwrap();
+    assert_eq!(outcome(&switched, 0)["data"]["profile"], "work");
+    let after = command().arg("status").output().unwrap();
+    assert_eq!(
+        outcome(&after, 0)["data"]["config"],
+        path.canonicalize().unwrap().to_str().unwrap()
+    );
+    let mismatch = command()
+        .args(["login", "--profile", "work", "--environment", "staging"])
+        .output()
+        .unwrap();
+    assert_eq!(outcome(&mismatch, 2)["error"]["code"], "invalid_argument");
+}
+
+#[test]
+fn account_revocation_requires_consent_before_using_the_account() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = selected(temp.path(), "whalerein_cloud");
+    let result = invocation(&config)
+        .args(["account", "revoke-all-sessions"])
+        .output()
+        .unwrap();
+    let value = outcome(&result, 2);
+    assert!(value["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("--yes"));
 }
 
 #[test]
@@ -476,7 +533,7 @@ fn help_discovers_reasoning_history_and_download_surface() {
     let value = outcome(&download, 0);
     let text = value["data"]["help"].as_str().unwrap();
     assert!(text.contains("--to"), "{text}");
-    assert!(text.contains("--session"), "{text}");
+    assert!(text.contains("<SESSION_ID> <REFERENCE>"), "{text}");
     assert!(text.contains("--force"), "{text}");
     assert!(text.contains("--timeout"), "{text}");
 }
@@ -511,11 +568,10 @@ fn download_args(destination: &Path) -> Vec<String> {
     [
         "session",
         "download",
+        "session-1",
         "attachment-1",
         "--host",
         "host-1",
-        "--session",
-        "session-1",
         "--to",
     ]
     .into_iter()
@@ -647,7 +703,6 @@ fn verbose_download_reports_core_stages_without_changing_stdout() {
     for stage in [
         "download_open",
         "download_admission",
-        "download_part",
         "download_verify",
         "download_commit",
     ] {
@@ -673,6 +728,328 @@ fn history_without_a_pairing_is_a_single_error_envelope() {
     assert_eq!(value["command"], "session.history");
     assert_eq!(value["error"]["code"], "not_paired");
     assert!(result.stderr.is_empty());
+}
+
+fn routed_instance(id: &str, online: bool) -> whalerein_proto::SourceInstance {
+    whalerein_proto::SourceInstance {
+        agent_id: id.into(),
+        product: "codex".into(),
+        name: format!("{id} workstation"),
+        availability: if online {
+            whalerein_proto::SourceAvailability::SourceOnline as i32
+        } else {
+            whalerein_proto::SourceAvailability::SourceOffline as i32
+        },
+        checked: true,
+        store_scope: "isolated".into(),
+        status: if online { "ready" } else { "offline" }.into(),
+        capabilities: Some(whalerein_proto::SourceCapabilities {
+            history: true,
+            live_text: true,
+            approvals: true,
+            model_selection: true,
+            session_fork: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn host_show_reports_live_agents_and_client_count_without_device_identity() {
+    let (_runtime, _temp, config, access) = paired_binary();
+    {
+        let mut host = access.host.lock().unwrap();
+        host.routing_version = 1;
+        host.sources = vec![
+            routed_instance("agent-a", true),
+            routed_instance("agent-b", true),
+        ];
+        let mut snapshot: serde_json::Value = serde_json::from_str(
+            &whalerein_core::api::test_support::default_runtime_snapshot_json(),
+        )
+        .unwrap();
+        snapshot["connected_clients"] = serde_json::json!(1);
+        snapshot["clients"] = serde_json::json!([{"device_id":"owner-only-fixture"}]);
+        host.runtime_snapshot = Some(snapshot.to_string());
+    }
+    let result = invocation(&config)
+        .args(["host", "show", "--host", "host-1"])
+        .output()
+        .unwrap();
+    let view = outcome(&result, 0);
+    assert_eq!(view["command"], "host.show");
+    assert_eq!(view["data"]["connected_clients"], 1);
+    assert_eq!(view["data"]["agents"].as_array().unwrap().len(), 2);
+    assert!(!view.to_string().contains("owner-only-fixture"));
+}
+
+#[test]
+fn agent_catalog_lists_names_and_separates_stable_and_incarnation_ids() {
+    let (_runtime, _temp, config, access) = paired_binary();
+    {
+        let mut host = access.host.lock().unwrap();
+        host.routing_version = 1;
+        host.sources = vec![
+            routed_instance("inst-a", true),
+            routed_instance("inst-b", true),
+        ];
+        host.sources[0].current_instance_id = Some("incarnation-a".into());
+    }
+    let result = invocation(&config)
+        .args(["agent", "list", "--host", "host-1"])
+        .output()
+        .unwrap();
+    let value = outcome(&result, 0);
+    assert_eq!(value["command"], "agent.list");
+    let agents = value["data"]["agents"].as_array().unwrap();
+    assert_eq!(agents.len(), 2);
+    assert_eq!(agents[0]["agent_id"], "inst-a");
+    assert_eq!(agents[0]["name"], "inst-a workstation");
+    assert_eq!(agents[0]["status"], "ready");
+    assert!(agents[0].get("instance_id").is_none());
+
+    let human = human_invocation(&config)
+        .args(["agent", "list", "--host", "host-1"])
+        .output()
+        .unwrap();
+    assert_eq!(human.status.code(), Some(0), "{human:?}");
+    let text = String::from_utf8(human.stdout).unwrap();
+    assert!(text.contains("inst-a workstation"), "{text}");
+    assert!(text.contains("inst-b workstation"), "{text}");
+    assert!(!text.contains("incarnation-a"), "{text}");
+
+    for selector in ["inst-a", "inst-a workstation"] {
+        let shown = invocation(&config)
+            .args(["agent", "show", selector, "--host", "host-1"])
+            .output()
+            .unwrap();
+        let value = outcome(&shown, 0);
+        assert_eq!(value["command"], "agent.show");
+        assert_eq!(value["data"]["agent"]["agent_id"], "inst-a");
+        assert_eq!(
+            value["data"]["agent"]["current_instance_id"],
+            "incarnation-a"
+        );
+    }
+    let missing = invocation(&config)
+        .args(["agent", "show", "missing", "--host", "host-1"])
+        .output()
+        .unwrap();
+    assert_eq!(outcome(&missing, 3)["error"]["code"], "not_found");
+}
+
+#[test]
+fn agent_identity_three_agent_cli_journey() {
+    let (_runtime, _temp, config, access) = paired_binary();
+    let rows = [
+        ("0193a1e9-3870-72a3-9401-b4652e2159b8", "DSH · web", "dsh"),
+        ("0193a1e9-3870-72a3-9401-b4652e2159b9", "DSH · ops", "dsh"),
+        (
+            "0193a1e9-3870-72a3-9401-b4652e2159ba",
+            "Codex · Studio Mac",
+            "codex",
+        ),
+    ];
+    {
+        let mut host = access.host.lock().unwrap();
+        host.routing_version = 1;
+        host.session_create_supported = true;
+        host.directory_connected_clients = 2;
+        host.sources = rows
+            .iter()
+            .map(|(id, name, product)| {
+                let mut entry = routed_instance(id, true);
+                entry.name = (*name).into();
+                entry.product = (*product).into();
+                entry.current_instance_id = Some("opaque-process-id".into());
+                entry
+            })
+            .collect();
+    }
+
+    let listed = human_invocation(&config)
+        .args(["host", "list"])
+        .output()
+        .unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let output = String::from_utf8(listed.stdout).unwrap();
+    let lines: Vec<_> = output.lines().collect();
+    assert_eq!(lines.len(), 2, "{output}");
+    let column = lines[0]
+        .split('\t')
+        .position(|heading| heading == "AGENTS")
+        .unwrap();
+    assert_eq!(lines[1].split('\t').nth(column), Some("3"), "{output}");
+    let clients_column = lines[0]
+        .split('\t')
+        .position(|heading| heading == "CLIENTS")
+        .unwrap();
+    assert_eq!(
+        lines[1].split('\t').nth(clients_column),
+        Some("2"),
+        "{output}"
+    );
+    let hosts = invocation(&config).args(["host", "list"]).output().unwrap();
+    let data = outcome(&hosts, 0);
+    let row = &data["data"]["hosts"][0];
+    assert_eq!(row["agent_count"], 3);
+    assert_eq!(row["connected_clients"], 2);
+    for private_key in ["device_id", "device_ids", "clients"] {
+        assert!(row.get(private_key).is_none());
+    }
+
+    let listed = human_invocation(&config)
+        .args(["agent", "list", "--host", "host-1"])
+        .output()
+        .unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let output = String::from_utf8(listed.stdout).unwrap();
+    let mut lines = output.lines();
+    assert_eq!(lines.next(), Some("Host: host-1"));
+    let columns: Vec<_> = lines.next().unwrap().split('\t').collect();
+    assert_eq!(columns[0], "NAME");
+    assert_eq!(columns.last(), Some(&"AGENT ID"));
+    let entries: Vec<Vec<_>> = lines.map(|line| line.split('\t').collect()).collect();
+    assert_eq!(entries.len(), 3, "{output}");
+    for (agent_id, name, _) in rows {
+        assert!(
+            entries
+                .iter()
+                .any(|row| row[0] == name && row.last() == Some(&agent_id)),
+            "{output}"
+        );
+        let result = invocation(&config)
+            .args(["session", "create", "--host", "host-1", "--agent", agent_id])
+            .output()
+            .unwrap();
+        assert_eq!(outcome(&result, 0)["command"], "session.create");
+        let chosen = access
+            .host
+            .lock()
+            .unwrap()
+            .last_create_input
+            .as_ref()
+            .unwrap()
+            .agent_id
+            .clone();
+        assert_eq!(chosen, agent_id);
+    }
+    assert!(!output.contains("opaque-process-id"), "{output}");
+}
+
+#[test]
+fn session_create_and_model_catalog_require_an_instance_when_several_are_eligible() {
+    let (_runtime, _temp, config, access) = paired_binary();
+    {
+        let mut host = access.host.lock().unwrap();
+        host.routing_version = 1;
+        host.session_create_supported = true;
+        host.sources = vec![
+            routed_instance("inst-a", true),
+            routed_instance("inst-b", true),
+        ];
+    }
+
+    let create = invocation(&config)
+        .args(["session", "create", "--host", "host-1"])
+        .output()
+        .unwrap();
+    let value = outcome(&create, 2);
+    assert_eq!(value["command"], "session.create");
+    assert_eq!(value["error"]["code"], "selection_required");
+    assert!(value["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("--agent"));
+
+    let models = invocation(&config)
+        .args(["session", "models", "--host", "host-1"])
+        .output()
+        .unwrap();
+    let value = outcome(&models, 2);
+    assert_eq!(value["error"]["code"], "selection_required");
+
+    let routed = invocation(&config)
+        .args(["session", "models", "--host", "host-1", "--agent", "inst-b"])
+        .output()
+        .unwrap();
+    let value = outcome(&routed, 0);
+    assert_eq!(value["command"], "session.models");
+    assert_eq!(value["data"]["default_selection"]["provider"], "provider");
+
+    let created = invocation(&config)
+        .args(["session", "create", "--host", "host-1", "--agent", "inst-b"])
+        .output()
+        .unwrap();
+    let value = outcome(&created, 0);
+    assert_eq!(value["command"], "session.create");
+}
+
+#[test]
+fn an_unknown_instance_is_a_typed_unavailable_error() {
+    let (_runtime, _temp, config, access) = paired_binary();
+    {
+        let mut host = access.host.lock().unwrap();
+        host.routing_version = 1;
+        host.session_create_supported = true;
+        host.sources = vec![routed_instance("inst-a", true)];
+    }
+    let result = invocation(&config)
+        .args([
+            "session",
+            "create",
+            "--host",
+            "host-1",
+            "--agent",
+            "inst-missing",
+        ])
+        .output()
+        .unwrap();
+    let value = outcome(&result, 8);
+    assert_eq!(value["error"]["code"], "instance_unavailable");
+    assert!(value["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("inst-missing"));
+}
+
+#[test]
+fn session_list_shows_origin_instance_in_human_and_json_output() {
+    let (_runtime, _temp, config, access) = paired_binary();
+    {
+        let mut host = access.host.lock().unwrap();
+        host.routing_version = 1;
+        host.sessions = vec![whalerein_proto::SessionSummary {
+            session_id: "public-a".into(),
+            title: "Release".into(),
+            cwd: "/work".into(),
+            updated_at_unix_ms: 10,
+            running: false,
+            agent_available: true,
+            instance_id: "inst-a".into(),
+            source_capabilities: Some(whalerein_proto::SourceCapabilities {
+                model_selection: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+    }
+    let human = human_invocation(&config)
+        .args(["session", "list", "--host", "host-1"])
+        .output()
+        .unwrap();
+    assert_eq!(human.status.code(), Some(0), "{human:?}");
+    let text = String::from_utf8(human.stdout).unwrap();
+    assert!(text.contains("AGENT"), "{text}");
+    assert!(text.contains("inst-a"), "{text}");
+
+    let json = invocation(&config)
+        .args(["session", "list", "--host", "host-1"])
+        .output()
+        .unwrap();
+    let value = outcome(&json, 0);
+    assert_eq!(value["data"]["sessions"][0]["instance_id"], "inst-a");
 }
 
 fn paired_binary() -> (
@@ -784,6 +1161,23 @@ fn host_status_probes_the_local_connection_without_a_watch() {
     let value = outcome(&result, 0);
     assert_eq!(value["data"]["host_id"], host_id.as_str());
     assert_eq!(value["data"]["connection"]["state"], "connected");
+    assert_eq!(value["data"]["connection"]["observed"], "live");
+}
+
+#[test]
+fn host_status_reports_an_unavailable_probe_with_its_code_not_a_guess() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = selected(temp.path(), "standalone");
+    let result = invocation(&config)
+        .args(["host", "status", "--host", "host-1"])
+        .output()
+        .unwrap();
+    let value = outcome(&result, 0);
+    assert_eq!(value["data"]["host_id"], "host-1");
+    assert_eq!(value["data"]["connection"]["state"], "unavailable");
+    assert_eq!(value["data"]["connection"]["code"], "not_paired");
+    assert_eq!(value["data"]["connection"]["observed"], "unavailable");
+    assert_eq!(value["data"]["connection"]["since_unix_ms"], Value::Null);
 }
 
 #[test]
@@ -845,8 +1239,11 @@ fn verbose_send_reports_confirmed_input_and_read_stages_without_changing_stdout(
 
     access.host.lock().unwrap().message_reply_state = None;
     access.host.lock().unwrap().history_messages.clear();
+    let path = config.with_file_name("message.txt");
+    std::fs::write(&path, "Hello again\nSecond line").unwrap();
     let failed = invocation(&config)
-        .args(["--verbose", "session", "send", "session-1", "Hello again"])
+        .args(["--verbose", "session", "send", "session-1", "--file"])
+        .arg(path)
         .output()
         .unwrap();
     let value = outcome(&failed, 0);

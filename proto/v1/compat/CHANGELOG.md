@@ -1,5 +1,24 @@
 # Protocol compatibility baseline changes
 
+## Compatible additions (attachment object profile v4)
+
+Rationale: the attachment object has one documented wire profile. STREAM frames
+are exactly 1 MiB of plaintext except for the final frame, the 7-byte nonce and
+AAD are pinned, and `AttachmentMetadata.object` is required. No enum value,
+tag or field type changes, and the compatibility baseline has no attachment
+profile version field, so profile v4 is recorded in `WIRE.md` and in the shared
+vector rather than as a numeric bump.
+
+- documented the STREAM BE32 frame profile, nonce layout and
+  `whalerein/attachment/v4|{nonce_hex}|{plaintext_bytes}` AAD in `WIRE.md`
+- documented that `AttachmentMetadata.object` is required and transfer-only
+  metadata is retired; `size == 0` means unknown and `plaintext_bytes` is the
+  effective total
+- added `proto/v1/testdata/attachment_stream_v4.json`, an independently
+  generated golden vector shared by Host and Core tests
+- kept the legacy 12-byte one-shot profile decodable, but only through an
+  `AttachmentObject`
+
 ## Compatible additions (relay epoch 6)
 
 Rationale: One deployment-fixed object backend for references. Relay epoch 6
@@ -83,4 +102,30 @@ Rationale: Coordinated relay epoch 5 hard cut: MQTT 5 query request/reply replac
 - removed message WatchLease
 - removed message WatchStates
 - removed enum value RelayEpoch.RELAY_EPOCH_V4 (4)
+
+## Breaking change accepted
+
+Rationale: protocol v1 removes obsolete attachment Pull/Close messages; AttachmentOpen now returns one encrypted relay object
+
+- removed message AttachmentPart
+- removed message CloseAttachment
+- removed message CloseAttachmentResult
+- removed message PullAttachment
+- removed field RequestPayload.pull_attachment (tag 321)
+- removed field RequestPayload.close_attachment (tag 322)
+- removed field ResponsePayload.attachment_part (tag 321)
+- removed field ResponsePayload.close_attachment_result (tag 322)
+
+## Breaking change accepted
+
+Rationale: Application protocol version 2 replaces source catalog instance identifiers with stable Agent identities and requires explicit Agent routing. The same upgrade adds signed Host presence summaries and standalone pairing approval and revocation fields.
+
+- tag 5 of CreateSession was reused from instance_id to agent_id
+- changed json_name of CreateSession.instance_id: 'instanceId' -> 'agentId'
+- tag 1 of ListModels was reused from instance_id to agent_id
+- changed json_name of ListModels.instance_id: 'instanceId' -> 'agentId'
+- tag 1 of SourceInstance was reused from instance_id to agent_id
+- changed json_name of SourceInstance.instance_id: 'instanceId' -> 'agentId'
+- tag 3 of SourceInstance was reused from label to name
+- changed json_name of SourceInstance.label: 'label' -> 'name'
 

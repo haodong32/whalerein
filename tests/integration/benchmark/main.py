@@ -577,7 +577,7 @@ def execute(run, fixture):
 
 def pair_device(scenario, name, keyring):
     device = CutoverClient(scenario.directory, name, keyring)
-    invite = http("/v1/pairing/invitations", {"hostId": scenario.host}, scenario.admin)
+    invite = scenario.create_invitation()
     device.call(
         "host", "connect", "--invite-stdin", "--yes", input_text=invite["pairingUri"]
     )
@@ -1527,6 +1527,7 @@ def artifacts():
         (
             "tests/integration/environment.py",
             "tests/integration/fixtures/plugin.mjs",
+            "tests/integration/fixtures/pairing-owner.mjs",
             "tests/integration/fixtures/adapter.mjs",
             "tests/integration/client_environment.py",
             "tools/repo/src/repo/benchmark/model.py",

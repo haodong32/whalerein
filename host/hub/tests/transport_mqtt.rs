@@ -1,0 +1,148 @@
+//! End-to-end MQTT plumbing against a local Mosquitto broker.
+
+use std::io::Write;
+use std::net::TcpListener;
+use std::process::{Child, Command};
+use std::sync::Arc;
+use std::time::Duration;
+
+use prost::Message as _;
+use rumqttc::v5::mqttbytes::QoS;
+use rumqttc::v5::{AsyncClient, Event, Incoming, MqttOptions};
+use tokio::sync::watch;
+use whalerein_hub::transport::crypto::HostIdentity;
+use whalerein_hub::transport::mqtt::{self, MqttConfig};
+use whalerein_hub::transport::router::{HostRouter, RELAY_VERSION};
+use whalerein_hub::{AuthorityId, Hub, HubConfig, ServiceMode};
+use whalerein_proto::{HostRequest, HostResult, RequestKind};
+
+struct Broker {
+    child: Child,
+    port: u16,
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn start_broker() -> Broker {
+    let port = free_port();
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("mosquitto.conf");
+    let mut file = std::fs::File::create(&config).unwrap();
+    writeln!(file, "listener {port} 127.0.0.1").unwrap();
+    writeln!(file, "allow_anonymous true").unwrap();
+    writeln!(file, "persistence false").unwrap();
+    drop(file);
+    let child = Command::new("mosquitto")
+        .arg("-c")
+        .arg(&config)
+        .spawn()
+        .expect("mosquitto");
+    std::mem::forget(dir);
+    for _ in 0..100 {
+        if TcpListener::bind(("127.0.0.1", port)).is_err() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Broker { child, port }
+}
+
+async fn next_result(
+    eventloop: &mut rumqttc::v5::EventLoop,
+    request_id: &str,
+) -> Option<HostResult> {
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), eventloop.poll())
+            .await
+            .ok()?
+            .ok()?;
+        if let Event::Incoming(Incoming::Publish(publish)) = event {
+            let Ok(result) = HostResult::decode(publish.payload.as_ref()) else {
+                continue;
+            };
+            if result.request_id == request_id {
+                return Some(result);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn host_publishes_ready_and_answers_over_mqtt() {
+    let broker = start_broker();
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(HubConfig::new(dir.path().join("hub"))).unwrap();
+    hub.set_authority(
+        AuthorityId::cloud("acct", "ws").unwrap(),
+        ServiceMode::Cloud,
+    )
+    .unwrap();
+    let router = HostRouter::new(Arc::clone(&hub), "host-1", HostIdentity::generate());
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    let config = MqttConfig {
+        host: "127.0.0.1".into(),
+        port: broker.port,
+        client_id: "host-1".into(),
+        username: String::new(),
+        password: String::new(),
+        keep_alive: Duration::from_secs(5),
+        tls: None,
+    };
+    let task = tokio::spawn(mqtt::run(Arc::new(router), config, shutdown_rx));
+
+    let mut options = MqttOptions::new("device-test", "127.0.0.1", broker.port);
+    options.set_keep_alive(Duration::from_secs(5));
+    let (client, mut eventloop) = AsyncClient::new(options, 16);
+    client
+        .subscribe("whalerein/v1/h/host-1/result", QoS::AtLeastOnce)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let request = HostRequest {
+        request_id: "mqtt-1".into(),
+        host_id: "host-1".into(),
+        device_id: "phone".into(),
+        kind: RequestKind::Query as i32,
+        channel_id: "missing-channel".into(),
+        body: vec![1],
+        protocol_version: 1,
+        relay_version: RELAY_VERSION,
+        expires_at_unix_ms: whalerein_hub::util::now_unix_ms() + 30_000,
+        ..Default::default()
+    };
+    client
+        .publish(
+            "whalerein/v1/h/host-1/request",
+            QoS::AtLeastOnce,
+            false,
+            request.encode_to_vec(),
+        )
+        .await
+        .unwrap();
+
+    let result = next_result(&mut eventloop, "mqtt-1").await.expect("result");
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Rejected as i32
+    );
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::Unauthorized as i32
+    );
+    let _ = shutdown.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+}

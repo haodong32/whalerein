@@ -184,14 +184,14 @@ func TestOwnsObjectRejectsForeignBinding(t *testing.T) {
 
 func TestNormalizeConfigDefaultsAndRejects(t *testing.T) {
 	cfg, err := normalizeConfig(Config{
-		Bucket: " bucket ", Region: " region ", Endpoint: "http://host/",
+		Bucket: " bucket ", Region: " region ", Endpoint: "https://host/",
 		Prefix: "/prefix/", PresignTTL: time.Minute,
 		AccessKeyID: " key ", SecretAccessKey: " secret ",
 	})
 	if err != nil {
 		t.Fatalf("normalize: %v", err)
 	}
-	if cfg.Bucket != "bucket" || cfg.Endpoint != "http://host" || cfg.Prefix != "prefix" ||
+	if cfg.Bucket != "bucket" || cfg.Endpoint != "https://host" || cfg.Prefix != "prefix" ||
 		cfg.UploadTimeout != 2*time.Minute || cfg.ReadTimeout != 30*time.Second || cfg.Now == nil {
 		t.Fatalf("defaults: %+v", cfg)
 	}
@@ -206,5 +206,101 @@ func TestNormalizeConfigDefaultsAndRejects(t *testing.T) {
 	}
 	if service := (&Service{}); service.objectKey("abc") != "abc" {
 		t.Fatalf("empty prefix key: %q", service.objectKey("abc"))
+	}
+}
+
+// TestProviderURLsArePinnedToTheConfiguredOrigin proves signed provider URLs
+// cannot leave the configured origin and cannot downgrade to plaintext outside
+// a local test endpoint.
+func TestProviderURLsArePinnedToTheConfiguredOrigin(t *testing.T) {
+	base := Config{
+		Bucket: "bucket", Region: "region", AccessKeyID: "key", SecretAccessKey: "secret",
+		PresignTTL: time.Minute, Endpoint: "https://cos.example.com", ForcePathStyle: true,
+	}
+	cfg, err := normalizeConfig(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{config: cfg}
+	for _, tc := range []struct {
+		name string
+		url  string
+		ok   bool
+	}{
+		{"same origin https", "https://cos.example.com/bucket/key?signature=x", true},
+		{"same host different port", "https://cos.example.com:8443/bucket/key", false},
+		{"cross origin https", "https://evil.example/bucket/key", false},
+		{"plaintext same origin", "http://cos.example.com/bucket/key", false},
+		{"suffix-confusion origin", "https://cos.example.com.evil.example/key", false},
+		{"relative url", "/bucket/key", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := service.validateProviderURL(tc.url)
+			if tc.ok && err != nil {
+				t.Fatalf("url rejected: %v", err)
+			}
+			if !tc.ok && err == nil {
+				t.Fatal("url accepted")
+			}
+		})
+	}
+
+	// Virtual-hosted addressing prefixes the bucket to the configured endpoint;
+	// the service endpoint itself is then not the pinned origin.
+	virtualHosted, err := normalizeConfig(Config{
+		Bucket: "bucket", Region: "region", AccessKeyID: "key", SecretAccessKey: "secret",
+		PresignTTL: time.Minute, Endpoint: "https://cos.example.com",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if virtualHosted.providerOrigin != "https://bucket.cos.example.com" {
+		t.Fatalf("virtual-hosted origin = %q", virtualHosted.providerOrigin)
+	}
+	virtualService := &Service{config: virtualHosted}
+	if err := virtualService.validateProviderURL("https://bucket.cos.example.com/key?signature=x"); err != nil {
+		t.Fatalf("virtual-hosted url rejected: %v", err)
+	}
+	if err := virtualService.validateProviderURL("https://cos.example.com/bucket/key"); err == nil {
+		t.Fatal("path-style url accepted for a virtual-hosted deployment")
+	}
+
+	// A local test endpoint is the only allowed plaintext origin.
+	loopback, err := normalizeConfig(Config{
+		Bucket: "bucket", Region: "region", AccessKeyID: "key", SecretAccessKey: "secret",
+		PresignTTL: time.Minute, Endpoint: "http://127.0.0.1:9000", ForcePathStyle: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := (&Service{config: loopback}).validateProviderURL("http://127.0.0.1:9000/bucket/key"); err != nil {
+		t.Fatalf("loopback url rejected: %v", err)
+	}
+	if _, err := normalizeConfig(Config{
+		Bucket: "bucket", Region: "region", AccessKeyID: "key", SecretAccessKey: "secret",
+		PresignTTL: time.Minute, Endpoint: "http://cos.example.com",
+	}); err == nil {
+		t.Fatal("plaintext non-loopback endpoint was accepted")
+	}
+	if _, err := normalizeConfig(Config{
+		Bucket: "bucket", Region: "region", AccessKeyID: "key", SecretAccessKey: "secret",
+		PresignTTL: time.Minute, Endpoint: "ftp://cos.example.com",
+	}); err == nil {
+		t.Fatal("non-http endpoint was accepted")
+	}
+}
+
+func TestProviderContentRequiresMatchingCiphertextDigest(t *testing.T) {
+	digest := make([]byte, 32)
+	badDigest := make([]byte, 32)
+	badDigest[0] = 1
+	object := store.PayloadObject{Length: 4, Digest: digest}
+	for _, invalid := range []providerHead{{Length: 4}, {Length: 4, Digest: badDigest}} {
+		if err := verifyProviderContent(object, invalid); !errors.Is(err, ErrFailed) {
+			t.Fatalf("unproved content = %v", err)
+		}
+	}
+	if err := verifyProviderContent(object, providerHead{Length: 4, Digest: digest}); err != nil {
+		t.Fatalf("matching ciphertext = %v", err)
 	}
 }

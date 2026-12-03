@@ -1,7 +1,9 @@
 # WhaleRein CLI Architecture
 
-The CLI selects a configuration path and SecretStore, then opens Core and
-formats typed outcomes. The system keyring is the default. On Unix
+The CLI selects a named profile or explicit configuration path and SecretStore,
+then opens Core and formats typed outcomes. The login command can initialize a
+named profile with the shared typed config writer. The active profile changes
+only on successful login or explicit profile selection. The system keyring is the default. On Unix
 `--secrets-dir` selects owner-only local files for that invocation. Core owns
 TOML validation, endpoint selection, authority binding, credential storage and
 the client instance lifecycle.
@@ -24,18 +26,64 @@ receipt, resolves the confirmed canonical message through Core's public history
 read, and renders its typed blocks in the original command under one remaining
 deadline.
 
-`host list` reports directory presence derived by Access from Broker lifecycle
-events and snapshots. It answers whether the Host is ready in the deployment,
-not whether this client can reach it.
+`host list` reads the selected service's directory once. In Cloud mode the
+human view shows presence and this installation's pairing independently.
+Counts describe the Host's last signed summary. The human timestamp is
+relative and records its stale status. JSON retains the Unix milliseconds and
+the service directory metadata.
 
-`host status` is the explicit local connection probe: it opens this client's
-Host connection, waits a bounded time for a usable state, and reports the
-authoritative `state`, terminal `code` and `since_unix_ms`. It needs no session
-and never reads a cached value; a Host that cannot be reached keeps its current
-state instead of failing the command. A device-only network loss changes this
-local status without changing `host list` presence.
+`host status` opens this client's Host connection, waits a bounded time, and
+reports its authoritative connection `state`, terminal `code`, and
+`since_unix_ms`.
 
-`session show` stays the finite metadata summary. `session history` is the
+`host show --host HOST` reads the Host's live Agent catalog and connected-client
+count. JSON under `host.show` includes `host_id`, `connected_clients`, and
+`agents`.
+
+`agent list --host HOST` displays Agent name, product, status, sessions, and
+clients for one Host. Omit `--host` to use the default or sole eligible Host.
+`agent show AGENT --host HOST` accepts a stable Agent ID or an exact name and
+shows the current incarnation separately. JSON under `agent.list` includes
+`host_id` and `agents`. JSON under `agent.show` includes `host_id` and `agent`.
+Agent rows include `agent_id`, `name`, `product`, `profile`, `status`, `conflict`,
+`sessions`, `clients`, `last_seen_unix_ms`, `current_instance_id`, `availability`,
+`capabilities`, `checked`, and `store_scope`.
+
+`session create --agent AGENT` and `session models --agent AGENT` resolve a
+stable Agent ID or exact unique name. An omitted selector uses the sole
+eligible Agent. Multiple eligible Agents produce `selection_required` (exit 2).
+`session list` aggregates the authorized Host inventory by default and
+filters by Agent when requested. A complete filtered response replaces only
+that Agent's cached summaries. Fallback applies the same filter. Human output
+defaults to the 20 most recent matches and marks incomplete or cached results.
+JSON is complete by default and supports an explicit `--limit`.
+
+`doctor` captures one immutable, redacted document. When an authorized Host
+resolves, it consumes that Host's canonical `RuntimeSnapshot` through one
+diagnostics query and renders its build, uptime, Cloud, source, channel, watch
+and recent-error sections together with local unfinished-command counts. It does
+not re-probe sources or infer them from the Host directory. A resolved Host that
+cannot answer is an explicit `unavailable` failure with no capture or file
+written. When no authorized, paired or unambiguous Host is available (before
+pairing, after revocation or while Access is unreachable), doctor still captures
+and renders the local facts and marks the runtime section unavailable instead of
+failing. `--export` inspects its explicit destination first: a directory,
+symbolic link, trailing-separator path or other unsafe target is
+`invalid_argument` before any Host resolution, so a degraded Host cannot mask
+it. `host list` and `host status` remain on `ConnectionSnapshot`; they never
+substitute the runtime snapshot for connection truth.
+
+The local-capture fallback is deliberately limited to resolving a *default*
+Host. An explicit `--host` is caller intent: if that Host is unknown or not
+authorized, doctor returns `not_found`/`unauthorized` and writes no capture or
+file; if it is authorized but cannot answer (including Access being down), doctor
+returns the explicit `unavailable` (exit 5) failure. An unsupported Host runtime
+snapshot `schema_version` is `protocol_version_incompatible` (exit 9,
+`upgrade`), not a partially decoded report. This keeps a typo or stale explicit
+selector from silently producing a different Host's local diagnostics.
+
+`session show` reads live metadata and labels the cached summary if a
+transport failure requires fallback. `session history` is the
 independent committed-history entry point. It performs one bounded Core page
 read with no watch lease, MQTT subscription or cache write, starts with the
 latest page and walks older pages only through the opaque Core continuation.

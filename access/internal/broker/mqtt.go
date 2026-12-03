@@ -293,7 +293,7 @@ func (c *pahoConnector) deliver(message Message) {
 	parsed, err := ParseTopic(message.Topic)
 	if err == nil && parsed.Kind == KindResult {
 		var result whalereinv1.HostResult
-		if proto.Unmarshal(message.Payload, &result) == nil && result.ProtocolVersion == 1 &&
+		if proto.Unmarshal(message.Payload, &result) == nil && result.ProtocolVersion == config.MinSupportedProtocolVersion &&
 			result.RelayVersion == RelayEpoch &&
 			result.RequestId != "" && (result.HostId == "" || result.HostId == parsed.HostID) {
 			c.peers.Store(RequestTopic(parsed.HostID), true)

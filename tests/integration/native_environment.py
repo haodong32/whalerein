@@ -381,6 +381,11 @@ class NativeScenario(Scenario):
         finally:
             connection.close()
 
+    def owner_request(self, host, method, **fields):
+        if host == self.host:
+            return self.request(method, **fields)
+        return super().owner_request(host, method, **fields)
+
     def _boot(self):
         launcher = ["/opt/native/node_modules/.bin/dsh"]
         if self.wrapper_launcher:

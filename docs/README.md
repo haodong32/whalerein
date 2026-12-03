@@ -2,7 +2,7 @@
 
 | Task | Read |
 |---|---|
-| Architecture | [Overview](architecture.md), [Core](architecture/core.md), [CLI](architecture/cli.md), [Access](architecture/access.md), [Mosquitto line](architecture/mosquitto.md), [DSH plugin](architecture/dsh-plugin.md), [Harness contract](architecture/harness-contract.md), [Latency observation](architecture/latency-observation.md), [Client environment contract](../contracts/client-environment/README.md) |
+| Architecture | [Overview](architecture.md), [Hub](architecture/hub.md), [DSH App Server](../packages/dsh-app-server/README.md), [UI](../packages/ui/README.md), [Core](architecture/core.md), [CLI](architecture/cli.md), [Access](architecture/access.md), [Mosquitto line](architecture/mosquitto.md), [DSH plugin](architecture/dsh-plugin.md), [Harness contract](architecture/harness-contract.md), [Latency observation](architecture/latency-observation.md), [Client environment contract](../contracts/client-environment/README.md) |
 | Domain language | [Conversation glossary](glossary.md) |
 | Repository tasks | [Commands and architecture](../tools/repo/README.md), [Agent skill](../.agents/skills/whalerein-repo/SKILL.md), [commit rules](commits.md), [pull request rules](pull-requests.md) |
 | Validation | [Testing policy](testing.md), [integration environment](../tests/integration/README.md) |
@@ -10,7 +10,7 @@
 | Troubleshooting | [Failure diagnosis](troubleshooting.md) |
 | Security | [Trust, credentials, revocation](security.md) |
 | Protocol | [Binding layout](../proto/README.md), [wire contract](../proto/v1/WIRE.md), [protocol integration cases](../tests/integration/README.md#protocol) |
-| Deployment | [Server](../deploy/README.md), [plugin](../host/dsh/README.md) |
+| Deployment | [Server](../deploy/README.md), [plugin](../host/dsh/README.md), [attachment objects](operations/attachments.md), [attachment drills](operations/attachment-drills.md) |
 | Brand assets | [Logo, icons, and geometry spec](../assets/brand/README.md) |
 
 - [Live conversation streaming](streaming.md): preview ownership, history budgets and recovery.

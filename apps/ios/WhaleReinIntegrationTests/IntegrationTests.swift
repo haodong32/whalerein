@@ -633,8 +633,13 @@ extension IntegrationTestCase {
         // from the first watch must not reach the new one.
         let firstSequence = first.envelopes.last?.sequence ?? 0
         live.service.stopWatch()
-        let ended = await first.wait(timeout: 5) { _ in first.finished }
-        XCTAssertTrue(ended)
+        let ended = await first.wait(timeout: 5) { envelopes in
+            envelopes.contains { envelope in
+                if case .watchEnded = envelope.event { return true }
+                return false
+            }
+        }
+        XCTAssertTrue(ended, "the replaced watch did not report watchEnded")
         let firstCount = first.envelopes.count
         first.cancel()
 
@@ -939,11 +944,17 @@ extension IntegrationTestCase {
         )
         XCTAssertEqual(echoes.count, 1, "the idle send must be committed exactly once")
         if let echo = echoes.first {
-            XCTAssertNotNil(receipt.deliveryId)
-            XCTAssertEqual(
-                receipt.deliveryId, echo.deliveryId,
-                "The receipt and streamed user echo must identify the same delivery"
-            )
+            if receipt.status == .confirmed {
+                XCTAssertNotNil(receipt.deliveryId)
+                XCTAssertEqual(
+                    receipt.deliveryId, echo.deliveryId,
+                    "The receipt and streamed user echo must identify the same delivery"
+                )
+            } else {
+                // A Host may acknowledge a send before its terminal receipt; the
+                // delivery identity is only guaranteed once it is confirmed.
+                XCTAssertNil(receipt.deliveryId)
+            }
         }
     }
 
@@ -1318,6 +1329,11 @@ extension IntegrationTestCase {
         try await live.pairFreshInvitation()
         let watch = try await startWatching(live)
         _ = await watch.wait(timeout: 20) { lastConnection(in: $0) == .connected }
+
+        // Seed the scoped cache while MQTT is still up. The contract keeps the
+        // last complete inventory available when the query lane is down.
+        let seeded = try await live.service.sessions(hostId: environment.hostId)
+        XCTAssertTrue(seeded.contains { $0.sessionId == environment.sessionId })
 
         try await live.control.stopBroker()
         addBrokerRestoreTeardown(live)

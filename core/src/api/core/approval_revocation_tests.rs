@@ -198,6 +198,7 @@ async fn ambiguous_approval_candidates_are_bounded_in_one_message() {
             online: true,
             protocol_version: 1,
             fingerprint: "fixture".into(),
+            ..Default::default()
         })
         .collect::<Vec<_>>();
     let shown = super::bounded_approval_host_candidates(&hosts);

@@ -558,6 +558,8 @@ pub struct Approval {
     pub expires_at_unix_ms: i64,
     pub state: ApprovalState,
     pub decision: ApprovalDecision,
+    /// Opaque public instance id that owns this routed approval.
+    pub instance_id: String,
     /// Bounded, credential-masked review fact projected by the Host.
     ///
     /// Empty means the Host supplied no such fact; consumers render the value
@@ -760,6 +762,7 @@ impl From<whalerein_proto::Approval> for Approval {
             expires_at_unix_ms: value.expires_at_unix_ms,
             state: ApprovalState::try_from(value.state).unwrap_or_default(),
             decision: ApprovalDecision::try_from(value.decision).unwrap_or_default(),
+            instance_id: value.instance_id,
             review_action: value.review_action,
             review_target: value.review_target,
             review_impact: value.review_impact,
@@ -1080,6 +1083,11 @@ impl Conversation {
             if !matches!(kind, BlockKind::Text | BlockKind::Reasoning) {
                 return Err(CoreError::Security("invalid live block kind".into()));
             }
+        }
+        if self.epoch.is_empty() {
+            // A WatchReady state may omit the epoch; adopt the first
+            // authenticated live frame instead of discarding every preview.
+            self.epoch = reference.live_epoch.clone();
         }
         if reference.live_epoch != self.epoch {
             return Ok((None, LiveDisposition::Stale));
@@ -2239,5 +2247,18 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_first_live_frame_adopts_a_missing_epoch() {
+        let mut conversation = Conversation::default();
+        let frame = frame(1, Payload::Started(AttemptStarted {}));
+        let (_, disposition) = conversation.live_decided(&frame).unwrap();
+        assert_eq!(disposition, LiveDisposition::Applied);
+        assert_eq!(conversation.epoch, "epoch");
+        let (view, _) = conversation
+            .live_decided(&delta(2, WireBlockKind::Text, "hi"))
+            .unwrap();
+        assert!(matches!(view, Some(ViewUpdate::Preview { .. })));
     }
 }

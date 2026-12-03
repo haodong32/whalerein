@@ -14,12 +14,14 @@ import (
 	"time"
 
 	"github.com/whalerein/whalerein/access/internal/auth"
+	"github.com/whalerein/whalerein/access/internal/control"
 	"github.com/whalerein/whalerein/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/access/internal/pairing"
 	"github.com/whalerein/whalerein/access/internal/policy"
 	"github.com/whalerein/whalerein/access/internal/requests"
 	"github.com/whalerein/whalerein/access/internal/store"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
+	"github.com/whalerein/whalerein/proto/v1/routeproof"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -54,12 +56,12 @@ func (s *Server) handleInvitation(w http.ResponseWriter, r *http.Request, _ map[
 		s.writeError(w, r, auth.ErrBadRequest)
 		return
 	}
-	if token, err := bearerToken(r); err == nil {
-		if adminErr := s.deps.Auth.AuthenticateAdmin(token); adminErr != nil {
-			s.writeError(w, r, adminErr)
-			return
-		}
-	} else if authErr := s.deps.Auth.AuthenticateHostRequest(r.Context(), auth.HostProof{
+	// Only the Host may request an invitation on behalf of its local owner.
+	if r.Header.Get("Authorization") != "" {
+		s.writeError(w, r, auth.ErrUnauthorized)
+		return
+	}
+	if authErr := s.deps.Auth.AuthenticateHostRequest(r.Context(), auth.HostProof{
 		Purpose:        auth.HostAuthInvitation,
 		HostID:         hostID,
 		SignedAtUnixMs: request.GetSignedAtUnixMs(),
@@ -88,17 +90,24 @@ func (s *Server) handleHostRevocation(w http.ResponseWriter, r *http.Request, pa
 		s.writeError(w, r, err)
 		return
 	}
-	if err := s.deps.Auth.AuthenticateHostRequest(r.Context(), auth.HostProof{
-		Purpose:        auth.HostAuthRevoke,
-		HostID:         hostID,
-		DeviceID:       deviceID,
-		SignedAtUnixMs: request.GetSignedAtUnixMs(),
-		Signature:      request.GetSignature(),
-	}); err != nil {
+	if !validResourceID(request.GetGrantId()) || request.GetGrantGeneration() == 0 {
+		s.writeError(w, r, auth.ErrBadRequest)
+		return
+	}
+	proof := auth.HostProof{
+		Purpose:         auth.HostAuthRevoke,
+		HostID:          hostID,
+		DeviceID:        deviceID,
+		GrantID:         request.GetGrantId(),
+		GrantGeneration: request.GetGrantGeneration(),
+		SignedAtUnixMs:  request.GetSignedAtUnixMs(),
+		Signature:       request.GetSignature(),
+	}
+	if err := s.deps.Auth.AuthenticateHostRequest(r.Context(), proof); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
-	if err := s.deps.Auth.RevokeHostGrant(r.Context(), hostID, deviceID); err != nil {
+	if err := s.deps.Auth.RevokeHostGrantProof(r.Context(), proof); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
@@ -172,10 +181,15 @@ func (s *Server) handleHosts(w http.ResponseWriter, r *http.Request, _ map[strin
 	list := &whalereinv1.HostList{Hosts: make([]*whalereinv1.HostInfo, 0, len(views))}
 	for _, view := range views {
 		list.Hosts = append(list.Hosts, &whalereinv1.HostInfo{
-			HostId:          view.HostID,
-			Online:          view.Online,
-			ProtocolVersion: view.ProtocolVersion,
-			Fingerprint:     view.Fingerprint,
+			HostId:                  view.HostID,
+			Online:                  view.Online,
+			ProtocolVersion:         view.ProtocolVersion,
+			Fingerprint:             view.Fingerprint,
+			DisplayName:             view.DisplayName,
+			AgentCount:              view.AgentCount,
+			ConnectedClients:        view.ConnectedClients,
+			SummaryObservedAtUnixMs: view.SummaryObservedAtUnixMs,
+			SummaryStale:            routeproof.Stale(time.UnixMilli(view.SummaryObservedAtUnixMs), time.Now(), control.DefaultInterval),
 		})
 	}
 	// The wire message has no page fields, so the response stays bounded and

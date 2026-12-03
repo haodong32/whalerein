@@ -55,7 +55,7 @@ struct ProtocolCompatibilityTests {
             hostId: "studio-mac",
             online: true,
             fingerprint: FixtureCatalog.fingerprint,
-            protocolVersion: "2"
+            protocolVersion: "99"
         )
         service.hostsHandler = { [newer] }
         let app = makeApp(service: service)
@@ -121,7 +121,7 @@ struct ProtocolCompatibilityTests {
             hostId: "travel-laptop",
             online: true,
             fingerprint: "other",
-            protocolVersion: "2"
+            protocolVersion: "99"
         )
         let online = FixtureCatalog.hosts[0]
         service.hostsHandler = { [online, newer] }

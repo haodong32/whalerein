@@ -65,7 +65,8 @@ struct PairingConfirmationView: View {
                             if pairing.isBusy {
                                 ProgressView().controlSize(.small)
                             }
-                            Text(L10n.pairingConfirm.key).fontWeight(.semibold)
+                            Text(pairing.isBusy ? L10nKey.pairingOwnerApproval.key : L10n.pairingConfirm.key)
+                                .fontWeight(.semibold)
                             Spacer()
                         }
                     }

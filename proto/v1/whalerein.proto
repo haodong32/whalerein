@@ -108,6 +108,12 @@ enum ErrorCode {
   // The authenticated node is not accepting new placements or has no current
   // authority for the Host.
   node_unavailable = 25;
+  // More than one eligible source instance exists and the caller did not name
+  // one. The Host refuses before any source dispatch.
+  selection_required = 26;
+  // The named instance is not checked, offline, stale or unknown.
+  instance_unavailable = 27;
+  approval_rejected = 28;
   // The authenticated Host replaced the channel that owned this observation.
   channel_replaced = 220;
 }
@@ -142,6 +148,17 @@ enum PairingPhase {
   PAIRING_PHASE_AUTHORIZE = 3;
   // Internal commit after Access atomically activates the grant.
   PAIRING_PHASE_COMMIT = 4;
+  // Poll the same authenticated claim after standalone FINISH.
+  PAIRING_PHASE_STATUS = 5;
+}
+
+enum PairingClaimStatus {
+  PAIRING_CLAIM_STATUS_UNSPECIFIED = 0;
+  PAIRING_CLAIM_STATUS_PENDING_APPROVAL = 1;
+  PAIRING_CLAIM_STATUS_APPROVED_PENDING_COMMIT = 2;
+  PAIRING_CLAIM_STATUS_COMMITTED = 3;
+  PAIRING_CLAIM_STATUS_REJECTED = 4;
+  PAIRING_CLAIM_STATUS_EXPIRED = 5;
 }
 
 
@@ -266,7 +283,7 @@ enum PayloadPurpose {
   PAYLOAD_PURPOSE_RESULT = 2;
   // Complete EventEnvelope payload for a live observation event.
   PAYLOAD_PURPOSE_EVENT = 3;
-  // One bounded attachment part body.
+  // One complete attachment object ciphertext.
   PAYLOAD_PURPOSE_ATTACHMENT_PART = 4;
   // One complete history page body.
   PAYLOAD_PURPOSE_HISTORY_PAGE = 5;
@@ -590,6 +607,11 @@ message HostInfo {
   bool online = 2;
   uint32 protocol_version = 3;
   string fingerprint = 4;
+  string display_name = 5;
+  uint32 agent_count = 6;
+  uint32 connected_clients = 7;
+  int64 summary_observed_at_unix_ms = 8;
+  bool summary_stale = 9;
 }
 
 message HostList {
@@ -662,6 +684,7 @@ message PairingClaimResponse {
   // FINISH. It is opaque, stable for the life of the grant and never derived
   // from a label.
   string grant_id = 12;
+  PairingClaimStatus status = 13;
 }
 
 // Access -> host, carried as the body of a REQUEST_KIND_PAIRING_CLAIM request.
@@ -680,6 +703,8 @@ message PairingClaim {
   uint64 grant_generation = 8;
   // SHA-256 of the client transport credential, verified against Noise FINISH.
   bytes device_auth_hash = 9;
+  string display_name = 10;
+  string platform = 11;
 }
 
 // Host -> Access, carried as HostResult.result_body for a pairing claim.
@@ -694,6 +719,7 @@ message PairingClaimResult {
   // The committed Host-owned grant for this candidate. Returned on the COMMIT
   // acknowledgement so Access can pass it to the Device.
   string grant_id = 8;
+  PairingClaimStatus status = 9;
 }
 
 // Access -> host, carried as the body of a REQUEST_KIND_REVOCATION request.
@@ -751,13 +777,19 @@ message HostReady {
   // device grant exists.
   string display_name = 16;
   string os_family = 17;
+  string authority_id = 18;
+  uint32 agent_count = 19;
+  uint32 connected_clients = 20;
+  int64 summary_at_unix_ms = 21;
 }
 
 // Host-scoped grant revocation. The host id and device id come from the URL.
-// The signature covers whalerein/v1/host-auth|revoke|{host_id}|{device_id}|{signed_at_unix_ms}.
+// The signature covers whalerein/v1/host-auth|revoke|{host_id}|{device_id}|{grant_id}|{grant_generation}|{signed_at_unix_ms}.
 message HostGrantRevocation {
   int64 signed_at_unix_ms = 1;
   bytes signature = 2;
+  string grant_id = 3;
+  uint64 grant_generation = 4;
 }
 
 // ---------------------------------------------------------------------------
@@ -781,6 +813,9 @@ message ChannelHello {
   string client_nonce = 5;
   // Device receive limits for the channel this authenticated handshake creates.
   ReceiveAdvertisement receive = 6;
+  // Routed-source contract version. The Host rejects an unknown version before
+  // dispatch or disclosure.
+  uint32 routing_version = 8;
   // The exact Host-issued grant this channel expects. The Host snapshots the
   // active (device key, grant) tuple at the first message and installs the
   // channel only if that same tuple is still active at finish. A non-empty
@@ -801,6 +836,7 @@ message ChannelReady {
   // Echo of the grant bound by this channel. Must equal the hello value and the
   // active Host grant for the authenticated device key.
   string grant_id = 7;
+  uint32 routing_version = 8;
 }
 
 // Noise payload for pairing message 1.
@@ -888,8 +924,12 @@ message RequestPayload {
     ForkSession fork_session = 300;
     // Authorized attachment reads over the existing encrypted query path.
     OpenAttachment open_attachment = 320;
-    PullAttachment pull_attachment = 321;
-    CloseAttachment close_attachment = 322;
+    // Routed-source catalog. Requires read rights; disclosure is limited to
+    // the checked set for the caller's authority.
+    ListSources list_sources = 340;
+    // Canonical Host runtime diagnostics. The response carries the exact
+    // display-safe RuntimeSnapshot document that `/debug/state` serves.
+    GetRuntimeSnapshot get_runtime_snapshot = 360;
   }
 }
 
@@ -923,8 +963,8 @@ message ResponsePayload {
     // Attachment read results; bytes never travel in conversation events or
     // history.
     OpenAttachmentResult open_attachment_result = 320;
-    AttachmentPart attachment_part = 321;
-    CloseAttachmentResult close_attachment_result = 322;
+    SourceCatalog source_catalog = 340;
+    RuntimeSnapshotView runtime_snapshot = 360;
   }
   // Domain failure. HostResult.status carries the online status copy.
   ErrorCode error_code = 8;
@@ -932,9 +972,12 @@ message ResponsePayload {
 }
 
 // Model selection values are owned by the source, never cached as authority.
-message GetHostCapabilities {}
+message GetHostCapabilities { string agent_id = 1; }
 message HostCapabilities { bool model_catalog = 200; bool model_read = 201; bool session_create = 240; bool session_fork = 300; }
-message ListModels {}
+message ListModels {
+  // The stable Agent id from the Host catalog is required.
+  string agent_id = 1;
+}
 message ReadSessionModel { string session_id = 1; }
 message ModelChoice { string provider = 1; string model = 2; optional string effort = 3; }
 message ModelEffort { string id = 1; string name = 2; }
@@ -943,7 +986,7 @@ message ModelProvider { string id = 1; string name = 2; repeated ModelEntry mode
 message ModelProviderFailure { string id = 1; string name = 2; ErrorCode code = 3; }
 message ModelCatalog { ModelChoice default_selection = 1; repeated ModelProvider groups = 2; repeated ModelProviderFailure failures = 3; string effect_scope = 4; bool complete = 5; }
 message SessionModel { ModelChoice pending = 1; ModelChoice last_used = 2; ModelChoice default_selection = 3; bool default_is_fallback = 4; ModelChoice next = 5; bool pending_known = 6; }
-message SelectSessionModel { string session_id = 1; string provider = 2; string model = 3; optional string effort = 4; }
+message SelectSessionModel { string session_id = 1; string provider = 2; string model = 3; optional string effort = 4; optional string instance_id = 5; }
 message ModelSelectionReceipt { ModelChoice selected = 1; string effect_scope = 2; string default_persistence = 3; }
 
 message ForkSession { string session_id = 1; }
@@ -952,6 +995,8 @@ message CreateSession {
   optional string workspace_id = 2;
   optional string agent_preset = 3;
   optional string preferred_session_id = 4;
+  // The stable Agent id from the Host catalog is required.
+  string agent_id = 5;
 }
 enum LifecycleDisposition {
   LIFECYCLE_DISPOSITION_UNSPECIFIED = 0;
@@ -982,7 +1027,16 @@ message LifecycleReceipt {
   optional string warning_detail = 12;
 }
 
-message ListSessions {}
+message ListSessions {
+  // Optional instance filter. Empty lists every checked instance the caller
+  // may read.
+  optional string instance_id = 1;
+  // Opaque page cursor returned as SessionList.next_cursor. Absent starts at
+  // the newest session.
+  optional string cursor = 2;
+  // Maximum summaries in this page. Zero lets the Host choose a safe default.
+  uint32 limit = 3;
+}
 
 // Question contents are source-owned and transmitted only within the encrypted
 // session. A projection may be discoverable without an answerable live handle.
@@ -1105,6 +1159,14 @@ message SendMessage {
   string session_id = 1;
   string text = 2;
   DeliveryMode delivery_mode = 3;
+  // Bounded inline images for one prompt. Bytes never enter history.
+  repeated ImageInput images = 4;
+}
+
+message ImageInput {
+  string media_type = 1;
+  string name = 2;
+  bytes data = 3;
 }
 
 message Interrupt {
@@ -1141,10 +1203,15 @@ message SessionSummary {
   string history_cursor = 13;
   SourceCapabilities source_capabilities = 14;
   bool archived = 11;
+  // Opaque public instance id that owns this session.
+  string instance_id = 15;
 }
 
 message SessionList {
   repeated SessionSummary sessions = 1;
+  // Present when more sessions are available; pass it back as
+  // ListSessions.cursor. Absent means this page is complete.
+  optional string next_cursor = 2;
 }
 
 
@@ -1178,6 +1245,8 @@ message Approval {
   int64 version = 7;
   int64 expires_at_unix_ms = 8;
   ApprovalState state = 9;
+  // Opaque public instance id that owns this native approval.
+  string instance_id = 20;
   ApprovalDecision decision = 10;
   // Bounded, credential-masked review facts projected by the Host from the
   // live native request. Only a device with current approval rights receives
@@ -1254,6 +1323,60 @@ message SourceCapabilities {
   bool questions_answer_continued = 262;
   bool session_fork = 300;
 }
+// Per-instance presence advertised to one authorized device. A source
+// instance is one durable Hub registration; its runtime incarnation stays
+// internal.
+enum SourceAvailability {
+  SOURCE_AVAILABILITY_UNSPECIFIED = 0;
+  SOURCE_ONLINE = 1;
+  SOURCE_OFFLINE = 2;
+  // Reachable but the last inventory was incomplete or a fence advanced.
+  SOURCE_STALE = 3;
+}
+
+message SourceInstance {
+  // Stable Host-owned logical Agent id scoped to the current authority.
+  string agent_id = 1;
+  // Product presentation key (for example `codex` or `dsh`). Routing and
+  // authorization never dispatch on it.
+  string product = 2;
+  string name = 3;
+  SourceAvailability availability = 4;
+  SourceCapabilities capabilities = 5;
+  bool checked = 6;
+  // Presentation-only store scope: `isolated` or `shared`. An explicit wider
+  // read scope is a separate owner consent, not a catalog flag.
+  string store_scope = 7;
+  string profile = 8;
+  string status = 9;
+  bool conflict = 10;
+  uint64 sessions = 11;
+  uint64 clients = 12;
+  int64 last_seen_unix_ms = 13;
+  optional string current_instance_id = 14;
+}
+
+message SourceCatalog {
+  // Advances whenever the checked set or an instance incarnation changes.
+  uint64 visibility_generation = 1;
+  repeated SourceInstance instances = 2;
+  // Routed-source contract version. The Hub refuses a mismatch before
+  // disclosure.
+  uint32 routing_version = 3;
+}
+
+message ListSources {}
+
+// Empty request for the canonical Host runtime diagnostics document.
+message GetRuntimeSnapshot {}
+
+// One exact, display-safe RuntimeSnapshot document. The string is UTF-8 JSON
+// with schema_version, build, cloud, sources, channels, watches, recent errors
+// and uptime. It never contains a path, endpoint, device id or message body.
+message RuntimeSnapshotView {
+  string snapshot = 1;
+}
+
 enum DeliveryMode { DELIVERY_MODE_UNSPECIFIED = 0; START_IF_IDLE = 1; ENQUEUE_AFTER_RUN = 2; STEER = 3; }
 // Committed authorship. UNSPECIFIED is invalid for a committed Message: a
 // missing or unknown native classification must be normalized to UNKNOWN so a
@@ -1336,6 +1459,7 @@ enum NoticeCategory {
   NOTICE_CATEGORY_COMMAND = 4;
   NOTICE_CATEGORY_CONTEXT = 5;
   NOTICE_CATEGORY_OMISSION = 6;
+  NOTICE_CATEGORY_UNSUPPORTED_CONTENT = 7;
 }
 // Known Source state. A state is present only when the Source established it.
 enum NoticeState {
@@ -1462,6 +1586,16 @@ message AttachmentPolicy {
   uint32 overall_timeout_ms = 5;
 }
 
+message AttachmentObject {
+  // Complete encrypted attachment object stored by Access.
+  PayloadReference object = 1;
+  // Symmetric key/nonce returned over the encrypted control channel.
+  bytes key = 2;
+  bytes nonce = 3;
+  bytes plaintext_sha256 = 4;
+  uint64 plaintext_bytes = 5;
+}
+
 message AttachmentMetadata {
   SessionKey session = 1;
   string attachment_ref = 2;
@@ -1474,6 +1608,8 @@ message AttachmentMetadata {
   // Short-lived opaque transfer handle.
   string transfer_id = 7;
   int64 expires_at_unix_ms = 8;
+  // When present, the client reads this single object instead of pulling parts.
+  AttachmentObject object = 9;
 }
 
 message OpenAttachment {
@@ -1481,44 +1617,6 @@ message OpenAttachment {
   string attachment_ref = 2;
 }
 message OpenAttachmentResult { AttachmentMetadata attachment = 1; }
-
-message PullAttachment {
-  SessionKey session = 1;
-  string attachment_ref = 2;
-  string transfer_id = 3;
-  // Contiguous next offset. A duplicate of the last completed offset is the
-  // only allowed idempotent retry; any other gap or overlap is rejected.
-  uint64 offset = 4;
-  // Bounded request; the Host returns at most the effective chunk budget.
-  uint32 max_bytes = 5;
-}
-
-message AttachmentPart {
-  SessionKey session = 1;
-  string attachment_ref = 2;
-  string transfer_id = 3;
-  uint64 offset = 4;
-  // Declared payload length; must equal data length.
-  uint32 length = 5;
-  bytes data = 6;
-  bool final = 7;
-  // Terminal integrity metadata. Required when final is true; ignored before
-  // that point.
-  uint64 total_size = 8;
-  bytes sha256 = 9;
-}
-
-message CloseAttachment {
-  SessionKey session = 1;
-  string attachment_ref = 2;
-  string transfer_id = 3;
-  // True cancels and disposes the transfer; false closes a completed one.
-  bool cancel = 4;
-}
-message CloseAttachmentResult {
-  bool closed = 1;
-  bool cancelled = 2;
-}
 
 // Resolve committed Source evidence for a single submitted message.
 message ReadMessageReply { string session_id = 1; string submitted_message_id = 2; }
@@ -1710,6 +1808,12 @@ message HostRouteAttach {
   // True only when the node observed an authenticated Host transport.
   bool node_observed = 13;
   string node_incarnation = 14;
+  string authority_id = 15;
+  string display_name = 16;
+  uint32 agent_count = 17;
+  uint32 connected_clients = 18;
+  int64 summary_at_unix_ms = 19;
+  int64 summary_received_at_unix_ms = 20;
 }
 
 message HostRoute {

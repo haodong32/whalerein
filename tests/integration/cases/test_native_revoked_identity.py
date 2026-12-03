@@ -201,9 +201,8 @@ def test_native_sigkill_after_remote_revoke_resumes_pending(scenario, paired_dev
 
 def test_native_sigkill_after_repair_commit_keeps_new_grant(scenario, paired_device):
     """A killed re-pair after its config commit never replays old revocation onto the new grant."""
-    from environment import http
     assert paired_device.invoke("device", "revoke", "--yes", success=False)[0] == 0
-    invitation=http("/v1/pairing/invitations",{"hostId":scenario.host},scenario.admin)
+    invitation = scenario.create_invitation()
     barrier=paired_device.directory / "after-repair"
     env=paired_device.env(WHALEREIN_TEST_PAIR_COMMITTED_BARRIER=str(barrier))
     process=subprocess.Popen(paired_device.args("--yes", "host", "connect", "--invite-stdin"),cwd=ROOT,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
@@ -359,10 +358,9 @@ def test_native_explicit_revoke_supersedes_observed_service_denial(scenario, pai
 
 def test_native_read_only_startup_does_not_clear_new_grant(scenario, paired_device):
     """Opening status preserves a newer pairing while its revocation is pending."""
-    from environment import http
 
     paired_device.revoke()
-    invitation = http("/v1/pairing/invitations", {"hostId": scenario.host}, scenario.admin)
+    invitation = scenario.create_invitation()
     paired_device.pair(invitation["pairingUri"])
     path = paired_device.data_dir
     barrier = paired_device.directory / "new-revoke"
@@ -510,7 +508,6 @@ def test_native_revocation_after_host_directory_read_fences_control(scenario, pa
 
 def test_native_repair_keeps_the_revoked_command_unrecoverable(scenario, paired_device):
     """A repaired profile still lists the revoked command identity, cannot recover it, and does not run it again."""
-    from environment import http
 
     session = scenario.create()
     scenario.model.plan(hold=True)
@@ -532,7 +529,7 @@ def test_native_repair_keeps_the_revoked_command_unrecoverable(scenario, paired_
         scenario.request("release-channel-queue-barrier")
         process.communicate(timeout=25)
         assert scenario.request("queue-native-ids", sessionId=session)["ids"] == []
-        invitation = http("/v1/pairing/invitations", {"hostId": scenario.host}, scenario.admin)
+        invitation = scenario.create_invitation()
         repaired = paired_device.invoke("host", "connect", "--invite-stdin", "--yes", stdin_text=invitation["pairingUri"], success=False)
         assert repaired[0] == 0
         # A repair keeps the device identity, which is why the opaque entry is

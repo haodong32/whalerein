@@ -34,14 +34,6 @@ type DeviceSessionEnforcer interface {
 	EndDeviceSession(context.Context, string) error
 }
 
-func WithDeviceSessions(data DeviceSessionStore, enforcer DeviceSessionEnforcer, required bool) Option {
-	return func(s *Service) {
-		s.deviceSessions = data
-		s.sessionEnforcer = enforcer
-		s.requireDeviceSession = required
-	}
-}
-
 func (s *Service) InstallDeviceSession(ctx context.Context, id string, a *whalereinv1.ExternalAuthorization) error {
 	if s.deviceSessions == nil {
 		return ErrEnforcementUnavailable

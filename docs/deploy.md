@@ -140,7 +140,7 @@ command deduplication row survives exactly once.
 ## Object transport
 
 Relay epoch 6 uses exactly one deployment-fixed object transport for every
-relayed payload and attachment part: `storage.backend` is `access-http` or
+relayed payload and attachment object: `storage.backend` is `access-http` or
 `s3`. It is not a per-request selector and there is no runtime fallback or mixed
 mode. SQLite records every reservation and remains authoritative for
 authorization, quota, completion, abort and cleanup in both modes. A configured
@@ -151,7 +151,7 @@ verified cleanup, as described in
 
 ### access-http payload capacity
 
-In `access-http` mode oversized relay payloads and attachment parts use one
+In `access-http` mode oversized relay payloads and attachment objects use one
 quota directory per Access node (`storage.root_dir`), backed in Compose by the
 named `whalerein-access-payloads` volume. The files are disposable and capacity
 is charged from reservation until file deletion, so partial, ready and expired

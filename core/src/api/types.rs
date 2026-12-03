@@ -142,9 +142,14 @@ impl OnlineStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostInfo {
     pub host_id: String,
+    pub display_name: String,
+    pub agent_count: u32,
+    pub connected_clients: u32,
+    pub summary_observed_at_unix_ms: i64,
+    pub summary_stale: bool,
     pub online: bool,
     pub protocol_version: u32,
     pub fingerprint: String,
@@ -154,6 +159,11 @@ impl From<whalerein_proto::HostInfo> for HostInfo {
     fn from(value: whalerein_proto::HostInfo) -> Self {
         Self {
             host_id: value.host_id,
+            display_name: value.display_name,
+            agent_count: value.agent_count,
+            connected_clients: value.connected_clients,
+            summary_observed_at_unix_ms: value.summary_observed_at_unix_ms,
+            summary_stale: value.summary_stale,
             online: value.online,
             protocol_version: value.protocol_version,
             fingerprint: value.fingerprint,
@@ -174,6 +184,10 @@ pub struct ApprovalInfo {
     pub expires_at_unix_ms: i64,
     pub state: String,
     pub decision: String,
+    /// Opaque public instance id that owns this native approval. Empty means
+    /// the Host predates the routed contract.
+    #[serde(default)]
+    pub instance_id: String,
     /// Bounded, credential-masked review fact projected by the Host.
     ///
     /// Empty means the Host supplied no such fact. Clients render the value
@@ -218,6 +232,7 @@ impl From<whalerein_proto::Approval> for ApprovalInfo {
             decision: enum_label::<whalerein_proto::ApprovalDecision>(value.decision, |decision| {
                 decision.as_str_name()
             }),
+            instance_id: value.instance_id,
             review_action: value.review_action,
             review_target: value.review_target,
             review_impact: value.review_impact,
@@ -229,7 +244,7 @@ impl From<whalerein_proto::Approval> for ApprovalInfo {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SessionCapabilities {
     pub history: bool,
     pub resumable_history: bool,
@@ -360,6 +375,10 @@ pub struct SessionSummary {
     /// The source's own default listing hides this Session; it is still listed
     /// here so a client can offer an archived view.
     pub archived: bool,
+    /// Opaque public instance id that owns this session. It is origin metadata
+    /// only: the cache key stays `(host_id, session_id)`.
+    #[serde(default)]
+    pub instance_id: String,
 }
 
 impl From<whalerein_proto::SessionSummary> for SessionSummary {
@@ -379,6 +398,7 @@ impl From<whalerein_proto::SessionSummary> for SessionSummary {
             source_capabilities: value.source_capabilities.map(Into::into),
             queued_prompts: value.queued_prompts,
             archived: value.archived,
+            instance_id: value.instance_id,
         }
     }
 }
@@ -400,6 +420,7 @@ impl From<SessionSummary> for whalerein_proto::SessionSummary {
             queued_prompts: value.queued_prompts,
             source_capabilities: value.source_capabilities.map(Into::into),
             archived: value.archived,
+            instance_id: value.instance_id,
         }
     }
 }
@@ -431,6 +452,165 @@ impl From<whalerein_proto::HostCapabilities> for HostCapabilities {
         Self {
             model_catalog: value.model_catalog,
             model_read: value.model_read,
+        }
+    }
+}
+
+/// Per-instance presence advertised for one authorized device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceAvailability {
+    /// A value this build cannot classify. Never claims reachability.
+    #[default]
+    Unspecified,
+    Online,
+    Offline,
+    /// Reachable, but its last inventory was incomplete or a fence advanced.
+    Stale,
+}
+
+impl SourceAvailability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unspecified => "unspecified",
+            Self::Online => "online",
+            Self::Offline => "offline",
+            Self::Stale => "stale",
+        }
+    }
+}
+
+impl From<whalerein_proto::SourceAvailability> for SourceAvailability {
+    fn from(value: whalerein_proto::SourceAvailability) -> Self {
+        match value {
+            whalerein_proto::SourceAvailability::SourceOnline => Self::Online,
+            whalerein_proto::SourceAvailability::SourceOffline => Self::Offline,
+            whalerein_proto::SourceAvailability::SourceStale => Self::Stale,
+            whalerein_proto::SourceAvailability::Unspecified => Self::Unspecified,
+        }
+    }
+}
+
+/// One logical Agent in the Host catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceInstance {
+    /// Stable Host-owned Agent id scoped to its authority.
+    pub agent_id: String,
+    /// Product presentation key. Routing never dispatches on it.
+    pub product: String,
+    pub name: String,
+    pub profile: String,
+    pub status: String,
+    pub conflict: bool,
+    pub sessions: u64,
+    pub clients: u64,
+    pub last_seen_unix_ms: i64,
+    pub current_instance_id: Option<String>,
+    pub availability: SourceAvailability,
+    pub capabilities: SessionCapabilities,
+    pub checked: bool,
+    /// Presentation-only store scope: `isolated` or `shared`.
+    pub store_scope: String,
+}
+
+impl SourceInstance {
+    /// An instance a new routed operation may use without another prompt.
+    #[must_use]
+    pub fn eligible(&self) -> bool {
+        !self.conflict && self.checked && self.availability == SourceAvailability::Online
+    }
+}
+
+impl From<whalerein_proto::SourceInstance> for SourceInstance {
+    fn from(value: whalerein_proto::SourceInstance) -> Self {
+        Self {
+            agent_id: value.agent_id,
+            product: value.product,
+            name: value.name,
+            profile: value.profile,
+            status: value.status,
+            conflict: value.conflict,
+            sessions: value.sessions,
+            clients: value.clients,
+            last_seen_unix_ms: value.last_seen_unix_ms,
+            current_instance_id: value.current_instance_id,
+            availability: SourceAvailability::from(
+                whalerein_proto::SourceAvailability::try_from(value.availability)
+                    .unwrap_or_default(),
+            ),
+            capabilities: value
+                .capabilities
+                .map(SessionCapabilities::from)
+                .unwrap_or_default(),
+            checked: value.checked,
+            store_scope: value.store_scope,
+        }
+    }
+}
+
+/// The checked source set for one authority at one visibility generation.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SourceCatalog {
+    /// Advances when the checked set or an instance incarnation changes.
+    pub visibility_generation: u64,
+    pub instances: Vec<SourceInstance>,
+    /// Routed-source contract version the Host negotiated.
+    pub routing_version: u32,
+}
+
+impl SourceCatalog {
+    #[must_use]
+    pub fn instance(&self, instance_id: &str) -> Option<&SourceInstance> {
+        self.instances
+            .iter()
+            .find(|instance| instance.agent_id == instance_id)
+    }
+
+    /// Resolve a stable Agent ID or an exact, unique display name.
+    pub fn resolve_agent(&self, selector: &str) -> crate::api::CoreResult<&SourceInstance> {
+        if let Some(instance) = self.instance(selector) {
+            return Ok(instance);
+        }
+        let mut matches = self.instances.iter().filter(|entry| entry.name == selector);
+        let first = matches.next().ok_or_else(|| {
+            crate::CoreError::NotFound("Agent is absent from the Host catalog".into())
+        })?;
+        let candidates: Vec<_> = std::iter::once(first).chain(matches).take(4).collect();
+        if candidates.len() > 1 {
+            return Err(crate::CoreError::SelectionRequired {
+                candidates: candidates
+                    .iter()
+                    .map(|entry| {
+                        entry
+                            .agent_id
+                            .chars()
+                            .filter(|character| !character.is_control())
+                            .take(64)
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            });
+        }
+        Ok(first)
+    }
+
+    /// Instances a routed operation may use without an explicit selector.
+    #[must_use]
+    pub fn eligible(&self) -> Vec<&SourceInstance> {
+        self.instances
+            .iter()
+            .filter(|instance| instance.eligible())
+            .collect()
+    }
+}
+
+impl From<whalerein_proto::SourceCatalog> for SourceCatalog {
+    fn from(value: whalerein_proto::SourceCatalog) -> Self {
+        Self {
+            visibility_generation: value.visibility_generation,
+            instances: value.instances.into_iter().map(Into::into).collect(),
+            routing_version: value.routing_version,
         }
     }
 }
@@ -625,17 +805,231 @@ pub struct CommandDiagnostics {
     pub unknown: u64,
 }
 
+/// The runtime snapshot wire shape this Core build understands.
+///
+/// This mirrors the Host's `SNAPSHOT_SCHEMA_VERSION`. Core validates the field
+/// it receives instead of decoding an unknown shape into its own defaults.
+pub const RUNTIME_SNAPSHOT_SCHEMA_VERSION: u32 = 2;
+
+/// One canonical, display-safe snapshot of the Host runtime.
+///
+/// This is the Host's own diagnostics view, not a client reconstruction: Core
+/// decodes the exact document the Host serves and never probes sources,
+/// directories or connections to fill its fields. The state fields stay as
+/// strings so a newer Host can add a state without making an older doctor
+/// unable to read every other section. The document's `schema_version` must
+/// equal [`RUNTIME_SNAPSHOT_SCHEMA_VERSION`]; a different shape is a protocol
+/// incompatibility, not a usable snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RuntimeSnapshot {
+    pub schema_version: u32,
+    pub generated_at_unix_ms: i64,
+    #[serde(default)]
+    pub connected_clients: u64,
+    #[serde(default)]
+    pub started_at_unix_ms: i64,
+    pub build: RuntimeBuild,
+    pub cloud: RuntimeCloud,
+    #[serde(default)]
+    pub sources: Vec<RuntimeSource>,
+    #[serde(default)]
+    pub channels: Vec<RuntimeChannel>,
+    #[serde(default)]
+    pub watches: Vec<RuntimeWatch>,
+    #[serde(default)]
+    pub recent_errors: Vec<RuntimeError>,
+}
+
+impl RuntimeSnapshot {
+    /// Whole seconds since the Host process started, when the Host sampled it.
+    #[must_use]
+    pub fn uptime_seconds(&self) -> Option<u64> {
+        if self.started_at_unix_ms <= 0 {
+            return None;
+        }
+        let elapsed = self
+            .generated_at_unix_ms
+            .saturating_sub(self.started_at_unix_ms);
+        u64::try_from(elapsed / 1000).ok()
+    }
+
+    /// Decode the Host document and redact every free-form field.
+    ///
+    /// The Host already redacts its snapshot; this is defense in depth for a
+    /// remote peer and for a peer running an older or unexpected build. A
+    /// document whose `schema_version` is not
+    /// [`RUNTIME_SNAPSHOT_SCHEMA_VERSION`] is rejected: decoding an unknown
+    /// shape with defaults would silently accept an incompatible diagnostics
+    /// contract.
+    pub fn from_wire_json(input: &str) -> Result<Self, serde_json::Error> {
+        let mut snapshot: Self = serde_json::from_str(input)?;
+        if snapshot.schema_version != RUNTIME_SNAPSHOT_SCHEMA_VERSION {
+            return Err(<serde_json::Error as serde::de::Error>::custom(format!(
+                "unsupported runtime snapshot schema version {}",
+                snapshot.schema_version
+            )));
+        }
+        snapshot.redact();
+        Ok(snapshot)
+    }
+
+    fn redact(&mut self) {
+        use crate::diagnostics::redact::redact_text;
+        // The build identity is Host-supplied text even though a well-behaved
+        // Host fills it from compile-time constants. A foreign or older peer
+        // can put a broker URL, an authorization header or a path-shaped
+        // secret here, and every captured and exported document includes it.
+        self.build.name = redact_text(&self.build.name);
+        self.build.version = redact_text(&self.build.version);
+        self.build.target = redact_text(&self.build.target);
+        self.build.profile = redact_text(&self.build.profile);
+        if let Some(git_commit) = self.build.git_commit.as_mut() {
+            *git_commit = redact_text(git_commit);
+        }
+        self.cloud.state = redact_text(&self.cloud.state);
+        if let Some(authority) = self.cloud.authority.as_mut() {
+            *authority = redact_text(authority);
+        }
+        if let Some(error) = self.cloud.last_error.as_mut() {
+            error.redact();
+        }
+        for source in &mut self.sources {
+            source.product = redact_text(&source.product);
+            source.label = redact_text(&source.label);
+            source.state = redact_text(&source.state);
+            source.status = redact_text(&source.status);
+            if let Some(error) = source.last_error.as_mut() {
+                error.redact();
+            }
+        }
+        for channel in &mut self.channels {
+            channel.id = redact_text(&channel.id);
+            channel.source = redact_text(&channel.source);
+            channel.state = redact_text(&channel.state);
+        }
+        for watch in &mut self.watches {
+            watch.id = redact_text(&watch.id);
+            watch.channel = redact_text(&watch.channel);
+            watch.source = redact_text(&watch.source);
+            watch.state = redact_text(&watch.state);
+        }
+        for error in &mut self.recent_errors {
+            error.redact();
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RuntimeBuild {
+    pub name: String,
+    pub version: String,
+    pub target: String,
+    pub profile: String,
+    #[serde(default)]
+    pub git_commit: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RuntimeCloud {
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<String>,
+    #[serde(default)]
+    pub reconnects: u64,
+    #[serde(default)]
+    pub last_ready_unix_ms: Option<i64>,
+    #[serde(default)]
+    pub last_error: Option<RuntimeError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RuntimeSource {
+    pub product: String,
+    #[serde(rename = "name")]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub conflict: bool,
+    #[serde(default)]
+    pub sessions: u64,
+    #[serde(default)]
+    pub clients: u64,
+    #[serde(default)]
+    pub last_seen_unix_ms: i64,
+    pub state: String,
+    #[serde(default)]
+    pub channels: usize,
+    #[serde(default)]
+    pub watches: usize,
+    #[serde(default)]
+    pub last_attached_unix_ms: Option<i64>,
+    #[serde(default)]
+    pub last_error: Option<RuntimeError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RuntimeChannel {
+    pub id: String,
+    pub source: String,
+    pub state: String,
+    #[serde(default)]
+    pub watches: usize,
+    #[serde(default)]
+    pub opened_unix_ms: i64,
+    #[serde(default)]
+    pub last_activity_unix_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RuntimeWatch {
+    pub id: String,
+    pub channel: String,
+    pub source: String,
+    pub state: String,
+    #[serde(default)]
+    pub replacements: u64,
+    #[serde(default)]
+    pub started_unix_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RuntimeError {
+    pub code: String,
+    pub layer: String,
+    pub trace_id: String,
+    pub message: String,
+    #[serde(default)]
+    pub at_unix_ms: i64,
+}
+
+impl RuntimeError {
+    fn redact(&mut self) {
+        use crate::diagnostics::redact::redact_text;
+        self.code = redact_text(&self.code);
+        self.layer = redact_text(&self.layer);
+        self.trace_id = redact_text(&self.trace_id);
+        self.message = redact_text(&self.message);
+    }
+}
+
 /// Redacted diagnostic snapshot shown by `whalerein doctor`.
 ///
-/// A CLI command exits before the next one starts, so this snapshot only
-/// includes facts stored on disk: the paired Access address and command
-/// counts. Connection, reconnects, protocol and sync state belong to the
-/// process that opened the channel.
+/// Local disk facts (the paired Access address and unfinished command counts)
+/// are always present. `runtime` is the Host's canonical runtime view, filled
+/// only when doctor actually queried the Host; an unfilled value means the
+/// capture was taken without a Host query and must be rendered as unavailable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub schema: String,
     pub address: Option<String>,
     pub commands: CommandDiagnostics,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<RuntimeSnapshot>,
 }
 
 /// Local-only association between one report label and a profile-scoped Host.
@@ -747,15 +1141,35 @@ impl ExportManifest {
             "schema".into(),
             "core_version".into(),
             "protocol_version".into(),
+            "capture_id".into(),
             "captured_at_unix_ms".into(),
             "report.address".into(),
             "report.commands.non_terminal".into(),
             "report.commands.unknown".into(),
+            "report.runtime.schema_version".into(),
+            "report.runtime.generated_at_unix_ms".into(),
+            "report.runtime.connected_clients".into(),
+            "report.runtime.started_at_unix_ms".into(),
+            "report.runtime.build.name".into(),
+            "report.runtime.build.version".into(),
+            "report.runtime.build.target".into(),
+            "report.runtime.build.profile".into(),
+            "report.runtime.build.git_commit".into(),
+            "report.runtime.cloud.state".into(),
+            "report.runtime.cloud.reconnects".into(),
+            "report.runtime.cloud.last_ready_unix_ms".into(),
+            "report.runtime.cloud.last_error".into(),
+            "report.runtime.sources".into(),
+            "report.runtime.channels".into(),
+            "report.runtime.watches".into(),
+            "report.runtime.recent_errors".into(),
             "cache_warning".into(),
             "hosts.label".into(),
             "hosts.connection_state".into(),
             "metrics".into(),
             "last_failure.code".into(),
+            "last_failure.trace_id".into(),
+            "last_failure.recorded_at_unix_ms".into(),
             "last_failure.events".into(),
         ]
     }
@@ -770,6 +1184,7 @@ impl ExportManifest {
             "pairing tokens".into(),
             "full ciphertext".into(),
             "host and device ids".into(),
+            "workspace, authority, and Agent identities".into(),
             "directory names and local host identities".into(),
         ]
     }
@@ -886,6 +1301,7 @@ mod tests {
     #[test]
     fn preserves_session_summary_fields_through_proto_conversion() {
         let summary = SessionSummary {
+            instance_id: String::new(),
             session_id: "s-1".into(),
             title: "title".into(),
             cwd: "/tmp".into(),
@@ -914,15 +1330,35 @@ mod tests {
                 "schema".to_owned(),
                 "core_version".to_owned(),
                 "protocol_version".to_owned(),
+                "capture_id".to_owned(),
                 "captured_at_unix_ms".to_owned(),
                 "report.address".to_owned(),
                 "report.commands.non_terminal".to_owned(),
                 "report.commands.unknown".to_owned(),
+                "report.runtime.schema_version".to_owned(),
+                "report.runtime.generated_at_unix_ms".to_owned(),
+                "report.runtime.connected_clients".to_owned(),
+                "report.runtime.started_at_unix_ms".to_owned(),
+                "report.runtime.build.name".to_owned(),
+                "report.runtime.build.version".to_owned(),
+                "report.runtime.build.target".to_owned(),
+                "report.runtime.build.profile".to_owned(),
+                "report.runtime.build.git_commit".to_owned(),
+                "report.runtime.cloud.state".to_owned(),
+                "report.runtime.cloud.reconnects".to_owned(),
+                "report.runtime.cloud.last_ready_unix_ms".to_owned(),
+                "report.runtime.cloud.last_error".to_owned(),
+                "report.runtime.sources".to_owned(),
+                "report.runtime.channels".to_owned(),
+                "report.runtime.watches".to_owned(),
+                "report.runtime.recent_errors".to_owned(),
                 "cache_warning".to_owned(),
                 "hosts.label".to_owned(),
                 "hosts.connection_state".to_owned(),
                 "metrics".to_owned(),
                 "last_failure.code".to_owned(),
+                "last_failure.trace_id".to_owned(),
+                "last_failure.recorded_at_unix_ms".to_owned(),
                 "last_failure.events".to_owned(),
             ]
         );
@@ -933,12 +1369,120 @@ mod tests {
     }
 
     #[test]
+    fn runtime_snapshot_redacts_build_fields_and_host_free_form_text() {
+        let mqtt_user = "broker-user-9c1";
+        let mqtt_secret = "broker-secret-7f3";
+        let access_token = "access-token-4d2";
+        let proxy_secret = "dXNlcjpwYXNz";
+        let commit_secret = "commit-secret-8a4";
+        let source_secret = "source-secret-1b6";
+        let cloud_secret = "cloud-secret-5e0";
+        let channel_secret = "channel-secret-2c9";
+        let watch_secret = "watch-secret-6d7";
+        let document = serde_json::json!({
+            "schema_version": 2,
+            "generated_at_unix_ms": 1,
+            "started_at_unix_ms": 0,
+            "build": {
+                "name": format!("whalerein-hub accessToken={access_token}"),
+                "version": "0.1.0",
+                "target": format!("mqtt://{mqtt_user}:{mqtt_secret}@broker.example:8883"),
+                "profile": format!("debug Proxy-Authorization: Basic {proxy_secret}"),
+                "git_commit": format!("clientSecret={commit_secret}")
+            },
+            "cloud": {
+                "state": format!("ready password={cloud_secret}"),
+                "authority": "cloud:workspace:region",
+                "reconnects": 0
+            },
+            "sources": [{
+                "product": "codex",
+                "name": "Work",
+                "state": format!("failed password={source_secret}")
+            }],
+            "channels": [{
+                "id": "channel-1",
+                "source": "host",
+                "state": format!("open token={channel_secret}")
+            }],
+            "watches": [{
+                "id": "watch-1",
+                "channel": "channel-1",
+                "source": "host",
+                "state": format!("active password={watch_secret}")
+            }],
+            "recent_errors": [{
+                "code": "adapter_attach_failed",
+                "layer": "adapter",
+                "trace_id": "0123456789abcdef",
+                "message": "attach failed"
+            }]
+        });
+
+        let snapshot = RuntimeSnapshot::from_wire_json(&document.to_string()).unwrap();
+        for secret in [
+            mqtt_user,
+            mqtt_secret,
+            access_token,
+            commit_secret,
+            source_secret,
+            cloud_secret,
+            channel_secret,
+            watch_secret,
+        ] {
+            assert!(
+                !serde_json::to_string(&snapshot).unwrap().contains(secret),
+                "{secret} leaked from the snapshot"
+            );
+        }
+        assert_eq!(
+            snapshot.build.target,
+            "mqtt://[REDACTED]@broker.example:8883"
+        );
+        assert!(snapshot.build.name.contains("[REDACTED]"));
+        assert!(snapshot.build.profile.contains("[REDACTED]"));
+        assert!(!serde_json::to_string(&snapshot)
+            .unwrap()
+            .contains(proxy_secret));
+        assert_eq!(snapshot.sources[0].product, "codex");
+        assert_eq!(snapshot.channels[0].id, "channel-1");
+        assert_eq!(snapshot.watches[0].id, "watch-1");
+        assert_eq!(snapshot.recent_errors[0].code, "adapter_attach_failed");
+
+        let reencoded = serde_json::to_string(&snapshot).unwrap();
+        let again = RuntimeSnapshot::from_wire_json(&reencoded).unwrap();
+        assert_eq!(again, snapshot, "snapshot redaction is not idempotent");
+    }
+
+    #[test]
+    fn runtime_snapshot_rejects_unsupported_schema_versions() {
+        let mut document: serde_json::Value =
+            serde_json::from_str(&crate::api::test_support::default_runtime_snapshot_json())
+                .unwrap();
+        document["schema_version"] = serde_json::json!(RUNTIME_SNAPSHOT_SCHEMA_VERSION);
+        assert!(RuntimeSnapshot::from_wire_json(&document.to_string()).is_ok());
+
+        for version in [1_u64, 999] {
+            document["schema_version"] = serde_json::json!(version);
+            let error = RuntimeSnapshot::from_wire_json(&document.to_string())
+                .expect_err("an unsupported schema version was accepted");
+            assert!(
+                error
+                    .to_string()
+                    .contains("unsupported runtime snapshot schema version"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn converts_proto_host_info_to_public_host_info() {
         let host: HostInfo = whalerein_proto::HostInfo {
             host_id: "h".into(),
             online: true,
             protocol_version: 1,
             fingerprint: "f".into(),
+            ..Default::default()
         }
         .into();
         assert_eq!(host.host_id, "h");
@@ -992,6 +1536,7 @@ mod tests {
         availability: whalerein_proto::ApprovalReviewAvailability,
     ) -> ApprovalInfo {
         whalerein_proto::Approval {
+            instance_id: String::new(),
             approval_id: "approval-1".into(),
             session_id: "session-1".into(),
             tool_name: "bash".into(),
@@ -1146,6 +1691,7 @@ mod tests {
     fn converts_proto_session_list_with_source_and_completeness() {
         let list = SessionList::from_proto(
             whalerein_proto::SessionList {
+                next_cursor: None,
                 sessions: vec![whalerein_proto::SessionSummary {
                     session_id: "s".into(),
                     ..Default::default()
@@ -1418,12 +1964,15 @@ impl ObservationInterests {
         }
     }
 
+    /// Establish a bounded recent history position while attaching the live observer.
+    pub fn with_recent_history(mut self, max_messages: u32, max_bytes: u32) -> Self {
+        self.recent_page = Some((max_messages, max_bytes));
+        self
+    }
+
     /// Observe a bounded recent conversation and Questions.
     pub fn paged_conversation(max_messages: u32, max_bytes: u32) -> Self {
-        Self {
-            recent_page: Some((max_messages, max_bytes)),
-            ..Self::both()
-        }
+        Self::both().with_recent_history(max_messages, max_bytes)
     }
 
     pub fn is_empty(&self) -> bool {

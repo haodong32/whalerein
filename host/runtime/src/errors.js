@@ -29,6 +29,9 @@ export const ERROR_CODES = Object.freeze([
   'policy_denied',
   'node_unavailable',
   'channel_replaced',
+  'selection_required',
+  'instance_unavailable',
+  'approval_rejected',
 ])
 
 /**
@@ -65,6 +68,9 @@ export const ERROR_EXIT_CODES = Object.freeze({
   'policy_denied': 4,
   'node_unavailable': 5,
   'channel_replaced': 8,
+  'selection_required': 2,
+  'instance_unavailable': 8,
+  'approval_rejected': 4,
 })
 
 export const ERROR_ACTIONS = Object.freeze({
@@ -95,6 +101,9 @@ export const ERROR_ACTIONS = Object.freeze({
   'policy_denied': 'reauth',
   'node_unavailable': 'retry',
   'channel_replaced': 'retry',
+  'selection_required': 'fix_input',
+  'instance_unavailable': 'resync',
+  'approval_rejected': 'restart_pairing',
 })
 
 /** Stable exit code for a wire code; an unknown code degrades to internal. */
@@ -217,6 +226,12 @@ export function publicMessage(code) {
       return 'unavailable'
     case 'channel_replaced':
       return 'channel replaced'
+    case 'selection_required':
+      return 'several source instances match; name one'
+    case 'approval_rejected':
+      return 'the Host owner rejected pairing'
+    case 'instance_unavailable':
+      return 'source instance unavailable'
     default:
       return 'internal error'
   }

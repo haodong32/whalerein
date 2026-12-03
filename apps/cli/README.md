@@ -1,18 +1,18 @@
 # WhaleRein CLI
 
-Choose one TOML file for each client instance. Save it at
-`~/.whalerein/config.toml` or pass `--config <file>` on each invocation.
+Run `whalerein login` to set up a production profile and sign in. For local
+Cloud or staging, use `whalerein login --environment local` or
+`whalerein login --environment staging`. Local Cloud requires the trusted
+development CA.
 
-```toml
-version = 1
-service = "whalerein_cloud"
-data_dir = "./cloud"
-```
+Use `login --profile NAME --environment ENV` to set up another named profile.
+Successful sign-in selects it for subsequent commands. Switch with
+`whalerein profile use NAME`, or add `--profile NAME` to run a single command
+against that profile. Each profile has its own configuration, device identity
+and data under `~/.whalerein/profiles/`.
 
-A relative `data_dir` resolves beside the selected file. Use a fresh directory
-for first sign-in and Device pairing. Official production is the default.
-Developers can select the official `local` or `staging` catalog entry with
-`cloud_environment`. Local development requires the trusted development CA.
+For Standalone or explicit configuration, use `--config FILE`. A relative
+`data_dir` resolves beside the selected TOML file.
 
 ### Optional local credential storage
 
@@ -37,18 +37,29 @@ whalerein --config ~/.whalerein/staging-local.toml --secrets-dir ~/.whalerein/st
 whalerein status
 whalerein login
 whalerein host list
-whalerein host connect <host-id>
-whalerein session list            # archived sessions are hidden
+whalerein host connect           # when one Cloud Host is connectable
+whalerein host show               # Agents and client total for the selected Host
+whalerein agent list              # names and stable IDs of shared Agents
+whalerein agent show <agent-id>    # stable identity and current incarnation
+whalerein session list            # recent sessions across the selected Host
+whalerein session list --agent "Agent name" --search release --limit 10
 whalerein session list --all      # include archived sessions
-whalerein session create
+whalerein session create --agent <agent-id>   # when several are eligible
 whalerein session history <session-id>
 whalerein session send <session-id> "Hello"
+whalerein session send <session-id> --file prompt.txt
 ```
 
 Open the verification URL shown by `login` and enter the code in the browser.
-A Cloud Host can appear in the directory before this Device has access. Connect
-an enrolled Host to activate its regional grant and select it as the default.
-Use `host default <host-id>` to select a different authorized Host explicitly.
+The Host directory shows computer presence and this client's pairing separately.
+Pass a Host ID or exact unique name to `host connect` when several Hosts are
+available. It selects the Host and reports success when the device connection
+is ready. Use `host default <host-id>` to switch to a different paired Host.
+
+`account sessions` marks the current CLI sign-in and shows when sessions expire.
+`account revoke-all-sessions` signs out all WhaleRein Cloud app sessions for
+the account, including this CLI. Revocation prompts for confirmation or
+requires `--yes` in scripts.
 
 For self-hosted Standalone, use `service = "standalone"` and a separate data
 directory. If the server uses a private CA, set
@@ -62,14 +73,18 @@ whalerein session list
 
 Compare the fingerprint with a value obtained from the Host. For
 non-interactive pairing, pass the verified `--fingerprint <hex>` or `--yes`.
-Use `--help` on each leaf command to see its arguments. Where supported,
+The Hub owner must also approve the device in the local Hub window before
+Access activates the grant. Use `--help` on each leaf command to see its arguments. Where supported,
 `--host <id>` follows the leaf command and overrides its Host selection.
+`--agent AGENT` accepts a stable ID or exact unique name for `session create`
+and `session models`, or filters `session list`. If several Agents are
+eligible for creation or model lookup, the CLI requires a selection.
 Session IDs belong to the selected Host.
 
 ## Commands
 
-- `host list` reports the Access/Broker-derived directory presence. `host
-  status` reports this device's own MQTT connection and access state: a
+- `host list` reports directory presence and the latest signed Agent and
+  connected-client counts with a freshness marker. `host status` reports this device's own MQTT connection and access state: a
   device-only network loss can make the local status reconnect while the Host
   remains online in the directory.
 - `status` inspects selected paths, service, sign-in and Device access.
@@ -83,9 +98,19 @@ Session IDs belong to the selected Host.
   Standalone profile rejects it instead of ignoring the named Host.
   `device forget` clears local pairing identity. Review prompts or supply
   `--yes` for non-interactive destructive commands.
+- `host connect` reports success after MQTT admission and an authenticated Host
+  channel are ready. If the connection times out after pairing, the CLI keeps
+  the pairing and reports the retry command. An already-paired Standalone
+  Host can also be reconnected by ID without another invitation.
 - `session show <id>` remains a finite metadata summary. `session fork <id>`,
   `session watch <id>`, `session wait <id>` and `session interrupt <id>` operate
-  on one Session.
+  on one Session. Watch uses a bounded recent history window while attaching
+  to live updates. Human output reports connection progress on stderr and
+  streams new session output on stdout. Human output labels live deltas as
+  `[preview: …]`, complete block snapshots as `[snapshot: …]`, and committed
+  messages as `[committed: …]`. A snapshot can contain the same text as its
+  earlier preview. A shared local Codex App Server supports saved history and
+  live observation for sessions driven by either Codex CLI or Desktop.
 - `session history <id>` reads one bounded committed-history page, newest first,
   without creating a watch lease or changing the cache. Messages are
   chronological inside the page. `--continuation <token>` walks toward older
@@ -97,7 +122,7 @@ Session IDs belong to the selected Host.
   `--message <reference>` resolves
   one exact committed message, and `--max-messages` / `--max-bytes` bound the
   page.
-- `session download <reference> --to <dir> --session <id>` saves one verified
+- `session download <id> <reference> --to <dir>` saves one verified
   attachment. Use the `save_command` shown by `session history` (or its human
   `Save:` line); the reference is opaque and belongs to that Host and session.
   `--name <name>` overrides the Source-suggested file name, `--force` explicitly
@@ -113,24 +138,25 @@ Session IDs belong to the selected Host.
   estimated decoding memory note before you download them.
 - `session model`, `session queue`, `session approval` and `session question`
   expose advanced operations and their verification guards.
-- `session approval approve` submits the Allow resolution with the requested
-  `--digest` and `--version`. It does not pre-read the approval or withhold
-  Allow when review facts are incomplete; the pinned DSH exposes only the tool
-  name, call id and reason, so remote approval must stay available. The Host
-  remains authoritative for the digest, version and approval state guards.
-  `session approval list` and `list --request <id>` still render `review:` plus
-  any supplied action, target and impact, and state an explicit limitation when
-  the review is incomplete, unavailable, or labeled complete with an empty
-  essential fact. No value is invented for unavailable facts; inspect with
-  `session approval list --request <id>` before deciding, and reject with
-  `session approval reject` when the request should not proceed.
+- `session approval list <session-id>` shows pending approvals and the
+  available review details. Run `session approval approve <approval-id>`
+  or `session approval reject <approval-id>` to review the current request and
+  confirm your decision. Scripts must supply the reviewed `--digest` and
+  `--version` from JSON. The Host checks that the approval still matches.
+- `session question list <session-id>` lists questions and offered options.
+  `session question answer <session-id> <batch-id>` prompts for each answer.
+  For a script, use `--input FILE` with an `answers` array of objects containing
+  `id`, `selected` (option labels), and optional `custom` text. Use `-` for
+  standard input. Include the reviewed `--epoch`, `--version`, `--digest`, and
+  `--phase` from JSON to bind it to a specific batch revision.
 - `session send <id> <text>` follows the submitted message's reply and renders
   the confirmed committed message in the original command. `--detach` returns
   the submission receipt. `--timeout <seconds>` limits observation. Pending
   approval or question input shows the scoped inspection command. If the later
   content read fails, the confirmation stays and the exact
   `session history --message` command is shown; never resend because content was
-  unavailable. Use `--` before text that could be parsed as a flag.
+  unavailable. Use `--stdin` for piped UTF-8 text, `--file PATH` for a file,
+  or `--` before inline text that could be parsed as a flag.
 - `--show-reasoning` renders typed reasoning blocks in live, `session history`
   and confirmed send output. It is off by default and never changes
   authorization. Hidden reasoning does not satisfy `session watch --once` and
@@ -140,9 +166,10 @@ Session IDs belong to the selected Host.
 - `operation list` displays retained operations. `operation recover <id>`
   checks the original operation using its recorded target. Recover uncertain
   sends before submitting another message.
-- `doctor` shows a bounded summary of the current redacted capture; expanding it
-  reads only local state and writes nothing. `doctor --export <file>` writes that
-  same captured report. A new path is created with 0600 permissions in one action,
+- `doctor` asks one Host for its canonical, redacted `RuntimeSnapshot` and shows
+  build, uptime, Cloud, source, channel, watch and recent-error sections; it does
+  not probe directories or infer source state. `doctor --export <file>` writes
+  that same captured report. A new path is created with 0600 permissions in one action,
   in terminal or noninteractive use, without `--yes`. An existing regular file
   needs an interactive overwrite answer or `--yes` in noninteractive use; a
   refusal, symlink or directory leaves it untouched. The report is never uploaded.
@@ -197,7 +224,7 @@ also set. Correlate both streams with `trace_id`.
 whalerein --verbose --json session history <session-id> > page.json 2> history.log
 
 # One verified save on stdout, progress and download stages on stderr.
-whalerein --verbose --json session download <reference> --host <host> --session <id> --to ./downloads > save.json 2> download.log
+whalerein --verbose --json session download <id> <reference> --host <host> --to ./downloads > save.json 2> download.log
 jq -c 'select(.event == "download_progress" or (.stage // "" | startswith("download_")))' download.log
 jq '.data.path, .data.sha256, .data.verified' save.json
 

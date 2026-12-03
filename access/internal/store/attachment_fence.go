@@ -1,0 +1,133 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// Attachment fence bounds. Fences are small per-(host, scope) rows, but a
+// compromised or buggy Host can call the fence route with unlimited scopes.
+// Retention and a per-Host cap keep the table bounded without weakening the
+// fence for a live object.
+//
+// Invariant: DefaultAttachmentFenceRetention must stay longer than the maximum
+// object retention. Objects expire after storage.retention (24h by default), so
+// a fence older than the configured retention can no longer protect a live
+// object. The configuration validates fence_retention > retention.
+const (
+	// DefaultAttachmentFenceRetention is the fallback age at which an unused
+	// fence row is pruned.
+	DefaultAttachmentFenceRetention = 30 * 24 * time.Hour
+	// DefaultAttachmentFenceMaxPerHost bounds how many scopes one Host may
+	// keep fenced. The oldest rows by updated_at are evicted first.
+	DefaultAttachmentFenceMaxPerHost = 4096
+)
+
+// AttachmentFenceGeneration returns the current fence generation for one Host
+// conversation scope. A scope that has never been fenced is generation zero, so
+// an object reserved before any fence stays readable until the Host fences.
+func (s *Store) AttachmentFenceGeneration(ctx context.Context, hostID, scope string) (int64, error) {
+	if hostID == "" || scope == "" {
+		return 0, errors.New("attachment fence: host id and scope are required")
+	}
+	var generation int64
+	err := s.poolQueryRow(ctx,
+		`SELECT generation FROM attachment_fences WHERE host_id = $1 AND scope = $2`,
+		hostID, scope).Scan(&generation)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("read attachment fence: %w", err)
+	}
+	if generation < 0 {
+		return 0, errors.New("attachment fence: stored generation is negative")
+	}
+	return generation, nil
+}
+
+// BumpAttachmentFence advances one Host conversation scope by exactly one and
+// returns the new generation. The upsert is atomic, so concurrent Host fences
+// still yield a strictly increasing counter.
+//
+// Every bump also applies the per-Host cap. A Host that keeps fencing new
+// scopes therefore evicts its own oldest rows instead of growing the table
+// without bound. maxPerHost <= 0 selects DefaultAttachmentFenceMaxPerHost.
+func (s *Store) BumpAttachmentFence(ctx context.Context, hostID, scope string, at time.Time, maxPerHost int) (int64, error) {
+	if hostID == "" || scope == "" {
+		return 0, errors.New("attachment fence: host id and scope are required")
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	var generation int64
+	err := s.poolQueryRow(ctx, `
+		INSERT INTO attachment_fences (host_id, scope, generation, updated_at)
+		VALUES ($1, $2, 1, $3)
+		ON CONFLICT (host_id, scope) DO UPDATE
+			SET generation = attachment_fences.generation + 1,
+			    updated_at = excluded.updated_at
+		RETURNING generation`, hostID, scope, at.UTC()).Scan(&generation)
+	if err != nil {
+		return 0, fmt.Errorf("bump attachment fence: %w", err)
+	}
+	// The upsert committed before the trim. If the trim fails, the caller sees
+	// an error while the fence itself stays monotonic; a retry bumps again but
+	// never resurrects an older object.
+	if _, err := s.TrimAttachmentFences(ctx, hostID, maxPerHost); err != nil {
+		return 0, err
+	}
+	return generation, nil
+}
+
+// TrimAttachmentFences deletes the oldest rows for one Host until at most
+// maxPerHost remain. The newest generation always survives because rows are
+// ordered by updated_at (and scope as a deterministic tie-break), never by
+// generation.
+func (s *Store) TrimAttachmentFences(ctx context.Context, hostID string, maxPerHost int) (int64, error) {
+	if hostID == "" {
+		return 0, errors.New("attachment fence: host id is required")
+	}
+	if maxPerHost <= 0 {
+		maxPerHost = DefaultAttachmentFenceMaxPerHost
+	}
+	cmd, err := s.poolExec(ctx, `
+		DELETE FROM attachment_fences
+		WHERE host_id = $1 AND scope NOT IN (
+			SELECT scope FROM attachment_fences
+			WHERE host_id = $1
+			ORDER BY updated_at DESC, scope ASC
+			LIMIT $2)`, hostID, maxPerHost)
+	if err != nil {
+		return 0, fmt.Errorf("trim attachment fences: %w", err)
+	}
+	return cmd.RowsAffected(), nil
+}
+
+// DeleteExpiredAttachmentFences removes one bounded batch of fence rows older
+// than before. The caller repeats the statement until it returns fewer than
+// CleanupBatchSize rows, matching the other retention sweeps.
+//
+// Deleting a fence row is only safe once every object that could reference it
+// has expired. The configuration enforces fence_retention > storage.retention,
+// so this cutoff never prunes a fence that a live object still needs.
+func (s *Store) DeleteExpiredAttachmentFences(ctx context.Context, before time.Time) (int64, error) {
+	if before.IsZero() {
+		return 0, errors.New("attachment fence: a retention cutoff is required")
+	}
+	cmd, err := s.poolExec(ctx, `
+		DELETE FROM attachment_fences
+		WHERE (host_id, scope) IN (
+			SELECT host_id, scope FROM attachment_fences
+			WHERE updated_at <= $1
+			ORDER BY updated_at, host_id, scope
+			LIMIT $2)`, before.UTC(), CleanupBatchSize)
+	if err != nil {
+		return 0, fmt.Errorf("delete expired attachment fences: %w", err)
+	}
+	return cmd.RowsAffected(), nil
+}

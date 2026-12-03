@@ -8,6 +8,7 @@
 use whalerein_core::api::{
     CommandHandle, Core, CoreError, CreateSessionInput, ForkOutcome, LifecycleReceipt,
     ModelCatalog, ModelSelectionReceipt, SessionKey, SessionModel, SessionSummary,
+    SourceAvailability, SourceCatalog,
 };
 
 use crate::error::MobileError;
@@ -32,6 +33,8 @@ pub struct SessionDetailView {
     pub blank: bool,
     pub parent_session_id: String,
     pub origin: String,
+    /// Origin source instance. Empty when the Host predates routing.
+    pub instance_id: String,
     pub history_cursor: String,
     pub queued_prompts: u32,
     /// The Source capabilities reported on this summary. `None` means the
@@ -53,6 +56,7 @@ impl SessionDetailView {
             blank: summary.blank,
             parent_session_id: summary.parent_session_id,
             origin: summary.origin,
+            instance_id: summary.instance_id,
             history_cursor: summary.history_cursor,
             queued_prompts: summary.queued_prompts,
             capabilities: summary.source_capabilities.map(Into::into),
@@ -64,6 +68,7 @@ impl SessionDetailView {
 /// Core unchanged; Core and the Host decide default location and identity.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SessionCreateInputView {
+    pub agent_id: Option<String>,
     pub cwd: Option<String>,
     pub workspace_id: Option<String>,
     pub agent_preset: Option<String>,
@@ -77,6 +82,84 @@ impl From<SessionCreateInputView> for CreateSessionInput {
             workspace_id: value.workspace_id,
             agent_preset: value.agent_preset,
             preferred_session_id: value.preferred_session_id,
+        }
+    }
+}
+
+/// Availability of one shared source instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SourceAvailabilityView {
+    Unspecified,
+    Online,
+    Offline,
+    Stale,
+}
+
+impl From<SourceAvailability> for SourceAvailabilityView {
+    fn from(value: SourceAvailability) -> Self {
+        match value {
+            SourceAvailability::Unspecified => Self::Unspecified,
+            SourceAvailability::Online => Self::Online,
+            SourceAvailability::Offline => Self::Offline,
+            SourceAvailability::Stale => Self::Stale,
+        }
+    }
+}
+
+/// One checked source instance from the Host catalog.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SourceInstanceView {
+    pub agent_id: String,
+    pub product: String,
+    pub name: String,
+    pub profile: String,
+    pub status: String,
+    pub conflict: bool,
+    pub sessions: u64,
+    pub clients: u64,
+    pub last_seen_unix_ms: i64,
+    pub current_instance_id: Option<String>,
+    pub availability: SourceAvailabilityView,
+    pub checked: bool,
+    pub store_scope: String,
+    pub capabilities: SessionCapabilitiesView,
+}
+
+impl From<whalerein_core::api::SourceInstance> for SourceInstanceView {
+    fn from(value: whalerein_core::api::SourceInstance) -> Self {
+        Self {
+            agent_id: value.agent_id,
+            product: value.product,
+            name: value.name,
+            profile: value.profile,
+            status: value.status,
+            conflict: value.conflict,
+            sessions: value.sessions,
+            clients: value.clients,
+            last_seen_unix_ms: value.last_seen_unix_ms,
+            current_instance_id: value.current_instance_id,
+            availability: value.availability.into(),
+            checked: value.checked,
+            store_scope: value.store_scope,
+            capabilities: value.capabilities.into(),
+        }
+    }
+}
+
+/// Checked source catalog for one Host authority.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct SourceCatalogView {
+    pub visibility_generation: u64,
+    pub routing_version: u32,
+    pub instances: Vec<SourceInstanceView>,
+}
+
+impl From<SourceCatalog> for SourceCatalogView {
+    fn from(value: SourceCatalog) -> Self {
+        Self {
+            visibility_generation: value.visibility_generation,
+            routing_version: value.routing_version,
+            instances: value.instances.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -402,9 +485,18 @@ pub(crate) async fn create_session(
     core: &Core,
     host_id: &str,
     input: CreateSessionInput,
+    instance_id: Option<&str>,
 ) -> Result<SessionCreateResultView, CoreError> {
-    let handle = core.create_session(host_id, input).await?;
+    let handle = core.create_session_in(host_id, input, instance_id).await?;
     Ok(SessionCreateResultView::from_handle(handle))
+}
+
+pub(crate) async fn source_catalog(
+    core: &Core,
+    host_id: &str,
+) -> Result<SourceCatalogView, CoreError> {
+    let catalog = core.list_sources(host_id).await?;
+    Ok(SourceCatalogView::from(catalog))
 }
 
 pub(crate) async fn session_details(
@@ -427,8 +519,9 @@ pub(crate) async fn fork_session_outcome(
 pub(crate) async fn model_catalog(
     core: &Core,
     host_id: &str,
+    instance_id: Option<&str>,
 ) -> Result<ModelCatalogView, CoreError> {
-    let catalog = core.list_models(host_id).await?;
+    let catalog = core.list_models_in(host_id, instance_id).await?;
     Ok(ModelCatalogView::from(catalog))
 }
 
@@ -446,9 +539,10 @@ pub(crate) async fn select_session_model(
     provider: &str,
     model: &str,
     effort: Option<String>,
+    instance_id: Option<&str>,
 ) -> Result<ModelSelectionResultView, CoreError> {
     let handle = core
-        .select_session_model(key, provider, model, effort.as_deref())
+        .select_session_model_in(key, provider, model, effort.as_deref(), instance_id)
         .await?;
     Ok(match handle.model_selection.clone() {
         Some(receipt) => ModelSelectionResultView::from_receipt(receipt, handle),
@@ -706,6 +800,7 @@ mod tests {
         assert!(validate_id("bad\nid").is_err());
         assert!(validate_optional(&Some("x".repeat(MAX_PATH_BYTES + 1)), MAX_PATH_BYTES).is_err());
         assert!(create_input(SessionCreateInputView {
+            agent_id: None,
             cwd: Some("/work".into()),
             workspace_id: None,
             agent_preset: None,
@@ -731,6 +826,7 @@ mod tests {
             source_capabilities: None,
             queued_prompts: 0,
             archived: false,
+            instance_id: "instance-1".into(),
         };
         let view = SessionDetailView::from_summary("host-1", summary);
         assert_eq!(view.host_id, "host-1");

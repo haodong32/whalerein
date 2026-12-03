@@ -250,15 +250,15 @@ func TestAccessReceiveAdvertisementBindsEpochAndGeneration(t *testing.T) {
 	}
 }
 
-func TestConnectorDeliverMarksOnlyEpochFiveResultsAsCapable(t *testing.T) {
+func TestConnectorDeliverNeedsCurrentApplicationAndRelayVersions(t *testing.T) {
 	var delivered int
 	connector := &pahoConnector{dispatch: func(Message) { delivered++ }, peers: sync.Map{}}
-	capable, _ := proto.Marshal(&whalereinv1.HostResult{RequestId: "r1", HostId: "h1", ProtocolVersion: 1, RelayVersion: RelayEpoch})
+	capable, _ := proto.Marshal(&whalereinv1.HostResult{RequestId: "r1", HostId: "h1", ProtocolVersion: config.MinSupportedProtocolVersion, RelayVersion: RelayEpoch})
 	connector.deliver(Message{Topic: ResultTopic("h1"), Payload: capable})
 	if value, ok := connector.peers.Load(RequestTopic("h1")); !ok || value != true {
-		t.Fatal("valid epoch-5 result did not establish capability")
+		t.Fatal("valid relay result did not establish capability")
 	}
-	foreign, _ := proto.Marshal(&whalereinv1.HostResult{RequestId: "r2", HostId: "h2", ProtocolVersion: 1, RelayVersion: 2})
+	foreign, _ := proto.Marshal(&whalereinv1.HostResult{RequestId: "r2", HostId: "h2", ProtocolVersion: config.MinSupportedProtocolVersion, RelayVersion: 2})
 	connector.deliver(Message{Topic: ResultTopic("h2"), Payload: foreign})
 	if _, ok := connector.peers.Load(RequestTopic("h2")); ok {
 		t.Fatal("foreign epoch established capability")
@@ -269,8 +269,13 @@ func TestConnectorDeliverMarksOnlyEpochFiveResultsAsCapable(t *testing.T) {
 	if _, ok := connector.peers.Load(RequestTopic("h3")); ok {
 		t.Fatal("HostReady alone established pairing capability")
 	}
+	oldApplication, _ := proto.Marshal(&whalereinv1.HostResult{RequestId: "r3", HostId: "h4", ProtocolVersion: 1, RelayVersion: RelayEpoch})
+	connector.deliver(Message{Topic: ResultTopic("h4"), Payload: oldApplication})
+	if _, ok := connector.peers.Load(RequestTopic("h4")); ok {
+		t.Fatal("obsolete application version established capability")
+	}
 	connector.deliver(Message{Topic: "bogus"})
-	if delivered != 4 {
+	if delivered != 5 {
 		t.Fatalf("dispatch count = %d", delivered)
 	}
 }

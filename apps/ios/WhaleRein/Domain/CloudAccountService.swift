@@ -42,6 +42,10 @@ struct CloudDirectoryHost: Identifiable, Equatable, Sendable {
     let enrollmentState: String
     let pairingEligible: Bool
     let deviceAccess: String
+    var agentCount: UInt32? = nil
+    var connectedClients: UInt32? = nil
+    var summaryObservedAtUnixMs: Int64? = nil
+    var summaryStale: Bool? = nil
 
     var id: String { hostId }
 

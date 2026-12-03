@@ -270,6 +270,18 @@
         "number": 25
       },
       {
+        "name": "selection_required",
+        "number": 26
+      },
+      {
+        "name": "instance_unavailable",
+        "number": 27
+      },
+      {
+        "name": "approval_rejected",
+        "number": 28
+      },
+      {
         "name": "channel_replaced",
         "number": 220
       }
@@ -408,6 +420,10 @@
       {
         "name": "NOTICE_CATEGORY_OMISSION",
         "number": 6
+      },
+      {
+        "name": "NOTICE_CATEGORY_UNSUPPORTED_CONTENT",
+        "number": 7
       }
     ],
     "NoticeState": [
@@ -496,6 +512,32 @@
         "number": 4
       }
     ],
+    "PairingClaimStatus": [
+      {
+        "name": "PAIRING_CLAIM_STATUS_UNSPECIFIED",
+        "number": 0
+      },
+      {
+        "name": "PAIRING_CLAIM_STATUS_PENDING_APPROVAL",
+        "number": 1
+      },
+      {
+        "name": "PAIRING_CLAIM_STATUS_APPROVED_PENDING_COMMIT",
+        "number": 2
+      },
+      {
+        "name": "PAIRING_CLAIM_STATUS_COMMITTED",
+        "number": 3
+      },
+      {
+        "name": "PAIRING_CLAIM_STATUS_REJECTED",
+        "number": 4
+      },
+      {
+        "name": "PAIRING_CLAIM_STATUS_EXPIRED",
+        "number": 5
+      }
+    ],
     "PairingPhase": [
       {
         "name": "PAIRING_PHASE_UNSPECIFIED",
@@ -516,6 +558,10 @@
       {
         "name": "PAIRING_PHASE_COMMIT",
         "number": 4
+      },
+      {
+        "name": "PAIRING_PHASE_STATUS",
+        "number": 5
       }
     ],
     "PayloadPurpose": [
@@ -760,6 +806,24 @@
         "number": 4
       }
     ],
+    "SourceAvailability": [
+      {
+        "name": "SOURCE_AVAILABILITY_UNSPECIFIED",
+        "number": 0
+      },
+      {
+        "name": "SOURCE_ONLINE",
+        "number": 1
+      },
+      {
+        "name": "SOURCE_OFFLINE",
+        "number": 2
+      },
+      {
+        "name": "SOURCE_STALE",
+        "number": 3
+      }
+    ],
     "ToolOutcome": [
       {
         "name": "TOOL_OUTCOME_UNSPECIFIED",
@@ -1000,6 +1064,13 @@
           "repeated": false,
           "type": "TYPE_ENUM",
           "type_name": "whalerein.v1.ApprovalReviewAvailability"
+        },
+        {
+          "json_name": "instanceId",
+          "name": "instance_id",
+          "number": 20,
+          "repeated": false,
+          "type": "TYPE_STRING"
         }
       ]
     },
@@ -1113,74 +1184,54 @@
           "number": 8,
           "repeated": false,
           "type": "TYPE_INT64"
+        },
+        {
+          "json_name": "object",
+          "name": "object",
+          "number": 9,
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.AttachmentObject"
         }
       ]
     },
-    "AttachmentPart": {
+    "AttachmentObject": {
       "fields": [
         {
-          "json_name": "session",
-          "name": "session",
+          "json_name": "object",
+          "name": "object",
           "number": 1,
           "repeated": false,
           "type": "TYPE_MESSAGE",
-          "type_name": "whalerein.v1.SessionKey"
+          "type_name": "whalerein.v1.PayloadReference"
         },
         {
-          "json_name": "attachmentRef",
-          "name": "attachment_ref",
+          "json_name": "key",
+          "name": "key",
           "number": 2,
           "repeated": false,
-          "type": "TYPE_STRING"
+          "type": "TYPE_BYTES"
         },
         {
-          "json_name": "transferId",
-          "name": "transfer_id",
+          "json_name": "nonce",
+          "name": "nonce",
           "number": 3,
           "repeated": false,
-          "type": "TYPE_STRING"
+          "type": "TYPE_BYTES"
         },
         {
-          "json_name": "offset",
-          "name": "offset",
+          "json_name": "plaintextSha256",
+          "name": "plaintext_sha256",
           "number": 4,
           "repeated": false,
-          "type": "TYPE_UINT64"
+          "type": "TYPE_BYTES"
         },
         {
-          "json_name": "length",
-          "name": "length",
+          "json_name": "plaintextBytes",
+          "name": "plaintext_bytes",
           "number": 5,
           "repeated": false,
-          "type": "TYPE_UINT32"
-        },
-        {
-          "json_name": "data",
-          "name": "data",
-          "number": 6,
-          "repeated": false,
-          "type": "TYPE_BYTES"
-        },
-        {
-          "json_name": "final",
-          "name": "final",
-          "number": 7,
-          "repeated": false,
-          "type": "TYPE_BOOL"
-        },
-        {
-          "json_name": "totalSize",
-          "name": "total_size",
-          "number": 8,
-          "repeated": false,
           "type": "TYPE_UINT64"
-        },
-        {
-          "json_name": "sha256",
-          "name": "sha256",
-          "number": 9,
-          "repeated": false,
-          "type": "TYPE_BYTES"
         }
       ]
     },
@@ -1517,6 +1568,13 @@
           "number": 7,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "routingVersion",
+          "name": "routing_version",
+          "number": 8,
+          "repeated": false,
+          "type": "TYPE_UINT32"
         }
       ]
     },
@@ -1572,6 +1630,13 @@
           "number": 7,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "routingVersion",
+          "name": "routing_version",
+          "number": 8,
+          "repeated": false,
+          "type": "TYPE_UINT32"
         }
       ]
     },
@@ -1583,57 +1648,6 @@
           "number": 1,
           "repeated": false,
           "type": "TYPE_STRING"
-        }
-      ]
-    },
-    "CloseAttachment": {
-      "fields": [
-        {
-          "json_name": "session",
-          "name": "session",
-          "number": 1,
-          "repeated": false,
-          "type": "TYPE_MESSAGE",
-          "type_name": "whalerein.v1.SessionKey"
-        },
-        {
-          "json_name": "attachmentRef",
-          "name": "attachment_ref",
-          "number": 2,
-          "repeated": false,
-          "type": "TYPE_STRING"
-        },
-        {
-          "json_name": "transferId",
-          "name": "transfer_id",
-          "number": 3,
-          "repeated": false,
-          "type": "TYPE_STRING"
-        },
-        {
-          "json_name": "cancel",
-          "name": "cancel",
-          "number": 4,
-          "repeated": false,
-          "type": "TYPE_BOOL"
-        }
-      ]
-    },
-    "CloseAttachmentResult": {
-      "fields": [
-        {
-          "json_name": "closed",
-          "name": "closed",
-          "number": 1,
-          "repeated": false,
-          "type": "TYPE_BOOL"
-        },
-        {
-          "json_name": "cancelled",
-          "name": "cancelled",
-          "number": 2,
-          "repeated": false,
-          "type": "TYPE_BOOL"
         }
       ]
     },
@@ -1850,6 +1864,13 @@
           "name": "preferred_session_id",
           "number": 4,
           "optional": true,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "agentId",
+          "name": "agent_id",
+          "number": 5,
           "repeated": false,
           "type": "TYPE_STRING"
         }
@@ -2193,7 +2214,15 @@
       ]
     },
     "GetHostCapabilities": {
-      "fields": []
+      "fields": [
+        {
+          "json_name": "agentId",
+          "name": "agent_id",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        }
+      ]
     },
     "GetQuestion": {
       "fields": [
@@ -2212,6 +2241,9 @@
           "type": "TYPE_STRING"
         }
       ]
+    },
+    "GetRuntimeSnapshot": {
+      "fields": []
     },
     "GetSession": {
       "fields": [
@@ -2718,6 +2750,20 @@
           "number": 2,
           "repeated": false,
           "type": "TYPE_BYTES"
+        },
+        {
+          "json_name": "grantId",
+          "name": "grant_id",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "grantGeneration",
+          "name": "grant_generation",
+          "number": 4,
+          "repeated": false,
+          "type": "TYPE_UINT64"
         }
       ]
     },
@@ -2750,6 +2796,41 @@
           "number": 4,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "displayName",
+          "name": "display_name",
+          "number": 5,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "agentCount",
+          "name": "agent_count",
+          "number": 6,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "connectedClients",
+          "name": "connected_clients",
+          "number": 7,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "summaryObservedAtUnixMs",
+          "name": "summary_observed_at_unix_ms",
+          "number": 8,
+          "repeated": false,
+          "type": "TYPE_INT64"
+        },
+        {
+          "json_name": "summaryStale",
+          "name": "summary_stale",
+          "number": 9,
+          "repeated": false,
+          "type": "TYPE_BOOL"
         }
       ]
     },
@@ -2879,6 +2960,34 @@
           "number": 17,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "authorityId",
+          "name": "authority_id",
+          "number": 18,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "agentCount",
+          "name": "agent_count",
+          "number": 19,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "connectedClients",
+          "name": "connected_clients",
+          "number": 20,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "summaryAtUnixMs",
+          "name": "summary_at_unix_ms",
+          "number": 21,
+          "repeated": false,
+          "type": "TYPE_INT64"
         }
       ]
     },
@@ -3294,6 +3403,48 @@
           "number": 14,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "authorityId",
+          "name": "authority_id",
+          "number": 15,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "displayName",
+          "name": "display_name",
+          "number": 16,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "agentCount",
+          "name": "agent_count",
+          "number": 17,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "connectedClients",
+          "name": "connected_clients",
+          "number": 18,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "summaryAtUnixMs",
+          "name": "summary_at_unix_ms",
+          "number": 19,
+          "repeated": false,
+          "type": "TYPE_INT64"
+        },
+        {
+          "json_name": "summaryReceivedAtUnixMs",
+          "name": "summary_received_at_unix_ms",
+          "number": 20,
+          "repeated": false,
+          "type": "TYPE_INT64"
         }
       ]
     },
@@ -3441,6 +3592,31 @@
         }
       ]
     },
+    "ImageInput": {
+      "fields": [
+        {
+          "json_name": "mediaType",
+          "name": "media_type",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "name",
+          "name": "name",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "data",
+          "name": "data",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_BYTES"
+        }
+      ]
+    },
     "Interrupt": {
       "fields": [
         {
@@ -3554,7 +3730,15 @@
       ]
     },
     "ListModels": {
-      "fields": []
+      "fields": [
+        {
+          "json_name": "agentId",
+          "name": "agent_id",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        }
+      ]
     },
     "ListQuestions": {
       "fields": [
@@ -3575,6 +3759,33 @@
       ]
     },
     "ListSessions": {
+      "fields": [
+        {
+          "json_name": "instanceId",
+          "name": "instance_id",
+          "number": 1,
+          "optional": true,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "cursor",
+          "name": "cursor",
+          "number": 2,
+          "optional": true,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "limit",
+          "name": "limit",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        }
+      ]
+    },
+    "ListSources": {
       "fields": []
     },
     "LiveBlockDelta": {
@@ -4410,6 +4621,20 @@
           "number": 9,
           "repeated": false,
           "type": "TYPE_BYTES"
+        },
+        {
+          "json_name": "displayName",
+          "name": "display_name",
+          "number": 10,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "platform",
+          "name": "platform",
+          "number": 11,
+          "repeated": false,
+          "type": "TYPE_STRING"
         }
       ]
     },
@@ -4560,6 +4785,14 @@
           "number": 12,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "status",
+          "name": "status",
+          "number": 13,
+          "repeated": false,
+          "type": "TYPE_ENUM",
+          "type_name": "whalerein.v1.PairingClaimStatus"
         }
       ]
     },
@@ -4620,6 +4853,14 @@
           "number": 8,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "status",
+          "name": "status",
+          "number": 9,
+          "repeated": false,
+          "type": "TYPE_ENUM",
+          "type_name": "whalerein.v1.PairingClaimStatus"
         }
       ]
     },
@@ -4947,46 +5188,6 @@
           "number": 1,
           "repeated": false,
           "type": "TYPE_INT64"
-        }
-      ]
-    },
-    "PullAttachment": {
-      "fields": [
-        {
-          "json_name": "session",
-          "name": "session",
-          "number": 1,
-          "repeated": false,
-          "type": "TYPE_MESSAGE",
-          "type_name": "whalerein.v1.SessionKey"
-        },
-        {
-          "json_name": "attachmentRef",
-          "name": "attachment_ref",
-          "number": 2,
-          "repeated": false,
-          "type": "TYPE_STRING"
-        },
-        {
-          "json_name": "transferId",
-          "name": "transfer_id",
-          "number": 3,
-          "repeated": false,
-          "type": "TYPE_STRING"
-        },
-        {
-          "json_name": "offset",
-          "name": "offset",
-          "number": 4,
-          "repeated": false,
-          "type": "TYPE_UINT64"
-        },
-        {
-          "json_name": "maxBytes",
-          "name": "max_bytes",
-          "number": 5,
-          "repeated": false,
-          "type": "TYPE_UINT32"
         }
       ]
     },
@@ -6209,22 +6410,22 @@
           "type_name": "whalerein.v1.OpenAttachment"
         },
         {
-          "json_name": "pullAttachment",
-          "name": "pull_attachment",
-          "number": 321,
+          "json_name": "listSources",
+          "name": "list_sources",
+          "number": 340,
           "oneof": "payload",
           "repeated": false,
           "type": "TYPE_MESSAGE",
-          "type_name": "whalerein.v1.PullAttachment"
+          "type_name": "whalerein.v1.ListSources"
         },
         {
-          "json_name": "closeAttachment",
-          "name": "close_attachment",
-          "number": 322,
+          "json_name": "getRuntimeSnapshot",
+          "name": "get_runtime_snapshot",
+          "number": 360,
           "oneof": "payload",
           "repeated": false,
           "type": "TYPE_MESSAGE",
-          "type_name": "whalerein.v1.CloseAttachment"
+          "type_name": "whalerein.v1.GetRuntimeSnapshot"
         }
       ]
     },
@@ -6720,22 +6921,22 @@
           "type_name": "whalerein.v1.OpenAttachmentResult"
         },
         {
-          "json_name": "attachmentPart",
-          "name": "attachment_part",
-          "number": 321,
+          "json_name": "sourceCatalog",
+          "name": "source_catalog",
+          "number": 340,
           "oneof": "payload",
           "repeated": false,
           "type": "TYPE_MESSAGE",
-          "type_name": "whalerein.v1.AttachmentPart"
+          "type_name": "whalerein.v1.SourceCatalog"
         },
         {
-          "json_name": "closeAttachmentResult",
-          "name": "close_attachment_result",
-          "number": 322,
+          "json_name": "runtimeSnapshot",
+          "name": "runtime_snapshot",
+          "number": 360,
           "oneof": "payload",
           "repeated": false,
           "type": "TYPE_MESSAGE",
-          "type_name": "whalerein.v1.CloseAttachmentResult"
+          "type_name": "whalerein.v1.RuntimeSnapshotView"
         }
       ]
     },
@@ -6893,6 +7094,17 @@
           "json_name": "unavailableReason",
           "name": "unavailable_reason",
           "number": 7,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        }
+      ]
+    },
+    "RuntimeSnapshotView": {
+      "fields": [
+        {
+          "json_name": "snapshot",
+          "name": "snapshot",
+          "number": 1,
           "repeated": false,
           "type": "TYPE_STRING"
         }
@@ -7065,6 +7277,14 @@
           "optional": true,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "instanceId",
+          "name": "instance_id",
+          "number": 5,
+          "optional": true,
+          "repeated": false,
+          "type": "TYPE_STRING"
         }
       ]
     },
@@ -7141,6 +7361,14 @@
           "repeated": false,
           "type": "TYPE_ENUM",
           "type_name": "whalerein.v1.DeliveryMode"
+        },
+        {
+          "json_name": "images",
+          "name": "images",
+          "number": 4,
+          "repeated": true,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.ImageInput"
         }
       ]
     },
@@ -7171,6 +7399,14 @@
           "repeated": true,
           "type": "TYPE_MESSAGE",
           "type_name": "whalerein.v1.SessionSummary"
+        },
+        {
+          "json_name": "nextCursor",
+          "name": "next_cursor",
+          "number": 2,
+          "optional": true,
+          "repeated": false,
+          "type": "TYPE_STRING"
         }
       ]
     },
@@ -7440,6 +7676,13 @@
           "repeated": false,
           "type": "TYPE_MESSAGE",
           "type_name": "whalerein.v1.SourceCapabilities"
+        },
+        {
+          "json_name": "instanceId",
+          "name": "instance_id",
+          "number": 15,
+          "repeated": false,
+          "type": "TYPE_STRING"
         }
       ]
     },
@@ -7749,6 +7992,137 @@
           "number": 300,
           "repeated": false,
           "type": "TYPE_BOOL"
+        }
+      ]
+    },
+    "SourceCatalog": {
+      "fields": [
+        {
+          "json_name": "visibilityGeneration",
+          "name": "visibility_generation",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_UINT64"
+        },
+        {
+          "json_name": "instances",
+          "name": "instances",
+          "number": 2,
+          "repeated": true,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.SourceInstance"
+        },
+        {
+          "json_name": "routingVersion",
+          "name": "routing_version",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        }
+      ]
+    },
+    "SourceInstance": {
+      "fields": [
+        {
+          "json_name": "agentId",
+          "name": "agent_id",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "product",
+          "name": "product",
+          "number": 2,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "name",
+          "name": "name",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "availability",
+          "name": "availability",
+          "number": 4,
+          "repeated": false,
+          "type": "TYPE_ENUM",
+          "type_name": "whalerein.v1.SourceAvailability"
+        },
+        {
+          "json_name": "capabilities",
+          "name": "capabilities",
+          "number": 5,
+          "repeated": false,
+          "type": "TYPE_MESSAGE",
+          "type_name": "whalerein.v1.SourceCapabilities"
+        },
+        {
+          "json_name": "checked",
+          "name": "checked",
+          "number": 6,
+          "repeated": false,
+          "type": "TYPE_BOOL"
+        },
+        {
+          "json_name": "storeScope",
+          "name": "store_scope",
+          "number": 7,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "profile",
+          "name": "profile",
+          "number": 8,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "status",
+          "name": "status",
+          "number": 9,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "conflict",
+          "name": "conflict",
+          "number": 10,
+          "repeated": false,
+          "type": "TYPE_BOOL"
+        },
+        {
+          "json_name": "sessions",
+          "name": "sessions",
+          "number": 11,
+          "repeated": false,
+          "type": "TYPE_UINT64"
+        },
+        {
+          "json_name": "clients",
+          "name": "clients",
+          "number": 12,
+          "repeated": false,
+          "type": "TYPE_UINT64"
+        },
+        {
+          "json_name": "lastSeenUnixMs",
+          "name": "last_seen_unix_ms",
+          "number": 13,
+          "repeated": false,
+          "type": "TYPE_INT64"
+        },
+        {
+          "json_name": "currentInstanceId",
+          "name": "current_instance_id",
+          "number": 14,
+          "optional": true,
+          "repeated": false,
+          "type": "TYPE_STRING"
         }
       ]
     },

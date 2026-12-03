@@ -142,6 +142,7 @@ func TestS3BackendRequiresPositiveIOTimeouts(t *testing.T) {
 	}{
 		{"zero upload timeout", func(c *Config) { c.Storage.UploadTimeout = 0 }, "storage.upload_timeout"},
 		{"zero read timeout", func(c *Config) { c.Storage.ReadTimeout = 0 }, "storage.read_timeout"},
+		{"presign reaches retention", func(c *Config) { c.Storage.S3.PresignTTL = c.Storage.Retention }, "presign_ttl must leave"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -159,7 +160,10 @@ func TestS3BackendRequiresPositiveIOTimeouts(t *testing.T) {
 }
 
 func TestS3BackendAcceptsExactLimits(t *testing.T) {
-	yaml := strings.Replace(s3YAML(), `presign_ttl: 10m`, `presign_ttl: 168h`, 1)
+	// A seven-day presign TTL is the provider maximum and is accepted only
+	// while retention still leaves a positive clock-skew budget below it.
+	yaml := strings.Replace(s3YAML(), `  s3:`, "  retention: 192h\n  s3:", 1)
+	yaml = strings.Replace(yaml, `presign_ttl: 10m`, `presign_ttl: 168h`, 1)
 	cfg, err := Parse([]byte(yaml), env(validEnv()))
 	if err != nil {
 		t.Fatalf("Parse: %v", err)

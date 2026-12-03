@@ -1,0 +1,1000 @@
+#![cfg(unix)]
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::task::JoinHandle;
+use whalerein_hub::{
+    AdapterError, AgentAdapter, Completeness, CreateRequest, Decision, ExecutionOutcome,
+    HistoryCursor, InputImage, Interests, NativeAttachmentRef, NativeCommand, NativeSessionId,
+    NativeTurnId, QuestionAnswer, RejectCode, SourceEvent, TurnInput,
+};
+
+use crate::adapter::{AppServerState, DshAdapter, DshConfig};
+use crate::connection::DshConnection;
+use crate::discovery::{connect, instances};
+use crate::paths::PLUGIN_PACKAGE;
+use crate::protocol::MAX_FRAME_BYTES;
+
+const PROFILE_ID: &str = "11111111111111111111111111111111";
+const INCARNATION: &str = "22222222222222222222222222222222";
+const SECOND: &str = "33333333333333333333333333333333";
+
+struct TestHome {
+    _temp: tempfile::TempDir,
+    run: PathBuf,
+    home: PathBuf,
+    profile: PathBuf,
+}
+
+impl TestHome {
+    fn new() -> Self {
+        // Match the production short-directory requirement regardless of TMPDIR.
+        let temp = tempfile::Builder::new()
+            .prefix("wr-dsh-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let run = base.join("run");
+        std::fs::create_dir(&run).unwrap();
+        permissions(&run, 0o700);
+        let home = base.join("dsh").join("custom");
+        let profile = home.join("profiles").join("work");
+        std::fs::create_dir_all(profile.join("run")).unwrap();
+        std::fs::write(profile.join("run").join("profile-id"), PROFILE_ID).unwrap();
+        Self {
+            _temp: temp,
+            run,
+            home,
+            profile,
+        }
+    }
+
+    fn config(&self) -> DshConfig {
+        let mut config = DshConfig::new(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../packages/dsh-app-server"),
+        )
+        .with_dsh_home(&self.home);
+        config.bundle_cache = Some(self.home.join("cache"));
+        config
+    }
+
+    fn adapter(&self) -> DshAdapter {
+        DshAdapter::with_runtime(self.config(), Some(self.run.clone())).unwrap()
+    }
+
+    fn socket_path(&self, incarnation: &str) -> PathBuf {
+        self.run
+            .join(format!("12345678-{}.sock", &incarnation[..8]))
+    }
+
+    fn previous_installed(&self) {
+        let path = self
+            .profile
+            .join("node_modules")
+            .join("@whalerein")
+            .join(concat!("hub-dsh", "-bridge"));
+        std::fs::create_dir_all(path).unwrap();
+    }
+
+    fn package_installed(&self) {
+        let path = self.profile.join("node_modules").join(PLUGIN_PACKAGE);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join("package.json"),
+            br#"{"name":"@whalerein/dsh-app-server","version":"9.8.7","dshAppServerProtocol":1}"#,
+        )
+        .unwrap();
+    }
+
+    fn serve(&self, incarnation: &'static str) -> JoinHandle<()> {
+        let path = self.socket_path(incarnation);
+        let listener = UnixListener::bind(&path).unwrap();
+        permissions(&path, 0o600);
+        let hello = json!({
+            "protocol_version": 1, "server_version": "9.8.7", "dsh_version": "fixture",
+            "profile": "work", "profile_id": PROFILE_ID, "profile_dir": self.profile,
+            "dsh_home": self.home, "incarnation_id": incarnation,
+            "capabilities": [
+                "session.list", "session.create", "session.history", "session.state", "session.watch",
+                "session.send", "session.cancel", "session.fork", "session.wait", "session.wait_state",
+                "session.cancel_wait", "model.read", "model.list", "model.select", "queue.read",
+                "queue.update", "question.list", "question.answer", "question.cancel",
+                "approval.list", "approval.subscribe", "approval.decide", "attachment.open",
+                "attachment.pull", "attachment.close"
+            ],
+            "features": {
+                "live_text": true, "live_reasoning": true, "tool_activity": true,
+                "conversation_notices": true, "attachments": true
+            }
+        });
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(serve_client(socket, hello.clone()));
+            }
+        })
+    }
+}
+
+fn permissions(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+async fn send(writer: &mut (impl AsyncWrite + Unpin), value: Value) {
+    let mut bytes = serde_json::to_vec(&value).unwrap();
+    bytes.push(b'\n');
+    writer.write_all(&bytes).await.unwrap();
+}
+
+fn approval() -> Value {
+    json!({
+        "approval_id": "permission", "session_id": "session", "tool_name": "fixture",
+        "call_id": "call", "reason": "fixture", "guard": "guard-v1", "version": 1,
+        "created_at_unix_ms": 1, "expires_at_unix_ms": 9_999_999_999_999i64,
+    })
+}
+
+fn queue() -> Value {
+    json!({
+        "items": [{"id":"queue:one","rpcId":"one","placement":"queued","content":[{"type":"text","text":"fixture"}]}],
+        "version": "queue-version",
+    })
+}
+
+fn event() -> Value {
+    json!({
+        "type":"user/message","seq":1,"time":1,
+        "data":{"id":"m1","role":"user","source":{"kind":"user","rpcId":"original"},"content":[{"type":"text","text":"fixture"}]},
+    })
+}
+
+async fn serve_client(socket: UnixStream, hello: Value) {
+    let (reader, mut writer) = socket.into_split();
+    let mut lines = BufReader::new(reader).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let request: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(request["jsonrpc"], "2.0");
+        let method = request["method"].as_str().unwrap();
+        let params = &request["params"];
+        let response = match method {
+            "initialize" => {
+                assert_eq!(params["protocol_version"], 1);
+                hello.clone()
+            }
+            "ping" => json!({"ok":true,"incarnation_id":hello["incarnation_id"]}),
+            "session.list" if params["cursor"] == "next" => json!({"items":[],"complete":true}),
+            "session.list" => json!({
+                "items":[{"sessionId":"session","updatedAt":123,"cwd":"/fixture","projections":{"values":{"title":"Fixture"}}}],
+                "next_cursor":"next","complete":true,
+            }),
+            "session.state" | "session.wait_state" => {
+                json!({"state":{"active":true,"running":true,"turnId":"2"}})
+            }
+            "session.history" if params["session_id"] == "bad-history" => {
+                json!({"events":[event()],"has_more":true})
+            }
+            "session.history" if params["session_id"] == "pages" && params["cursor"].is_null() => {
+                assert_eq!(params["limit"], 1);
+                json!({"events":[event()],"has_more":true,"next_cursor":"opaque-fixture"})
+            }
+            "session.history" if params["session_id"] == "pages" => {
+                assert_eq!(params["cursor"], "opaque-fixture");
+                json!({"events":[],"has_more":false})
+            }
+            "session.history" => json!({"events":[event()],"has_more":false}),
+            "session.watch" => json!({"watch_id":"watch","baseline_seq":1,"live_epoch":"epoch"}),
+            "session.unwatch" | "approval.unsubscribe" => json!({"ok":true}),
+            "session.create" => {
+                assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
+                assert_eq!(params["cwd"], "/fixture");
+                json!({"session_id":"created","disposition":"created"})
+            }
+            "session.send" if params["request_id"] == "disconnect" => break,
+            "session.send" if params["request_id"] == "with-image" => {
+                assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
+                assert_eq!(
+                    params["attachments"],
+                    json!([
+                        {"type":"image","mediaType":"image/png","name":"fixture.png","data":"YWJj"}
+                    ])
+                );
+                json!({"outcome":"accepted"})
+            }
+            "session.send" | "session.cancel" => {
+                assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
+                assert_eq!(params["expected_turn"], "2");
+                json!({"outcome":"accepted"})
+            }
+            "session.fork" => {
+                assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
+                assert_eq!(params["at_seq"], 2);
+                json!({"session_id":"forked","parent_session_id":"session"})
+            }
+            "session.wait" => {
+                assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
+                json!({"state":{"running":false}})
+            }
+            "session.cancel_wait" | "question.cancel" => {
+                assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
+                json!({"outcome":"cancelled"})
+            }
+            "model.list" => json!({
+                "groups":[{"id":"fixture","models":[{"id":"model","reasoning":{"efforts":[{"id":"low"}],"defaultEffort":"low"}}]}],
+            }),
+            "model.read" if params["session_id"] == "no-next-model" => json!({
+                "next":null,"last_used":{"provider":"fixture","model":"last-used","effort":"low"},
+                "default_selection":{"provider":"fixture","model":"default","effort":"low"},
+            }),
+            "model.read" => json!({"next":{"provider":"fixture","model":"model","effort":"low"}}),
+            "model.select" => {
+                assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
+                assert_eq!(params["effort"], "low");
+                json!({"selected":{"provider":"fixture","model":"model","effort":"low"}})
+            }
+            "queue.read" => queue(),
+            "queue.update" => {
+                assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
+                assert_eq!(params["expected_version"], "queue-version");
+                assert_eq!(params["item_id"], "queue:one");
+                assert!(matches!(
+                    params["op"].as_str(),
+                    Some("edit" | "remove" | "promote")
+                ));
+                json!({"outcome":"accepted","items":[],"version":"after"})
+            }
+            "approval.list" => json!({"items":[approval()]}),
+            "approval.subscribe" => json!({"subscription_id":"approvals","pending":[approval()]}),
+            "approval.decide" if params["guard"] != "guard-v1" => {
+                send(&mut writer, json!({
+                    "jsonrpc":"2.0","id":request["id"],"error":{"code":-32005,"message":"guard_mismatch"},
+                })).await;
+                continue;
+            }
+            "approval.decide" => {
+                assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
+                assert_eq!(params["version"], 1);
+                assert_eq!(params["decision"], "approve");
+                json!({"outcome":"confirmed","winner":"remote","decision":"approve"})
+            }
+            "question.list" if params["session_id"] == "unavailable" => {
+                json!({"availability":"unavailable","items":[]})
+            }
+            "question.list" if params["session_id"] == "unsupported" => {
+                json!({"availability":"unsupported","items":[]})
+            }
+            "question.list" => json!({"availability":"available","items":[{
+                "question_id":"batch","session_id":"session","guard":"question-guard","version":1,
+                "questions":[{"id":"q","question":"Fixture","options":[{"label":"Yes"}]},{"id":"q2","question":"Optional"}]
+            }]}),
+            "question.answer" => {
+                assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
+                assert_eq!(params["question_id"], "batch");
+                assert_eq!(params["guard"], "question-guard");
+                let answer = &params["answer"];
+                if answer["answers"][0].get("custom").is_some() {
+                    assert_eq!(
+                        answer,
+                        &json!({"answers":[{"id":"q","selected":[],"custom":"fixture"},{"id":"q2","selected":[]}]})
+                    );
+                    json!({"outcome":"unknown"})
+                } else {
+                    assert_eq!(
+                        answer,
+                        &json!({"answers":[{"id":"q","selected":["Yes"]},{"id":"q2","selected":[]}]})
+                    );
+                    json!({"outcome":"confirmed"})
+                }
+            }
+            "attachment.open" => {
+                assert_eq!(params["session_id"], "session");
+                assert_eq!(params["attachment_ref"]["width"], 1);
+                json!({
+                    "handle":params["attachment_ref"]["name"],"media_type":"application/octet-stream","name":"fixture","size":5,
+                    "max_chunk_bytes":3,"expires_at_unix_ms":
+                        if params["attachment_ref"]["name"] == "expired" { 1 } else { 9_999_999_999_999i64 },
+                })
+            }
+            "attachment.pull" if params["handle"] == "non-base64" => {
+                json!({"offset":0,"length":3,"data_base64":"bad!","final":false})
+            }
+            "attachment.pull" if params["handle"] == "wrong-length" => {
+                json!({"offset":0,"length":1,"data_base64":"YWJj","final":false})
+            }
+            "attachment.pull" if params["handle"] == "invalid-digest" => {
+                json!({"offset":2,"length":3,"data_base64":"YWJj","final":true,"total_size":5,"sha256_hex":"invalid"})
+            }
+            "attachment.pull" if params["offset"] == 0 => {
+                assert_eq!(params["max_bytes"], 3);
+                json!({"offset":0,"length":3,"data_base64":"YWJj","final":false})
+            }
+            "attachment.pull" => json!({
+                "offset":3,"length":2,"data_base64":"ZGU=","final":true,"total_size":5,
+                "sha256_hex":"36bbe50ed96841d10443bcb670d6554f0a34b761be67ec9c4a8ad2c0c44ca42c",
+            }),
+            "attachment.close" => json!({"ok":true}),
+            method => panic!("unexpected fixture method {method}"),
+        };
+        send(
+            &mut writer,
+            json!({"jsonrpc":"2.0","id":request["id"],"result":response}),
+        )
+        .await;
+        if method == "session.watch" {
+            send(&mut writer, json!({
+                "jsonrpc":"2.0","method":"session.event",
+                "params":{"watch_id":"watch","session_id":"session","seq":1,"event":{"type":"event","event":event()}}
+            })).await;
+            send(&mut writer, json!({
+                "jsonrpc":"2.0","method":"session.gap",
+                "params":{"watch_id":"watch","session_id":"session","latest_seq":1,"reason":"overflow"}
+            })).await;
+        } else if method == "approval.subscribe" {
+            send(
+                &mut writer,
+                json!({
+                    "jsonrpc":"2.0","method":"approval.changed",
+                    "params":{"subscription_id":"approvals","kind":"resolved","approval":approval()}
+                }),
+            )
+            .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn socket_rpc_round_trip_and_mutation_fences() {
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let rows = adapter.discover().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].live);
+    assert_eq!(rows[0].agent_key, PROFILE_ID);
+    assert_eq!(rows[0].locator.as_deref(), home.profile.to_str());
+    let instance = adapter.attach(&rows[0]).await.unwrap();
+    let connection = instance.connection;
+    let session = NativeSessionId("session".into());
+    let first = connection.list_sessions(None).await.unwrap();
+    assert_eq!(first.sessions[0].title, "Fixture");
+    assert_eq!(first.completeness, Completeness::Partial);
+    assert_eq!(
+        connection
+            .list_sessions(first.next_cursor)
+            .await
+            .unwrap()
+            .completeness,
+        Completeness::Complete
+    );
+    assert_eq!(
+        connection
+            .read_history(&session, None, 100)
+            .await
+            .unwrap()
+            .messages[0]
+            .message_id,
+        "original"
+    );
+    let state = connection.read_state(&session).await.unwrap();
+    assert_eq!(state.selected_model.as_deref(), Some("fixture/model"));
+    assert_eq!(state.turn, Some(NativeTurnId("2".into())));
+    assert_eq!(
+        connection.models(&session).await.unwrap().models[0].efforts,
+        ["low"]
+    );
+    assert_eq!(
+        connection.queue(&session).await.unwrap().entries[0].text,
+        "fixture"
+    );
+    let created = connection
+        .create_session(CreateRequest {
+            request_id: "create".into(),
+            cwd: Some("/fixture".into()),
+            workspace: None,
+            preset: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(created.native_id.0, "created");
+
+    let commands = [
+        NativeCommand::Send {
+            request_id: "send".into(),
+            session: session.clone(),
+            input: TurnInput::Steer {
+                turn: NativeTurnId("2".into()),
+                text: "fixture".into(),
+            },
+        },
+        NativeCommand::Interrupt {
+            session: session.clone(),
+            turn: Some(NativeTurnId("2".into())),
+        },
+        NativeCommand::Fork {
+            session: session.clone(),
+            from_turn: Some(NativeTurnId("2".into())),
+        },
+        NativeCommand::SetModel {
+            session: session.clone(),
+            model: "fixture/model".into(),
+            effort: Some("low".into()),
+        },
+        NativeCommand::QueueEdit {
+            session: session.clone(),
+            item: "queue:one".into(),
+            text: "new fixture".into(),
+        },
+        NativeCommand::QueueRemove {
+            session: session.clone(),
+            item: "queue:one".into(),
+        },
+        NativeCommand::QueuePromote {
+            session: session.clone(),
+            item: "queue:one".into(),
+        },
+    ];
+    for command in commands {
+        assert!(connection.execute(command).await.unwrap().is_confirmed());
+    }
+
+    let mut permission = connection
+        .approvals(Some(&session))
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(connection
+        .resolve_approval(&permission, Decision::Approve)
+        .await
+        .unwrap()
+        .is_confirmed());
+    permission.native_guard = "stale".into();
+    assert!(matches!(
+        connection
+            .resolve_approval(&permission, Decision::Approve)
+            .await
+            .unwrap(),
+        ExecutionOutcome::Rejected {
+            code: RejectCode::Conflict,
+            ..
+        }
+    ));
+    let question = connection
+        .questions(Some(&session))
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(connection
+        .answer_question(
+            &question,
+            QuestionAnswer {
+                selected: vec!["Yes".into()],
+                free_text: None
+            }
+        )
+        .await
+        .unwrap()
+        .is_confirmed());
+
+    let reference = NativeAttachmentRef {
+        attachment_id: "sha256:fixture".into(),
+        media_type: "application/octet-stream".into(),
+        width: Some(1),
+        height: Some(1),
+        bytes: Some(5),
+        name: Some("fixture".into()),
+    };
+    let attachment = connection
+        .open_attachment(&session, &reference)
+        .await
+        .unwrap();
+    let chunk = connection
+        .pull_attachment(&attachment.native_handle, 0, 100)
+        .await
+        .unwrap();
+    assert_eq!(chunk.data, b"abc");
+    assert_eq!(chunk.total_size, 5);
+    let final_chunk = connection
+        .pull_attachment(&attachment.native_handle, 3, 100)
+        .await
+        .unwrap();
+    assert!(final_chunk.final_chunk);
+    assert_eq!(final_chunk.data, b"de");
+    assert_eq!(final_chunk.sha256.unwrap().len(), 32);
+    connection
+        .close_attachment(&attachment.native_handle, false)
+        .await
+        .unwrap();
+
+    let mut watch = connection
+        .watch(
+            &session,
+            Interests {
+                conversation: true,
+                questions: true,
+                approvals: true,
+            },
+        )
+        .await
+        .unwrap();
+    let mut history = false;
+    let mut gap = false;
+    let mut requested = false;
+    let mut resolved = false;
+    for _ in 0..4 {
+        let event = tokio::time::timeout(Duration::from_secs(1), watch.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event {
+            SourceEvent::HistoryBatch { .. } => history = true,
+            SourceEvent::Gap { .. } => gap = true,
+            SourceEvent::ApprovalRequested(_) => requested = true,
+            SourceEvent::ApprovalResolved { .. } => resolved = true,
+            _ => panic!("unexpected event"),
+        }
+    }
+    assert!(history && gap && requested && resolved);
+
+    let lost = connection
+        .execute(NativeCommand::Send {
+            request_id: "disconnect".into(),
+            session,
+            input: TurnInput::Text("fixture".into()),
+        })
+        .await
+        .unwrap();
+    assert!(lost.is_unknown());
+    assert!(!connection.probe_live().await);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), watch.events.recv())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn discovery_ignores_stale_sockets_and_reports_two_incarnations() {
+    let home = TestHome::new();
+    home.package_installed();
+    let initial = home.serve(INCARNATION);
+    let stale_path = home.run.join("old.sock");
+    drop(UnixListener::bind(&stale_path).unwrap());
+    permissions(&stale_path, 0o600);
+    let adapter = home.adapter();
+    assert_eq!(adapter.discover().await.unwrap().len(), 1);
+    let second = home.serve(SECOND);
+    let rows = adapter.discover().await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0].instance_id, rows[1].instance_id);
+    assert_eq!(rows[0].agent_key, rows[1].agent_key);
+    let health = adapter
+        .app_server_healths(&[&rows[0], &rows[1]])
+        .await
+        .unwrap();
+    for item in health {
+        let item = item.unwrap();
+        assert_eq!(item.state, AppServerState::Conflict);
+        assert!(!item.repairable);
+    }
+    assert!(stale_path.exists());
+    initial.abort();
+    second.abort();
+    assert!(initial.await.unwrap_err().is_cancelled());
+    assert!(second.await.unwrap_err().is_cancelled());
+
+    assert!(home.socket_path(INCARNATION).exists());
+    let stopped = adapter
+        .app_server_healths(&[&rows[0], &rows[1]])
+        .await
+        .unwrap();
+    assert!(stopped
+        .iter()
+        .all(|item| item.as_ref().is_some_and(|health| {
+            health.running_version.is_none() && health.state == AppServerState::Restart
+        })));
+}
+
+#[tokio::test]
+async fn discovery_fails_closed_on_previous_plugin_and_untrusted_paths() {
+    let home = TestHome::new();
+    let adapter = home.adapter();
+    home.previous_installed();
+    let rows = adapter.discover().await.unwrap();
+    assert_eq!(
+        rows[0].install,
+        whalerein_hub::InstallState::InstalledWithoutPlugin
+    );
+    let server = home.serve(INCARNATION);
+    home.package_installed();
+    let rows = adapter.discover().await.unwrap();
+    assert!(adapter.attach(&rows[0]).await.is_err());
+    let health = adapter.app_server_health(&rows[0]).await.unwrap();
+    assert_eq!(health.state, AppServerState::Conflict);
+    assert!(health.repairable);
+    permissions(&home.run, 0o755);
+    assert!(instances(Some(&home.run)).await.is_err());
+    permissions(&home.run, 0o700);
+    let link = home.home.join("run-link");
+    std::os::unix::fs::symlink(&home.run, &link).unwrap();
+    assert!(instances(Some(&link)).await.is_err());
+    permissions(&home.socket_path(INCARNATION), 0o660);
+    assert!(instances(Some(&home.run)).await.unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn rejects_incompatible_handshake_and_oversize_response() {
+    let home = TestHome::new();
+    let path = home.socket_path(INCARNATION);
+    let listener = UnixListener::bind(&path).unwrap();
+    permissions(&path, 0o600);
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = socket.into_split();
+        let _ = BufReader::new(reader).lines().next_line().await.unwrap();
+        send(
+            &mut writer,
+            json!({"jsonrpc":"2.0","id":1,"error":{"code":-32011,"message":"protocol_mismatch"}}),
+        )
+        .await;
+
+        let (socket, _) = listener.accept().await.unwrap();
+        let (reader, mut writer) = socket.into_split();
+        let _ = BufReader::new(reader).lines().next_line().await.unwrap();
+        let _ = writer.write_all(&vec![b' '; MAX_FRAME_BYTES + 2]).await;
+    });
+    let endpoint = format!("unix://{}", path.display());
+    assert!(connect(&home.run, &endpoint).await.is_err());
+    assert!(connect(&home.run, &endpoint).await.is_err());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn apply_dual_plugin_repair_requires_a_new_incarnation() {
+    let home = TestHome::new();
+    home.package_installed();
+    let old = home.serve(INCARNATION);
+    let runner = home.home.join("fixture-dsh");
+    std::fs::write(
+        &runner,
+        r#"#!/bin/sh
+set -eu
+test "$1" = plugin
+test "$2" = --profile
+test "$3" = work
+test "$4" = remove
+rmdir "$DSH_HOME/profiles/$3/node_modules/$5"
+"#,
+    )
+    .unwrap();
+    permissions(&runner, 0o700);
+    let config = home.config().with_dsh_bin(runner.to_str().unwrap());
+    let adapter = DshAdapter::with_runtime(config.clone(), Some(home.run.clone())).unwrap();
+    let initial = adapter.discover().await.unwrap().remove(0);
+    let attached = adapter.attach(&initial).await.unwrap();
+    assert_eq!(
+        adapter.app_server_health(&initial).await.unwrap().state,
+        AppServerState::Ready
+    );
+    home.previous_installed();
+    assert!(!attached.connection.probe_live().await);
+    let conflict = adapter.discover().await.unwrap().remove(0);
+    assert_eq!(
+        adapter.app_server_health(&conflict).await.unwrap().state,
+        AppServerState::Conflict
+    );
+    assert!(adapter.apply_bundled_app_server(&conflict).await.unwrap());
+
+    let reloaded = DshAdapter::with_runtime(config, Some(home.run.clone())).unwrap();
+    let stale = reloaded.discover().await.unwrap().remove(0);
+    assert_eq!(
+        reloaded.app_server_health(&stale).await.unwrap().state,
+        AppServerState::Restart
+    );
+    assert!(reloaded.attach(&stale).await.is_err());
+    old.abort();
+    old.await.unwrap_err();
+    let new = home.serve(SECOND);
+    let clean = reloaded.discover().await.unwrap().remove(0);
+    assert_eq!(clean.agent_key, stale.agent_key);
+    assert_ne!(clean.instance_id, stale.instance_id);
+    assert_eq!(
+        reloaded.app_server_health(&clean).await.unwrap().state,
+        AppServerState::Ready
+    );
+    assert!(reloaded.attach(&clean).await.is_ok());
+    new.abort();
+}
+
+#[tokio::test]
+async fn passive_wait_and_explicit_cancel_are_on_the_same_rpc_session() {
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let attached = adapter.attach(&row).await.unwrap();
+    let native = connect(&home.run, &row.endpoint.descriptor).await.unwrap();
+    let connection = DshConnection::new(attached.identity, attached.capabilities, native);
+    let session = NativeSessionId("session".into());
+    let waited = connection.wait(&session, Some(50), Some(1)).await.unwrap();
+    assert_eq!(waited["state"]["running"], false);
+    assert_eq!(
+        connection.wait_state(&session).await.unwrap()["state"]["running"],
+        true
+    );
+    assert_eq!(
+        connection.cancel_wait(&session).await.unwrap()["outcome"],
+        "cancelled"
+    );
+    assert_eq!(
+        connection
+            .cancel_question("batch", "question-guard")
+            .await
+            .unwrap()["outcome"],
+        "cancelled"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn opaque_history_continuation_and_model_fallback_round_trip() {
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&row).await.unwrap().connection;
+    let pages = NativeSessionId("pages".into());
+    let first = connection
+        .read_history(&pages, Some(HistoryCursor("history-start".into())), 0)
+        .await
+        .unwrap();
+    assert!(!first.complete);
+    assert_eq!(first.messages.len(), 1);
+    let second = connection
+        .read_history(&pages, first.next_cursor, 2)
+        .await
+        .unwrap();
+    assert!(second.complete);
+    assert!(second.messages.is_empty());
+    assert!(matches!(
+        connection
+            .read_history(&NativeSessionId("bad-history".into()), None, 2)
+            .await,
+        Err(AdapterError::Protocol(_))
+    ));
+    let model = connection
+        .read_state(&NativeSessionId("no-next-model".into()))
+        .await
+        .unwrap();
+    assert_eq!(model.selected_model.as_deref(), Some("fixture/last-used"));
+    let send = NativeCommand::Send {
+        request_id: "with-image".into(),
+        session: NativeSessionId("session".into()),
+        input: TurnInput::WithImages {
+            text: "fixture".into(),
+            images: vec![InputImage {
+                media_type: "image/png".into(),
+                name: "fixture.png".into(),
+                data: b"abc".to_vec(),
+            }],
+        },
+    };
+    assert!(connection.execute(send).await.unwrap().is_confirmed());
+    server.abort();
+}
+
+#[tokio::test]
+async fn guards_pending_question_items_and_reports_unconfirmed_answer() {
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&row).await.unwrap().connection;
+    let session = NativeSessionId("session".into());
+    let initial = connection
+        .questions(Some(&session))
+        .await
+        .unwrap()
+        .remove(0);
+    let answer = QuestionAnswer {
+        selected: vec![],
+        free_text: Some("fixture".into()),
+    };
+    assert!(connection
+        .answer_question(&initial, answer.clone())
+        .await
+        .unwrap()
+        .is_unknown());
+    for (native_id, guard, expected) in [
+        (
+            "non-batch",
+            initial.native_guard.as_str(),
+            RejectCode::InvalidRequest,
+        ),
+        (
+            "other\u{1f}q",
+            initial.native_guard.as_str(),
+            RejectCode::Conflict,
+        ),
+        ("batch\u{1f}q", "stale", RejectCode::StaleTarget),
+        (
+            "batch\u{1f}missing",
+            initial.native_guard.as_str(),
+            RejectCode::NotFound,
+        ),
+    ] {
+        let mut request = initial.clone();
+        request.native_id = native_id.into();
+        request.native_guard = guard.into();
+        assert!(
+            matches!(connection.answer_question(&request, answer.clone()).await.unwrap(),
+            ExecutionOutcome::Rejected { code, .. } if code == expected)
+        );
+    }
+    assert!(matches!(
+        connection
+            .questions(Some(&NativeSessionId("unavailable".into())))
+            .await,
+        Err(AdapterError::Transport(_))
+    ));
+    assert!(matches!(
+        connection
+            .questions(Some(&NativeSessionId("unsupported".into())))
+            .await,
+        Err(AdapterError::Unsupported)
+    ));
+    server.abort();
+}
+
+#[tokio::test]
+async fn malformed_attachment_results_cannot_escape_handle_and_chunk_bounds() {
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&row).await.unwrap().connection;
+    let session = NativeSessionId("session".into());
+    let reference = NativeAttachmentRef {
+        attachment_id: "sha256:fixture".into(),
+        media_type: "application/octet-stream".into(),
+        width: Some(1),
+        height: None,
+        bytes: Some(5),
+        name: Some("expired".into()),
+    };
+    assert!(matches!(
+        connection.open_attachment(&session, &reference).await,
+        Err(AdapterError::Protocol(_))
+    ));
+    assert!(matches!(
+        connection.pull_attachment("never-opened", 0, 3).await,
+        Err(AdapterError::AttachmentRejected(_))
+    ));
+    for (name, offset) in [
+        ("non-base64", 0),
+        ("wrong-length", 0),
+        ("invalid-digest", 2),
+    ] {
+        let reference = NativeAttachmentRef {
+            name: Some(name.into()),
+            ..reference.clone()
+        };
+        let opened = connection
+            .open_attachment(&session, &reference)
+            .await
+            .unwrap();
+        assert!(matches!(
+            connection
+                .pull_attachment(&opened.native_handle, offset, 3)
+                .await,
+            Err(AdapterError::Protocol(_))
+        ));
+        connection
+            .close_attachment(&opened.native_handle, true)
+            .await
+            .unwrap();
+        assert!(matches!(
+            connection
+                .pull_attachment(&opened.native_handle, offset, 3)
+                .await,
+            Err(AdapterError::AttachmentRejected(_))
+        ));
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn offline_profile_setup_reports_missing_incompatible_and_unreadable_packages() {
+    let home = TestHome::new();
+    std::fs::remove_file(home.profile.join("run/profile-id")).unwrap();
+    let runner = home.home.join("fixture-dsh");
+    std::fs::write(
+        &runner,
+        r#"#!/bin/sh
+set -eu
+test "$1" = plugin
+test "$2" = --profile
+test "$3" = work
+target="$DSH_HOME/profiles/$3/node_modules/@whalerein/dsh-app-server"
+case "$4" in
+  add)
+    mkdir -p "$(dirname "$target")"
+    if test -L "$target"; then rm "$target"; fi
+    ln -s "$5" "$target"
+    ;;
+  remove) rm "$target" ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    permissions(&runner, 0o700);
+    let config = home.config().with_dsh_bin(runner.to_str().unwrap());
+    let adapter = DshAdapter::with_runtime(config.clone(), Some(home.run.clone())).unwrap();
+    let row = adapter.discover().await.unwrap().remove(0);
+    assert!(!row.live);
+    assert_eq!(row.agent_key.len(), 64);
+    assert!(matches!(
+        adapter.install_plugin("../work").await,
+        crate::InstallOutcome::Unsupported { .. }
+    ));
+    assert_eq!(
+        adapter.app_server_health(&row).await.unwrap().state,
+        AppServerState::Missing
+    );
+    assert!(adapter.apply_bundled_app_server(&row).await.unwrap());
+    assert_eq!(
+        adapter.app_server_health(&row).await.unwrap().state,
+        AppServerState::Restart
+    );
+    assert!(adapter.apply_bundled_app_server(&row).await.is_err());
+    assert_eq!(
+        adapter.install_candidate_plugin(&row).await,
+        crate::InstallOutcome::AlreadyInstalled
+    );
+
+    let manifest = home
+        .profile
+        .join("node_modules")
+        .join(PLUGIN_PACKAGE)
+        .join("package.json");
+    std::fs::write(
+        &manifest,
+        format!(r#"{{"name":"{PLUGIN_PACKAGE}","version":"2.0.0","dshAppServerProtocol":2}}"#),
+    )
+    .unwrap();
+    assert_eq!(
+        adapter.app_server_health(&row).await.unwrap().state,
+        AppServerState::Update
+    );
+    assert!(adapter.apply_bundled_app_server(&row).await.unwrap());
+    std::fs::write(&manifest, b"damaged").unwrap();
+    assert!(adapter
+        .app_server_health(&row)
+        .await
+        .is_some_and(|health| health.state == AppServerState::Unhealthy && health.repairable));
+    assert!(adapter.apply_bundled_app_server(&row).await.unwrap());
+    adapter.uninstall_plugin("work").await.unwrap();
+    assert_eq!(
+        adapter.app_server_health(&row).await.unwrap().state,
+        AppServerState::Missing
+    );
+
+    let mut outside = row.clone();
+    outside.locator = Some("/fixture/outside".into());
+    assert!(matches!(
+        adapter.install_candidate_plugin(&outside).await,
+        crate::InstallOutcome::Failed { .. }
+    ));
+    let missing_bin = config.with_dsh_bin("/fixture/dsh-not-found");
+    let unavailable = DshAdapter::with_runtime(missing_bin, Some(home.run.clone())).unwrap();
+    assert!(matches!(
+        unavailable.install_plugin("work").await,
+        crate::InstallOutcome::Failed { .. }
+    ));
+}

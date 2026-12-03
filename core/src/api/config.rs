@@ -314,7 +314,7 @@ mod tests {
         store.save(&config(dir.path())).unwrap();
         let loaded = store.load().unwrap().unwrap();
         assert_eq!(loaded.host_id, "h-1");
-        assert_eq!(loaded.protocol_version, 1);
+        assert_eq!(loaded.protocol_version, whalerein_proto::PROTOCOL_VERSION);
         store.delete().unwrap();
         assert!(store.load().unwrap().is_none());
         store.delete().unwrap();
@@ -346,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn host_grant_identity_round_trips_and_legacy_files_stay_loadable() {
+    fn host_grant_identity_round_trips_and_older_protocol_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let store = ConfigStore::new(dir.path());
         let mut value = config(dir.path());
@@ -364,9 +364,8 @@ mod tests {
         assert_eq!(loaded.host_grant_id_for("h-2"), Some("grant_second"));
         assert_eq!(loaded.host_grant_id_for("h-3"), None);
 
-        // A legacy file written before the field existed loads with the grant
-        // unset, and saving it again stays byte-compatible (no empty keys).
-        let legacy = serde_json::json!({
+        // An older protocol instance must be reopened with its original build.
+        let mut legacy = serde_json::json!({
             "schema": CONFIG_SCHEMA,
             "access_url": "https://access.test/",
             "host_id": "h-1",
@@ -374,6 +373,9 @@ mod tests {
             "protocol_version": 1,
         });
         let file = dir.path().join(CONFIG_FILE);
+        std::fs::write(&file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(matches!(store.load(), Err(CoreError::ProtocolIncompatible)));
+        legacy["protocol_version"] = serde_json::json!(whalerein_proto::PROTOCOL_VERSION);
         std::fs::write(&file, serde_json::to_vec(&legacy).unwrap()).unwrap();
         let loaded = store.load().unwrap().unwrap();
         assert_eq!(loaded.host_grant_id, None);

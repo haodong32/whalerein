@@ -10,11 +10,13 @@ and reported with its owner domain instead of being weakened.
 import json
 import subprocess
 import time
+import urllib.error
+import urllib.request
 import uuid
 
 import pytest
 
-from environment import Device, ROOT, http, wait
+from environment import Device, ROOT, wait
 
 from journey_helpers import (
     PairingInterruption,
@@ -760,15 +762,24 @@ def test_journey_token_and_certificate_rotation_keeps_grants(scenario, paired_de
         watch.close()
     assert any("after rotation" in text for text in assistant_texts(watch.values))
 
-    # The rotated operator credential replaced the old one.
-    with pytest.raises(RuntimeError, match="HTTP (401|403)"):
-        http("/v1/pairing/invitations", {"hostId": scenario.host}, old_admin)
-    fresh = http(
-        "/v1/pairing/invitations",
-        {"hostId": scenario.host},
-        scenario.env["WHALEREIN_ADMIN_TOKEN"],
-    )
-    assert fresh["pairingUri"].startswith("whalerein://pair?")
+    # Operator authentication is still used for Access's administrative
+    # device recovery route. Exercise it with a case-local nonexistent device.
+    def admin_revoke(token):
+        request = urllib.request.Request(
+            "http://127.0.0.1:18080/v1/devices/fixture-token-rotation-probe",
+            method="DELETE",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status
+
+    with pytest.raises(urllib.error.HTTPError) as denied:
+        admin_revoke(old_admin)
+    assert denied.value.code in (401, 403)
+    with pytest.raises(urllib.error.HTTPError) as accepted:
+        admin_revoke(scenario.env["WHALEREIN_ADMIN_TOKEN"])
+    assert accepted.value.code == 404
+    assert scenario.create_invitation()["pairingUri"].startswith("whalerein://pair?")
 
 
 # --- JRNY-18 ----------------------------------------------------------------

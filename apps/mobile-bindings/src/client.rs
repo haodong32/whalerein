@@ -551,6 +551,7 @@ struct PairingState {
     running: bool,
     decision: Option<Sender<PairingDecision>>,
     abort: Option<AbortHandle>,
+    outcome: Option<crate::StandalonePairingOutcomeView>,
 }
 
 /// The currently active watch.
@@ -773,6 +774,7 @@ impl MobileCore {
             }
             let generation = self.next_pairing_generation();
             state.generation = generation;
+            state.outcome = None;
             state.running = true;
             state.decision = None;
             state.abort = None;
@@ -805,28 +807,34 @@ impl MobileCore {
                             .unwrap_or_else(|_| PairingDecision::reject())
                     })
                 };
-                let result = core.connect_standalone(&invitation, decide).await;
-                let result = result.map_err(MobileError::from);
-                let current = generations.load(Ordering::SeqCst) == generation;
-                if current {
+                let result = core
+                    .connect_standalone(&invitation, decide)
+                    .await
+                    .map_err(MobileError::from);
+                let outcome = match &result {
+                    Ok(outcome) => crate::StandalonePairingOutcomeView {
+                        host_id: Some(outcome.host_id.clone()),
+                        code: None,
+                    },
+                    Err(error) => crate::StandalonePairingOutcomeView {
+                        host_id: None,
+                        code: Some(error.code().to_owned()),
+                    },
+                };
+                {
+                    let mut state = pairing
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if generations.load(Ordering::SeqCst) == generation
+                        && state.generation == generation
                     {
-                        let mut state = pairing
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        if state.generation == generation {
-                            state.running = false;
-                            state.decision = None;
-                        }
-                    }
-                    match &result {
-                        Ok(outcome) => events.push(ConversationEvent::PairingFinished {
-                            host_id: Some(outcome.host_id.clone()),
-                            code: None,
-                        }),
-                        Err(error) => events.push(ConversationEvent::PairingFinished {
-                            host_id: None,
-                            code: Some(error.code().to_owned()),
-                        }),
+                        state.running = false;
+                        state.decision = None;
+                        state.outcome = Some(outcome.clone());
+                        events.push(ConversationEvent::PairingFinished {
+                            host_id: outcome.host_id,
+                            code: outcome.code,
+                        });
                     }
                 }
                 let _ = result_tx.send(result);
@@ -903,6 +911,11 @@ impl MobileCore {
         sender.send(decision).map_err(|_| MobileError::conflict())
     }
 
+    /// Read the latest attempt's result. An active owner approval is pending.
+    pub fn pairing_outcome(&self) -> Option<crate::StandalonePairingOutcomeView> {
+        self.lock_pairing().outcome.clone()
+    }
+
     /// Reject a pending prompt and abort the pairing task.
     pub fn pairing_cancel(&self) {
         let abort = {
@@ -913,6 +926,10 @@ impl MobileCore {
             self.next_pairing_generation();
             state.running = false;
             state.decision = None;
+            state.outcome = Some(crate::StandalonePairingOutcomeView {
+                host_id: None,
+                code: Some(CODE_CANCELLED.into()),
+            });
             state.abort.take()
         };
         if let Some(abort) = abort {
@@ -1076,20 +1093,66 @@ impl MobileCore {
         self.run(QUERY_TIMEOUT, self.core.session_create_supported(&host_id))
     }
 
-    /// Create one Host session. Every optional input is forwarded unchanged;
-    /// Core and the Host choose defaults, validate combinations and report the
-    /// actual returned session identity.
+    /// List the Agents available for session creation on the selected Host.
+    pub fn session_create_agents(
+        &self,
+        host_id: String,
+    ) -> Result<Vec<crate::session_management::SourceInstanceView>, MobileError> {
+        validate_id(&host_id)?;
+        let agents = self.run(QUERY_TIMEOUT, self.core.session_create_agents(&host_id))?;
+        Ok(agents.into_iter().map(Into::into).collect())
+    }
+
+    /// Create one Host session for an explicitly selected or sole eligible Agent.
     pub fn create_session(
         &self,
         host_id: String,
         input: crate::session_management::SessionCreateInputView,
     ) -> Result<crate::session_management::SessionCreateResultView, MobileError> {
         validate_id(&host_id)?;
+        let agent_id = input.agent_id.clone();
+        if let Some(agent_id) = &agent_id {
+            validate_id(agent_id)?;
+        }
         let input = crate::session_management::create_input(input)?;
         self.run(
             COMMAND_TIMEOUT,
-            crate::session_management::create_session(&self.core, &host_id, input),
+            crate::session_management::create_session(
+                &self.core,
+                &host_id,
+                input,
+                agent_id.as_deref(),
+            ),
         )
+    }
+
+    /// Checked source catalog for one Host.
+    pub fn sources(
+        &self,
+        host_id: String,
+    ) -> Result<crate::session_management::SourceCatalogView, MobileError> {
+        validate_id(&host_id)?;
+        self.run(
+            QUERY_TIMEOUT,
+            crate::session_management::source_catalog(&self.core, &host_id),
+        )
+    }
+
+    /// List sessions for one Host, filtered to one source instance.
+    pub fn sessions_in_instance(
+        &self,
+        host_id: String,
+        instance_id: Option<String>,
+    ) -> Result<Vec<SessionSummaryView>, MobileError> {
+        validate_id(&host_id)?;
+        if let Some(instance_id) = &instance_id {
+            validate_id(instance_id)?;
+        }
+        let list = self.run(
+            QUERY_TIMEOUT,
+            self.core.sessions_for(&host_id, instance_id.as_deref()),
+        )?;
+        Ok(list.sessions.into_iter().map(Into::into).collect())
     }
 
     /// Read one Host-qualified session summary.
@@ -1130,7 +1193,36 @@ impl MobileCore {
         validate_id(&host_id)?;
         self.run(
             QUERY_TIMEOUT,
-            crate::session_management::model_catalog(&self.core, &host_id),
+            crate::session_management::model_catalog(&self.core, &host_id, None),
+        )
+    }
+
+    /// Read models from the Agent that owns this session.
+    pub fn session_model_catalog(
+        &self,
+        host_id: String,
+        session_id: String,
+    ) -> Result<crate::session_management::ModelCatalogView, MobileError> {
+        validate_id(&host_id)?;
+        validate_id(&session_id)?;
+        let key = crate::session_management::key(&host_id, &session_id);
+        let catalog = self.run(QUERY_TIMEOUT, self.core.list_session_models(&key))?;
+        Ok(catalog.into())
+    }
+
+    /// Read the model catalog of one explicit source instance.
+    pub fn model_catalog_in_instance(
+        &self,
+        host_id: String,
+        instance_id: Option<String>,
+    ) -> Result<crate::session_management::ModelCatalogView, MobileError> {
+        validate_id(&host_id)?;
+        if let Some(instance_id) = &instance_id {
+            validate_id(instance_id)?;
+        }
+        self.run(
+            QUERY_TIMEOUT,
+            crate::session_management::model_catalog(&self.core, &host_id, instance_id.as_deref()),
         )
     }
 
@@ -1170,7 +1262,42 @@ impl MobileCore {
         self.run(
             COMMAND_TIMEOUT,
             crate::session_management::select_session_model(
-                &self.core, &key, &provider, &model, effort,
+                &self.core, &key, &provider, &model, effort, None,
+            ),
+        )
+    }
+
+    /// Submit one model selection routed through an explicit source instance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_session_model_in_instance(
+        &self,
+        host_id: String,
+        session_id: String,
+        provider: String,
+        model: String,
+        effort: Option<String>,
+        instance_id: Option<String>,
+    ) -> Result<crate::session_management::ModelSelectionResultView, MobileError> {
+        validate_id(&host_id)?;
+        validate_id(&session_id)?;
+        validate_id(&provider)?;
+        validate_id(&model)?;
+        if let Some(effort) = &effort {
+            validate_id(effort)?;
+        }
+        if let Some(instance_id) = &instance_id {
+            validate_id(instance_id)?;
+        }
+        let key = crate::session_management::key(&host_id, &session_id);
+        self.run(
+            COMMAND_TIMEOUT,
+            crate::session_management::select_session_model(
+                &self.core,
+                &key,
+                &provider,
+                &model,
+                effort,
+                instance_id.as_deref(),
             ),
         )
     }
@@ -3087,6 +3214,10 @@ mod tests {
         let host = CloudDirectoryHostView::from(AccountHost {
             host_id: "host-1".into(),
             display_name: "Studio".into(),
+            agent_count: 2,
+            connected_clients: 1,
+            summary_observed_at_unix_ms: 42,
+            summary_stale: false,
             enrolled: true,
             online: false,
             presence: "away".into(),

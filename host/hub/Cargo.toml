@@ -1,0 +1,49 @@
+[package]
+name = "whalerein-hub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "WhaleRein Hub host: instance routing, grants, durable outcomes and agent adapters"
+publish = false
+
+[dependencies]
+async-trait = "0.1"
+chacha20poly1305 = { workspace = true }
+md-5 = { workspace = true }
+fs4 = { workspace = true }
+hex = { workspace = true }
+rand = { workspace = true }
+prost = { workspace = true }
+reqwest = { workspace = true, features = ["rustls-tls-native-roots"] }
+base64 = { workspace = true }
+rumqttc = "0.25"
+rustls-native-certs = "0.8"
+snow = { workspace = true }
+ed25519-dalek = { workspace = true }
+whalerein-proto = { workspace = true }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+rusqlite = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+time = "0.3"
+tracing-appender = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { version = "1", features = ["v7"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -29,12 +29,30 @@ fn already_exists(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::AlreadyExists
 }
 
+/// Whether the literal path ends with a directory separator.
+///
+/// `Path` may normalize components, but the caller's trailing separator is a
+/// directory intent. A diagnostic export only names regular files, so this is
+/// rejected as invalid input before any filesystem probe or write instead of
+/// letting the create call fail as an internal I/O error.
+fn has_trailing_separator(path: &Path) -> bool {
+    path.to_string_lossy()
+        .chars()
+        .next_back()
+        .is_some_and(std::path::is_separator)
+}
+
 /// Classify a destination without following a symbolic link.
 ///
-/// `New` and `ExistingRegularFile` are the only safe states. A symbolic link,
-/// directory, device, socket or other special file is refused with a stable
-/// invalid-input error before any content is written.
+/// `New` and `ExistingRegularFile` are the only safe states. A trailing
+/// separator, symbolic link, directory, device, socket or other special file is
+/// refused with a stable invalid-input error before any content is written.
 pub fn inspect_target(path: &Path) -> CoreResult<DiagnosticExportTarget> {
+    if has_trailing_separator(path) {
+        return Err(unsafe_target(
+            "diagnostic export target must be a file path, not a directory",
+        ));
+    }
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
             let file_type = metadata.file_type();
@@ -278,5 +296,22 @@ mod tests {
         )
         .is_err());
         assert!(std::fs::metadata(&directory).unwrap().is_dir());
+    }
+
+    #[test]
+    fn a_trailing_separator_is_invalid_input_before_any_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("report.json");
+        let trailing = PathBuf::from(format!("{}{}", target.display(), std::path::MAIN_SEPARATOR));
+        let error = inspect_target(&trailing).unwrap_err();
+        assert_eq!(error.code(), "invalid_argument");
+        assert_eq!(error.exit_code(), 2);
+        assert!(!target.exists());
+
+        // The same target is valid once the trailing separator is removed.
+        assert_eq!(
+            inspect_target(&target).unwrap(),
+            DiagnosticExportTarget::New
+        );
     }
 }

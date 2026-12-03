@@ -50,7 +50,13 @@ struct ApprovalCardView: View {
                     .font(.subheadline.weight(.semibold))
                 if let review = model.approvalReview(approval) {
                     reviewRows(review)
-                        .accessibilityElement(children: .combine)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(
+                            [review.action, review.target, review.impact]
+                                .compactMap { $0 }
+                                .filter { !$0.isEmpty }
+                                .joined(separator: " ")
+                        )
                         .accessibilityIdentifier("approval.review.\(approval.approvalId)")
                 }
                 Text(verbatim: approval.reason)
@@ -165,8 +171,6 @@ struct ApprovalCardView: View {
 
     @ViewBuilder
     private func reviewRows(_ review: ApprovalReviewDetails) -> some View {
-        // One grouped element: VoiceOver announces action, target and impact
-        // together, and a single identifier exposes the whole review block.
         VStack(alignment: .leading, spacing: 8) {
             if let action = review.action, !action.isEmpty {
                 row(L10n.approvalAction, action)

@@ -289,7 +289,7 @@ independent and stronger than transport or lease liveness.
 ## Object transport
 
 Relay epoch 6 has exactly one deployment-fixed object backend for every relayed
-payload and attachment part: `access-http` or `s3`. `storage.backend` is
+payload and attachment object: `access-http` or `s3`. `storage.backend` is
 required and persisted in SQLite at startup. There is no client selector, no
 runtime fallback and no mixed-mode object. When any object row is live or
 pending cleanup, a different configured backend is rejected; with no rows, the
@@ -526,4 +526,22 @@ A valid epoch-6 HostReady re-establishes transport capability after an Access
 restart even when the Host stayed connected. Access answers it with one
 `REQUEST_KIND_ACCESS_READY` request carrying Access's own receive advertisement
 and refreshes it only when the effective budget or connection generation
-changes. No persistent capability table or periodic Host heartbeat is required.
+changes.
+
+A Host also publishes signed directory summaries on its HostReady heartbeat.
+The signature binds the opaque authority scope, Host display name, Agent count,
+connected client count and Host timestamp to that route generation. Access
+checks it with the enrolled Host key in managed mode and the pinned Host key
+in standalone mode. Access records its own receipt time and forwards the exact
+Host signature through the authenticated route attachment channel. Retries
+preserve the receipt time and expire after the summary freshness window.
+The directory reports only the two counts and their server-observed freshness.
+
+In standalone pairing, a verified Noise `FINISH` returns `pending_approval`
+rather than committing immediately; the client polls the claim until the local
+Hub owner approves, rejects, or the claim expires. After approval, Host persists
+`approved_pending_commit` and replays `COMMIT` idempotently through Access if
+transport drops before activation. Host-origin revocations (`HostGrantRevocation`)
+bind `(grant_id, grant_generation)` in the Ed25519 signature; Access treats
+delayed retries for a superseded grant generation as idempotent no-ops so a
+newly re-paired grant stays active.

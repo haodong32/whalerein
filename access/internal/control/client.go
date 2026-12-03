@@ -81,12 +81,24 @@ func (c *Client) Register(ctx context.Context) error {
 	return c.post(ctx, "/api/v1/nodes/register", message)
 }
 
+// ErrRouteAttachRefused means Central definitively refused the proved route.
+var ErrRouteAttachRefused = errors.New("control: route attach refused")
+
 // Attach forwards one verified Host route proof to Central.
 func (c *Client) Attach(ctx context.Context, attach *whalereinv1.HostRouteAttach) error {
 	if attach == nil || attach.GetHostId() == "" {
 		return errors.New("control: attach scope is required")
 	}
-	return c.post(ctx, "/api/v1/nodes/hosts/attach", attach)
+	receipt := &whalereinv1.HostRouteAttachReceipt{}
+	if err := c.postDecode(ctx, "/api/v1/nodes/hosts/attach", attach, receipt); err != nil {
+		return err
+	}
+	switch receipt.GetOutcome() {
+	case whalereinv1.RouteOutcome_ROUTE_COMMITTED, whalereinv1.RouteOutcome_ROUTE_IDEMPOTENT:
+		return nil
+	default:
+		return ErrRouteAttachRefused
+	}
 }
 
 // Close forwards one terminal Host route close to Central.

@@ -1003,11 +1003,70 @@ mod tests {
             );
             digest_of.insert(name.to_owned(), digest);
         }
-        for pair in vectors["must_differ"].as_array().expect("must_differ") {
+        for pair in vectors
+            .get("must_differ")
+            .and_then(|value| value.as_array())
+            .into_iter()
+            .flatten()
+        {
             let left = pair[0].as_str().unwrap();
             let right = pair[1].as_str().unwrap();
             assert_ne!(digest_of[left], digest_of[right], "{left} vs {right}");
         }
+    }
+
+    #[test]
+    fn routed_approval_digest_matches_public_vectors() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../proto/v1/approval_digest_v2_vectors.json"
+        ))
+        .expect("routed approval digest vectors");
+        let cases = vectors["cases"].as_array().expect("cases");
+        let mut digest_of = std::collections::HashMap::new();
+        for case in cases {
+            let fields = &case["fields"];
+            let digest = approval_digest(
+                fields["approval_id"].as_str().unwrap(),
+                fields["session_id"].as_str().unwrap(),
+                fields["tool_name"].as_str().unwrap(),
+                fields["call_id"].as_str().unwrap(),
+                fields["reason"].as_str().unwrap(),
+                fields["review_action"].as_str().unwrap_or(""),
+                fields["review_target"].as_str().unwrap_or(""),
+                fields["review_impact"].as_str().unwrap_or(""),
+                fields["review_availability"]
+                    .as_str()
+                    .unwrap_or("unavailable"),
+                fields["version"].as_i64().unwrap(),
+                fields["expires_at_unix_ms"].as_i64().unwrap(),
+            );
+            let name = case["name"].as_str().unwrap();
+            assert_eq!(
+                hex::encode(digest),
+                case["digest_hex"].as_str().unwrap(),
+                "routed vector {name}"
+            );
+            digest_of.insert(name.to_owned(), digest);
+        }
+        for pair in vectors
+            .get("must_differ")
+            .and_then(|value| value.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let left = pair[0].as_str().unwrap();
+            let right = pair[1].as_str().unwrap();
+            assert_ne!(digest_of[left], digest_of[right], "{left} vs {right}");
+        }
+        // A changed review fact must change the canonical value.
+        assert_ne!(
+            approval_digest(
+                "appr", "sess", "Write", "call", "reason", "a", "b", "c", "complete", 3, 1
+            ),
+            approval_digest(
+                "appr", "sess", "Write", "call", "reason", "a", "b2", "c", "complete", 3, 1
+            )
+        );
     }
 
     #[test]

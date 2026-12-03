@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/whalerein/whalerein/access/internal/auth"
+	"github.com/whalerein/whalerein/access/internal/payload"
 	"github.com/whalerein/whalerein/access/internal/store"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 )
@@ -81,5 +82,104 @@ func TestAttachmentPartExpiryUsesParentDeadline(t *testing.T) {
 	}
 	if reservation.ExpiresAtUnixMs != request.ExpiresAtUnixMs {
 		t.Fatalf("expiry = %d, want parent deadline %d", reservation.ExpiresAtUnixMs, request.ExpiresAtUnixMs)
+	}
+}
+
+// attachmentPartObjectFixture stores one reserved attachment part whose App
+// session belongs to the Host that reserved it, not to the reading CLI Device.
+func attachmentPartObjectFixture(metadata *fakeStore, payloads *fakePayloads) store.PayloadObject {
+	object := testObject()
+	object.Purpose = whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_ATTACHMENT_PART.String()
+	object.PartID = "part-1"
+	object.RequestID = ""
+	metadata.objects[object.ObjectID] = object
+	payloads.object = payload.Object{
+		ObjectID: object.ObjectID, OwnerID: object.OwnerID, Length: object.Length,
+		Digest: object.Digest, ExpiresAt: object.ExpiresAt,
+		Purpose: object.Purpose, PartID: object.PartID,
+	}
+	return object
+}
+
+// TestAttachmentPartDeviceReadAllowsEmptySession covers the CLI relay-object
+// GET: the Host reserved the part under its login session, but the Device
+// bearer resolved by Access is not session scoped.
+func TestAttachmentPartDeviceReadAllowsEmptySession(t *testing.T) {
+	service, authority, metadata, payloads := newTestService(t, true)
+	metadata.grant = testGrant()
+	object := attachmentPartObjectFixture(metadata, payloads)
+	authority.identity = auth.Identity{DeviceID: "device-1"}
+
+	result, err := service.Fetch(context.Background(), ObjectRequest{
+		ObjectID: object.ObjectID, RelayVersion: Epoch, BearerToken: "device-token",
+	})
+	if err != nil {
+		t.Fatalf("attachment-part bearer read: %v", err)
+	}
+	_ = result.Body.Close()
+	if len(payloads.opened) != 1 {
+		t.Fatalf("attachment-part read opened %d objects, want 1", len(payloads.opened))
+	}
+}
+
+// TestNonAttachmentDeviceReadRequiresMatchingSession keeps every other purpose
+// strict even when the Device and Host match.
+func TestNonAttachmentDeviceReadRequiresMatchingSession(t *testing.T) {
+	service, authority, metadata, payloads := newTestService(t, true)
+	metadata.grant = testGrant()
+	object := testObject()
+	object.Purpose = whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT.String()
+	object.PartID = ""
+	metadata.objects[object.ObjectID] = object
+	authority.identity = auth.Identity{DeviceID: "device-1"}
+
+	if _, err := service.Fetch(context.Background(), ObjectRequest{
+		ObjectID: object.ObjectID, RelayVersion: Epoch, BearerToken: "device-token",
+	}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("non-attachment session mismatch = %v, want forbidden", err)
+	}
+	if len(payloads.opened) != 0 {
+		t.Fatal("session mismatch released attachment bytes")
+	}
+}
+
+// TestAttachmentPartDeviceReadStillRequiresLiveGrant proves the attachment
+// exception never bypasses device/host/grant scope.
+func TestAttachmentPartDeviceReadStillRequiresLiveGrant(t *testing.T) {
+	service, authority, metadata, payloads := newTestService(t, true)
+	metadata.grant = testGrant()
+	object := attachmentPartObjectFixture(metadata, payloads)
+	authority.identity = auth.Identity{DeviceID: "device-1"}
+	request := ObjectRequest{
+		ObjectID: object.ObjectID, RelayVersion: Epoch, BearerToken: "device-token",
+	}
+
+	metadata.grant = testGrant()
+	metadata.grant.Active = false
+	if _, err := service.Fetch(context.Background(), request); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("inactive grant = %v, want forbidden", err)
+	}
+
+	metadata.grant = testGrant()
+	metadata.grant.RevocationGeneration++
+	if _, err := service.Fetch(context.Background(), request); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("revoked grant revision = %v, want forbidden", err)
+	}
+
+	metadata.grant = testGrant()
+	authority.identity = auth.Identity{DeviceID: "device-2"}
+	if _, err := service.Fetch(context.Background(), request); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("foreign device = %v, want forbidden", err)
+	}
+
+	metadata.grant = testGrant()
+	authority.identity = auth.Identity{DeviceID: "device-1"}
+	authority.authorizeErr = auth.ErrForbidden
+	if _, err := service.Fetch(context.Background(), request); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("host authorization denial = %v, want forbidden", err)
+	}
+
+	if len(payloads.opened) != 0 {
+		t.Fatal("denied attachment-part read released bytes")
 	}
 }

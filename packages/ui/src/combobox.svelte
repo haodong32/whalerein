@@ -1,0 +1,71 @@
+<script lang="ts">
+  import { Combobox } from 'bits-ui';
+  import { Check, Search } from '@lucide/svelte';
+  let {
+    value = $bindable(''),
+    options,
+    label,
+    placeholder = '',
+    emptyLabel,
+    disabled = false
+  }: {
+    value?: string;
+    options: { value: string; label: string; disabled?: boolean }[];
+    label: string;
+    placeholder?: string;
+    emptyLabel: string;
+    disabled?: boolean;
+  } = $props();
+  let anchor: HTMLDivElement | undefined = $state();
+  let query = $state('');
+  let open = $state(false);
+  const filtered = $derived(
+    options.filter((o) => o.label.toLocaleLowerCase().includes(query.toLocaleLowerCase()))
+  );
+</script>
+
+<Combobox.Root
+  type="single"
+  bind:open
+  bind:value
+  {disabled}
+  onOpenChange={(open) => {
+    if (!open) query = '';
+  }}
+>
+  <div class="wr-input-shell" data-disabled={disabled || undefined} bind:this={anchor}>
+    <Combobox.Input
+      aria-label={label}
+      {placeholder}
+      oninput={(e) => {
+        query = e.currentTarget.value;
+        if (!query) value = '';
+        open = true;
+      }}
+    /><Combobox.Trigger class="wr-icon-button wr-combobox-trigger" aria-label={label}>
+      <Search size={16} aria-hidden="true" />
+    </Combobox.Trigger>
+  </div>
+  <Combobox.Portal>
+    <Combobox.Content
+      customAnchor={anchor}
+      align="start"
+      class="wr-floating wr-select-content"
+      sideOffset={6}
+      collisionPadding={12}
+    >
+      <Combobox.Viewport class="wr-select-options">
+        {#each filtered as option}<Combobox.Item
+            class="wr-menu-item"
+            value={option.value}
+            label={option.label}
+            disabled={option.disabled}
+          >
+            {option.label}{#if option.value === value}<Check size={16} />{/if}
+          </Combobox.Item>{:else}<p class="wr-field-help" style="padding: 8px">
+            {emptyLabel}
+          </p>{/each}
+      </Combobox.Viewport>
+    </Combobox.Content>
+  </Combobox.Portal>
+</Combobox.Root>

@@ -5,12 +5,9 @@ must never be guessed. Without a Host selector the decision fails closed, and an
 explicit `--host` routes to exactly that Host.
 """
 
-import uuid
-from pathlib import Path
-
 import pytest
 
-from environment import ROOT, Process, http, wait
+from journey_helpers import SecondHost
 
 pytestmark = pytest.mark.chain
 
@@ -26,43 +23,14 @@ def _resolve_args(approval):
     )
 
 
-def _start_second_host(scenario):
-    """Start one more independent FakeDSH authority and plugin for a new Host."""
-    directory = scenario.directory / "second-host"
-    directory.mkdir()
-    socket = directory / "dsh.sock"
-    authority = Process(
-        ["node", str(ROOT / "tests/integration/fixtures/dsh.mjs")],
-        directory,
-        {"WHALEREIN_DSH_SOCKET": str(socket)},
-    )
-    scenario.processes.append(authority)
-    wait(lambda: socket.exists(), process=authority)
-    host = "host-" + uuid.uuid4().hex[:12]
-    plugin = Process(
-        ["node", str(ROOT / "tests/integration/fixtures/plugin.mjs")],
-        directory,
-        {
-            "WHALEREIN_DSH_SOCKET": str(socket),
-            "WHALEREIN_MQTT_URL": getattr(scenario, "tls_url", "mqtt://127.0.0.1:1883"),
-            "WHALEREIN_HOST_ID": host,
-            "WHALEREIN_HOST_TOKEN": scenario.env["WHALEREIN_HOST_PROVISIONING_TOKEN"],
-            "WHALEREIN_STATE_DIR": str(directory / "plugin"),
-            "WHALEREIN_HOST_CREDENTIAL_FILE": str(directory / "credentials.json"),
-        },
-    )
-    scenario.processes.append(plugin)
-    wait(lambda: "plugin ready" in Path(plugin.output.name).read_text())
-    return host
-
-
 @pytest.mark.description(
     "With two authorized Hosts an approval decision uses the selected default Host or an explicit override and cannot cross Host scope."
 )
 def test_multihost_approval_uses_default_and_honours_explicit_host(scenario, paired_device):
-    second_host = _start_second_host(scenario)
-    invitation = http("/v1/pairing/invitations", {"hostId": second_host}, scenario.admin)
-    paired_device.pair(invitation["pairingUri"])
+    other = SecondHost(scenario, suffix="approval")
+    scenario.processes.extend((other.authority, other.plugin))
+    other.pair(paired_device)
+    second_host = other.host
     device = paired_device
     session = scenario.dsh.create_session()
     device.sessions(scenario.host)

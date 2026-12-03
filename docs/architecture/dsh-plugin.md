@@ -3,8 +3,39 @@
 [Overview](../architecture.md) · [Shared Host](../../host/runtime/README.md) ·
 [Contract](harness-contract.md) · [Setup](../../host/dsh/README.md)
 
-The DSH package is the current Harness connector. It owns Cordis lifecycle,
-settings and all native DSH interpretation. `whalerein-host` owns the reusable
+## DSH App Server
+
+[`@whalerein/dsh-app-server`](../../packages/dsh-app-server/README.md) is a
+standalone, zero-dependency Node.js 26 LTS Cordis plugin exposing DSH sessions,
+watches, models, pending queues, approvals, interactive questions and chunked
+attachment reads over one local duplex NDJSON JSON-RPC 2.0 stream (`8 MiB` frame
+limit).
+
+- **Discovery & transport**: owner-only `0700` non-symlink runtime directory
+  (macOS `~/.dsh-as/*.sock`, Linux `${XDG_RUNTIME_DIR:-$HOME/.cache}/dsh-as/*.sock`,
+  Windows `%LOCALAPPDATA%\dsh-app-server\run\*.pipe` backed by an Owner-DACL
+  named pipe helper; overrideable via `DSH_APP_SERVER_RUN_DIR`). Each live
+  process binds its own `0600` endpoint; opt-in loopback TCP requires an
+  owner-only bearer token.
+- **Handshake & fencing**: `initialize` (`protocol_version = 1`) returns durable
+  `profile_id`, ephemeral `incarnation_id`, `profile_dir`, `dsh_home` and live
+  `capabilities`. Mutating RPCs accept `expected_incarnation_id`; `ping` checks
+  liveness.
+- **Isolation & arbitration**: each client owns a bounded watch buffer (overflow
+  emits `session.gap` only for that client; control responses evict watch events
+  before dropping the socket), fair approval arbitration races local UI against
+  all subscribed clients with `(guard, version)`, disconnect cleans up only the
+  departing client's resources, and attachment pulls stream bounded chunks with
+  last-offset retry and terminal SHA-256.
+
+See the [package README](../../packages/dsh-app-server/README.md) for
+installation and Windows packaging, and [WhaleRein Hub](hub.md) for Hub's Rust
+DSH adapter. The direct DSH Host connector below runs as a separate entry point.
+
+## Direct DSH Host connector
+
+The `host/dsh` package owns its Cordis lifecycle, settings and native DSH
+interpretation. `whalerein-host` owns the reusable
 protocol endpoint, networking, cryptography, watched publication and state.
 
 The package root exposes Cordis lifecycle, `createHost` and `resolveConfig`.

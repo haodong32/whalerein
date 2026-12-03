@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/whalerein/whalerein/access/internal/payload"
 	"github.com/whalerein/whalerein/access/internal/relay"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
@@ -32,8 +33,10 @@ type fakeRelay struct {
 	finishErr    error
 	fetchResult  relay.FetchResult
 	fetchErr     error
+	verifyErr    error
 	deleteResult relay.DeleteResult
 	deleteErr    error
+	fenceErr     error
 
 	lastReserve relay.ReserveRequest
 	lastUpload  relay.UploadRequest
@@ -41,7 +44,9 @@ type fakeRelay struct {
 	uploadBody  []byte
 	lastFinish  relay.FinishRequest
 	lastFetch   relay.ObjectRequest
+	lastVerify  relay.ObjectRequest
 	lastDelete  relay.ObjectRequest
+	lastFence   relay.FenceRequest
 }
 
 func (f *fakeRelay) Reserve(_ context.Context, request relay.ReserveRequest) (relay.Reservation, error) {
@@ -80,6 +85,16 @@ func (f *fakeRelay) Fetch(_ context.Context, request relay.ObjectRequest) (relay
 func (f *fakeRelay) Delete(_ context.Context, request relay.ObjectRequest) (relay.DeleteResult, error) {
 	f.lastDelete = request
 	return f.deleteResult, f.deleteErr
+}
+
+func (f *fakeRelay) Verify(_ context.Context, request relay.ObjectRequest) error {
+	f.lastVerify = request
+	return f.verifyErr
+}
+
+func (f *fakeRelay) Fence(_ context.Context, request relay.FenceRequest) error {
+	f.lastFence = request
+	return f.fenceErr
 }
 
 func newRelayFixture(t *testing.T) (*apiFixture, *fakeRelay) {
@@ -305,6 +320,54 @@ func TestRelayFetchRequiresEpoch(t *testing.T) {
 	assertError(t, recorder, http.StatusBadRequest, whalereinv1.ErrorCode_protocol_version_incompatible)
 }
 
+func TestRelayVerifyRouteReturnsNoContentWithoutProviderDetails(t *testing.T) {
+	f, fake := newRelayFixture(t)
+	headers := map[string]string{
+		RelayEpochHeader:         "6",
+		RelayHostSignedAtHeader:  "1700000000000",
+		RelayHostSignatureHeader: base64.RawURLEncoding.EncodeToString([]byte("signature")),
+		RelayHostIDHeader:        "h1",
+		RelayOwnerNodeHeader:     "node-1",
+	}
+	recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost,
+		"/v1/relay/objects/"+relayTestObjectID+"/verify", nil, headers)
+	if recorder.Code != http.StatusNoContent {
+		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if recorder.Body.Len() != 0 {
+		t.Fatalf("verify response carried provider detail: %q", recorder.Body.String())
+	}
+	if fake.lastVerify.ObjectID != relayTestObjectID ||
+		fake.lastVerify.RelayVersion != relay.Epoch ||
+		fake.lastVerify.SignedAtUnixMs != 1_700_000_000_000 ||
+		string(fake.lastVerify.Signature) != "signature" ||
+		fake.lastVerify.HostID != "h1" ||
+		fake.lastVerify.OwnerNode != "node-1" {
+		t.Fatalf("verify request = %+v", fake.lastVerify)
+	}
+	if got := recorder.Header().Get("Location"); got != "" {
+		t.Fatalf("verify response exposed a location: %q", got)
+	}
+
+	// A missing provider object is the only absence status; the wire error
+	// carries no object id, URL or provider text.
+	fake.verifyErr = relay.ErrNotFound
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost,
+		"/v1/relay/objects/"+relayTestObjectID+"/verify", nil, headers)
+	assertError(t, recorder, http.StatusNotFound, whalereinv1.ErrorCode_not_found)
+	if strings.Contains(recorder.Body.String(), relayTestObjectID) || strings.Contains(recorder.Body.String(), "http") {
+		t.Fatalf("not-found response leaked provider detail: %s", recorder.Body.String())
+	}
+
+	// Every object route requires the epoch header before authentication.
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost,
+		"/v1/relay/objects/"+relayTestObjectID+"/verify", nil, map[string]string{
+			RelayHostSignedAtHeader:  "1700000000000",
+			RelayHostSignatureHeader: base64.RawURLEncoding.EncodeToString([]byte("signature")),
+		})
+	assertError(t, recorder, http.StatusBadRequest, whalereinv1.ErrorCode_protocol_version_incompatible)
+}
+
 func TestRelayDeleteRoute(t *testing.T) {
 	f, fake := newRelayFixture(t)
 	recorder := doRequest(t, f.server.PublicHandler(), http.MethodDelete,
@@ -369,6 +432,8 @@ func TestRelayErrorMappingAndDisabledCapability(t *testing.T) {
 		{"expired", relay.ErrExpired, http.StatusGone, whalereinv1.ErrorCode_expired, ""},
 		{"too large", relay.ErrTooLarge, http.StatusRequestEntityTooLarge, whalereinv1.ErrorCode_payload_too_large, ""},
 		{"quota", relay.ErrQuota, http.StatusTooManyRequests, whalereinv1.ErrorCode_rate_limited, "quota_exceeded"},
+		{"verify rate limited", relay.ErrRateLimited, http.StatusTooManyRequests, whalereinv1.ErrorCode_rate_limited, "verify_rate_limited"},
+		{"fence rate limited", relay.ErrFenceRateLimited, http.StatusTooManyRequests, whalereinv1.ErrorCode_rate_limited, "fence_rate_limited"},
 		{"pressure", relay.ErrPressure, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, "storage_pressure"},
 		{"unavailable", relay.ErrUnavailable, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, ""},
 		{"backend mismatch", relay.ErrBackendMismatch, http.StatusConflict, whalereinv1.ErrorCode_conflict, "backend_mismatch"},
@@ -539,5 +604,119 @@ func TestRelayFetchS3PlanJSONShape(t *testing.T) {
 		"/v1/relay/objects/"+relayTestObjectID, nil, headers)
 	if first.Body.String() != second.Body.String() {
 		t.Fatalf("plan JSON is not deterministic: %s vs %s", first.Body.String(), second.Body.String())
+	}
+}
+
+// TestRelayAttachmentFenceRoute proves the fence route decodes its JSON body,
+// passes the signature through, and never echoes the new generation.
+func TestRelayAttachmentFenceRoute(t *testing.T) {
+	f, fake := newRelayFixture(t)
+	body := []byte(`{"host_id":"h1","scope":"session-a","signed_at_unix_ms":1700000000000,"signature":"` +
+		base64.RawURLEncoding.EncodeToString([]byte("signature")) + `"}`)
+	recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost,
+		"/v1/relay/attachments/fence", body, map[string]string{RelayEpochHeader: "6"})
+	if recorder.Code != http.StatusNoContent {
+		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if recorder.Body.Len() != 0 {
+		t.Fatalf("fence response carried a body: %q", recorder.Body.String())
+	}
+	if fake.lastFence.HostID != "h1" || fake.lastFence.Scope != "session-a" ||
+		fake.lastFence.RelayVersion != relay.Epoch ||
+		fake.lastFence.SignedAtUnixMs != 1_700_000_000_000 ||
+		string(fake.lastFence.Signature) != "signature" {
+		t.Fatalf("fence request = %+v", fake.lastFence)
+	}
+
+	fake.fenceErr = relay.ErrUnauthorized
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost,
+		"/v1/relay/attachments/fence", body, map[string]string{RelayEpochHeader: "6"})
+	assertError(t, recorder, http.StatusUnauthorized, whalereinv1.ErrorCode_unauthorized)
+
+	fake.fenceErr = relay.ErrForbidden
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost,
+		"/v1/relay/attachments/fence", body, map[string]string{RelayEpochHeader: "6"})
+	assertError(t, recorder, http.StatusForbidden, whalereinv1.ErrorCode_forbidden)
+
+	fake.fenceErr = relay.ErrFenceRateLimited
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost,
+		"/v1/relay/attachments/fence", body, map[string]string{RelayEpochHeader: "6"})
+	assertError(t, recorder, http.StatusTooManyRequests, whalereinv1.ErrorCode_rate_limited)
+
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost,
+		"/v1/relay/attachments/fence", body, nil)
+	assertError(t, recorder, http.StatusBadRequest, whalereinv1.ErrorCode_protocol_version_incompatible)
+
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost,
+		"/v1/relay/attachments/fence", []byte(`not-json`), map[string]string{RelayEpochHeader: "6"})
+	assertError(t, recorder, http.StatusBadRequest, whalereinv1.ErrorCode_invalid_argument)
+}
+
+// TestHTTPMetricsCarryRouteAndInboundTrace proves HTTP metrics are attributable
+// to a bounded route pattern and that the inbound x-whalerein-trace-id header is
+// reused instead of replaced.
+func TestHTTPMetricsCarryRouteAndInboundTrace(t *testing.T) {
+	f, _ := newRelayFixture(t)
+	metrics := f.server.deps.Metrics
+	headers := map[string]string{
+		RelayEpochHeader:         "6",
+		RelayHostSignedAtHeader:  "1700000000000",
+		RelayHostSignatureHeader: base64.RawURLEncoding.EncodeToString([]byte("signature")),
+		"x-whalerein-trace-id":   "inbound-trace-123",
+	}
+	recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost,
+		"/v1/relay/objects/"+relayTestObjectID+"/verify", nil, headers)
+	if recorder.Code != http.StatusNoContent {
+		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if got := recorder.Header().Get("X-Whalerein-Trace-Id"); got != "inbound-trace-123" {
+		t.Fatalf("trace id = %q, want the inbound value", got)
+	}
+	route := "/v1/relay/objects/{object_id}/verify"
+	if got := testutil.ToFloat64(metrics.HTTPRouteResponses.WithLabelValues(route, "2xx")); got != 1 {
+		t.Fatalf("route 2xx responses = %v, want 1", got)
+	}
+
+	// An unknown path is still labelled with a bounded token, never the raw
+	// caller-supplied path.
+	doRequest(t, f.server.PublicHandler(), http.MethodGet, "/no/such/path", nil, nil)
+	if got := testutil.ToFloat64(metrics.HTTPRouteResponses.WithLabelValues("unmatched", "4xx")); got != 1 {
+		t.Fatalf("unmatched requests = %v, want 1", got)
+	}
+}
+
+// TestRelayReserveCarriesAttachmentScopeHeader proves the reservation route
+// forwards the bounded Host conversation scope for attachment parts. The proto
+// message cannot carry the additive field, so the header is the transport.
+func TestRelayReserveCarriesAttachmentScopeHeader(t *testing.T) {
+	f, fake := newRelayFixture(t)
+	body := &whalereinv1.RelayObjectReserveRequest{
+		RelayVersion: relay.Epoch, HostId: "h1", DeviceId: "d1", SessionId: "s1",
+		ChannelId:       "c1",
+		Purpose:         whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_ATTACHMENT_PART,
+		PartId:          "part-1",
+		CiphertextBytes: 4, Sha256: []byte("digest"),
+		ExpiresAtUnixMs: 2, SignedAtUnixMs: 1, Signature: []byte("signature"),
+	}
+	data, err := protojson.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/relay/objects", data,
+		map[string]string{RelayAttachmentScopeHeader: "session-a"})
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if fake.lastReserve.AttachmentScope != "session-a" {
+		t.Fatalf("attachment scope = %q, want session-a", fake.lastReserve.AttachmentScope)
+	}
+
+	// An absent header stays empty instead of inventing a fenceable scope.
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/relay/objects", data, nil)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if fake.lastReserve.AttachmentScope != "" {
+		t.Fatalf("absent scope = %q, want empty", fake.lastReserve.AttachmentScope)
 	}
 }

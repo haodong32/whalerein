@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/whalerein/whalerein/access/internal/broker"
+	"github.com/whalerein/whalerein/access/internal/config"
 	"github.com/whalerein/whalerein/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/access/internal/observation"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
@@ -82,7 +83,7 @@ func TestQueryInlineEmitsAdmissionForwardReply(t *testing.T) {
 	result := &whalereinv1.HostResult{
 		RequestId: "request-1", HostId: testHost, DeviceId: testDevice,
 		Status: whalereinv1.OnlineStatus_succeeded, ChannelId: "channel-1",
-		ResultBody: []byte("answer"), ProtocolVersion: 1, RelayVersion: broker.RelayEpoch,
+		ResultBody: []byte("answer"), ProtocolVersion: config.MinSupportedProtocolVersion, RelayVersion: broker.RelayEpoch,
 	}
 	expiry := uint32(20)
 	message := broker.Message{Topic: broker.ResultTopic(testHost), Payload: mustMarshal(t, result)}

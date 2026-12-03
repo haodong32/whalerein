@@ -353,11 +353,15 @@ func splitStatements(raw string) []string {
 
 // Host is one registered host.
 type Host struct {
-	HostID          string
-	Fingerprint     string
-	ProtocolVersion uint32
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	HostID                  string
+	Fingerprint             string
+	ProtocolVersion         uint32
+	CreatedAt               time.Time
+	UpdatedAt               time.Time
+	DisplayName             string
+	AgentCount              uint32
+	ConnectedClients        uint32
+	SummaryReceivedAtUnixMs int64
 }
 
 // HostDirectory is the Host-owned display metadata returned by a pre-pair

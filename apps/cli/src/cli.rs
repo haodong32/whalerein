@@ -22,12 +22,29 @@ impl From<Delivery> for whalerein_core::api::DeliveryMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum LoginEnvironment {
+    Production,
+    Staging,
+    Local,
+}
+
+impl From<LoginEnvironment> for whalerein_core::api::Environment {
+    fn from(value: LoginEnvironment) -> Self {
+        match value {
+            LoginEnvironment::Production => Self::Production,
+            LoginEnvironment::Staging => Self::Staging,
+            LoginEnvironment::Local => Self::Local,
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "whalerein",
     version,
     about = "WhaleRein remote-control client",
-    after_help = "Create ~/.whalerein/config.toml or select a file with --config:\n  version = 1\n  service = \"whalerein_cloud\"\n  data_dir = \"./cloud\"\n\nCloud: login → host list → host connect HOST → session list → session send ID TEXT.\nStandalone: use service = \"standalone\" and a fresh data_dir, then run host connect --invite-stdin."
+    after_help = "Start with `whalerein login` (production) or `whalerein login --environment local`.\nThen run: host list → host connect HOST → session list → session send SESSION TEXT.\nStandalone: select a Standalone configuration and run host connect --invite-stdin."
 )]
 pub struct Cli {
     /// Emit the stable `{schema:"whalerein/client/v1", command, data|error}` object.
@@ -52,6 +69,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub yes: bool,
 
+    /// Select a named profile. Otherwise use the last profile selected by login.
+    #[arg(long, global = true, value_name = "NAME", conflicts_with = "config")]
+    pub profile: Option<String>,
+
     /// Select the client TOML file (default ~/.whalerein/config.toml).
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
@@ -68,13 +89,25 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 enum AccountArgs {
     /// Sign in to the selected WhaleRein Cloud environment in a browser.
-    Login,
+    Login {
+        /// Cloud environment for a new profile. Defaults to production.
+        #[arg(long, value_enum)]
+        environment: Option<LoginEnvironment>,
+    },
+    /// Switch the default named client profile.
+    Profile {
+        #[command(subcommand)]
+        action: ProfileAction,
+    },
     /// Clear this instance's Cloud sign-in.
     Logout,
     /// Inspect configuration, sign-in and Device access.
     Status,
-    /// Show the paired Access address and local unfinished command counts.
+    /// Show the Host runtime snapshot and local unfinished command counts.
     Doctor {
+        /// Select the Host whose canonical runtime snapshot is rendered.
+        #[arg(long, value_name = "HOST_ID")]
+        host: Option<String>,
         /// Remove the last failure's local diagnostic metadata.
         #[arg(long, conflicts_with = "export")]
         clear_diagnostics: bool,
@@ -84,35 +117,55 @@ enum AccountArgs {
         #[arg(long, value_name = "FILE")]
         export: Option<PathBuf>,
     },
+    /// Inspect or revoke Cloud app sign-ins.
     Account {
         #[command(subcommand)]
         action: CloudAccountArgs,
     },
+    /// Find, connect to, and inspect Hosts.
     Host {
         #[command(subcommand)]
         action: HostArgs,
     },
+    /// Find the Agents shared by a Host.
+    Agent {
+        #[command(subcommand)]
+        action: AgentArgs,
+    },
+    /// Find, create, and work with conversations.
     Session {
         #[command(subcommand)]
         action: SessionArgs,
     },
+    /// Manage this client installation and its Host access.
     Device {
         #[command(subcommand)]
         action: DeviceArgs,
     },
+    /// Inspect or recover a previously submitted operation.
     Operation {
         #[command(subcommand)]
         action: OperationArgs,
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum ProfileAction {
+    /// Use an existing profile for subsequent commands.
+    Use { name: String },
+}
+
 impl AccountArgs {
     fn into_command(self) -> (Command, Option<String>) {
         match self {
-            Self::Login => (Command::Login, None),
+            Self::Login { environment } => (Command::Login { environment }, None),
+            Self::Profile {
+                action: ProfileAction::Use { name },
+            } => (Command::UseProfile { name }, None),
             Self::Logout => (Command::Logout, None),
             Self::Status => (Command::AccountStatus, None),
             Self::Doctor {
+                host,
                 clear_diagnostics,
                 export,
             } => (
@@ -120,7 +173,7 @@ impl AccountArgs {
                     clear_diagnostics,
                     export,
                 },
-                None,
+                host,
             ),
             Self::Account { action } => (
                 match action {
@@ -131,6 +184,10 @@ impl AccountArgs {
                 None,
             ),
             Self::Host { action } => action.into_command(),
+            Self::Agent { action } => match action {
+                AgentArgs::List { host } => (Command::AgentList, host),
+                AgentArgs::Show { agent, host } => (Command::AgentShow { agent }, host),
+            },
             Self::Session { action } => action.into_command(),
             Self::Device { action } => action.into_command(),
             Self::Operation { action } => action.into_command(),
@@ -155,12 +212,10 @@ enum CloudAccountArgs {
 enum HostArgs {
     /// List Hosts for the selected Cloud or Standalone profile.
     List,
-    /// Connect a Cloud Host by ID or read a Standalone invitation from stdin.
+    /// Connect a Host or read a Standalone invitation from stdin.
     Connect {
-        #[arg(
-            required_unless_present = "invite_stdin",
-            conflicts_with = "invite_stdin"
-        )]
+        /// Host ID or unique name. Defaults to the sole connectable Cloud Host.
+        #[arg(conflicts_with = "invite_stdin", value_name = "HOST")]
         host: Option<String>,
         #[arg(long)]
         invite_stdin: bool,
@@ -177,12 +232,34 @@ enum HostArgs {
         #[arg(long, value_name = "HOST_ID")]
         host: Option<String>,
     },
+    /// Show one Host's live Agent catalog and connected-client count.
+    Show {
+        #[arg(long, value_name = "HOST_ID")]
+        host: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AgentArgs {
+    /// List Agents shared by one Host.
+    List {
+        #[arg(long, value_name = "HOST_ID")]
+        host: Option<String>,
+    },
+    /// Show one Agent by its stable id or exact name.
+    Show {
+        #[arg(value_name = "AGENT")]
+        agent: String,
+        #[arg(long, value_name = "HOST_ID")]
+        host: Option<String>,
+    },
 }
 
 impl HostArgs {
     fn into_command(self) -> (Command, Option<String>) {
         match self {
             Self::List => (Command::Hosts, None),
+            Self::Show { host } => (Command::HostShow, host),
             Self::Connect {
                 host,
                 invite_stdin,
@@ -210,11 +287,20 @@ enum SessionArgs {
         /// Select the Host for this operation.
         #[arg(long, value_name = "HOST_ID")]
         host: Option<String>,
-        /// Include sessions the source reports as archived.
+        /// Filter to one shared Agent.
+        #[arg(long = "agent", value_name = "AGENT")]
+        instance: Option<String>,
+        /// Include archived sessions and remove the default display limit.
         #[arg(long)]
         all: bool,
+        /// Match a case-insensitive title substring.
+        #[arg(long, value_name = "TITLE")]
+        search: Option<String>,
+        /// Maximum number of matching sessions to show.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        limit: Option<u32>,
     },
-    /// Create or reuse a session according to the host's DSH rules.
+    /// Create or reuse a session on the selected Agent.
     Create {
         #[arg(long, conflicts_with = "workspace")]
         cwd: Option<String>,
@@ -224,11 +310,14 @@ enum SessionArgs {
         preset: Option<String>,
         #[arg(long)]
         session_id: Option<String>,
+        /// Create on one shared Agent. Required when several Agents are eligible.
+        #[arg(long = "agent", value_name = "AGENT")]
+        instance: Option<String>,
         /// Select the Host for this operation.
         #[arg(long, value_name = "HOST_ID")]
         host: Option<String>,
     },
-    /// Fill the local event cache from the host (gap fill or snapshot).
+    /// Show a session's title, Agent, and current status.
     Show {
         #[arg(value_name = "SESSION_ID")]
         session: String,
@@ -267,7 +356,7 @@ enum SessionArgs {
     /// Download one verified attachment reference shown by `session history`.
     Download {
         /// Opaque attachment reference shown by `session history`.
-        #[arg(value_name = "REFERENCE")]
+        #[arg(index = 2, value_name = "REFERENCE")]
         reference: String,
         /// Destination directory for the verified file.
         #[arg(long, value_name = "DIR")]
@@ -284,8 +373,8 @@ enum SessionArgs {
         /// Select the Host that owns the attachment.
         #[arg(long, value_name = "HOST_ID")]
         host: Option<String>,
-        /// Session identity that owns the attachment (required by the save action).
-        #[arg(long, value_name = "SESSION_ID", required = true)]
+        /// Session identity that owns the attachment.
+        #[arg(index = 1, value_name = "SESSION_ID")]
         session: String,
     },
     /// Fork the latest completed turn; the child shares the working directory.
@@ -305,8 +394,17 @@ enum SessionArgs {
         delivery: Delivery,
         /// Message text. It is sent, never logged or echoed. A text that starts
         /// with `-` is accepted; use `--` if it could also be read as a flag.
-        #[arg(allow_negative_numbers = true)]
-        text: String,
+        #[arg(allow_negative_numbers = true, conflicts_with_all = ["stdin", "file"], required_unless_present_any = ["stdin", "file", "image"])]
+        text: Option<String>,
+        /// Read the message from standard input until EOF.
+        #[arg(long, conflicts_with = "file")]
+        stdin: bool,
+        /// Read the message from a UTF-8 file.
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+        /// Attach a local image. Repeat for up to four images.
+        #[arg(long, value_name = "PATH", action = clap::ArgAction::Append)]
+        image: Vec<String>,
         /// Return the submission receipt without waiting for a reply.
         #[arg(long)]
         detach: bool,
@@ -320,7 +418,7 @@ enum SessionArgs {
         #[arg(long, value_name = "HOST_ID")]
         host: Option<String>,
     },
-    /// Stream session output events.
+    /// Stream session output from an Agent that supports live watch.
     Watch {
         #[arg(value_name = "SESSION_ID")]
         session: String,
@@ -362,6 +460,9 @@ enum SessionArgs {
         /// Select the Host for this operation.
         #[arg(long, value_name = "HOST_ID")]
         host: Option<String>,
+        /// Read the catalog of one shared Agent.
+        #[arg(long = "agent", value_name = "AGENT")]
+        instance: Option<String>,
     },
     /// Inspect or change a session's model.
     Model {
@@ -386,10 +487,19 @@ enum SessionArgs {
 impl SessionArgs {
     fn into_command(self) -> (Command, Option<String>) {
         match self {
-            Self::List { host, all } => (
+            Self::List {
+                host,
+                instance,
+                all,
+                search,
+                limit,
+            } => (
                 Command::Sessions {
                     host: String::new(),
+                    instance,
                     all,
+                    search,
+                    limit,
                 },
                 host,
             ),
@@ -398,6 +508,7 @@ impl SessionArgs {
                 workspace,
                 preset,
                 session_id,
+                instance,
                 host,
             } => (
                 Command::SessionCreate {
@@ -406,6 +517,7 @@ impl SessionArgs {
                     workspace,
                     preset,
                     session_id,
+                    instance,
                 },
                 host,
             ),
@@ -453,6 +565,9 @@ impl SessionArgs {
                 session,
                 delivery,
                 text,
+                stdin,
+                file,
+                image,
                 detach,
                 timeout,
                 operation_id,
@@ -461,7 +576,10 @@ impl SessionArgs {
                 Command::Send {
                     session,
                     delivery,
-                    text,
+                    text: text.unwrap_or_default(),
+                    stdin,
+                    file,
+                    image,
                     detach,
                     timeout,
                     operation_id,
@@ -495,9 +613,10 @@ impl SessionArgs {
                 host,
             ),
             Self::Interrupt { session, host } => (Command::Interrupt { session }, host),
-            Self::Models { host } => (
+            Self::Models { host, instance } => (
                 Command::Models {
                     host: String::new(),
+                    instance,
                 },
                 host,
             ),
@@ -520,7 +639,7 @@ enum ApprovalArgs {
     /// List pending tool approvals for a session, or read one approval's state.
     List {
         /// List pending approvals for this session (the default read mode).
-        #[arg(long, value_name = "SESSION_ID", required_unless_present = "request")]
+        #[arg(value_name = "SESSION_ID", required_unless_present = "request")]
         session: Option<String>,
         /// Read one approval's live or terminal state by id.
         #[arg(long, value_name = "APPROVAL_ID", conflicts_with = "session")]
@@ -531,25 +650,25 @@ enum ApprovalArgs {
     },
     /// Approve a pending tool request.
     Approve {
-        #[arg(long, value_name = "APPROVAL_ID")]
+        #[arg(value_name = "APPROVAL_ID")]
         request: String,
         /// SHA-256 digest shown by the host event.
-        #[arg(long, value_name = "DIGEST")]
-        digest: String,
-        #[arg(long, value_name = "VERSION")]
-        version: i64,
+        #[arg(long, value_name = "DIGEST", requires = "version")]
+        digest: Option<String>,
+        #[arg(long, value_name = "VERSION", requires = "digest")]
+        version: Option<i64>,
         /// Select the Host for this operation.
         #[arg(long, value_name = "HOST_ID")]
         host: Option<String>,
     },
     /// Reject a pending tool request.
     Reject {
-        #[arg(long, value_name = "APPROVAL_ID")]
+        #[arg(value_name = "APPROVAL_ID")]
         request: String,
-        #[arg(long, value_name = "DIGEST")]
-        digest: String,
-        #[arg(long, value_name = "VERSION")]
-        version: i64,
+        #[arg(long, value_name = "DIGEST", requires = "version")]
+        digest: Option<String>,
+        #[arg(long, value_name = "VERSION", requires = "digest")]
+        version: Option<i64>,
         /// Select the Host for this operation.
         #[arg(long, value_name = "HOST_ID")]
         host: Option<String>,
@@ -598,7 +717,7 @@ impl ApprovalArgs {
 enum QuestionArgs {
     /// List pending human questions for a session.
     List {
-        #[arg(long, value_name = "SESSION_ID")]
+        #[arg(value_name = "SESSION_ID")]
         session: String,
         #[arg(long, default_value = "", value_name = "CURSOR")]
         cursor: String,
@@ -606,22 +725,22 @@ enum QuestionArgs {
         #[arg(long, value_name = "HOST_ID")]
         host: Option<String>,
     },
-    /// Submit a complete structured answer from a file or standard input (-).
+    /// Answer one pending question batch interactively, or read answers from --input.
     Answer {
-        #[arg(long, value_name = "SESSION_ID")]
+        #[arg(value_name = "SESSION_ID")]
         session: String,
-        #[arg(long, value_name = "BATCH_ID")]
+        #[arg(value_name = "BATCH_ID")]
         batch: String,
-        #[arg(long, value_name = "EPOCH")]
-        epoch: String,
-        #[arg(long, value_name = "VERSION")]
-        version: u64,
-        #[arg(long, value_name = "DIGEST")]
-        digest: String,
-        #[arg(long, value_name = "PHASE")]
-        phase: String,
+        #[arg(long, value_name = "EPOCH", requires_all = ["version", "digest", "phase", "input"])]
+        epoch: Option<String>,
+        #[arg(long, value_name = "VERSION", requires_all = ["epoch", "digest", "phase", "input"])]
+        version: Option<u64>,
+        #[arg(long, value_name = "DIGEST", requires_all = ["epoch", "version", "phase", "input"])]
+        digest: Option<String>,
+        #[arg(long, value_name = "PHASE", requires_all = ["epoch", "version", "digest", "input"])]
+        phase: Option<String>,
         #[arg(long, value_name = "FILE")]
-        input: PathBuf,
+        input: Option<PathBuf>,
         /// Stable command identity for explicit cancellation and recovery.
         #[arg(long, value_name = "COMMAND_ID")]
         command_id: Option<String>,
@@ -631,7 +750,7 @@ enum QuestionArgs {
     },
     /// Request cancellation of an in-flight open question answer.
     Cancel {
-        #[arg(long, value_name = "SESSION_ID")]
+        #[arg(value_name = "SESSION_ID")]
         session: String,
         #[arg(long, value_name = "COMMAND_ID")]
         command: String,
@@ -740,13 +859,19 @@ impl Cli {
 #[derive(Debug, Clone)]
 pub enum Command {
     /// Sign in to the selected WhaleRein Cloud environment in a browser.
-    Login,
+    Login {
+        environment: Option<LoginEnvironment>,
+    },
     /// Verify the account signed in to the selected environment.
     AccountStatus,
     AccountSessions,
     AccountRevokeAllSessions,
     AccountRevokeSession {
         id: String,
+    },
+    /// Select a named profile.
+    UseProfile {
+        name: String,
     },
     /// Clear this instance's Cloud sign-in.
     Logout,
@@ -758,15 +883,25 @@ pub enum Command {
         host: Option<String>,
     },
 
+    HostShow,
+    AgentList,
+    AgentShow {
+        agent: String,
+    },
+
     /// List sessions on one host.
     Sessions {
         host: String,
+        instance: Option<String>,
         all: bool,
+        search: Option<String>,
+        limit: Option<u32>,
     },
 
     /// List currently available source models.
     Models {
         host: String,
+        instance: Option<String>,
     },
 
     /// Inspect or change a session's model.
@@ -774,13 +909,14 @@ pub enum Command {
         action: ModelAction,
     },
 
-    /// Create or reuse a session according to the host's DSH rules.
+    /// Create or reuse a session on the selected Agent.
     SessionCreate {
         host: String,
         cwd: Option<String>,
         workspace: Option<String>,
         preset: Option<String>,
         session_id: Option<String>,
+        instance: Option<String>,
     },
 
     /// List unfinished command identities available for recovery.
@@ -815,7 +951,7 @@ pub enum Command {
         fail_on_timeout: bool,
     },
 
-    /// Fill the local event cache from the host (gap fill or snapshot).
+    /// Show a session's title, Agent, and current status.
     Sync {
         session: String,
     },
@@ -848,6 +984,9 @@ pub enum Command {
         /// Message text. It is sent, never logged or echoed. A text that starts
         /// with `-` is accepted; use `--` if it could also be read as a flag.
         text: String,
+        stdin: bool,
+        file: Option<PathBuf>,
+        image: Vec<String>,
         detach: bool,
         timeout: Option<String>,
         operation_id: Option<String>,
@@ -867,15 +1006,15 @@ pub enum Command {
         cursor: String,
     },
 
-    /// Submit a complete structured answer from a file or standard input (-).
+    /// Answer one pending question batch.
     Answer {
         session: String,
         batch: String,
-        epoch: String,
-        version: u64,
-        digest: String,
-        phase: String,
-        input: PathBuf,
+        epoch: Option<String>,
+        version: Option<u64>,
+        digest: Option<String>,
+        phase: Option<String>,
+        input: Option<PathBuf>,
         /// Stable command identity for explicit cancellation and recovery.
         command_id: Option<String>,
     },
@@ -890,15 +1029,15 @@ pub enum Command {
     Approve {
         request: String,
         /// SHA-256 digest shown by the host event.
-        digest: String,
-        version: i64,
+        digest: Option<String>,
+        version: Option<i64>,
     },
 
     /// Reject a pending tool request.
     Reject {
         request: String,
-        digest: String,
-        version: i64,
+        digest: Option<String>,
+        version: Option<i64>,
     },
 
     /// Inspect or change pending source work.
@@ -925,7 +1064,7 @@ pub enum Command {
     /// grant is revoked and every Host must be re-paired.
     RotateDevice,
 
-    /// Show the paired Access address and local unfinished command counts.
+    /// Show the Host runtime snapshot and local unfinished command counts.
     Doctor {
         /// Remove the last failure's local diagnostic metadata.
         clear_diagnostics: bool,
@@ -951,15 +1090,18 @@ pub enum ModelAction {
     Get {
         #[arg(long, value_name = "HOST_ID")]
         host: Option<String>,
-        #[arg(long)]
+        #[arg(value_name = "SESSION_ID")]
         session: String,
     },
     /// Select a session model and attempt to update the source default.
     Set {
         #[arg(long, value_name = "HOST_ID")]
         host: Option<String>,
-        #[arg(long)]
+        #[arg(value_name = "SESSION_ID")]
         session: String,
+        /// Route the selection through one shared source instance.
+        #[arg(long = "agent", value_name = "AGENT")]
+        instance: Option<String>,
         #[arg(long)]
         provider: String,
         #[arg(long)]
@@ -985,27 +1127,33 @@ pub enum QueueCommand {
     List {
         #[arg(long, value_name = "HOST_ID")]
         host: Option<String>,
-        #[arg(long)]
+        #[arg(value_name = "SESSION_ID")]
         session: String,
     },
     /// Replace the entire content of an item; attachments are removed.
     Edit {
         #[arg(long, value_name = "HOST_ID")]
         host: Option<String>,
-        #[arg(long)]
+        #[arg(value_name = "SESSION_ID")]
         session: String,
         #[arg(long)]
         item: String,
         /// Replacement text. Hyphen-leading text is accepted; use `--` when it
         /// could also be read as a flag.
-        #[arg(allow_hyphen_values = true)]
-        text: String,
+        #[arg(allow_negative_numbers = true, conflicts_with_all = ["stdin", "file"], required_unless_present_any = ["stdin", "file"])]
+        text: Option<String>,
+        /// Read the replacement from standard input.
+        #[arg(long, conflicts_with = "file")]
+        stdin: bool,
+        /// Read the replacement from a UTF-8 file.
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
     },
     /// Withdraw one queued item.
     Remove {
         #[arg(long, value_name = "HOST_ID")]
         host: Option<String>,
-        #[arg(long)]
+        #[arg(value_name = "SESSION_ID")]
         session: String,
         #[arg(long)]
         item: String,
@@ -1014,7 +1162,7 @@ pub enum QueueCommand {
     Steer {
         #[arg(long, value_name = "HOST_ID")]
         host: Option<String>,
-        #[arg(long)]
+        #[arg(value_name = "SESSION_ID")]
         session: String,
         #[arg(long)]
         item: String,
@@ -1064,7 +1212,8 @@ impl Command {
 
     pub fn name(&self) -> &'static str {
         match self {
-            Self::Login => "login",
+            Self::Login { .. } => "login",
+            Self::UseProfile { .. } => "profile.use",
             Self::AccountStatus => "status",
             Self::AccountSessions => "account.sessions",
             Self::AccountRevokeAllSessions => "account.revoke-all-sessions",
@@ -1074,6 +1223,9 @@ impl Command {
             Self::Logout => "logout",
             Self::Hosts => "host.list",
             Self::HostStatus { .. } => "host.status",
+            Self::HostShow => "host.show",
+            Self::AgentList => "agent.list",
+            Self::AgentShow { .. } => "agent.show",
             Self::Sessions { .. } => "session.list",
             Self::Models { .. } => "session.models",
             Self::Model {
@@ -1155,10 +1307,10 @@ mod tests {
     }
 
     #[test]
-    fn connection_needs_exactly_one_input() {
+    fn connection_can_select_the_sole_cloud_host_but_rejects_conflicting_inputs() {
         assert!(Cli::try_parse_from(["whalerein", "host", "connect", "--invite-stdin"]).is_ok());
         assert!(Cli::try_parse_from(["whalerein", "host", "connect", "h"]).is_ok());
-        assert!(Cli::try_parse_from(["whalerein", "host", "connect"]).is_err());
+        assert!(Cli::try_parse_from(["whalerein", "host", "connect"]).is_ok());
         assert!(
             Cli::try_parse_from(["whalerein", "host", "connect", "h", "--invite-stdin"]).is_err()
         );
@@ -1221,12 +1373,11 @@ mod tests {
             "whalerein",
             "session",
             "download",
+            "s",
             "ref",
             "--to",
             "dir",
             "--force",
-            "--session",
-            "s",
         ])
         .is_ok());
         assert!(Cli::try_parse_from(["whalerein", "session", "download", "ref"]).is_err());
@@ -1259,11 +1410,10 @@ mod tests {
                 &[
                     "session",
                     "download",
+                    "id",
                     "attachment-ref",
                     "--to",
                     "downloads",
-                    "--session",
-                    "id",
                 ],
                 "session.download",
             ),
@@ -1272,16 +1422,12 @@ mod tests {
             (&["session", "wait", "id"], "session.wait"),
             (&["session", "interrupt", "id"], "session.interrupt"),
             (&["session", "models"], "session.models"),
-            (
-                &["session", "model", "get", "--session", "id"],
-                "session.model.get",
-            ),
+            (&["session", "model", "get", "id"], "session.model.get"),
             (
                 &[
                     "session",
                     "model",
                     "set",
-                    "--session",
                     "id",
                     "--provider",
                     "p",
@@ -1290,49 +1436,21 @@ mod tests {
                 ],
                 "session.model.set",
             ),
+            (&["session", "queue", "list", "id"], "session.queue"),
             (
-                &["session", "queue", "list", "--session", "id"],
+                &["session", "queue", "edit", "id", "--item", "i", "fixture"],
                 "session.queue",
             ),
             (
-                &[
-                    "session",
-                    "queue",
-                    "edit",
-                    "--session",
-                    "id",
-                    "--item",
-                    "i",
-                    "fixture",
-                ],
+                &["session", "queue", "remove", "id", "--item", "i"],
                 "session.queue",
             ),
             (
-                &[
-                    "session",
-                    "queue",
-                    "remove",
-                    "--session",
-                    "id",
-                    "--item",
-                    "i",
-                ],
+                &["session", "queue", "steer", "id", "--item", "i"],
                 "session.queue",
             ),
             (
-                &[
-                    "session",
-                    "queue",
-                    "steer",
-                    "--session",
-                    "id",
-                    "--item",
-                    "i",
-                ],
-                "session.queue",
-            ),
-            (
-                &["session", "approval", "list", "--session", "id"],
+                &["session", "approval", "list", "id"],
                 "session.approval.list",
             ),
             (
@@ -1340,7 +1458,6 @@ mod tests {
                     "session",
                     "approval",
                     "approve",
-                    "--request",
                     "a",
                     "--digest",
                     "ff",
@@ -1354,7 +1471,6 @@ mod tests {
                     "session",
                     "approval",
                     "reject",
-                    "--request",
                     "a",
                     "--digest",
                     "ff",
@@ -1364,7 +1480,7 @@ mod tests {
                 "session.approval.reject",
             ),
             (
-                &["session", "question", "list", "--session", "id"],
+                &["session", "question", "list", "id"],
                 "session.question.list",
             ),
             (
@@ -1372,9 +1488,7 @@ mod tests {
                     "session",
                     "question",
                     "answer",
-                    "--session",
                     "id",
-                    "--batch",
                     "b",
                     "--epoch",
                     "e",
@@ -1390,15 +1504,7 @@ mod tests {
                 "session.question.answer",
             ),
             (
-                &[
-                    "session",
-                    "question",
-                    "cancel",
-                    "--session",
-                    "id",
-                    "--command",
-                    "c",
-                ],
+                &["session", "question", "cancel", "id", "--command", "c"],
                 "session.question.cancel",
             ),
             (&["device", "revoke", "--host", "h"], "device.revoke"),
