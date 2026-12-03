@@ -55,29 +55,56 @@
   }
 
   const appServerPresentation = {
-    missing: { status: 'DSH App Server required', action: 'Install DSH App Server' },
-    update: { status: 'DSH App Server update required', action: 'Update DSH App Server' },
-    restart: { status: 'Restart this DSH profile to load the App Server', action: null },
+    missing: {
+      badge: 'Plugin required',
+      tone: 'warning',
+      status: 'DSH App Server required',
+      action: 'Install DSH App Server'
+    },
+    update: {
+      badge: 'Update required',
+      tone: 'warning',
+      status: 'DSH App Server update required',
+      action: 'Update DSH App Server'
+    },
+    restart: {
+      badge: 'Not running',
+      tone: 'neutral',
+      status: 'Restart this DSH profile to load the App Server',
+      action: null
+    },
     unhealthy: {
+      badge: 'Needs attention',
+      tone: 'danger',
       status: 'DSH App Server is unavailable',
       action: 'Repair DSH App Server'
     },
     conflict: {
+      badge: 'Conflict',
+      tone: 'danger',
       status: 'Two DSH processes use this profile. Close one to continue.',
       action: null
     },
-    ready: { status: 'DSH App Server connected', action: null }
-  };
+    ready: { badge: 'Ready', tone: 'success', status: null, action: null }
+  } as const;
   const appServerState = $derived(
     agent.appServer?.state === 'conflict' && agent.appServer.repairable
-      ? { status: 'Conflicting plugins in this DSH profile', action: 'Repair DSH App Server' }
+      ? {
+          ...appServerPresentation.conflict,
+          status: 'Conflicting plugins in this DSH profile',
+          action: 'Repair DSH App Server'
+        }
       : agent.appServer
         ? appServerPresentation[agent.appServer.state]
         : null
   );
 
-  const tone = $derived(agentStatusTone(agent.status));
-  const statusLabel = $derived(agentStatusLabel(agent.status));
+  const tone = $derived(appServerState?.tone ?? agentStatusTone(agent.status));
+  const statusLabel = $derived(
+    agent.appServer?.runningVersion
+      ? 'Running'
+      : (appServerState?.badge ?? agentStatusLabel(agent.status))
+  );
   const disabled = $derived(pending || busy || !canToggleAgent(agent));
   const key = $derived(agent.id.replace(/[^A-Za-z0-9_-]/g, '-'));
   const helpId = $derived(`agent-help-${key}`);
@@ -119,7 +146,7 @@
         {#if agent.profile}<span>Profile {agent.profile}</span>{/if}
         {#if appServerState && agent.appServer}
           <div class="agent-meta" aria-live="polite">
-            <span>{appServerState.status}</span>
+            {#if appServerState.status}<span>{appServerState.status}</span>{/if}
             {#if agent.appServer.detail}<span>{agent.appServer.detail}</span>{/if}
             {#if appServerState.action}
               <Button

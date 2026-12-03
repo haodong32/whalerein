@@ -239,9 +239,31 @@ impl DshAdapter {
     }
 
     pub async fn app_server_health(&self, candidate: &AgentCandidate) -> Option<AppServerHealth> {
+        let active = self.active().await.ok()?;
+        self.health_from_active(candidate, &active)
+    }
+
+    /// Project a list refresh from one set of App Server handshakes.
+    pub async fn app_server_healths(
+        &self,
+        candidates: &[&AgentCandidate],
+    ) -> Option<Vec<Option<AppServerHealth>>> {
+        let active = self.active().await.ok()?;
+        Some(
+            candidates
+                .iter()
+                .map(|candidate| self.health_from_active(candidate, &active))
+                .collect(),
+        )
+    }
+
+    fn health_from_active(
+        &self,
+        candidate: &AgentCandidate,
+        active: &[Instance],
+    ) -> Option<AppServerHealth> {
         let profile = Path::new(candidate.locator.as_deref()?);
         let installed = installed_app_server(profile);
-        let active = self.active().await.ok()?;
         let matching: Vec<_> = active
             .iter()
             .filter(|instance| {

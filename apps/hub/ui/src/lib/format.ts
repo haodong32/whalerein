@@ -162,17 +162,24 @@ export function mergeAgents(snapshot: RuntimeSnapshot | null, controls: SourceCo
     const bucket = unclaimed.get(sourceKey(control.product, control.label));
     const source = bucket?.shift() ?? null;
     const declared = controlStatus(control);
+    // DSH control rows report whether the latest discovery found an App Server.
+    const dshOffline =
+      control.product.toLowerCase() === 'dsh' &&
+      control.status === 'notRunning' &&
+      !control.appServer?.runningVersion;
     const status: AgentStatus = control.conflict
       ? 'conflict'
       : control.status === 'error'
         ? 'error'
-        : control.product === 'codex' &&
-            control.status === 'off' &&
-            ((control.readOnly && control.canToggle) || source?.state === 'offline')
-          ? 'available'
-          : source
-            ? runtimeStatus(source, control.remoteEnabled)
-            : (declared ?? (control.canToggle ? 'notConnected' : 'notAvailable'));
+        : dshOffline
+          ? 'notRunning'
+          : control.product === 'codex' &&
+              control.status === 'off' &&
+              ((control.readOnly && control.canToggle) || source?.state === 'offline')
+            ? 'available'
+            : source
+              ? runtimeStatus(source, control.remoteEnabled)
+              : (declared ?? (control.canToggle ? 'notConnected' : 'notAvailable'));
     agents.push({
       id: control.id,
       product: control.product,
@@ -304,10 +311,17 @@ function agentRank(status: AgentStatus): number {
 }
 
 /** Running agents first, then anything that needs the owner's attention. */
+function appServerRank(appServer: Agent['appServer']): number {
+  if (appServer?.runningVersion) return 0;
+  return appServer?.state === 'missing' ? 2 : 1;
+}
+
 export function sortAgents(agents: Agent[]): Agent[] {
   return [...agents].sort(
     (left, right) =>
-      agentRank(left.status) - agentRank(right.status) || left.label.localeCompare(right.label)
+      appServerRank(left.appServer) - appServerRank(right.appServer) ||
+      agentRank(left.status) - agentRank(right.status) ||
+      left.label.localeCompare(right.label)
   );
 }
 

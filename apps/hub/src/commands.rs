@@ -1,6 +1,6 @@
 //! Typed command interface between the tray WebViews and the Host service.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::Serialize;
 use tauri::{Manager, State};
@@ -142,17 +142,23 @@ fn build_views_with(
     let mut candidates = HashSet::new();
     let mut rows = Vec::with_capacity(catalog.len() + discovered.len());
     for instance in catalog {
-        let matching = linked.iter().find_map(|(source, agent_id)| {
-            (agent_id.as_deref() == Some(instance.public_id.as_str())).then_some(*source)
-        });
+        let matching = linked
+            .iter()
+            .filter_map(|(source, agent_id)| {
+                (agent_id.as_deref() == Some(instance.public_id.as_str())).then_some(*source)
+            })
+            .min_by_key(|source| !source.candidate.live);
+        // DSH discovers its live endpoint directly. Reflect a missing endpoint
+        // while the supervisor is still reconciling the stored registration.
+        let observed = !products.requires_live_discovery(&instance.product_key)
+            || matching.is_some_and(|source| source.candidate.live);
+        let connected = instance.connected && observed;
         // A connected registration whose plugin is missing cannot be trusted;
         // surface the inconsistency instead of offering a switch that lies.
         // Mirror the offline registered branch: an agent that is still checked
         // can be switched off, while an unchecked one has nothing to turn off.
         let state = match matching {
-            Some(source)
-                if instance.connected && source.candidate.install != InstallState::Installed =>
-            {
+            Some(source) if connected && source.candidate.install != InstallState::Installed => {
                 SourceState {
                     status: SourceStatus::Error,
                     remote_enabled: instance.checked,
@@ -164,7 +170,7 @@ fn build_views_with(
                     }),
                 }
             }
-            _ => registered_state(instance.connected, instance.checked),
+            _ => registered_state(connected, instance.checked),
         };
         rows.push(SourceView {
             id: instance.public_id.clone(),
@@ -173,7 +179,7 @@ fn build_views_with(
             agent_id: Some(instance.public_id.clone()),
             profile: Some(instance.profile.clone()),
             clients: instance.clients,
-            conflict: instance.conflict,
+            conflict: instance.conflict && observed,
             status: state.status.as_str().to_string(),
             remote_enabled: state.remote_enabled,
             can_toggle: state.can_toggle,
@@ -301,9 +307,10 @@ fn mark_needs_restart(
 /// Control projection for the agent switches.
 ///
 /// It carries capabilities and whether a row can be toggled, which the
-/// canonical [`RuntimeSnapshot`] deliberately omits. Runtime status (cloud,
-/// agent availability, channels, watches, errors, build/uptime) always comes
-/// from the snapshot command instead.
+/// canonical [`RuntimeSnapshot`] deliberately omits. Discovery-backed products
+/// use the latest local scan for presence while the runtime reconciles catalog
+/// availability. Cloud, channels, watches, errors and uptime come from the
+/// runtime snapshot.
 async fn source_views(state: &AppState) -> Result<Vec<SourceView>, String> {
     let hub = state.hub()?;
     let products = state.products();
@@ -313,17 +320,23 @@ async fn source_views(state: &AppState) -> Result<Vec<SourceView>, String> {
     let mut rows = build_views_with(products, &discovered, &catalog, |source| {
         hub.agent_for_source(source)
     });
+    let mut batches = BTreeMap::<&str, Vec<_>>::new();
     for row in &mut rows {
-        let Some(ext) = products.get(&row.product) else {
-            continue;
-        };
         let source = discovered.iter().find(|source| {
             source.product_key == row.product
                 && (products.owner_row_id(source) == row.id
                     || hub.agent_for_source(source).as_deref() == Some(row.id.as_str()))
         });
         if let Some(source) = source {
-            ext.enrich_row(source, row).await;
+            batches
+                .entry(source.product_key.as_str())
+                .or_default()
+                .push((source, row));
+        }
+    }
+    for (product, mut batch) in batches {
+        if let Some(ext) = products.get(product) {
+            ext.enrich_rows(&mut batch).await;
         }
     }
     Ok(rows)
@@ -1331,6 +1344,21 @@ mod source_view_tests {
         assert_eq!(views[2].id, source_owner_id(&with_live_endpoint));
         assert_eq!(views[2].status, "needsSetup");
         assert!(views[2].can_toggle);
+    }
+
+    #[test]
+    fn dsh_exit_updates_owner_rows_on_the_first_discovery() {
+        let label = "DSH · web · :3080";
+        let catalog = vec![catalog_instance("public-dsh", "dsh", label, true, true)];
+        let offline = discovered("dsh", label, InstallState::Installed, false);
+
+        for candidates in [Vec::new(), vec![offline]] {
+            let rows = build_views(&candidates, &catalog, fixture_agent);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].status, "notRunning");
+            assert!(rows[0].remote_enabled);
+            assert!(rows[0].can_toggle);
+        }
     }
 
     #[test]

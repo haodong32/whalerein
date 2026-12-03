@@ -73,7 +73,11 @@ pub(crate) trait ProductExtension: Send + Sync {
         "Quit and reopen this agent to finish setup. Restarting WhaleRein Hub is not enough."
     }
 
-    async fn enrich_row(&self, _source: &DiscoveredSource, _row: &mut SourceView) {}
+    fn requires_live_discovery(&self) -> bool {
+        false
+    }
+
+    async fn enrich_rows(&self, _rows: &mut [(&DiscoveredSource, &mut SourceView)]) {}
 
     async fn check_ready_to_enable(&self, _source: &DiscoveredSource) -> Result<(), String> {
         Ok(())
@@ -152,14 +156,24 @@ impl ProductExtension for DshProduct {
         "Quit and reopen this DSH profile to finish setup. Restarting WhaleRein Hub is not enough."
     }
 
-    async fn enrich_row(&self, source: &DiscoveredSource, row: &mut SourceView) {
+    fn requires_live_discovery(&self) -> bool {
+        true
+    }
+
+    async fn enrich_rows(&self, rows: &mut [(&DiscoveredSource, &mut SourceView)]) {
         let Some(dsh) = self.adapter() else {
             return;
         };
-        row.app_server = dsh.app_server_health(&source.candidate).await;
-        if let Some(app_server) = &row.app_server {
-            row.can_toggle =
-                row.remote_enabled || app_server.state == whalerein_hub_dsh::AppServerState::Ready;
+        let candidates: Vec<_> = rows.iter().map(|(source, _)| &source.candidate).collect();
+        let Some(health) = dsh.app_server_healths(&candidates).await else {
+            return;
+        };
+        for ((_, row), health) in rows.iter_mut().zip(health) {
+            row.app_server = health;
+            if let Some(app_server) = &row.app_server {
+                row.can_toggle = row.remote_enabled
+                    || app_server.state == whalerein_hub_dsh::AppServerState::Ready;
+            }
         }
     }
 
@@ -267,6 +281,12 @@ impl ProductRegistry {
 
     pub(crate) fn get(&self, product: &str) -> Option<Arc<dyn ProductExtension>> {
         self.extensions.get(product).cloned()
+    }
+
+    pub(crate) fn requires_live_discovery(&self, product: &str) -> bool {
+        self.extensions
+            .get(product)
+            .is_some_and(|ext| ext.requires_live_discovery())
     }
 
     pub(crate) fn candidate_state(

@@ -338,6 +338,7 @@ export interface HubMockControl {
   setCloudState(state: CloudState, message?: string | null): void;
   setNetwork(state: 'ok' | 'error'): void;
   setCodexSocketReady(): void;
+  setDshControlOffline(): void;
   setDiscoveryFailure(enabled: boolean): void;
   setExternalPresence(agent: boolean, device: boolean): void;
   /**
@@ -1285,7 +1286,7 @@ function demoAgents(scenario: Scenario): MockAgent[] {
       {
         ...stateToRuntime('needsSetup', false),
         id: 'dsh-process-conflict',
-        label: 'DSH · Personal',
+        label: 'DSH · Studio',
         canToggle: false,
         appServer: {
           state: 'conflict',
@@ -1294,6 +1295,19 @@ function demoAgents(scenario: Scenario): MockAgent[] {
           runningVersion: '1.0.0',
           detail: null,
           repairable: false
+        }
+      },
+      {
+        ...stateToRuntime('needsSetup', false),
+        id: 'dsh-plugin-missing',
+        label: 'DSH · Archive',
+        appServer: {
+          state: 'missing',
+          bundledVersion: '1.0.0',
+          installedVersion: null,
+          runningVersion: null,
+          detail: null,
+          repairable: true
         }
       }
     ];
@@ -2201,6 +2215,10 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
         agent.status = 'off';
         agent.canToggle = true;
       }
+    },
+    setDshControlOffline() {
+      const agent = agents.find((entry) => entry.id === 'external-agent');
+      if (agent) agent.status = 'notRunning';
     },
     setNetwork(state) {
       network = state;

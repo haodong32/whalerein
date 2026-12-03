@@ -505,6 +505,7 @@ async fn socket_rpc_round_trip_and_mutation_fences() {
 #[tokio::test]
 async fn discovery_ignores_stale_sockets_and_reports_two_incarnations() {
     let home = TestHome::new();
+    home.package_installed();
     let initial = home.serve(INCARNATION);
     let stale_path = home.run.join("old.sock");
     drop(UnixListener::bind(&stale_path).unwrap());
@@ -516,12 +517,31 @@ async fn discovery_ignores_stale_sockets_and_reports_two_incarnations() {
     assert_eq!(rows.len(), 2);
     assert_ne!(rows[0].instance_id, rows[1].instance_id);
     assert_eq!(rows[0].agent_key, rows[1].agent_key);
-    let health = adapter.app_server_health(&rows[0]).await.unwrap();
-    assert_eq!(health.state, AppServerState::Conflict);
-    assert!(!health.repairable);
+    let health = adapter
+        .app_server_healths(&[&rows[0], &rows[1]])
+        .await
+        .unwrap();
+    for item in health {
+        let item = item.unwrap();
+        assert_eq!(item.state, AppServerState::Conflict);
+        assert!(!item.repairable);
+    }
     assert!(stale_path.exists());
     initial.abort();
     second.abort();
+    assert!(initial.await.unwrap_err().is_cancelled());
+    assert!(second.await.unwrap_err().is_cancelled());
+
+    assert!(home.socket_path(INCARNATION).exists());
+    let stopped = adapter
+        .app_server_healths(&[&rows[0], &rows[1]])
+        .await
+        .unwrap();
+    assert!(stopped
+        .iter()
+        .all(|item| item.as_ref().is_some_and(|health| {
+            health.running_version.is_none() && health.state == AppServerState::Restart
+        })));
 }
 
 #[tokio::test]

@@ -1301,16 +1301,58 @@ test('theme_button_visible_label_is_part_of_its_accessible_name', async () => {
   }
 });
 
+test('DSH exit refreshes the agent row while its runtime snapshot is still attached', async () => {
+  const { context, page } = await open('/settings');
+  try {
+    await phase(page, 'ready');
+    await page.getByRole('switch', { name: 'Show inactive agents' }).click();
+    await page.evaluate(() => window.__whaleReinHubMock.setExternalPresence(true, false));
+    const row = agentRow(page, 'DSH · External profile');
+    await row.getByText('Ready', { exact: true }).waitFor();
+    await page.evaluate(() => window.__whaleReinHubMock.setDshControlOffline());
+    await row.getByText('Not running', { exact: true }).waitFor({ timeout: 3000 });
+  } finally {
+    await context.close();
+  }
+});
+
+test('running DSH App Servers precede installed and missing profiles', async () => {
+  const { context, page } = await open('/settings', { scenario: 'dsh-app-server-conflict' });
+  try {
+    await phase(page, 'ready');
+    await agentRow(page, 'DSH · Archive').waitFor();
+    assert.equal(
+      await agentRow(page, 'DSH · Studio').locator('.agent-status').innerText(),
+      'Running'
+    );
+    assert.equal(
+      await agentRow(page, 'DSH · Work').locator('.agent-status').innerText(),
+      'Conflict'
+    );
+    assert.equal(
+      await agentRow(page, 'DSH · Archive').locator('.agent-status').innerText(),
+      'Plugin required'
+    );
+    assert.deepEqual(await page.locator('li.agent h3').allTextContents(), [
+      'DSH · Studio',
+      'DSH · Work',
+      'DSH · Archive'
+    ]);
+  } finally {
+    await context.close();
+  }
+});
+
 test('DSH App Server repair is offered only for conflicting plugins', async () => {
   const { context, page } = await open('/settings', { scenario: 'dsh-app-server-conflict' });
   try {
     await phase(page, 'ready');
     const pluginConflict = agentRow(page, 'DSH · Work');
-    const processConflict = agentRow(page, 'DSH · Personal');
+    const processConflict = agentRow(page, 'DSH · Studio');
     const repair = pluginConflict.getByRole('button', { name: 'Repair DSH App Server' });
     await repair.waitFor();
     assert.equal(await agentSwitch(page, 'DSH · Work').isDisabled(), true);
-    assert.equal(await agentSwitch(page, 'DSH · Personal').isDisabled(), true);
+    assert.equal(await agentSwitch(page, 'DSH · Studio').isDisabled(), true);
     await processConflict
       .getByText('Two DSH processes use this profile. Close one to continue.')
       .waitFor();
@@ -1322,6 +1364,7 @@ test('DSH App Server repair is offered only for conflicting plugins', async () =
     await repair.click();
     await waitForCall(page, 'apply_dsh_app_server', { id: 'dsh-plugin-conflict' });
     await pluginConflict.getByText('Restart this DSH profile to load the App Server').waitFor();
+    assert.equal(await pluginConflict.locator('.agent-status').innerText(), 'Not running');
     assert.equal(await agentSwitch(page, 'DSH · Work').isDisabled(), true);
     assert.equal(await callCount(page, 'set_source_remote_enabled'), 0);
   } finally {
