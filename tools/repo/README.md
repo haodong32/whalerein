@@ -45,6 +45,34 @@ installation, daemon readiness and deployment behavior require separate checks.
 Integration requires host Python/uv and Docker buildx; native compilers run in
 the image. The server stack separately requires Compose.
 
+## Worktree build caches
+
+Before the first Rust build in a new worktree, seed its local Cargo target
+directory from the primary checkout. This command works with plain Git and
+with Worktrunk.
+
+```bash
+uv run tools/worktree-cache.py
+```
+
+After approval, Worktrunk's `pre-start` hook runs the same command on creation
+when `uv` is available. Run it directly after `git worktree add`, or when
+Worktrunk hooks are skipped. The command skips seeding when Cargo's target or
+build directory is overridden in the environment. If you set either directory
+in Cargo config, skip seeding with `wt switch --no-hooks`.
+
+The command copies only the primary checkout's `target/` into a fresh local
+`target/`. It uses copy-on-write cloning where supported on macOS and GNU
+Linux. Use an idle primary build directory as the source. Cargo checks the
+copied artifacts and rebuilds anything it considers stale, including artifacts
+that depend on absolute paths. An existing `target/` or a missing source cache
+leaves the destination alone.
+
+pnpm already shares the per-user package store across worktrees. Use
+`pnpm install --frozen-lockfile` to link dependencies in each worktree. The
+store can also reuse cacheable dependency install-script output. Application
+build output and local development caches stay within each worktree.
+
 ## CI project selection
 
 GitHub CI compares the PR base with the tested merge revision, or a main push's
