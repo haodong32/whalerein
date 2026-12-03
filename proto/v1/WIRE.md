@@ -11,7 +11,7 @@ The application protocol version is carried as `protocol_version` on
 `HostRequest`, `HostResult`, `CapabilitySet`, `ChannelHello`, `ChannelReady`,
 `PairingHello`, `PairingHelloReply`, `PairingClaimRequest` and
 `PairingClaimResponse`. This build supports the closed window
-**1..=1** (`MIN_SUPPORTED_PROTOCOL_VERSION`..`MAX_SUPPORTED_PROTOCOL_VERSION`).
+**2..=2** (`MIN_SUPPORTED_PROTOCOL_VERSION`..`MAX_SUPPORTED_PROTOCOL_VERSION`).
 A zero or absent version is not a wildcard; it is an old peer that must
 upgrade. `proto/v1/error_codes.json` and `proto/v1/compat/` are checked-in
 golden artifacts and `tests/integration/drivers/protobuf/proto_compat.py`
@@ -20,7 +20,7 @@ JSON name, changes oneof membership, or reuses an enum number.
 
 The MQTT relay carries a separate, required `relay_version` whose only
 supported value is **6** (`RELAY_EPOCH_V6`). It is independent of the
-application protocol version, which stays 1. `relay_version` appears on
+application protocol version. This release requires application protocol 2. `relay_version` appears on
 `HostRequest`, `HostResult`, `EventEnvelope`, `HostReady`,
 `ReceiveAdvertisement`, `RelayObjectReserveRequest`,
 `RelayObjectFinishRequest`, `RequestStateNotice` and the relay
@@ -246,16 +246,14 @@ computed from the live grants row; a revoked grant denies both HTTP and MQTT.
 
 ## Pairing
 
-`POST /v1/pairing/invitations` has two callers. A host sends no bearer token.
+The local owner asks the Host to send `POST /v1/pairing/invitations`. The Host sends no bearer token.
 It signs `whalerein/v1/host-auth|invitation|{host_id}||{signed_at_unix_ms}`
 with Ed25519, using its Noise X25519 private key as the seed, and puts
 `signedAtUnixMs` and `signature` on `PairingInvitationRequest`. Access checks
 that signature against the Ed25519 public key from the host's latest
 `HostReady` (`authorization_public_key`) on the already-authenticated MQTT
-session. The first key is kept. An administrator sends the configured admin
-bearer and may name any existing host; the signature is ignored. A bearer
-that is present but invalid is rejected and does not fall through to the host
-signature. On the host path, a missing host or a missing key is unauthorized.
+session. The first key is kept. Access requires the Host proof for this route.
+A missing Host or key is unauthorized.
 The signature time must fall between two minutes in the past and one minute
 in the future. Reuse inside that window is unauthorized. An Access restart
 can accept a signature that is still inside the window. The database has no
@@ -263,7 +261,7 @@ user table. The invitation token is random (32 bytes, base64url), stored only
 as `SHA-256(token)`, bound to one `host_id`, expires after a few minutes, and
 is rejected after a bounded number of failed claims.
 
-`HostReady.display_name` (at most 64 characters, controls stripped) and
+`HostReady.display_name` (at most 64 UTF-8 bytes, controls stripped) and
 `os_family` (at most 16, `[A-Za-z0-9 ._-]`) are advisory directory metadata.
 They never derive the Host id, route, fingerprint or any grant. Access persists
 them for the ready Host and exposes them before pairing through
@@ -278,9 +276,10 @@ them for pinning, authority or a pairing decision.
 A host revokes one of its own grants with
 `POST /v1/hosts/{host_id}/devices/{device_id}/revocation` and
 `HostGrantRevocation`. The signed message is
-`whalerein/v1/host-auth|revoke|{host_id}|{device_id}|{signed_at_unix_ms}`.
-That route revokes the one grant and disconnects the device. It does not use
-the admin bearer and publishes an incarnation-bound notice to an online host. Global
+`whalerein/v1/host-auth|revoke|{host_id}|{device_id}|{grant_id}|{grant_generation}|{signed_at_unix_ms}`.
+The Host closes the exact grant locally first and retries signed delivery.
+Access revokes and disconnects the exact matching current grant. A retry for a
+grant replaced by a newer generation is acknowledged without changing it. Global
 `DELETE /v1/devices/{device_id}` stays the administrator and device
 self-revoke path.
 
@@ -330,6 +329,13 @@ The Host completes XX, checks the credential hash against the encrypted FINISH,
 and returns the authenticated key and hash. It durably stages the peer and
 FINISH replay binding without activating the peer. Changed FINISH ciphertext,
 invitation hash or credential hash cannot reuse that staged receipt.
+
+In Standalone, HELLO creates no owner prompt. Verified FINISH records
+`pending_approval` and returns that status immediately. The client polls with
+`phase=STATUS` and the original claim, credential and FINISH bytes until the
+claim deadline. The owner may reject the claim, which terminates polling with
+`approval_rejected`. Approval durably binds a new grant ID to the claim and
+key as `approved_pending_commit`. No usable grant exists at this point.
 
 After AUTHORIZE confirms the staged peer, Access atomically consumes the
 invitation, writes identity/credential/grant state, saves the request digest and
@@ -486,7 +492,7 @@ accepted on this epoch.
 
 `POST /v1/hosts/{host_id}/requests` accepts a `HostRequest` from an authorized
 device for the durable command lane. Every request validates the application
-`protocol_version` (1) and `relay_version` (6). A non-matching relay epoch is
+`protocol_version` (2) and `relay_version` (6). A non-matching relay epoch is
 rejected with `protocol_version_incompatible` before admission; Access never
 accepts a v2 frame in place of a `HostRequest`. The retired post-pairing HTTPS
 handshake and session-query path is not an alternative ingress: `HANDSHAKE` and
@@ -585,12 +591,20 @@ at enrollment (`node_id`, `incarnation`). It keeps a durable monotonic
 `route_signing_public_key` and `route_noise_public_key`.
 
 The signature is Ed25519 over the UTF-8 canonical string
-`whalerein/v1/host-route|attach|service|environment|host_id|node_id|incarnation|challenge|generation|base64url(noise_public_key)|signed_at_unix_ms`.
-Access verifies the announced keys against the Host enrollment, fills its own
-node identity and forwards `HostRouteAttach` to Central. Central re-verifies the
-signature and owns the route decision; Access never invents or caches one. A
-`HostReady` without route fields is still accepted for older Hosts but creates
-no managed route.
+`whalerein/v1/host-route|attach|service|environment|host_id|node_id|incarnation|challenge|generation|base64url(noise_public_key)|signed_at_unix_ms|base64url(authority_id)|base64url(display_name)|agent_count|connected_clients|summary_at_unix_ms`.
+
+Base64url values omit padding. The wire authority ID is an opaque scope
+digest. Standalone proofs use an empty managed route tuple and generation
+zero. Agents are counted per enabled logical Agent and clients per distinct
+connected device. The Host coalesces changed counts and refreshes them on the
+readiness heartbeat. Access verifies the keys and the signature, rejects
+timestamps that move backward or repeat in the same generation, records its
+receipt time, and forwards the exact managed proof and receipt time in
+`HostRouteAttach`. Central verifies the current enrollment binding and records
+its own observation time. Directory `HostInfo` exposes `display_name`,
+`agent_count`, `connected_clients`, `summary_observed_at_unix_ms`, and
+`summary_stale`. Freshness uses the reporting server's observation clock and
+the lesser of twice the heartbeat interval and 120 seconds.
 
 ### Result notices
 
@@ -628,21 +642,25 @@ independently of the application protocol: `ChannelHello.routing_version` and
 `ChannelReady.routing_version` carry it, and the Hub rejects an unknown value
 before disclosure or dispatch.
 
-- `ListSources` returns `SourceCatalog` for the caller's authority. It requires
-  read rights and contains only the checked set for that authority.
-  `visibility_generation` advances whenever the checked set or an instance
-  incarnation changes. `instance_id` is opaque, stable for the registration and
-  never derived from a path, label or endpoint.
-- `SessionSummary.instance_id` identifies the owning instance. Public session
-  identifiers are Hub-issued and unique across the authority, so
-  `(host_id, session_id)` remains a valid cache key while colliding native
-  session identifiers stay distinct.
-- `CreateSession.instance_id`, `ListSessions.instance_id`,
-  `ListModels.instance_id`, `SelectSessionModel.instance_id` and
-  `Approval.instance_id` select a source explicitly. With exactly one eligible
-  instance an empty selector is valid; with several, the Hub returns
-  `selection_required` before any source dispatch. Zero eligible instances
-  return `instance_unavailable`.
+- `ListSources` returns `SourceCatalog` for a device with read rights, scoped
+  to the current authority's checked Agents. Each row identifies a stable,
+  Host-owned `agent_id` and gives `product`, `name`, `profile`, `status`,
+  `conflict`, `sessions`, group-level `clients`, and `last_seen_unix_ms`.
+  `conflict` is true exactly when `status` is `conflict`. An attached Agent may
+  also report its ephemeral `current_instance_id`. Visibility generation
+  advances when the checked set, incarnation, or conflict fence changes.
+- `SessionSummary.instance_id` is the owning logical Agent ID. Public session
+  identifiers are Hub-issued and unique within the authority, allowing
+  `(host_id, session_id)` to address sessions even when native IDs collide.
+- `CreateSession.agent_id`, `ListModels.agent_id`, and
+  `GetHostCapabilities.agent_id` are required. A missing ID yields
+  `invalid_argument`, an unknown ID yields `not_found`, an offline Agent
+  yields `unavailable`, and a conflicted Agent yields `conflict`. The Host
+  resolves the exact logical Agent before native dispatch.
+- `ListSessions.instance_id`, `SelectSessionModel.instance_id`, and
+  `Approval.instance_id` refer to the logical Agent where those fields are
+  present. `ListSessions` without a selector requires exactly one
+  checked Agent. With several Agents, it returns `selection_required`.
 - `SourceCapabilities` describes what the selected instance can prove.
   Capability discovery grants no read, mutation or approval right; the Host
   grant and the owner's checked set are intersected separately.
@@ -1135,6 +1153,7 @@ and Host mappings and must stay identical to it.
 | `node_unavailable` | 5 | `retry` | The authenticated node is not accepting placements or has no current Host authority. |
 | `selection_required` | 2 | `fix_input` | Several eligible source instances exist and the request did not name one. |
 | `instance_unavailable` | 8 | `resync` | The named source instance is unknown, unchecked, offline or stale. |
+| `approval_rejected` | 4 | `restart_pairing` | The local Host owner rejected this standalone pairing request. |
 | `channel_replaced` | 8 | `retry` | The Host replaced the channel that owned the observation. |
 
 `upgrade` is terminal for the current attempt: a client must surface an upgrade
@@ -1767,7 +1786,7 @@ The cutover is one coordinated hard cut to epoch 6:
   a Device or Host advertisement with any other epoch, including epochs 3 and
   4. Admission of a `HostRequest`, `HostResult`, `EventEnvelope`,
   `RequestStateNotice`, query-lane message or relay object request requires the
-  matching epoch and application `protocol_version=1`; direct live delivery
+  matching epoch and application `protocol_version=2`; direct live delivery
   additionally requires an active grant for the receiving Device and a current
   Broker connection reference.
 - **Legacy artifact rejection.** An older Access, Host, Core, CLI, mobile build
@@ -1776,7 +1795,7 @@ The cutover is one coordinated hard cut to epoch 6:
   retired Host `.../live` topic fails explicitly with
   `protocol_version_incompatible` before business delivery. A mixed artifact
   set is not a supported release.
-- **Unchanged application version.** The application protocol version stays 1.
+- **Separate application version.** The application protocol is version 2 and the relay epoch remains 6.
   The epoch is the transport cut: it changes the query ingress, removes the
   preview relay and watch renewal, and does not change the semantics of grants,
   keys, sessions, history, approvals or command identity. Existing pairing

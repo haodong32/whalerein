@@ -16,6 +16,10 @@
 //! * `WHALEREIN_HUB_ATTACHMENT_CONCURRENCY`: request/upload task limit, 8.
 //!   unless set.
 
+mod owner;
+
+pub use owner::OwnerSnapshot;
+
 use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -92,7 +96,7 @@ pub(crate) fn next_receive_generation() -> u64 {
 }
 
 /// Application protocol carried inside the relay.
-pub const APPLICATION_PROTOCOL: u32 = 1;
+pub const APPLICATION_PROTOCOL: u32 = whalerein_proto::PROTOCOL_VERSION;
 /// Routed-source contract this Host implements.
 pub const ROUTING_VERSION: u32 = 1;
 
@@ -124,6 +128,7 @@ pub enum Outbound {
 
 struct Pending {
     device: String,
+    connection_ref: String,
     grant_id: String,
     device_key: [u8; 32],
     noise: NoiseSession,
@@ -134,6 +139,8 @@ struct PairingPending {
     device: String,
     device_public_key: Vec<u8>,
     noise: NoiseSession,
+    display_name: String,
+    platform: String,
     token_hash: String,
     expires_at_unix_ms: i64,
 }
@@ -142,6 +149,8 @@ struct CompletedPairing {
     device: String,
     device_public_key: Vec<u8>,
     device_auth_hash: Vec<u8>,
+    display_name: String,
+    platform: String,
     token_hash: String,
     expires_at_unix_ms: i64,
 }
@@ -654,6 +663,7 @@ pub struct HostRouter {
     pairing_pending: Mutex<HashMap<String, PairingPending>>,
     completed_pairings: Mutex<HashMap<String, CompletedPairing>>,
     channel_registry: Arc<ChannelRegistry>,
+    channel_authority: Mutex<Option<crate::AuthorityId>>,
     /// Process diagnostics ring, installed by the app runtime. Optional so an
     /// embedded router can run without observation.
     diagnostics: Mutex<Option<Arc<Diagnostics>>>,
@@ -663,6 +673,7 @@ pub struct HostRouter {
     authority_public_key: Mutex<Option<[u8; 32]>>,
     session_authorities: Arc<Mutex<HashMap<String, whalerein_proto::ScopedAuthority>>>,
     cloud_route: Mutex<Option<CloudRoute>>,
+    route_challenge: String,
     outbox: Mutex<Option<mpsc::UnboundedSender<Outbound>>>,
     access: Arc<Mutex<Option<crate::transport::access::AccessClient>>>,
     attachment_flights: Mutex<HashMap<String, Arc<AttachmentFlight>>>,
@@ -838,6 +849,7 @@ impl HostRouter {
                 &format!("attachment spool recovered files={removed}"),
             );
         }
+        let channel_authority = hub.authority().map(|binding| binding.authority);
         let router = Self {
             hub,
             host_id: host_id.into(),
@@ -846,11 +858,13 @@ impl HostRouter {
             pairing_pending: Mutex::new(HashMap::new()),
             completed_pairings: Mutex::new(HashMap::new()),
             channel_registry: Arc::new(ChannelRegistry::new()),
+            channel_authority: Mutex::new(channel_authority),
             diagnostics: Mutex::new(None),
             hub_metrics: Mutex::new(None),
             authority_public_key: Mutex::new(None),
             session_authorities: Arc::new(Mutex::new(HashMap::new())),
             cloud_route: Mutex::new(None),
+            route_challenge: crate::util::random_hex(16),
             outbox: Mutex::new(None),
             access: Arc::new(Mutex::new(None)),
             attachment_flights: Mutex::new(HashMap::new()),
@@ -1152,7 +1166,7 @@ impl HostRouter {
         };
         CloudStatus {
             state,
-            authority: service.authority,
+            authority: None,
             reconnects,
             last_ready_unix_ms,
             last_error,
@@ -1171,7 +1185,9 @@ impl HostRouter {
         let catalog = self.hub.catalog(device).map_err(hub_error)?;
         let now = crate::util::now_unix_ms();
         let cloud = self.cloud_status();
-        Ok(self.project_snapshot(catalog.instances, cloud, now))
+        Ok(self
+            .project_snapshot(catalog.instances, cloud, now)
+            .with_anonymous_channels())
     }
 
     /// Snapshot for the embedded relay's loopback `/metrics` listener.
@@ -1196,6 +1212,7 @@ impl HostRouter {
     ) -> RuntimeSnapshot {
         let (channels, watches) = self.channel_summaries();
         let channel_counts = channel_counts_by_source(&channels);
+        let client_counts = self.channel_registry.agent_client_counts();
         let watch_counts = watch_counts_by_source(&watches);
         let recent_errors = self.recent_errors();
         let mut sources: Vec<SourceStatus> = instances
@@ -1203,6 +1220,17 @@ impl HostRouter {
             .map(|instance| {
                 let product = instance.product_key;
                 SourceStatus {
+                    clients: if instance.connected {
+                        client_counts.get(&instance.public_id).copied().unwrap_or(0) as u64
+                    } else {
+                        0
+                    },
+                    agent_id: Some(instance.public_id),
+                    profile: instance.profile,
+                    status: instance.availability,
+                    conflict: instance.conflict,
+                    sessions: instance.sessions,
+                    last_seen_unix_ms: instance.last_seen_unix_ms,
                     channels: channel_counts.get(product.as_str()).copied().unwrap_or(0),
                     watches: watch_counts.get(product.as_str()).copied().unwrap_or(0),
                     product,
@@ -1229,6 +1257,7 @@ impl HostRouter {
             recent_errors,
         )
         .with_started_at(crate::runtime::process_started_at_unix_ms())
+        .with_connected_clients(self.channel_registry.connected_client_count())
     }
 
     fn runtime_snapshot_response(
@@ -1283,46 +1312,141 @@ impl HostRouter {
         }
     }
 
+    fn sync_channel_authority(&self) {
+        let mut active = self
+            .channel_authority
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let current = self.hub.authority().map(|binding| binding.authority);
+        if *active == current {
+            return;
+        }
+        self.pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        self.pairing_pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        self.completed_pairings
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        self.session_authorities
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        self.channel_registry.reset();
+        *active = current;
+    }
+
+    pub(crate) fn presence_counts(&self) -> (u32, u32) {
+        self.sync_channel_authority();
+        let agents = self.hub.shared_agent_count().unwrap_or_default();
+        let clients = self.channel_registry.connected_client_count();
+        (
+            u32::try_from(agents).unwrap_or(u32::MAX),
+            u32::try_from(clients).unwrap_or(u32::MAX),
+        )
+    }
+
     pub fn cloud_route_proof(&self) -> Option<CloudRouteProof> {
+        let mut ready = whalerein_proto::HostReady::default();
+        self.sign_readiness(&mut ready);
+        if ready.route_generation == 0 {
+            return None;
+        }
+        Some(CloudRouteProof {
+            generation: ready.route_generation,
+            challenge: ready.route_challenge,
+            signed_at_unix_ms: ready.route_signed_at_unix_ms,
+            signature: ready.route_signature,
+            service: ready.route_service,
+            environment: ready.route_environment,
+            signing_public_key: ready.route_signing_public_key,
+            noise_public_key: ready.route_noise_public_key,
+        })
+    }
+
+    pub(crate) fn sign_readiness(&self, ready: &mut whalerein_proto::HostReady) {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+        let Some(binding) = self.hub.authority() else {
+            return;
+        };
         let route = self
             .cloud_route
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()?;
-        let mut bytes = [0u8; 16];
-        crate::util::fill_random(&mut bytes);
-        let challenge = hex::encode(bytes);
-        let signed_at_unix_ms = crate::util::now_unix_ms();
-        let noise = {
-            use base64::Engine as _;
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(self.identity.public_key())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let route = route
+            .as_ref()
+            .filter(|_| binding.mode == ServiceMode::Cloud);
+        if binding.mode == ServiceMode::Cloud && route.is_none() {
+            return;
+        }
+        let now = crate::util::now_unix_ms();
+        (ready.agent_count, ready.connected_clients) = self.presence_counts();
+        ready.authority_id = hex::encode(sha256_bytes(
+            format!(
+                "whalerein/v2/readiness-scope|{}",
+                binding.authority.as_str()
+            )
+            .as_bytes(),
+        ));
+        let display: String = ready
+            .display_name
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect();
+        let end = (0..=display.len().min(64))
+            .rev()
+            .find(|&offset| display.is_char_boundary(offset))
+            .unwrap_or_default();
+        ready.display_name = display[..end].trim().to_owned();
+        let (node, incarnation) = if let Some(route) = route {
+            ready.route_service = route.service.clone();
+            ready.route_environment = route.environment.clone();
+            ready.route_challenge.clone_from(&self.route_challenge);
+            ready.route_generation = route.generation;
+            (route.node_id.as_str(), route.incarnation.as_str())
+        } else {
+            ("", "")
         };
+        let Ok(summary_at) = self.hub.store().record_summary(
+            &ready.authority_id,
+            ready.route_generation,
+            ready.agent_count,
+            ready.connected_clients,
+            now,
+        ) else {
+            return;
+        };
+        ready.summary_at_unix_ms = summary_at;
+        ready.route_signed_at_unix_ms = now;
+        ready.route_signing_public_key = self.identity.authorization_public_key().to_vec();
+        ready.route_noise_public_key = self.identity.public_key().to_vec();
         let message = format!(
-            "whalerein/v1/host-route|attach|{}|{}|{}|{}|{}|{}|{}|{}|{}",
-            route.service,
-            route.environment,
+            "whalerein/v1/host-route|attach|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            ready.route_service,
+            ready.route_environment,
             self.host_id,
-            route.node_id,
-            route.incarnation,
-            challenge,
-            route.generation,
-            noise,
-            signed_at_unix_ms
+            node,
+            incarnation,
+            ready.route_challenge,
+            ready.route_generation,
+            URL_SAFE_NO_PAD.encode(&ready.route_noise_public_key),
+            now,
+            URL_SAFE_NO_PAD.encode(&ready.authority_id),
+            URL_SAFE_NO_PAD.encode(&ready.display_name),
+            ready.agent_count,
+            ready.connected_clients,
+            ready.summary_at_unix_ms,
         );
-        let signature = self
+        ready.route_signature = self
             .identity
             .sign_authorization(message.as_bytes())
             .to_vec();
-        Some(CloudRouteProof {
-            generation: route.generation,
-            challenge,
-            signed_at_unix_ms,
-            signature,
-            service: route.service,
-            environment: route.environment,
-            signing_public_key: self.identity.authorization_public_key().to_vec(),
-            noise_public_key: self.identity.public_key().to_vec(),
-        })
     }
 
     /// Attach the transport publisher. Called once before the broker loop.
@@ -1380,6 +1504,7 @@ impl HostRouter {
     /// Handle one inbound `HostRequest`. `None` means the request is dropped
     /// without a result (a malformed self-status or an unknown device).
     pub async fn handle(&self, request: HostRequest) -> Option<HostResult> {
+        self.sync_channel_authority();
         self.ensure_maintenance();
         if request.request_id.is_empty() || request.request_id.len() > 128 {
             return None;
@@ -1556,7 +1681,8 @@ impl HostRouter {
 
     async fn pairing(&self, request: HostRequest) -> HostResult {
         use whalerein_proto::{
-            PairingClaim, PairingClaimResult, PairingHello, PairingHelloReply, PairingPhase,
+            PairingClaim, PairingClaimResult, PairingClaimStatus, PairingHello, PairingHelloReply,
+            PairingPhase,
         };
         if self.revocations_pending() {
             return self.reply(
@@ -1599,6 +1725,9 @@ impl HostRouter {
                 "pairing claim incomplete",
             );
         }
+        if let Some(result) = self.standalone_pairing(&request, &claim, phase, now) {
+            return result;
+        }
         // COMMIT is the only phase that names the grant generation Access is
         // activating. Earlier phases carry no generation and create no grant,
         // and Access has already fenced its own revoked devices there.
@@ -1616,6 +1745,20 @@ impl HostRouter {
         }
         match phase {
             PairingPhase::Hello => {
+                if self
+                    .pairing_pending
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .len()
+                    >= MAX_PENDING_HANDSHAKES
+                {
+                    return self.reply(
+                        &request,
+                        OnlineStatus::Rejected,
+                        ErrorCode::RateLimited,
+                        "too many pending handshakes",
+                    );
+                }
                 if claim.noise_message.is_empty() {
                     return self.reply(
                         &request,
@@ -1700,6 +1843,8 @@ impl HostRouter {
                             device: claim.device_id.clone(),
                             device_public_key: claim.device_public_key.clone(),
                             noise,
+                            display_name: hello.display_name,
+                            platform: hello.os,
                             token_hash: claim.token_hash.clone(),
                             expires_at_unix_ms: if claim.expires_at_unix_ms == 0 {
                                 now + 120_000
@@ -1717,6 +1862,7 @@ impl HostRouter {
                     authorized: false,
                     device_auth_hash: Vec::new(),
                     grant_id: String::new(),
+                    status: PairingClaimStatus::Unspecified as i32,
                 };
                 let mut result_host = self.reply_empty(&request, OnlineStatus::Succeeded);
                 result_host.result_body = result.encode_to_vec();
@@ -1834,6 +1980,80 @@ impl HostRouter {
                         "device id invalid",
                     );
                 }
+                if let Some(binding) = self
+                    .hub
+                    .authority()
+                    .filter(|binding| binding.mode == ServiceMode::Standalone)
+                {
+                    use crate::store::presence::{device_metadata, StandaloneClaim};
+                    if claim.device_auth_hash.len() != 32 {
+                        return self.reply(
+                            &request,
+                            OnlineStatus::Rejected,
+                            ErrorCode::Unauthorized,
+                            "pairing credential binding required",
+                        );
+                    }
+                    let store = self.hub.store();
+                    match store
+                        .active_grant_for_device(binding.authority.as_str(), &claim.device_id)
+                    {
+                        Ok(None) => {}
+                        Ok(Some(_)) => {
+                            return self.reply(
+                                &request,
+                                OnlineStatus::Rejected,
+                                ErrorCode::PairingFenced,
+                                "an active grant already authorizes this device",
+                            );
+                        }
+                        Err(_) => {
+                            return self.reply(
+                                &request,
+                                OnlineStatus::Rejected,
+                                ErrorCode::Internal,
+                                "pairing unavailable",
+                            );
+                        }
+                    }
+                    let (display_name, platform) =
+                        device_metadata(&claim.device_id, &pending.display_name, &pending.platform);
+                    let intent = StandaloneClaim {
+                        claim_id: claim.claim_id.clone(),
+                        device_id: claim.device_id.clone(),
+                        public_key: remote.to_vec(),
+                        auth_hash: finish.device_auth_hash,
+                        finish_hash: sha256_bytes(&claim.noise_message).to_vec(),
+                        token_hash: pending.token_hash,
+                        display_name,
+                        platform,
+                        expires_at: if claim.expires_at_unix_ms > 0 {
+                            claim.expires_at_unix_ms.min(pending.expires_at_unix_ms)
+                        } else {
+                            pending.expires_at_unix_ms
+                        },
+                        status: PairingClaimStatus::PendingApproval,
+                        grant_id: String::new(),
+                        grant_generation: 0,
+                    };
+                    return match store.stage_standalone_claim(binding.authority.as_str(), &intent) {
+                        Ok(true) => {
+                            self.standalone_pairing_response(&request, &intent, intent.status)
+                        }
+                        Ok(false) => self.reply(
+                            &request,
+                            OnlineStatus::Rejected,
+                            ErrorCode::PairingFenced,
+                            "pairing invitation already claimed",
+                        ),
+                        Err(_) => self.reply(
+                            &request,
+                            OnlineStatus::Rejected,
+                            ErrorCode::Internal,
+                            "pairing unavailable",
+                        ),
+                    };
+                }
                 self.completed_pairings
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1843,6 +2063,8 @@ impl HostRouter {
                             device: claim.device_id.clone(),
                             device_public_key: remote.to_vec(),
                             device_auth_hash: finish.device_auth_hash.clone(),
+                            display_name: pending.display_name,
+                            platform: pending.platform,
                             token_hash: pending.token_hash,
                             expires_at_unix_ms: if claim.expires_at_unix_ms == 0 {
                                 now + 120_000
@@ -1860,6 +2082,7 @@ impl HostRouter {
                     authorized: false,
                     device_auth_hash: finish.device_auth_hash,
                     grant_id: String::new(),
+                    status: PairingClaimStatus::Unspecified as i32,
                 };
                 let mut result_host = self.reply_empty(&request, OnlineStatus::Succeeded);
                 result_host.result_body = result.encode_to_vec();
@@ -1891,6 +2114,8 @@ impl HostRouter {
                 device: completed.device.clone(),
                 device_public_key: completed.device_public_key.clone(),
                 device_auth_hash: completed.device_auth_hash.clone(),
+                display_name: completed.display_name.clone(),
+                platform: completed.platform.clone(),
                 token_hash: completed.token_hash.clone(),
                 expires_at_unix_ms: completed.expires_at_unix_ms,
             });
@@ -1941,6 +2166,8 @@ impl HostRouter {
                 device: completed.device.clone(),
                 device_public_key: completed.device_public_key.clone(),
                 device_auth_hash: completed.device_auth_hash.clone(),
+                display_name: completed.display_name.clone(),
+                platform: completed.platform.clone(),
                 token_hash: completed.token_hash.clone(),
                 expires_at_unix_ms: completed.expires_at_unix_ms,
             });
@@ -2000,6 +2227,38 @@ impl HostRouter {
                 return self.reply(request, OnlineStatus::Rejected, code, &detail);
             }
         };
+        if let Some(binding) = self.hub.authority() {
+            let name = if claim.display_name.is_empty() {
+                &completed.display_name
+            } else {
+                &claim.display_name
+            };
+            let platform = if claim.platform.is_empty() {
+                &completed.platform
+            } else {
+                &claim.platform
+            };
+            let (name, platform) =
+                crate::store::presence::device_metadata(&claim.device_id, name, platform);
+            if self
+                .hub
+                .store()
+                .set_grant_metadata(
+                    binding.authority.as_str(),
+                    &grant.grant_id,
+                    &name,
+                    &platform,
+                )
+                .is_err()
+            {
+                return self.reply(
+                    request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::Internal,
+                    "grant metadata unavailable",
+                );
+            }
+        }
         // COMMIT is the pairing phase that names the grant generation Access
         // is activating. Persist it with the grant so a later stale notice
         // cannot revoke this repaired generation.
@@ -2024,6 +2283,7 @@ impl HostRouter {
             device_auth_hash: completed.device_auth_hash,
             grant_id: grant.grant_id,
             noise_message: Vec::new(),
+            status: whalerein_proto::PairingClaimStatus::Committed as i32,
         };
         let mut host = self.reply_empty(request, OnlineStatus::Succeeded);
         host.result_body = result.encode_to_vec();
@@ -2085,7 +2345,10 @@ impl HostRouter {
                 .start_handshake(request, device, peer_key, grant_id)
                 .await;
         };
-        if pending.device != request.device_id || pending.grant_id != grant_id {
+        if pending.device != request.device_id
+            || pending.grant_id != grant_id
+            || pending.connection_ref != request.connection_ref
+        {
             return self.reply(
                 &request,
                 OnlineStatus::Rejected,
@@ -2146,10 +2409,23 @@ impl HostRouter {
         // The registry owns replacement: a reused channel id replaces itself,
         // while idle sibling channels for the same Device are reclaimed and a
         // sibling with a live watch is left alone.
+        let _pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if self.device_revoked(&device, request.grant_generation) {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Forbidden,
+                "device revoked",
+            );
+        }
         if let Err(error) = self.channel_registry.install(
             &request.channel_id,
             &request.device_id,
             grant_id,
+            request.connection_ref.clone(),
             channel,
             now,
         ) {
@@ -2157,6 +2433,7 @@ impl HostRouter {
             self.record_diagnostic("channel_install_failed", ErrorLayer::Router, detail.clone());
             return self.reply(&request, OnlineStatus::Rejected, code, &detail);
         }
+        self.persist_device_activity(&request.device_id, now);
         self.reply_empty(&request, OnlineStatus::Succeeded)
     }
 
@@ -2300,6 +2577,7 @@ impl HostRouter {
                 request.channel_id.clone(),
                 Pending {
                     device: device.as_str().to_string(),
+                    connection_ref: request.connection_ref.clone(),
                     grant_id,
                     device_key: peer_key,
                     noise,
@@ -2502,6 +2780,7 @@ impl HostRouter {
                 )
             }
         };
+        self.persist_device_activity(&request.device_id, crate::util::now_unix_ms());
         let response = match self.dispatch(&request, &device, payload).await {
             Ok(response) => response,
             Err((code, detail)) => {
@@ -2592,17 +2871,23 @@ impl HostRouter {
                 })),
                 ..Default::default()
             }),
-            request_payload::Payload::GetHostCapabilities(_) => Ok(ResponsePayload {
-                payload: Some(response_payload::Payload::HostCapabilities(
-                    whalerein_proto::HostCapabilities {
-                        model_catalog: true,
-                        model_read: true,
-                        session_create: true,
-                        session_fork: true,
-                    },
-                )),
-                ..Default::default()
-            }),
+            request_payload::Payload::GetHostCapabilities(query) => {
+                let operations = self
+                    .hub
+                    .agent_operations(device, &query.agent_id)
+                    .map_err(hub_error)?;
+                Ok(ResponsePayload {
+                    payload: Some(response_payload::Payload::HostCapabilities(
+                        whalerein_proto::HostCapabilities {
+                            model_catalog: operations.contains(&OperationKind::ListModels),
+                            model_read: operations.contains(&OperationKind::ReadState),
+                            session_create: operations.contains(&OperationKind::CreateSession),
+                            session_fork: operations.contains(&OperationKind::Fork),
+                        },
+                    )),
+                    ..Default::default()
+                })
+            }
             request_payload::Payload::ListSources(_) => self.list_sources(device),
             request_payload::Payload::GetRuntimeSnapshot(_) => {
                 self.runtime_snapshot_response(device)
@@ -3269,6 +3554,13 @@ impl HostRouter {
         // have replaced this channel while the Hub watch was starting; the
         // registry checks the same state under the lock it inserts into, so a
         // dead connection can never gain a live watch.
+        if let Ok(agent) = self
+            .hub
+            .session_instance(&request.device_id, session.as_str())
+        {
+            self.channel_registry
+                .associate_session(&request.channel_id, session.as_str(), agent);
+        }
         let replaced = self
             .channel_registry
             .install_watch(
@@ -3288,6 +3580,7 @@ impl HostRouter {
         // aborted or was pruned.
         self.record_watch_replacements(prepared + replaced);
         let context = WatchContext {
+            registry: Arc::clone(&self.channel_registry),
             outbox,
             channel,
             host_id: self.host_id.clone(),
@@ -3394,16 +3687,30 @@ impl HostRouter {
             .map(|instance| instance.visibility_generation)
             .max()
             .unwrap_or(0);
+        let counts = self.channel_registry.agent_client_counts();
         let instances = catalog
             .instances
             .into_iter()
             .map(|instance| SourceInstance {
-                instance_id: instance.public_id,
+                clients: if instance.connected {
+                    counts.get(&instance.public_id).copied().unwrap_or(0) as u64
+                } else {
+                    0
+                },
+                agent_id: instance.public_id,
                 product: instance.product_key,
-                label: instance.label,
+                name: instance.label,
+                profile: instance.profile,
+                status: instance.availability.as_str().into(),
+                conflict: instance.conflict,
+                sessions: instance.sessions,
+                last_seen_unix_ms: instance.last_seen_unix_ms,
+                current_instance_id: instance.current_instance_id,
                 availability: match instance.availability {
                     Availability::Online => SourceAvailability::SourceOnline as i32,
-                    Availability::Offline => SourceAvailability::SourceOffline as i32,
+                    Availability::Offline
+                    | Availability::Conflict
+                    | Availability::IdentityUnstable => SourceAvailability::SourceOffline as i32,
                     Availability::Stale => SourceAvailability::SourceStale as i32,
                 },
                 capabilities: Some(source_capabilities(&instance.capabilities)),
@@ -4568,6 +4875,15 @@ impl HostRouter {
         self.record_operation_outcome(&metric_kind, outcome_for_receipt_state(receipt.state));
         match receipt.state {
             ReceiptState::Confirmed => {
+                if let Some(session) = queue_session.as_ref() {
+                    if let Some(agent) = self.hub.session_agent_id(session) {
+                        self.channel_registry.associate_session(
+                            &request.channel_id,
+                            session.as_str(),
+                            agent,
+                        );
+                    }
+                }
                 if is_queue_list {
                     return self.queue_response(&receipt, device.as_str(), queue_session.as_ref());
                 }
@@ -4859,6 +5175,28 @@ impl HostRouter {
         result
     }
 
+    pub(crate) fn close_device_connection(&self, device_id: &str, connection_ref: &str) {
+        if device_id.is_empty()
+            || device_id.len() > 128
+            || connection_ref.is_empty()
+            || connection_ref.len() > 256
+        {
+            return;
+        }
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        pending.retain(|_, request| {
+            request.device != device_id || request.connection_ref != connection_ref
+        });
+        self.channel_registry.close_connection(
+            device_id,
+            connection_ref,
+            crate::util::now_unix_ms(),
+        );
+    }
+
     /// Drop every authenticated channel and its watches. A channel belongs to the
     /// broker connection that carried its handshake, so a replacement
     /// connection must never revive an old observation.
@@ -4907,6 +5245,14 @@ impl HostRouter {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         pending.retain(|_, entry| entry.expires_at_unix_ms > now);
         drop(pending);
+        self.pairing_pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|_, claim| claim.expires_at_unix_ms > now);
+        self.completed_pairings
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|_, claim| claim.expires_at_unix_ms > now);
         // A staged session authority is a short-lived permit. Reaping it here
         // (the presence loop calls this) prevents an expired session from
         // retaining authority until the process restarts.
@@ -5255,6 +5601,7 @@ fn event_batch(
 }
 
 struct WatchContext {
+    registry: Arc<ChannelRegistry>,
     outbox: mpsc::UnboundedSender<Outbound>,
     channel: Arc<SecureChannel>,
     host_id: String,
@@ -5393,6 +5740,7 @@ async fn run_watch(
     context: WatchContext,
 ) {
     let WatchContext {
+        registry,
         outbox,
         channel,
         host_id,
@@ -5442,7 +5790,11 @@ async fn run_watch(
                 envelope,
             }
         };
-        outbox.send(outbound).is_ok()
+        if outbox.send(outbound).is_err() {
+            return false;
+        }
+        registry.note_watch_delivery(&watch_id, created_at);
+        true
     };
     loop {
         tokio::select! {
@@ -5650,6 +6002,12 @@ fn map_operation(
     payload: request_payload::Payload,
 ) -> Result<(OperationKind, OperationTarget, OperationPayload), (ErrorCode, String)> {
     use request_payload::Payload as P;
+    let agent = |id: String| {
+        if id.is_empty() {
+            return Err((ErrorCode::InvalidArgument, "agent_id is required".into()));
+        }
+        Ok(OperationTarget::Instance(id))
+    };
     let session = |id: &str| {
         PublicSessionId::from_hex(id)
             .map(OperationTarget::Session)
@@ -5802,9 +6160,9 @@ fn map_operation(
                 },
             ))
         }
-        P::ListModels(_) => Ok((
+        P::ListModels(models) => Ok((
             OperationKind::ListModels,
-            OperationTarget::Auto,
+            agent(models.agent_id)?,
             OperationPayload::ListModels,
         )),
         P::SelectSessionModel(select) => {
@@ -5828,10 +6186,7 @@ fn map_operation(
             OperationPayload::Fork { from_turn: None },
         )),
         P::CreateSession(create) => {
-            let target = match create.instance_id {
-                Some(id) if !id.is_empty() => OperationTarget::Instance(id),
-                _ => OperationTarget::Auto,
-            };
+            let target = agent(create.agent_id)?;
             Ok((
                 OperationKind::CreateSession,
                 target,
@@ -5900,6 +6255,9 @@ fn channel_error(error: RegistryError) -> (ErrorCode, String) {
         RegistryError::DeviceMismatch => (ErrorCode::Forbidden, "channel device mismatch".into()),
         RegistryError::MissingGrant => (ErrorCode::Unauthorized, "channel has no grant".into()),
         RegistryError::ChannelConflict => (ErrorCode::Conflict, "channel already installed".into()),
+        RegistryError::ConnectionClosed => {
+            (ErrorCode::Unavailable, "broker connection closed".into())
+        }
     }
 }
 
@@ -5915,7 +6273,15 @@ fn hub_error(error: HubError) -> (ErrorCode, String) {
             ErrorCode::InstanceUnavailable,
             "instance unavailable".into(),
         ),
-        HubError::InstanceNotFound => (ErrorCode::NotFound, "instance not found".into()),
+        HubError::InstanceNotFound => (ErrorCode::NotFound, "Agent not found".into()),
+        HubError::AgentConflict => (
+            ErrorCode::Conflict,
+            "Agent has conflicting live processes".into(),
+        ),
+        HubError::Offline | HubError::IdentityUnstable => {
+            (ErrorCode::Unavailable, "Agent unavailable".into())
+        }
+        HubError::InvalidRequest(detail) => (ErrorCode::InvalidArgument, detail),
         HubError::SessionNotFound => (ErrorCode::NotFound, "session not found".into()),
         HubError::ApprovalNotFound => (ErrorCode::NotFound, "approval not found".into()),
         HubError::QuestionNotFound => (ErrorCode::NotFound, "question not found".into()),
@@ -5932,6 +6298,9 @@ fn error_code_for(detail: Option<&str>) -> ErrorCode {
     match detail {
         Some("selection_required") => ErrorCode::SelectionRequired,
         Some("instance_unavailable") => ErrorCode::InstanceUnavailable,
+        Some("instance_offline") => ErrorCode::Unavailable,
+        Some("agent_conflict") => ErrorCode::Conflict,
+        Some("invalid_request") => ErrorCode::InvalidArgument,
         Some("capability_missing") => ErrorCode::UnsupportedCapability,
         Some("instance_not_checked") | Some("scope_denied") | Some("right_denied") => {
             ErrorCode::Forbidden
@@ -6005,10 +6374,15 @@ mod cloud_route_tests {
     #[tokio::test]
     async fn a_cloud_route_produces_a_scoped_attach_proof() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let hub = Arc::new(crate::Hub::open(crate::HubConfig::new(dir.path())).expect("open hub"));
+        let hub = crate::Hub::open(crate::HubConfig::new(dir.path())).expect("open hub");
         let identity = crate::transport::crypto::HostIdentity::generate();
         let router = HostRouter::new(Arc::clone(&hub), "host-1", identity);
         assert!(router.cloud_route_proof().is_none());
+        hub.set_authority(
+            crate::AuthorityId::cloud("acct", "ws-1").unwrap(),
+            ServiceMode::Cloud,
+        )
+        .unwrap();
         router.set_cloud_route(CloudRoute {
             service: "service".into(),
             environment: "local".into(),
@@ -6028,6 +6402,29 @@ mod cloud_route_tests {
         assert_eq!(proof.noise_public_key.len(), 32);
         assert_eq!(proof.challenge.len(), 32);
         assert!(proof.signed_at_unix_ms > 0);
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+        let mut ready = whalerein_proto::HostReady {
+            display_name: "Studio | Mac".into(),
+            ..Default::default()
+        };
+        router.sign_readiness(&mut ready);
+        let canonical = format!(
+            "whalerein/v1/host-route|attach|service|local|host-1|node-1|inc-1|{}|3|{}|{}|{}|U3R1ZGlvIHwgTWFj|0|0|{}",
+            ready.route_challenge,
+            URL_SAFE_NO_PAD.encode(&ready.route_noise_public_key),
+            ready.route_signed_at_unix_ms,
+            URL_SAFE_NO_PAD.encode(&ready.authority_id),
+            ready.summary_at_unix_ms,
+        );
+        assert_eq!(ready.authority_id.len(), 64);
+        assert!(!ready.authority_id.contains("acct"));
+        let key = VerifyingKey::from_bytes(&router.authorization_public_key()).unwrap();
+        let signature = Signature::from_slice(&ready.route_signature).unwrap();
+        key.verify(canonical.as_bytes(), &signature).unwrap();
+        assert!(key
+            .verify(canonical.replace("|0|0|", "|2|0|").as_bytes(), &signature)
+            .is_err());
     }
 }
 

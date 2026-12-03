@@ -95,3 +95,17 @@ services without published ports. Inspect its saved run report under `.data/runs
 or the selected output directory; see [integration](../tests/integration/README.md).
 
 `doctor --clear-diagnostics` removes diagnostic history, not pairing.
+
+## Standalone pairing and recovery
+
+Open the Hub pairing window after the Device confirms the Host fingerprint.
+The request appears after Noise FINISH proves the Device key. Review the
+device-reported name, platform, and key fingerprint before approving. A
+temporary relay disconnect after approval leaves the request pending commit.
+Reconnect the relay and let the Device continue the same claim until its
+deadline. A rejected or expired claim needs a new invitation.
+
+Disconnect a device to close its active connections while keeping its grant.
+Revoke a lost device to stop future connections. The Host applies that change
+locally and retries generation-fenced delivery to Access. Standalone has no
+account recovery. If you reset or lose the Host data, pair every device again.

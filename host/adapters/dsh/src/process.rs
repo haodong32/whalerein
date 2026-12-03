@@ -6,12 +6,13 @@
 //! This is a display hint only: process rows are always offline and never
 //! authorize or attach anything.
 //!
-//! On Unix the process table comes from `ps -axo pid=,command=`. On Windows no
+//! On Unix discovery reads the current user’s processes. On Windows no
 //! process table is read; discovery there reports only live bridge
 //! announcements.
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// Default DSH web port for the `web` profile.
@@ -24,6 +25,7 @@ pub const DEFAULT_WEB_PORT: u16 = 3080;
 pub struct RunningDsh {
     pub profile: String,
     pub port: u16,
+    pub home: Option<PathBuf>,
 }
 
 /// Detect running DSH web servers on this host. Read-only and best effort: an
@@ -31,7 +33,7 @@ pub struct RunningDsh {
 pub fn detect_running() -> Vec<RunningDsh> {
     #[cfg(unix)]
     {
-        detect(&system_processes(), &port_listening)
+        detect(&system_processes(), &port_listening, &process_home)
     }
     #[cfg(not(unix))]
     {
@@ -47,9 +49,10 @@ pub fn detect_running() -> Vec<RunningDsh> {
 pub(crate) fn detect(
     processes: &[(u32, String)],
     listening: &dyn Fn(u16) -> bool,
+    home_for_pid: &dyn Fn(u32) -> Option<PathBuf>,
 ) -> Vec<RunningDsh> {
-    let mut found: BTreeMap<String, u16> = BTreeMap::new();
-    for (_, command) in processes {
+    let mut found: BTreeMap<(Option<PathBuf>, String), u16> = BTreeMap::new();
+    for (pid, command) in processes {
         let Some((profile, port)) = parse_command(command) else {
             continue;
         };
@@ -57,13 +60,17 @@ pub(crate) fn detect(
             continue;
         }
         found
-            .entry(profile)
+            .entry((home_for_pid(*pid), profile))
             .and_modify(|existing| *existing = (*existing).min(port))
             .or_insert(port);
     }
     found
         .into_iter()
-        .map(|(profile, port)| RunningDsh { profile, port })
+        .map(|((home, profile), port)| RunningDsh {
+            profile,
+            port,
+            home,
+        })
         .collect()
 }
 
@@ -77,7 +84,18 @@ pub(crate) fn parse_command(command: &str) -> Option<(String, u16)> {
         .split_whitespace()
         .map(|token| token.trim_matches(|ch| ch == '\'' || ch == '"'))
         .collect();
-    let start = tokens.iter().position(|token| is_dsh_executable(token))?;
+    let executable = tokens.first()?;
+    let start = if is_dsh_executable(executable) {
+        0
+    } else if matches!(
+        executable.rsplit(['/', '\\']).next(),
+        Some("node") | Some("node.exe")
+    ) && tokens.get(1).is_some_and(|token| is_dsh_executable(token))
+    {
+        1
+    } else {
+        return None;
+    };
 
     let mut profile: Option<String> = None;
     let mut port: Option<u16> = None;
@@ -136,7 +154,7 @@ fn parse_port(value: &str) -> Option<u16> {
 #[cfg(unix)]
 fn system_processes() -> Vec<(u32, String)> {
     let Ok(output) = std::process::Command::new("ps")
-        .args(["-axo", "pid=,command="])
+        .args(["-xww", "-o", "pid=,command="])
         .output()
     else {
         return Vec::new();
@@ -156,6 +174,88 @@ fn parse_ps(text: &str) -> Vec<(u32, String)> {
             Some((pid.parse().ok()?, command.trim_start().to_string()))
         })
         .collect()
+}
+
+/// Finder usually lacks the PATH that launched the profile. Use that same
+/// user's running DSH executable when it can be identified.
+pub(crate) fn profile_process(
+    home: &std::path::Path,
+    profile: &str,
+) -> Option<(u32, Option<PathBuf>)> {
+    #[cfg(unix)]
+    for (pid, command) in system_processes() {
+        let Some((name, port)) = parse_command(&command) else {
+            continue;
+        };
+        if name != profile || !port_listening(port) {
+            continue;
+        }
+        let process_home = process_home(pid)
+            .or_else(|| std::env::var_os("HOME").map(|base| PathBuf::from(base).join(".dsh")));
+        if process_home.as_deref() != Some(home) {
+            continue;
+        }
+        let executable = command.split_whitespace().map(PathBuf::from).find(|path| {
+            path.is_absolute()
+                && path.is_file()
+                && path.file_name().is_some_and(|name| name == "dsh")
+        });
+        return Some((pid, executable));
+    }
+    #[cfg(not(unix))]
+    let _ = (home, profile);
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn process_home(pid: u32) -> Option<PathBuf> {
+    let output = std::process::Command::new("ps")
+        .args(["eww", "-p", &pid.to_string(), "-o", "command="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let command = std::str::from_utf8(&output.stdout).ok()?;
+    let tail = command.trim_end().rsplit_once(" DSH_HOME=")?.1;
+    let end = tail.match_indices(' ').find_map(|(offset, _)| {
+        let (name, _) = tail[offset + 1..].split_once('=')?;
+        (!name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
+        .then_some(offset)
+    });
+    absolute_home(&tail[..end.unwrap_or(tail.len())])
+}
+
+#[cfg(target_os = "linux")]
+fn process_home(pid: u32) -> Option<PathBuf> {
+    let environment = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let value = environment
+        .split(|byte| *byte == 0)
+        .find_map(|entry| entry.strip_prefix(b"DSH_HOME="))?;
+    absolute_home(std::str::from_utf8(value).ok()?)
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn process_home(_: u32) -> Option<PathBuf> {
+    None
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn absolute_home(value: &str) -> Option<PathBuf> {
+    let home = PathBuf::from(value);
+    home.is_absolute()
+        .then(|| home.canonicalize().ok())
+        .flatten()
+}
+
+pub(crate) fn bridge_listening(address: &str) -> bool {
+    address.parse::<SocketAddr>().is_ok_and(|socket| {
+        socket.ip().is_loopback()
+            && TcpStream::connect_timeout(&socket, Duration::from_millis(80)).is_ok()
+    })
 }
 
 fn port_listening(port: u16) -> bool {
@@ -205,6 +305,7 @@ mod tests {
         );
         assert_eq!(parse_command("/bin/sh -c 'sleep 1'"), None);
         assert_eq!(parse_command("dsh --profile ../escape web"), None);
+        assert_eq!(parse_command("/bin/sh -c /bin/dsh web"), None);
     }
 
     #[test]
@@ -223,24 +324,36 @@ mod tests {
         ];
         let listening = |port: u16| matches!(port, DEFAULT_WEB_PORT | 3099 | 3232);
         assert_eq!(
-            detect(&processes, &listening),
+            detect(&processes, &listening, &|_| None),
             vec![
                 RunningDsh {
                     profile: "web".into(),
                     port: DEFAULT_WEB_PORT,
+                    home: None,
                 },
                 RunningDsh {
                     profile: "whalerein-debug".into(),
                     port: 3099,
+                    home: None,
                 },
             ]
         );
     }
 
     #[test]
+    fn detection_preserves_distinct_homes_with_the_same_profile() {
+        let rows = [(1, "dsh web".into()), (2, "dsh web --port 3237".into())];
+        let homes = |pid| Some(PathBuf::from(format!("/profiles/{pid}")));
+        let found = detect(&rows, &|_| true, &homes);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].home, homes(1));
+        assert_eq!(found[1].home, homes(2));
+    }
+
+    #[test]
     fn detection_skips_a_process_when_its_port_is_not_listening() {
         let processes = vec![(1, "dsh web".to_string())];
-        assert!(detect(&processes, &|_| false).is_empty());
+        assert!(detect(&processes, &|_| false, &|_| None).is_empty());
     }
 
     #[cfg(unix)]

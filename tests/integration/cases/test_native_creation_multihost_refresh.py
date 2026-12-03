@@ -25,7 +25,7 @@ def test_native_creation_refresh_failure_preserves_selected_host(scenario, paire
     other.env = scenario.env.copy()
     try:
         other.start_native()
-        invitation = http("/v1/pairing/invitations", {"hostId": other.host}, scenario.admin)
+        invitation = other.create_invitation()
         paired_device.pair(invitation["pairingUri"])
         assert other.request("test-enable-create")["enabled"]
         primary_before = {item["session_id"] for item in paired_device.sessions(scenario.host)}
@@ -50,7 +50,7 @@ def test_native_creation_two_devices_same_workspace(scenario, paired_device):
     """Two authorized devices create independent native sessions in one workspace."""
     assert scenario.request("test-enable-create")["enabled"]
     other = Device(scenario.directory / "creation-second-device")
-    invitation = http("/v1/pairing/invitations", {"hostId": scenario.host}, scenario.admin)
+    invitation = scenario.create_invitation()
     other.pair(invitation["pairingUri"])
     assert other.identity["device_id"] != paired_device.identity["device_id"]
     workspace = scenario.request("workspace-id")["workspaceId"]
@@ -104,7 +104,7 @@ def test_native_creation_rejects_revoked_selected_host(scenario, paired_device):
     other.env = scenario.env.copy()
     try:
         other.start_native()
-        invitation = http("/v1/pairing/invitations", {"hostId": other.host}, scenario.admin)
+        invitation = other.create_invitation()
         paired_device.pair(invitation["pairingUri"])
         assert other.request("test-enable-create")["enabled"]
         primary_count = scenario.request("session-count")["count"]

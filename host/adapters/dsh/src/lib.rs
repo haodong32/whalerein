@@ -35,7 +35,7 @@ mod fake;
 #[cfg(test)]
 mod tests;
 
-pub use adapter::{DshAdapter, DshConfig};
+pub use adapter::{BridgeHealth, BridgeState, DshAdapter, DshConfig};
 pub use connection::{DshConnection, PreviewStream};
 pub use events::PreviewEvent;
 pub use installer::{InstallOutcome, PluginInstallation, PluginInstaller, UninstallPreview};

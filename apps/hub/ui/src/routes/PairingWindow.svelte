@@ -1,8 +1,15 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte';
   import { AlertDialog, Badge, Button, Card, Field, Input, Notice, toast } from '@whalerein/ui';
-  import { bridge, safeDetail, type PairingInfo, type PairingStatus } from '../lib/bridge';
+  import {
+    bridge,
+    safeDetail,
+    type OwnerPairingRequest,
+    type PairingInfo,
+    type PairingStatus
+  } from '../lib/bridge';
   import { formatExpiry, formatFingerprint, invitationDisplay, pairingLabel } from '../lib/format';
+  import PairingRequests from '../components/PairingRequests.svelte';
   import PairingQr from '../components/PairingQr.svelte';
   import WindowHeader from '../components/WindowHeader.svelte';
 
@@ -22,6 +29,8 @@
   let cancelError = $state<string | undefined>(undefined);
   let timer: ReturnType<typeof setInterval> | null = null;
   let polling = false;
+  let requests = $state<OwnerPairingRequest[]>([]);
+  let approvedDevice = $state<string | null>(null);
 
   const stateLabel = $derived(
     pairingLabel(
@@ -82,11 +91,33 @@
     return phase === 'waiting';
   }
 
+  async function pollOwner() {
+    const owner = await bridge.ownerSnapshot();
+    requests = owner.pairingRequests;
+    if (
+      approvedDevice &&
+      owner.pairedDevices.some((device) => device.deviceId === approvedDevice && !device.revoked)
+    ) {
+      applyStatus({ state: 'paired', detail: 'The Host activated access for the device.' });
+    }
+  }
+
+  async function onDecision(request: OwnerPairingRequest, approved: boolean) {
+    if (approved) {
+      approvedDevice = request.deviceId;
+      statusDetail = 'Approved. Waiting for the Host to activate access.';
+    }
+    await pollOwner();
+  }
+
   async function pollStatus() {
     if (polling) return;
     polling = true;
     try {
-      applyStatus(await bridge.pairingStatus());
+      if (applyStatus(await bridge.pairingStatus())) {
+        if (approvedDevice) statusDetail = 'Approved. Waiting for the Host to activate access.';
+        await pollOwner();
+      }
     } catch (error) {
       errorText = safeDetail(error);
       phase = 'error';
@@ -106,6 +137,8 @@
     phase = 'loading';
     pairing = null;
     statusDetail = null;
+    requests = [];
+    approvedDevice = null;
     errorText = '';
     formOpen = false;
     inviteCode = '';
@@ -115,7 +148,10 @@
       pairing = info;
       now = Date.now();
       const next = await bridge.pairingStatus();
-      if (applyStatus(next)) startPolling();
+      if (applyStatus(next)) {
+        await pollOwner();
+        startPolling();
+      }
     } catch (error) {
       errorText = safeDetail(error);
       phase = 'error';
@@ -246,6 +282,8 @@
           </div>
         </div>
       </Card>
+
+      <PairingRequests {requests} {onDecision} />
 
       <Card
         title="Enter a device invitation"

@@ -29,8 +29,8 @@ pub mod types;
 pub mod util;
 
 pub use adapter::{
-    AdapterError, AgentAdapter, AgentConnection, AttachedInstance, CreateRequest, CreatedSession,
-    DiscoveryCandidate, EndpointRef, InstallState, ModelCatalog, ModelOption, SourceAttachment,
+    AdapterError, AgentAdapter, AgentCandidate, AgentConnection, AttachedInstance, CreateRequest,
+    CreatedSession, EndpointRef, InstallState, ModelCatalog, ModelOption, SourceAttachment,
     SourceAttachmentChunk, SourceFeatures, WatchStream,
 };
 pub use authority::{AuthorityBinding, AuthorityManager, AuthorityNamespace};
@@ -42,11 +42,13 @@ pub use lock::StateLock;
 pub use registry::{RegisteredInstance, Registry};
 pub use router::{
     Catalog, CatalogInstance, CatalogSelection, DiscoveredSource, Hub, HubConfig, InventoryRefresh,
-    OperationPayload, OperationReceipt, OperationTarget, ReceiptState, RoutedApproval, RoutedEvent,
-    RoutedOperation, RoutedQuestion, ServiceStatus, SessionList, VisibleSession, WatchHandle,
+    OperationPayload, OperationReceipt, OperationTarget, OwnerAgentIncarnation, ReceiptState,
+    RoutedApproval, RoutedEvent, RoutedOperation, RoutedQuestion, ServiceStatus, SessionList,
+    VisibleSession, WatchHandle,
 };
 pub use store::{Availability, JournalState, Store, StoreError};
 pub use synthetic::{
     session as synthetic_session, Gate, InventoryMode, SyntheticAdapter, SyntheticInstanceSpec,
 };
+pub use transport::router::OwnerSnapshot;
 pub use types::*;

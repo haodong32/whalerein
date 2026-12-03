@@ -477,7 +477,7 @@ start_host() {
         "WHALEREIN_HUB_HOST_KEY_HEX=$(read_token host-key.hex)"
         "WHALEREIN_HUB_MQTT=127.0.0.1:$MQTT_PORT"
         "WHALEREIN_HUB_MQTT_PASSWORD=$(read_token host-token)"
-        "WHALEREIN_HUB_PROVISIONING_TOKEN=$(read_token admin-token)"
+        "WHALEREIN_HUB_INVITATION_DIR=$RUN_DIR"
         "WHALEREIN_HUB_ACCESS=http://127.0.0.1:$ACCESS_PORT"
         "WHALEREIN_DSH_HOME=$WORK_DIR/dsh-home"
         "WHALEREIN_DSH_BUNDLE=$DSH_BUNDLE"
@@ -488,7 +488,12 @@ start_host() {
     if [ "${#HOST_EXTRA_ENV[@]}" -gt 0 ]; then
         envs+=("${HOST_EXTRA_ENV[@]}")
     fi
-    start_group "$log" env "${envs[@]}" "$RELAY_BIN" --invitations=5
+    if [ "$E2E_SCENARIOS" = pairing ]; then
+        envs+=("WHALEREIN_HUB_FIXTURE_OWNER_DIR=$RUN_DIR")
+        start_group "$log" env "${envs[@]}" "$RELAY_BIN" --invitations=5
+    else
+        start_group "$log" env "${envs[@]}" "$RELAY_BIN" --invitations=5 --approve-fixture-claims
+    fi
     HOST_PID=$STARTED_PID
     wait_file_pattern "$log" '^RELAY_READY=1' 120 "Host relay readiness" ||
         { tail -30 "$log" >&2; die "Host relay harness did not become ready"; }
@@ -496,7 +501,7 @@ start_host() {
     ATTACHED_INSTANCE=$(sed -n 's/^ATTACHED_INSTANCE=//p' "$log" | head -1)
     [ -n "$ATTACHED_INSTANCE" ] || die "Host did not attach a DSH instance"
     for index in 0 1 2 3 4; do
-        sed -n "s/^PAIRING_URI_${index}=//p" "$log" | head -1 >"$RUN_DIR/invitation-$index.txt"
+        [ -s "$RUN_DIR/invitation-$index.txt" ] || die "Host invitation file is missing"
     done
     e2e_log "HOST_READY pid=$HOST_PID instance=$ATTACHED_INSTANCE fingerprint=$HOST_FINGERPRINT"
 }

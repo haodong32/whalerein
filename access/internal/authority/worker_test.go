@@ -1,11 +1,13 @@
 package authority
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -115,28 +117,33 @@ func TestWorkerFailsClosedAndStopsWithContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		http.Error(w, "unavailable for stable-session-fixture", http.StatusServiceUnavailable)
 	}))
 	defer server.Close()
 	client, err := control.New(control.Config{BaseURL: server.URL, Token: "token", NodeID: "node-a", Incarnation: "inc-1"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	var log bytes.Buffer
 	worker = &Worker{
 		Scopes: scopeFake{scopes: []store.AuthorityScope{{
-			HostID: "host", DeviceID: "device", SessionID: "session",
+			HostID: "host", DeviceID: "device", SessionID: "stable-session-fixture",
 			GrantGeneration: 1, ProofPublicKey: make([]byte, 32),
 		}}},
 		Routes:  routeFake{"host": {HostId: "host", NodeId: "node-a", Incarnation: "inc-1", Generation: 1}},
 		Control: client, NodeID: "node-a", Incarnation: "inc-1", Environment: "test",
 		Publisher: &publisherFake{},
-		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:    slog.New(slog.NewTextHandler(&log, nil)),
 	}
 	if err := worker.Renew(context.Background()); err == nil {
 		t.Fatal("failed permit request was treated as success")
 	}
 	if worker.Publisher.(*publisherFake).permit != nil {
 		t.Fatal("failed request reached the publisher")
+	}
+	if strings.Contains(log.String(), "stable-session-fixture") ||
+		strings.Contains(log.String(), "host_id=") || !strings.Contains(log.String(), "code=authority_unavailable") {
+		t.Fatal("authority failure did not produce a redacted event")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

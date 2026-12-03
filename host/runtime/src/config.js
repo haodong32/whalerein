@@ -1,5 +1,5 @@
 // Shared wire addressing; connector configuration belongs to its entry.
-export const PROTOCOL_VERSION = 1
+export const PROTOCOL_VERSION = 2
 
 export class ConfigError extends Error {
   constructor(code, detail = '') {

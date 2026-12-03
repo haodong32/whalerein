@@ -37,6 +37,35 @@ pub(crate) fn registration_key(descriptor: &str, data_root: &Path) -> String {
     ])
 }
 
+/// Identify the configured Codex profile independently of the App Server's
+/// endpoint. A configured absolute root identifies the profile even before
+/// the server creates it; attachment still verifies the root with the server.
+pub(crate) fn agent_key(root: &Path) -> Option<String> {
+    if !root.is_absolute()
+        || root.parent().is_none()
+        || root
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return None;
+    }
+    let canonical = match root.canonicalize() {
+        Ok(path) if path.is_dir() => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let ancestor = root.ancestors().find(|path| path.is_dir())?;
+            ancestor
+                .canonicalize()
+                .ok()?
+                .join(root.strip_prefix(ancestor).ok()?)
+        }
+        _ => return None,
+    };
+    Some(sha256_hex(&[
+        "whalerein/codex/profile/v1",
+        canonical.to_str()?,
+    ]))
+}
+
 /// Endpoint fingerprint used to deduplicate discovery candidates.
 pub(crate) fn endpoint_fingerprint(descriptor: &str) -> String {
     sha256_hex(&["whalerein/codex/endpoint/v1", descriptor])
@@ -215,6 +244,18 @@ pub(crate) fn managed_log_path(data_root: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_agent_key_is_stable_across_transport_reconnect_and_requires_profile_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        let before_launch = agent_key(&profile).unwrap();
+        assert_eq!(agent_key(Path::new("")), None);
+        assert_eq!(agent_key(Path::new("ambiguous-relative-profile")), None);
+        std::fs::create_dir(&profile).unwrap();
+        assert_eq!(agent_key(&profile).as_deref(), Some(before_launch.as_str()));
+        assert_ne!(agent_key(dir.path()), Some(before_launch));
+    }
 
     #[test]
     fn registration_is_stable_for_the_same_root_and_endpoint() {

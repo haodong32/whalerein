@@ -57,7 +57,7 @@ func TestParseMinimalConfigurationAppliesDefaults(t *testing.T) {
 	if cfg.Pairing.InvitationTTL.D() != 10*time.Minute || cfg.Requests.Lease.D() != 30*time.Second {
 		t.Fatalf("defaults not applied: %+v", cfg)
 	}
-	if cfg.HTTP.MaxBodyBytes != 24<<20 || cfg.Requests.MaxResultBytes != 16<<20 || cfg.Protocol.Version != 1 || cfg.Log.Level != "info" {
+	if cfg.HTTP.MaxBodyBytes != 24<<20 || cfg.Requests.MaxResultBytes != 16<<20 || cfg.Protocol.Version != MinSupportedProtocolVersion || cfg.Log.Level != "info" {
 		t.Fatalf("defaults not applied: %+v", cfg)
 	}
 	if cfg.Line.PolicyTTL.D() != 10*time.Second || cfg.Line.HeartbeatInterval.D() != 5*time.Second {
@@ -426,18 +426,18 @@ Q6JHSiYHnCFnvQ==
 `
 
 func TestProtocolVersionOutsideTheSupportedRangeFailsConfiguration(t *testing.T) {
-	for _, version := range []uint32{0, 2, 3} {
+	for _, version := range []uint32{0, MinSupportedProtocolVersion - 1, MaxSupportedProtocolVersion + 1} {
 		t.Run("rejects protocol version", func(t *testing.T) {
 			cfg := validConfig(t)
 			cfg.Protocol.Version = version
 			err := cfg.Validate()
-			if err == nil || !strings.Contains(err.Error(), "supported versions: 1-1") {
+			if err == nil || !strings.Contains(err.Error(), "supported versions: 2-2") {
 				t.Fatalf("version %d err = %v", version, err)
 			}
 		})
 	}
 	cfg := validConfig(t)
-	cfg.Protocol.Version = 1
+	cfg.Protocol.Version = MinSupportedProtocolVersion
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("supported version rejected: %v", err)
 	}

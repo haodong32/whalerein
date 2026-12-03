@@ -20,8 +20,8 @@ use async_trait::async_trait;
 use tokio::sync::{mpsc, Semaphore};
 
 use crate::adapter::{
-    complete_page, observation_only, AdapterError, AgentAdapter, AgentConnection, AttachedInstance,
-    DiscoveryCandidate, EndpointRef, InstallState, ModelCatalog, ModelOption, WatchStream,
+    complete_page, observation_only, AdapterError, AgentAdapter, AgentCandidate, AgentConnection,
+    AttachedInstance, EndpointRef, InstallState, ModelCatalog, ModelOption, WatchStream,
 };
 use crate::types::{
     ApprovalRequest, CapabilitySet, Completeness, Decision, ExecutionOutcome, HistoryCursor,
@@ -275,8 +275,14 @@ impl SyntheticInstanceSpec {
         self
     }
 
-    pub fn candidate(&self) -> DiscoveryCandidate {
-        DiscoveryCandidate {
+    pub fn candidate(&self) -> AgentCandidate {
+        AgentCandidate {
+            product: "synthetic".into(),
+            agent_key: self.registration.clone(),
+            profile: self.label.clone(),
+            locator: None,
+            display_hint: self.label.clone(),
+            instance_id: None,
             registration_key: self.registration.clone(),
             label: self.label.clone(),
             endpoint: EndpointRef {
@@ -378,7 +384,7 @@ impl SyntheticAdapter {
     }
 
     /// Discovery candidate without going through `discover`.
-    pub fn candidate(&self, registration: &str) -> Option<DiscoveryCandidate> {
+    pub fn candidate(&self, registration: &str) -> Option<AgentCandidate> {
         self.runtime(registration)
             .map(|runtime| runtime.spec.candidate())
     }
@@ -493,7 +499,7 @@ impl AgentAdapter for SyntheticAdapter {
         "synthetic"
     }
 
-    async fn discover(&self) -> Result<Vec<DiscoveryCandidate>, AdapterError> {
+    async fn discover(&self) -> Result<Vec<AgentCandidate>, AdapterError> {
         Ok(self
             .runtimes
             .iter()
@@ -501,10 +507,7 @@ impl AgentAdapter for SyntheticAdapter {
             .collect())
     }
 
-    async fn attach(
-        &self,
-        candidate: &DiscoveryCandidate,
-    ) -> Result<AttachedInstance, AdapterError> {
+    async fn attach(&self, candidate: &AgentCandidate) -> Result<AttachedInstance, AdapterError> {
         let runtime = self
             .runtime_for_fingerprint(&candidate.endpoint.fingerprint)
             .ok_or_else(|| AdapterError::AttachmentRejected("unknown synthetic endpoint".into()))?;
@@ -556,6 +559,15 @@ impl AgentConnection for SyntheticConnection {
 
     fn capabilities(&self) -> &CapabilitySet {
         &self.capabilities
+    }
+
+    async fn probe_live(&self) -> bool {
+        let current = self
+            .runtime
+            .incarnation
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *current == self.identity.incarnation
     }
 
     async fn create_session(
@@ -1045,7 +1057,13 @@ mod tests {
     #[tokio::test]
     async fn unknown_endpoint_and_missing_runtime_are_rejected() {
         let adapter = SyntheticAdapter::new(Vec::new());
-        let candidate = DiscoveryCandidate {
+        let candidate = AgentCandidate {
+            product: "synthetic".into(),
+            agent_key: "missing".into(),
+            profile: "missing".into(),
+            locator: None,
+            display_hint: "missing".into(),
+            instance_id: None,
             registration_key: "missing".into(),
             label: "Missing".into(),
             endpoint: EndpointRef {

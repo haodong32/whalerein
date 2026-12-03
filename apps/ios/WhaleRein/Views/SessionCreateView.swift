@@ -38,6 +38,21 @@ struct SessionCreateView: View {
         @Bindable var management = management
         NavigationStack {
             Form {
+                let agents = management.agentChoices(hostId: hostId)
+                if agents.count > 1 {
+                    Picker(L10nKey.sessionsCreateAgent.key, selection: $management.createForm.agentId) {
+                        Text(L10nKey.sessionsChooseAgent.key).tag(nil as String?)
+                        ForEach(agents) { agent in
+                            Text(verbatim: agent.name).tag(Optional(agent.id))
+                        }
+                    }
+                    .accessibilityIdentifier("create.agent")
+                } else if let agent = agents.first {
+                    LabeledContent(L10nKey.sessionsCreateAgent.key) {
+                        Text(verbatim: agent.name)
+                    }
+                }
+
                 Section {
                     Toggle(
                         L10nKey.sessionsCreateUseDefaults.key,
@@ -115,6 +130,7 @@ struct SessionCreateView: View {
     private var canSubmit: Bool {
         management.createForm.validation == nil
             && management.canCreate(hostId: hostId)
+            && management.agentSelected(hostId: hostId)
             && management.createState != .creating
             && !management.isCreating
     }

@@ -146,6 +146,14 @@ pub struct AccountWorkspace {
 pub struct AccountHost {
     pub host_id: String,
     pub display_name: String,
+    #[serde(default)]
+    pub agent_count: u32,
+    #[serde(default)]
+    pub connected_clients: u32,
+    #[serde(default)]
+    pub summary_observed_at_unix_ms: i64,
+    #[serde(default = "default_stale_summary")]
+    pub summary_stale: bool,
     pub enrolled: bool,
     pub online: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -161,6 +169,10 @@ pub struct AccountHost {
     /// Central's current route for this Host. Older services omit it.
     #[serde(default)]
     pub route: Option<crate::route::HostRoute>,
+}
+
+fn default_stale_summary() -> bool {
+    true
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -194,7 +194,7 @@ storage:
     session_token: "${WHALEREIN_S3_SESSION_TOKEN:-}"
 
 protocol:
-  version: 1
+  version: 2
 
 log:
   level: "info"

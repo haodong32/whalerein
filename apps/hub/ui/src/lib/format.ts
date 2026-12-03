@@ -26,7 +26,9 @@ export type AgentStatus =
   | 'notRunning'
   | 'error'
   | 'notConnected'
-  | 'notAvailable';
+  | 'notAvailable'
+  | 'conflict'
+  | 'identityUnstable';
 
 export interface Agent {
   id: string;
@@ -38,6 +40,10 @@ export interface Agent {
   status: AgentStatus;
   detail: string | null;
   runtime: SnapshotSource | null;
+  agentId: string | null;
+  profile: string | null;
+  clients: number;
+  bridge: SourceControl['bridge'];
 }
 
 export function serviceModeLabel(mode: ServiceMode | null): string {
@@ -81,6 +87,8 @@ function controlStatus(control: SourceControl): AgentStatus | null {
     case 'needsRestart':
     case 'unsupported':
       return 'notAvailable';
+    case 'identityUnstable':
+      return 'identityUnstable';
     case 'error':
       return 'error';
     default:
@@ -153,8 +161,9 @@ export function mergeAgents(snapshot: RuntimeSnapshot | null, controls: SourceCo
     const bucket = unclaimed.get(sourceKey(control.product, control.label));
     const source = bucket?.shift() ?? null;
     const declared = controlStatus(control);
-    const status: AgentStatus =
-      control.status === 'error'
+    const status: AgentStatus = control.conflict
+      ? 'conflict'
+      : control.status === 'error'
         ? 'error'
         : source
           ? runtimeStatus(source, control.remoteEnabled)
@@ -167,8 +176,15 @@ export function mergeAgents(snapshot: RuntimeSnapshot | null, controls: SourceCo
       canToggle: control.canToggle,
       capabilities: [...control.capabilities],
       status,
-      detail: statusDetail(source, control, status),
-      runtime: source
+      detail:
+        status === 'conflict'
+          ? 'More than one process is using this profile. Close one to resume remote access.'
+          : statusDetail(source, control, status),
+      runtime: source,
+      agentId: control.agentId,
+      profile: control.profile,
+      clients: control.clients,
+      bridge: control.bridge
     });
   }
 
@@ -197,7 +213,11 @@ export function mergeAgents(snapshot: RuntimeSnapshot | null, controls: SourceCo
         capabilities: [],
         status: runtimeStatus(source, false),
         detail: source.lastError?.message ?? null,
-        runtime: source
+        runtime: source,
+        agentId: null,
+        profile: null,
+        clients: 0,
+        bridge: null
       });
     }
   }
@@ -207,6 +227,10 @@ export function mergeAgents(snapshot: RuntimeSnapshot | null, controls: SourceCo
 
 export function agentStatusLabel(status: AgentStatus): string {
   switch (status) {
+    case 'conflict':
+      return 'Conflict';
+    case 'identityUnstable':
+      return 'Identity needs setup';
     case 'ready':
       return 'Ready';
     case 'available':
@@ -235,7 +259,9 @@ export function agentStatusTone(status: AgentStatus): Tone {
     case 'connecting':
     case 'reconnecting':
     case 'notConnected':
+    case 'identityUnstable':
       return 'warning';
+    case 'conflict':
     case 'error':
       return 'danger';
     default:
@@ -245,7 +271,9 @@ export function agentStatusTone(status: AgentStatus): Tone {
 
 /** Offline and unavailable agents stay behind the inactive toggle. */
 export function isAgentActive(agent: Agent): boolean {
-  return agent.status !== 'notRunning' && agent.status !== 'notAvailable';
+  return (
+    agent.bridge !== null || (agent.status !== 'notRunning' && agent.status !== 'notAvailable')
+  );
 }
 
 function agentRank(status: AgentStatus): number {

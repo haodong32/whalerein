@@ -15,7 +15,7 @@ use crate::store::Availability;
 use crate::util::{now_unix_ms, random_hex};
 
 /// Version of the snapshot wire shape. Bump only for an incompatible change.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 
 /// One layer that can own a diagnostic error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,8 +200,17 @@ impl std::fmt::Display for SourceState {
 /// (for example `codex`), never a native path or endpoint.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     pub product: String,
+    #[serde(rename = "name")]
     pub label: String,
+    pub profile: String,
+    pub status: Availability,
+    pub conflict: bool,
+    pub sessions: u64,
+    pub clients: u64,
+    pub last_seen_unix_ms: i64,
     pub state: SourceState,
     pub channels: usize,
     pub watches: usize,
@@ -221,6 +230,7 @@ pub fn source_state(connected: bool, availability: Availability) -> SourceState 
     match availability {
         Availability::Stale => SourceState::Stale,
         Availability::Online | Availability::Offline => SourceState::Offline,
+        Availability::Conflict | Availability::IdentityUnstable => SourceState::Failed,
     }
 }
 
@@ -263,6 +273,13 @@ pub fn host_source_status(
         return None;
     }
     Some(SourceStatus {
+        agent_id: None,
+        profile: String::new(),
+        status: crate::Availability::Offline,
+        conflict: false,
+        sessions: 0,
+        clients: 0,
+        last_seen_unix_ms: 0,
         product: HOST_SOURCE.to_string(),
         label: "Host".to_string(),
         state: SourceState::Attached,
@@ -405,6 +422,8 @@ pub struct RuntimeSnapshot {
     pub build: BuildInfo,
     pub cloud: CloudStatus,
     pub sources: Vec<SourceStatus>,
+    #[serde(default)]
+    pub connected_clients: usize,
     pub channels: Vec<ChannelSummary>,
     pub watches: Vec<WatchSummary>,
     pub recent_errors: Vec<RecentError>,
@@ -449,10 +468,16 @@ impl RuntimeSnapshot {
             build,
             cloud,
             sources,
+            connected_clients: 0,
             channels,
             watches,
             recent_errors,
         }
+    }
+
+    pub(crate) fn with_connected_clients(mut self, connected_clients: usize) -> Self {
+        self.connected_clients = connected_clients;
+        self
     }
 
     /// Attach the process start time sampled by the owner of the runtime.
@@ -470,6 +495,35 @@ impl RuntimeSnapshot {
             .generated_at_unix_ms
             .saturating_sub(self.started_at_unix_ms);
         u64::try_from(elapsed / 1000).ok()
+    }
+
+    pub(crate) fn diagnostics(mut self) -> Self {
+        self.cloud.authority = None;
+        for source in &mut self.sources {
+            source.agent_id = None;
+            source.label = source.product.clone();
+            source.profile.clear();
+        }
+        self.with_anonymous_channels()
+    }
+
+    pub(crate) fn with_anonymous_channels(mut self) -> Self {
+        let aliases: HashMap<_, _> = self
+            .channels
+            .iter()
+            .enumerate()
+            .map(|(index, channel)| (channel.id.clone(), format!("channel-{}", index + 1)))
+            .collect();
+        for (index, watch) in self.watches.iter_mut().enumerate() {
+            watch.channel = aliases.get(&watch.channel).cloned().unwrap_or_default();
+            watch.id = format!("watch-{}", index + 1);
+        }
+        for channel in &mut self.channels {
+            if let Some(label) = aliases.get(&channel.id) {
+                channel.id.clone_from(label);
+            }
+        }
+        self
     }
 
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
@@ -545,6 +599,13 @@ mod tests {
                 last_error: None,
             },
             vec![SourceStatus {
+                agent_id: None,
+                profile: String::new(),
+                status: crate::Availability::Offline,
+                conflict: false,
+                sessions: 0,
+                clients: 0,
+                last_seen_unix_ms: 0,
                 product: "codex".to_string(),
                 label: "Work".to_string(),
                 state: SourceState::Attached,

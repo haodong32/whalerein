@@ -182,7 +182,7 @@ Configuration summary:
 | `external.node_id` / `external.incarnation` | This node's registered identity; a replacement disk gets a fresh incarnation |
 | `external.node_token` | Per-node bearer credential; Central holds the same value in `WHALEREIN_NODE_TOKENS` |
 | `external.node_capacity` | Whole-Host placement capacity advertised in the heartbeat |
-| `admin_token` | admin bearer for an invitation for any host, and for `DELETE /v1/devices/{id}`. A host mints its own invitation and revokes its own grant with an Ed25519 signature |
+| `admin_token` | admin bearer for `DELETE /v1/devices/{id}`. The Host signs local owner invitation and grant revocation requests with Ed25519 |
 | `host_provisioning_token` | shared deployment provisioning token |
 | `broker.url` | Access MQTT URL (`tcp://`, `tls://`, ...) |
 | `broker.public_url` | MQTT URL advertised in `whalerein://pair?...&mqtt=...` |
@@ -202,7 +202,7 @@ Configuration summary:
 | `storage.backend` | required, exactly `access-http` or `s3`; one fixed object transport per deployment, changed only after drain and verified cleanup |
 | `storage.*` | `access-http` quota directory: enabled/root, node/owner id, per-object/host/node bytes, object and active-upload counts, free-space reserve, retention cap, cleanup and I/O timeouts |
 | `storage.s3.*` | `s3` provider: bucket, region, optional endpoint and path style, safe prefix, part size, presign TTL and credentials; no credentials are logged |
-| `protocol.version` | supported wire version; only 1-1 is accepted, and any other value fails startup with the supported range |
+| `protocol.version` | supported wire version; only version 2 is accepted, and any other value fails startup with the supported range |
 | `http.client_address.trusted_proxies` | CIDRs allowed to set `X-Whalerein-Client-IP`; empty means direct deployment |
 | `http.client_reference.key` / `window` | 256-bit master key (standard base64) and `monthly`/`daily` pseudonym window; the key is a secret and no reference is emitted without it |
 | `log.level` | `debug`, `info`, `warn`, `error` |
@@ -368,10 +368,15 @@ Decoding follows the cross-version wire policy:
 `X-Whalerein-Hosts-Limit`, `-Offset`, `-Returned` and `-Truncated` headers, so
 a device with more grants pages instead of receiving an unbounded response.
 
-Revocation is deterministic and idempotent where the caller can be
-re-authenticated: repeated admin revocation of an existing device answers
-`204`, and a fresh Host-signed revocation of an already-revoked grant answers
-`204`. A device that revoked itself can no longer authenticate with that
+After successful Noise FINISH, standalone pairing remains pending until the
+local owner approves the Device. Clients poll the same claim with its original
+FINISH proof and proposed credential. During an interrupted activation, the
+approved claim can resume until its deadline. Only a confirmed Host COMMIT
+releases the Device transport credential.
+
+The Host signs revocation for one exact grant ID and generation. An
+authenticated retry for an already-revoked or superseded grant returns `204`.
+Repeated admin revocation of an existing Device also returns `204`. A device that revoked itself can no longer authenticate with that
 credential, so its retry answers `401 unauthorized`; clients should treat that
 as the already-revoked terminal state. A valid device token for another device
 is `403 forbidden`, and an unknown target is `404 not_found`.
@@ -382,14 +387,9 @@ requests may carry `X-Whalerein-Trace-Id`; Access echoes it only when it matches
 cannot forge log records. Access logs include that trace id but never request
 or result bodies.
 
-Example:
-
-```bash
-curl -sS -X POST http://127.0.0.1:8080/v1/pairing/invitations \
-  -H "Authorization: Bearer $WHALEREIN_ADMIN_TOKEN" \
-  -H 'Content-Type: application/json' \
-  -d '{"hostId":"host-1"}'
-```
+Create the invitation from the local Hub owner view. Access accepts only a
+Host-signed invitation request and uses the signature's Host identity to
+scope the invitation.
 
 The invitation request returns 404 until the host has authenticated to the
 broker at least once (`hosts` row created on first auth). The pairing URI

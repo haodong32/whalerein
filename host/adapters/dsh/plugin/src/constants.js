@@ -4,8 +4,10 @@
 // reported for diagnostics only; compatibility is negotiated on this protocol
 // plus the exact bridge version installed by Hub.
 
-export const BRIDGE_PROTOCOL = 1
-export const BRIDGE_VERSION = '1.0.0'
+import manifest from '../package.json' with { type: 'json' }
+
+export const BRIDGE_PROTOCOL = manifest.whalereinBridgeProtocol
+export const BRIDGE_VERSION = manifest.version
 export const BRIDGE_HMAC_DOMAIN = 'whalerein-hub/dsh-bridge/v1'
 export const MAX_FRAME_BYTES = 256 * 1024
 export const DEFAULT_APPROVAL_TTL_MS = 5 * 60 * 1000

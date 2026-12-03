@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use crate::adapter::{
-    AdapterError, AgentAdapter, AttachedInstance, DiscoveryCandidate, ModelCatalog, WatchStream,
+    AdapterError, AgentAdapter, AgentCandidate, AttachedInstance, ModelCatalog, WatchStream,
 };
 
 use crate::authority::{AuthorityBinding, AuthorityManager};
@@ -83,11 +83,11 @@ impl HubConfig {
 /// Where an operation is targeted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OperationTarget {
-    /// Opaque public instance id.
+    /// Stable, authority-scoped logical Agent ID.
     Instance(String),
     /// Opaque public session id.
     Session(PublicSessionId),
-    /// Creation selects exactly one eligible instance by the Host.
+    /// Resolve the exact target from an approval or question alias.
     Auto,
 }
 
@@ -293,7 +293,7 @@ impl fmt::Debug for WatchHandle {
 #[derive(Clone)]
 pub struct DiscoveredSource {
     pub product_key: String,
-    pub candidate: DiscoveryCandidate,
+    pub candidate: AgentCandidate,
 }
 
 impl fmt::Debug for DiscoveredSource {
@@ -311,10 +311,20 @@ impl fmt::Debug for DiscoveredSource {
 /// require read rights.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogInstance {
+    #[serde(rename = "agent_id")]
     pub public_id: String,
+    #[serde(rename = "product")]
     pub product_key: String,
+    #[serde(rename = "name")]
     pub label: String,
+    #[serde(rename = "status")]
     pub availability: Availability,
+    pub profile: String,
+    pub conflict: bool,
+    pub sessions: u64,
+    pub clients: u64,
+    pub last_seen_unix_ms: i64,
+    pub current_instance_id: Option<String>,
     pub store: StoreKind,
     pub capabilities: Vec<String>,
     pub visibility_generation: u64,
@@ -322,6 +332,14 @@ pub struct CatalogInstance {
     /// Owner sharing state. A device catalog only contains `true` rows; the
     /// local owner projection reports both.
     pub checked: bool,
+}
+
+/// Current incarnation details for the local owner only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerAgentIncarnation {
+    pub current_instance_id: String,
+    pub endpoint: String,
+    pub started_at_unix_ms: i64,
 }
 
 /// Creation selection across eligible instances.
@@ -417,6 +435,7 @@ pub struct Hub {
     /// into a connection that now belongs to the replacement authority.
     authority_changes: tokio::sync::broadcast::Sender<()>,
     closed: AtomicBool,
+    agent_changes: tokio::sync::broadcast::Sender<String>,
 }
 
 impl fmt::Debug for Hub {
@@ -474,6 +493,7 @@ impl Hub {
             state_lock: Mutex::new(state_lock),
             authority_changes: tokio::sync::broadcast::channel(1).0,
             closed: AtomicBool::new(false),
+            agent_changes: tokio::sync::broadcast::channel(32).0,
         }))
     }
 
@@ -616,6 +636,9 @@ impl Hub {
     pub async fn attach(&self, source: &DiscoveredSource) -> HubResult<RegisteredInstance> {
         self.ensure_open()?;
         let binding = self.authority.require()?;
+        if source.candidate.agent_key.is_empty() {
+            return Err(HubError::IdentityUnstable);
+        }
         let adapter = {
             let guard = self
                 .adapters
@@ -631,19 +654,121 @@ impl Hub {
                 error_kind(&error)
             ))
         })?;
-        self.registry.register(
-            &binding.authority,
-            &source.product_key,
-            &source.candidate,
-            attached,
-        )
+        self.ensure_open()?;
+        if self.authority.require()?.authority != binding.authority {
+            return Err(HubError::StaleTarget);
+        }
+        let previous = self
+            .agent_for_source(source)
+            .and_then(|agent| self.attach_state(&agent));
+        let registered = self
+            .registry
+            .register(
+                &binding.authority,
+                &source.product_key,
+                &source.candidate,
+                attached,
+            )
+            .await?;
+        if registered.availability == Availability::Conflict
+            && previous != Some(Availability::Conflict)
+        {
+            let _ = self.agent_changes.send(registered.public_id.clone());
+        }
+        Ok(registered)
+    }
+
+    /// Look up the owner-local Agent for one discovered profile.
+    pub fn agent_for_source(&self, source: &DiscoveredSource) -> Option<String> {
+        let binding = self.authority.current()?;
+        let candidate = &source.candidate;
+        if candidate.agent_key.is_empty() {
+            return None;
+        }
+        self.store
+            .agent_by_key(
+                binding.authority.as_str(),
+                &source.product_key,
+                &candidate.agent_key,
+            )
+            .ok()
+            .flatten()
+            .or_else(|| {
+                self.store
+                    .agent_by_key(
+                        binding.authority.as_str(),
+                        &source.product_key,
+                        &format!("legacy:{}", candidate.registration_key),
+                    )
+                    .ok()
+                    .flatten()
+            })
+            .map(|row| row.public_id)
+    }
+
+    pub async fn resolve_agent_conflict(&self, agent_id: &str) -> HubResult<()> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        self.registry
+            .resolve_conflict(&binding.authority, agent_id)
+            .await
+    }
+
+    pub fn has_source_incarnation(&self, agent_id: &str, source: &DiscoveredSource) -> bool {
+        self.authority.current().is_some_and(|binding| {
+            self.registry
+                .has_incarnation(&binding.authority, agent_id, &source.candidate)
+        })
+    }
+
+    pub fn shared_agent_count(&self) -> HubResult<u64> {
+        let binding = self.authority.require()?;
+        Ok(self.store.shared_agent_count(binding.authority.as_str())?)
+    }
+
+    pub fn session_agent_id(&self, session: &PublicSessionId) -> Option<String> {
+        let binding = self.authority.current()?;
+        self.store
+            .session_by_public(binding.authority.as_str(), session.as_str())
+            .ok()
+            .flatten()
+            .filter(|row| row.active && !row.agent_id.is_empty())
+            .map(|row| row.agent_id)
+    }
+
+    pub(crate) fn agent_operations(
+        &self,
+        device: &DeviceId,
+        agent_id: &str,
+    ) -> HubResult<crate::CapabilitySet> {
+        self.ensure_open()?;
+        if agent_id.is_empty() {
+            return Err(HubError::InvalidRequest("agent_id is required".into()));
+        }
+        let binding = self.authority.require()?;
+        let grant = self.grants.authenticate(&binding, device)?;
+        if !grant.rights.allows(crate::types::Right::Read) {
+            return Err(HubError::RightDenied);
+        }
+        let row = self.registry.instance_row(&binding.authority, agent_id)?;
+        if !row.checked {
+            return Err(HubError::NotChecked);
+        }
+        if row.availability == Availability::Conflict {
+            return Err(HubError::AgentConflict);
+        }
+        let attached = self
+            .registry
+            .live(&binding.authority, agent_id)?
+            .ok_or(HubError::Offline)?;
+        Ok(attached.capabilities.clone())
     }
 
     /// Convenience attach for callers that already hold a candidate.
     pub async fn attach_candidate(
         &self,
         product_key: &str,
-        candidate: &DiscoveryCandidate,
+        candidate: &AgentCandidate,
     ) -> HubResult<RegisteredInstance> {
         self.attach(&DiscoveredSource {
             product_key: product_key.to_string(),
@@ -668,23 +793,45 @@ impl Hub {
             .set_store_consent(&binding.authority, store_id, granted)
     }
 
-    /// Catalog of checked instances for one authorized device.
-    fn instance_capabilities(
+    fn project_agent(
         &self,
         authority: &crate::types::AuthorityId,
-        row: &crate::store::InstanceRow,
-    ) -> HubResult<Vec<String>> {
+        row: crate::store::InstanceRow,
+    ) -> HubResult<CatalogInstance> {
         let mut capabilities = row
             .capabilities
             .iter()
             .map(|kind| kind.wire_code().to_string())
             .collect::<Vec<_>>();
-        if let Some(attached) = self.registry.live(authority, &row.public_id)? {
+        let live = self.registry.live(authority, &row.public_id)?;
+        if let Some(attached) = live.as_ref() {
             capabilities.extend(attached.features.names().into_iter().map(str::to_string));
         }
-        Ok(capabilities)
+        let connected = live.is_some();
+        let sessions = self
+            .inventory
+            .visible_sessions(authority.as_str(), &row)?
+            .len() as u64;
+        Ok(CatalogInstance {
+            public_id: row.public_id,
+            product_key: row.product_key,
+            label: row.label,
+            availability: row.availability,
+            profile: row.profile,
+            conflict: row.availability == Availability::Conflict,
+            sessions,
+            clients: 0,
+            last_seen_unix_ms: row.last_seen_unix_ms,
+            current_instance_id: connected.then_some(row.incarnation),
+            store: row.store,
+            capabilities,
+            visibility_generation: row.visibility_generation,
+            connected,
+            checked: row.checked,
+        })
     }
 
+    /// Catalog of checked Agents for an authorized device.
     pub fn catalog(&self, device: &DeviceId) -> HubResult<Catalog> {
         self.ensure_open()?;
         let binding = self.authority.require()?;
@@ -692,29 +839,17 @@ impl Hub {
         if !grant.rights.allows(crate::types::Right::Read) {
             return Err(HubError::RightDenied);
         }
-        let rows = self.registry.checked(&binding.authority)?;
-        let mut instances = Vec::with_capacity(rows.len());
-        let mut eligible = Vec::new();
-        for row in &rows {
-            let connected = self
-                .registry
-                .live(&binding.authority, &row.public_id)?
-                .is_some();
-            if connected {
-                eligible.push(row.public_id.clone());
-            }
-            instances.push(CatalogInstance {
-                public_id: row.public_id.clone(),
-                product_key: row.product_key.clone(),
-                label: row.label.clone(),
-                availability: row.availability,
-                store: row.store.clone(),
-                capabilities: self.instance_capabilities(&binding.authority, row)?,
-                visibility_generation: row.visibility_generation,
-                connected,
-                checked: row.checked,
-            });
-        }
+        let instances = self
+            .registry
+            .checked(&binding.authority)?
+            .into_iter()
+            .map(|row| self.project_agent(&binding.authority, row))
+            .collect::<HubResult<Vec<_>>>()?;
+        let mut eligible = instances
+            .iter()
+            .filter(|agent| agent.connected)
+            .map(|agent| agent.public_id.clone())
+            .collect::<Vec<_>>();
         let selection = match eligible.len() {
             0 => CatalogSelection::Unavailable,
             1 => CatalogSelection::Single(eligible.remove(0)),
@@ -743,25 +878,43 @@ impl Hub {
                 .cmp(&right.label)
                 .then_with(|| left.public_id.cmp(&right.public_id))
         });
-        let mut instances = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let connected = self
-                .registry
-                .live(&binding.authority, &row.public_id)?
-                .is_some();
-            instances.push(CatalogInstance {
-                public_id: row.public_id.clone(),
-                product_key: row.product_key.clone(),
-                label: row.label.clone(),
-                availability: row.availability,
-                store: row.store.clone(),
-                capabilities: self.instance_capabilities(&binding.authority, row)?,
-                visibility_generation: row.visibility_generation,
-                connected,
-                checked: row.checked,
-            });
-        }
-        Ok(instances)
+        rows.into_iter()
+            .map(|row| self.project_agent(&binding.authority, row))
+            .collect()
+    }
+
+    pub fn owner_agent_incarnation(
+        &self,
+        agent_id: &str,
+    ) -> HubResult<Option<OwnerAgentIncarnation>> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        let row = self.registry.instance_row(&binding.authority, agent_id)?;
+        Ok(row
+            .current_endpoint
+            .zip(row.started_at_unix_ms)
+            .map(|(descriptor, started_at)| {
+                let endpoint = if row.product_key == "dsh" {
+                    "DSH bridge"
+                } else if descriptor.starts_with("unix:") {
+                    "Unix socket"
+                } else if descriptor.starts_with("tcp:") {
+                    "TCP endpoint"
+                } else {
+                    "Local connector"
+                };
+                OwnerAgentIncarnation {
+                    current_instance_id: row.incarnation,
+                    endpoint: endpoint.into(),
+                    started_at_unix_ms: started_at,
+                }
+            }))
+    }
+
+    pub fn forget_agent(&self, agent_id: &str) -> HubResult<()> {
+        self.ensure_open()?;
+        let binding = self.authority.require()?;
+        self.registry.forget(&binding.authority, agent_id)
     }
 
     /// Local owner view of one checked instance's visible sessions.
@@ -1135,17 +1288,13 @@ impl Hub {
         let apply =
             self.inventory
                 .apply_page(binding.authority.as_str(), &row, generation, &page)?;
-        if !apply.replaced {
-            self.registry.mark_stale(&binding.authority, instance)?;
+        let observed = if apply.replaced {
+            Availability::Online
         } else {
-            let now = now_unix_ms();
-            self.store.set_instance_availability(
-                binding.authority.as_str(),
-                instance,
-                Availability::Online,
-                now,
-            )?;
-        }
+            Availability::Stale
+        };
+        self.store
+            .set_inventory_state(binding.authority.as_str(), &row, observed)?;
         Ok(InventoryRefresh {
             instance: instance.to_string(),
             replaced_membership: apply.replaced,
@@ -1762,10 +1911,9 @@ impl Hub {
         if !session.active {
             return Err(HubError::StaleTarget);
         }
-        let rows = self.store.instances(&authority)?;
-        let instance = rows
-            .into_iter()
-            .find(|row| row.registration == session.registration)
+        let instance = self
+            .store
+            .instance_by_public(&authority, &session.agent_id)?
             .ok_or(HubError::InstanceNotFound)?;
         if !instance.checked {
             return Err(HubError::NotChecked);
@@ -1803,6 +1951,15 @@ impl Hub {
             })?;
         let (sender, receiver) = mpsc::channel(self.isolation.config().event_buffer.max(1));
         let authority_changes = self.authority_changes.subscribe();
+        let agent_changes = self.agent_changes.subscribe();
+        if !self.registry.is_publishable(
+            &authority,
+            &instance.public_id,
+            &instance.incarnation,
+            instance.visibility_generation,
+        ) {
+            return Err(HubError::StaleTarget);
+        }
         let context = WatchContext {
             store: self.store.clone(),
             registry: self.registry.clone(),
@@ -1816,7 +1973,7 @@ impl Hub {
         };
         tokio::spawn(async move {
             let _watch_permit = watch_permit;
-            forward_watch(stream, context, authority_changes, sender).await;
+            forward_watch(stream, context, authority_changes, agent_changes, sender).await;
         });
         Ok(WatchHandle { events: receiver })
     }
@@ -1887,10 +2044,9 @@ impl Hub {
                 .store
                 .session_by_public(authority, &attachment.public_session)?
                 .ok_or(HubError::SessionNotFound)?;
-            let rows = self.store.instances(authority)?;
-            let instance = rows
-                .into_iter()
-                .find(|row| row.registration == session.registration)
+            let instance = self
+                .store
+                .instance_by_public(authority, &session.agent_id)?
                 .ok_or(HubError::InstanceNotFound)?;
             if !instance.checked {
                 return Err(HubError::NotChecked);
@@ -1958,38 +2114,11 @@ impl Hub {
                 attachment: None,
             });
         }
-        if matches!(operation.target, OperationTarget::Auto) {
-            if !matches!(
-                operation.kind,
-                OperationKind::CreateSession | OperationKind::ListModels
-            ) {
-                return Err(HubError::InvalidRequest(
-                    "only session creation may select an instance automatically".into(),
-                ));
-            }
-            let mut eligible: Vec<InstanceRow> = self
-                .store
-                .instances(authority)?
-                .into_iter()
-                .filter(|row| {
-                    row.checked
-                        && row.availability == Availability::Online
-                        && row.capabilities.contains(&operation.kind)
-                })
-                .collect();
-            eligible.sort_by(|left, right| left.public_id.cmp(&right.public_id));
-            return match eligible.len() {
-                0 => Err(HubError::InstanceUnavailable),
-                1 => Ok(ResolvedTarget {
-                    instance: eligible.remove(0),
-                    session: None,
-                    attachment: None,
-                }),
-                _ => Err(HubError::SelectionRequired),
-            };
-        }
         let (instance, session) = match &operation.target {
             OperationTarget::Instance(public_id) => {
+                if public_id.is_empty() {
+                    return Err(HubError::InvalidRequest("agent_id is required".into()));
+                }
                 let instance = self
                     .store
                     .instance_by_public(authority, public_id)?
@@ -1998,7 +2127,7 @@ impl Hub {
             }
             OperationTarget::Auto => {
                 return Err(HubError::InvalidRequest(
-                    "automatic selection is not valid for this operation".into(),
+                    "agent_id is required for this operation".into(),
                 ))
             }
             OperationTarget::Session(public_session) => {
@@ -2006,16 +2135,27 @@ impl Hub {
                     .store
                     .session_by_public(authority, public_session.as_str())?
                     .ok_or(HubError::SessionNotFound)?;
-                let rows = self.store.instances(authority)?;
-                let instance = rows
-                    .into_iter()
-                    .find(|row| row.registration == session.registration)
+                let instance = self
+                    .store
+                    .instance_by_public(authority, &session.agent_id)?
                     .ok_or(HubError::InstanceNotFound)?;
                 (instance, Some(session))
             }
         };
         if !instance.checked {
             return Err(HubError::NotChecked);
+        }
+        if instance.availability == Availability::Conflict {
+            return Err(HubError::AgentConflict);
+        }
+        if matches!(
+            operation.kind,
+            OperationKind::CreateSession | OperationKind::ListModels
+        ) && matches!(
+            instance.availability,
+            Availability::Offline | Availability::IdentityUnstable
+        ) {
+            return Err(HubError::Offline);
         }
         Ok(ResolvedTarget {
             instance,
@@ -2702,7 +2842,7 @@ impl Hub {
                 ReceiptState::Confirmed,
                 serde_json::json!({
                     "session_id": public,
-                    "instance_id": resolved.instance.public_id,
+                    "agent_id": resolved.instance.public_id,
                 }),
             );
         }
@@ -2968,6 +3108,7 @@ async fn forward_watch(
     mut stream: WatchStream,
     context: WatchContext,
     mut authority_changes: tokio::sync::broadcast::Receiver<()>,
+    mut agent_changes: tokio::sync::broadcast::Receiver<String>,
     sender: mpsc::Sender<RoutedEvent>,
 ) {
     loop {
@@ -2987,6 +3128,20 @@ async fn forward_watch(
                         reason: "authority_changed".into(),
                     })
                     .await;
+                return;
+            }
+            change = agent_changes.recv() => {
+                if matches!(change, Ok(ref agent_id) if agent_id != &context.instance)
+                    || context.registry.is_publishable(
+                        &context.authority, &context.instance, &context.incarnation, context.generation,
+                    )
+                {
+                    continue;
+                }
+                let _ = sender.send(RoutedEvent::Gap {
+                    instance: context.instance.clone(),
+                    reason: "agent_conflict".into(),
+                }).await;
                 return;
             }
             event = stream.events.recv() => event,
@@ -3560,6 +3715,11 @@ fn denial_for(error: &HubError) -> (JournalState, Option<RejectCode>, &'static s
             Some(RejectCode::ScopeDenied),
             "instance_not_checked",
         ),
+        HubError::AgentConflict => (
+            JournalState::Denied,
+            Some(RejectCode::Conflict),
+            "agent_conflict",
+        ),
         HubError::Offline => (
             JournalState::Denied,
             Some(RejectCode::NotFound),
@@ -3753,7 +3913,7 @@ mod tests {
 
     struct StaticCandidateAdapter {
         product: &'static str,
-        candidates: Vec<DiscoveryCandidate>,
+        candidates: Vec<AgentCandidate>,
     }
 
     #[async_trait]
@@ -3762,13 +3922,13 @@ mod tests {
             self.product
         }
 
-        async fn discover(&self) -> Result<Vec<DiscoveryCandidate>, AdapterError> {
+        async fn discover(&self) -> Result<Vec<AgentCandidate>, AdapterError> {
             Ok(self.candidates.clone())
         }
 
         async fn attach(
             &self,
-            _candidate: &DiscoveryCandidate,
+            _candidate: &AgentCandidate,
         ) -> Result<AttachedInstance, AdapterError> {
             Err(AdapterError::Unsupported)
         }
@@ -3779,8 +3939,14 @@ mod tests {
         label: &str,
         install: InstallState,
         live: bool,
-    ) -> DiscoveryCandidate {
-        DiscoveryCandidate {
+    ) -> AgentCandidate {
+        AgentCandidate {
+            product: "fake".into(),
+            agent_key: format!("registration-{fingerprint}"),
+            profile: label.into(),
+            locator: None,
+            display_hint: label.into(),
+            instance_id: None,
             registration_key: format!("registration-{fingerprint}"),
             label: label.into(),
             endpoint: EndpointRef {
@@ -3826,6 +3992,108 @@ mod tests {
         // A device path without a grant discloses nothing.
         let device = DeviceId::parse("phone").expect("device");
         assert!(matches!(hub.catalog(&device), Err(HubError::Unauthorized)));
+    }
+
+    #[tokio::test]
+    async fn unstable_agent_discovery_stays_local_and_cannot_be_shared() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(HubConfig::new(dir.path())).unwrap();
+        hub.set_authority(
+            crate::AuthorityId::parse("cloud:acct:ws").unwrap(),
+            ServiceMode::Cloud,
+        )
+        .unwrap();
+        let mut unstable = unavailable_candidate(
+            "ambiguous-profile",
+            "Unverified Codex",
+            InstallState::Installed,
+            true,
+        );
+        unstable.product = "codex".into();
+        unstable.agent_key.clear();
+        hub.register_adapter(Arc::new(StaticCandidateAdapter {
+            product: "codex",
+            candidates: vec![unstable],
+        }))
+        .unwrap();
+
+        let source = hub.discover().await.unwrap().remove(0);
+        assert_eq!(source.candidate.label, "Unverified Codex");
+        assert!(source.candidate.agent_key.is_empty());
+        assert!(matches!(
+            hub.attach(&source).await,
+            Err(HubError::IdentityUnstable)
+        ));
+        assert!(hub.agent_for_source(&source).is_none());
+
+        let device = DeviceId::parse("fixture-device").unwrap();
+        hub.admit_cloud_device(
+            &device,
+            PublicKeyRef::from_public_key(&[5; 32]),
+            crate::Rights::FULL,
+        )
+        .unwrap();
+        assert!(hub.catalog(&device).unwrap().instances.is_empty());
+        assert_eq!(hub.shared_agent_count().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn owner_agent_incarnation_is_redacted_and_stays_in_its_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(HubConfig::new(dir.path())).unwrap();
+        let authority = crate::AuthorityId::parse("cloud:acct:ws").unwrap();
+        hub.set_authority(authority.clone(), ServiceMode::Cloud)
+            .unwrap();
+        let adapter = Arc::new(SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
+            "private-profile-key",
+            "Fixture",
+            "endpoint-fingerprint",
+            StoreKind::Isolated,
+        )]));
+        let mut candidate = adapter.candidate("private-profile-key").unwrap();
+        candidate.endpoint.descriptor = "unix:/private/socket-fixture".into();
+        hub.register_adapter(adapter).unwrap();
+        let agent = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+        let source = DiscoveredSource {
+            product_key: "synthetic".into(),
+            candidate,
+        };
+        assert!(hub.has_source_incarnation(&agent.public_id, &source));
+        let mut changed = source.clone();
+        changed.candidate.endpoint.fingerprint = "changed-endpoint".into();
+        assert!(!hub.has_source_incarnation(&agent.public_id, &changed));
+        changed = source.clone();
+        changed.candidate.instance_id = Some("replacement-incarnation".into());
+        assert!(!hub.has_source_incarnation(&agent.public_id, &changed));
+        let details = hub
+            .owner_agent_incarnation(&agent.public_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(details.endpoint, "Unix socket");
+        assert_eq!(details.current_instance_id, agent.incarnation);
+        assert!(details.started_at_unix_ms > 0);
+        let json = serde_json::to_string(&details).unwrap();
+        assert!(!json.contains("socket-fixture"));
+        assert!(!json.contains("private-profile-key"));
+
+        hub.set_checked(&agent.public_id, true).unwrap();
+        assert!(matches!(
+            hub.forget_agent(&agent.public_id),
+            Err(HubError::InvalidRequest(_))
+        ));
+        hub.set_authority(
+            crate::AuthorityId::parse("cloud:acct:another").unwrap(),
+            ServiceMode::Cloud,
+        )
+        .unwrap();
+        assert!(matches!(
+            hub.owner_agent_incarnation(&agent.public_id),
+            Err(HubError::InstanceNotFound)
+        ));
+        assert!(!hub.has_source_incarnation(&agent.public_id, &source));
+        hub.set_authority(authority, ServiceMode::Cloud).unwrap();
+        assert_eq!(hub.owner_agent_incarnation(&agent.public_id).unwrap(), None);
+        assert!(hub.owner_catalog().unwrap()[0].checked);
     }
 
     #[tokio::test]

@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use whalerein_core::api::{
     AccountHost, CommandHandle, ConnectionSnapshot, DiagnosticsSnapshot, DownloadOutcome,
     DownloadProgress, ExportManifest, HostInfo, ModelCatalog, PairingHistoryRecord, PendingQueue,
-    QuestionPageInfo, RouteStatus, SessionKey, SessionList, SessionModel,
+    QuestionPageInfo, SessionKey, SessionList, SessionModel,
 };
 
 use std::cell::Cell;
@@ -13,8 +13,8 @@ use crate::cli::{Command, ModelAction};
 
 use whalerein_core::attachments::{attachment_extension, default_attachment_name};
 use whalerein_core::conversation::{
-    content_block, AttemptOutcome, BlockKind, ConversationMessage, NoticeCategory, NoticeState,
-    PreviewPrefix, RunPhase, ToolActivity, ToolResultPart, ViewUpdate,
+    content_block, AttemptOutcome, AttemptRef, BlockKind, ConversationMessage, NoticeCategory,
+    NoticeState, PreviewPrefix, RunPhase, ToolActivity, ToolResultPart, ViewUpdate,
 };
 use whalerein_core::history::{HistoryPage, HistorySource, MessageReference};
 
@@ -1035,11 +1035,11 @@ pub fn core_error_outcome(command: &Command, error: whalerein_core::CoreError) -
             shell_quote(session)
         ),
         ("selection_required", _) => format!(
-            "{}; several source instances are eligible. Run `whalerein sources --host <host-id>`, then retry the same command with `--instance <instance-id>`",
+            "{}; several Agents are eligible. Run `whalerein agent list --host <host-id>`, then retry the same command with `--agent <agent-id>`",
             error
         ),
         ("instance_unavailable", _) => format!(
-            "{}; the named source instance is unknown, unchecked, offline or stale. Run `whalerein sources --host <host-id>` to refresh the checked list before retrying",
+            "{}; the selected Agent is unknown, unchecked, offline or stale. Run `whalerein agent list --host <host-id>` to refresh the checked list before retrying",
             error
         ),
         (
@@ -1225,14 +1225,7 @@ pub fn pad_cell(value: &str, width: usize) -> String {
 /// connected.
 pub type HostConnectionObservation = (Option<ConnectionSnapshot>, Option<&'static str>);
 
-/// One Cloud Host directory row paired with its observed connection. This is a
-/// tuple, not a second Host model: the directory facts stay in `AccountHost`
-/// and the connection facts stay in `ConnectionSnapshot`.
-pub type AccountHostRow = (AccountHost, HostConnectionObservation);
-
-/// The connection object shared by `host list` and `host status` JSON. The
-/// state and code are the probe/snapshot facts; the directory's presence is
-/// never substituted when the probe fails.
+/// Verified or last-known connection facts for `host status`.
 pub fn host_connection_data(observation: &HostConnectionObservation) -> Value {
     match observation {
         (Some(snapshot), None) => json!({
@@ -1282,8 +1275,7 @@ pub fn render_host_connection(observation: &HostConnectionObservation) -> String
     }
 }
 
-/// One Host's authoritative connection, refreshed through the same observation
-/// path as `host list`.
+/// One Host's authoritative connection observation.
 pub fn render_host_status(host_id: &str, observation: &HostConnectionObservation) -> String {
     format!(
         "{}  {}\n",
@@ -1297,14 +1289,16 @@ pub fn render_hosts(hosts: &[HostInfo]) -> String {
         return "No authorized hosts. Pair one with `whalerein host connect --invite-stdin`.\n"
             .into();
     }
-    let mut out = String::from("HOST ID\tONLINE\tPROTOCOL\tFINGERPRINT\n");
+    let mut out = String::from(HOST_HEADERS);
     for host in hosts {
-        out.push_str(&format!(
-            "{}\t{}\tv{}\t{}\n",
-            sanitize_field(&host.host_id),
-            if host.online { "yes" } else { "no" },
-            host.protocol_version,
-            sanitize_field(&host.fingerprint)
+        out.push_str(&render_host_row(
+            &host.host_id,
+            &host.display_name,
+            if host.online { "online" } else { "offline" },
+            host.agent_count,
+            host.connected_clients,
+            host.summary_observed_at_unix_ms,
+            host.summary_stale,
         ));
     }
     out
@@ -1322,55 +1316,55 @@ fn directory_status(host: &AccountHost) -> &'static str {
     }
 }
 
-fn route_status(host: &AccountHost) -> &'static str {
-    match host.route.as_ref().map(|route| route.status()) {
-        Some(RouteStatus::Current) => "current",
-        Some(RouteStatus::Stale) => "stale",
-        Some(RouteStatus::Unavailable) => "unavailable",
-        Some(RouteStatus::Denied) => "denied",
-        Some(RouteStatus::None) | None => "-",
-    }
+const HOST_HEADERS: &str = "HOST\tNAME\tSTATE\tAGENTS\tCLIENTS\tLAST SEEN (UNIX MS)\n";
+
+fn render_host_row(
+    id: &str,
+    name: &str,
+    state: &str,
+    agents: u32,
+    clients: u32,
+    observed_at: i64,
+    stale: bool,
+) -> String {
+    let (agents, clients, seen) = if observed_at <= 0 {
+        ("–".into(), "–".into(), "unknown".into())
+    } else {
+        let marker = if stale { " (stale)" } else { "" };
+        (
+            agents.to_string(),
+            clients.to_string(),
+            format!("{observed_at}{marker}"),
+        )
+    };
+    format!(
+        "{}\t{}\t{state}\t{agents}\t{clients}\t{seen}\n",
+        sanitize_field(id),
+        sanitize_field(name),
+    )
 }
 
-/// Render the Cloud Host directory together with the connection observation.
-/// The directory column reports directory facts only; the connection column is
-/// the single connectivity answer.
-pub fn render_account_hosts(rows: &[AccountHostRow]) -> String {
-    if rows.is_empty() {
+/// Render Central's directory with its observed summary counts.
+pub fn render_account_hosts(hosts: &[AccountHost]) -> String {
+    if hosts.is_empty() {
         return "No computers registered to this Cloud workspace.\n".into();
     }
-    let mut out = String::from("HOST ID\tNAME\tDIRECTORY\tROUTE\tDEVICE ACCESS\tCONNECTION\n");
-    for (host, observation) in rows {
-        let access = if host.device_access.is_empty() {
-            "unavailable"
-        } else {
-            &host.device_access
-        };
-        out.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\n",
-            sanitize_field(&host.host_id),
-            sanitize_field(&host.display_name),
+    let mut out = String::from(HOST_HEADERS);
+    for host in hosts {
+        out.push_str(&render_host_row(
+            &host.host_id,
+            &host.display_name,
             directory_status(host),
-            route_status(host),
-            sanitize_field(access),
-            sanitize_field(&render_host_connection(observation)),
+            host.agent_count,
+            host.connected_clients,
+            host.summary_observed_at_unix_ms,
+            host.summary_stale,
         ));
     }
     out
 }
 
-/// JSON counterpart of [`render_account_hosts`]. Each Host row carries the same
-/// connection object `host status` emits, so the directory facts and the one
-/// connection truth cannot drift apart.
-pub fn account_hosts_data(rows: &[AccountHostRow]) -> Value {
-    let hosts: Vec<Value> = rows
-        .iter()
-        .map(|(host, observation)| {
-            let mut value = json!(host);
-            value["connection"] = host_connection_data(observation);
-            value
-        })
-        .collect();
+pub fn account_hosts_data(hosts: &[AccountHost]) -> Value {
     json!({ "hosts": hosts })
 }
 
@@ -1386,31 +1380,42 @@ pub fn retain_visible_sessions(list: &mut SessionList, all: bool) {
     }
 }
 
-/// Human rendering of the checked source catalog.
-pub fn render_sources(host_id: &str, catalog: &whalerein_core::api::SourceCatalog) -> String {
-    let mut out = format!(
-        "host: {}\nvisibility generation: {}\nrouting version: {}\n",
-        sanitize_field(host_id),
-        catalog.visibility_generation,
-        catalog.routing_version
-    );
-    if catalog.instances.is_empty() {
-        out.push_str("No checked source instances are shared with this device.\n");
-        return out;
+pub fn render_agents(host_id: &str, agents: &[whalerein_core::api::SourceInstance]) -> String {
+    use std::fmt::Write;
+
+    if agents.is_empty() {
+        return "No Agents are shared with this device.\n".into();
     }
-    out.push_str("INSTANCE\tPRODUCT\tLABEL\tAVAILABILITY\tCHECKED\tCAPABILITIES\n");
-    for instance in &catalog.instances {
-        out.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\n",
-            sanitize_field(&instance.instance_id),
-            sanitize_field(&instance.product),
-            sanitize_field(&instance.label),
-            instance.availability.as_str(),
-            if instance.checked { "yes" } else { "no" },
-            sanitize_field(&source_capability_summary(&instance.capabilities))
-        ));
+    let mut out = String::from("HOST\tNAME\tPRODUCT\tSTATUS\tSESSIONS\tCLIENTS\n");
+    for agent in agents {
+        let _ = writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}\t{}",
+            sanitize_field(host_id),
+            sanitize_field(&agent.name),
+            sanitize_field(&agent.product),
+            sanitize_field(&agent.status),
+            agent.sessions,
+            agent.clients,
+        );
     }
     out
+}
+
+pub fn render_agent(host_id: &str, agent: &whalerein_core::api::SourceInstance) -> String {
+    format!(
+        "Host {}\nName {}\nAgent ID {}\nCurrent incarnation {}\nProduct {}\nProfile {}\nStatus {}\nSessions {}\nClients {}\nCapabilities {}\n",
+        sanitize_field(host_id),
+        sanitize_field(&agent.name),
+        sanitize_field(&agent.agent_id),
+        sanitize_field(agent.current_instance_id.as_deref().unwrap_or("–")),
+        sanitize_field(&agent.product),
+        sanitize_field(&agent.profile),
+        sanitize_field(&agent.status),
+        agent.sessions,
+        agent.clients,
+        source_capability_summary(&agent.capabilities),
+    )
 }
 
 /// Installed capabilities of one source instance, in a bounded display form.
@@ -2055,10 +2060,9 @@ pub fn tail_event_json(update: &ViewUpdate, show_reasoning: bool) -> Option<Valu
 #[derive(Default)]
 pub struct TailRenderer {
     line_open: bool,
-    attempt: Option<String>,
+    attempt: Option<AttemptRef>,
     block: Option<String>,
     kind: Option<BlockKind>,
-    block_text: String,
     last_state: Option<String>,
     show_reasoning: bool,
 }
@@ -2085,105 +2089,49 @@ impl TailRenderer {
                     // line, terminate a previous one, or complete `--once`.
                     return String::new();
                 }
-                let same_block = self.attempt.as_deref() == Some(&attempt.attempt_id)
+                if text.is_empty() {
+                    return String::new();
+                }
+                let label = if *kind == BlockKind::Reasoning {
+                    "reasoning"
+                } else {
+                    "answer"
+                };
+                if *replace {
+                    // A snapshot is a complete observation of this block, even
+                    // if every byte was already shown in preview deltas.
+                    return format!("{}[snapshot: {label}] {text}\n", self.finish_line());
+                }
+                let continuation = self.line_open
+                    && self.attempt.as_ref() == Some(attempt)
                     && self.block.as_deref() == Some(block_id.as_str())
                     && self.kind == Some(*kind);
-                if *replace && same_block {
-                    // A reset carries the authoritative full block. When it
-                    // matches the deltas already printed, emitting it again
-                    // would duplicate the line. If it extends the prefix, print
-                    // only the suffix on the same line.
-                    if text == &self.block_text {
-                        self.line_open |= !text.is_empty();
-                        return String::new();
-                    }
-                    if let Some(suffix) = text.strip_prefix(self.block_text.as_str()) {
-                        self.block_text = text.clone();
-                        self.line_open |= !suffix.is_empty();
-                        return suffix.to_string();
-                    }
-                }
-                let new_block = self.block.as_deref() != Some(block_id) || self.kind != Some(*kind);
-                let prefix = if self.attempt.as_deref() != Some(&attempt.attempt_id)
-                    || *replace
-                    || new_block
-                {
-                    self.finish_line()
-                } else {
+                let marker = if continuation {
                     String::new()
-                };
-                let marker = if *kind == BlockKind::Reasoning && (new_block || *replace) {
-                    "[reasoning] "
                 } else {
-                    ""
+                    format!("{}[preview: {label}] ", self.finish_line())
                 };
-                self.attempt = Some(attempt.attempt_id.clone());
+                self.attempt = Some(attempt.clone());
                 self.block = Some(block_id.clone());
                 self.kind = Some(*kind);
-                if !same_block {
-                    self.block_text.clear();
-                }
-                if *replace {
-                    self.block_text.clone_from(text);
-                } else {
-                    self.block_text.push_str(text);
-                }
-                self.line_open |= !text.is_empty();
-                format!("{prefix}{marker}{text}")
+                self.line_open = true;
+                format!("{marker}{text}")
             }
             ViewUpdate::Message {
                 message,
                 preview_prefix,
                 ..
             } => {
-                if let Some(prefix) = preview_prefix {
-                    let visible_prefix = prefix.text_bytes > 0
-                        || (self.show_reasoning && prefix.reasoning_bytes > 0);
-                    if visible_prefix {
-                        // The previewed prefix is already on screen. Emit only
-                        // the suffix on the same line, then terminate it.
-                        self.line_open = false;
-                        self.attempt = None;
-                        self.block = None;
-                        self.kind = None;
-                        self.block_text.clear();
-                        let body =
-                            render_message_blocks(message, Some(*prefix), self.show_reasoning);
-                        if body.is_empty() {
-                            return "\n".into();
-                        }
-                        return format!("{body}\n");
-                    }
-                    // The commit did not continue any visible preview (for
-                    // example a hidden reasoning prefix). Close the provisional
-                    // line and render the message as new visible output.
-                    let closed = self.finish_line();
-                    self.line_open = false;
-                    self.attempt = None;
-                    self.block = None;
-                    self.kind = None;
-                    self.block_text.clear();
-                    let body = render_message_blocks(message, Some(*prefix), self.show_reasoning);
-                    if body.is_empty() {
-                        return if closed.is_empty() {
-                            "\n".into()
-                        } else {
-                            closed
-                        };
-                    }
-                    return format!("{closed}[{}] {body}\n", message.role.as_str_name());
-                }
                 let prefix = self.finish_line();
                 self.attempt = None;
                 self.block = None;
                 self.kind = None;
-                self.block_text.clear();
-                let body = render_message_blocks(message, None, self.show_reasoning);
+                let body = render_message_blocks(message, *preview_prefix, self.show_reasoning);
                 let role = message.role.as_str_name();
                 if body.is_empty() {
-                    format!("{prefix}[{role}]\n")
+                    format!("{prefix}[committed: {role}]\n")
                 } else {
-                    format!("{prefix}[{role}] {body}\n")
+                    format!("{prefix}[committed: {role}] {body}\n")
                 }
             }
             ViewUpdate::ToolActivity(activity) => {
@@ -2215,14 +2163,12 @@ impl TailRenderer {
                 self.attempt = None;
                 self.block = None;
                 self.kind = None;
-                self.block_text.clear();
                 self.finish_line()
             }
             ViewUpdate::AttemptEnded { outcome, .. } if *outcome != AttemptOutcome::Committed => {
                 self.attempt = None;
                 self.block = None;
                 self.kind = None;
-                self.block_text.clear();
                 let prefix = self.finish_line();
                 let label = attempt_outcome_label(*outcome);
                 format!("{prefix}[attempt {label}]\n")
@@ -2559,198 +2505,32 @@ mod tests {
         }
     }
 
-    fn unknown_rows(hosts: Vec<whalerein_core::api::AccountHost>) -> Vec<AccountHostRow> {
-        hosts.into_iter().map(|host| (host, (None, None))).collect()
-    }
-
     #[test]
-    fn cloud_hosts_show_the_command_id_and_distinguish_unavailable_enrollment() {
-        let cloud: Vec<whalerein_core::api::AccountHost> = serde_json::from_value(json!([
-            {"hostId":"host-id-1", "displayName":"Computer", "online":false, "enrolled":false, "observation":"unavailable"},
-            {"hostId":"host-id-2", "displayName":"Computer", "online":false, "enrolled":false, "observation":"missing"},
-            {"hostId":"host-id-3", "displayName":"Other", "online":true, "enrolled":true, "observation":"known", "enrollmentState":"enrollment_ready"},
-            {"hostId":"host-id-4", "displayName":"Other", "online":false, "enrolled":true, "observation":"known", "enrollmentState":"enrollment_pending"},
-            {"hostId":"host-id-5", "displayName":"Other", "online":false, "enrolled":true, "observation":"known", "enrollmentState":"enrollment_disabled"},
-            {"hostId":"host-id-6", "displayName":"Other", "online":false, "enrolled":true, "observation":"known", "enrollmentState":"enrollment_ready", "presence":"offline"},
-            {"hostId":"host-id-7", "displayName":"Other", "online":false, "enrolled":true, "observation":"known", "enrollmentState":"enrollment_ready", "presence":"unavailable"}
-        ])).unwrap();
-        assert_eq!(json!(cloud)[0]["host_id"], "host-id-1");
-        assert_eq!(
-            render_account_hosts(&unknown_rows(cloud)),
-            concat!(
-                "HOST ID\tNAME\tDIRECTORY\tROUTE\tDEVICE ACCESS\tCONNECTION\n",
-                "host-id-1\tComputer\tstatus unavailable\t-\tunavailable\tunknown\n",
-                "host-id-2\tComputer\tnot enrolled\t-\tunavailable\tunknown\n",
-                "host-id-3\tOther\tonline\t-\tunavailable\tunknown\n",
-                "host-id-4\tOther\tenrollment pending\t-\tunavailable\tunknown\n",
-                "host-id-5\tOther\tdisabled\t-\tunavailable\tunknown\n",
-                "host-id-6\tOther\toffline\t-\tunavailable\tunknown\n",
-                "host-id-7\tOther\tstatus unavailable\t-\tunavailable\tunknown\n",
-            )
-        );
-        assert!(render_account_hosts(&[]).starts_with("No computers"));
-    }
-
-    #[test]
-    fn account_hosts_render_route_status_without_conflating_denial_and_staleness() {
-        let hosts: Vec<whalerein_core::api::AccountHost> = serde_json::from_value(json!([
-            {"hostId":"host-current", "displayName":"Computer", "enrolled":true, "online":true,
-             "observation":"known", "enrollmentState":"enrollment_ready",
-             "route":{"nodeId":"node-a","routeGeneration":2,"state":"open","directory":"fresh","httpsUrl":"https://a","mqttUrl":"mqtts://a"}},
-            {"hostId":"host-stale", "displayName":"Computer", "enrolled":true, "online":true,
-             "observation":"known", "enrollmentState":"enrollment_ready",
-             "route":{"nodeId":"node-a","routeGeneration":2,"state":"open","directory":"stale","httpsUrl":"https://a","mqttUrl":"mqtts://a"}},
-            {"hostId":"host-denied", "displayName":"Computer", "enrolled":true, "online":true,
-             "observation":"known", "enrollmentState":"enrollment_ready",
-             "route":{"nodeId":"node-a","routeGeneration":2,"state":"open","directory":"fresh","httpsUrl":"https://a","mqttUrl":"mqtts://a","reason":"policy_denied"}}
-        ])).unwrap();
-        let rendered = render_account_hosts(&unknown_rows(hosts));
-        assert!(
-            rendered.contains("host-current\tComputer\tonline\tcurrent"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("host-stale\tComputer\tonline\tstale"),
-            "{rendered}"
-        );
-        assert!(
-            rendered.contains("host-denied\tComputer\tonline\tdenied"),
-            "{rendered}"
-        );
-    }
-
-    #[test]
-    fn explicit_unavailable_presence_stays_distinct_from_known_offline_and_old_cloud() {
-        let explicit: Vec<whalerein_core::api::AccountHost> = serde_json::from_value(json!([
-            {"hostId":"host-unavailable", "displayName":"Computer", "enrolled":true, "online":false,
-             "observation":"known", "enrollmentState":"enrollment_ready", "presence":"unavailable"},
-            {"hostId":"host-offline", "displayName":"Computer", "enrolled":true, "online":false,
-             "observation":"known", "enrollmentState":"enrollment_ready", "presence":"offline"}
-        ]))
-        .unwrap();
-        let unavailable = serde_json::to_value(&explicit[0]).unwrap();
-        let offline = serde_json::to_value(&explicit[1]).unwrap();
-        assert_eq!(unavailable["presence"], "unavailable");
-        assert_eq!(offline["presence"], "offline");
-        assert_ne!(unavailable["presence"], offline["presence"]);
-        let human = render_account_hosts(&unknown_rows(explicit));
-        assert!(
-            human.contains("host-unavailable\tComputer\tstatus unavailable"),
-            "{human}"
-        );
-        assert!(human.contains("host-offline\tComputer\toffline"), "{human}");
-
-        // An older Cloud omits presence. Absence is not an explicit
-        // "unavailable": a known online/offline observation still renders.
-        let legacy: Vec<whalerein_core::api::AccountHost> = serde_json::from_value(json!([
-            {"hostId":"host-legacy-online", "displayName":"Computer", "enrolled":true, "online":true,
-             "observation":"known", "enrollmentState":"enrollment_ready"},
-            {"hostId":"host-legacy-offline", "displayName":"Computer", "enrolled":true, "online":false,
-             "observation":"known", "enrollmentState":"enrollment_ready"}
-        ])).unwrap();
-        assert_eq!(legacy[0].presence, "");
-        let legacy_value = serde_json::to_value(&legacy[0]).unwrap();
-        assert!(
-            legacy_value.get("presence").is_none(),
-            "an omitted older-Cloud field stays omitted"
-        );
-        let legacy_human = render_account_hosts(&unknown_rows(legacy));
-        assert!(
-            legacy_human.contains("host-legacy-online\tComputer\tonline"),
-            "{legacy_human}"
-        );
-        assert!(
-            legacy_human.contains("host-legacy-offline\tComputer\toffline"),
-            "{legacy_human}"
-        );
-    }
-
-    #[test]
-    fn directory_presence_never_substitutes_for_an_unavailable_probe() {
-        let host = account_host(json!({
-            "hostId": "host-online-in-directory",
-            "displayName": "Computer",
-            "online": true,
-            "enrolled": true,
-            "observation": "known",
-            "enrollmentState": "enrollment_ready",
-            "deviceAccess": "ready"
-        }));
-        let rows = vec![(host, (None, Some("authentication_required")))];
-        let human = render_account_hosts(&rows);
-        assert!(
-            human.contains("host-online-in-directory\tComputer\tonline\t-\tready\tunavailable (authentication_required)"),
-            "{human}"
-        );
-        let data = account_hosts_data(&rows);
-        assert_eq!(data["hosts"][0]["online"], true);
-        assert_eq!(data["hosts"][0]["connection"]["state"], "unavailable");
-        assert_eq!(
-            data["hosts"][0]["connection"]["code"],
-            "authentication_required"
-        );
-        assert_eq!(data["hosts"][0]["connection"]["observed"], "unavailable");
-        assert_ne!(data["hosts"][0]["connection"]["state"], "online");
-    }
-
-    #[test]
-    fn a_connected_probe_is_the_connection_truth_for_an_offline_directory_row() {
-        let host = account_host(json!({
-            "hostId": "host-offline-in-directory",
-            "displayName": "Computer",
-            "online": false,
-            "enrolled": true,
-            "observation": "known",
-            "enrollmentState": "enrollment_ready",
-            "deviceAccess": "ready"
-        }));
-        let observation = (
-            Some(connection_snapshot(
-                "host-offline-in-directory",
-                ConnectionState::Connected,
-            )),
-            None,
-        );
-        let rows = vec![(host, observation.clone())];
-        let human = render_account_hosts(&rows);
-        assert!(
-            human.contains("host-offline-in-directory\tComputer\toffline\t-\tready\tconnected"),
-            "{human}"
-        );
-        assert_eq!(host_connection_data(&observation)["state"], "connected");
-        assert_eq!(host_connection_data(&observation)["observed"], "live");
-        assert_eq!(
-            account_hosts_data(&rows)["hosts"][0]["connection"],
-            host_connection_data(&observation)
-        );
-    }
-
-    #[test]
-    fn host_status_and_host_list_share_the_same_snapshot_semantics() {
-        let host = account_host(json!({
+    fn cloud_hosts_render_one_row_with_counts_and_server_freshness() {
+        let hosts = vec![account_host(json!({
             "hostId": "host-1",
-            "displayName": "Computer",
+            "displayName": "Studio",
             "online": true,
             "enrolled": true,
             "observation": "known",
             "enrollmentState": "enrollment_ready",
-            "deviceAccess": "ready"
-        }));
-        let observation = (
-            Some(connection_snapshot("host-1", ConnectionState::Reconnecting)),
-            None,
-        );
-        let rows = vec![(host, observation.clone())];
+            "agentCount": 2,
+            "connectedClients": 1,
+            "summaryObservedAtUnixMs": 42,
+            "summaryStale": true
+        }))];
 
         assert_eq!(
-            render_host_status("host-1", &observation),
-            "host-1  reconnecting\n"
+            render_account_hosts(&hosts),
+            format!("{HOST_HEADERS}host-1\tStudio\tonline\t2\t1\t42 (stale)\n"),
         );
-        assert!(render_account_hosts(&rows).contains("\treconnecting\n"));
-        assert_eq!(
-            account_hosts_data(&rows)["hosts"][0]["connection"],
-            host_connection_data(&observation)
-        );
+        let data = account_hosts_data(&hosts);
+        assert_eq!(data["hosts"][0]["agent_count"], 2);
+        assert_eq!(data["hosts"][0]["connected_clients"], 1);
+        assert_eq!(data["hosts"][0]["summary_observed_at_unix_ms"], 42);
+        assert_eq!(data["hosts"][0]["summary_stale"], true);
+        assert!(data["hosts"][0].get("connection").is_none());
+        assert!(render_account_hosts(&[]).starts_with("No computers"));
     }
 
     #[test]
@@ -2771,33 +2551,17 @@ mod tests {
     }
 
     #[test]
-    fn unprobed_rows_are_unknown_not_directory_online() {
-        let host = account_host(json!({
-            "hostId": "host-1",
-            "displayName": "Computer",
-            "online": true,
-            "enrolled": true,
-            "observation": "known",
-            "enrollmentState": "enrollment_ready"
-        }));
-        let rows = vec![(host, (None, None))];
-        assert!(render_account_hosts(&rows).ends_with("\tunknown\n"));
-        let data = account_hosts_data(&rows);
-        assert_eq!(data["hosts"][0]["connection"]["state"], "unknown");
-        assert_eq!(data["hosts"][0]["connection"]["observed"], "unknown");
-    }
-
-    #[test]
     fn renders_host_presence_and_session_summaries() {
         let hosts = vec![HostInfo {
             host_id: "h-1".into(),
             online: true,
             protocol_version: 1,
             fingerprint: "abcd".into(),
+            ..HostInfo::default()
         }];
         let text = render_hosts(&hosts);
         assert!(text.contains("h-1"));
-        assert!(text.contains("yes"));
+        assert!(text.contains("online"));
         assert!(render_hosts(&[]).contains("No authorized hosts"));
         let list = SessionList {
             sessions: vec![whalerein_core::api::SessionSummary {
@@ -3044,7 +2808,7 @@ mod typed_output_tests {
     fn human_output_uses_core_prefix_decisions_and_closes_provisional_lines() {
         let mut renderer = TailRenderer::default();
         let preview = text_preview("x", false);
-        assert_eq!(renderer.render(&preview).len(), 1);
+        assert_eq!(renderer.render(&preview), "[preview: answer] x");
         assert!(is_tail_output(&preview, false));
         assert_eq!(
             renderer.render(&ViewUpdate::Message {
@@ -3052,7 +2816,7 @@ mod typed_output_tests {
                 origin: Some(attempt()),
                 preview_prefix: Some(PreviewPrefix::default())
             }),
-            "\n"
+            "\n[committed: ASSISTANT]\n"
         );
         assert!(renderer.finish_line().is_empty());
         renderer.render(&preview);
@@ -3077,8 +2841,8 @@ mod typed_output_tests {
         if let ViewUpdate::Preview { replace, .. } = &mut reset {
             *replace = true
         }
-        assert_eq!(renderer.render(&reset), "");
-        assert_eq!(renderer.finish_line(), "\n");
+        assert_eq!(renderer.render(&reset), "\n[snapshot: answer] x\n");
+        assert!(renderer.finish_line().is_empty());
         assert!(renderer
             .render(&ViewUpdate::Message {
                 message: message(),
@@ -3089,33 +2853,134 @@ mod typed_output_tests {
     }
 
     #[test]
-    fn identical_reset_does_not_reprint_a_preview() {
+    fn identical_snapshot_is_labeled_as_a_separate_observation() {
         let mut renderer = TailRenderer::new(true);
         assert_eq!(
             renderer.render(&reasoning_preview("hello")),
-            "[reasoning] hello"
+            "[preview: reasoning] hello"
         );
         let mut reset = reasoning_preview("hello");
         if let ViewUpdate::Preview { replace, .. } = &mut reset {
             *replace = true;
         }
-        assert_eq!(renderer.render(&reset), "");
-        assert_eq!(renderer.finish_line(), "\n");
+        assert_eq!(renderer.render(&reset), "\n[snapshot: reasoning] hello\n");
+        assert!(renderer.finish_line().is_empty());
     }
 
     #[test]
-    fn reset_prints_only_the_suffix_it_extends() {
+    fn preview_and_snapshots_are_labeled_after_a_block_change() {
+        let mut renderer = TailRenderer::new(true);
+        let mut reasoning_end = reasoning_preview("private chain");
+        if let ViewUpdate::Preview { replace, .. } = &mut reasoning_end {
+            *replace = true;
+        }
+        let output = [
+            renderer.render(&reasoning_preview("private chain")),
+            renderer.render(&text_preview("answer", false)),
+            renderer.render(&reasoning_end),
+            renderer.render(&text_preview("answer", true)),
+            renderer.render(&ViewUpdate::Message {
+                message: reasoning_message(),
+                origin: Some(attempt()),
+                preview_prefix: Some(PreviewPrefix {
+                    text_bytes: "answer".len(),
+                    reasoning_bytes: "private chain".len(),
+                }),
+            }),
+            renderer.finish_line(),
+        ]
+        .concat();
+        assert_eq!(
+            output,
+            concat!(
+                "[preview: reasoning] private chain\n",
+                "[preview: answer] answer\n",
+                "[snapshot: reasoning] private chain\n",
+                "[snapshot: answer] answer\n",
+                "[committed: ASSISTANT]\n",
+            )
+        );
+    }
+
+    #[test]
+    fn equal_final_text_from_distinct_blocks_or_replies_is_rendered() {
+        let mut renderer = TailRenderer::default();
+        let mut preview = text_preview("hello", true);
+        assert_eq!(renderer.render(&preview), "[snapshot: answer] hello\n");
+        assert_eq!(renderer.render(&preview), "[snapshot: answer] hello\n");
+
+        let ViewUpdate::Preview { block_id, .. } = &mut preview else {
+            unreachable!()
+        };
+        *block_id = "second-block".into();
+        assert_eq!(renderer.render(&preview), "[snapshot: answer] hello\n");
+
+        let ViewUpdate::Preview { attempt, .. } = &mut preview else {
+            unreachable!()
+        };
+        attempt.attempt_id = "next-reply".into();
+        assert_eq!(renderer.render(&preview), "[snapshot: answer] hello\n");
+
+        let ViewUpdate::Preview { attempt, .. } = &mut preview else {
+            unreachable!()
+        };
+        attempt.live_epoch = "new-epoch".into();
+        assert_eq!(renderer.render(&preview), "[snapshot: answer] hello\n");
+    }
+
+    #[test]
+    fn equal_streaming_deltas_are_both_rendered() {
+        let mut renderer = TailRenderer::default();
+        let delta = text_preview("hello ", false);
+        assert_eq!(renderer.render(&delta), "[preview: answer] hello ");
+        assert_eq!(renderer.render(&delta), "hello ");
+        assert_eq!(
+            renderer.render(&text_preview("hello hello ", true)),
+            "\n[snapshot: answer] hello hello \n"
+        );
+    }
+
+    #[test]
+    fn a_final_reset_can_extend_a_previously_displayed_block() {
+        let mut renderer = TailRenderer::new(true);
+        assert_eq!(
+            renderer.render(&reasoning_preview("partial")),
+            "[preview: reasoning] partial"
+        );
+        assert_eq!(
+            renderer.render(&text_preview("answer", false)),
+            "\n[preview: answer] answer"
+        );
+        let mut completed = reasoning_preview("partial plus");
+        if let ViewUpdate::Preview { replace, .. } = &mut completed {
+            *replace = true;
+        }
+        assert_eq!(
+            renderer.render(&completed),
+            "\n[snapshot: reasoning] partial plus\n"
+        );
+        assert_eq!(
+            renderer.render(&text_preview("answer", true)),
+            "[snapshot: answer] answer\n"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_displays_the_complete_block_when_it_extends_the_preview() {
         let mut renderer = TailRenderer::new(true);
         assert_eq!(
             renderer.render(&reasoning_preview("hello")),
-            "[reasoning] hello"
+            "[preview: reasoning] hello"
         );
         let mut reset = reasoning_preview("hello world");
         if let ViewUpdate::Preview { replace, .. } = &mut reset {
             *replace = true;
         }
-        assert_eq!(renderer.render(&reset), " world");
-        assert_eq!(renderer.finish_line(), "\n");
+        assert_eq!(
+            renderer.render(&reset),
+            "\n[snapshot: reasoning] hello world\n"
+        );
+        assert!(renderer.finish_line().is_empty());
     }
 
     #[test]
@@ -3123,14 +2988,14 @@ mod typed_output_tests {
         let mut renderer = TailRenderer::new(true);
         assert_eq!(
             renderer.render(&reasoning_preview("old")),
-            "[reasoning] old"
+            "[preview: reasoning] old"
         );
         let mut reset = reasoning_preview("new");
         if let ViewUpdate::Preview { replace, .. } = &mut reset {
             *replace = true;
         }
-        assert_eq!(renderer.render(&reset), "\n[reasoning] new");
-        assert_eq!(renderer.finish_line(), "\n");
+        assert_eq!(renderer.render(&reset), "\n[snapshot: reasoning] new\n");
+        assert!(renderer.finish_line().is_empty());
     }
 
     #[test]
@@ -3142,12 +3007,18 @@ mod typed_output_tests {
         let mut shown = TailRenderer::new(true);
         assert_eq!(
             shown.render(&reasoning_preview("private")),
-            "[reasoning] private"
+            "[preview: reasoning] private"
         );
-        assert_eq!(shown.render(&text_preview("answer", false)), "\nanswer");
+        assert_eq!(
+            shown.render(&text_preview("answer", false)),
+            "\n[preview: answer] answer"
+        );
         // Hidden reasoning must not terminate or join a visible line.
         let mut hidden = TailRenderer::default();
-        assert_eq!(hidden.render(&text_preview("one", false)), "one");
+        assert_eq!(
+            hidden.render(&text_preview("one", false)),
+            "[preview: answer] one"
+        );
         assert_eq!(hidden.render(&reasoning_preview("secret")), "");
         assert_eq!(hidden.render(&text_preview("two", false)), "two");
     }
@@ -3258,7 +3129,7 @@ mod typed_output_tests {
         let mut renderer = TailRenderer::default();
         assert_eq!(
             renderer.render(&text_preview("provisional", false)),
-            "provisional"
+            "[preview: answer] provisional"
         );
         let message = ConversationMessage {
             message_id: "m".into(),
@@ -3284,7 +3155,7 @@ mod typed_output_tests {
             origin: Some(attempt()),
             preview_prefix: Some(PreviewPrefix::default()),
         });
-        assert_eq!(out, "\n[ASSISTANT] answer\n", "{out}");
+        assert_eq!(out, "\n[committed: ASSISTANT] answer\n", "{out}");
         assert!(!out.contains("provisionalanswer"), "{out}");
     }
 
@@ -4412,10 +4283,19 @@ mod block_preview_tests {
     #[test]
     fn a_block_reset_reprints_only_its_block_and_the_commit_skips_delivered_text() {
         let mut renderer = TailRenderer::default();
-        assert_eq!(renderer.render(&preview("a", "one", false)), "one");
-        assert_eq!(renderer.render(&preview("b", "two", false)), "\ntwo");
+        assert_eq!(
+            renderer.render(&preview("a", "one", false)),
+            "[preview: answer] one"
+        );
+        assert_eq!(
+            renderer.render(&preview("b", "two", false)),
+            "\n[preview: answer] two"
+        );
         // The reset replaces block b only; block a is untouched.
-        assert_eq!(renderer.render(&preview("b", "TWO", true)), "\nTWO");
+        assert_eq!(
+            renderer.render(&preview("b", "TWO", true)),
+            "\n[snapshot: answer] TWO\n"
+        );
         let message = ConversationMessage {
             message_id: "m".into(),
             role: MessageRole::Assistant,

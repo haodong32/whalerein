@@ -20,9 +20,9 @@ use crate::{
 };
 
 /// Lowest application protocol version this build can talk to.
-pub const MIN_SUPPORTED_PROTOCOL_VERSION: u32 = 1;
+pub const MIN_SUPPORTED_PROTOCOL_VERSION: u32 = 2;
 /// Highest application protocol version this build can talk to.
-pub const MAX_SUPPORTED_PROTOCOL_VERSION: u32 = 1;
+pub const MAX_SUPPORTED_PROTOCOL_VERSION: u32 = 2;
 
 /// Unit of every `*_unix_ms` field: milliseconds since the Unix epoch, UTC.
 pub const UNIX_TIMESTAMP_UNIT: &str = "unix-epoch-milliseconds";

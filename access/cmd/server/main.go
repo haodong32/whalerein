@@ -641,7 +641,10 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		Enrollments: db, Control: controlClient,
 		NodeID: cfg.External.NodeID, Incarnation: cfg.External.Incarnation,
 		Observe: func(operation string, ok bool) { observeRoute(metrics, operation, ok) },
-		Pending: db,
+		Pending: db, Summary: db.SetHostSummary,
+	}
+	if cfg.Mode == "standalone" {
+		routeService.StandaloneKey = db.HostAuthorizationKey
 	}
 	if err := routeService.Restore(ctx); err != nil {
 		logger.Warn("restore pending route operations failed", "error", err.Error())

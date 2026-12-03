@@ -64,10 +64,14 @@ type BrokerIdentity struct {
 
 // HostView is the device-visible host record plus broker presence.
 type HostView struct {
-	HostID          string
-	Fingerprint     string
-	ProtocolVersion uint32
-	Online          bool
+	HostID                  string
+	Fingerprint             string
+	ProtocolVersion         uint32
+	DisplayName             string
+	AgentCount              uint32
+	ConnectedClients        uint32
+	SummaryObservedAtUnixMs int64
+	Online                  bool
 }
 
 // Store is the subset of store.Store used by auth.
@@ -83,7 +87,7 @@ type Store interface {
 	ListDeviceGrants(ctx context.Context, deviceID string) ([]store.AdmissionGrant, error)
 	ListHostGrants(ctx context.Context, hostID string) ([]store.AdmissionGrant, error)
 	RevokeDeviceGrants(ctx context.Context, deviceID string, at time.Time) ([]string, bool, error)
-	RevokeGrant(ctx context.Context, hostID, deviceID string, at time.Time) error
+	RevokeExactGrant(ctx context.Context, hostID, deviceID, grantID string, generation uint64, at time.Time, beforeWrite func()) (bool, error)
 	// RevokeGrantGeneration revokes only the frozen grant generation. It
 	// reports whether this generation was current, so a delayed retry cannot
 	// revoke a newer authorization.
@@ -364,10 +368,14 @@ func (s *Service) ListHosts(ctx context.Context, identity Identity, limit, offse
 			continue
 		}
 		views = append(views, HostView{
-			HostID:          host.HostID,
-			Fingerprint:     host.Fingerprint,
-			ProtocolVersion: host.ProtocolVersion,
-			Online:          s.presence.IsHostOnline(ctx, host.HostID),
+			HostID:                  host.HostID,
+			Fingerprint:             host.Fingerprint,
+			ProtocolVersion:         host.ProtocolVersion,
+			DisplayName:             host.DisplayName,
+			AgentCount:              host.AgentCount,
+			ConnectedClients:        host.ConnectedClients,
+			SummaryObservedAtUnixMs: host.SummaryReceivedAtUnixMs,
+			Online:                  s.presence.IsHostOnline(ctx, host.HostID),
 		})
 	}
 	return views, truncated, nil

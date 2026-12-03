@@ -42,8 +42,12 @@ pub enum HubError {
     InstanceNotFound,
     #[error("instance is not checked by the owner")]
     NotChecked,
-    #[error("instance is offline")]
+    #[error("Agent is offline")]
     Offline,
+    #[error("multiple live processes are registered for this Agent")]
+    AgentConflict,
+    #[error("Agent discovery could not establish a durable profile identity")]
+    IdentityUnstable,
     #[error("several eligible source instances require an explicit selection")]
     SelectionRequired,
     #[error("no eligible source instance is available")]

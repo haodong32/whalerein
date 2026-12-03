@@ -23,7 +23,7 @@ function makeRequest({ commandId = `cmd-${++serial}`, body = new Uint8Array([1, 
     payload_digest: digest ?? sha256Bytes(body),
     expires_at_unix_ms: expiresAt,
     trace_id: 'trace',
-    protocol_version: 1,
+    protocol_version: 2,
     channel_id: 'channel-1',
     body,
   }

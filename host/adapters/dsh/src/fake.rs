@@ -677,6 +677,7 @@ impl FakePlugin {
         let announcement = Announcement {
             protocol: options.protocol,
             bridge_version: options.bridge_version,
+            build_id: None,
             dsh_version: options.dsh_version,
             profile: profile.into(),
             registration_id: registration.into(),

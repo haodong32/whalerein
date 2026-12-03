@@ -26,19 +26,25 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
+use crate::adapter::{AgentCandidate, AttachedInstance};
 use crate::state_acl::{secure_state_directory, secure_state_file};
 use crate::types::{
-    ApprovalRequest, CapabilitySet, InstanceIdentity, PublicApprovalId, PublicQuestionId,
-    PublicSessionId, QuestionOption, QuestionRequest, Rights, ServiceMode, SessionSummary,
-    StoreKind,
+    ApprovalRequest, CapabilitySet, PublicApprovalId, PublicQuestionId, PublicSessionId,
+    QuestionOption, QuestionRequest, Rights, ServiceMode, SessionSummary, StoreKind,
 };
 use crate::util::now_unix_ms;
 
+#[cfg(test)]
+use crate::types::InstanceIdentity;
+
+#[path = "store/presence.rs"]
+pub(crate) mod presence;
+
 /// Latest schema understood by this build.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 8;
 
 /// Failure of the operational store.
 #[derive(Debug, thiserror::Error)]
@@ -62,15 +68,24 @@ type StoreResult<T> = Result<T, StoreError>;
 /// Availability of an enrolled instance as last observed by this Hub.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Availability {
+    #[serde(rename = "ready")]
     Online,
+    #[serde(rename = "offline")]
     Offline,
+    #[serde(rename = "stale")]
     Stale,
+    #[serde(rename = "conflict")]
+    Conflict,
+    #[serde(rename = "identity_unstable")]
+    IdentityUnstable,
 }
 
 impl Availability {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
-            Self::Online => "online",
+            Self::Online => "ready",
+            Self::Conflict => "conflict",
+            Self::IdentityUnstable => "identity_unstable",
             Self::Offline => "offline",
             Self::Stale => "stale",
         }
@@ -78,7 +93,9 @@ impl Availability {
 
     fn parse(value: &str) -> Self {
         match value {
-            "online" => Self::Online,
+            "ready" | "online" => Self::Online,
+            "conflict" => Self::Conflict,
+            "identity_unstable" => Self::IdentityUnstable,
             "stale" => Self::Stale,
             _ => Self::Offline,
         }
@@ -186,6 +203,10 @@ pub struct InstanceRow {
     pub incarnation: String,
     pub label: String,
     pub endpoint_fingerprint: String,
+    pub profile: String,
+    pub current_endpoint: Option<String>,
+    pub started_at_unix_ms: Option<i64>,
+    pub last_seen_unix_ms: i64,
     pub store: StoreKind,
     pub capabilities: CapabilitySet,
     pub availability: Availability,
@@ -212,6 +233,7 @@ impl fmt::Debug for InstanceRow {
 pub struct SessionRow {
     pub public_id: String,
     pub registration: String,
+    pub agent_id: String,
     pub incarnation: String,
     pub native_id: String,
     pub title: String,
@@ -665,6 +687,170 @@ CREATE TABLE IF NOT EXISTS installed_grant_generations (
 ";
 
 /// Append a SQLite suffix without replacing the database extension.
+const SCHEMA_V7: &str = r#"
+CREATE TABLE agents (
+    authority_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    product TEXT NOT NULL,
+    agent_key TEXT NOT NULL,
+    name TEXT NOT NULL,
+    profile TEXT NOT NULL,
+    locator TEXT,
+    current_instance_id TEXT,
+    current_endpoint TEXT,
+    started_at INTEGER,
+    last_seen_at INTEGER,
+    state TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    registration TEXT NOT NULL,
+    endpoint_fingerprint TEXT,
+    store_kind TEXT NOT NULL,
+    store_id TEXT,
+    store_opt_in INTEGER NOT NULL,
+    capabilities TEXT NOT NULL,
+    checked INTEGER NOT NULL,
+    visibility_generation INTEGER NOT NULL,
+    PRIMARY KEY (authority_id, agent_id),
+    UNIQUE (authority_id, product, agent_key),
+    UNIQUE (authority_id, name),
+    UNIQUE (authority_id, registration)
+);
+CREATE INDEX agents_checked ON agents(authority_id, checked);
+"#;
+
+fn backup_legacy_database(conn: &Connection, path: &Path, version: i64) -> StoreResult<()> {
+    let backup_path = sqlite_sidecar(path, ".pre-agent-identity");
+    if !backup_path.exists() {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&backup_path)
+            .map_err(|_| StoreError::Corrupt("could not create private migration backup".into()))?;
+        secure_state_file(&backup_path)?;
+        conn.execute(
+            "VACUUM INTO ?1",
+            [backup_path.to_str().ok_or_else(|| {
+                StoreError::Corrupt("migration backup path cannot be represented".into())
+            })?],
+        )?;
+    }
+    let backup =
+        Connection::open_with_flags(&backup_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let found: i64 = backup.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let mut check = backup.prepare("PRAGMA integrity_check")?;
+    let findings = check
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if found != version || findings.as_slice() != ["ok"] {
+        return Err(StoreError::Corrupt(
+            "migration backup failed integrity verification".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn display_segment(value: &str) -> String {
+    let clean = value
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>();
+    let result: String = clean
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(64)
+        .collect();
+    let bounded = result.trim_end();
+    if bounded.is_empty() {
+        "default".into()
+    } else {
+        bounded.into()
+    }
+}
+
+fn allocate_agent_name(
+    tx: &Transaction<'_>,
+    authority: &str,
+    product: &str,
+    hint: &str,
+) -> StoreResult<String> {
+    let product_label = match product {
+        "dsh" => "DSH".into(),
+        "codex" => "Codex".into(),
+        other => display_segment(other),
+    };
+    let base = format!("{product_label} · {}", display_segment(hint));
+    let mut name = base.clone();
+    let mut suffix = 2;
+    while tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agents WHERE authority_id = ?1 AND name = ?2)",
+        params![authority, name],
+        |row| row.get::<_, bool>(0),
+    )? {
+        name = format!("{base} ({suffix})");
+        suffix += 1;
+    }
+    Ok(name)
+}
+
+fn migrate_agents(tx: &Transaction<'_>) -> StoreResult<()> {
+    tx.execute_batch(SCHEMA_V7)?;
+    let mut select = tx.prepare(
+        "SELECT authority, public_id, registration, product_key, label FROM instances
+         ORDER BY created_at, authority, public_id",
+    )?;
+    let rows = select.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+        ))
+    })?;
+    for row in rows {
+        let (authority, agent_id, registration, product, label) = row?;
+        let hint = if product == "dsh" {
+            label
+                .strip_prefix("DSH · ")
+                .unwrap_or(&label)
+                .split(" · ")
+                .next()
+                .unwrap_or_default()
+        } else {
+            label.strip_prefix("Codex · ").unwrap_or(&label)
+        };
+        let name = allocate_agent_name(tx, &authority, &product, hint)?;
+        tx.execute(
+            "INSERT INTO agents (authority_id, agent_id, product, agent_key, name, profile,
+               last_seen_at, state, created_at, registration, store_kind, store_id, store_opt_in,
+               capabilities, checked, visibility_generation)
+             SELECT authority, public_id, product_key, ?3, ?4, ?5, updated_at, 'offline',
+                    created_at, registration, store_kind, store_id, store_opt_in, capabilities,
+                    checked, visibility_generation
+               FROM instances WHERE authority = ?1 AND public_id = ?2",
+            params![
+                authority,
+                agent_id,
+                format!("legacy:{registration}"),
+                name,
+                display_segment(hint)
+            ],
+        )?;
+    }
+    drop(select);
+    tx.execute_batch(
+        "ALTER TABLE sessions ADD COLUMN agent_id TEXT NOT NULL DEFAULT '';
+         UPDATE sessions SET stale = 1, agent_id = COALESCE((
+             SELECT agent_id FROM agents
+             WHERE authority_id = sessions.authority AND registration = sessions.registration
+         ), '');
+         DROP TABLE instances;",
+    )?;
+    Ok(())
+}
+
 fn sqlite_sidecar(path: &Path, suffix: &str) -> std::path::PathBuf {
     let mut value = path.as_os_str().to_os_string();
     value.push(suffix);
@@ -728,7 +914,11 @@ impl Store {
             });
         }
         if found < SCHEMA_VERSION {
-            let tx = conn.transaction()?;
+            if (1..7).contains(&found) {
+                backup_legacy_database(&conn, &self.path, found)?;
+            }
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let found: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
             if found < 1 {
                 tx.execute_batch(SCHEMA_V1)?;
             }
@@ -746,6 +936,12 @@ impl Store {
             }
             if found < 6 {
                 tx.execute_batch(SCHEMA_V6)?;
+            }
+            if found < 7 {
+                migrate_agents(&tx)?;
+            }
+            if found < 8 {
+                presence::migrate(&tx)?;
             }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
@@ -1146,6 +1342,193 @@ impl Store {
     // ------------------------------------------------------------------
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn agent_by_key(
+        &self,
+        authority: &str,
+        product: &str,
+        agent_key: &str,
+    ) -> StoreResult<Option<InstanceRow>> {
+        Ok(self
+            .lock()
+            .query_row(
+                &format!(
+                    "{INSTANCE_SELECT} WHERE authority_id = ?1 AND product = ?2 AND agent_key = ?3"
+                ),
+                params![authority, product, agent_key],
+                instance_from_row,
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn resolve_agent(
+        &self,
+        authority: &str,
+        candidate: &AgentCandidate,
+        attached: &AttachedInstance,
+    ) -> StoreResult<InstanceRow> {
+        if candidate.agent_key.is_empty() {
+            return Err(StoreError::Corrupt("agent key is empty".into()));
+        }
+        let product = &attached.identity.product_key;
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let select = format!(
+            "{INSTANCE_SELECT} WHERE authority_id = ?1 AND product = ?2 AND agent_key = ?3"
+        );
+        let find = |key: &str| -> StoreResult<Option<InstanceRow>> {
+            Ok(tx
+                .query_row(&select, params![authority, product, key], instance_from_row)
+                .optional()?)
+        };
+        if let Some(row) = find(&candidate.agent_key)? {
+            tx.commit()?;
+            return Ok(row);
+        }
+
+        // A verified attachment can recover its exact migrated registration.
+        // Labels and endpoint fingerprints cannot establish continuity.
+        let legacy_key = format!("legacy:{}", attached.identity.registration);
+        if let Some(row) = find(&legacy_key)? {
+            tx.execute(
+                "UPDATE agents SET agent_key = ?3, profile = ?4, locator = ?5
+                 WHERE authority_id = ?1 AND agent_id = ?2",
+                params![
+                    authority,
+                    row.public_id,
+                    candidate.agent_key,
+                    display_segment(&candidate.profile),
+                    candidate.locator
+                ],
+            )?;
+        } else {
+            let id = uuid::Uuid::now_v7().to_string();
+            let hint = if product == "dsh" {
+                &candidate.profile
+            } else {
+                &candidate.display_hint
+            };
+            let name = allocate_agent_name(&tx, authority, product, hint)?;
+            let (kind, store_id, opt_in) = store_kind_columns(&attached.identity.store);
+            tx.execute(
+                "INSERT INTO agents(authority_id, agent_id, product, agent_key, name, profile,
+                     locator, state, created_at, registration, store_kind, store_id,
+                     store_opt_in, capabilities, checked, visibility_generation)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 'offline', ?8, ?2, ?9, ?10, ?11, '[]', 0, 0)",
+                params![
+                    authority,
+                    id,
+                    product,
+                    candidate.agent_key,
+                    name,
+                    display_segment(&candidate.profile),
+                    candidate.locator,
+                    now_unix_ms(),
+                    kind,
+                    store_id,
+                    opt_in
+                ],
+            )?;
+        }
+        let row = find(&candidate.agent_key)?
+            .ok_or_else(|| StoreError::Corrupt("resolved agent vanished".into()))?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    pub(crate) fn forget_agent(&self, authority: &str, row: &InstanceRow) -> StoreResult<bool> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted = tx.execute(
+            "DELETE FROM agents WHERE authority_id = ?1 AND agent_id = ?2 AND checked = 0",
+            params![authority, row.public_id],
+        )? == 1;
+        if deleted {
+            for table in ["sessions", "approvals", "questions", "attachments"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE authority = ?1 AND registration = ?2"),
+                    params![authority, row.registration],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    pub(crate) fn transition_agent(
+        &self,
+        authority: &str,
+        row: &InstanceRow,
+        active: Option<(&AttachedInstance, &crate::adapter::EndpointRef)>,
+        state: Availability,
+    ) -> StoreResult<InstanceRow> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let incarnation = active.map(|(source, _)| source.identity.incarnation.as_str());
+        let revoke_visibility = row.incarnation != incarnation.unwrap_or_default()
+            || (state == Availability::Conflict && row.availability != state);
+        let now = now_unix_ms();
+        if revoke_visibility {
+            if state == Availability::Conflict {
+                // Inventory reported by a different live process may reuse a
+                // native ID. Retire aliases before accepting either inventory.
+                tx.execute(
+                    "DELETE FROM sessions WHERE authority = ?1 AND registration = ?2",
+                    params![authority, row.registration],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE sessions SET stale = 1, active = 0
+                     WHERE authority = ?1 AND registration = ?2",
+                    params![authority, row.registration],
+                )?;
+            }
+            tx.execute(
+                "UPDATE approvals SET retired = 1, active = 0
+                 WHERE authority = ?1 AND registration = ?2",
+                params![authority, row.registration],
+            )?;
+            tx.execute(
+                "UPDATE questions SET retired = 1, active = 0
+                 WHERE authority = ?1 AND registration = ?2",
+                params![authority, row.registration],
+            )?;
+        }
+        tx.execute(
+            "UPDATE agents SET state = ?3, current_instance_id = ?4, current_endpoint = ?5,
+                 endpoint_fingerprint = ?6,
+                 started_at = CASE WHEN ?4 IS NULL THEN NULL
+                                   WHEN current_instance_id IS NOT ?4 THEN ?7 ELSE started_at END,
+                 last_seen_at = ?7, visibility_generation = visibility_generation + ?8
+             WHERE authority_id = ?1 AND agent_id = ?2",
+            params![
+                authority,
+                row.public_id,
+                state.as_str(),
+                incarnation,
+                active.map(|(_, endpoint)| endpoint.descriptor.as_str()),
+                active.map(|(_, endpoint)| endpoint.fingerprint.as_str()),
+                now,
+                revoke_visibility as i64
+            ],
+        )?;
+        if let Some((attached, _)) = active {
+            let (kind, store_id, opt_in) = store_kind_columns(&attached.identity.store);
+            tx.execute(
+                "UPDATE agents SET capabilities = ?3, store_kind = ?4, store_id = ?5, store_opt_in = ?6
+                 WHERE authority_id = ?1 AND agent_id = ?2",
+                params![authority, row.public_id, capabilities_json(&attached.capabilities)?, kind, store_id, opt_in],
+            )?;
+        }
+        let row = tx.query_row(
+            &format!("{INSTANCE_SELECT} WHERE authority_id = ?1 AND agent_id = ?2"),
+            params![authority, row.public_id],
+            instance_from_row,
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    #[cfg(test)]
     pub fn insert_instance(
         &self,
         authority: &str,
@@ -1154,15 +1537,14 @@ impl Store {
         endpoint_fingerprint: &str,
         capabilities: &CapabilitySet,
         availability: Availability,
-        now: i64,
     ) -> StoreResult<()> {
         let (kind, store_id, opt_in) = store_kind_columns(&identity.store);
         self.lock().execute(
-            "INSERT INTO instances(authority, public_id, registration, product_key, incarnation,
-                                   label, endpoint_fingerprint, store_kind, store_id, store_opt_in,
-                                   capabilities, availability, checked, visibility_generation,
-                                   created_at, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 0, ?13, ?13)",
+            "INSERT INTO agents(authority_id, agent_id, registration, product, agent_key, current_instance_id,
+                                   name, profile, endpoint_fingerprint, store_kind, store_id, store_opt_in,
+                                   capabilities, state, checked, visibility_generation,
+                                   created_at, last_seen_at)
+             VALUES(?1, ?2, ?3, ?4, ?3, ?5, ?6, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, 0, ?13, ?13)",
             params![
                 authority,
                 public_id,
@@ -1176,7 +1558,7 @@ impl Store {
                 opt_in,
                 capabilities_json(capabilities)?,
                 availability.as_str(),
-                now,
+                now_unix_ms(),
             ],
         )?;
         Ok(())
@@ -1190,7 +1572,7 @@ impl Store {
         Ok(self
             .lock()
             .query_row(
-                &format!("{INSTANCE_SELECT} WHERE authority = ?1 AND public_id = ?2"),
+                &format!("{INSTANCE_SELECT} WHERE authority_id = ?1 AND agent_id = ?2"),
                 params![authority, public_id],
                 instance_from_row,
             )
@@ -1205,36 +1587,25 @@ impl Store {
         Ok(self
             .lock()
             .query_row(
-                &format!("{INSTANCE_SELECT} WHERE authority = ?1 AND registration = ?2"),
+                &format!("{INSTANCE_SELECT} WHERE authority_id = ?1 AND registration = ?2"),
                 params![authority, registration],
                 instance_from_row,
             )
             .optional()?)
     }
 
-    pub fn instance_by_endpoint(
-        &self,
-        authority: &str,
-        product_key: &str,
-        fingerprint: &str,
-    ) -> StoreResult<Option<InstanceRow>> {
-        Ok(self
-            .lock()
-            .query_row(
-                &format!(
-                    "{INSTANCE_SELECT} WHERE authority = ?1 AND product_key = ?2 \
-                     AND endpoint_fingerprint = ?3"
-                ),
-                params![authority, product_key, fingerprint],
-                instance_from_row,
-            )
-            .optional()?)
+    pub(crate) fn shared_agent_count(&self, authority: &str) -> StoreResult<u64> {
+        Ok(self.lock().query_row(
+            "SELECT count(*) FROM agents WHERE authority_id = ?1 AND checked = 1",
+            [authority],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn instances(&self, authority: &str) -> StoreResult<Vec<InstanceRow>> {
         let conn = self.lock();
         let mut statement = conn.prepare(&format!(
-            "{INSTANCE_SELECT} WHERE authority = ?1 ORDER BY created_at ASC"
+            "{INSTANCE_SELECT} WHERE authority_id = ?1 ORDER BY created_at ASC"
         ))?;
         let rows = statement.query_map(params![authority], instance_from_row)?;
         let mut out = Vec::new();
@@ -1244,43 +1615,7 @@ impl Store {
         Ok(out)
     }
 
-    /// Rebind an existing registration to a fresh incarnation and label.
-    #[allow(clippy::too_many_arguments)]
-    pub fn update_instance_incarnation(
-        &self,
-        authority: &str,
-        public_id: &str,
-        identity: &InstanceIdentity,
-        endpoint_fingerprint: &str,
-        capabilities: &CapabilitySet,
-        availability: Availability,
-        generation: u64,
-        now: i64,
-    ) -> StoreResult<()> {
-        let (kind, store_id, opt_in) = store_kind_columns(&identity.store);
-        self.lock().execute(
-            "UPDATE instances SET incarnation = ?3, label = ?4, endpoint_fingerprint = ?5,
-                    store_kind = ?6, store_id = ?7, store_opt_in = ?8, capabilities = ?9,
-                    availability = ?10, visibility_generation = ?11, updated_at = ?12
-             WHERE authority = ?1 AND public_id = ?2",
-            params![
-                authority,
-                public_id,
-                identity.incarnation,
-                identity.label,
-                endpoint_fingerprint,
-                kind,
-                store_id,
-                opt_in,
-                capabilities_json(capabilities)?,
-                availability.as_str(),
-                generation as i64,
-                now,
-            ],
-        )?;
-        Ok(())
-    }
-
+    #[cfg(test)]
     pub fn update_instance_metadata(
         &self,
         authority: &str,
@@ -1291,8 +1626,8 @@ impl Store {
         now: i64,
     ) -> StoreResult<()> {
         self.lock().execute(
-            "UPDATE instances SET label = ?3, capabilities = ?4, availability = ?5, updated_at = ?6
-             WHERE authority = ?1 AND public_id = ?2",
+            "UPDATE agents SET name = ?3, capabilities = ?4, state = ?5, last_seen_at = ?6
+             WHERE authority_id = ?1 AND agent_id = ?2",
             params![
                 authority,
                 public_id,
@@ -1300,6 +1635,29 @@ impl Store {
                 capabilities_json(capabilities)?,
                 availability.as_str(),
                 now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn set_inventory_state(
+        &self,
+        authority: &str,
+        agent: &InstanceRow,
+        availability: Availability,
+    ) -> StoreResult<()> {
+        self.lock().execute(
+            "UPDATE agents SET state = ?5,
+                 last_seen_at = CASE WHEN ?5 = 'ready' THEN ?6 ELSE last_seen_at END
+             WHERE authority_id = ?1 AND agent_id = ?2 AND visibility_generation = ?3
+                 AND current_instance_id = ?4 AND state IN ('ready', 'stale')",
+            params![
+                authority,
+                agent.public_id,
+                agent.visibility_generation,
+                agent.incarnation,
+                availability.as_str(),
+                now_unix_ms()
             ],
         )?;
         Ok(())
@@ -1313,18 +1671,22 @@ impl Store {
         now: i64,
     ) -> StoreResult<()> {
         self.lock().execute(
-            "UPDATE instances SET availability = ?3, updated_at = ?4
-             WHERE authority = ?1 AND public_id = ?2",
+            "UPDATE agents SET state = ?3,
+                    last_seen_at = CASE WHEN ?3 = 'ready' THEN ?4 ELSE last_seen_at END,
+                    current_instance_id = CASE WHEN ?3 = 'offline' THEN NULL ELSE current_instance_id END,
+                    current_endpoint = CASE WHEN ?3 = 'offline' THEN NULL ELSE current_endpoint END,
+                    started_at = CASE WHEN ?3 = 'offline' THEN NULL ELSE started_at END
+             WHERE authority_id = ?1 AND agent_id = ?2",
             params![authority, public_id, availability.as_str(), now],
         )?;
         Ok(())
     }
 
-    pub fn set_all_offline(&self, authority: &str, now: i64) -> StoreResult<()> {
+    pub fn set_all_offline(&self, authority: &str) -> StoreResult<()> {
         self.lock().execute(
-            "UPDATE instances SET availability = 'offline', updated_at = ?2
-             WHERE authority = ?1",
-            params![authority, now],
+            "UPDATE agents SET state = 'offline', current_instance_id = NULL, current_endpoint = NULL, started_at = NULL
+             WHERE authority_id = ?1",
+            params![authority],
         )?;
         Ok(())
     }
@@ -1335,20 +1697,20 @@ impl Store {
         authority: &str,
         public_id: &str,
         checked: bool,
-        now: i64,
+        _now: i64,
     ) -> StoreResult<u64> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         let current: u64 = tx.query_row(
-            "SELECT visibility_generation FROM instances WHERE authority = ?1 AND public_id = ?2",
+            "SELECT visibility_generation FROM agents WHERE authority_id = ?1 AND agent_id = ?2",
             params![authority, public_id],
             |row| row.get(0),
         )?;
         let next = current.saturating_add(1);
         tx.execute(
-            "UPDATE instances SET checked = ?3, visibility_generation = ?4, updated_at = ?5
-             WHERE authority = ?1 AND public_id = ?2",
-            params![authority, public_id, checked as i64, next as i64, now],
+            "UPDATE agents SET checked = ?3, visibility_generation = ?4
+             WHERE authority_id = ?1 AND agent_id = ?2",
+            params![authority, public_id, checked as i64, next as i64],
         )?;
         tx.commit()?;
         Ok(next)
@@ -1358,13 +1720,13 @@ impl Store {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         let current: u64 = tx.query_row(
-            "SELECT visibility_generation FROM instances WHERE authority = ?1 AND public_id = ?2",
+            "SELECT visibility_generation FROM agents WHERE authority_id = ?1 AND agent_id = ?2",
             params![authority, public_id],
             |row| row.get(0),
         )?;
         let next = current.saturating_add(1);
         tx.execute(
-            "UPDATE instances SET visibility_generation = ?3 WHERE authority = ?1 AND public_id = ?2",
+            "UPDATE agents SET visibility_generation = ?3 WHERE authority_id = ?1 AND agent_id = ?2",
             params![authority, public_id, next as i64],
         )?;
         tx.commit()?;
@@ -1376,8 +1738,8 @@ impl Store {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         tx.execute(
-            "UPDATE instances SET visibility_generation = visibility_generation + 1
-             WHERE authority = ?1 AND store_id = ?2",
+            "UPDATE agents SET visibility_generation = visibility_generation + 1
+             WHERE authority_id = ?1 AND store_id = ?2",
             params![authority, store_id],
         )?;
         tx.commit()?;
@@ -1514,8 +1876,9 @@ impl Store {
                     "INSERT INTO sessions(authority, public_id, registration, incarnation,
                                           native_id, title, cwd, active, stale, scope_store_id,
                                           scope_proved, verified_target, generation,
-                                          updated_at, created_at)
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 0, ?8, ?9, ?10, ?11, ?12, ?13)",
+                                          updated_at, created_at, agent_id)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 0, ?8, ?9, ?10, ?11, ?12, ?13,
+                         (SELECT agent_id FROM agents WHERE authority_id = ?1 AND registration = ?3))",
                     params![
                         authority,
                         public_id,
@@ -1553,13 +1916,15 @@ impl Store {
     ) -> StoreResult<bool> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        let (checked, current): (i64, u64) = tx.query_row(
-            "SELECT checked, visibility_generation FROM instances
-             WHERE authority = ?1 AND registration = ?2",
-            params![authority, registration],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+        let eligible: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM agents
+             WHERE authority_id = ?1 AND registration = ?2 AND checked = 1
+                 AND visibility_generation = ?3 AND current_instance_id = ?4
+                 AND state IN ('ready', 'stale'))",
+            params![authority, registration, generation, incarnation],
+            |row| row.get(0),
         )?;
-        if checked == 0 || current != generation {
+        if !eligible {
             tx.rollback()?;
             return Ok(false);
         }
@@ -1611,13 +1976,15 @@ impl Store {
     ) -> StoreResult<bool> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        let (checked, current): (i64, u64) = tx.query_row(
-            "SELECT checked, visibility_generation FROM instances
-             WHERE authority = ?1 AND registration = ?2",
-            params![authority, registration],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+        let eligible: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM agents
+             WHERE authority_id = ?1 AND registration = ?2 AND checked = 1
+                 AND visibility_generation = ?3 AND current_instance_id = ?4
+                 AND state IN ('ready', 'stale'))",
+            params![authority, registration, generation, incarnation],
+            |row| row.get(0),
         )?;
-        if checked == 0 || current != generation {
+        if !eligible {
             tx.rollback()?;
             return Ok(false);
         }
@@ -1668,8 +2035,8 @@ impl Store {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         let (checked, current, current_incarnation): (i64, u64, String) = tx.query_row(
-            "SELECT checked, visibility_generation, incarnation FROM instances
-             WHERE authority = ?1 AND registration = ?2",
+            "SELECT checked, visibility_generation, COALESCE(current_instance_id, '') FROM agents
+             WHERE authority_id = ?1 AND registration = ?2",
             params![authority, registration],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
@@ -2609,12 +2976,13 @@ impl Store {
     }
 }
 
-const INSTANCE_SELECT: &str = "SELECT public_id, registration, product_key, incarnation, label, \
-    endpoint_fingerprint, store_kind, store_id, store_opt_in, capabilities, availability, \
-    checked, visibility_generation FROM instances";
+const INSTANCE_SELECT: &str = "SELECT agent_id, registration, product,
+    COALESCE(current_instance_id, ''), name, COALESCE(endpoint_fingerprint, ''), store_kind,
+    store_id, store_opt_in, capabilities, state, checked, visibility_generation, profile,
+    COALESCE(last_seen_at, 0), current_endpoint, started_at FROM agents";
 
 const SESSION_SELECT: &str = "SELECT public_id, registration, incarnation, native_id, title, cwd, \
-    active, stale, scope_store_id, scope_proved, verified_target, generation, updated_at \
+    active, stale, scope_store_id, scope_proved, verified_target, generation, updated_at, agent_id \
     FROM sessions";
 
 const APPROVAL_SELECT: &str = "SELECT public_id, registration, incarnation, public_session, \
@@ -2644,6 +3012,10 @@ fn instance_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InstanceRow> {
         availability: Availability::parse(&row.get::<_, String>(10)?),
         checked: row.get::<_, i64>(11)? != 0,
         visibility_generation: row.get(12)?,
+        profile: row.get(13)?,
+        last_seen_unix_ms: row.get(14)?,
+        current_endpoint: row.get(15)?,
+        started_at_unix_ms: row.get(16)?,
     })
 }
 
@@ -2662,6 +3034,7 @@ fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
         verified_target: row.get::<_, i64>(10)? != 0,
         generation: row.get(11)?,
         updated_at_unix_ms: row.get(12)?,
+        agent_id: row.get(13)?,
     })
 }
 
@@ -2917,10 +3290,256 @@ mod tests {
                 "fingerprint",
                 &BTreeSet::new(),
                 Availability::Online,
-                now_unix_ms(),
             )
             .expect("insert instance");
         "public-instance".to_string()
+    }
+
+    fn legacy_database(path: &std::path::Path) -> Connection {
+        let conn = Connection::open(path).unwrap();
+        for version in [
+            SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6,
+        ] {
+            conn.execute_batch(version).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 6).unwrap();
+        conn.execute_batch(
+            "INSERT INTO instances (authority, public_id, registration, product_key, incarnation,
+                label, endpoint_fingerprint, store_kind, store_opt_in, capabilities, availability,
+                checked, visibility_generation, created_at, updated_at)
+             VALUES ('standalone:local', 'old-1', 'registration-1', 'dsh', 'process',
+                '', 'address-1', 'isolated', 0, '[]', 'online', 1, 1, 1, 2),
+                ('standalone:local', 'old-2', 'registration-2', 'dsh', 'process',
+                'DSH · default · 8af5de31', 'address-2', 'isolated', 0, '[]', 'offline', 0, 1, 3, 4);
+             INSERT INTO grants (authority, grant_id, device_id, mode, public_key, rights, created_at)
+             VALUES ('standalone:local', 'read-only', 'synthetic-test-device', 'standalone', 'public',
+                1, 1);",
+        ).unwrap();
+        conn
+    }
+
+    #[test]
+    fn agent_schema_migration_preserves_ids_names_and_restricted_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite");
+        drop(legacy_database(&path));
+        let store = Store::open(&path).unwrap();
+        let rows = store.instances("standalone:local").unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].public_id, "old-1");
+        assert_eq!(rows[0].label, "DSH · default");
+        assert!(rows[0].checked);
+        assert_eq!(rows[1].label, "DSH · default (2)");
+        assert_eq!(rows[0].availability, Availability::Offline);
+        let conn = store.lock();
+        let rights: i64 = conn
+            .query_row(
+                "SELECT rights FROM grants WHERE grant_id = 'read-only'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rights, 1);
+        let tables: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'instances'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0);
+        let columns: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info('agents')")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for name in [
+            "authority_id",
+            "agent_id",
+            "product",
+            "agent_key",
+            "name",
+            "profile",
+            "locator",
+            "current_instance_id",
+            "current_endpoint",
+            "started_at",
+            "last_seen_at",
+            "state",
+            "created_at",
+        ] {
+            assert!(
+                columns.iter().any(|column| column == name),
+                "missing {name}"
+            );
+        }
+        for column in ["agent_id", "agent_key", "name"] {
+            assert!(conn.execute(
+                &format!("UPDATE agents SET {column} = (SELECT {column} FROM agents WHERE agent_id = 'old-1')
+                          WHERE agent_id = 'old-2'"), []
+            ).is_err(), "{column} uniqueness was not enforced");
+        }
+        drop(conn);
+        drop(store);
+        let backup = std::path::PathBuf::from(format!("{}.pre-agent-identity", path.display()));
+        let backup =
+            Connection::open_with_flags(backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        assert_eq!(
+            backup
+                .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            6
+        );
+        assert_eq!(
+            Store::open(&path).unwrap().schema_version().unwrap(),
+            SCHEMA_VERSION
+        );
+    }
+
+    #[tokio::test]
+    async fn migrated_agent_adopts_a_verified_key_once_and_keeps_the_session_alias() {
+        use crate::{AgentAdapter, StoreKind, SyntheticAdapter, SyntheticInstanceSpec};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite");
+        let legacy = legacy_database(&path);
+        legacy.execute_batch(
+            "INSERT INTO sessions (authority, public_id, registration, incarnation, native_id,
+                title, active, stale, scope_proved, verified_target, generation, updated_at, created_at)
+             VALUES ('standalone:local', 'known-session-id', 'registration-1', 'old-process',
+                'local-session', 'Existing session', 1, 0, 1, 1, 1, 2, 1);",
+        ).unwrap();
+        drop(legacy);
+
+        let store = Store::open(&path).unwrap();
+        let authority = "standalone:local";
+        let saved = store
+            .session_by_public(authority, "known-session-id")
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.agent_id, "old-1");
+        assert!(saved.stale);
+        let adapter = SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
+            "registration-1",
+            "Fixture",
+            "active-endpoint",
+            StoreKind::Isolated,
+        )]);
+        let mut candidate = adapter.candidate("registration-1").unwrap();
+        candidate.product = "dsh".into();
+        candidate.agent_key = "durable-profile-key".into();
+        candidate.profile = "web".into();
+        let mut attached = adapter.attach(&candidate).await.unwrap();
+        attached.identity.product_key = "dsh".into();
+
+        let adopted = store
+            .resolve_agent(authority, &candidate, &attached)
+            .unwrap();
+        assert_eq!(adopted.public_id, "old-1");
+        assert!(adopted.checked);
+        assert_eq!(adopted.label, "DSH · default");
+        assert_eq!(adopted.profile, "web");
+        assert!(store
+            .agent_by_key(authority, "dsh", "legacy:registration-1")
+            .unwrap()
+            .is_none());
+        let adopted = store
+            .transition_agent(
+                authority,
+                &adopted,
+                Some((&attached, &candidate.endpoint)),
+                Availability::Online,
+            )
+            .unwrap();
+        let previous = store
+            .session_by_public(authority, &saved.public_id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            !previous.active,
+            "reattachment invalidates stale membership"
+        );
+        assert!(store
+            .replace_instance_inventory(
+                authority,
+                &adopted.registration,
+                adopted.visibility_generation,
+                &adopted.incarnation,
+                &[session("local-session")],
+            )
+            .unwrap());
+        let restored = store
+            .session_by_public(authority, &saved.public_id)
+            .unwrap()
+            .unwrap();
+        assert!(restored.active);
+        assert_eq!(restored.agent_id, adopted.public_id);
+
+        // The per-launch registration is never considered again after the
+        // durable identity was adopted.
+        candidate.agent_key = "another-profile-key".into();
+        let different = store
+            .resolve_agent(authority, &candidate, &attached)
+            .unwrap();
+        assert_ne!(different.public_id, adopted.public_id);
+        assert!(!different.checked);
+        let other = store
+            .resolve_agent("standalone:other", &candidate, &attached)
+            .unwrap();
+        assert_ne!(other.public_id, different.public_id);
+        assert_eq!(other.label, different.label);
+    }
+
+    #[test]
+    fn agent_schema_migration_rolls_back_and_rejects_a_corrupt_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite");
+        let legacy = legacy_database(&path);
+        legacy
+            .execute_batch("ALTER TABLE sessions ADD COLUMN agent_id TEXT;")
+            .unwrap();
+        drop(legacy);
+        assert!(Store::open(&path).is_err());
+        let old = Connection::open(&path).unwrap();
+        assert_eq!(
+            old.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            6
+        );
+        assert_eq!(
+            old.query_row("SELECT count(*) FROM instances", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        assert!(old.prepare("SELECT * FROM agents").is_err());
+        drop(old);
+        let backup = super::sqlite_sidecar(&path, ".pre-agent-identity");
+        std::fs::write(backup, b"malformed database").unwrap();
+        assert!(Store::open(&path).is_err());
+    }
+
+    #[test]
+    fn agent_migration_requires_a_backup_from_the_same_schema_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite");
+        let legacy = legacy_database(&path);
+        let backup = legacy_database(&sqlite_sidecar(&path, ".pre-agent-identity"));
+        backup.pragma_update(None, "user_version", 5).unwrap();
+        drop(backup);
+
+        assert!(matches!(
+            Store::open(&path),
+            Err(StoreError::Corrupt(reason)) if reason == "migration backup failed integrity verification"
+        ));
+        let version = legacy
+            .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap();
+        assert_eq!(version, 6);
+        assert!(legacy.prepare("SELECT agent_id FROM agents").is_err());
     }
 
     #[test]
@@ -3246,6 +3865,7 @@ mod tests {
         };
         assert!(!format!("{invitation:?}").contains("hash-secret"));
         let session = SessionRow {
+            agent_id: "agent".into(),
             public_id: "p".into(),
             registration: "registration-secret".into(),
             incarnation: "inc".into(),
@@ -3525,8 +4145,8 @@ mod tests {
             .expect("registration")
             .is_some());
         assert!(store
-            .instance_by_endpoint(authority(), "synthetic", "fingerprint")
-            .expect("endpoint")
+            .agent_by_key(authority(), "synthetic", "reg-1")
+            .expect("Agent key")
             .is_some());
         let generation = store
             .bump_instance_generation(authority(), "public-instance")
@@ -3553,7 +4173,7 @@ mod tests {
         store
             .set_instance_availability(authority(), "public-instance", Availability::Offline, 3)
             .expect("availability");
-        store.set_all_offline(authority(), 4).expect("all offline");
+        store.set_all_offline(authority()).expect("all offline");
         assert_eq!(
             store
                 .instance_by_public(authority(), "public-instance")

@@ -536,21 +536,23 @@ fn scoped_authority(
     }
 }
 
-/// Drive one Standalone pairing claim through HELLO, FINISH, AUTHORIZE and
-/// COMMIT, returning the Host-assigned grant id.
-async fn pair_standalone(
+/// Complete the Noise exchange and return the Host's FINISH response.
+async fn exchange_standalone(
     router: &HostRouter,
     device: &mut Device,
     claim_id: &str,
-    generation: u64,
-) -> String {
+    token_hash: &str,
+) -> (whalerein_proto::PairingClaim, HostResult) {
     use sha2::{Digest, Sha256};
     use whalerein_proto::{
         PairingClaim, PairingClaimResult, PairingFinish, PairingHello, PairingHelloReply,
         PairingPhase,
     };
 
-    let token_hash = "abcd";
+    let prior_requests = router
+        .owner_snapshot(Default::default())
+        .pairing_requests
+        .len();
     let prologue = crate::transport::crypto::pairing_prologue("host-1", token_hash, claim_id);
     device.handshake = Device::state(&device.private, &prologue);
     let hello = PairingHello {
@@ -577,6 +579,7 @@ async fn pair_standalone(
         expires_at_unix_ms: crate::util::now_unix_ms() + 30_000,
         grant_generation: 0,
         device_auth_hash: Vec::new(),
+        ..Default::default()
     };
     let result = router
         .handle(request(
@@ -591,6 +594,14 @@ async fn pair_standalone(
         result.status,
         whalerein_proto::OnlineStatus::Succeeded as i32,
         "{result:?}"
+    );
+    assert_eq!(
+        router
+            .owner_snapshot(Default::default())
+            .pairing_requests
+            .len(),
+        prior_requests,
+        "HELLO never creates an owner approval prompt",
     );
     let reply = PairingClaimResult::decode(result.result_body.as_slice()).unwrap();
     let mut payload = vec![0u8; 4096];
@@ -624,22 +635,46 @@ async fn pair_standalone(
         ))
         .await
         .unwrap();
+    (claim, result)
+}
+
+async fn finish_standalone(
+    router: &HostRouter,
+    device: &mut Device,
+    claim_id: &str,
+) -> whalerein_proto::PairingClaim {
+    use whalerein_proto::{PairingClaimResult, PairingClaimStatus};
+    let (claim, result) =
+        exchange_standalone(router, device, claim_id, &format!("hash-{claim_id}")).await;
     assert_eq!(
         result.status,
-        whalerein_proto::OnlineStatus::Succeeded as i32,
-        "{result:?}"
+        whalerein_proto::OnlineStatus::Succeeded as i32
     );
+    let pending = PairingClaimResult::decode(result.result_body.as_slice()).unwrap();
+    assert_eq!(pending.status(), PairingClaimStatus::PendingApproval);
+    assert!(!pending.authorized);
+    assert!(pending.grant_id.is_empty());
+    assert_eq!(
+        router.owner_snapshot(Default::default()).pairing_requests[0].display_name,
+        "Phone"
+    );
+    claim
+}
 
+/// Drive one Standalone pairing claim through the owner decision and commit.
+async fn pair_standalone(
+    router: &HostRouter,
+    device: &mut Device,
+    claim_id: &str,
+    generation: u64,
+) -> String {
+    use whalerein_proto::{PairingClaim, PairingClaimResult, PairingPhase};
+    let finish = finish_standalone(router, device, claim_id).await;
+    router.decide_pairing(claim_id, true).unwrap();
     let authorize = PairingClaim {
-        claim_id: claim_id.into(),
-        token_hash: token_hash.into(),
         phase: PairingPhase::Authorize as i32,
         noise_message: Vec::new(),
-        device_id: device.id.clone(),
-        device_public_key: device.public.to_vec(),
-        expires_at_unix_ms: crate::util::now_unix_ms() + 30_000,
-        grant_generation: 0,
-        device_auth_hash: auth_hash,
+        ..finish
     };
     let result = router
         .handle(request(
@@ -684,6 +719,361 @@ async fn pair_standalone(
     reply.grant_id
 }
 
+#[tokio::test]
+async fn standalone_approval_resumes_the_same_grant_after_host_restart() {
+    use whalerein_proto::{PairingClaimResult, PairingClaimStatus, PairingPhase};
+
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(HubConfig::new(dir.path())).unwrap();
+    hub.set_authority(
+        AuthorityId::parse("standalone:local").unwrap(),
+        ServiceMode::Standalone,
+    )
+    .unwrap();
+    let identity = HostIdentity::generate();
+    let router = HostRouter::new(hub.clone(), "host-1", identity.clone());
+    let mut device = Device::new();
+    let mut claim = finish_standalone(&router, &mut device, "resume-claim").await;
+    let id = DeviceId::parse(device.id.clone()).unwrap();
+    assert!(hub.transport_peer(&id).unwrap().is_none());
+    claim.phase = PairingPhase::Status as i32;
+    let call = |claim: &whalerein_proto::PairingClaim| {
+        request(
+            "resume-status",
+            RequestKind::PairingClaim,
+            &device,
+            claim.encode_to_vec(),
+        )
+    };
+    let mut changed = claim.clone();
+    changed.device_auth_hash = vec![2u8; 32];
+    let wrong = router.handle(call(&changed)).await.unwrap();
+    assert_eq!(
+        wrong.error_code,
+        whalerein_proto::ErrorCode::Unauthorized as i32
+    );
+    let result = router.handle(call(&claim)).await.unwrap();
+    assert_eq!(
+        PairingClaimResult::decode(&*result.result_body)
+            .unwrap()
+            .status(),
+        PairingClaimStatus::PendingApproval
+    );
+    router.decide_pairing(&claim.claim_id, true).unwrap();
+    assert!(hub.transport_peer(&id).unwrap().is_none());
+    drop(router);
+    drop(hub);
+
+    let hub = Hub::open(HubConfig::new(dir.path())).unwrap();
+    let router = HostRouter::new(hub.clone(), "host-1", identity);
+    let result = router.handle(call(&claim)).await.unwrap();
+    let pending = PairingClaimResult::decode(&*result.result_body).unwrap();
+    assert_eq!(pending.status(), PairingClaimStatus::ApprovedPendingCommit);
+    assert!(!pending.grant_id.is_empty());
+    let original_status = claim.clone();
+    claim.phase = PairingPhase::Commit as i32;
+    let missing_generation = router.handle(call(&claim)).await.unwrap();
+    assert_eq!(
+        missing_generation.error_code,
+        whalerein_proto::ErrorCode::InvalidArgument as i32
+    );
+    assert!(hub.transport_peer(&id).unwrap().is_none());
+    claim.noise_message.clear();
+    claim.grant_generation = 1;
+    claim.phase = PairingPhase::Commit as i32;
+    for _ in 0..2 {
+        let result = router.handle(call(&claim)).await.unwrap();
+        let committed = PairingClaimResult::decode(&*result.result_body).unwrap();
+        assert_eq!(committed.status(), PairingClaimStatus::Committed);
+        assert_eq!(committed.grant_id, pending.grant_id);
+    }
+    assert_eq!(
+        hub.transport_peer(&id).unwrap().unwrap().1,
+        pending.grant_id
+    );
+    assert_eq!(
+        router.owner_snapshot(Default::default()).paired_devices[0].display_name,
+        "Phone"
+    );
+    claim.grant_generation = 2;
+    let changed = router.handle(call(&claim)).await.unwrap();
+    assert_eq!(
+        changed.error_code,
+        whalerein_proto::ErrorCode::InvalidArgument as i32
+    );
+    router.revoke_device(&device.id).unwrap();
+    assert!(hub.transport_peer(&id).unwrap().is_none());
+    assert!(router.owner_snapshot(Default::default()).paired_devices[0].revoked);
+    let revoked_status = router.handle(call(&original_status)).await.unwrap();
+    assert_eq!(
+        revoked_status.error_code,
+        whalerein_proto::ErrorCode::PairingCommittedUnavailable as i32
+    );
+}
+
+#[tokio::test]
+async fn standalone_rejected_pairing_cannot_commit_or_open_a_channel() {
+    use whalerein_proto::{PairingClaimResult, PairingClaimStatus, PairingPhase};
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(HubConfig::new(dir.path())).unwrap();
+    hub.set_authority(
+        AuthorityId::parse("standalone:local").unwrap(),
+        ServiceMode::Standalone,
+    )
+    .unwrap();
+    let router = HostRouter::new(hub.clone(), "host-1", HostIdentity::generate());
+    let mut device = Device::new();
+    let mut claim = finish_standalone(&router, &mut device, "reject-claim").await;
+    router.decide_pairing(&claim.claim_id, false).unwrap();
+    assert!(router
+        .owner_snapshot(Default::default())
+        .pairing_requests
+        .is_empty());
+    claim.phase = PairingPhase::Status as i32;
+    let response = router
+        .handle(request(
+            "denied-status",
+            RequestKind::PairingClaim,
+            &device,
+            claim.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        PairingClaimResult::decode(&*response.result_body)
+            .unwrap()
+            .status(),
+        PairingClaimStatus::Rejected
+    );
+    claim.phase = PairingPhase::Authorize as i32;
+    let response = router
+        .handle(request(
+            "denied-auth",
+            RequestKind::PairingAuthorize,
+            &device,
+            claim.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        response.error_code,
+        whalerein_proto::ErrorCode::ApprovalRejected as i32
+    );
+    assert!(hub
+        .transport_peer(&DeviceId::parse(device.id).unwrap())
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn owner_revocation_retry_keeps_the_exact_old_grant_after_host_restart() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let recorder = tokio::spawn(async move {
+        let mut results = Vec::new();
+        for status in ["503 Service Unavailable", "204 No Content"] {
+            let (mut connection, _) = listener.accept().await.unwrap();
+            results.push(read_http_request(&mut connection).await.unwrap());
+            let response =
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            connection.write_all(response.as_bytes()).await.unwrap();
+        }
+        results
+    });
+    let state = tempfile::tempdir().unwrap();
+    let hub = Hub::open(HubConfig::new(state.path())).unwrap();
+    let authority = AuthorityId::standalone("fixture").unwrap();
+    hub.set_authority(authority.clone(), ServiceMode::Standalone)
+        .unwrap();
+    let identity = HostIdentity::generate();
+    let access = crate::transport::access::AccessClient::new(origin);
+    let router = HostRouter::new(hub.clone(), "host-1", identity.clone());
+    router.set_access(access.clone());
+    let mut device = Device::new();
+    let first = pair_standalone(&router, &mut device, "original-claim", 1).await;
+    device.grant_generation = 1;
+    establish(&router, &mut device).await;
+    assert_eq!(router.owner_snapshot(Default::default()).clients.len(), 1);
+
+    let (_, duplicate) =
+        exchange_standalone(&router, &mut device, "already-paired", "different-hash").await;
+    assert_eq!(
+        duplicate.error_code,
+        whalerein_proto::ErrorCode::PairingFenced as i32
+    );
+    assert!(router
+        .owner_snapshot(Default::default())
+        .pairing_requests
+        .is_empty());
+    assert_eq!(
+        hub.transport_peer(&DeviceId::parse(&device.id).unwrap())
+            .unwrap()
+            .unwrap()
+            .1,
+        first
+    );
+
+    router.revoke_device(&device.id).unwrap();
+    assert!(router.owner_snapshot(Default::default()).clients.is_empty());
+    let refused = try_handshake(&router, &mut device, "reconnect-with-revoked-grant").await;
+    assert_eq!(
+        refused.error_code,
+        whalerein_proto::ErrorCode::Forbidden as i32
+    );
+    router.flush_owner_revocations().await;
+    assert_eq!(
+        hub.store()
+            .owner_revocations(authority.as_str())
+            .unwrap()
+            .len(),
+        1
+    );
+    drop(router);
+    drop(hub);
+
+    let hub = Hub::open(HubConfig::new(state.path())).unwrap();
+    let router = HostRouter::new(hub.clone(), "host-1", identity);
+    router.set_access(access);
+    let second = pair_standalone(&router, &mut device, "renewed-claim", 2).await;
+    assert_ne!(first, second);
+    router.flush_owner_revocations().await;
+    assert!(hub
+        .store()
+        .owner_revocations(authority.as_str())
+        .unwrap()
+        .is_empty());
+    let current = hub
+        .transport_peer(&DeviceId::parse(&device.id).unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.1, second);
+    let requests = tokio::time::timeout(Duration::from_secs(3), recorder)
+        .await
+        .unwrap()
+        .unwrap();
+    let key = VerifyingKey::from_bytes(&router.authorization_public_key()).unwrap();
+    for wire in requests {
+        assert!(wire.starts_with(b"POST /v1/hosts/host-1/devices/phone/revocation "));
+        let value: serde_json::Value = serde_json::from_slice(request_body_bytes(&wire)).unwrap();
+        assert_eq!(value["grantId"], first);
+        assert_eq!(value["grantGeneration"], "1");
+        let timestamp = value["signedAtUnixMs"].as_str().unwrap();
+        let signature = STANDARD
+            .decode(value["signature"].as_str().unwrap())
+            .unwrap();
+        let signature = Signature::from_slice(&signature).unwrap();
+        let message = format!("whalerein/v1/host-auth|revoke|host-1|phone|{first}|1|{timestamp}");
+        key.verify(message.as_bytes(), &signature).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn expired_standalone_request_cannot_be_approved_or_polled_as_pending() {
+    use whalerein_proto::PairingPhase;
+    let state = tempfile::tempdir().unwrap();
+    let hub = Hub::open(HubConfig::new(state.path())).unwrap();
+    let authority = AuthorityId::standalone("fixture").unwrap();
+    hub.set_authority(authority.clone(), ServiceMode::Standalone)
+        .unwrap();
+    let router = HostRouter::new(hub.clone(), "host-1", HostIdentity::generate());
+    let mut device = Device::new();
+    let mut claim = finish_standalone(&router, &mut device, "expired-claim").await;
+    claim.phase = PairingPhase::Status as i32;
+    let expired = router
+        .standalone_pairing(
+            &request(
+                "expired-status",
+                RequestKind::PairingClaim,
+                &device,
+                claim.encode_to_vec(),
+            ),
+            &claim,
+            PairingPhase::Status,
+            claim.expires_at_unix_ms,
+        )
+        .unwrap();
+    let response = whalerein_proto::PairingClaimResult::decode(&*expired.result_body).unwrap();
+    assert_eq!(
+        response.status(),
+        whalerein_proto::PairingClaimStatus::Expired
+    );
+    assert!(response.grant_id.is_empty());
+    hub.store()
+        .prune_standalone_claims(authority.as_str(), claim.expires_at_unix_ms)
+        .unwrap();
+    assert!(router
+        .owner_snapshot(Default::default())
+        .pairing_requests
+        .is_empty());
+    assert!(router.decide_pairing(&claim.claim_id, true).is_err());
+    claim.phase = PairingPhase::Status as i32;
+    let result = router
+        .handle(request(
+            "expired-poll",
+            RequestKind::PairingClaim,
+            &device,
+            claim.encode_to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::Expired as i32
+    );
+}
+
+#[tokio::test]
+async fn a_standalone_invitation_binds_only_one_proved_claim() {
+    use whalerein_proto::{ErrorCode, PairingClaimResult, PairingClaimStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(HubConfig::new(dir.path())).unwrap();
+    hub.set_authority(
+        AuthorityId::standalone("fixture").unwrap(),
+        ServiceMode::Standalone,
+    )
+    .unwrap();
+    let router = HostRouter::new(hub, "host-1", HostIdentity::generate());
+    let mut first = Device::new();
+    finish_standalone(&router, &mut first, "original").await;
+    let mut other = Device::new();
+    other.id = "another-device".into();
+    let (_, rejected) = exchange_standalone(&router, &mut other, "replay", "hash-original").await;
+    assert_eq!(rejected.error_code, ErrorCode::PairingFenced as i32);
+    let pending = router.owner_snapshot(Default::default());
+    assert_eq!(pending.pairing_requests.len(), 1);
+    assert_eq!(pending.pairing_requests[0].claim_id, "original");
+    assert!(pending.paired_devices.is_empty());
+
+    let db = rusqlite::Connection::open(router.hub.store().path()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_owner_storage BEFORE INSERT ON standalone_claims
+         BEGIN SELECT RAISE(ABORT, 'fixture storage failure'); END;",
+    )
+    .unwrap();
+    let (_, failed) =
+        exchange_standalone(&router, &mut other, "storage-failed", "another-hash").await;
+    assert_eq!(failed.error_code, ErrorCode::Internal as i32);
+    db.execute_batch("DROP TRIGGER reject_owner_storage;")
+        .unwrap();
+    let (_, retry) = exchange_standalone(&router, &mut other, "new-claim", "another-hash").await;
+    assert_eq!(
+        PairingClaimResult::decode(&*retry.result_body)
+            .unwrap()
+            .status(),
+        PairingClaimStatus::PendingApproval,
+    );
+    assert_eq!(
+        router
+            .owner_snapshot(Default::default())
+            .pairing_requests
+            .len(),
+        2
+    );
+}
+
 /// Try the first handshake step and return its result.
 async fn try_handshake(router: &HostRouter, device: &mut Device, request_id: &str) -> HostResult {
     device.begin(router.host_id());
@@ -724,7 +1114,9 @@ async fn catalog_and_sessions_cross_the_encrypted_query_lane() {
         panic!("expected a source catalog");
     };
     assert_eq!(catalog.instances.len(), 1);
-    assert_eq!(catalog.instances[0].label, "reg-a");
+    assert_eq!(catalog.instances[0].name, "synthetic · reg-a");
+    assert_eq!(catalog.instances[0].status, "ready");
+    assert!(!catalog.instances[0].agent_id.is_empty());
     assert_eq!(catalog.routing_version, ROUTING_VERSION);
 
     let sessions = query(
@@ -746,7 +1138,7 @@ async fn catalog_and_sessions_cross_the_encrypted_query_lane() {
     assert_eq!(sessions.sessions[0].title, "Session one");
     assert_eq!(
         sessions.sessions[0].instance_id,
-        catalog.instances[0].instance_id
+        catalog.instances[0].agent_id
     );
 }
 
@@ -1520,7 +1912,7 @@ async fn send_and_approval_map_into_host_operations() {
     let response_payload::Payload::SourceCatalog(catalog) = catalog.payload.unwrap() else {
         panic!("catalog");
     };
-    let instance = catalog.instances[0].instance_id.clone();
+    let instance = catalog.instances[0].agent_id.clone();
     let sessions = query(
         &router,
         &mut device,
@@ -1588,7 +1980,9 @@ async fn send_and_approval_map_into_host_operations() {
 
 #[tokio::test]
 async fn host_clients_and_capabilities_are_served() {
-    let (_hub, router, mut device) = fixture().await;
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    let agent_id = hub.owner_catalog().unwrap()[0].public_id.clone();
     let result = router
         .handle(request(
             "hc-1",
@@ -1610,7 +2004,7 @@ async fn host_clients_and_capabilities_are_served() {
         "q-caps",
         RequestPayload {
             payload: Some(request_payload::Payload::GetHostCapabilities(
-                whalerein_proto::GetHostCapabilities {},
+                whalerein_proto::GetHostCapabilities { agent_id },
             )),
         },
     )
@@ -1623,9 +2017,104 @@ async fn host_clients_and_capabilities_are_served() {
 }
 
 #[tokio::test]
-async fn model_catalog_selects_the_only_instance() {
+async fn agent_rpcs_refuse_empty_unknown_conflicted_and_offline_targets() {
+    use crate::synthetic::SyntheticInstanceSpec;
+    use request_payload::Payload;
+
+    let (hub, router, mut device) = fixture().await;
+    let adapter = Arc::new(SyntheticAdapter::new(vec![
+        SyntheticInstanceSpec::new("process-a", "Web", "ep-a", crate::StoreKind::Isolated)
+            .with_models()
+            .with_create(),
+        SyntheticInstanceSpec::new("process-b", "Web", "ep-b", crate::StoreKind::Isolated)
+            .with_models()
+            .with_create(),
+    ]));
+    adapter.set_incarnation("process-b", "inc-2");
+    hub.register_adapter(adapter.clone()).unwrap();
+    let candidate = adapter.candidate("process-a").unwrap();
+    let first = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&first.public_id, true).unwrap();
+    establish(&router, &mut device).await;
+
+    async fn assert_agent_rpcs(
+        router: &HostRouter,
+        device: &mut Device,
+        run: &str,
+        agent_id: &str,
+        expected: whalerein_proto::ErrorCode,
+    ) {
+        let payloads = [
+            Payload::GetHostCapabilities(whalerein_proto::GetHostCapabilities {
+                agent_id: agent_id.into(),
+            }),
+            Payload::ListModels(whalerein_proto::ListModels {
+                agent_id: agent_id.into(),
+            }),
+            Payload::CreateSession(whalerein_proto::CreateSession {
+                agent_id: agent_id.into(),
+                ..Default::default()
+            }),
+        ];
+        for (index, payload) in payloads.into_iter().enumerate() {
+            let request = format!("agent-{run}-{index}");
+            let result = query_host(
+                router,
+                device,
+                &request,
+                RequestPayload {
+                    payload: Some(payload),
+                },
+            )
+            .await;
+            assert_eq!(result.error_code, expected as i32, "{request}: {result:?}");
+        }
+    }
+
+    assert_agent_rpcs(
+        &router,
+        &mut device,
+        "empty",
+        "",
+        whalerein_proto::ErrorCode::InvalidArgument,
+    )
+    .await;
+    assert_agent_rpcs(
+        &router,
+        &mut device,
+        "unknown",
+        "unknown-agent",
+        whalerein_proto::ErrorCode::NotFound,
+    )
+    .await;
+    let mut sibling = adapter.candidate("process-b").unwrap();
+    sibling.agent_key = candidate.agent_key;
+    let conflict = hub.attach_candidate("synthetic", &sibling).await.unwrap();
+    assert_eq!(conflict.availability, crate::Availability::Conflict);
+    assert_agent_rpcs(
+        &router,
+        &mut device,
+        "conflict",
+        &first.public_id,
+        whalerein_proto::ErrorCode::Conflict,
+    )
+    .await;
+    hub.mark_offline(&first.public_id).unwrap();
+    assert_agent_rpcs(
+        &router,
+        &mut device,
+        "offline",
+        &first.public_id,
+        whalerein_proto::ErrorCode::Unavailable,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn model_catalog_selects_the_named_agent() {
     let (hub, router, mut device) = fixture().await;
     attach_shared(&hub, "reg-a").await;
+    let agent_id = hub.owner_catalog().unwrap()[0].public_id.clone();
     establish(&router, &mut device).await;
     let models = query_host(
         &router,
@@ -1633,7 +2122,7 @@ async fn model_catalog_selects_the_only_instance() {
         "q-models",
         RequestPayload {
             payload: Some(request_payload::Payload::ListModels(
-                whalerein_proto::ListModels { instance_id: None },
+                whalerein_proto::ListModels { agent_id },
             )),
         },
     )
@@ -1769,7 +2258,7 @@ async fn interrupt_fork_model_and_create_map_into_operations() {
     let response_payload::Payload::SourceCatalog(catalog) = catalog.payload.unwrap() else {
         panic!("catalog");
     };
-    let instance = catalog.instances[0].instance_id.clone();
+    let instance = catalog.instances[0].agent_id.clone();
     let sessions = query(
         &router,
         &mut device,
@@ -1853,7 +2342,7 @@ async fn interrupt_fork_model_and_create_map_into_operations() {
                     workspace_id: None,
                     agent_preset: None,
                     preferred_session_id: None,
-                    instance_id: Some(instance),
+                    agent_id: instance,
                 },
             )),
         },
@@ -1867,7 +2356,7 @@ async fn interrupt_fork_model_and_create_map_into_operations() {
 }
 
 #[tokio::test]
-async fn a_standalone_pairing_claim_creates_the_host_grant() {
+async fn a_managed_pairing_claim_creates_the_host_grant() {
     use sha2::{Digest, Sha256};
     use whalerein_proto::{
         PairingClaim, PairingClaimResult, PairingFinish, PairingHello, PairingHelloReply,
@@ -1909,6 +2398,7 @@ async fn a_standalone_pairing_claim_creates_the_host_grant() {
         expires_at_unix_ms: crate::util::now_unix_ms() + 30_000,
         grant_generation: 0,
         device_auth_hash: Vec::new(),
+        ..Default::default()
     };
     let result = router
         .handle(request(
@@ -1955,6 +2445,7 @@ async fn a_standalone_pairing_claim_creates_the_host_grant() {
         expires_at_unix_ms: crate::util::now_unix_ms() + 30_000,
         grant_generation: 0,
         device_auth_hash: vec![1u8; 32],
+        ..Default::default()
     };
     let result = router
         .handle(request(
@@ -1980,6 +2471,8 @@ async fn a_standalone_pairing_claim_creates_the_host_grant() {
         token_hash: "abcd".into(),
         phase: PairingPhase::Authorize as i32,
         noise_message: Vec::new(),
+        display_name: "Cloud Phone".into(),
+        platform: "ios".into(),
         device_id: PHONE.into(),
         device_public_key: device.public.to_vec(),
         expires_at_unix_ms: crate::util::now_unix_ms() + 30_000,
@@ -2024,6 +2517,11 @@ async fn a_standalone_pairing_claim_creates_the_host_grant() {
         .unwrap()
         .is_some());
 
+    let paired = router.owner_snapshot(Default::default()).paired_devices;
+    assert_eq!(paired.len(), 1);
+    assert_eq!(paired[0].display_name, "Cloud Phone");
+    assert_eq!(paired[0].platform, "ios");
+
     // The freshly paired device can complete a channel handshake.
     device.keys = None;
     establish(&router, &mut device).await;
@@ -2044,6 +2542,7 @@ async fn pairing_rejects_incomplete_expired_and_unconfirmed_claims() {
         expires_at_unix_ms: 0,
         grant_generation: 0,
         device_auth_hash: Vec::new(),
+        ..Default::default()
     };
     let result = router
         .handle(request(
@@ -2069,6 +2568,7 @@ async fn pairing_rejects_incomplete_expired_and_unconfirmed_claims() {
         expires_at_unix_ms: 1,
         grant_generation: 0,
         device_auth_hash: Vec::new(),
+        ..Default::default()
     };
     let result = router
         .handle(request(
@@ -2094,6 +2594,7 @@ async fn pairing_rejects_incomplete_expired_and_unconfirmed_claims() {
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
         grant_generation: 0,
         device_auth_hash: Vec::new(),
+        ..Default::default()
     };
     let result = router
         .handle(request(
@@ -2144,6 +2645,7 @@ async fn pairing_hello_rejects_bad_noise_and_foreign_identity() {
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
         grant_generation: 0,
         device_auth_hash: Vec::new(),
+        ..Default::default()
     };
     let result = router
         .handle(request(
@@ -2184,6 +2686,7 @@ async fn pairing_hello_rejects_bad_noise_and_foreign_identity() {
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
         grant_generation: 0,
         device_auth_hash: Vec::new(),
+        ..Default::default()
     };
     let result = router
         .handle(request(
@@ -2232,6 +2735,7 @@ async fn pairing_finish_requires_the_confirmed_fingerprint() {
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
         grant_generation: 0,
         device_auth_hash: Vec::new(),
+        ..Default::default()
     };
     let result = router
         .handle(request(
@@ -2268,6 +2772,7 @@ async fn pairing_finish_requires_the_confirmed_fingerprint() {
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
         grant_generation: 0,
         device_auth_hash: Vec::new(),
+        ..Default::default()
     };
     let result = router
         .handle(request(
@@ -2332,7 +2837,7 @@ async fn an_enqueue_delivery_mode_is_forwarded_to_the_source() {
         "q-list-e",
         RequestPayload {
             payload: Some(request_payload::Payload::ListSessions(ListSessions {
-                instance_id: Some(catalog.instances[0].instance_id.clone()),
+                instance_id: Some(catalog.instances[0].agent_id.clone()),
                 ..Default::default()
             })),
         },
@@ -2364,7 +2869,7 @@ async fn an_enqueue_delivery_mode_is_forwarded_to_the_source() {
 }
 
 #[tokio::test]
-async fn creating_without_a_selector_uses_the_only_instance() {
+async fn creating_without_an_agent_id_is_invalid() {
     let (hub, router, mut device) = fixture().await;
     attach_shared(&hub, "reg-a").await;
     establish(&router, &mut device).await;
@@ -2379,15 +2884,15 @@ async fn creating_without_a_selector_uses_the_only_instance() {
                     workspace_id: None,
                     agent_preset: None,
                     preferred_session_id: None,
-                    instance_id: None,
+                    agent_id: String::new(),
                 },
             )),
         },
     )
     .await;
     assert_eq!(
-        result.status,
-        whalerein_proto::OnlineStatus::Succeeded as i32,
+        result.error_code,
+        whalerein_proto::ErrorCode::InvalidArgument as i32,
         "{result:?}"
     );
 }
@@ -2422,6 +2927,7 @@ async fn pairing_finish_must_name_the_pending_device() {
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
         grant_generation: 0,
         device_auth_hash: Vec::new(),
+        ..Default::default()
     };
     let result = router
         .handle(request(
@@ -2448,6 +2954,7 @@ async fn pairing_finish_must_name_the_pending_device() {
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
         grant_generation: 0,
         device_auth_hash: Vec::new(),
+        ..Default::default()
     };
     let result = router
         .handle(request(
@@ -2465,7 +2972,7 @@ async fn pairing_finish_must_name_the_pending_device() {
 }
 
 #[tokio::test]
-async fn models_without_an_instance_are_unavailable() {
+async fn models_with_unknown_agent_are_not_found() {
     let (_hub, router, mut device) = fixture().await;
     establish(&router, &mut device).await;
     let result = query_host(
@@ -2474,14 +2981,16 @@ async fn models_without_an_instance_are_unavailable() {
         "q-models-none",
         RequestPayload {
             payload: Some(request_payload::Payload::ListModels(
-                whalerein_proto::ListModels { instance_id: None },
+                whalerein_proto::ListModels {
+                    agent_id: "unknown-agent".into(),
+                },
             )),
         },
     )
     .await;
     assert_eq!(
         result.error_code,
-        whalerein_proto::ErrorCode::InstanceUnavailable as i32,
+        whalerein_proto::ErrorCode::NotFound as i32,
         "{result:?}"
     );
 }
@@ -2520,6 +3029,7 @@ async fn pairing_finish_rejects_a_key_other_than_the_claimed_one() {
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
         grant_generation: 0,
         device_auth_hash: Vec::new(),
+        ..Default::default()
     };
     let result = router
         .handle(request(
@@ -2557,6 +3067,7 @@ async fn pairing_finish_rejects_a_key_other_than_the_claimed_one() {
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
         grant_generation: 0,
         device_auth_hash: Vec::new(),
+        ..Default::default()
     };
     let result = router
         .handle(request(
@@ -2623,7 +3134,7 @@ async fn message_replies_carry_a_committed_reference() {
         "q-list-r",
         RequestPayload {
             payload: Some(request_payload::Payload::ListSessions(ListSessions {
-                instance_id: Some(catalog.instances[0].instance_id.clone()),
+                instance_id: Some(catalog.instances[0].agent_id.clone()),
                 ..Default::default()
             })),
         },
@@ -2723,6 +3234,7 @@ async fn authorize_and_commit_require_a_staged_candidate() {
             expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
             grant_generation: 0,
             device_auth_hash: Vec::new(),
+            ..Default::default()
         };
         let result = router
             .handle(request(
@@ -2798,6 +3310,7 @@ async fn pairing_finish_binds_the_client_credential() {
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
         grant_generation: 0,
         device_auth_hash: Vec::new(),
+        ..Default::default()
     };
     let result = router
         .handle(request(
@@ -2835,6 +3348,7 @@ async fn pairing_finish_binds_the_client_credential() {
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
         grant_generation: 0,
         device_auth_hash: vec![8u8; 32],
+        ..Default::default()
     };
     let result = router
         .handle(request(
@@ -2872,6 +3386,7 @@ async fn pairing_rejects_transcripts_that_are_not_pairing_messages() {
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
         grant_generation: 0,
         device_auth_hash: Vec::new(),
+        ..Default::default()
     };
     let result = router
         .handle(request(
@@ -2913,6 +3428,7 @@ async fn pairing_rejects_transcripts_that_are_not_pairing_messages() {
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
         grant_generation: 0,
         device_auth_hash: Vec::new(),
+        ..Default::default()
     };
     let result = router
         .handle(request(
@@ -2985,6 +3501,7 @@ async fn pairing_finish_must_name_the_host() {
         expires_at_unix_ms: crate::util::now_unix_ms() + 10_000,
         grant_generation: 0,
         device_auth_hash: Vec::new(),
+        ..Default::default()
     };
     let result = router
         .handle(request(
@@ -3561,6 +4078,7 @@ async fn watch_events_are_sealed_for_the_device_channel() {
         receiver,
         cancel_rx,
         super::WatchContext {
+            registry: Arc::new(crate::runtime::channel::ChannelRegistry::new()),
             outbox,
             channel: Arc::clone(&channel),
             host_id: "host-1".into(),
@@ -6357,6 +6875,25 @@ async fn c1_restart_with_a_new_sealed_reference_hits_the_sqlite_cache_and_decryp
         decrypt_like_core(&second, request_body_bytes(&captured[1])),
         b"hello"
     );
+    let object = second.object.as_ref().unwrap();
+    let reserve: serde_json::Value =
+        serde_json::from_slice(request_body_bytes(&captured[0])).unwrap();
+    let plain_hash = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        &object.plaintext_sha256,
+    );
+    let ciphertext_hash = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        super::sha256_bytes(request_body_bytes(&captured[1])),
+    );
+    assert_eq!(reserve["sha256"], ciphertext_hash);
+    assert_ne!(ciphertext_hash, plain_hash);
+    for request in captured.iter() {
+        let wire = String::from_utf8_lossy(request);
+        assert!(!wire.contains(&plain_hash));
+        assert!(!wire.contains("note.txt"));
+        assert!(!wire.contains("text/plain"));
+    }
     drop(captured);
 
     let connection =
@@ -6584,7 +7121,7 @@ async fn a_cached_attachment_is_rejected_after_the_session_is_deactivated() {
     fixture
         .hub
         .store()
-        .deactivate_sessions(&authority, "reg-a")
+        .deactivate_sessions(&authority, &fixture.instance)
         .expect("delete sessions");
     let fresh = fixture.reseal(Some(5));
     let (code, _) = open_attachment_metadata(
@@ -6621,7 +7158,7 @@ async fn a_cached_attachment_is_rejected_after_the_session_becomes_stale() {
     fixture
         .hub
         .store()
-        .mark_sessions_stale(&authority, "reg-a")
+        .mark_sessions_stale(&authority, &fixture.instance)
         .expect("stale");
     let fresh = fixture.reseal(Some(5));
     let (code, _) = open_attachment_metadata(
@@ -6750,7 +7287,7 @@ async fn a_cached_attachment_survives_a_stale_session_until_recovery() {
     fixture
         .hub
         .store()
-        .mark_sessions_stale(&authority, "reg-a")
+        .mark_sessions_stale(&authority, &fixture.instance)
         .expect("stale");
     let fresh = fixture.reseal(Some(5));
     let (code, _) = open_attachment_metadata(
@@ -8835,6 +9372,101 @@ async fn runtime_snapshot_reads_installed_diagnostics_metrics_and_channels() {
 }
 
 #[tokio::test]
+async fn owner_presence_groups_devices_and_disconnect_is_local_and_scoped() {
+    let (hub, router, mut phone) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut phone).await;
+    let session = only_session(&router, &mut phone).await;
+    let watch = open_watch(&router, &mut phone, "presence-watch", &session).await;
+    let original = router.owner_snapshot(Default::default());
+    let activity = original.clients[0].last_activity + 5;
+    router
+        .channel_registry
+        .note_watch_delivery(&watch, activity);
+    reconnect(&router, &mut phone, "phone-send-channel").await;
+
+    let mut laptop = Device::new();
+    laptop.id = "fixture-laptop".into();
+    laptop.channel_id = "fixture-laptop-channel".into();
+    hub.admit_cloud_paired(&DeviceId::parse(laptop.id.clone()).unwrap(), &laptop.public)
+        .unwrap();
+    establish(&router, &mut laptop).await;
+    let owner = router.owner_snapshot(Default::default());
+    assert_eq!(owner.runtime.connected_clients, 2);
+    assert_eq!(owner.clients.len(), 2);
+    assert_eq!(owner.paired_devices.len(), 2);
+    let current = owner
+        .clients
+        .iter()
+        .find(|client| client.device_id == PHONE)
+        .unwrap();
+    assert_eq!(current.connected_at, original.clients[0].connected_at);
+    assert!(current.last_activity >= activity);
+    assert_eq!(current.watches, 1);
+    assert_eq!(current.sessions, 1);
+    assert_eq!(current.agents.len(), 1);
+
+    let remote = router
+        .runtime_snapshot(&DeviceId::parse(PHONE).unwrap())
+        .unwrap()
+        .to_json()
+        .unwrap();
+    assert!(!remote.contains(PHONE));
+    assert!(!remote.contains(&laptop.id));
+    assert!(!remote.contains(&session));
+    assert!(matches!(
+        router.revoke_device(PHONE),
+        Err(crate::HubError::RightDenied)
+    ));
+    assert!(matches!(
+        router.decide_pairing("unknown", true),
+        Err(crate::HubError::RightDenied)
+    ));
+    router.disconnect_device(PHONE);
+    let owner = router.owner_snapshot(Default::default());
+    assert_eq!(owner.clients.len(), 1);
+    assert_eq!(owner.clients[0].device_id, laptop.id);
+    assert!(hub
+        .transport_peer(&DeviceId::parse(PHONE).unwrap())
+        .unwrap()
+        .is_some());
+    hub.set_authority(
+        AuthorityId::cloud("acct", "other-ws").unwrap(),
+        ServiceMode::Cloud,
+    )
+    .unwrap();
+    let owner = router.owner_snapshot(Default::default());
+    assert!(owner.clients.is_empty());
+    assert!(owner.paired_devices.is_empty());
+}
+
+#[tokio::test]
+async fn broker_disconnect_removes_pending_handshakes_and_only_its_client_channel() {
+    let (_hub, router, mut device) = fixture().await;
+    let connection = "0123456789abcdef:fixture-observer";
+    device.begin(router.host_id());
+    let hello = device.hello(router.host_id(), ROUTING_VERSION);
+    let mut first = request("fixture-hello", RequestKind::Handshake, &device, hello);
+    first.connection_ref = connection.into();
+    let result = router.handle(first).await.unwrap();
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32
+    );
+    assert_eq!(router.pending.lock().unwrap().len(), 1);
+    router.close_device_connection(PHONE, "");
+    assert_eq!(router.pending.lock().unwrap().len(), 1);
+    router.close_device_connection(PHONE, connection);
+    assert!(router.pending.lock().unwrap().is_empty());
+
+    device.channel_id = "later-channel".into();
+    establish(&router, &mut device).await;
+    assert_eq!(router.owner_snapshot(Default::default()).clients.len(), 1);
+    router.close_device_connection(PHONE, connection);
+    assert_eq!(router.owner_snapshot(Default::default()).clients.len(), 1);
+}
+
+#[tokio::test]
 async fn runtime_snapshot_without_observability_does_not_invent_readiness() {
     use crate::runtime::CloudState;
 
@@ -9114,7 +9746,7 @@ async fn retired_approval_and_question_aliases_are_not_readable_by_public_id() {
         .store()
         .alias_approval(
             &authority,
-            "reg-retired",
+            &instance.public_id,
             &instance.incarnation,
             public_session.as_str(),
             &ApprovalRequest {
@@ -9134,7 +9766,7 @@ async fn retired_approval_and_question_aliases_are_not_readable_by_public_id() {
         .store()
         .alias_question(
             &authority,
-            "reg-retired",
+            &instance.public_id,
             &instance.incarnation,
             public_session.as_str(),
             &QuestionRequest {

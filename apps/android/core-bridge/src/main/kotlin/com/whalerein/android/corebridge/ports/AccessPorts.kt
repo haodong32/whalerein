@@ -294,6 +294,10 @@ internal class DirectoryAdapter(private val owner: AndroidCore) : DirectoryPort 
                     else -> HostAvailability.Offline
                 },
                 connectable = host.enrolled,
+                agentCount = host.agentCount,
+                connectedClients = host.connectedClients,
+                summaryObservedAtMillis = host.summaryObservedAtUnixMs,
+                summaryStale = host.summaryStale,
             )
         }
     }
@@ -417,17 +421,17 @@ internal class PairingAdapter(private val owner: AndroidCore) : PairingPort {
             owner.core().pairingDecide(accept, expected)
             if (accept) {
                 reviewed.remove(instance)
-                // Pairing finishes asynchronously in Core. Give the committed
-                // default Host a bounded chance to appear before reporting.
-                var final: String? = owner.core().defaultHost()
-                var attempts = 0
-                while (final == null && attempts < PAIRING_COMPLETION_POLLS) {
-                    kotlinx.coroutines.delay(PAIRING_COMPLETION_DELAY_MILLIS)
-                    final = owner.core().defaultHost()
-                    attempts += 1
+                val outcome = kotlinx.coroutines.withTimeoutOrNull(PAIRING_COMPLETION_MILLIS) {
+                    var result = owner.core().pairingOutcome()
+                    while (result == null) {
+                        kotlinx.coroutines.delay(PAIRING_COMPLETION_DELAY_MILLIS)
+                        result = owner.core().pairingOutcome()
+                    }
+                    result
                 }
-                if (final == null) PairingResult.Rejected("pairing_incomplete")
-                else PairingResult.Success(HostRef(instance, HostId(final)))
+                val hostId = outcome?.hostId
+                if (hostId != null) PairingResult.Success(HostRef(instance, HostId(hostId)))
+                else PairingResult.Rejected(outcome?.code ?: "pairing_incomplete")
             } else {
                 reviewed.remove(instance)
                 PairingResult.Rejected("declined")
@@ -451,8 +455,8 @@ internal class PairingAdapter(private val owner: AndroidCore) : PairingPort {
     }
 
     private companion object {
-        const val PAIRING_COMPLETION_POLLS = 40
-        const val PAIRING_COMPLETION_DELAY_MILLIS = 100L
+        const val PAIRING_COMPLETION_MILLIS = 610_000L
+        const val PAIRING_COMPLETION_DELAY_MILLIS = 500L
     }
 }
 

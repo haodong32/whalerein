@@ -278,6 +278,10 @@
         "number": 27
       },
       {
+        "name": "approval_rejected",
+        "number": 28
+      },
+      {
         "name": "channel_replaced",
         "number": 220
       }
@@ -508,6 +512,32 @@
         "number": 4
       }
     ],
+    "PairingClaimStatus": [
+      {
+        "name": "PAIRING_CLAIM_STATUS_UNSPECIFIED",
+        "number": 0
+      },
+      {
+        "name": "PAIRING_CLAIM_STATUS_PENDING_APPROVAL",
+        "number": 1
+      },
+      {
+        "name": "PAIRING_CLAIM_STATUS_APPROVED_PENDING_COMMIT",
+        "number": 2
+      },
+      {
+        "name": "PAIRING_CLAIM_STATUS_COMMITTED",
+        "number": 3
+      },
+      {
+        "name": "PAIRING_CLAIM_STATUS_REJECTED",
+        "number": 4
+      },
+      {
+        "name": "PAIRING_CLAIM_STATUS_EXPIRED",
+        "number": 5
+      }
+    ],
     "PairingPhase": [
       {
         "name": "PAIRING_PHASE_UNSPECIFIED",
@@ -528,6 +558,10 @@
       {
         "name": "PAIRING_PHASE_COMMIT",
         "number": 4
+      },
+      {
+        "name": "PAIRING_PHASE_STATUS",
+        "number": 5
       }
     ],
     "PayloadPurpose": [
@@ -1834,10 +1868,9 @@
           "type": "TYPE_STRING"
         },
         {
-          "json_name": "instanceId",
-          "name": "instance_id",
+          "json_name": "agentId",
+          "name": "agent_id",
           "number": 5,
-          "optional": true,
           "repeated": false,
           "type": "TYPE_STRING"
         }
@@ -2181,7 +2214,15 @@
       ]
     },
     "GetHostCapabilities": {
-      "fields": []
+      "fields": [
+        {
+          "json_name": "agentId",
+          "name": "agent_id",
+          "number": 1,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        }
+      ]
     },
     "GetQuestion": {
       "fields": [
@@ -2709,6 +2750,20 @@
           "number": 2,
           "repeated": false,
           "type": "TYPE_BYTES"
+        },
+        {
+          "json_name": "grantId",
+          "name": "grant_id",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "grantGeneration",
+          "name": "grant_generation",
+          "number": 4,
+          "repeated": false,
+          "type": "TYPE_UINT64"
         }
       ]
     },
@@ -2741,6 +2796,41 @@
           "number": 4,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "displayName",
+          "name": "display_name",
+          "number": 5,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "agentCount",
+          "name": "agent_count",
+          "number": 6,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "connectedClients",
+          "name": "connected_clients",
+          "number": 7,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "summaryObservedAtUnixMs",
+          "name": "summary_observed_at_unix_ms",
+          "number": 8,
+          "repeated": false,
+          "type": "TYPE_INT64"
+        },
+        {
+          "json_name": "summaryStale",
+          "name": "summary_stale",
+          "number": 9,
+          "repeated": false,
+          "type": "TYPE_BOOL"
         }
       ]
     },
@@ -2870,6 +2960,34 @@
           "number": 17,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "authorityId",
+          "name": "authority_id",
+          "number": 18,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "agentCount",
+          "name": "agent_count",
+          "number": 19,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "connectedClients",
+          "name": "connected_clients",
+          "number": 20,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "summaryAtUnixMs",
+          "name": "summary_at_unix_ms",
+          "number": 21,
+          "repeated": false,
+          "type": "TYPE_INT64"
         }
       ]
     },
@@ -3285,6 +3403,48 @@
           "number": 14,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "authorityId",
+          "name": "authority_id",
+          "number": 15,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "displayName",
+          "name": "display_name",
+          "number": 16,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "agentCount",
+          "name": "agent_count",
+          "number": 17,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "connectedClients",
+          "name": "connected_clients",
+          "number": 18,
+          "repeated": false,
+          "type": "TYPE_UINT32"
+        },
+        {
+          "json_name": "summaryAtUnixMs",
+          "name": "summary_at_unix_ms",
+          "number": 19,
+          "repeated": false,
+          "type": "TYPE_INT64"
+        },
+        {
+          "json_name": "summaryReceivedAtUnixMs",
+          "name": "summary_received_at_unix_ms",
+          "number": 20,
+          "repeated": false,
+          "type": "TYPE_INT64"
         }
       ]
     },
@@ -3572,10 +3732,9 @@
     "ListModels": {
       "fields": [
         {
-          "json_name": "instanceId",
-          "name": "instance_id",
+          "json_name": "agentId",
+          "name": "agent_id",
           "number": 1,
-          "optional": true,
           "repeated": false,
           "type": "TYPE_STRING"
         }
@@ -4462,6 +4621,20 @@
           "number": 9,
           "repeated": false,
           "type": "TYPE_BYTES"
+        },
+        {
+          "json_name": "displayName",
+          "name": "display_name",
+          "number": 10,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "platform",
+          "name": "platform",
+          "number": 11,
+          "repeated": false,
+          "type": "TYPE_STRING"
         }
       ]
     },
@@ -4612,6 +4785,14 @@
           "number": 12,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "status",
+          "name": "status",
+          "number": 13,
+          "repeated": false,
+          "type": "TYPE_ENUM",
+          "type_name": "whalerein.v1.PairingClaimStatus"
         }
       ]
     },
@@ -4672,6 +4853,14 @@
           "number": 8,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "status",
+          "name": "status",
+          "number": 9,
+          "repeated": false,
+          "type": "TYPE_ENUM",
+          "type_name": "whalerein.v1.PairingClaimStatus"
         }
       ]
     },
@@ -7835,8 +8024,8 @@
     "SourceInstance": {
       "fields": [
         {
-          "json_name": "instanceId",
-          "name": "instance_id",
+          "json_name": "agentId",
+          "name": "agent_id",
           "number": 1,
           "repeated": false,
           "type": "TYPE_STRING"
@@ -7849,8 +8038,8 @@
           "type": "TYPE_STRING"
         },
         {
-          "json_name": "label",
-          "name": "label",
+          "json_name": "name",
+          "name": "name",
           "number": 3,
           "repeated": false,
           "type": "TYPE_STRING"
@@ -7882,6 +8071,56 @@
           "json_name": "storeScope",
           "name": "store_scope",
           "number": 7,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "profile",
+          "name": "profile",
+          "number": 8,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "status",
+          "name": "status",
+          "number": 9,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "conflict",
+          "name": "conflict",
+          "number": 10,
+          "repeated": false,
+          "type": "TYPE_BOOL"
+        },
+        {
+          "json_name": "sessions",
+          "name": "sessions",
+          "number": 11,
+          "repeated": false,
+          "type": "TYPE_UINT64"
+        },
+        {
+          "json_name": "clients",
+          "name": "clients",
+          "number": 12,
+          "repeated": false,
+          "type": "TYPE_UINT64"
+        },
+        {
+          "json_name": "lastSeenUnixMs",
+          "name": "last_seen_unix_ms",
+          "number": 13,
+          "repeated": false,
+          "type": "TYPE_INT64"
+        },
+        {
+          "json_name": "currentInstanceId",
+          "name": "current_instance_id",
+          "number": 14,
+          "optional": true,
           "repeated": false,
           "type": "TYPE_STRING"
         }

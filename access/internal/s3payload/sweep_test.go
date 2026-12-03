@@ -2,10 +2,17 @@ package s3payload_test
 
 import (
 	"context"
+	"encoding/xml"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/whalerein/whalerein/access/internal/s3payload"
 	"github.com/whalerein/whalerein/access/internal/store"
+	"github.com/whalerein/whalerein/access/internal/store/storetest"
 )
 
 // TestSweepAbortsOnlyStaleUnownedMultipartUploads proves the cleanup worker
@@ -75,5 +82,74 @@ func TestCleanupSweepLeavesTombstonedRowsIntact(t *testing.T) {
 	}
 	if row.State != store.PayloadDeleted {
 		t.Fatalf("expired row state = %q, want deleted", row.State)
+	}
+}
+
+// A failed abort must not prevent cleanup of a different upload. The sweep
+// reports both failed operations while preserving the count of confirmed work.
+func TestSweepContinuesAfterAbortFailureAndFollowsProviderCursor(t *testing.T) {
+	ctx := context.Background()
+	storage, _ := storetest.NewSQLite(t)
+	now := time.Unix(1_800_000_000, 0).UTC()
+	old := now.Add(-time.Hour).Format(time.RFC3339)
+	type providerCalls struct{ firstPage, nextPage, aborted, denied int }
+	var calls providerCalls
+	var mu sync.Mutex
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		query := r.URL.Query()
+		switch {
+		case r.Method == http.MethodGet && query.Has("uploads"):
+			if query.Get("prefix") != "relay/" {
+				t.Errorf("unexpected prefix %q", query.Get("prefix"))
+			}
+			if query.Get("key-marker") == "" {
+				calls.firstPage++
+				w.Header().Set("Content-Type", "application/xml")
+				_ = xml.NewEncoder(w).Encode(listUploadsResult{
+					Bucket: "test-bucket", IsTruncated: true, NextKeyMarker: "relay/next", NextUploadIDMarker: "cursor",
+					Uploads: []listUpload{
+						{Key: "relay/undated", UploadID: "skip"},
+						{Key: "relay/denied", UploadID: "denied", Initiated: old},
+						{Key: "relay/aborted", UploadID: "aborted", Initiated: old},
+					},
+				})
+				return
+			}
+			calls.nextPage++
+			if query.Get("key-marker") != "relay/next" || query.Get("upload-id-marker") != "cursor" {
+				t.Error("provider cursor did not survive pagination")
+			}
+			writeS3Error(w, http.StatusForbidden, "AccessDenied")
+		case r.Method == http.MethodDelete && query.Get("uploadId") == "aborted":
+			calls.aborted++
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodDelete && query.Get("uploadId") == "denied":
+			calls.denied++
+			writeS3Error(w, http.StatusForbidden, "AccessDenied")
+		default:
+			t.Error("provider received an unexpected sweep operation")
+			writeS3Error(w, http.StatusBadRequest, "InvalidRequest")
+		}
+	}))
+	defer server.Close()
+	service, err := s3payload.New(ctx, s3payload.Config{
+		Endpoint: server.URL, Bucket: "test-bucket", Region: "us-east-1", Prefix: "relay",
+		AccessKeyID: "fixture", SecretAccessKey: "fixture",
+		ForcePathStyle: true, PresignTTL: time.Minute, Now: func() time.Time { return now },
+	}, storage, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	swept, err := service.SweepIncompleteUploads(ctx, time.Time{})
+	if swept != 1 || !errors.Is(err, s3payload.ErrUnavailable) {
+		t.Fatalf("sweep = %d, %v, want one confirmed abort and an unavailable error", swept, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != (providerCalls{firstPage: 1, nextPage: 1, aborted: 1, denied: 1}) {
+		t.Fatalf("provider calls = %+v", calls)
 	}
 }

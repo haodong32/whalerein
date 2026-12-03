@@ -1,4 +1,4 @@
-//! AC-12 creation selection: zero, one and several eligible instances.
+//! AC-12 session creation requires the exact logical Agent.
 
 mod common;
 
@@ -29,24 +29,30 @@ fn create_op(id: &str, target: OperationTarget) -> RoutedOperation {
 }
 
 #[tokio::test]
-async fn ac12_create_with_no_eligible_instance_is_actionable() {
+async fn ac12_create_without_an_agent_is_invalid() {
     let fixture = fixture(vec![]).await;
     let receipt = fixture
         .hub
         .dispatch(&device(PHONE), create_op("op-none", OperationTarget::Auto))
         .await
         .expect("dispatch");
-    assert_eq!(receipt.state, ReceiptState::Rejected);
-    assert_eq!(receipt.detail.as_deref(), Some("instance_unavailable"));
+    assert_eq!(receipt.state, ReceiptState::Denied);
+    assert_eq!(receipt.detail.as_deref(), Some("invalid_request"));
 }
 
 #[tokio::test]
-async fn ac12_create_with_one_instance_selects_it_directly() {
+async fn ac12_create_with_one_agent_requires_and_records_its_id() {
     let fixture = fixture(vec![creatable("reg-a", "fp-a")]).await;
     let instance = attach_shared(&fixture, "reg-a").await;
     let receipt = fixture
         .hub
-        .dispatch(&device(PHONE), create_op("op-one", OperationTarget::Auto))
+        .dispatch(
+            &device(PHONE),
+            create_op(
+                "op-one",
+                OperationTarget::Instance(instance.public_id.clone()),
+            ),
+        )
         .await
         .expect("dispatch");
     assert_eq!(receipt.state, ReceiptState::Confirmed, "{receipt:?}");
@@ -83,8 +89,8 @@ async fn ac12_create_with_several_instances_requires_a_selection() {
         .dispatch(&device(PHONE), create_op("op-many", OperationTarget::Auto))
         .await
         .expect("dispatch");
-    assert_eq!(receipt.state, ReceiptState::Rejected);
-    assert_eq!(receipt.detail.as_deref(), Some("selection_required"));
+    assert_eq!(receipt.state, ReceiptState::Denied);
+    assert_eq!(receipt.detail.as_deref(), Some("invalid_request"));
     assert_eq!(fixture.adapter.execute_count("reg-a"), 0);
     assert_eq!(fixture.adapter.execute_count("reg-b"), 0);
 

@@ -29,6 +29,8 @@ data class SessionSummary(
     val hasPendingInput: Boolean = false,
 )
 
+data class SessionAgentChoice(val id: String, val name: String)
+
 data class SessionListSnapshot(
     /** Explicit Host metadata for the list. */
     val host: HostRef,
@@ -36,6 +38,7 @@ data class SessionListSnapshot(
     /** True when Core served an eligible offline list. */
     val cached: Boolean = false,
     val capabilities: SessionCapabilities = SessionCapabilities(),
+    val agents: List<SessionAgentChoice> = emptyList(),
 )
 
 data class SessionDetails(
@@ -56,6 +59,7 @@ data class CreateSessionInput(
     val workspace: String? = null,
     val preset: String? = null,
     val preferredSessionId: SessionId? = null,
+    val agentId: String? = null,
 )
 
 data class CreatedSession(

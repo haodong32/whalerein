@@ -8,4 +8,5 @@
     <string name="app_startup_unavailable_body">Startup information could not be restored. Retry, or review diagnostics for details.</string>
     <string name="app_core_unavailable_body">The native Core is not available in this build. Diagnostics remain available.</string>
     <string name="app_import_ca_file">Import CA file</string>
+    <string name="conversation_create_agent">Agent</string>
 </resources>

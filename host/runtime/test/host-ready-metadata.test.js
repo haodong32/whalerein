@@ -59,9 +59,11 @@ test('HostRuntime publishes bounded display metadata without feeding the Host id
     assert.equal(first.access.hostId, hostId)
     assert.equal(first.access.requestTopic, `whalerein/v1/h/${hostId}/request`)
     assert.equal(first.access.resultTopic, `whalerein/v1/h/${hostId}/result`)
-    assert.deepEqual(first.access.route, {
-      nodeId: '', incarnation: '', service: '', environment: '', generation: 0, noisePublicKey: null,
-    })
+    assert.equal(first.access.route.generation, 0)
+    assert.deepEqual(Buffer.from(first.access.route.noisePublicKey), ready.route_noise_public_key)
+    assert.equal(ready.agent_count, 1)
+    assert.equal(ready.connected_clients ?? 0, 0)
+    assert.match(ready.authority_id, /^[a-f0-9]{64}$/)
     const route = first.access.route
     const fingerprint = first.security.hostFingerprint
 
@@ -90,9 +92,11 @@ test('HostRuntime publishes bounded display metadata without feeding the Host id
       assert.equal(changed.host_id, hostId)
       assert.equal(changed.display_name, 'Other Name')
       assert.equal(changed.os_family, 'Linux')
-      assert.equal(changed.route_generation, undefined)
+      assert.equal(changed.route_generation ?? 0, 0)
       assert.equal(second.security.hostFingerprint, fingerprint)
       assert.deepEqual(second.access.route, route)
+      assert.equal(changed.authority_id, ready.authority_id)
+      assert.ok(changed.summary_at_unix_ms > ready.summary_at_unix_ms)
     } finally {
       await second.stop()
     }

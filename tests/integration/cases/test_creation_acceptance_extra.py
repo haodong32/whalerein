@@ -1,6 +1,6 @@
 """Creation-specific security and independent-device acceptance."""
 import pytest
-from environment import Device, http
+from environment import Device
 
 pytestmark = pytest.mark.chain
 
@@ -21,7 +21,7 @@ def test_creation_unauthorized_clients_do_not_invoke_source(scenario, paired_dev
 def test_creation_two_authorized_devices_get_independent_sessions(scenario, paired_device):
     """Two independently paired devices create distinct source sessions in the same default location."""
     other = Device(scenario.directory / 'second-device')
-    invitation = http('/v1/pairing/invitations', {'hostId':scenario.host}, scenario.admin)
+    invitation = scenario.create_invitation()
     other.identity = other.call('host', 'connect', '--invite-stdin', '--yes', stdin_text=invitation['pairingUri'])
     assert other.identity['device_id'] != paired_device.identity['device_id']
     before = scenario.dsh.process.control('gx_effect_counts')['executeHost']

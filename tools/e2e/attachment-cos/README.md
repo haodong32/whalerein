@@ -24,6 +24,12 @@ The harness is intentionally conservative about evidence:
 - COS credentials are passed only to Access and the cleanup helper, never
   exported to DSH, the Host, the CLI or Mosquitto.
 
+The disposable Host harness opts into local approval for its own fixture
+claims. Invitations are written to private files that the CLI reads through
+standard input. The devices scenario holds two independent CLI watches and
+checks signed directory counts through a third device. It also checks the
+remaining count after disconnecting one watcher.
+
 ## Quick start
 
 ```bash
@@ -39,6 +45,9 @@ tools/e2e/attachment-cos/run.sh --dry-run --backend files
 # Local lifecycle without cloud credentials (files backend).
 tools/e2e/attachment-cos/run.sh --backend files
 
+# Standalone approval and revocation with a disposable local owner.
+tools/e2e/attachment-cos/run.sh --backend files --scenario pairing --strict
+
 # Real COS acceptance.
 set -a; . /tmp/cos-credentials.env; set +a
 tools/e2e/attachment-cos/run.sh --backend cos
@@ -49,6 +58,24 @@ WHALEREIN_REQUIRE_COS_TESTS=1 tools/e2e/attachment-cos/run.sh --backend cos
 
 `--backend auto` (default) selects COS only when `COS_SECRET_ID` and
 `COS_SECRET_KEY` are present.
+
+## Native Agent routing
+
+Run the dedicated identity scenario with the files backend.
+
+```sh
+tools/e2e/attachment-cos/run.sh --backend files --scenario agent-identity --strict
+```
+
+The harness launches the pinned DSH Web runtime for the `web` and `studio`
+profiles. It uses the production Codex adapter with a local stdio App Server
+fixture for `Codex · Studio Mac`. A paired CLI reads one Host row with a fresh
+Agent count of three and checks the exact Agent names. It creates a session
+against each stable Agent ID through Access and MQTT, then verifies each
+Agent-specific session list contains the expected session and provenance.
+The Codex fixture records its creation call so the test checks dispatch at
+the App Server boundary too. The CI log records the three routing results.
+Structured CLI evidence is under `run/agent-identity/` in the disposable run.
 
 ## Status vocabulary and exit codes
 

@@ -9,6 +9,7 @@ import com.whalerein.android.state.conversation.CreateSessionInput
 import com.whalerein.android.state.conversation.CreatedSession
 import com.whalerein.android.state.conversation.ForkSessionInput
 import com.whalerein.android.state.conversation.ForkedSession
+import com.whalerein.android.state.conversation.SessionAgentChoice
 import com.whalerein.android.state.conversation.SessionCapabilities
 import com.whalerein.android.state.conversation.SessionDetails
 import com.whalerein.android.state.conversation.SessionListFailureCodes
@@ -29,11 +30,17 @@ internal class SessionListAdapter(private val owner: AndroidCore) : SessionListP
         requireHost(host)
         try {
             val sessions = owner.core().sessions(host.hostId.value)
+            val agents = try {
+                owner.core().sessionCreateAgents(host.hostId.value).map { SessionAgentChoice(it.agentId, it.name) }
+            } catch (_: Throwable) {
+                emptyList()
+            }
             SessionListSnapshot(
                 host = host,
                 sessions = sessions.map { it.toSummary() },
                 cached = false,
-                capabilities = snapshotCapabilities(host, sessions),
+                capabilities = snapshotCapabilities(host, sessions, agents.isNotEmpty()),
+                agents = agents,
             )
         } catch (error: Throwable) {
             val failure = error.toCoreFailure()
@@ -43,7 +50,7 @@ internal class SessionListAdapter(private val owner: AndroidCore) : SessionListP
                 host = host,
                 sessions = cached.map { it.toSummary() },
                 cached = true,
-                capabilities = snapshotCapabilities(host, cached),
+                capabilities = snapshotCapabilities(host, cached, false),
             )
         }
     }
@@ -67,6 +74,7 @@ internal class SessionListAdapter(private val owner: AndroidCore) : SessionListP
         val view = owner.core().createSession(
             host.hostId.value,
             SessionCreateInputView(
+                agentId = input.agentId,
                 cwd = input.workingDirectory,
                 workspaceId = input.workspace,
                 agentPreset = input.preset,
@@ -148,12 +156,8 @@ internal class SessionListAdapter(private val owner: AndroidCore) : SessionListP
     private suspend fun snapshotCapabilities(
         host: HostRef,
         sessions: List<SessionSummaryView>,
+        supportsCreate: Boolean,
     ): SessionCapabilities {
-        val supportsCreate = try {
-            owner.core().sessionCreateSupported(host.hostId.value)
-        } catch (_: Throwable) {
-            false
-        }
         val capabilities = sessions.firstNotNullOfOrNull { summary ->
             try {
                 owner.core().capabilities(host.hostId.value, summary.sessionId)

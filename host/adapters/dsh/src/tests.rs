@@ -20,6 +20,284 @@ use crate::protocol::{
     ApprovalNotice, ApprovalReceipt, DecisionResult, DecisionWire, BRIDGE_VERSION,
 };
 
+#[cfg(unix)]
+#[path = "../../codex/tests/support/mod.rs"]
+mod codex_fixture;
+
+fn hub_with_dsh(
+    state: &std::path::Path,
+    home: &std::path::Path,
+) -> std::sync::Arc<whalerein_hub::Hub> {
+    use std::sync::Arc;
+    use whalerein_hub::{AuthorityId, Hub, HubConfig, ServiceMode};
+
+    let hub = Hub::open(HubConfig::new(state)).unwrap();
+    if hub.authority().is_none() {
+        hub.set_authority(
+            AuthorityId::cloud("fixture", "workspace").unwrap(),
+            ServiceMode::Cloud,
+        )
+        .unwrap();
+    }
+    hub.register_adapter(Arc::new(
+        DshAdapter::new(DshConfig::new("hub-a", "/bundle").with_dsh_home(home)).unwrap(),
+    ))
+    .unwrap();
+    hub
+}
+
+fn fixture_device(hub: &whalerein_hub::Hub) -> whalerein_hub::DeviceId {
+    let device = whalerein_hub::DeviceId::parse("fixture-phone").unwrap();
+    hub.admit_cloud_device(
+        &device,
+        whalerein_hub::PublicKeyRef::from_public_key(&[9; 32]),
+        whalerein_hub::Rights::FULL,
+    )
+    .unwrap();
+    device
+}
+
+fn install_fixture_profile(home: &std::path::Path, profile: &str) {
+    let root = profile_dir(home, profile);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        serde_json::to_vec(&json!({"dependencies": {"@whalerein/hub-dsh-bridge": BRIDGE_VERSION}}))
+            .unwrap(),
+    )
+    .unwrap();
+    crate::paths::persist_agent_key(&root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_identity_three_connectors_route_creation_to_each_agent() {
+    use std::sync::Arc;
+    use whalerein_hub::{
+        OperationPayload, OperationTarget, PublicSessionId, ReceiptState, RoutedOperation,
+        CURRENT_PROTOCOL_VERSION,
+    };
+    use whalerein_hub_codex::{CodexAdapter, CodexAdapterConfig, ExternalEndpoint};
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("dsh");
+    let hub = hub_with_dsh(&temp.path().join("hub"), &home);
+    install_fixture_profile(&home, "web");
+    install_fixture_profile(&home, "ops");
+    let web = FakeDsh::start().await;
+    let ops = FakeDsh::start().await;
+    let _web_bridge = FakePlugin::start(
+        &home,
+        "web",
+        "web-reg",
+        "web-process",
+        &web,
+        FakePluginOptions::default(),
+    )
+    .await;
+    let _ops_bridge = FakePlugin::start(
+        &home,
+        "ops",
+        "ops-reg",
+        "ops-process",
+        &ops,
+        FakePluginOptions::default(),
+    )
+    .await;
+
+    let codex_home = temp.path().join("codex-profile");
+    std::fs::create_dir_all(&codex_home).unwrap();
+    let codex_home = codex_home.canonicalize().unwrap();
+    let codex_store = codex_fixture::FakeStore::new(&codex_home);
+    let codex =
+        codex_fixture::FakeServer::start_at(codex_store.clone(), temp.path().join("codex.sock"))
+            .await;
+    let adapter = CodexAdapter::new(CodexAdapterConfig {
+        binary: Some(temp.path().join("unused-codex-binary")),
+        data_root: Some(temp.path().join("unused-managed-root")),
+        externals: vec![ExternalEndpoint {
+            label: "Studio Mac".into(),
+            descriptor: format!("unix:{}", temp.path().join("codex.sock").display()),
+            data_root: codex_home,
+            store_id: None,
+            opt_in: false,
+            expected_account: Some("fixture@example.com".into()),
+        }],
+        ..Default::default()
+    });
+    hub.register_adapter(Arc::new(adapter)).unwrap();
+
+    let device = fixture_device(&hub);
+    for source in hub
+        .discover()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|source| source.candidate.live)
+    {
+        let agent = hub.attach(&source).await.unwrap();
+        hub.set_checked(&agent.public_id, true).unwrap();
+    }
+    let catalog = hub.catalog(&device).unwrap();
+    let names = catalog
+        .instances
+        .iter()
+        .map(|agent| agent.label.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["Codex · Studio Mac", "DSH · ops", "DSH · web"]);
+    assert_eq!(hub.shared_agent_count().unwrap(), 3);
+    let mut sessions = Vec::new();
+    for (index, agent) in catalog.instances.iter().enumerate() {
+        let result = hub
+            .dispatch(
+                &device,
+                RoutedOperation {
+                    operation_id: format!("new-session-{index}"),
+                    protocol_version: CURRENT_PROTOCOL_VERSION,
+                    target: OperationTarget::Instance(agent.public_id.clone()),
+                    kind: OperationKind::CreateSession,
+                    payload: OperationPayload::Create {
+                        cwd: Some(temp.path().to_str().unwrap().into()),
+                        workspace: None,
+                        preset: None,
+                    },
+                    deadline_ms: 5_000,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.state,
+            ReceiptState::Confirmed,
+            "{}: {:?}",
+            agent.label,
+            result.detail
+        );
+        let receipt = result.result.unwrap();
+        assert_eq!(receipt["agent_id"], agent.public_id);
+        let session = PublicSessionId::from_hex(receipt["session_id"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            hub.session_agent_id(&session).as_deref(),
+            Some(agent.public_id.as_str())
+        );
+        sessions.push(session);
+    }
+    assert!(sessions[0] != sessions[1] && sessions[1] != sessions[2] && sessions[0] != sessions[2]);
+    for dsh in [&web, &ops] {
+        assert_eq!(
+            dsh.state
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request.method == "session/create")
+                .count(),
+            1
+        );
+    }
+    assert_eq!(codex_store.threads.lock().await.len(), 1);
+    codex.shutdown().await;
+}
+
+#[tokio::test]
+async fn agent_identity_dsh_bridge_and_hub_restart_then_dual_launch() {
+    use whalerein_hub::{Availability, CatalogSelection};
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("dsh");
+    let state = temp.path().join("hub");
+    install_fixture_profile(&home, "web");
+    let first_dsh = FakeDsh::start().await;
+    let first_bridge = FakePlugin::start(
+        &home,
+        "web",
+        "reg-old",
+        "process-old",
+        &first_dsh,
+        FakePluginOptions::default(),
+    )
+    .await;
+    let hub = hub_with_dsh(&state, &home);
+    let device = fixture_device(&hub);
+    let source = hub.discover().await.unwrap().remove(0);
+    let first = hub.attach(&source).await.unwrap();
+    assert_eq!(first.label, "DSH · web");
+    hub.set_checked(&first.public_id, true).unwrap();
+    hub.close();
+    drop(hub);
+
+    let hub = hub_with_dsh(&state, &home);
+    let source = hub.discover().await.unwrap().remove(0);
+    let reopened = hub.attach(&source).await.unwrap();
+    assert_eq!(reopened.public_id, first.public_id);
+    assert_eq!(reopened.label, first.label);
+    assert!(reopened.checked);
+
+    first_bridge.remove_announcement();
+    first_bridge.cut_connections();
+    let restarted_dsh = FakeDsh::start().await;
+    assert_ne!(first_dsh.addr.port(), restarted_dsh.addr.port());
+    let restarted_bridge = FakePlugin::start(
+        &home,
+        "web",
+        "reg-new",
+        "process-new",
+        &restarted_dsh,
+        FakePluginOptions::default(),
+    )
+    .await;
+    let replacement = hub.discover().await.unwrap().remove(0);
+    assert_ne!(
+        replacement.candidate.endpoint.fingerprint,
+        source.candidate.endpoint.fingerprint
+    );
+    assert_eq!(replacement.candidate.agent_key, source.candidate.agent_key);
+    let restarted = hub.attach(&replacement).await.unwrap();
+    assert_eq!(restarted.public_id, first.public_id);
+    assert_eq!(restarted.label, first.label);
+    assert_eq!(restarted.availability, Availability::Online);
+
+    let sibling_dsh = FakeDsh::start().await;
+    let _sibling_bridge = FakePlugin::start(
+        &home,
+        "web",
+        "reg-sibling",
+        "process-sibling",
+        &sibling_dsh,
+        FakePluginOptions::default(),
+    )
+    .await;
+    let sibling = hub
+        .discover()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|source| source.candidate.instance_id.as_deref() == Some("process-sibling"))
+        .unwrap();
+    assert_eq!(sibling.candidate.agent_key, replacement.candidate.agent_key);
+    let conflicted = hub.attach(&sibling).await.unwrap();
+    assert_eq!(conflicted.public_id, first.public_id);
+    assert_eq!(conflicted.availability, Availability::Conflict);
+    let paused = hub.catalog(&device).unwrap();
+    assert_eq!(paused.instances.len(), 1);
+    assert_eq!(paused.selection, CatalogSelection::Unavailable);
+    assert!(paused.instances[0].conflict);
+
+    restarted_bridge.remove_announcement();
+    restarted_bridge.cut_connections();
+    hub.resolve_agent_conflict(&first.public_id).await.unwrap();
+    let restored = hub.catalog(&device).unwrap();
+    assert_eq!(restored.instances[0].label, first.label);
+    assert_eq!(
+        restored.instances[0].current_instance_id.as_deref(),
+        Some("process-sibling")
+    );
+    assert_eq!(
+        restored.selection,
+        CatalogSelection::Single(first.public_id)
+    );
+}
+
 struct Fixture {
     temp: TempDir,
     dsh: FakeDsh,
@@ -173,7 +451,7 @@ async fn an_incompatible_live_bridge_is_gated_while_a_sibling_profile_works() {
     assert!(matches!(error, whalerein_hub::AdapterError::Protocol(_)));
     let good = candidates
         .iter()
-        .find(|candidate| candidate.label == "DSH · web · inst-good")
+        .find(|candidate| candidate.label == "DSH · web")
         .unwrap();
     assert!(adapter.attach(good).await.is_ok());
 }

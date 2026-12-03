@@ -1519,7 +1519,7 @@ fn managed_adapter(
     (adapter, root, socket)
 }
 
-async fn managed_candidate(adapter: &CodexAdapter) -> whalerein_hub_codex::DiscoveryCandidate {
+async fn managed_candidate(adapter: &CodexAdapter) -> whalerein_hub_codex::AgentCandidate {
     adapter
         .discover()
         .await
@@ -1531,7 +1531,7 @@ async fn managed_candidate(adapter: &CodexAdapter) -> whalerein_hub_codex::Disco
 
 async fn attach_error(
     adapter: &CodexAdapter,
-    candidate: &whalerein_hub_codex::DiscoveryCandidate,
+    candidate: &whalerein_hub_codex::AgentCandidate,
 ) -> whalerein_hub_codex::AdapterError {
     match adapter.attach(candidate).await {
         Ok(_) => panic!("attach unexpectedly succeeded"),
@@ -1936,7 +1936,13 @@ async fn managed_launch_failures_are_reported() {
 async fn unsupported_endpoint_descriptors_are_rejected() {
     let directory = tempfile::tempdir().unwrap();
     let adapter = CodexAdapter::new(CodexAdapterConfig::default());
-    let candidate = whalerein_hub_codex::DiscoveryCandidate {
+    let candidate = whalerein_hub_codex::AgentCandidate {
+        product: "codex".into(),
+        agent_key: "agent-key".into(),
+        profile: "default".into(),
+        locator: None,
+        display_hint: "unsupported".into(),
+        instance_id: None,
         registration_key: "registration".into(),
         label: "unsupported".into(),
         endpoint: whalerein_hub_codex::EndpointRef {

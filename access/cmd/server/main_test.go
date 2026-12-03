@@ -120,7 +120,7 @@ storage:
   backend: "access-http"
   enabled: false
 protocol:
-  version: 1
+  version: 2
 log:
   level: "%s"
 `, values.publicPort, values.internalPort, values.databaseURL, values.brokerURL, values.cleanup, values.logLevel)

@@ -17,6 +17,7 @@
     type CloudEnvironment,
     type CloudRecovery,
     type DiagnosticsEndpoint,
+    type OwnerSnapshot,
     type RuntimeSnapshot,
     type ServiceMode,
     type ServiceSettings,
@@ -42,6 +43,8 @@
     withNextAction,
     type Agent
   } from '../lib/format';
+  import OwnerConnections from '../components/OwnerConnections.svelte';
+  import PairingRequests from '../components/PairingRequests.svelte';
   import SourceRow from '../components/SourceRow.svelte';
   import WindowHeader from '../components/WindowHeader.svelte';
 
@@ -61,6 +64,7 @@
 
   let phase = $state<'loading' | 'ready' | 'error'>('loading');
   let snapshot = $state<RuntimeSnapshot | null>(null);
+  let owner = $state<OwnerSnapshot | null>(null);
   let controls = $state<SourceControl[]>([]);
   let settings = $state<ServiceSettings | null>(null);
   let settingsError = $state('');
@@ -102,8 +106,20 @@
   // Every poll gets its own generation; a slow older response is discarded even
   // when no user action changed the runtime revision in the meantime.
   let sourcePollGeneration = 0;
+  let appliedSourcePoll = 0;
+  let ownerGeneration = 0;
+  let appliedOwnerPoll = 0;
+  let destroyed = false;
 
-  const agents = $derived(mergeAgents(snapshot, controls));
+  const agents = $derived(
+    mergeAgents(snapshot, controls).map((agent) => ({
+      ...agent,
+      clients:
+        owner?.clients.filter((client) =>
+          client.agents.some((entry) => entry.agentId === agent.agentId)
+        ).length ?? agent.clients
+    }))
+  );
   const cloudState = $derived(snapshot?.cloud.state ?? 'disabled');
   const cloudError = $derived(snapshot?.cloud.lastError ?? null);
   const recentErrors = $derived(snapshot?.recentErrors ?? []);
@@ -192,21 +208,30 @@
     return withNextAction(safeDetail(error));
   }
 
+  async function refreshOwner() {
+    const generation = ++ownerGeneration;
+    const nextOwner = await bridge.ownerSnapshot();
+    applyOwner(nextOwner, generation);
+  }
+
   async function load(quiet = false, syncDraftFromSettings = false) {
     runtimeRevision += 1;
     sourcePollGeneration += 1;
     if (!quiet) phase = 'loading';
     try {
-      const [nextSnapshot, nextControls, settingsResult] = await Promise.all([
+      const ownerRequest = ++ownerGeneration;
+      const [nextSnapshot, nextControls, settingsResult, nextOwner] = await Promise.all([
         bridge.runtimeSnapshot(),
-        bridge.listSources(),
+        bridge.listSources().catch(() => null),
         bridge
           .serviceSettings()
           .then((value) => ({ ok: true as const, value }))
-          .catch((error: unknown) => ({ ok: false as const, error }))
+          .catch((error: unknown) => ({ ok: false as const, error })),
+        bridge.ownerSnapshot().catch(() => null)
       ]);
       snapshot = nextSnapshot;
-      controls = nextControls;
+      if (nextOwner) applyOwner(nextOwner, ownerRequest);
+      if (nextControls) controls = nextControls;
       errorText = '';
       if (settingsResult.ok) {
         settings = settingsResult.value;
@@ -250,6 +275,23 @@
         toast.error('Agents could not be refreshed', { description: friendlyError(error) });
     } finally {
       refreshing = false;
+    }
+  }
+
+  async function applyBridge(agent: Agent) {
+    if (pendingSourceId !== null) return;
+    runtimeRevision += 1;
+    pendingSourceId = agent.id;
+    try {
+      controls = await bridge.applyDshBridge(agent.id);
+      toast.success('Bridge installed', {
+        description: 'Restart this DSH profile to load the new bridge.'
+      });
+    } catch (error) {
+      toast.error('Bridge installation failed', { description: friendlyError(error) });
+    } finally {
+      pendingSourceId = null;
+      refreshLiveViews();
     }
   }
 
@@ -665,44 +707,58 @@
     requestClose();
   }
 
+  function applyOwner(nextOwner: typeof owner, generation: number) {
+    if (destroyed || generation < appliedOwnerPoll) return;
+    appliedOwnerPoll = generation;
+    owner = nextOwner;
+  }
+
+  function refreshLiveViews() {
+    if (phase !== 'ready' || destroyed) return;
+
+    // Device presence keeps updating while Agent discovery or a switch is busy.
+    const ownerRequest = ++ownerGeneration;
+    void bridge
+      .ownerSnapshot()
+      .then((nextOwner) => applyOwner(nextOwner, ownerRequest))
+      .catch(() => {});
+
+    if (pendingSourceId !== null || refreshing) return;
+    const revision = runtimeRevision;
+    const generation = ++sourcePollGeneration;
+    void Promise.all([bridge.runtimeSnapshot(), bridge.listSources()])
+      .then(([nextSnapshot, nextControls]) => {
+        if (
+          destroyed ||
+          generation < appliedSourcePoll ||
+          revision !== runtimeRevision ||
+          pendingSourceId !== null ||
+          refreshing
+        )
+          return;
+        appliedSourcePoll = generation;
+        snapshot = nextSnapshot;
+        controls = nextControls;
+        sourceErrors = {};
+      })
+      .catch(() => {});
+  }
+
   onMount(() => {
     void tick().then(() => document.getElementById('window-title')?.focus());
     void load(false, true);
-    sourcePoll = setInterval(() => {
-      if (pendingSourceId || refreshing || phase !== 'ready') return;
-      const revision = runtimeRevision;
-      const generation = (sourcePollGeneration += 1);
-      void Promise.all([bridge.runtimeSnapshot(), bridge.listSources()])
-        .then(([nextSnapshot, nextControls]) => {
-          // A poll that started before a switch, reload or newer poll must not
-          // overwrite the newer view, even when the revision never changed.
-          if (
-            generation !== sourcePollGeneration ||
-            revision !== runtimeRevision ||
-            pendingSourceId !== null ||
-            refreshing
-          )
-            return;
-          snapshot = nextSnapshot;
-          controls = nextControls;
-          // A successful sample proves the service is reachable again, so any
-          // row error left by an earlier failed refresh is stale.
-          sourceErrors = {};
-        })
-        .catch(() => {
-          // The supervisor will recover on the next poll; keep the last view.
-        });
-    }, 3000);
+    sourcePoll = setInterval(refreshLiveViews, 1000);
   });
 
   onDestroy(() => {
+    destroyed = true;
     stopEnrollmentPolling();
     if (sourcePoll !== null) clearInterval(sourcePoll);
     if (copiedTimer !== null) clearTimeout(copiedTimer);
   });
 </script>
 
-<svelte:window onkeydown={onKeydown} />
+<svelte:window onkeydown={onKeydown} onfocus={refreshLiveViews} />
 
 <main class="hub-window" aria-labelledby="window-title" data-phase={phase}>
   <WindowHeader
@@ -728,6 +784,10 @@
       <Button variant="ghost" onclick={requestQuit}>Quit WhaleRein Hub</Button>
     </div>
   {:else if snapshot}
+    <p class="hub-summary">
+      1 Hub · {agents.filter((agent) => agent.agentId !== null && agent.remoteEnabled).length}
+      agents · {owner?.clients.length ?? 0} devices connected
+    </p>
     <Card class="remote-card">
       <p class="section-eyebrow">Remote access</p>
       <div class="remote-summary">
@@ -878,6 +938,7 @@
               busy={pendingSourceId !== null}
               error={sourceErrors[agent.id] ?? ''}
               onToggle={toggleSource}
+              onBridgeAction={applyBridge}
             />
           {/each}
         </ul>
@@ -923,6 +984,11 @@
         <p class="card-sub">Choose a connection in Advanced before pairing a device.</p>
       {/if}
     </Card>
+
+    {#if owner}
+      <OwnerConnections {owner} allowRevoke={mode === 'standalone'} onChange={refreshOwner} />
+      <PairingRequests requests={owner.pairingRequests} onDecision={refreshOwner} />
+    {/if}
 
     <Card class="advanced-card">
       <details bind:open={advancedOpen}>

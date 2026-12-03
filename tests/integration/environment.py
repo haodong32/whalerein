@@ -5,6 +5,7 @@ import os
 import queue
 import select
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -789,13 +790,14 @@ class Scenario:
     def __init__(self, directory, schema):
         self.directory = directory
         self.schema = schema
-        DATABASE_BY_SCHEMA[schema] = str(Path(directory) / "access.db")
+        DATABASE_BY_SCHEMA.setdefault(schema, str(Path(directory) / "access.db"))
         self.processes = []
         self.admin = uuid.uuid4().hex
         # Case-unique namespace: no broker session, subscription or topic can
         # collide with another case even when a warm broker is shared.
         self.host = "host-" + uuid.uuid4().hex[:16]
         self.access_client_id = "access-" + uuid.uuid4().hex[:16]
+        self.owner_sockets = {}
         # Test-only Host attachment policy overrides, injected before start.
         self.attachment_policy = None
         self.env = {
@@ -867,6 +869,13 @@ log:
             return "" if row is None else str(row[0]) if len(row) == 1 else row
         finally:
             connection.close()
+
+    def sql_script(self, statements):
+        """Apply a case-owned SQLite fault or cleanup atomically."""
+        import sqlite3
+
+        with sqlite3.connect(self.env["WHALEREIN_DATABASE_PATH"], timeout=30) as connection:
+            connection.executescript("BEGIN IMMEDIATE;\n" + statements.rstrip(";") + ";\nCOMMIT;")
 
     def configure_relay_directory(self, **limits):
         """Enable the node-scoped ciphertext directory for one relay case.
@@ -990,6 +999,11 @@ log:
             policy_env["WHALEREIN_ATTACHMENT_MAX_TOTAL_BYTES"] = str(int(policy["total"]))
         if policy.get("chunk") is not None:
             policy_env["WHALEREIN_ATTACHMENT_MAX_CHUNK_BYTES"] = str(int(policy["chunk"]))
+        overrides = dict(extra_env or {})
+        host_id = overrides.get("WHALEREIN_HOST_ID", self.host)
+        owner_socket = self.directory / f"owner-{host_id[-16:]}.sock"
+        self.owner_sockets[host_id] = owner_socket
+        overrides["WHALEREIN_FIXTURE_OWNER_SOCKET"] = str(owner_socket)
         self.plugin = Process(
             ["node", str(ROOT / "tests/integration/fixtures/plugin.mjs")],
             self.directory,
@@ -1003,11 +1017,7 @@ log:
                     self.directory / "credentials.json"
                 ),
                 "WHALEREIN_LOG_LEVEL": getattr(self, "plugin_log_level", "warn"),
-                **(
-                    {"WHALEREIN_ACCESS_URL": self.access_url}
-                    if getattr(self, "access_url", "")
-                    else {}
-                ),
+                "WHALEREIN_ACCESS_URL": getattr(self, "access_url", "http://127.0.0.1:18080"),
                 **policy_env,
                 **(
                     {
@@ -1017,7 +1027,7 @@ log:
                     if getattr(self, "tls_ca", None)
                     else {}
                 ),
-                **(extra_env or {}),
+                **overrides,
             },
             control=False,
         )
@@ -1028,10 +1038,27 @@ log:
             process=self.plugin,
         )
 
+    def owner_request(self, host, method, **fields):
+        """Call the case-local Host owner socket without exposing Host credentials."""
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(15)
+            connection.connect(str(self.owner_sockets[host]))
+            connection.sendall((json.dumps({"method": method, **fields}) + "\n").encode())
+            with connection.makefile("rb") as reply:
+                response = json.loads(reply.readline(32768))
+        if not response.get("ok"):
+            raise RuntimeError("Host owner operation rejected")
+        return response["result"]
+
+    def create_invitation(self, host=None, *, approve=True, future_field=None):
+        fields = {"approve": approve}
+        if future_field is not None:
+            fields["futureField"] = future_field
+        return self.owner_request(host or self.host, "owner-invite", **fields)
+
     def pair(self, namespace="client"):
         device = Device(self.directory, namespace, ca_certificate=getattr(self, "tls_ca", None))
-        invitation = http("/v1/pairing/invitations", {"hostId": self.host}, self.admin)
-        device.pair(invitation["pairingUri"])
+        device.pair(self.create_invitation()["pairingUri"])
         return device
 
     def pair_second(self):
@@ -1044,13 +1071,7 @@ log:
             return connection.execute("SELECT 1 FROM peer_keys WHERE device_id=?", (device_id,)).fetchone() is not None
 
     def revoke_from_host(self, device):
-        result = subprocess.run(
-            ["node", str(ROOT / "tests/integration/drivers/transport/host-revoke.mjs")],
-            cwd=ROOT, env={**os.environ,"WHALEREIN_DSH_SOCKET":str(self.socket),
-                          "WHALEREIN_HOST_ID":self.host,"WHALEREIN_DEVICE_ID":device.identity["device_id"]},
-            capture_output=True,text=True,timeout=20,check=False)
-        if result.returncode != 0 or result.stdout.strip() != "host-revoke-ok":
-            raise AssertionError("Signed host revocation failed")
+        self.owner_request(self.host, "owner-revoke", deviceId=device.identity["device_id"])
 
     def fixture_bearer(self, device):
         """Issue a synthetic HTTP credential in this case's isolated database."""

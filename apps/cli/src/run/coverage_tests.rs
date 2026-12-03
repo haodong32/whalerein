@@ -79,6 +79,7 @@ impl Fixture {
 #[tokio::test]
 async fn grouped_lifecycle_create_preserves_capability_and_receipts() {
     let f = Fixture::paired().await;
+    f.access.host.lock().unwrap().routing_version = 1;
     let args = ["session", "create", "--host", "host-1", "--cwd", "/work"];
     let denied = f.run(&args).await;
     assert_eq!(denied.exit, 9, "{denied:?}");

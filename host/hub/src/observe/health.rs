@@ -265,7 +265,7 @@ fn route(method: &str, path: &str, probe: &dyn HealthProbe, metrics: &HubMetrics
             let body = metrics.scrape(&probe.snapshot());
             HttpResponse::new(200, "text/plain; version=0.0.4; charset=utf-8", body)
         }
-        "/debug/state" => match probe.snapshot().to_json_pretty() {
+        "/debug/state" => match probe.snapshot().diagnostics().to_json_pretty() {
             Ok(body) => HttpResponse::new(200, "application/json", body),
             Err(_) => HttpResponse::new(
                 500,
@@ -403,6 +403,13 @@ mod tests {
                     Default::default(),
                     CloudStatus::default(),
                     vec![SourceStatus {
+                        agent_id: None,
+                        profile: String::new(),
+                        status: crate::Availability::Offline,
+                        conflict: false,
+                        sessions: 0,
+                        clients: 0,
+                        last_seen_unix_ms: 0,
                         product: "codex".to_string(),
                         label: "Work".to_string(),
                         state: SourceState::Offline,
@@ -526,6 +533,13 @@ mod tests {
                 Default::default(),
                 CloudStatus::default(),
                 vec![SourceStatus {
+                    agent_id: None,
+                    profile: String::new(),
+                    status: crate::Availability::Offline,
+                    conflict: false,
+                    sessions: 0,
+                    clients: 0,
+                    last_seen_unix_ms: 0,
                     product: "codex".to_string(),
                     label: "Work".to_string(),
                     state: SourceState::Attached,
@@ -593,6 +607,31 @@ mod tests {
         assert_eq!(route("GET", "/debug/state", &probe, &metrics).status, 200);
         assert_eq!(route("GET", "/unknown", &probe, &metrics).status, 404);
         assert_eq!(route("POST", "/healthz", &probe, &metrics).status, 405);
+    }
+
+    #[test]
+    fn diagnostics_scrapes_omit_identity_values() {
+        let mut probe = FakeProbe::ready(false, true);
+        probe.snapshot.cloud.authority = Some("account-private:workspace-private".into());
+        probe.snapshot.sources[0].agent_id = Some("agent-private".into());
+        probe.snapshot.sources[0].label = "Studio Private".into();
+        probe.snapshot.sources[0].profile = "profile-private".into();
+        probe.snapshot.channels[0].id = "device-channel-private".into();
+        let metrics = HubMetrics::new();
+        for path in ["/debug/state", "/metrics"] {
+            let response = route("GET", path, &probe, &metrics);
+            assert_eq!(response.status, 200);
+            for secret in [
+                "account-private",
+                "workspace-private",
+                "agent-private",
+                "Studio Private",
+                "profile-private",
+                "device-channel-private",
+            ] {
+                assert!(!response.body.contains(secret), "{path} exposed {secret}");
+            }
+        }
     }
 
     #[tokio::test]

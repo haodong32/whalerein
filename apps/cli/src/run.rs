@@ -23,13 +23,13 @@ use crate::diagnostics::CliDiagnosticSink;
 use crate::output::{
     approval_data, command_data, core_error_outcome, download_data, history_message_data,
     history_page_data, host_connection_data, hosts_data, is_tail_output, lifecycle_error_code,
-    lifecycle_exit_code, manifest_data, message_json, render_approval, render_approvals,
-    render_command, render_download, render_history_message, render_history_page,
+    lifecycle_exit_code, manifest_data, message_json, render_agent, render_agents, render_approval,
+    render_approvals, render_command, render_download, render_history_message, render_history_page,
     render_host_status, render_hosts, render_lifecycle_outcome, render_manifest, render_models,
     render_pair, render_pairing_history, render_questions, render_queue, render_session_model,
-    render_sessions, render_snapshot, render_sources, retain_visible_sessions, sanitize_field,
-    sessions_data, shell_quote, snapshot_data, tail_event_json, CliError, CliOutcome,
-    DownloadProgressRenderer, TailRenderer,
+    render_sessions, render_snapshot, retain_visible_sessions, sanitize_field, sessions_data,
+    shell_quote, snapshot_data, tail_event_json, CliError, CliOutcome, DownloadProgressRenderer,
+    TailRenderer,
 };
 
 const DEFAULT_TAIL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -691,16 +691,62 @@ async fn dispatch(
             )),
             Err(error) => Err(error),
         },
-        Command::Sources => {
-            let host = core.resolve_operation_host(cli.host.as_deref()).await?;
-            match core.list_sources(&host).await {
-                Ok(catalog) => Ok(CliOutcome::success(
-                    command,
-                    serde_json::to_value(&catalog).unwrap_or_else(|_| json!({})),
-                    render_sources(&host, &catalog),
-                )),
-                Err(error) => Err(error),
-            }
+        Command::HostShow => {
+            let host_id = core.resolve_operation_host(cli.host.as_deref()).await?;
+            let (catalog, snapshot) =
+                tokio::try_join!(core.list_sources(&host_id), core.runtime_snapshot(&host_id))?;
+            let human = format!(
+                "Host {} · {} connected clients\n{}",
+                sanitize_field(&host_id),
+                snapshot.connected_clients,
+                render_agents(&host_id, &catalog.instances),
+            );
+            Ok(CliOutcome::success(
+                command,
+                json!({
+                    "host_id": host_id,
+                    "connected_clients": snapshot.connected_clients,
+                    "agents": catalog.instances,
+                }),
+                human,
+            ))
+        }
+        Command::AgentList => {
+            let host_id = core.resolve_agent_host(cli.host.as_deref()).await?;
+            let catalog = core.list_sources(&host_id).await?;
+            let human = render_agents(&host_id, &catalog.instances);
+            Ok(CliOutcome::success(
+                command,
+                json!({"host_id": host_id, "agents": catalog.instances}),
+                human,
+            ))
+        }
+        Command::AgentShow { agent } => {
+            let host_id = core.resolve_agent_host(cli.host.as_deref()).await?;
+            let catalog = core.list_sources(&host_id).await?;
+            let selected = match catalog.instance(agent) {
+                Some(found) => found,
+                None => {
+                    let mut names = catalog
+                        .instances
+                        .iter()
+                        .filter(|entry| entry.name == *agent);
+                    let found = names.next().ok_or_else(|| {
+                        CoreError::NotFound("Agent is absent from the Host catalog".into())
+                    })?;
+                    if names.next().is_some() {
+                        return Err(CoreError::Conflict(
+                            "Several Agents share that name. Select by Agent ID.".into(),
+                        ));
+                    }
+                    found
+                }
+            };
+            Ok(CliOutcome::success(
+                command,
+                json!({"host_id": host_id, "agent": selected}),
+                render_agent(&host_id, selected),
+            ))
         }
         Command::Sessions {
             host,
@@ -1949,21 +1995,25 @@ async fn pair(
     }
     let expected = fingerprint;
     let yes = cli.yes;
+    let json = cli.json;
     let decision = move |prompt: &whalerein_core::api::PairingPrompt| {
-        if let Some(expected) = &expected {
-            return PairingDecision::expect(expected.clone());
-        }
-        if yes {
-            return PairingDecision::approve();
-        }
-        for line in pairing_prompt_lines(prompt) {
-            eprintln!("{line}");
-        }
-        if prompt_yes_no("Pair with this host?") {
+        let decision = if let Some(expected) = &expected {
+            PairingDecision::expect(expected.clone())
+        } else if yes {
             PairingDecision::approve()
         } else {
-            PairingDecision::reject()
+            for line in pairing_prompt_lines(prompt) {
+                eprintln!("{line}");
+            }
+            if !prompt_yes_no("Pair with this host?") {
+                return PairingDecision::reject();
+            }
+            PairingDecision::approve()
+        };
+        if !json {
+            eprintln!("Waiting for the Hub owner to approve this device.");
         }
+        decision
     };
     match core
         .connect_standalone_as(uri, decision, &display_name(name))
@@ -2062,14 +2112,16 @@ async fn tail(
     let mut visible = false;
     let mut closed = false;
     let mut stopped = false;
+    let mut attached = false;
     let mut emitted = 0u64;
+    // Keep the live stream independent of a full history replay.
+    let interests = ObservationInterests::conversation().with_recent_history(100, 256 * 1024);
     let mut observation = core
-        .observe_session(
-            key,
-            ObservationInterests::conversation(),
-            Cancellation::new(),
-        )
+        .observe_session(key, interests, Cancellation::new())
         .await?;
+    if !json_output {
+        let _ = crate::stream::to_stderr(b"Connecting to session watch...\n");
+    }
     let stamps = crate::bench::WriteStamps::new(Arc::new(bench.clone()));
     let operation = async {
         while let Some(event) = observation.next_event().await {
@@ -2078,6 +2130,12 @@ async fn tail(
             let SessionEventPayload::Conversation(update) = event.payload else {
                 continue;
             };
+            if !attached && matches!(update, ViewUpdate::State(_)) {
+                attached = true;
+                if !json_output {
+                    let _ = crate::stream::to_stderr(b"Watching for new session output.\n");
+                }
+            }
             if matches!(
                 update,
                 ViewUpdate::Preview { .. }
@@ -2968,6 +3026,7 @@ mod instance_command_tests {
     #[tokio::test]
     async fn grouped_advanced_session_controls_preserve_native_guards() {
         let access = FakeAccess::start().await;
+        access.host.lock().unwrap().routing_version = 1;
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("client.toml");
         Core::write_config(
@@ -3031,6 +3090,7 @@ mod instance_command_tests {
         assert!(selected
             .render()
             .contains("default persistence: unconfirmed"));
+        access.host.lock().unwrap().routing_version = 0;
         let waited = execute(
             &config,
             secrets.clone(),
@@ -3931,8 +3991,8 @@ mod instance_command_tests {
         assert_eq!(runtime["build"]["name"], "whalerein-hub");
         assert_eq!(runtime["cloud"]["state"], "ready");
         assert_eq!(runtime["sources"][0]["product"], "codex");
-        assert_eq!(runtime["channels"][0]["id"], "channel-1");
-        assert_eq!(runtime["watches"][0]["id"], "watch-1");
+        assert_eq!(runtime["channels"][0]["id"], "Channel 1");
+        assert_eq!(runtime["watches"][0]["id"], "Watch 1");
         assert_eq!(runtime["recent_errors"][0]["code"], "adapter_attach_failed");
     }
 
@@ -4089,7 +4149,7 @@ mod instance_command_tests {
                 "JSON data lacks the captured {section} section: {data}"
             );
         }
-        assert_eq!(data["protocol_version"], 1);
+        assert_eq!(data["protocol_version"], whalerein_proto::PROTOCOL_VERSION);
         assert!(!data["core_version"].as_str().unwrap_or_default().is_empty());
         assert_eq!(data["hosts"][0]["label"], "host-1");
         assert!(data["metrics"].is_array());
@@ -4154,7 +4214,7 @@ mod instance_command_tests {
         let config = write_standalone_config(dir.path());
         let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
         let access = pair_standalone_host(&config, secrets.clone()).await;
-        for version in [2_u64, 999] {
+        for version in [1_u64, 999] {
             let mut snapshot: serde_json::Value = serde_json::from_str(
                 &whalerein_core::api::test_support::default_runtime_snapshot_json(),
             )
@@ -4352,7 +4412,7 @@ mod session_observation_cli_tests {
         let key = session_key();
         let update = text_message("hello");
         let human = render_tail_event(false, &mut TailRenderer::default(), &key, &update, false);
-        assert_eq!(human, "[ASSISTANT] hello\n");
+        assert_eq!(human, "[committed: ASSISTANT] hello\n");
         let line = render_tail_event(true, &mut TailRenderer::default(), &key, &update, false);
         assert!(line.ends_with('\n'), "{line:?}");
         let value: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
@@ -4414,6 +4474,30 @@ mod session_observation_cli_tests {
             },
             false
         ));
+    }
+
+    #[tokio::test]
+    async fn cli_watch_requests_bounded_history_at_the_watch_cut() {
+        use whalerein_core::api::test_support::HistoryReadGate;
+
+        let fixture = Fixture::paired().await;
+        let (entered, bounded_read) = tokio::sync::oneshot::channel();
+        let (release, wait_for_release) = tokio::sync::oneshot::channel();
+        fixture.access.host.lock().unwrap().history_reverse_gate = Some(HistoryReadGate {
+            entered,
+            release: wait_for_release,
+        });
+        let args = ["session", "watch", "session-1", "--timeout", "3"];
+        let outcome = async {
+            tokio::time::timeout(Duration::from_secs(2), bounded_read)
+                .await
+                .expect("watch should request a bounded history page")
+                .unwrap();
+            release.send(()).unwrap();
+        };
+        let (watched, ()) = tokio::join!(fixture.run(&args), outcome);
+        assert_eq!(watched.exit, 0, "{watched:?}");
+        assert_eq!(watched.to_json()["data"]["events"], 0);
     }
 
     // AC-13 tail-once: an observation with no visible output reaches the

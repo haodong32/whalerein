@@ -26,9 +26,77 @@ cannot see grants, the journal, public identifiers or tray types.
 Grants, the checked set, store consent, session aliases, approval aliases and
 the journal are namespaced by it; switching authority cannot carry state over.
 
-A durable instance registration is separate from its runtime incarnation.
-Public session, approval and question ids are opaque 128-bit values generated
-by the Host. Public ids never encode a path, label or endpoint.
+The Host owns a logical Agent for each product and durable profile key in
+the current authority. The SQLite `agents` table replaces `instances` and has
+a primary key on `(authority_id, agent_id)` and unique constraints on
+`(authority_id, product, agent_key)` and `(authority_id, name)`. It records
+`product`, `agent_key`, `name`, `profile`, `locator`, `state`, `created_at`,
+`started_at`, `last_seen_at`, and the current `current_instance_id` and
+`current_endpoint`, plus visibility and adapter capabilities. The Host mints
+a UUIDv7 for new Agents. The runtime incarnation is a verified, in-memory
+connection and the row holds its current metadata only.
+
+The `agents` row also keeps internal `registration`, `endpoint_fingerprint`,
+`store_kind`, `store_id`, `store_opt_in`, `capabilities`, `checked`, and
+`visibility_generation`. Those fields bind session ownership, adapter scope
+and route fencing.
+
+The one-time schema transaction backfills each legacy registration into
+`agents`, assigns a collision-free name, preserves every grant's existing
+permissions verbatim, and drops `instances`. Before migrating an existing
+database, startup writes and checks a private SQLite backup beside the live
+database. A failed backup, unsupported schema version, or failed backfill
+aborts startup. The transaction leaves the prior schema intact if any
+migration step fails.
+
+DSH discovers a profile-shared `agent_key` from the profile directory's
+identity file, with its canonical path as the fallback. Codex derives
+the key from its durable configured profile root, independently of the App
+Server endpoint. An unverified profile is reported locally as
+`identity_unstable` and is ineligible for remote sharing.
+
+On macOS and Linux, Hub also discovers DSH profiles from the current user's
+running local Web processes. A process can use a different `DSH_HOME` from
+Hub. The adapter checks the corresponding bridge in that home and still
+requires the authenticated bridge handshake before attaching. The settings
+window refreshes Agent inventory and owner device presence independently
+while it is open, and rechecks both when it regains focus.
+
+Hub packages one DSH bridge build. The package manifest supplies the version
+and local protocol number to both Hub and the plugin. The installer puts the
+bundled files in Hub's private state and passes that package to the DSH plugin
+manager for the discovered profile. Hub hashes the installed runtime files
+and checks the live build through an authenticated, non-enrolling health
+exchange. The bridge checks its local read-only session listing before
+reporting ready. An update or repair preserves the profile registration and
+requires the owner to restart DSH. Hub automatically rechecks the new process.
+
+Agent names are `DSH · <profile>` or `Codex · <display label>`. The Host
+removes control characters, collapses whitespace, limits each display segment
+to 64 characters, and uses `default` for an empty segment. Existing names keep
+their collision suffix when another Agent is disabled or explicitly forgotten.
+Disabling or restarting retains the Agent ID and established name. An
+explicit owner forget removes the mapping after sharing is disabled.
+
+When a different incarnation attaches for the same Agent key, the Host probes
+the prior connection before replacing it. More than one confirmed-live
+incarnation produces `conflict`, suspends selection and routing, and closes
+remote watches for that Agent. One confirmed-live survivor restores `ready`
+with the original Agent ID. Each session records its owning Agent. Public
+session, approval, and question IDs remain opaque Host-generated aliases.
+
+The remote catalog projects `agent_id`, `name`, `product`, `profile`,
+`status`, `conflict`, `sessions`, `clients`, `last_seen_unix_ms`, and the
+optional `current_instance_id`. The conflict flag is derived from the Agent
+state. The local owner can see the current incarnation's endpoint kind and
+observation start time.
+
+Clients send `agent_id` on `CreateSession`, `ListModels`, and
+`GetHostCapabilities`. An empty Agent ID returns `invalid_argument`, an
+unknown one returns `not_found`, a conflicted Agent returns `conflict`, and
+an offline Agent returns `unavailable`. Queries and creation stay scoped to
+the named Agent. The transport wire rules are in
+[Wire contract](../../proto/v1/WIRE.md).
 
 ## Admission order
 
@@ -80,9 +148,9 @@ processes keep running; Hub never stops or restarts them on exit.
   and fetched by the device through Access; an inline fallback remains for a
   refused reservation;
 - pairing claims: Noise hello, fingerprint confirmation, device-key proof and
-  the Host-owned grant at finish;
-- HostReady with the Ed25519 authorization key Access registers for
-  Host-origin HTTP signatures.
+  local approval after FINISH, followed by Access activation;
+- HostReady with the Ed25519 authorization key and signed aggregate directory
+  summary.
 
 The tray starts the transport only when `WHALEREIN_HUB_HOST_ID` and
 `WHALEREIN_HUB_MQTT=host:port` are provisioned, with optional
@@ -91,12 +159,77 @@ The tray starts the transport only when `WHALEREIN_HUB_HOST_ID` and
 `WHALEREIN_HUB_ACCESS` makes the tray request a signed Access invitation
 instead of minting a local Standalone one.
 
+### Owner controls in the tray
+
+The Hub summary counts enabled Agents and connected devices in the current
+authority. Each Agent row shows its name, profile, state, and number of
+clients. Open Agent details to copy its stable Agent ID or current incarnation
+ID, or to see the active endpoint type and process start time. When two
+processes use the same profile, the row indicates a conflict and remote use
+pauses until one exits.
+
+The Connections panel shows device-reported display names, platforms,
+connection duration, last activity, Agents, and session and watch counts.
+Disconnect closes the device's current connections and watches while keeping
+its grant. Standalone owners can revoke device access, after which the device
+needs a new pairing to reconnect. The paired-device list includes offline and
+revoked devices.
+
+After the device confirms the Host fingerprint and sends Noise FINISH, the
+pairing request shows its reported name and OS alongside its device key
+fingerprint. Approve grants access after commit is confirmed. Reject closes the
+claim. Both the settings and pairing windows can show pending requests. These
+owner controls are local to the Hub.
+
+## Presence and Standalone owner actions
+
+The native owner view groups live channels by device. It shows each
+device-reported display name and platform, earliest open channel, latest
+activity, Agents, distinct sessions, and watch count. The grant stores
+`display_name`, `platform`, and last activity. The paired-device list also
+covers offline grants. An authority change clears live channels and watches.
+Disconnect closes the current channels and watches. The active grant remains
+available for a later connection.
+
+The Host persists `agent_count`, `connected_clients`, `summary_at_unix_ms`
+and `route_generation` under the current authority in `host_ready_summary`.
+The durable timestamp keeps readiness monotonic through a Host restart or
+local clock adjustment. Access and Central evaluate directory freshness with
+their own observation clocks.
+
+Standalone invitations are minted by the local owner. Only a verified Noise
+FINISH creates a pending request. The owner reviews the device-reported name
+and platform and the key fingerprint before approving or rejecting. Approval
+records the exact claim and reserved grant ID as `approved_pending_commit`.
+The Device polls within the original deadline and Access replays the commit
+after a temporary transport loss. The same grant ID survives Host restart.
+Rejection and expiry are terminal.
+
+The `standalone_claims` row contains the scoped claim and device IDs,
+public key, credential hash, FINISH hash, invitation token hash, device name,
+platform, expiry, state, grant ID and generation. Existing grants retain
+their permissions through migration. The owner view reads pairing and client
+details through the local application command.
+
+Revocation commits a local tombstone and generation fence before closing
+channels and clearing attachment handles. A durable retry sends Access the
+fenced revocation for the exact grant ID and generation. An old retry leaves
+a newly paired grant active. A fresh invitation on the same Access origin
+can start re-pairing while Access still lists the old grant. The Host refuses
+a new pairing for a Device whose current local grant is active. There is no
+account recovery for Standalone.
+Resetting Host state requires every device to pair again.
+
+Remote runtime queries and the Access and Central directory carry counts.
+Owner-local identity and fingerprints never appear in diagnostics or remote
+directory summaries. Access receives only ciphertext digests for relayed
+attachments. Active and rotated Hub logs are owner-only. SQLite and its
+pre-migration backup live in the private Host state directory. Treat the
+backup as sensitive Host operational state and apply the same filesystem
+protection and retention as the active database.
+
 ## Current limits
 
-- The transport has no Access enrollment or pairing flow, no TLS
-  configuration, no reference-object transfer, and no watch/event
-  publication yet. Command replies currently carry an accepted receipt rather
-  than the full typed result.
 - Codex App Server 0.130.0 has no authoritative pending-queue verbs. The
   0.172.0 schema was also checked: it stores queued items and emits a
   `ThreadQueueChangedNotification` but exposes no queue request methods, so an

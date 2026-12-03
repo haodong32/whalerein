@@ -226,6 +226,7 @@ const (
 	ErrorCode_selection_required ErrorCode = 26
 	// The named instance is not checked, offline, stale or unknown.
 	ErrorCode_instance_unavailable ErrorCode = 27
+	ErrorCode_approval_rejected    ErrorCode = 28
 	// The authenticated Host replaced the channel that owned this observation.
 	ErrorCode_channel_replaced ErrorCode = 220
 )
@@ -261,6 +262,7 @@ var (
 		25:  "node_unavailable",
 		26:  "selection_required",
 		27:  "instance_unavailable",
+		28:  "approval_rejected",
 		220: "channel_replaced",
 	}
 	ErrorCode_value = map[string]int32{
@@ -292,6 +294,7 @@ var (
 		"node_unavailable":              25,
 		"selection_required":            26,
 		"instance_unavailable":          27,
+		"approval_rejected":             28,
 		"channel_replaced":              220,
 	}
 )
@@ -453,6 +456,8 @@ const (
 	PairingPhase_PAIRING_PHASE_AUTHORIZE PairingPhase = 3
 	// Internal commit after Access atomically activates the grant.
 	PairingPhase_PAIRING_PHASE_COMMIT PairingPhase = 4
+	// Poll the same authenticated claim after standalone FINISH.
+	PairingPhase_PAIRING_PHASE_STATUS PairingPhase = 5
 )
 
 // Enum value maps for PairingPhase.
@@ -463,6 +468,7 @@ var (
 		2: "PAIRING_PHASE_FINISH",
 		3: "PAIRING_PHASE_AUTHORIZE",
 		4: "PAIRING_PHASE_COMMIT",
+		5: "PAIRING_PHASE_STATUS",
 	}
 	PairingPhase_value = map[string]int32{
 		"PAIRING_PHASE_UNSPECIFIED": 0,
@@ -470,6 +476,7 @@ var (
 		"PAIRING_PHASE_FINISH":      2,
 		"PAIRING_PHASE_AUTHORIZE":   3,
 		"PAIRING_PHASE_COMMIT":      4,
+		"PAIRING_PHASE_STATUS":      5,
 	}
 )
 
@@ -498,6 +505,64 @@ func (x PairingPhase) Number() protoreflect.EnumNumber {
 // Deprecated: Use PairingPhase.Descriptor instead.
 func (PairingPhase) EnumDescriptor() ([]byte, []int) {
 	return file_whalerein_proto_rawDescGZIP(), []int{5}
+}
+
+type PairingClaimStatus int32
+
+const (
+	PairingClaimStatus_PAIRING_CLAIM_STATUS_UNSPECIFIED             PairingClaimStatus = 0
+	PairingClaimStatus_PAIRING_CLAIM_STATUS_PENDING_APPROVAL        PairingClaimStatus = 1
+	PairingClaimStatus_PAIRING_CLAIM_STATUS_APPROVED_PENDING_COMMIT PairingClaimStatus = 2
+	PairingClaimStatus_PAIRING_CLAIM_STATUS_COMMITTED               PairingClaimStatus = 3
+	PairingClaimStatus_PAIRING_CLAIM_STATUS_REJECTED                PairingClaimStatus = 4
+	PairingClaimStatus_PAIRING_CLAIM_STATUS_EXPIRED                 PairingClaimStatus = 5
+)
+
+// Enum value maps for PairingClaimStatus.
+var (
+	PairingClaimStatus_name = map[int32]string{
+		0: "PAIRING_CLAIM_STATUS_UNSPECIFIED",
+		1: "PAIRING_CLAIM_STATUS_PENDING_APPROVAL",
+		2: "PAIRING_CLAIM_STATUS_APPROVED_PENDING_COMMIT",
+		3: "PAIRING_CLAIM_STATUS_COMMITTED",
+		4: "PAIRING_CLAIM_STATUS_REJECTED",
+		5: "PAIRING_CLAIM_STATUS_EXPIRED",
+	}
+	PairingClaimStatus_value = map[string]int32{
+		"PAIRING_CLAIM_STATUS_UNSPECIFIED":             0,
+		"PAIRING_CLAIM_STATUS_PENDING_APPROVAL":        1,
+		"PAIRING_CLAIM_STATUS_APPROVED_PENDING_COMMIT": 2,
+		"PAIRING_CLAIM_STATUS_COMMITTED":               3,
+		"PAIRING_CLAIM_STATUS_REJECTED":                4,
+		"PAIRING_CLAIM_STATUS_EXPIRED":                 5,
+	}
+)
+
+func (x PairingClaimStatus) Enum() *PairingClaimStatus {
+	p := new(PairingClaimStatus)
+	*p = x
+	return p
+}
+
+func (x PairingClaimStatus) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (PairingClaimStatus) Descriptor() protoreflect.EnumDescriptor {
+	return file_whalerein_proto_enumTypes[6].Descriptor()
+}
+
+func (PairingClaimStatus) Type() protoreflect.EnumType {
+	return &file_whalerein_proto_enumTypes[6]
+}
+
+func (x PairingClaimStatus) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use PairingClaimStatus.Descriptor instead.
+func (PairingClaimStatus) EnumDescriptor() ([]byte, []int) {
+	return file_whalerein_proto_rawDescGZIP(), []int{6}
 }
 
 type ApprovalState int32
@@ -542,11 +607,11 @@ func (x ApprovalState) String() string {
 }
 
 func (ApprovalState) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[6].Descriptor()
+	return file_whalerein_proto_enumTypes[7].Descriptor()
 }
 
 func (ApprovalState) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[6]
+	return &file_whalerein_proto_enumTypes[7]
 }
 
 func (x ApprovalState) Number() protoreflect.EnumNumber {
@@ -555,7 +620,7 @@ func (x ApprovalState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ApprovalState.Descriptor instead.
 func (ApprovalState) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{6}
+	return file_whalerein_proto_rawDescGZIP(), []int{7}
 }
 
 type ApprovalDecision int32
@@ -591,11 +656,11 @@ func (x ApprovalDecision) String() string {
 }
 
 func (ApprovalDecision) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[7].Descriptor()
+	return file_whalerein_proto_enumTypes[8].Descriptor()
 }
 
 func (ApprovalDecision) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[7]
+	return &file_whalerein_proto_enumTypes[8]
 }
 
 func (x ApprovalDecision) Number() protoreflect.EnumNumber {
@@ -604,7 +669,7 @@ func (x ApprovalDecision) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ApprovalDecision.Descriptor instead.
 func (ApprovalDecision) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{7}
+	return file_whalerein_proto_rawDescGZIP(), []int{8}
 }
 
 // Questions can be independently unavailable or unsupported while the rest of
@@ -646,11 +711,11 @@ func (x QuestionAvailability) String() string {
 }
 
 func (QuestionAvailability) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[8].Descriptor()
+	return file_whalerein_proto_enumTypes[9].Descriptor()
 }
 
 func (QuestionAvailability) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[8]
+	return &file_whalerein_proto_enumTypes[9]
 }
 
 func (x QuestionAvailability) Number() protoreflect.EnumNumber {
@@ -659,7 +724,7 @@ func (x QuestionAvailability) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use QuestionAvailability.Descriptor instead.
 func (QuestionAvailability) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{8}
+	return file_whalerein_proto_rawDescGZIP(), []int{9}
 }
 
 // One coordinated relay contract. This value is carried as `relay_version` on
@@ -718,11 +783,11 @@ func (x RelayEpoch) String() string {
 }
 
 func (RelayEpoch) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[9].Descriptor()
+	return file_whalerein_proto_enumTypes[10].Descriptor()
 }
 
 func (RelayEpoch) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[9]
+	return &file_whalerein_proto_enumTypes[10]
 }
 
 func (x RelayEpoch) Number() protoreflect.EnumNumber {
@@ -731,7 +796,7 @@ func (x RelayEpoch) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RelayEpoch.Descriptor instead.
 func (RelayEpoch) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{9}
+	return file_whalerein_proto_rawDescGZIP(), []int{10}
 }
 
 // Shared packaged transport profile vocabulary. The executable defaults and
@@ -777,11 +842,11 @@ func (x TransportProfile) String() string {
 }
 
 func (TransportProfile) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[10].Descriptor()
+	return file_whalerein_proto_enumTypes[11].Descriptor()
 }
 
 func (TransportProfile) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[10]
+	return &file_whalerein_proto_enumTypes[11]
 }
 
 func (x TransportProfile) Number() protoreflect.EnumNumber {
@@ -790,7 +855,7 @@ func (x TransportProfile) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use TransportProfile.Descriptor instead.
 func (TransportProfile) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{10}
+	return file_whalerein_proto_rawDescGZIP(), []int{11}
 }
 
 // The checked purpose of one temporary ciphertext object. The purpose is part
@@ -842,11 +907,11 @@ func (x PayloadPurpose) String() string {
 }
 
 func (PayloadPurpose) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[11].Descriptor()
+	return file_whalerein_proto_enumTypes[12].Descriptor()
 }
 
 func (PayloadPurpose) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[11]
+	return &file_whalerein_proto_enumTypes[12]
 }
 
 func (x PayloadPurpose) Number() protoreflect.EnumNumber {
@@ -855,7 +920,7 @@ func (x PayloadPurpose) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use PayloadPurpose.Descriptor instead.
 func (PayloadPurpose) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{11}
+	return file_whalerein_proto_rawDescGZIP(), []int{12}
 }
 
 type LifecycleDisposition int32
@@ -899,11 +964,11 @@ func (x LifecycleDisposition) String() string {
 }
 
 func (LifecycleDisposition) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[12].Descriptor()
+	return file_whalerein_proto_enumTypes[13].Descriptor()
 }
 
 func (LifecycleDisposition) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[12]
+	return &file_whalerein_proto_enumTypes[13]
 }
 
 func (x LifecycleDisposition) Number() protoreflect.EnumNumber {
@@ -912,7 +977,7 @@ func (x LifecycleDisposition) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use LifecycleDisposition.Descriptor instead.
 func (LifecycleDisposition) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{12}
+	return file_whalerein_proto_rawDescGZIP(), []int{13}
 }
 
 // Question contents are source-owned and transmitted only within the encrypted
@@ -956,11 +1021,11 @@ func (x QuestionPhase) String() string {
 }
 
 func (QuestionPhase) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[13].Descriptor()
+	return file_whalerein_proto_enumTypes[14].Descriptor()
 }
 
 func (QuestionPhase) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[13]
+	return &file_whalerein_proto_enumTypes[14]
 }
 
 func (x QuestionPhase) Number() protoreflect.EnumNumber {
@@ -969,7 +1034,7 @@ func (x QuestionPhase) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use QuestionPhase.Descriptor instead.
 func (QuestionPhase) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{13}
+	return file_whalerein_proto_rawDescGZIP(), []int{14}
 }
 
 // Per-instance presence advertised to one authorized device. A source
@@ -1012,11 +1077,11 @@ func (x SourceAvailability) String() string {
 }
 
 func (SourceAvailability) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[14].Descriptor()
+	return file_whalerein_proto_enumTypes[15].Descriptor()
 }
 
 func (SourceAvailability) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[14]
+	return &file_whalerein_proto_enumTypes[15]
 }
 
 func (x SourceAvailability) Number() protoreflect.EnumNumber {
@@ -1025,7 +1090,7 @@ func (x SourceAvailability) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use SourceAvailability.Descriptor instead.
 func (SourceAvailability) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{14}
+	return file_whalerein_proto_rawDescGZIP(), []int{15}
 }
 
 type DeliveryMode int32
@@ -1064,11 +1129,11 @@ func (x DeliveryMode) String() string {
 }
 
 func (DeliveryMode) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[15].Descriptor()
+	return file_whalerein_proto_enumTypes[16].Descriptor()
 }
 
 func (DeliveryMode) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[15]
+	return &file_whalerein_proto_enumTypes[16]
 }
 
 func (x DeliveryMode) Number() protoreflect.EnumNumber {
@@ -1077,7 +1142,7 @@ func (x DeliveryMode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use DeliveryMode.Descriptor instead.
 func (DeliveryMode) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{15}
+	return file_whalerein_proto_rawDescGZIP(), []int{16}
 }
 
 // Committed authorship. UNSPECIFIED is invalid for a committed Message: a
@@ -1132,11 +1197,11 @@ func (x MessageRole) String() string {
 }
 
 func (MessageRole) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[16].Descriptor()
+	return file_whalerein_proto_enumTypes[17].Descriptor()
 }
 
 func (MessageRole) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[16]
+	return &file_whalerein_proto_enumTypes[17]
 }
 
 func (x MessageRole) Number() protoreflect.EnumNumber {
@@ -1145,7 +1210,7 @@ func (x MessageRole) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use MessageRole.Descriptor instead.
 func (MessageRole) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{16}
+	return file_whalerein_proto_rawDescGZIP(), []int{17}
 }
 
 type RunPhase int32
@@ -1187,11 +1252,11 @@ func (x RunPhase) String() string {
 }
 
 func (RunPhase) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[17].Descriptor()
+	return file_whalerein_proto_enumTypes[18].Descriptor()
 }
 
 func (RunPhase) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[17]
+	return &file_whalerein_proto_enumTypes[18]
 }
 
 func (x RunPhase) Number() protoreflect.EnumNumber {
@@ -1200,7 +1265,7 @@ func (x RunPhase) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RunPhase.Descriptor instead.
 func (RunPhase) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{17}
+	return file_whalerein_proto_rawDescGZIP(), []int{18}
 }
 
 type AttemptOutcome int32
@@ -1242,11 +1307,11 @@ func (x AttemptOutcome) String() string {
 }
 
 func (AttemptOutcome) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[18].Descriptor()
+	return file_whalerein_proto_enumTypes[19].Descriptor()
 }
 
 func (AttemptOutcome) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[18]
+	return &file_whalerein_proto_enumTypes[19]
 }
 
 func (x AttemptOutcome) Number() protoreflect.EnumNumber {
@@ -1255,7 +1320,7 @@ func (x AttemptOutcome) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use AttemptOutcome.Descriptor instead.
 func (AttemptOutcome) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{18}
+	return file_whalerein_proto_rawDescGZIP(), []int{19}
 }
 
 // The checked kind of a live block. Delta append and full replacement carry
@@ -1294,11 +1359,11 @@ func (x BlockKind) String() string {
 }
 
 func (BlockKind) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[19].Descriptor()
+	return file_whalerein_proto_enumTypes[20].Descriptor()
 }
 
 func (BlockKind) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[19]
+	return &file_whalerein_proto_enumTypes[20]
 }
 
 func (x BlockKind) Number() protoreflect.EnumNumber {
@@ -1307,7 +1372,7 @@ func (x BlockKind) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use BlockKind.Descriptor instead.
 func (BlockKind) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{19}
+	return file_whalerein_proto_rawDescGZIP(), []int{20}
 }
 
 // Evidenced stages of one Source tool call, in ascending order. A stage is
@@ -1351,11 +1416,11 @@ func (x ToolStage) String() string {
 }
 
 func (ToolStage) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[20].Descriptor()
+	return file_whalerein_proto_enumTypes[21].Descriptor()
 }
 
 func (ToolStage) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[20]
+	return &file_whalerein_proto_enumTypes[21]
 }
 
 func (x ToolStage) Number() protoreflect.EnumNumber {
@@ -1364,7 +1429,7 @@ func (x ToolStage) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ToolStage.Descriptor instead.
 func (ToolStage) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{20}
+	return file_whalerein_proto_rawDescGZIP(), []int{21}
 }
 
 type ToolOutcome int32
@@ -1406,11 +1471,11 @@ func (x ToolOutcome) String() string {
 }
 
 func (ToolOutcome) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[21].Descriptor()
+	return file_whalerein_proto_enumTypes[22].Descriptor()
 }
 
 func (ToolOutcome) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[21]
+	return &file_whalerein_proto_enumTypes[22]
 }
 
 func (x ToolOutcome) Number() protoreflect.EnumNumber {
@@ -1419,7 +1484,7 @@ func (x ToolOutcome) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ToolOutcome.Descriptor instead.
 func (ToolOutcome) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{21}
+	return file_whalerein_proto_rawDescGZIP(), []int{22}
 }
 
 // Stable Source notice categories. The notice occupies its ordered block
@@ -1472,11 +1537,11 @@ func (x NoticeCategory) String() string {
 }
 
 func (NoticeCategory) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[22].Descriptor()
+	return file_whalerein_proto_enumTypes[23].Descriptor()
 }
 
 func (NoticeCategory) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[22]
+	return &file_whalerein_proto_enumTypes[23]
 }
 
 func (x NoticeCategory) Number() protoreflect.EnumNumber {
@@ -1485,7 +1550,7 @@ func (x NoticeCategory) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use NoticeCategory.Descriptor instead.
 func (NoticeCategory) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{22}
+	return file_whalerein_proto_rawDescGZIP(), []int{23}
 }
 
 // Known Source state. A state is present only when the Source established it.
@@ -1534,11 +1599,11 @@ func (x NoticeState) String() string {
 }
 
 func (NoticeState) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[23].Descriptor()
+	return file_whalerein_proto_enumTypes[24].Descriptor()
 }
 
 func (NoticeState) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[23]
+	return &file_whalerein_proto_enumTypes[24]
 }
 
 func (x NoticeState) Number() protoreflect.EnumNumber {
@@ -1547,7 +1612,7 @@ func (x NoticeState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use NoticeState.Descriptor instead.
 func (NoticeState) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{23}
+	return file_whalerein_proto_rawDescGZIP(), []int{24}
 }
 
 type HistorySource int32
@@ -1583,11 +1648,11 @@ func (x HistorySource) String() string {
 }
 
 func (HistorySource) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[24].Descriptor()
+	return file_whalerein_proto_enumTypes[25].Descriptor()
 }
 
 func (HistorySource) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[24]
+	return &file_whalerein_proto_enumTypes[25]
 }
 
 func (x HistorySource) Number() protoreflect.EnumNumber {
@@ -1596,7 +1661,7 @@ func (x HistorySource) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use HistorySource.Descriptor instead.
 func (HistorySource) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{24}
+	return file_whalerein_proto_rawDescGZIP(), []int{25}
 }
 
 type MessageReplyState int32
@@ -1638,11 +1703,11 @@ func (x MessageReplyState) String() string {
 }
 
 func (MessageReplyState) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[25].Descriptor()
+	return file_whalerein_proto_enumTypes[26].Descriptor()
 }
 
 func (MessageReplyState) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[25]
+	return &file_whalerein_proto_enumTypes[26]
 }
 
 func (x MessageReplyState) Number() protoreflect.EnumNumber {
@@ -1651,7 +1716,7 @@ func (x MessageReplyState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use MessageReplyState.Descriptor instead.
 func (MessageReplyState) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{25}
+	return file_whalerein_proto_rawDescGZIP(), []int{26}
 }
 
 type WaitReason int32
@@ -1690,11 +1755,11 @@ func (x WaitReason) String() string {
 }
 
 func (WaitReason) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[26].Descriptor()
+	return file_whalerein_proto_enumTypes[27].Descriptor()
 }
 
 func (WaitReason) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[26]
+	return &file_whalerein_proto_enumTypes[27]
 }
 
 func (x WaitReason) Number() protoreflect.EnumNumber {
@@ -1703,7 +1768,7 @@ func (x WaitReason) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use WaitReason.Descriptor instead.
 func (WaitReason) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{26}
+	return file_whalerein_proto_rawDescGZIP(), []int{27}
 }
 
 type InputKind int32
@@ -1742,11 +1807,11 @@ func (x InputKind) String() string {
 }
 
 func (InputKind) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[27].Descriptor()
+	return file_whalerein_proto_enumTypes[28].Descriptor()
 }
 
 func (InputKind) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[27]
+	return &file_whalerein_proto_enumTypes[28]
 }
 
 func (x InputKind) Number() protoreflect.EnumNumber {
@@ -1755,7 +1820,7 @@ func (x InputKind) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use InputKind.Descriptor instead.
 func (InputKind) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{27}
+	return file_whalerein_proto_rawDescGZIP(), []int{28}
 }
 
 type QueuePlacement int32
@@ -1794,11 +1859,11 @@ func (x QueuePlacement) String() string {
 }
 
 func (QueuePlacement) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[28].Descriptor()
+	return file_whalerein_proto_enumTypes[29].Descriptor()
 }
 
 func (QueuePlacement) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[28]
+	return &file_whalerein_proto_enumTypes[29]
 }
 
 func (x QueuePlacement) Number() protoreflect.EnumNumber {
@@ -1807,7 +1872,7 @@ func (x QueuePlacement) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use QueuePlacement.Descriptor instead.
 func (QueuePlacement) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{28}
+	return file_whalerein_proto_rawDescGZIP(), []int{29}
 }
 
 type QueueAction int32
@@ -1846,11 +1911,11 @@ func (x QueueAction) String() string {
 }
 
 func (QueueAction) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[29].Descriptor()
+	return file_whalerein_proto_enumTypes[30].Descriptor()
 }
 
 func (QueueAction) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[29]
+	return &file_whalerein_proto_enumTypes[30]
 }
 
 func (x QueueAction) Number() protoreflect.EnumNumber {
@@ -1859,7 +1924,7 @@ func (x QueueAction) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use QueueAction.Descriptor instead.
 func (QueueAction) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{29}
+	return file_whalerein_proto_rawDescGZIP(), []int{30}
 }
 
 type RouteState int32
@@ -1895,11 +1960,11 @@ func (x RouteState) String() string {
 }
 
 func (RouteState) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[30].Descriptor()
+	return file_whalerein_proto_enumTypes[31].Descriptor()
 }
 
 func (RouteState) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[30]
+	return &file_whalerein_proto_enumTypes[31]
 }
 
 func (x RouteState) Number() protoreflect.EnumNumber {
@@ -1908,7 +1973,7 @@ func (x RouteState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RouteState.Descriptor instead.
 func (RouteState) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{30}
+	return file_whalerein_proto_rawDescGZIP(), []int{31}
 }
 
 type RouteOutcome int32
@@ -1953,11 +2018,11 @@ func (x RouteOutcome) String() string {
 }
 
 func (RouteOutcome) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[31].Descriptor()
+	return file_whalerein_proto_enumTypes[32].Descriptor()
 }
 
 func (RouteOutcome) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[31]
+	return &file_whalerein_proto_enumTypes[32]
 }
 
 func (x RouteOutcome) Number() protoreflect.EnumNumber {
@@ -1966,7 +2031,7 @@ func (x RouteOutcome) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RouteOutcome.Descriptor instead.
 func (RouteOutcome) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{31}
+	return file_whalerein_proto_rawDescGZIP(), []int{32}
 }
 
 type RevocationState int32
@@ -2002,11 +2067,11 @@ func (x RevocationState) String() string {
 }
 
 func (RevocationState) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[32].Descriptor()
+	return file_whalerein_proto_enumTypes[33].Descriptor()
 }
 
 func (RevocationState) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[32]
+	return &file_whalerein_proto_enumTypes[33]
 }
 
 func (x RevocationState) Number() protoreflect.EnumNumber {
@@ -2015,7 +2080,7 @@ func (x RevocationState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RevocationState.Descriptor instead.
 func (RevocationState) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{32}
+	return file_whalerein_proto_rawDescGZIP(), []int{33}
 }
 
 type EnrollmentState int32
@@ -2055,11 +2120,11 @@ func (x EnrollmentState) String() string {
 }
 
 func (EnrollmentState) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[33].Descriptor()
+	return file_whalerein_proto_enumTypes[34].Descriptor()
 }
 
 func (EnrollmentState) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[33]
+	return &file_whalerein_proto_enumTypes[34]
 }
 
 func (x EnrollmentState) Number() protoreflect.EnumNumber {
@@ -2068,7 +2133,7 @@ func (x EnrollmentState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use EnrollmentState.Descriptor instead.
 func (EnrollmentState) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{33}
+	return file_whalerein_proto_rawDescGZIP(), []int{34}
 }
 
 type OperationState int32
@@ -2110,11 +2175,11 @@ func (x OperationState) String() string {
 }
 
 func (OperationState) Descriptor() protoreflect.EnumDescriptor {
-	return file_whalerein_proto_enumTypes[34].Descriptor()
+	return file_whalerein_proto_enumTypes[35].Descriptor()
 }
 
 func (OperationState) Type() protoreflect.EnumType {
-	return &file_whalerein_proto_enumTypes[34]
+	return &file_whalerein_proto_enumTypes[35]
 }
 
 func (x OperationState) Number() protoreflect.EnumNumber {
@@ -2123,7 +2188,7 @@ func (x OperationState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use OperationState.Descriptor instead.
 func (OperationState) EnumDescriptor() ([]byte, []int) {
-	return file_whalerein_proto_rawDescGZIP(), []int{34}
+	return file_whalerein_proto_rawDescGZIP(), []int{35}
 }
 
 // One validated set of encoded receive limits. All byte counts are encoded
@@ -4159,13 +4224,18 @@ func (x *RequestStateNotice) GetRelayVersion() uint32 {
 }
 
 type HostInfo struct {
-	state           protoimpl.MessageState `protogen:"open.v1"`
-	HostId          string                 `protobuf:"bytes,1,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
-	Online          bool                   `protobuf:"varint,2,opt,name=online,proto3" json:"online,omitempty"`
-	ProtocolVersion uint32                 `protobuf:"varint,3,opt,name=protocol_version,json=protocolVersion,proto3" json:"protocol_version,omitempty"`
-	Fingerprint     string                 `protobuf:"bytes,4,opt,name=fingerprint,proto3" json:"fingerprint,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	state                   protoimpl.MessageState `protogen:"open.v1"`
+	HostId                  string                 `protobuf:"bytes,1,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
+	Online                  bool                   `protobuf:"varint,2,opt,name=online,proto3" json:"online,omitempty"`
+	ProtocolVersion         uint32                 `protobuf:"varint,3,opt,name=protocol_version,json=protocolVersion,proto3" json:"protocol_version,omitempty"`
+	Fingerprint             string                 `protobuf:"bytes,4,opt,name=fingerprint,proto3" json:"fingerprint,omitempty"`
+	DisplayName             string                 `protobuf:"bytes,5,opt,name=display_name,json=displayName,proto3" json:"display_name,omitempty"`
+	AgentCount              uint32                 `protobuf:"varint,6,opt,name=agent_count,json=agentCount,proto3" json:"agent_count,omitempty"`
+	ConnectedClients        uint32                 `protobuf:"varint,7,opt,name=connected_clients,json=connectedClients,proto3" json:"connected_clients,omitempty"`
+	SummaryObservedAtUnixMs int64                  `protobuf:"varint,8,opt,name=summary_observed_at_unix_ms,json=summaryObservedAtUnixMs,proto3" json:"summary_observed_at_unix_ms,omitempty"`
+	SummaryStale            bool                   `protobuf:"varint,9,opt,name=summary_stale,json=summaryStale,proto3" json:"summary_stale,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *HostInfo) Reset() {
@@ -4224,6 +4294,41 @@ func (x *HostInfo) GetFingerprint() string {
 		return x.Fingerprint
 	}
 	return ""
+}
+
+func (x *HostInfo) GetDisplayName() string {
+	if x != nil {
+		return x.DisplayName
+	}
+	return ""
+}
+
+func (x *HostInfo) GetAgentCount() uint32 {
+	if x != nil {
+		return x.AgentCount
+	}
+	return 0
+}
+
+func (x *HostInfo) GetConnectedClients() uint32 {
+	if x != nil {
+		return x.ConnectedClients
+	}
+	return 0
+}
+
+func (x *HostInfo) GetSummaryObservedAtUnixMs() int64 {
+	if x != nil {
+		return x.SummaryObservedAtUnixMs
+	}
+	return 0
+}
+
+func (x *HostInfo) GetSummaryStale() bool {
+	if x != nil {
+		return x.SummaryStale
+	}
+	return false
 }
 
 type HostList struct {
@@ -4590,7 +4695,8 @@ type PairingClaimResponse struct {
 	// an old Host that predates Host-owned grants; a new Host always sets it on
 	// FINISH. It is opaque, stable for the life of the grant and never derived
 	// from a label.
-	GrantId       string `protobuf:"bytes,12,opt,name=grant_id,json=grantId,proto3" json:"grant_id,omitempty"`
+	GrantId       string             `protobuf:"bytes,12,opt,name=grant_id,json=grantId,proto3" json:"grant_id,omitempty"`
+	Status        PairingClaimStatus `protobuf:"varint,13,opt,name=status,proto3,enum=whalerein.v1.PairingClaimStatus" json:"status,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4709,6 +4815,13 @@ func (x *PairingClaimResponse) GetGrantId() string {
 	return ""
 }
 
+func (x *PairingClaimResponse) GetStatus() PairingClaimStatus {
+	if x != nil {
+		return x.Status
+	}
+	return PairingClaimStatus_PAIRING_CLAIM_STATUS_UNSPECIFIED
+}
+
 // Access -> host, carried as the body of a REQUEST_KIND_PAIRING_CLAIM request.
 type PairingClaim struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
@@ -4726,6 +4839,8 @@ type PairingClaim struct {
 	GrantGeneration uint64 `protobuf:"varint,8,opt,name=grant_generation,json=grantGeneration,proto3" json:"grant_generation,omitempty"`
 	// SHA-256 of the client transport credential, verified against Noise FINISH.
 	DeviceAuthHash []byte `protobuf:"bytes,9,opt,name=device_auth_hash,json=deviceAuthHash,proto3" json:"device_auth_hash,omitempty"`
+	DisplayName    string `protobuf:"bytes,10,opt,name=display_name,json=displayName,proto3" json:"display_name,omitempty"`
+	Platform       string `protobuf:"bytes,11,opt,name=platform,proto3" json:"platform,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -4823,6 +4938,20 @@ func (x *PairingClaim) GetDeviceAuthHash() []byte {
 	return nil
 }
 
+func (x *PairingClaim) GetDisplayName() string {
+	if x != nil {
+		return x.DisplayName
+	}
+	return ""
+}
+
+func (x *PairingClaim) GetPlatform() string {
+	if x != nil {
+		return x.Platform
+	}
+	return ""
+}
+
 // Host -> Access, carried as HostResult.result_body for a pairing claim.
 type PairingClaimResult struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
@@ -4835,7 +4964,8 @@ type PairingClaimResult struct {
 	DeviceAuthHash  []byte                 `protobuf:"bytes,7,opt,name=device_auth_hash,json=deviceAuthHash,proto3" json:"device_auth_hash,omitempty"`
 	// The committed Host-owned grant for this candidate. Returned on the COMMIT
 	// acknowledgement so Access can pass it to the Device.
-	GrantId       string `protobuf:"bytes,8,opt,name=grant_id,json=grantId,proto3" json:"grant_id,omitempty"`
+	GrantId       string             `protobuf:"bytes,8,opt,name=grant_id,json=grantId,proto3" json:"grant_id,omitempty"`
+	Status        PairingClaimStatus `protobuf:"varint,9,opt,name=status,proto3,enum=whalerein.v1.PairingClaimStatus" json:"status,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -4924,6 +5054,13 @@ func (x *PairingClaimResult) GetGrantId() string {
 		return x.GrantId
 	}
 	return ""
+}
+
+func (x *PairingClaimResult) GetStatus() PairingClaimStatus {
+	if x != nil {
+		return x.Status
+	}
+	return PairingClaimStatus_PAIRING_CLAIM_STATUS_UNSPECIFIED
 }
 
 // Access -> host, carried as the body of a REQUEST_KIND_REVOCATION request.
@@ -5092,10 +5229,14 @@ type HostReady struct {
 	// are bounded display data and never derive the id or authority. Access may
 	// show them to the holder of a valid invitation for this Host before any
 	// device grant exists.
-	DisplayName   string `protobuf:"bytes,16,opt,name=display_name,json=displayName,proto3" json:"display_name,omitempty"`
-	OsFamily      string `protobuf:"bytes,17,opt,name=os_family,json=osFamily,proto3" json:"os_family,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	DisplayName      string `protobuf:"bytes,16,opt,name=display_name,json=displayName,proto3" json:"display_name,omitempty"`
+	OsFamily         string `protobuf:"bytes,17,opt,name=os_family,json=osFamily,proto3" json:"os_family,omitempty"`
+	AuthorityId      string `protobuf:"bytes,18,opt,name=authority_id,json=authorityId,proto3" json:"authority_id,omitempty"`
+	AgentCount       uint32 `protobuf:"varint,19,opt,name=agent_count,json=agentCount,proto3" json:"agent_count,omitempty"`
+	ConnectedClients uint32 `protobuf:"varint,20,opt,name=connected_clients,json=connectedClients,proto3" json:"connected_clients,omitempty"`
+	SummaryAtUnixMs  int64  `protobuf:"varint,21,opt,name=summary_at_unix_ms,json=summaryAtUnixMs,proto3" json:"summary_at_unix_ms,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *HostReady) Reset() {
@@ -5240,14 +5381,44 @@ func (x *HostReady) GetOsFamily() string {
 	return ""
 }
 
+func (x *HostReady) GetAuthorityId() string {
+	if x != nil {
+		return x.AuthorityId
+	}
+	return ""
+}
+
+func (x *HostReady) GetAgentCount() uint32 {
+	if x != nil {
+		return x.AgentCount
+	}
+	return 0
+}
+
+func (x *HostReady) GetConnectedClients() uint32 {
+	if x != nil {
+		return x.ConnectedClients
+	}
+	return 0
+}
+
+func (x *HostReady) GetSummaryAtUnixMs() int64 {
+	if x != nil {
+		return x.SummaryAtUnixMs
+	}
+	return 0
+}
+
 // Host-scoped grant revocation. The host id and device id come from the URL.
-// The signature covers whalerein/v1/host-auth|revoke|{host_id}|{device_id}|{signed_at_unix_ms}.
+// The signature covers whalerein/v1/host-auth|revoke|{host_id}|{device_id}|{grant_id}|{grant_generation}|{signed_at_unix_ms}.
 type HostGrantRevocation struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	SignedAtUnixMs int64                  `protobuf:"varint,1,opt,name=signed_at_unix_ms,json=signedAtUnixMs,proto3" json:"signed_at_unix_ms,omitempty"`
-	Signature      []byte                 `protobuf:"bytes,2,opt,name=signature,proto3" json:"signature,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	SignedAtUnixMs  int64                  `protobuf:"varint,1,opt,name=signed_at_unix_ms,json=signedAtUnixMs,proto3" json:"signed_at_unix_ms,omitempty"`
+	Signature       []byte                 `protobuf:"bytes,2,opt,name=signature,proto3" json:"signature,omitempty"`
+	GrantId         string                 `protobuf:"bytes,3,opt,name=grant_id,json=grantId,proto3" json:"grant_id,omitempty"`
+	GrantGeneration uint64                 `protobuf:"varint,4,opt,name=grant_generation,json=grantGeneration,proto3" json:"grant_generation,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *HostGrantRevocation) Reset() {
@@ -5292,6 +5463,20 @@ func (x *HostGrantRevocation) GetSignature() []byte {
 		return x.Signature
 	}
 	return nil
+}
+
+func (x *HostGrantRevocation) GetGrantId() string {
+	if x != nil {
+		return x.GrantId
+	}
+	return ""
+}
+
+func (x *HostGrantRevocation) GetGrantGeneration() uint64 {
+	if x != nil {
+		return x.GrantGeneration
+	}
+	return 0
 }
 
 // Authenticated encryption envelope used after the Noise XX handshake.
@@ -6990,6 +7175,7 @@ func (*ResponsePayload_RuntimeSnapshot) isResponsePayload_Payload() {}
 // Model selection values are owned by the source, never cached as authority.
 type GetHostCapabilities struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
+	AgentId       string                 `protobuf:"bytes,1,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -7022,6 +7208,13 @@ func (x *GetHostCapabilities) ProtoReflect() protoreflect.Message {
 // Deprecated: Use GetHostCapabilities.ProtoReflect.Descriptor instead.
 func (*GetHostCapabilities) Descriptor() ([]byte, []int) {
 	return file_whalerein_proto_rawDescGZIP(), []int{44}
+}
+
+func (x *GetHostCapabilities) GetAgentId() string {
+	if x != nil {
+		return x.AgentId
+	}
+	return ""
 }
 
 type HostCapabilities struct {
@@ -7094,8 +7287,8 @@ func (x *HostCapabilities) GetSessionFork() bool {
 
 type ListModels struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Source-specific catalogs are answered by exactly one instance.
-	InstanceId    *string `protobuf:"bytes,1,opt,name=instance_id,json=instanceId,proto3,oneof" json:"instance_id,omitempty"`
+	// The stable Agent id from the Host catalog is required.
+	AgentId       string `protobuf:"bytes,1,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -7130,9 +7323,9 @@ func (*ListModels) Descriptor() ([]byte, []int) {
 	return file_whalerein_proto_rawDescGZIP(), []int{46}
 }
 
-func (x *ListModels) GetInstanceId() string {
-	if x != nil && x.InstanceId != nil {
-		return *x.InstanceId
+func (x *ListModels) GetAgentId() string {
+	if x != nil {
+		return x.AgentId
 	}
 	return ""
 }
@@ -7827,10 +8020,8 @@ type CreateSession struct {
 	WorkspaceId        *string                `protobuf:"bytes,2,opt,name=workspace_id,json=workspaceId,proto3,oneof" json:"workspace_id,omitempty"`
 	AgentPreset        *string                `protobuf:"bytes,3,opt,name=agent_preset,json=agentPreset,proto3,oneof" json:"agent_preset,omitempty"`
 	PreferredSessionId *string                `protobuf:"bytes,4,opt,name=preferred_session_id,json=preferredSessionId,proto3,oneof" json:"preferred_session_id,omitempty"`
-	// Explicit target for creation when more than one eligible instance exists.
-	// With exactly one eligible source it may stay empty; with zero or several
-	// the Hub returns a typed error before dispatch.
-	InstanceId    *string `protobuf:"bytes,5,opt,name=instance_id,json=instanceId,proto3,oneof" json:"instance_id,omitempty"`
+	// The stable Agent id from the Host catalog is required.
+	AgentId       string `protobuf:"bytes,5,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -7893,9 +8084,9 @@ func (x *CreateSession) GetPreferredSessionId() string {
 	return ""
 }
 
-func (x *CreateSession) GetInstanceId() string {
-	if x != nil && x.InstanceId != nil {
-		return *x.InstanceId
+func (x *CreateSession) GetAgentId() string {
+	if x != nil {
+		return x.AgentId
 	}
 	return ""
 }
@@ -10747,21 +10938,27 @@ func (x *SourceCapabilities) GetSessionFork() bool {
 
 type SourceInstance struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Opaque Hub-issued public instance id. Stable for the life of the
-	// registration and never derived from a path, label or endpoint.
-	InstanceId string `protobuf:"bytes,1,opt,name=instance_id,json=instanceId,proto3" json:"instance_id,omitempty"`
+	// Stable Host-owned logical Agent id scoped to the current authority.
+	AgentId string `protobuf:"bytes,1,opt,name=agent_id,json=agentId,proto3" json:"agent_id,omitempty"`
 	// Product presentation key (for example `codex` or `dsh`). Routing and
 	// authorization never dispatch on it.
 	Product      string              `protobuf:"bytes,2,opt,name=product,proto3" json:"product,omitempty"`
-	Label        string              `protobuf:"bytes,3,opt,name=label,proto3" json:"label,omitempty"`
+	Name         string              `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
 	Availability SourceAvailability  `protobuf:"varint,4,opt,name=availability,proto3,enum=whalerein.v1.SourceAvailability" json:"availability,omitempty"`
 	Capabilities *SourceCapabilities `protobuf:"bytes,5,opt,name=capabilities,proto3" json:"capabilities,omitempty"`
 	Checked      bool                `protobuf:"varint,6,opt,name=checked,proto3" json:"checked,omitempty"`
 	// Presentation-only store scope: `isolated` or `shared`. An explicit wider
 	// read scope is a separate owner consent, not a catalog flag.
-	StoreScope    string `protobuf:"bytes,7,opt,name=store_scope,json=storeScope,proto3" json:"store_scope,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	StoreScope        string  `protobuf:"bytes,7,opt,name=store_scope,json=storeScope,proto3" json:"store_scope,omitempty"`
+	Profile           string  `protobuf:"bytes,8,opt,name=profile,proto3" json:"profile,omitempty"`
+	Status            string  `protobuf:"bytes,9,opt,name=status,proto3" json:"status,omitempty"`
+	Conflict          bool    `protobuf:"varint,10,opt,name=conflict,proto3" json:"conflict,omitempty"`
+	Sessions          uint64  `protobuf:"varint,11,opt,name=sessions,proto3" json:"sessions,omitempty"`
+	Clients           uint64  `protobuf:"varint,12,opt,name=clients,proto3" json:"clients,omitempty"`
+	LastSeenUnixMs    int64   `protobuf:"varint,13,opt,name=last_seen_unix_ms,json=lastSeenUnixMs,proto3" json:"last_seen_unix_ms,omitempty"`
+	CurrentInstanceId *string `protobuf:"bytes,14,opt,name=current_instance_id,json=currentInstanceId,proto3,oneof" json:"current_instance_id,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *SourceInstance) Reset() {
@@ -10794,9 +10991,9 @@ func (*SourceInstance) Descriptor() ([]byte, []int) {
 	return file_whalerein_proto_rawDescGZIP(), []int{99}
 }
 
-func (x *SourceInstance) GetInstanceId() string {
+func (x *SourceInstance) GetAgentId() string {
 	if x != nil {
-		return x.InstanceId
+		return x.AgentId
 	}
 	return ""
 }
@@ -10808,9 +11005,9 @@ func (x *SourceInstance) GetProduct() string {
 	return ""
 }
 
-func (x *SourceInstance) GetLabel() string {
+func (x *SourceInstance) GetName() string {
 	if x != nil {
-		return x.Label
+		return x.Name
 	}
 	return ""
 }
@@ -10839,6 +11036,55 @@ func (x *SourceInstance) GetChecked() bool {
 func (x *SourceInstance) GetStoreScope() string {
 	if x != nil {
 		return x.StoreScope
+	}
+	return ""
+}
+
+func (x *SourceInstance) GetProfile() string {
+	if x != nil {
+		return x.Profile
+	}
+	return ""
+}
+
+func (x *SourceInstance) GetStatus() string {
+	if x != nil {
+		return x.Status
+	}
+	return ""
+}
+
+func (x *SourceInstance) GetConflict() bool {
+	if x != nil {
+		return x.Conflict
+	}
+	return false
+}
+
+func (x *SourceInstance) GetSessions() uint64 {
+	if x != nil {
+		return x.Sessions
+	}
+	return 0
+}
+
+func (x *SourceInstance) GetClients() uint64 {
+	if x != nil {
+		return x.Clients
+	}
+	return 0
+}
+
+func (x *SourceInstance) GetLastSeenUnixMs() int64 {
+	if x != nil {
+		return x.LastSeenUnixMs
+	}
+	return 0
+}
+
+func (x *SourceInstance) GetCurrentInstanceId() string {
+	if x != nil && x.CurrentInstanceId != nil {
+		return *x.CurrentInstanceId
 	}
 	return ""
 }
@@ -14589,10 +14835,16 @@ type HostRouteAttach struct {
 	HostSigningPublicKey []byte                 `protobuf:"bytes,11,opt,name=host_signing_public_key,json=hostSigningPublicKey,proto3" json:"host_signing_public_key,omitempty"`
 	HostNoisePublicKey   []byte                 `protobuf:"bytes,12,opt,name=host_noise_public_key,json=hostNoisePublicKey,proto3" json:"host_noise_public_key,omitempty"`
 	// True only when the node observed an authenticated Host transport.
-	NodeObserved    bool   `protobuf:"varint,13,opt,name=node_observed,json=nodeObserved,proto3" json:"node_observed,omitempty"`
-	NodeIncarnation string `protobuf:"bytes,14,opt,name=node_incarnation,json=nodeIncarnation,proto3" json:"node_incarnation,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	NodeObserved            bool   `protobuf:"varint,13,opt,name=node_observed,json=nodeObserved,proto3" json:"node_observed,omitempty"`
+	NodeIncarnation         string `protobuf:"bytes,14,opt,name=node_incarnation,json=nodeIncarnation,proto3" json:"node_incarnation,omitempty"`
+	AuthorityId             string `protobuf:"bytes,15,opt,name=authority_id,json=authorityId,proto3" json:"authority_id,omitempty"`
+	DisplayName             string `protobuf:"bytes,16,opt,name=display_name,json=displayName,proto3" json:"display_name,omitempty"`
+	AgentCount              uint32 `protobuf:"varint,17,opt,name=agent_count,json=agentCount,proto3" json:"agent_count,omitempty"`
+	ConnectedClients        uint32 `protobuf:"varint,18,opt,name=connected_clients,json=connectedClients,proto3" json:"connected_clients,omitempty"`
+	SummaryAtUnixMs         int64  `protobuf:"varint,19,opt,name=summary_at_unix_ms,json=summaryAtUnixMs,proto3" json:"summary_at_unix_ms,omitempty"`
+	SummaryReceivedAtUnixMs int64  `protobuf:"varint,20,opt,name=summary_received_at_unix_ms,json=summaryReceivedAtUnixMs,proto3" json:"summary_received_at_unix_ms,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *HostRouteAttach) Reset() {
@@ -14721,6 +14973,48 @@ func (x *HostRouteAttach) GetNodeIncarnation() string {
 		return x.NodeIncarnation
 	}
 	return ""
+}
+
+func (x *HostRouteAttach) GetAuthorityId() string {
+	if x != nil {
+		return x.AuthorityId
+	}
+	return ""
+}
+
+func (x *HostRouteAttach) GetDisplayName() string {
+	if x != nil {
+		return x.DisplayName
+	}
+	return ""
+}
+
+func (x *HostRouteAttach) GetAgentCount() uint32 {
+	if x != nil {
+		return x.AgentCount
+	}
+	return 0
+}
+
+func (x *HostRouteAttach) GetConnectedClients() uint32 {
+	if x != nil {
+		return x.ConnectedClients
+	}
+	return 0
+}
+
+func (x *HostRouteAttach) GetSummaryAtUnixMs() int64 {
+	if x != nil {
+		return x.SummaryAtUnixMs
+	}
+	return 0
+}
+
+func (x *HostRouteAttach) GetSummaryReceivedAtUnixMs() int64 {
+	if x != nil {
+		return x.SummaryReceivedAtUnixMs
+	}
+	return 0
 }
 
 type HostRoute struct {
@@ -17004,12 +17298,18 @@ const file_whalerein_proto_rawDesc = "" +
 	"command_id\x18\x05 \x01(\tR\tcommandId\x12+\n" +
 	"\x12updated_at_unix_ms\x18\x06 \x01(\x03R\x0fupdatedAtUnixMs\x12I\n" +
 	"\x10result_reference\x18\a \x01(\v2\x1e.whalerein.v1.PayloadReferenceR\x0fresultReference\x12#\n" +
-	"\rrelay_version\x18\b \x01(\rR\frelayVersion\"\x88\x01\n" +
+	"\rrelay_version\x18\b \x01(\rR\frelayVersion\"\xdc\x02\n" +
 	"\bHostInfo\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12\x16\n" +
 	"\x06online\x18\x02 \x01(\bR\x06online\x12)\n" +
 	"\x10protocol_version\x18\x03 \x01(\rR\x0fprotocolVersion\x12 \n" +
-	"\vfingerprint\x18\x04 \x01(\tR\vfingerprint\"8\n" +
+	"\vfingerprint\x18\x04 \x01(\tR\vfingerprint\x12!\n" +
+	"\fdisplay_name\x18\x05 \x01(\tR\vdisplayName\x12\x1f\n" +
+	"\vagent_count\x18\x06 \x01(\rR\n" +
+	"agentCount\x12+\n" +
+	"\x11connected_clients\x18\a \x01(\rR\x10connectedClients\x12<\n" +
+	"\x1bsummary_observed_at_unix_ms\x18\b \x01(\x03R\x17summaryObservedAtUnixMs\x12#\n" +
+	"\rsummary_stale\x18\t \x01(\bR\fsummaryStale\"8\n" +
 	"\bHostList\x12,\n" +
 	"\x05hosts\x18\x01 \x03(\v2\x16.whalerein.v1.HostInfoR\x05hosts\"|\n" +
 	"\x18PairingInvitationRequest\x12\x17\n" +
@@ -17034,7 +17334,7 @@ const file_whalerein_proto_rawDesc = "" +
 	"\tdevice_id\x18\x05 \x01(\tR\bdeviceId\x12)\n" +
 	"\x10protocol_version\x18\x06 \x01(\rR\x0fprotocolVersion\x12\x1c\n" +
 	"\tconfirmed\x18\a \x01(\bR\tconfirmed\x12!\n" +
-	"\fdevice_token\x18\b \x01(\tR\vdeviceToken\"\xd3\x03\n" +
+	"\fdevice_token\x18\b \x01(\tR\vdeviceToken\"\x8d\x04\n" +
 	"\x14PairingClaimResponse\x12\x19\n" +
 	"\bclaim_id\x18\x01 \x01(\tR\aclaimId\x12\x17\n" +
 	"\ahost_id\x18\x02 \x01(\tR\x06hostId\x120\n" +
@@ -17048,7 +17348,8 @@ const file_whalerein_proto_rawDesc = "" +
 	"\x12expires_at_unix_ms\x18\n" +
 	" \x01(\x03R\x0fexpiresAtUnixMs\x12)\n" +
 	"\x10protocol_version\x18\v \x01(\rR\x0fprotocolVersion\x12\x19\n" +
-	"\bgrant_id\x18\f \x01(\tR\agrantId\"\xea\x02\n" +
+	"\bgrant_id\x18\f \x01(\tR\agrantId\x128\n" +
+	"\x06status\x18\r \x01(\x0e2 .whalerein.v1.PairingClaimStatusR\x06status\"\xa9\x03\n" +
 	"\fPairingClaim\x12\x19\n" +
 	"\bclaim_id\x18\x01 \x01(\tR\aclaimId\x12\x1d\n" +
 	"\n" +
@@ -17059,7 +17360,10 @@ const file_whalerein_proto_rawDesc = "" +
 	"\x11device_public_key\x18\x06 \x01(\fR\x0fdevicePublicKey\x12+\n" +
 	"\x12expires_at_unix_ms\x18\a \x01(\x03R\x0fexpiresAtUnixMs\x12)\n" +
 	"\x10grant_generation\x18\b \x01(\x04R\x0fgrantGeneration\x12(\n" +
-	"\x10device_auth_hash\x18\t \x01(\fR\x0edeviceAuthHash\"\xba\x02\n" +
+	"\x10device_auth_hash\x18\t \x01(\fR\x0edeviceAuthHash\x12!\n" +
+	"\fdisplay_name\x18\n" +
+	" \x01(\tR\vdisplayName\x12\x1a\n" +
+	"\bplatform\x18\v \x01(\tR\bplatform\"\xf4\x02\n" +
 	"\x12PairingClaimResult\x12#\n" +
 	"\rnoise_message\x18\x01 \x01(\fR\fnoiseMessage\x12&\n" +
 	"\x0fhost_public_key\x18\x02 \x01(\fR\rhostPublicKey\x12)\n" +
@@ -17070,7 +17374,8 @@ const file_whalerein_proto_rawDesc = "" +
 	"authorized\x18\x06 \x01(\bR\n" +
 	"authorized\x12(\n" +
 	"\x10device_auth_hash\x18\a \x01(\fR\x0edeviceAuthHash\x12\x19\n" +
-	"\bgrant_id\x18\b \x01(\tR\agrantId\"\xb9\x02\n" +
+	"\bgrant_id\x18\b \x01(\tR\agrantId\x128\n" +
+	"\x06status\x18\t \x01(\x0e2 .whalerein.v1.PairingClaimStatusR\x06status\"\xb9\x02\n" +
 	"\x10RevocationNotice\x12\x1b\n" +
 	"\treplay_id\x18\x01 \x01(\tR\breplayId\x12\x1d\n" +
 	"\n" +
@@ -17084,7 +17389,7 @@ const file_whalerein_proto_rawDesc = "" +
 	"\rRevocationAck\x12\x1b\n" +
 	"\treplay_id\x18\x01 \x01(\tR\breplayId\x12\x1d\n" +
 	"\n" +
-	"device_ids\x18\x02 \x03(\tR\tdeviceIds\"\xe3\x05\n" +
+	"device_ids\x18\x02 \x03(\tR\tdeviceIds\"\x81\a\n" +
 	"\tHostReady\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12/\n" +
 	"\x14connected_at_unix_ms\x18\x02 \x01(\x03R\x11connectedAtUnixMs\x128\n" +
@@ -17102,10 +17407,17 @@ const file_whalerein_proto_rawDesc = "" +
 	"\x16route_noise_public_key\x18\x0e \x01(\fR\x13routeNoisePublicKey\x12#\n" +
 	"\rroute_closing\x18\x0f \x01(\bR\frouteClosing\x12!\n" +
 	"\fdisplay_name\x18\x10 \x01(\tR\vdisplayName\x12\x1b\n" +
-	"\tos_family\x18\x11 \x01(\tR\bosFamilyJ\x04\b\x04\x10\x05R\x11transport_version\"^\n" +
+	"\tos_family\x18\x11 \x01(\tR\bosFamily\x12!\n" +
+	"\fauthority_id\x18\x12 \x01(\tR\vauthorityId\x12\x1f\n" +
+	"\vagent_count\x18\x13 \x01(\rR\n" +
+	"agentCount\x12+\n" +
+	"\x11connected_clients\x18\x14 \x01(\rR\x10connectedClients\x12+\n" +
+	"\x12summary_at_unix_ms\x18\x15 \x01(\x03R\x0fsummaryAtUnixMsJ\x04\b\x04\x10\x05R\x11transport_version\"\xa4\x01\n" +
 	"\x13HostGrantRevocation\x12)\n" +
 	"\x11signed_at_unix_ms\x18\x01 \x01(\x03R\x0esignedAtUnixMs\x12\x1c\n" +
-	"\tsignature\x18\x02 \x01(\fR\tsignature\"e\n" +
+	"\tsignature\x18\x02 \x01(\fR\tsignature\x12\x19\n" +
+	"\bgrant_id\x18\x03 \x01(\tR\agrantId\x12)\n" +
+	"\x10grant_generation\x18\x04 \x01(\x04R\x0fgrantGeneration\"e\n" +
 	"\x0eEncryptedFrame\x12\x1d\n" +
 	"\n" +
 	"channel_id\x18\x01 \x01(\tR\tchannelId\x12\x14\n" +
@@ -17230,19 +17542,18 @@ const file_whalerein_proto_rawDesc = "" +
 	"\n" +
 	"error_code\x18\b \x01(\x0e2\x17.whalerein.v1.ErrorCodeR\terrorCode\x12!\n" +
 	"\ferror_detail\x18\t \x01(\tR\verrorDetailB\t\n" +
-	"\apayload\"\x15\n" +
-	"\x13GetHostCapabilities\"\xa4\x01\n" +
+	"\apayload\"0\n" +
+	"\x13GetHostCapabilities\x12\x19\n" +
+	"\bagent_id\x18\x01 \x01(\tR\aagentId\"\xa4\x01\n" +
 	"\x10HostCapabilities\x12$\n" +
 	"\rmodel_catalog\x18\xc8\x01 \x01(\bR\fmodelCatalog\x12\x1e\n" +
 	"\n" +
 	"model_read\x18\xc9\x01 \x01(\bR\tmodelRead\x12&\n" +
 	"\x0esession_create\x18\xf0\x01 \x01(\bR\rsessionCreate\x12\"\n" +
-	"\fsession_fork\x18\xac\x02 \x01(\bR\vsessionFork\"B\n" +
+	"\fsession_fork\x18\xac\x02 \x01(\bR\vsessionFork\"'\n" +
 	"\n" +
-	"ListModels\x12$\n" +
-	"\vinstance_id\x18\x01 \x01(\tH\x00R\n" +
-	"instanceId\x88\x01\x01B\x0e\n" +
-	"\f_instance_id\"1\n" +
+	"ListModels\x12\x19\n" +
+	"\bagent_id\x18\x01 \x01(\tR\aagentId\"1\n" +
 	"\x10ReadSessionModel\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\"g\n" +
@@ -17297,19 +17608,17 @@ const file_whalerein_proto_rawDesc = "" +
 	"\x13default_persistence\x18\x03 \x01(\tR\x12defaultPersistence\",\n" +
 	"\vForkSession\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\"\xa6\x02\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\"\x8b\x02\n" +
 	"\rCreateSession\x12\x15\n" +
 	"\x03cwd\x18\x01 \x01(\tH\x00R\x03cwd\x88\x01\x01\x12&\n" +
 	"\fworkspace_id\x18\x02 \x01(\tH\x01R\vworkspaceId\x88\x01\x01\x12&\n" +
 	"\fagent_preset\x18\x03 \x01(\tH\x02R\vagentPreset\x88\x01\x01\x125\n" +
-	"\x14preferred_session_id\x18\x04 \x01(\tH\x03R\x12preferredSessionId\x88\x01\x01\x12$\n" +
-	"\vinstance_id\x18\x05 \x01(\tH\x04R\n" +
-	"instanceId\x88\x01\x01B\x06\n" +
+	"\x14preferred_session_id\x18\x04 \x01(\tH\x03R\x12preferredSessionId\x88\x01\x01\x12\x19\n" +
+	"\bagent_id\x18\x05 \x01(\tR\aagentIdB\x06\n" +
 	"\x04_cwdB\x0f\n" +
 	"\r_workspace_idB\x0f\n" +
 	"\r_agent_presetB\x17\n" +
-	"\x15_preferred_session_idB\x0e\n" +
-	"\f_instance_id\"\xe7\x03\n" +
+	"\x15_preferred_session_id\"\xe7\x03\n" +
 	"\x10LifecycleReceipt\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1c\n" +
@@ -17574,17 +17883,25 @@ const file_whalerein_proto_rawDesc = "" +
 	"\x0equestions_read\x18\x84\x02 \x01(\bR\rquestionsRead\x123\n" +
 	"\x15questions_answer_open\x18\x85\x02 \x01(\bR\x13questionsAnswerOpen\x12=\n" +
 	"\x1aquestions_answer_continued\x18\x86\x02 \x01(\bR\x18questionsAnswerContinued\x12\"\n" +
-	"\fsession_fork\x18\xac\x02 \x01(\bR\vsessionFork\"\xa8\x02\n" +
-	"\x0eSourceInstance\x12\x1f\n" +
-	"\vinstance_id\x18\x01 \x01(\tR\n" +
-	"instanceId\x12\x18\n" +
-	"\aproduct\x18\x02 \x01(\tR\aproduct\x12\x14\n" +
-	"\x05label\x18\x03 \x01(\tR\x05label\x12D\n" +
+	"\fsession_fork\x18\xac\x02 \x01(\bR\vsessionFork\"\x9c\x04\n" +
+	"\x0eSourceInstance\x12\x19\n" +
+	"\bagent_id\x18\x01 \x01(\tR\aagentId\x12\x18\n" +
+	"\aproduct\x18\x02 \x01(\tR\aproduct\x12\x12\n" +
+	"\x04name\x18\x03 \x01(\tR\x04name\x12D\n" +
 	"\favailability\x18\x04 \x01(\x0e2 .whalerein.v1.SourceAvailabilityR\favailability\x12D\n" +
 	"\fcapabilities\x18\x05 \x01(\v2 .whalerein.v1.SourceCapabilitiesR\fcapabilities\x12\x18\n" +
 	"\achecked\x18\x06 \x01(\bR\achecked\x12\x1f\n" +
 	"\vstore_scope\x18\a \x01(\tR\n" +
-	"storeScope\"\xa9\x01\n" +
+	"storeScope\x12\x18\n" +
+	"\aprofile\x18\b \x01(\tR\aprofile\x12\x16\n" +
+	"\x06status\x18\t \x01(\tR\x06status\x12\x1a\n" +
+	"\bconflict\x18\n" +
+	" \x01(\bR\bconflict\x12\x1a\n" +
+	"\bsessions\x18\v \x01(\x04R\bsessions\x12\x18\n" +
+	"\aclients\x18\f \x01(\x04R\aclients\x12)\n" +
+	"\x11last_seen_unix_ms\x18\r \x01(\x03R\x0elastSeenUnixMs\x123\n" +
+	"\x13current_instance_id\x18\x0e \x01(\tH\x00R\x11currentInstanceId\x88\x01\x01B\x16\n" +
+	"\x14_current_instance_id\"\xa9\x01\n" +
 	"\rSourceCatalog\x123\n" +
 	"\x15visibility_generation\x18\x01 \x01(\x04R\x14visibilityGeneration\x12:\n" +
 	"\tinstances\x18\x02 \x03(\v2\x1c.whalerein.v1.SourceInstanceR\tinstances\x12'\n" +
@@ -17878,7 +18195,7 @@ const file_whalerein_proto_rawDesc = "" +
 	"\rNodeReportAck\x12-\n" +
 	"\x13received_at_unix_ms\x18\x01 \x01(\x03R\x10receivedAtUnixMs\x12-\n" +
 	"\x12placement_eligible\x18\x02 \x01(\bR\x11placementEligible\x12)\n" +
-	"\x10rejection_reason\x18\x03 \x01(\tR\x0frejectionReason\"\x8e\x04\n" +
+	"\x10rejection_reason\x18\x03 \x01(\tR\x0frejectionReason\"\x8d\x06\n" +
 	"\x0fHostRouteAttach\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12!\n" +
 	"\fworkspace_id\x18\x02 \x01(\tR\vworkspaceId\x12\x18\n" +
@@ -17896,7 +18213,14 @@ const file_whalerein_proto_rawDesc = "" +
 	"\x17host_signing_public_key\x18\v \x01(\fR\x14hostSigningPublicKey\x121\n" +
 	"\x15host_noise_public_key\x18\f \x01(\fR\x12hostNoisePublicKey\x12#\n" +
 	"\rnode_observed\x18\r \x01(\bR\fnodeObserved\x12)\n" +
-	"\x10node_incarnation\x18\x0e \x01(\tR\x0fnodeIncarnation\"\x9d\x02\n" +
+	"\x10node_incarnation\x18\x0e \x01(\tR\x0fnodeIncarnation\x12!\n" +
+	"\fauthority_id\x18\x0f \x01(\tR\vauthorityId\x12!\n" +
+	"\fdisplay_name\x18\x10 \x01(\tR\vdisplayName\x12\x1f\n" +
+	"\vagent_count\x18\x11 \x01(\rR\n" +
+	"agentCount\x12+\n" +
+	"\x11connected_clients\x18\x12 \x01(\rR\x10connectedClients\x12+\n" +
+	"\x12summary_at_unix_ms\x18\x13 \x01(\x03R\x0fsummaryAtUnixMs\x12<\n" +
+	"\x1bsummary_received_at_unix_ms\x18\x14 \x01(\x03R\x17summaryReceivedAtUnixMs\"\x9d\x02\n" +
 	"\tHostRoute\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12!\n" +
 	"\fworkspace_id\x18\x02 \x01(\tR\vworkspaceId\x12\x17\n" +
@@ -18120,7 +18444,7 @@ const file_whalerein_proto_rawDesc = "" +
 	"\x16REQUEST_KIND_AUTHORITY\x10\t\x12\x1e\n" +
 	"\x1aREQUEST_KIND_SESSION_PROOF\x10\n" +
 	"\x12\x1c\n" +
-	"\x18REQUEST_KIND_SELF_STATUS\x10\v*\xa7\x05\n" +
+	"\x18REQUEST_KIND_SELF_STATUS\x10\v*\xbe\x05\n" +
 	"\tErrorCode\x12\x1a\n" +
 	"\x16error_code_unspecified\x10\x00\x12\x14\n" +
 	"\x10invalid_argument\x10\x01\x12\x10\n" +
@@ -18151,6 +18475,7 @@ const file_whalerein_proto_rawDesc = "" +
 	"\x10node_unavailable\x10\x19\x12\x16\n" +
 	"\x12selection_required\x10\x1a\x12\x18\n" +
 	"\x14instance_unavailable\x10\x1b\x12\x15\n" +
+	"\x11approval_rejected\x10\x1c\x12\x15\n" +
 	"\x10channel_replaced\x10\xdc\x01*\x86\x01\n" +
 	"\n" +
 	"Capability\x12\x1a\n" +
@@ -18167,13 +18492,21 @@ const file_whalerein_proto_rawDesc = "" +
 	"\x1bapproval_review_unspecified\x10\x00\x12\x1c\n" +
 	"\x18approval_review_complete\x10\x01\x12\x1e\n" +
 	"\x1aapproval_review_incomplete\x10\x02\x12\x1f\n" +
-	"\x1bapproval_review_unavailable\x10\x03*\x97\x01\n" +
+	"\x1bapproval_review_unavailable\x10\x03*\xb1\x01\n" +
 	"\fPairingPhase\x12\x1d\n" +
 	"\x19PAIRING_PHASE_UNSPECIFIED\x10\x00\x12\x17\n" +
 	"\x13PAIRING_PHASE_HELLO\x10\x01\x12\x18\n" +
 	"\x14PAIRING_PHASE_FINISH\x10\x02\x12\x1b\n" +
 	"\x17PAIRING_PHASE_AUTHORIZE\x10\x03\x12\x18\n" +
-	"\x14PAIRING_PHASE_COMMIT\x10\x04*\xc1\x01\n" +
+	"\x14PAIRING_PHASE_COMMIT\x10\x04\x12\x18\n" +
+	"\x14PAIRING_PHASE_STATUS\x10\x05*\x80\x02\n" +
+	"\x12PairingClaimStatus\x12$\n" +
+	" PAIRING_CLAIM_STATUS_UNSPECIFIED\x10\x00\x12)\n" +
+	"%PAIRING_CLAIM_STATUS_PENDING_APPROVAL\x10\x01\x120\n" +
+	",PAIRING_CLAIM_STATUS_APPROVED_PENDING_COMMIT\x10\x02\x12\"\n" +
+	"\x1ePAIRING_CLAIM_STATUS_COMMITTED\x10\x03\x12!\n" +
+	"\x1dPAIRING_CLAIM_STATUS_REJECTED\x10\x04\x12 \n" +
+	"\x1cPAIRING_CLAIM_STATUS_EXPIRED\x10\x05*\xc1\x01\n" +
 	"\rApprovalState\x12\x1e\n" +
 	"\x1aAPPROVAL_STATE_UNSPECIFIED\x10\x00\x12\x1a\n" +
 	"\x16APPROVAL_STATE_PENDING\x10\x01\x12\x1b\n" +
@@ -18358,7 +18691,7 @@ func file_whalerein_proto_rawDescGZIP() []byte {
 	return file_whalerein_proto_rawDescData
 }
 
-var file_whalerein_proto_enumTypes = make([]protoimpl.EnumInfo, 35)
+var file_whalerein_proto_enumTypes = make([]protoimpl.EnumInfo, 36)
 var file_whalerein_proto_msgTypes = make([]protoimpl.MessageInfo, 178)
 var file_whalerein_proto_goTypes = []any{
 	(OnlineStatus)(0),                 // 0: whalerein.v1.OnlineStatus
@@ -18367,446 +18700,449 @@ var file_whalerein_proto_goTypes = []any{
 	(Capability)(0),                   // 3: whalerein.v1.Capability
 	(ApprovalReviewAvailability)(0),   // 4: whalerein.v1.ApprovalReviewAvailability
 	(PairingPhase)(0),                 // 5: whalerein.v1.PairingPhase
-	(ApprovalState)(0),                // 6: whalerein.v1.ApprovalState
-	(ApprovalDecision)(0),             // 7: whalerein.v1.ApprovalDecision
-	(QuestionAvailability)(0),         // 8: whalerein.v1.QuestionAvailability
-	(RelayEpoch)(0),                   // 9: whalerein.v1.RelayEpoch
-	(TransportProfile)(0),             // 10: whalerein.v1.TransportProfile
-	(PayloadPurpose)(0),               // 11: whalerein.v1.PayloadPurpose
-	(LifecycleDisposition)(0),         // 12: whalerein.v1.LifecycleDisposition
-	(QuestionPhase)(0),                // 13: whalerein.v1.QuestionPhase
-	(SourceAvailability)(0),           // 14: whalerein.v1.SourceAvailability
-	(DeliveryMode)(0),                 // 15: whalerein.v1.DeliveryMode
-	(MessageRole)(0),                  // 16: whalerein.v1.MessageRole
-	(RunPhase)(0),                     // 17: whalerein.v1.RunPhase
-	(AttemptOutcome)(0),               // 18: whalerein.v1.AttemptOutcome
-	(BlockKind)(0),                    // 19: whalerein.v1.BlockKind
-	(ToolStage)(0),                    // 20: whalerein.v1.ToolStage
-	(ToolOutcome)(0),                  // 21: whalerein.v1.ToolOutcome
-	(NoticeCategory)(0),               // 22: whalerein.v1.NoticeCategory
-	(NoticeState)(0),                  // 23: whalerein.v1.NoticeState
-	(HistorySource)(0),                // 24: whalerein.v1.HistorySource
-	(MessageReplyState)(0),            // 25: whalerein.v1.MessageReplyState
-	(WaitReason)(0),                   // 26: whalerein.v1.WaitReason
-	(InputKind)(0),                    // 27: whalerein.v1.InputKind
-	(QueuePlacement)(0),               // 28: whalerein.v1.QueuePlacement
-	(QueueAction)(0),                  // 29: whalerein.v1.QueueAction
-	(RouteState)(0),                   // 30: whalerein.v1.RouteState
-	(RouteOutcome)(0),                 // 31: whalerein.v1.RouteOutcome
-	(RevocationState)(0),              // 32: whalerein.v1.RevocationState
-	(EnrollmentState)(0),              // 33: whalerein.v1.EnrollmentState
-	(OperationState)(0),               // 34: whalerein.v1.OperationState
-	(*TransportBudget)(nil),           // 35: whalerein.v1.TransportBudget
-	(*ReceiveAdvertisement)(nil),      // 36: whalerein.v1.ReceiveAdvertisement
-	(*PayloadReference)(nil),          // 37: whalerein.v1.PayloadReference
-	(*RelayObjectReserveRequest)(nil), // 38: whalerein.v1.RelayObjectReserveRequest
-	(*RelayObjectPartIntent)(nil),     // 39: whalerein.v1.RelayObjectPartIntent
-	(*RelayObjectPartGrant)(nil),      // 40: whalerein.v1.RelayObjectPartGrant
-	(*RelayObjectHeader)(nil),         // 41: whalerein.v1.RelayObjectHeader
-	(*RelayObjectReservation)(nil),    // 42: whalerein.v1.RelayObjectReservation
-	(*RelayObjectPartResult)(nil),     // 43: whalerein.v1.RelayObjectPartResult
-	(*RelayObjectFinishRequest)(nil),  // 44: whalerein.v1.RelayObjectFinishRequest
-	(*RelayObjectDownloadPlan)(nil),   // 45: whalerein.v1.RelayObjectDownloadPlan
-	(*RelayObject)(nil),               // 46: whalerein.v1.RelayObject
-	(*RelayObjectDeleteResult)(nil),   // 47: whalerein.v1.RelayObjectDeleteResult
-	(*RequestTransportMetadata)(nil),  // 48: whalerein.v1.RequestTransportMetadata
-	(*CapabilitySet)(nil),             // 49: whalerein.v1.CapabilitySet
-	(*HostRequest)(nil),               // 50: whalerein.v1.HostRequest
-	(*HostResult)(nil),                // 51: whalerein.v1.HostResult
-	(*ErrorResponse)(nil),             // 52: whalerein.v1.ErrorResponse
-	(*RequestReceipt)(nil),            // 53: whalerein.v1.RequestReceipt
-	(*RequestState)(nil),              // 54: whalerein.v1.RequestState
-	(*RequestStateNotice)(nil),        // 55: whalerein.v1.RequestStateNotice
-	(*HostInfo)(nil),                  // 56: whalerein.v1.HostInfo
-	(*HostList)(nil),                  // 57: whalerein.v1.HostList
-	(*PairingInvitationRequest)(nil),  // 58: whalerein.v1.PairingInvitationRequest
-	(*PairingInvitation)(nil),         // 59: whalerein.v1.PairingInvitation
-	(*HostDirectory)(nil),             // 60: whalerein.v1.HostDirectory
-	(*PairingClaimRequest)(nil),       // 61: whalerein.v1.PairingClaimRequest
-	(*PairingClaimResponse)(nil),      // 62: whalerein.v1.PairingClaimResponse
-	(*PairingClaim)(nil),              // 63: whalerein.v1.PairingClaim
-	(*PairingClaimResult)(nil),        // 64: whalerein.v1.PairingClaimResult
-	(*RevocationNotice)(nil),          // 65: whalerein.v1.RevocationNotice
-	(*RevocationAck)(nil),             // 66: whalerein.v1.RevocationAck
-	(*HostReady)(nil),                 // 67: whalerein.v1.HostReady
-	(*HostGrantRevocation)(nil),       // 68: whalerein.v1.HostGrantRevocation
-	(*EncryptedFrame)(nil),            // 69: whalerein.v1.EncryptedFrame
-	(*ChannelHello)(nil),              // 70: whalerein.v1.ChannelHello
-	(*ChannelReady)(nil),              // 71: whalerein.v1.ChannelReady
-	(*PairingHello)(nil),              // 72: whalerein.v1.PairingHello
-	(*PairingHelloReply)(nil),         // 73: whalerein.v1.PairingHelloReply
-	(*PairingFinish)(nil),             // 74: whalerein.v1.PairingFinish
-	(*SelfStatusRequest)(nil),         // 75: whalerein.v1.SelfStatusRequest
-	(*SelfStatus)(nil),                // 76: whalerein.v1.SelfStatus
-	(*RequestPayload)(nil),            // 77: whalerein.v1.RequestPayload
-	(*ResponsePayload)(nil),           // 78: whalerein.v1.ResponsePayload
-	(*GetHostCapabilities)(nil),       // 79: whalerein.v1.GetHostCapabilities
-	(*HostCapabilities)(nil),          // 80: whalerein.v1.HostCapabilities
-	(*ListModels)(nil),                // 81: whalerein.v1.ListModels
-	(*ReadSessionModel)(nil),          // 82: whalerein.v1.ReadSessionModel
-	(*ModelChoice)(nil),               // 83: whalerein.v1.ModelChoice
-	(*ModelEffort)(nil),               // 84: whalerein.v1.ModelEffort
-	(*ModelEntry)(nil),                // 85: whalerein.v1.ModelEntry
-	(*ModelProvider)(nil),             // 86: whalerein.v1.ModelProvider
-	(*ModelProviderFailure)(nil),      // 87: whalerein.v1.ModelProviderFailure
-	(*ModelCatalog)(nil),              // 88: whalerein.v1.ModelCatalog
-	(*SessionModel)(nil),              // 89: whalerein.v1.SessionModel
-	(*SelectSessionModel)(nil),        // 90: whalerein.v1.SelectSessionModel
-	(*ModelSelectionReceipt)(nil),     // 91: whalerein.v1.ModelSelectionReceipt
-	(*ForkSession)(nil),               // 92: whalerein.v1.ForkSession
-	(*CreateSession)(nil),             // 93: whalerein.v1.CreateSession
-	(*LifecycleReceipt)(nil),          // 94: whalerein.v1.LifecycleReceipt
-	(*ListSessions)(nil),              // 95: whalerein.v1.ListSessions
-	(*QuestionOption)(nil),            // 96: whalerein.v1.QuestionOption
-	(*QuestionLocalizedText)(nil),     // 97: whalerein.v1.QuestionLocalizedText
-	(*QuestionSubject)(nil),           // 98: whalerein.v1.QuestionSubject
-	(*QuestionDisplay)(nil),           // 99: whalerein.v1.QuestionDisplay
-	(*QuestionIntent)(nil),            // 100: whalerein.v1.QuestionIntent
-	(*QuestionItem)(nil),              // 101: whalerein.v1.QuestionItem
-	(*QuestionAnswerItem)(nil),        // 102: whalerein.v1.QuestionAnswerItem
-	(*QuestionStamp)(nil),             // 103: whalerein.v1.QuestionStamp
-	(*QuestionDescriptor)(nil),        // 104: whalerein.v1.QuestionDescriptor
-	(*QuestionBatch)(nil),             // 105: whalerein.v1.QuestionBatch
-	(*ListQuestions)(nil),             // 106: whalerein.v1.ListQuestions
-	(*GetQuestion)(nil),               // 107: whalerein.v1.GetQuestion
-	(*QuestionPage)(nil),              // 108: whalerein.v1.QuestionPage
-	(*AnswerQuestion)(nil),            // 109: whalerein.v1.AnswerQuestion
-	(*QuestionReceipt)(nil),           // 110: whalerein.v1.QuestionReceipt
-	(*CancelQuestionAnswer)(nil),      // 111: whalerein.v1.CancelQuestionAnswer
-	(*QuestionCancelReceipt)(nil),     // 112: whalerein.v1.QuestionCancelReceipt
-	(*GetSession)(nil),                // 113: whalerein.v1.GetSession
-	(*GetApproval)(nil),               // 114: whalerein.v1.GetApproval
-	(*ListApprovals)(nil),             // 115: whalerein.v1.ListApprovals
-	(*ApprovalList)(nil),              // 116: whalerein.v1.ApprovalList
-	(*GetCommandResult)(nil),          // 117: whalerein.v1.GetCommandResult
-	(*SendMessage)(nil),               // 118: whalerein.v1.SendMessage
-	(*ImageInput)(nil),                // 119: whalerein.v1.ImageInput
-	(*Interrupt)(nil),                 // 120: whalerein.v1.Interrupt
-	(*ResolveApproval)(nil),           // 121: whalerein.v1.ResolveApproval
-	(*Ping)(nil),                      // 122: whalerein.v1.Ping
-	(*Pong)(nil),                      // 123: whalerein.v1.Pong
-	(*SessionSummary)(nil),            // 124: whalerein.v1.SessionSummary
-	(*SessionList)(nil),               // 125: whalerein.v1.SessionList
-	(*CommandAccepted)(nil),           // 126: whalerein.v1.CommandAccepted
-	(*CommandResult)(nil),             // 127: whalerein.v1.CommandResult
-	(*Approval)(nil),                  // 128: whalerein.v1.Approval
-	(*EventEnvelope)(nil),             // 129: whalerein.v1.EventEnvelope
-	(*EventPayload)(nil),              // 130: whalerein.v1.EventPayload
-	(*WatchClosed)(nil),               // 131: whalerein.v1.WatchClosed
-	(*SessionKey)(nil),                // 132: whalerein.v1.SessionKey
-	(*SourceCapabilities)(nil),        // 133: whalerein.v1.SourceCapabilities
-	(*SourceInstance)(nil),            // 134: whalerein.v1.SourceInstance
-	(*SourceCatalog)(nil),             // 135: whalerein.v1.SourceCatalog
-	(*ListSources)(nil),               // 136: whalerein.v1.ListSources
-	(*GetRuntimeSnapshot)(nil),        // 137: whalerein.v1.GetRuntimeSnapshot
-	(*RuntimeSnapshotView)(nil),       // 138: whalerein.v1.RuntimeSnapshotView
-	(*AttemptRef)(nil),                // 139: whalerein.v1.AttemptRef
-	(*TextContent)(nil),               // 140: whalerein.v1.TextContent
-	(*ReasoningContent)(nil),          // 141: whalerein.v1.ReasoningContent
-	(*LiveBlockDelta)(nil),            // 142: whalerein.v1.LiveBlockDelta
-	(*LiveBlockReset)(nil),            // 143: whalerein.v1.LiveBlockReset
-	(*ToolResultPart)(nil),            // 144: whalerein.v1.ToolResultPart
-	(*ToolActivity)(nil),              // 145: whalerein.v1.ToolActivity
-	(*NoticeContent)(nil),             // 146: whalerein.v1.NoticeContent
-	(*AttachmentContent)(nil),         // 147: whalerein.v1.AttachmentContent
-	(*ContentBlock)(nil),              // 148: whalerein.v1.ContentBlock
-	(*ConversationMessage)(nil),       // 149: whalerein.v1.ConversationMessage
-	(*MessageUpsert)(nil),             // 150: whalerein.v1.MessageUpsert
-	(*HistoryBatch)(nil),              // 151: whalerein.v1.HistoryBatch
-	(*HistoryPageSelection)(nil),      // 152: whalerein.v1.HistoryPageSelection
-	(*CommittedMessageRef)(nil),       // 153: whalerein.v1.CommittedMessageRef
-	(*HistoryRead)(nil),               // 154: whalerein.v1.HistoryRead
-	(*HistoryPage)(nil),               // 155: whalerein.v1.HistoryPage
-	(*AttachmentPolicy)(nil),          // 156: whalerein.v1.AttachmentPolicy
-	(*AttachmentObject)(nil),          // 157: whalerein.v1.AttachmentObject
-	(*AttachmentMetadata)(nil),        // 158: whalerein.v1.AttachmentMetadata
-	(*OpenAttachment)(nil),            // 159: whalerein.v1.OpenAttachment
-	(*OpenAttachmentResult)(nil),      // 160: whalerein.v1.OpenAttachmentResult
-	(*ReadMessageReply)(nil),          // 161: whalerein.v1.ReadMessageReply
-	(*MessageReply)(nil),              // 162: whalerein.v1.MessageReply
-	(*AttemptStarted)(nil),            // 163: whalerein.v1.AttemptStarted
-	(*AttemptEnded)(nil),              // 164: whalerein.v1.AttemptEnded
-	(*LiveFrame)(nil),                 // 165: whalerein.v1.LiveFrame
-	(*SessionState)(nil),              // 166: whalerein.v1.SessionState
-	(*HistoryReset)(nil),              // 167: whalerein.v1.HistoryReset
-	(*SessionUpdate)(nil),             // 168: whalerein.v1.SessionUpdate
-	(*ObservationInterests)(nil),      // 169: whalerein.v1.ObservationInterests
-	(*WatchSession)(nil),              // 170: whalerein.v1.WatchSession
-	(*WatchReady)(nil),                // 171: whalerein.v1.WatchReady
-	(*CheckVersions)(nil),             // 172: whalerein.v1.CheckVersions
-	(*VersionCheck)(nil),              // 173: whalerein.v1.VersionCheck
-	(*VersionChecks)(nil),             // 174: whalerein.v1.VersionChecks
-	(*UnwatchSession)(nil),            // 175: whalerein.v1.UnwatchSession
-	(*WaitSession)(nil),               // 176: whalerein.v1.WaitSession
-	(*CancelSessionWait)(nil),         // 177: whalerein.v1.CancelSessionWait
-	(*ReadWaitState)(nil),             // 178: whalerein.v1.ReadWaitState
-	(*SessionWaitState)(nil),          // 179: whalerein.v1.SessionWaitState
-	(*SessionWaitResult)(nil),         // 180: whalerein.v1.SessionWaitResult
-	(*SessionWaitStateResult)(nil),    // 181: whalerein.v1.SessionWaitStateResult
-	(*ReadPendingQueue)(nil),          // 182: whalerein.v1.ReadPendingQueue
-	(*PendingQueueItem)(nil),          // 183: whalerein.v1.PendingQueueItem
-	(*PendingQueue)(nil),              // 184: whalerein.v1.PendingQueue
-	(*UpdatePendingQueue)(nil),        // 185: whalerein.v1.UpdatePendingQueue
-	(*NodeIdentity)(nil),              // 186: whalerein.v1.NodeIdentity
-	(*NodeReport)(nil),                // 187: whalerein.v1.NodeReport
-	(*NodeReportAck)(nil),             // 188: whalerein.v1.NodeReportAck
-	(*HostRouteAttach)(nil),           // 189: whalerein.v1.HostRouteAttach
-	(*HostRoute)(nil),                 // 190: whalerein.v1.HostRoute
-	(*HostRouteAttachReceipt)(nil),    // 191: whalerein.v1.HostRouteAttachReceipt
-	(*HostRouteClose)(nil),            // 192: whalerein.v1.HostRouteClose
-	(*HostRouteCloseReceipt)(nil),     // 193: whalerein.v1.HostRouteCloseReceipt
-	(*NodeInventory)(nil),             // 194: whalerein.v1.NodeInventory
-	(*NodeDrain)(nil),                 // 195: whalerein.v1.NodeDrain
-	(*NodeInventoryAck)(nil),          // 196: whalerein.v1.NodeInventoryAck
-	(*RouteDiscovery)(nil),            // 197: whalerein.v1.RouteDiscovery
-	(*ScopedAuthority)(nil),           // 198: whalerein.v1.ScopedAuthority
-	(*AuthorityRenewalRequest)(nil),   // 199: whalerein.v1.AuthorityRenewalRequest
-	(*AuthorityRenewalResponse)(nil),  // 200: whalerein.v1.AuthorityRenewalResponse
-	(*AuthorityAcknowledgement)(nil),  // 201: whalerein.v1.AuthorityAcknowledgement
-	(*RevocationStatus)(nil),          // 202: whalerein.v1.RevocationStatus
-	(*ExternalAuthorization)(nil),     // 203: whalerein.v1.ExternalAuthorization
-	(*HostEnrollmentRequest)(nil),     // 204: whalerein.v1.HostEnrollmentRequest
-	(*HostCredential)(nil),            // 205: whalerein.v1.HostCredential
-	(*HostEnrollmentStatus)(nil),      // 206: whalerein.v1.HostEnrollmentStatus
-	(*HostEnrollmentResponse)(nil),    // 207: whalerein.v1.HostEnrollmentResponse
-	(*OperationStatus)(nil),           // 208: whalerein.v1.OperationStatus
-	(*HostClients)(nil),               // 209: whalerein.v1.HostClients
-	(*SessionProof)(nil),              // 210: whalerein.v1.SessionProof
-	nil,                               // 211: whalerein.v1.RevocationNotice.GrantGenerationsEntry
-	nil,                               // 212: whalerein.v1.QuestionLocalizedText.TranslationsEntry
+	(PairingClaimStatus)(0),           // 6: whalerein.v1.PairingClaimStatus
+	(ApprovalState)(0),                // 7: whalerein.v1.ApprovalState
+	(ApprovalDecision)(0),             // 8: whalerein.v1.ApprovalDecision
+	(QuestionAvailability)(0),         // 9: whalerein.v1.QuestionAvailability
+	(RelayEpoch)(0),                   // 10: whalerein.v1.RelayEpoch
+	(TransportProfile)(0),             // 11: whalerein.v1.TransportProfile
+	(PayloadPurpose)(0),               // 12: whalerein.v1.PayloadPurpose
+	(LifecycleDisposition)(0),         // 13: whalerein.v1.LifecycleDisposition
+	(QuestionPhase)(0),                // 14: whalerein.v1.QuestionPhase
+	(SourceAvailability)(0),           // 15: whalerein.v1.SourceAvailability
+	(DeliveryMode)(0),                 // 16: whalerein.v1.DeliveryMode
+	(MessageRole)(0),                  // 17: whalerein.v1.MessageRole
+	(RunPhase)(0),                     // 18: whalerein.v1.RunPhase
+	(AttemptOutcome)(0),               // 19: whalerein.v1.AttemptOutcome
+	(BlockKind)(0),                    // 20: whalerein.v1.BlockKind
+	(ToolStage)(0),                    // 21: whalerein.v1.ToolStage
+	(ToolOutcome)(0),                  // 22: whalerein.v1.ToolOutcome
+	(NoticeCategory)(0),               // 23: whalerein.v1.NoticeCategory
+	(NoticeState)(0),                  // 24: whalerein.v1.NoticeState
+	(HistorySource)(0),                // 25: whalerein.v1.HistorySource
+	(MessageReplyState)(0),            // 26: whalerein.v1.MessageReplyState
+	(WaitReason)(0),                   // 27: whalerein.v1.WaitReason
+	(InputKind)(0),                    // 28: whalerein.v1.InputKind
+	(QueuePlacement)(0),               // 29: whalerein.v1.QueuePlacement
+	(QueueAction)(0),                  // 30: whalerein.v1.QueueAction
+	(RouteState)(0),                   // 31: whalerein.v1.RouteState
+	(RouteOutcome)(0),                 // 32: whalerein.v1.RouteOutcome
+	(RevocationState)(0),              // 33: whalerein.v1.RevocationState
+	(EnrollmentState)(0),              // 34: whalerein.v1.EnrollmentState
+	(OperationState)(0),               // 35: whalerein.v1.OperationState
+	(*TransportBudget)(nil),           // 36: whalerein.v1.TransportBudget
+	(*ReceiveAdvertisement)(nil),      // 37: whalerein.v1.ReceiveAdvertisement
+	(*PayloadReference)(nil),          // 38: whalerein.v1.PayloadReference
+	(*RelayObjectReserveRequest)(nil), // 39: whalerein.v1.RelayObjectReserveRequest
+	(*RelayObjectPartIntent)(nil),     // 40: whalerein.v1.RelayObjectPartIntent
+	(*RelayObjectPartGrant)(nil),      // 41: whalerein.v1.RelayObjectPartGrant
+	(*RelayObjectHeader)(nil),         // 42: whalerein.v1.RelayObjectHeader
+	(*RelayObjectReservation)(nil),    // 43: whalerein.v1.RelayObjectReservation
+	(*RelayObjectPartResult)(nil),     // 44: whalerein.v1.RelayObjectPartResult
+	(*RelayObjectFinishRequest)(nil),  // 45: whalerein.v1.RelayObjectFinishRequest
+	(*RelayObjectDownloadPlan)(nil),   // 46: whalerein.v1.RelayObjectDownloadPlan
+	(*RelayObject)(nil),               // 47: whalerein.v1.RelayObject
+	(*RelayObjectDeleteResult)(nil),   // 48: whalerein.v1.RelayObjectDeleteResult
+	(*RequestTransportMetadata)(nil),  // 49: whalerein.v1.RequestTransportMetadata
+	(*CapabilitySet)(nil),             // 50: whalerein.v1.CapabilitySet
+	(*HostRequest)(nil),               // 51: whalerein.v1.HostRequest
+	(*HostResult)(nil),                // 52: whalerein.v1.HostResult
+	(*ErrorResponse)(nil),             // 53: whalerein.v1.ErrorResponse
+	(*RequestReceipt)(nil),            // 54: whalerein.v1.RequestReceipt
+	(*RequestState)(nil),              // 55: whalerein.v1.RequestState
+	(*RequestStateNotice)(nil),        // 56: whalerein.v1.RequestStateNotice
+	(*HostInfo)(nil),                  // 57: whalerein.v1.HostInfo
+	(*HostList)(nil),                  // 58: whalerein.v1.HostList
+	(*PairingInvitationRequest)(nil),  // 59: whalerein.v1.PairingInvitationRequest
+	(*PairingInvitation)(nil),         // 60: whalerein.v1.PairingInvitation
+	(*HostDirectory)(nil),             // 61: whalerein.v1.HostDirectory
+	(*PairingClaimRequest)(nil),       // 62: whalerein.v1.PairingClaimRequest
+	(*PairingClaimResponse)(nil),      // 63: whalerein.v1.PairingClaimResponse
+	(*PairingClaim)(nil),              // 64: whalerein.v1.PairingClaim
+	(*PairingClaimResult)(nil),        // 65: whalerein.v1.PairingClaimResult
+	(*RevocationNotice)(nil),          // 66: whalerein.v1.RevocationNotice
+	(*RevocationAck)(nil),             // 67: whalerein.v1.RevocationAck
+	(*HostReady)(nil),                 // 68: whalerein.v1.HostReady
+	(*HostGrantRevocation)(nil),       // 69: whalerein.v1.HostGrantRevocation
+	(*EncryptedFrame)(nil),            // 70: whalerein.v1.EncryptedFrame
+	(*ChannelHello)(nil),              // 71: whalerein.v1.ChannelHello
+	(*ChannelReady)(nil),              // 72: whalerein.v1.ChannelReady
+	(*PairingHello)(nil),              // 73: whalerein.v1.PairingHello
+	(*PairingHelloReply)(nil),         // 74: whalerein.v1.PairingHelloReply
+	(*PairingFinish)(nil),             // 75: whalerein.v1.PairingFinish
+	(*SelfStatusRequest)(nil),         // 76: whalerein.v1.SelfStatusRequest
+	(*SelfStatus)(nil),                // 77: whalerein.v1.SelfStatus
+	(*RequestPayload)(nil),            // 78: whalerein.v1.RequestPayload
+	(*ResponsePayload)(nil),           // 79: whalerein.v1.ResponsePayload
+	(*GetHostCapabilities)(nil),       // 80: whalerein.v1.GetHostCapabilities
+	(*HostCapabilities)(nil),          // 81: whalerein.v1.HostCapabilities
+	(*ListModels)(nil),                // 82: whalerein.v1.ListModels
+	(*ReadSessionModel)(nil),          // 83: whalerein.v1.ReadSessionModel
+	(*ModelChoice)(nil),               // 84: whalerein.v1.ModelChoice
+	(*ModelEffort)(nil),               // 85: whalerein.v1.ModelEffort
+	(*ModelEntry)(nil),                // 86: whalerein.v1.ModelEntry
+	(*ModelProvider)(nil),             // 87: whalerein.v1.ModelProvider
+	(*ModelProviderFailure)(nil),      // 88: whalerein.v1.ModelProviderFailure
+	(*ModelCatalog)(nil),              // 89: whalerein.v1.ModelCatalog
+	(*SessionModel)(nil),              // 90: whalerein.v1.SessionModel
+	(*SelectSessionModel)(nil),        // 91: whalerein.v1.SelectSessionModel
+	(*ModelSelectionReceipt)(nil),     // 92: whalerein.v1.ModelSelectionReceipt
+	(*ForkSession)(nil),               // 93: whalerein.v1.ForkSession
+	(*CreateSession)(nil),             // 94: whalerein.v1.CreateSession
+	(*LifecycleReceipt)(nil),          // 95: whalerein.v1.LifecycleReceipt
+	(*ListSessions)(nil),              // 96: whalerein.v1.ListSessions
+	(*QuestionOption)(nil),            // 97: whalerein.v1.QuestionOption
+	(*QuestionLocalizedText)(nil),     // 98: whalerein.v1.QuestionLocalizedText
+	(*QuestionSubject)(nil),           // 99: whalerein.v1.QuestionSubject
+	(*QuestionDisplay)(nil),           // 100: whalerein.v1.QuestionDisplay
+	(*QuestionIntent)(nil),            // 101: whalerein.v1.QuestionIntent
+	(*QuestionItem)(nil),              // 102: whalerein.v1.QuestionItem
+	(*QuestionAnswerItem)(nil),        // 103: whalerein.v1.QuestionAnswerItem
+	(*QuestionStamp)(nil),             // 104: whalerein.v1.QuestionStamp
+	(*QuestionDescriptor)(nil),        // 105: whalerein.v1.QuestionDescriptor
+	(*QuestionBatch)(nil),             // 106: whalerein.v1.QuestionBatch
+	(*ListQuestions)(nil),             // 107: whalerein.v1.ListQuestions
+	(*GetQuestion)(nil),               // 108: whalerein.v1.GetQuestion
+	(*QuestionPage)(nil),              // 109: whalerein.v1.QuestionPage
+	(*AnswerQuestion)(nil),            // 110: whalerein.v1.AnswerQuestion
+	(*QuestionReceipt)(nil),           // 111: whalerein.v1.QuestionReceipt
+	(*CancelQuestionAnswer)(nil),      // 112: whalerein.v1.CancelQuestionAnswer
+	(*QuestionCancelReceipt)(nil),     // 113: whalerein.v1.QuestionCancelReceipt
+	(*GetSession)(nil),                // 114: whalerein.v1.GetSession
+	(*GetApproval)(nil),               // 115: whalerein.v1.GetApproval
+	(*ListApprovals)(nil),             // 116: whalerein.v1.ListApprovals
+	(*ApprovalList)(nil),              // 117: whalerein.v1.ApprovalList
+	(*GetCommandResult)(nil),          // 118: whalerein.v1.GetCommandResult
+	(*SendMessage)(nil),               // 119: whalerein.v1.SendMessage
+	(*ImageInput)(nil),                // 120: whalerein.v1.ImageInput
+	(*Interrupt)(nil),                 // 121: whalerein.v1.Interrupt
+	(*ResolveApproval)(nil),           // 122: whalerein.v1.ResolveApproval
+	(*Ping)(nil),                      // 123: whalerein.v1.Ping
+	(*Pong)(nil),                      // 124: whalerein.v1.Pong
+	(*SessionSummary)(nil),            // 125: whalerein.v1.SessionSummary
+	(*SessionList)(nil),               // 126: whalerein.v1.SessionList
+	(*CommandAccepted)(nil),           // 127: whalerein.v1.CommandAccepted
+	(*CommandResult)(nil),             // 128: whalerein.v1.CommandResult
+	(*Approval)(nil),                  // 129: whalerein.v1.Approval
+	(*EventEnvelope)(nil),             // 130: whalerein.v1.EventEnvelope
+	(*EventPayload)(nil),              // 131: whalerein.v1.EventPayload
+	(*WatchClosed)(nil),               // 132: whalerein.v1.WatchClosed
+	(*SessionKey)(nil),                // 133: whalerein.v1.SessionKey
+	(*SourceCapabilities)(nil),        // 134: whalerein.v1.SourceCapabilities
+	(*SourceInstance)(nil),            // 135: whalerein.v1.SourceInstance
+	(*SourceCatalog)(nil),             // 136: whalerein.v1.SourceCatalog
+	(*ListSources)(nil),               // 137: whalerein.v1.ListSources
+	(*GetRuntimeSnapshot)(nil),        // 138: whalerein.v1.GetRuntimeSnapshot
+	(*RuntimeSnapshotView)(nil),       // 139: whalerein.v1.RuntimeSnapshotView
+	(*AttemptRef)(nil),                // 140: whalerein.v1.AttemptRef
+	(*TextContent)(nil),               // 141: whalerein.v1.TextContent
+	(*ReasoningContent)(nil),          // 142: whalerein.v1.ReasoningContent
+	(*LiveBlockDelta)(nil),            // 143: whalerein.v1.LiveBlockDelta
+	(*LiveBlockReset)(nil),            // 144: whalerein.v1.LiveBlockReset
+	(*ToolResultPart)(nil),            // 145: whalerein.v1.ToolResultPart
+	(*ToolActivity)(nil),              // 146: whalerein.v1.ToolActivity
+	(*NoticeContent)(nil),             // 147: whalerein.v1.NoticeContent
+	(*AttachmentContent)(nil),         // 148: whalerein.v1.AttachmentContent
+	(*ContentBlock)(nil),              // 149: whalerein.v1.ContentBlock
+	(*ConversationMessage)(nil),       // 150: whalerein.v1.ConversationMessage
+	(*MessageUpsert)(nil),             // 151: whalerein.v1.MessageUpsert
+	(*HistoryBatch)(nil),              // 152: whalerein.v1.HistoryBatch
+	(*HistoryPageSelection)(nil),      // 153: whalerein.v1.HistoryPageSelection
+	(*CommittedMessageRef)(nil),       // 154: whalerein.v1.CommittedMessageRef
+	(*HistoryRead)(nil),               // 155: whalerein.v1.HistoryRead
+	(*HistoryPage)(nil),               // 156: whalerein.v1.HistoryPage
+	(*AttachmentPolicy)(nil),          // 157: whalerein.v1.AttachmentPolicy
+	(*AttachmentObject)(nil),          // 158: whalerein.v1.AttachmentObject
+	(*AttachmentMetadata)(nil),        // 159: whalerein.v1.AttachmentMetadata
+	(*OpenAttachment)(nil),            // 160: whalerein.v1.OpenAttachment
+	(*OpenAttachmentResult)(nil),      // 161: whalerein.v1.OpenAttachmentResult
+	(*ReadMessageReply)(nil),          // 162: whalerein.v1.ReadMessageReply
+	(*MessageReply)(nil),              // 163: whalerein.v1.MessageReply
+	(*AttemptStarted)(nil),            // 164: whalerein.v1.AttemptStarted
+	(*AttemptEnded)(nil),              // 165: whalerein.v1.AttemptEnded
+	(*LiveFrame)(nil),                 // 166: whalerein.v1.LiveFrame
+	(*SessionState)(nil),              // 167: whalerein.v1.SessionState
+	(*HistoryReset)(nil),              // 168: whalerein.v1.HistoryReset
+	(*SessionUpdate)(nil),             // 169: whalerein.v1.SessionUpdate
+	(*ObservationInterests)(nil),      // 170: whalerein.v1.ObservationInterests
+	(*WatchSession)(nil),              // 171: whalerein.v1.WatchSession
+	(*WatchReady)(nil),                // 172: whalerein.v1.WatchReady
+	(*CheckVersions)(nil),             // 173: whalerein.v1.CheckVersions
+	(*VersionCheck)(nil),              // 174: whalerein.v1.VersionCheck
+	(*VersionChecks)(nil),             // 175: whalerein.v1.VersionChecks
+	(*UnwatchSession)(nil),            // 176: whalerein.v1.UnwatchSession
+	(*WaitSession)(nil),               // 177: whalerein.v1.WaitSession
+	(*CancelSessionWait)(nil),         // 178: whalerein.v1.CancelSessionWait
+	(*ReadWaitState)(nil),             // 179: whalerein.v1.ReadWaitState
+	(*SessionWaitState)(nil),          // 180: whalerein.v1.SessionWaitState
+	(*SessionWaitResult)(nil),         // 181: whalerein.v1.SessionWaitResult
+	(*SessionWaitStateResult)(nil),    // 182: whalerein.v1.SessionWaitStateResult
+	(*ReadPendingQueue)(nil),          // 183: whalerein.v1.ReadPendingQueue
+	(*PendingQueueItem)(nil),          // 184: whalerein.v1.PendingQueueItem
+	(*PendingQueue)(nil),              // 185: whalerein.v1.PendingQueue
+	(*UpdatePendingQueue)(nil),        // 186: whalerein.v1.UpdatePendingQueue
+	(*NodeIdentity)(nil),              // 187: whalerein.v1.NodeIdentity
+	(*NodeReport)(nil),                // 188: whalerein.v1.NodeReport
+	(*NodeReportAck)(nil),             // 189: whalerein.v1.NodeReportAck
+	(*HostRouteAttach)(nil),           // 190: whalerein.v1.HostRouteAttach
+	(*HostRoute)(nil),                 // 191: whalerein.v1.HostRoute
+	(*HostRouteAttachReceipt)(nil),    // 192: whalerein.v1.HostRouteAttachReceipt
+	(*HostRouteClose)(nil),            // 193: whalerein.v1.HostRouteClose
+	(*HostRouteCloseReceipt)(nil),     // 194: whalerein.v1.HostRouteCloseReceipt
+	(*NodeInventory)(nil),             // 195: whalerein.v1.NodeInventory
+	(*NodeDrain)(nil),                 // 196: whalerein.v1.NodeDrain
+	(*NodeInventoryAck)(nil),          // 197: whalerein.v1.NodeInventoryAck
+	(*RouteDiscovery)(nil),            // 198: whalerein.v1.RouteDiscovery
+	(*ScopedAuthority)(nil),           // 199: whalerein.v1.ScopedAuthority
+	(*AuthorityRenewalRequest)(nil),   // 200: whalerein.v1.AuthorityRenewalRequest
+	(*AuthorityRenewalResponse)(nil),  // 201: whalerein.v1.AuthorityRenewalResponse
+	(*AuthorityAcknowledgement)(nil),  // 202: whalerein.v1.AuthorityAcknowledgement
+	(*RevocationStatus)(nil),          // 203: whalerein.v1.RevocationStatus
+	(*ExternalAuthorization)(nil),     // 204: whalerein.v1.ExternalAuthorization
+	(*HostEnrollmentRequest)(nil),     // 205: whalerein.v1.HostEnrollmentRequest
+	(*HostCredential)(nil),            // 206: whalerein.v1.HostCredential
+	(*HostEnrollmentStatus)(nil),      // 207: whalerein.v1.HostEnrollmentStatus
+	(*HostEnrollmentResponse)(nil),    // 208: whalerein.v1.HostEnrollmentResponse
+	(*OperationStatus)(nil),           // 209: whalerein.v1.OperationStatus
+	(*HostClients)(nil),               // 210: whalerein.v1.HostClients
+	(*SessionProof)(nil),              // 211: whalerein.v1.SessionProof
+	nil,                               // 212: whalerein.v1.RevocationNotice.GrantGenerationsEntry
+	nil,                               // 213: whalerein.v1.QuestionLocalizedText.TranslationsEntry
 }
 var file_whalerein_proto_depIdxs = []int32{
-	10,  // 0: whalerein.v1.ReceiveAdvertisement.profile:type_name -> whalerein.v1.TransportProfile
-	35,  // 1: whalerein.v1.ReceiveAdvertisement.budget:type_name -> whalerein.v1.TransportBudget
-	11,  // 2: whalerein.v1.PayloadReference.purpose:type_name -> whalerein.v1.PayloadPurpose
-	11,  // 3: whalerein.v1.RelayObjectReserveRequest.purpose:type_name -> whalerein.v1.PayloadPurpose
-	39,  // 4: whalerein.v1.RelayObjectReserveRequest.part_intents:type_name -> whalerein.v1.RelayObjectPartIntent
-	41,  // 5: whalerein.v1.RelayObjectPartGrant.headers:type_name -> whalerein.v1.RelayObjectHeader
-	40,  // 6: whalerein.v1.RelayObjectReservation.upload_parts:type_name -> whalerein.v1.RelayObjectPartGrant
-	43,  // 7: whalerein.v1.RelayObjectFinishRequest.completed_parts:type_name -> whalerein.v1.RelayObjectPartResult
-	41,  // 8: whalerein.v1.RelayObjectDownloadPlan.headers:type_name -> whalerein.v1.RelayObjectHeader
-	11,  // 9: whalerein.v1.RelayObject.purpose:type_name -> whalerein.v1.PayloadPurpose
+	11,  // 0: whalerein.v1.ReceiveAdvertisement.profile:type_name -> whalerein.v1.TransportProfile
+	36,  // 1: whalerein.v1.ReceiveAdvertisement.budget:type_name -> whalerein.v1.TransportBudget
+	12,  // 2: whalerein.v1.PayloadReference.purpose:type_name -> whalerein.v1.PayloadPurpose
+	12,  // 3: whalerein.v1.RelayObjectReserveRequest.purpose:type_name -> whalerein.v1.PayloadPurpose
+	40,  // 4: whalerein.v1.RelayObjectReserveRequest.part_intents:type_name -> whalerein.v1.RelayObjectPartIntent
+	42,  // 5: whalerein.v1.RelayObjectPartGrant.headers:type_name -> whalerein.v1.RelayObjectHeader
+	41,  // 6: whalerein.v1.RelayObjectReservation.upload_parts:type_name -> whalerein.v1.RelayObjectPartGrant
+	44,  // 7: whalerein.v1.RelayObjectFinishRequest.completed_parts:type_name -> whalerein.v1.RelayObjectPartResult
+	42,  // 8: whalerein.v1.RelayObjectDownloadPlan.headers:type_name -> whalerein.v1.RelayObjectHeader
+	12,  // 9: whalerein.v1.RelayObject.purpose:type_name -> whalerein.v1.PayloadPurpose
 	3,   // 10: whalerein.v1.CapabilitySet.capabilities:type_name -> whalerein.v1.Capability
 	1,   // 11: whalerein.v1.HostRequest.kind:type_name -> whalerein.v1.RequestKind
-	48,  // 12: whalerein.v1.HostRequest.transport:type_name -> whalerein.v1.RequestTransportMetadata
-	37,  // 13: whalerein.v1.HostRequest.body_reference:type_name -> whalerein.v1.PayloadReference
+	49,  // 12: whalerein.v1.HostRequest.transport:type_name -> whalerein.v1.RequestTransportMetadata
+	38,  // 13: whalerein.v1.HostRequest.body_reference:type_name -> whalerein.v1.PayloadReference
 	0,   // 14: whalerein.v1.HostResult.status:type_name -> whalerein.v1.OnlineStatus
 	2,   // 15: whalerein.v1.HostResult.error_code:type_name -> whalerein.v1.ErrorCode
-	37,  // 16: whalerein.v1.HostResult.result_reference:type_name -> whalerein.v1.PayloadReference
+	38,  // 16: whalerein.v1.HostResult.result_reference:type_name -> whalerein.v1.PayloadReference
 	2,   // 17: whalerein.v1.ErrorResponse.code:type_name -> whalerein.v1.ErrorCode
 	0,   // 18: whalerein.v1.RequestReceipt.status:type_name -> whalerein.v1.OnlineStatus
 	0,   // 19: whalerein.v1.RequestState.status:type_name -> whalerein.v1.OnlineStatus
 	2,   // 20: whalerein.v1.RequestState.error_code:type_name -> whalerein.v1.ErrorCode
-	37,  // 21: whalerein.v1.RequestState.result_reference:type_name -> whalerein.v1.PayloadReference
+	38,  // 21: whalerein.v1.RequestState.result_reference:type_name -> whalerein.v1.PayloadReference
 	0,   // 22: whalerein.v1.RequestStateNotice.status:type_name -> whalerein.v1.OnlineStatus
-	37,  // 23: whalerein.v1.RequestStateNotice.result_reference:type_name -> whalerein.v1.PayloadReference
-	56,  // 24: whalerein.v1.HostList.hosts:type_name -> whalerein.v1.HostInfo
+	38,  // 23: whalerein.v1.RequestStateNotice.result_reference:type_name -> whalerein.v1.PayloadReference
+	57,  // 24: whalerein.v1.HostList.hosts:type_name -> whalerein.v1.HostInfo
 	5,   // 25: whalerein.v1.PairingClaimRequest.phase:type_name -> whalerein.v1.PairingPhase
 	5,   // 26: whalerein.v1.PairingClaimResponse.phase:type_name -> whalerein.v1.PairingPhase
-	5,   // 27: whalerein.v1.PairingClaim.phase:type_name -> whalerein.v1.PairingPhase
-	211, // 28: whalerein.v1.RevocationNotice.grant_generations:type_name -> whalerein.v1.RevocationNotice.GrantGenerationsEntry
-	36,  // 29: whalerein.v1.HostReady.receive:type_name -> whalerein.v1.ReceiveAdvertisement
-	49,  // 30: whalerein.v1.ChannelHello.capabilities:type_name -> whalerein.v1.CapabilitySet
-	36,  // 31: whalerein.v1.ChannelHello.receive:type_name -> whalerein.v1.ReceiveAdvertisement
-	49,  // 32: whalerein.v1.ChannelReady.capabilities:type_name -> whalerein.v1.CapabilitySet
-	36,  // 33: whalerein.v1.ChannelReady.receive:type_name -> whalerein.v1.ReceiveAdvertisement
-	49,  // 34: whalerein.v1.PairingHello.capabilities:type_name -> whalerein.v1.CapabilitySet
-	49,  // 35: whalerein.v1.PairingHelloReply.capabilities:type_name -> whalerein.v1.CapabilitySet
-	95,  // 36: whalerein.v1.RequestPayload.list_sessions:type_name -> whalerein.v1.ListSessions
-	113, // 37: whalerein.v1.RequestPayload.get_session:type_name -> whalerein.v1.GetSession
-	114, // 38: whalerein.v1.RequestPayload.get_approval:type_name -> whalerein.v1.GetApproval
-	117, // 39: whalerein.v1.RequestPayload.get_command_result:type_name -> whalerein.v1.GetCommandResult
-	118, // 40: whalerein.v1.RequestPayload.send_message:type_name -> whalerein.v1.SendMessage
-	120, // 41: whalerein.v1.RequestPayload.interrupt:type_name -> whalerein.v1.Interrupt
-	121, // 42: whalerein.v1.RequestPayload.resolve_approval:type_name -> whalerein.v1.ResolveApproval
-	122, // 43: whalerein.v1.RequestPayload.ping:type_name -> whalerein.v1.Ping
-	115, // 44: whalerein.v1.RequestPayload.list_approvals:type_name -> whalerein.v1.ListApprovals
-	154, // 45: whalerein.v1.RequestPayload.read_history:type_name -> whalerein.v1.HistoryRead
-	170, // 46: whalerein.v1.RequestPayload.watch_session:type_name -> whalerein.v1.WatchSession
-	172, // 47: whalerein.v1.RequestPayload.check_versions:type_name -> whalerein.v1.CheckVersions
-	175, // 48: whalerein.v1.RequestPayload.unwatch_session:type_name -> whalerein.v1.UnwatchSession
-	161, // 49: whalerein.v1.RequestPayload.read_message_reply:type_name -> whalerein.v1.ReadMessageReply
-	79,  // 50: whalerein.v1.RequestPayload.get_host_capabilities:type_name -> whalerein.v1.GetHostCapabilities
-	81,  // 51: whalerein.v1.RequestPayload.list_models:type_name -> whalerein.v1.ListModels
-	82,  // 52: whalerein.v1.RequestPayload.read_session_model:type_name -> whalerein.v1.ReadSessionModel
-	90,  // 53: whalerein.v1.RequestPayload.select_session_model:type_name -> whalerein.v1.SelectSessionModel
-	176, // 54: whalerein.v1.RequestPayload.wait_session:type_name -> whalerein.v1.WaitSession
-	177, // 55: whalerein.v1.RequestPayload.cancel_session_wait:type_name -> whalerein.v1.CancelSessionWait
-	178, // 56: whalerein.v1.RequestPayload.read_wait_state:type_name -> whalerein.v1.ReadWaitState
-	93,  // 57: whalerein.v1.RequestPayload.create_session:type_name -> whalerein.v1.CreateSession
-	182, // 58: whalerein.v1.RequestPayload.read_pending_queue:type_name -> whalerein.v1.ReadPendingQueue
-	185, // 59: whalerein.v1.RequestPayload.update_pending_queue:type_name -> whalerein.v1.UpdatePendingQueue
-	106, // 60: whalerein.v1.RequestPayload.list_questions:type_name -> whalerein.v1.ListQuestions
-	107, // 61: whalerein.v1.RequestPayload.get_question:type_name -> whalerein.v1.GetQuestion
-	109, // 62: whalerein.v1.RequestPayload.answer_question:type_name -> whalerein.v1.AnswerQuestion
-	111, // 63: whalerein.v1.RequestPayload.cancel_question_answer:type_name -> whalerein.v1.CancelQuestionAnswer
-	92,  // 64: whalerein.v1.RequestPayload.fork_session:type_name -> whalerein.v1.ForkSession
-	159, // 65: whalerein.v1.RequestPayload.open_attachment:type_name -> whalerein.v1.OpenAttachment
-	136, // 66: whalerein.v1.RequestPayload.list_sources:type_name -> whalerein.v1.ListSources
-	137, // 67: whalerein.v1.RequestPayload.get_runtime_snapshot:type_name -> whalerein.v1.GetRuntimeSnapshot
-	125, // 68: whalerein.v1.ResponsePayload.session_list:type_name -> whalerein.v1.SessionList
-	128, // 69: whalerein.v1.ResponsePayload.approval:type_name -> whalerein.v1.Approval
-	126, // 70: whalerein.v1.ResponsePayload.command_accepted:type_name -> whalerein.v1.CommandAccepted
-	127, // 71: whalerein.v1.ResponsePayload.command_result:type_name -> whalerein.v1.CommandResult
-	123, // 72: whalerein.v1.ResponsePayload.pong:type_name -> whalerein.v1.Pong
-	116, // 73: whalerein.v1.ResponsePayload.approval_list:type_name -> whalerein.v1.ApprovalList
-	155, // 74: whalerein.v1.ResponsePayload.history_page:type_name -> whalerein.v1.HistoryPage
-	171, // 75: whalerein.v1.ResponsePayload.watch_ready:type_name -> whalerein.v1.WatchReady
-	174, // 76: whalerein.v1.ResponsePayload.version_checks:type_name -> whalerein.v1.VersionChecks
-	124, // 77: whalerein.v1.ResponsePayload.session_info:type_name -> whalerein.v1.SessionSummary
-	162, // 78: whalerein.v1.ResponsePayload.message_reply:type_name -> whalerein.v1.MessageReply
-	80,  // 79: whalerein.v1.ResponsePayload.host_capabilities:type_name -> whalerein.v1.HostCapabilities
-	88,  // 80: whalerein.v1.ResponsePayload.model_catalog:type_name -> whalerein.v1.ModelCatalog
-	89,  // 81: whalerein.v1.ResponsePayload.session_model:type_name -> whalerein.v1.SessionModel
-	91,  // 82: whalerein.v1.ResponsePayload.model_selection_receipt:type_name -> whalerein.v1.ModelSelectionReceipt
-	180, // 83: whalerein.v1.ResponsePayload.session_wait_result:type_name -> whalerein.v1.SessionWaitResult
-	181, // 84: whalerein.v1.ResponsePayload.session_wait_state_result:type_name -> whalerein.v1.SessionWaitStateResult
-	94,  // 85: whalerein.v1.ResponsePayload.lifecycle_receipt:type_name -> whalerein.v1.LifecycleReceipt
-	184, // 86: whalerein.v1.ResponsePayload.pending_queue:type_name -> whalerein.v1.PendingQueue
-	108, // 87: whalerein.v1.ResponsePayload.question_page:type_name -> whalerein.v1.QuestionPage
-	105, // 88: whalerein.v1.ResponsePayload.question_batch:type_name -> whalerein.v1.QuestionBatch
-	110, // 89: whalerein.v1.ResponsePayload.question_receipt:type_name -> whalerein.v1.QuestionReceipt
-	112, // 90: whalerein.v1.ResponsePayload.question_cancel_receipt:type_name -> whalerein.v1.QuestionCancelReceipt
-	160, // 91: whalerein.v1.ResponsePayload.open_attachment_result:type_name -> whalerein.v1.OpenAttachmentResult
-	135, // 92: whalerein.v1.ResponsePayload.source_catalog:type_name -> whalerein.v1.SourceCatalog
-	138, // 93: whalerein.v1.ResponsePayload.runtime_snapshot:type_name -> whalerein.v1.RuntimeSnapshotView
-	2,   // 94: whalerein.v1.ResponsePayload.error_code:type_name -> whalerein.v1.ErrorCode
-	84,  // 95: whalerein.v1.ModelEntry.efforts:type_name -> whalerein.v1.ModelEffort
-	85,  // 96: whalerein.v1.ModelProvider.models:type_name -> whalerein.v1.ModelEntry
-	2,   // 97: whalerein.v1.ModelProviderFailure.code:type_name -> whalerein.v1.ErrorCode
-	83,  // 98: whalerein.v1.ModelCatalog.default_selection:type_name -> whalerein.v1.ModelChoice
-	86,  // 99: whalerein.v1.ModelCatalog.groups:type_name -> whalerein.v1.ModelProvider
-	87,  // 100: whalerein.v1.ModelCatalog.failures:type_name -> whalerein.v1.ModelProviderFailure
-	83,  // 101: whalerein.v1.SessionModel.pending:type_name -> whalerein.v1.ModelChoice
-	83,  // 102: whalerein.v1.SessionModel.last_used:type_name -> whalerein.v1.ModelChoice
-	83,  // 103: whalerein.v1.SessionModel.default_selection:type_name -> whalerein.v1.ModelChoice
-	83,  // 104: whalerein.v1.SessionModel.next:type_name -> whalerein.v1.ModelChoice
-	83,  // 105: whalerein.v1.ModelSelectionReceipt.selected:type_name -> whalerein.v1.ModelChoice
-	12,  // 106: whalerein.v1.LifecycleReceipt.disposition:type_name -> whalerein.v1.LifecycleDisposition
-	212, // 107: whalerein.v1.QuestionLocalizedText.translations:type_name -> whalerein.v1.QuestionLocalizedText.TranslationsEntry
-	97,  // 108: whalerein.v1.QuestionDisplay.question:type_name -> whalerein.v1.QuestionLocalizedText
-	97,  // 109: whalerein.v1.QuestionDisplay.detail:type_name -> whalerein.v1.QuestionLocalizedText
-	97,  // 110: whalerein.v1.QuestionDisplay.approve:type_name -> whalerein.v1.QuestionLocalizedText
-	98,  // 111: whalerein.v1.QuestionIntent.subject:type_name -> whalerein.v1.QuestionSubject
-	99,  // 112: whalerein.v1.QuestionIntent.display:type_name -> whalerein.v1.QuestionDisplay
-	96,  // 113: whalerein.v1.QuestionItem.options:type_name -> whalerein.v1.QuestionOption
-	100, // 114: whalerein.v1.QuestionItem.intent:type_name -> whalerein.v1.QuestionIntent
-	8,   // 115: whalerein.v1.QuestionDescriptor.availability:type_name -> whalerein.v1.QuestionAvailability
-	103, // 116: whalerein.v1.QuestionDescriptor.stamp:type_name -> whalerein.v1.QuestionStamp
-	13,  // 117: whalerein.v1.QuestionBatch.phase:type_name -> whalerein.v1.QuestionPhase
-	101, // 118: whalerein.v1.QuestionBatch.questions:type_name -> whalerein.v1.QuestionItem
-	105, // 119: whalerein.v1.QuestionPage.batches:type_name -> whalerein.v1.QuestionBatch
-	103, // 120: whalerein.v1.QuestionPage.stamp:type_name -> whalerein.v1.QuestionStamp
-	13,  // 121: whalerein.v1.AnswerQuestion.expected_phase:type_name -> whalerein.v1.QuestionPhase
-	102, // 122: whalerein.v1.AnswerQuestion.answers:type_name -> whalerein.v1.QuestionAnswerItem
-	13,  // 123: whalerein.v1.QuestionReceipt.phase:type_name -> whalerein.v1.QuestionPhase
-	128, // 124: whalerein.v1.ApprovalList.approvals:type_name -> whalerein.v1.Approval
-	15,  // 125: whalerein.v1.SendMessage.delivery_mode:type_name -> whalerein.v1.DeliveryMode
-	119, // 126: whalerein.v1.SendMessage.images:type_name -> whalerein.v1.ImageInput
-	7,   // 127: whalerein.v1.ResolveApproval.decision:type_name -> whalerein.v1.ApprovalDecision
-	133, // 128: whalerein.v1.SessionSummary.source_capabilities:type_name -> whalerein.v1.SourceCapabilities
-	124, // 129: whalerein.v1.SessionList.sessions:type_name -> whalerein.v1.SessionSummary
-	0,   // 130: whalerein.v1.CommandResult.status:type_name -> whalerein.v1.OnlineStatus
-	2,   // 131: whalerein.v1.CommandResult.error_code:type_name -> whalerein.v1.ErrorCode
-	6,   // 132: whalerein.v1.Approval.state:type_name -> whalerein.v1.ApprovalState
-	7,   // 133: whalerein.v1.Approval.decision:type_name -> whalerein.v1.ApprovalDecision
-	4,   // 134: whalerein.v1.Approval.review_availability:type_name -> whalerein.v1.ApprovalReviewAvailability
-	37,  // 135: whalerein.v1.EventEnvelope.payload_reference:type_name -> whalerein.v1.PayloadReference
-	168, // 136: whalerein.v1.EventPayload.update:type_name -> whalerein.v1.SessionUpdate
-	131, // 137: whalerein.v1.EventPayload.watch_closed:type_name -> whalerein.v1.WatchClosed
-	132, // 138: whalerein.v1.WatchClosed.session:type_name -> whalerein.v1.SessionKey
-	15,  // 139: whalerein.v1.SourceCapabilities.delivery_modes:type_name -> whalerein.v1.DeliveryMode
-	14,  // 140: whalerein.v1.SourceInstance.availability:type_name -> whalerein.v1.SourceAvailability
-	133, // 141: whalerein.v1.SourceInstance.capabilities:type_name -> whalerein.v1.SourceCapabilities
-	134, // 142: whalerein.v1.SourceCatalog.instances:type_name -> whalerein.v1.SourceInstance
-	19,  // 143: whalerein.v1.LiveBlockDelta.kind:type_name -> whalerein.v1.BlockKind
-	19,  // 144: whalerein.v1.LiveBlockReset.kind:type_name -> whalerein.v1.BlockKind
-	140, // 145: whalerein.v1.ToolResultPart.text:type_name -> whalerein.v1.TextContent
-	147, // 146: whalerein.v1.ToolResultPart.attachment:type_name -> whalerein.v1.AttachmentContent
-	20,  // 147: whalerein.v1.ToolActivity.stages:type_name -> whalerein.v1.ToolStage
-	144, // 148: whalerein.v1.ToolActivity.result:type_name -> whalerein.v1.ToolResultPart
-	21,  // 149: whalerein.v1.ToolActivity.outcome:type_name -> whalerein.v1.ToolOutcome
-	22,  // 150: whalerein.v1.NoticeContent.category:type_name -> whalerein.v1.NoticeCategory
-	23,  // 151: whalerein.v1.NoticeContent.state:type_name -> whalerein.v1.NoticeState
-	140, // 152: whalerein.v1.ContentBlock.text:type_name -> whalerein.v1.TextContent
-	145, // 153: whalerein.v1.ContentBlock.tool_activity:type_name -> whalerein.v1.ToolActivity
-	146, // 154: whalerein.v1.ContentBlock.notice:type_name -> whalerein.v1.NoticeContent
-	147, // 155: whalerein.v1.ContentBlock.attachment:type_name -> whalerein.v1.AttachmentContent
-	141, // 156: whalerein.v1.ContentBlock.reasoning:type_name -> whalerein.v1.ReasoningContent
-	16,  // 157: whalerein.v1.ConversationMessage.role:type_name -> whalerein.v1.MessageRole
-	148, // 158: whalerein.v1.ConversationMessage.blocks:type_name -> whalerein.v1.ContentBlock
-	149, // 159: whalerein.v1.MessageUpsert.message:type_name -> whalerein.v1.ConversationMessage
-	139, // 160: whalerein.v1.MessageUpsert.origin:type_name -> whalerein.v1.AttemptRef
-	150, // 161: whalerein.v1.HistoryBatch.changes:type_name -> whalerein.v1.MessageUpsert
-	132, // 162: whalerein.v1.CommittedMessageRef.session:type_name -> whalerein.v1.SessionKey
-	152, // 163: whalerein.v1.HistoryRead.page:type_name -> whalerein.v1.HistoryPageSelection
-	153, // 164: whalerein.v1.HistoryRead.exact:type_name -> whalerein.v1.CommittedMessageRef
-	24,  // 165: whalerein.v1.HistoryRead.source:type_name -> whalerein.v1.HistorySource
-	132, // 166: whalerein.v1.HistoryPage.session:type_name -> whalerein.v1.SessionKey
-	151, // 167: whalerein.v1.HistoryPage.batch:type_name -> whalerein.v1.HistoryBatch
-	24,  // 168: whalerein.v1.HistoryPage.source:type_name -> whalerein.v1.HistorySource
-	37,  // 169: whalerein.v1.AttachmentObject.object:type_name -> whalerein.v1.PayloadReference
-	132, // 170: whalerein.v1.AttachmentMetadata.session:type_name -> whalerein.v1.SessionKey
-	156, // 171: whalerein.v1.AttachmentMetadata.policy:type_name -> whalerein.v1.AttachmentPolicy
-	157, // 172: whalerein.v1.AttachmentMetadata.object:type_name -> whalerein.v1.AttachmentObject
-	132, // 173: whalerein.v1.OpenAttachment.session:type_name -> whalerein.v1.SessionKey
-	158, // 174: whalerein.v1.OpenAttachmentResult.attachment:type_name -> whalerein.v1.AttachmentMetadata
-	25,  // 175: whalerein.v1.MessageReply.state:type_name -> whalerein.v1.MessageReplyState
-	153, // 176: whalerein.v1.MessageReply.committed:type_name -> whalerein.v1.CommittedMessageRef
-	27,  // 177: whalerein.v1.MessageReply.pending_input:type_name -> whalerein.v1.InputKind
-	18,  // 178: whalerein.v1.AttemptEnded.outcome:type_name -> whalerein.v1.AttemptOutcome
-	139, // 179: whalerein.v1.LiveFrame.attempt:type_name -> whalerein.v1.AttemptRef
-	163, // 180: whalerein.v1.LiveFrame.started:type_name -> whalerein.v1.AttemptStarted
-	142, // 181: whalerein.v1.LiveFrame.delta:type_name -> whalerein.v1.LiveBlockDelta
-	143, // 182: whalerein.v1.LiveFrame.reset:type_name -> whalerein.v1.LiveBlockReset
-	164, // 183: whalerein.v1.LiveFrame.ended:type_name -> whalerein.v1.AttemptEnded
-	132, // 184: whalerein.v1.SessionState.session:type_name -> whalerein.v1.SessionKey
-	17,  // 185: whalerein.v1.SessionState.run_phase:type_name -> whalerein.v1.RunPhase
-	104, // 186: whalerein.v1.SessionState.questions:type_name -> whalerein.v1.QuestionDescriptor
-	132, // 187: whalerein.v1.SessionUpdate.session:type_name -> whalerein.v1.SessionKey
-	151, // 188: whalerein.v1.SessionUpdate.history:type_name -> whalerein.v1.HistoryBatch
-	165, // 189: whalerein.v1.SessionUpdate.live:type_name -> whalerein.v1.LiveFrame
-	166, // 190: whalerein.v1.SessionUpdate.state:type_name -> whalerein.v1.SessionState
-	167, // 191: whalerein.v1.SessionUpdate.reset:type_name -> whalerein.v1.HistoryReset
-	104, // 192: whalerein.v1.SessionUpdate.questions:type_name -> whalerein.v1.QuestionDescriptor
-	169, // 193: whalerein.v1.WatchSession.interests:type_name -> whalerein.v1.ObservationInterests
-	166, // 194: whalerein.v1.WatchReady.state:type_name -> whalerein.v1.SessionState
-	104, // 195: whalerein.v1.WatchReady.questions:type_name -> whalerein.v1.QuestionDescriptor
-	17,  // 196: whalerein.v1.VersionCheck.run_phase:type_name -> whalerein.v1.RunPhase
-	104, // 197: whalerein.v1.VersionCheck.questions:type_name -> whalerein.v1.QuestionDescriptor
-	173, // 198: whalerein.v1.VersionChecks.checks:type_name -> whalerein.v1.VersionCheck
-	27,  // 199: whalerein.v1.SessionWaitState.pending_input:type_name -> whalerein.v1.InputKind
-	26,  // 200: whalerein.v1.SessionWaitResult.reason:type_name -> whalerein.v1.WaitReason
-	179, // 201: whalerein.v1.SessionWaitResult.state:type_name -> whalerein.v1.SessionWaitState
-	179, // 202: whalerein.v1.SessionWaitStateResult.state:type_name -> whalerein.v1.SessionWaitState
-	28,  // 203: whalerein.v1.PendingQueueItem.placement:type_name -> whalerein.v1.QueuePlacement
-	148, // 204: whalerein.v1.PendingQueueItem.blocks:type_name -> whalerein.v1.ContentBlock
-	29,  // 205: whalerein.v1.PendingQueueItem.actions:type_name -> whalerein.v1.QueueAction
-	183, // 206: whalerein.v1.PendingQueue.items:type_name -> whalerein.v1.PendingQueueItem
-	29,  // 207: whalerein.v1.UpdatePendingQueue.action:type_name -> whalerein.v1.QueueAction
-	30,  // 208: whalerein.v1.HostRoute.state:type_name -> whalerein.v1.RouteState
-	31,  // 209: whalerein.v1.HostRouteAttachReceipt.outcome:type_name -> whalerein.v1.RouteOutcome
-	190, // 210: whalerein.v1.HostRouteAttachReceipt.route:type_name -> whalerein.v1.HostRoute
-	2,   // 211: whalerein.v1.HostRouteAttachReceipt.error_code:type_name -> whalerein.v1.ErrorCode
-	31,  // 212: whalerein.v1.HostRouteCloseReceipt.outcome:type_name -> whalerein.v1.RouteOutcome
-	190, // 213: whalerein.v1.HostRouteCloseReceipt.route:type_name -> whalerein.v1.HostRoute
-	2,   // 214: whalerein.v1.HostRouteCloseReceipt.error_code:type_name -> whalerein.v1.ErrorCode
-	190, // 215: whalerein.v1.NodeInventory.routes:type_name -> whalerein.v1.HostRoute
-	190, // 216: whalerein.v1.NodeInventoryAck.routes:type_name -> whalerein.v1.HostRoute
-	190, // 217: whalerein.v1.RouteDiscovery.route:type_name -> whalerein.v1.HostRoute
-	198, // 218: whalerein.v1.AuthorityRenewalResponse.authority:type_name -> whalerein.v1.ScopedAuthority
-	2,   // 219: whalerein.v1.AuthorityRenewalResponse.error_code:type_name -> whalerein.v1.ErrorCode
-	32,  // 220: whalerein.v1.RevocationStatus.state:type_name -> whalerein.v1.RevocationState
-	203, // 221: whalerein.v1.HostEnrollmentRequest.authorization:type_name -> whalerein.v1.ExternalAuthorization
-	33,  // 222: whalerein.v1.HostEnrollmentStatus.state:type_name -> whalerein.v1.EnrollmentState
-	206, // 223: whalerein.v1.HostEnrollmentResponse.status:type_name -> whalerein.v1.HostEnrollmentStatus
-	205, // 224: whalerein.v1.HostEnrollmentResponse.credential:type_name -> whalerein.v1.HostCredential
-	34,  // 225: whalerein.v1.OperationStatus.state:type_name -> whalerein.v1.OperationState
-	226, // [226:226] is the sub-list for method output_type
-	226, // [226:226] is the sub-list for method input_type
-	226, // [226:226] is the sub-list for extension type_name
-	226, // [226:226] is the sub-list for extension extendee
-	0,   // [0:226] is the sub-list for field type_name
+	6,   // 27: whalerein.v1.PairingClaimResponse.status:type_name -> whalerein.v1.PairingClaimStatus
+	5,   // 28: whalerein.v1.PairingClaim.phase:type_name -> whalerein.v1.PairingPhase
+	6,   // 29: whalerein.v1.PairingClaimResult.status:type_name -> whalerein.v1.PairingClaimStatus
+	212, // 30: whalerein.v1.RevocationNotice.grant_generations:type_name -> whalerein.v1.RevocationNotice.GrantGenerationsEntry
+	37,  // 31: whalerein.v1.HostReady.receive:type_name -> whalerein.v1.ReceiveAdvertisement
+	50,  // 32: whalerein.v1.ChannelHello.capabilities:type_name -> whalerein.v1.CapabilitySet
+	37,  // 33: whalerein.v1.ChannelHello.receive:type_name -> whalerein.v1.ReceiveAdvertisement
+	50,  // 34: whalerein.v1.ChannelReady.capabilities:type_name -> whalerein.v1.CapabilitySet
+	37,  // 35: whalerein.v1.ChannelReady.receive:type_name -> whalerein.v1.ReceiveAdvertisement
+	50,  // 36: whalerein.v1.PairingHello.capabilities:type_name -> whalerein.v1.CapabilitySet
+	50,  // 37: whalerein.v1.PairingHelloReply.capabilities:type_name -> whalerein.v1.CapabilitySet
+	96,  // 38: whalerein.v1.RequestPayload.list_sessions:type_name -> whalerein.v1.ListSessions
+	114, // 39: whalerein.v1.RequestPayload.get_session:type_name -> whalerein.v1.GetSession
+	115, // 40: whalerein.v1.RequestPayload.get_approval:type_name -> whalerein.v1.GetApproval
+	118, // 41: whalerein.v1.RequestPayload.get_command_result:type_name -> whalerein.v1.GetCommandResult
+	119, // 42: whalerein.v1.RequestPayload.send_message:type_name -> whalerein.v1.SendMessage
+	121, // 43: whalerein.v1.RequestPayload.interrupt:type_name -> whalerein.v1.Interrupt
+	122, // 44: whalerein.v1.RequestPayload.resolve_approval:type_name -> whalerein.v1.ResolveApproval
+	123, // 45: whalerein.v1.RequestPayload.ping:type_name -> whalerein.v1.Ping
+	116, // 46: whalerein.v1.RequestPayload.list_approvals:type_name -> whalerein.v1.ListApprovals
+	155, // 47: whalerein.v1.RequestPayload.read_history:type_name -> whalerein.v1.HistoryRead
+	171, // 48: whalerein.v1.RequestPayload.watch_session:type_name -> whalerein.v1.WatchSession
+	173, // 49: whalerein.v1.RequestPayload.check_versions:type_name -> whalerein.v1.CheckVersions
+	176, // 50: whalerein.v1.RequestPayload.unwatch_session:type_name -> whalerein.v1.UnwatchSession
+	162, // 51: whalerein.v1.RequestPayload.read_message_reply:type_name -> whalerein.v1.ReadMessageReply
+	80,  // 52: whalerein.v1.RequestPayload.get_host_capabilities:type_name -> whalerein.v1.GetHostCapabilities
+	82,  // 53: whalerein.v1.RequestPayload.list_models:type_name -> whalerein.v1.ListModels
+	83,  // 54: whalerein.v1.RequestPayload.read_session_model:type_name -> whalerein.v1.ReadSessionModel
+	91,  // 55: whalerein.v1.RequestPayload.select_session_model:type_name -> whalerein.v1.SelectSessionModel
+	177, // 56: whalerein.v1.RequestPayload.wait_session:type_name -> whalerein.v1.WaitSession
+	178, // 57: whalerein.v1.RequestPayload.cancel_session_wait:type_name -> whalerein.v1.CancelSessionWait
+	179, // 58: whalerein.v1.RequestPayload.read_wait_state:type_name -> whalerein.v1.ReadWaitState
+	94,  // 59: whalerein.v1.RequestPayload.create_session:type_name -> whalerein.v1.CreateSession
+	183, // 60: whalerein.v1.RequestPayload.read_pending_queue:type_name -> whalerein.v1.ReadPendingQueue
+	186, // 61: whalerein.v1.RequestPayload.update_pending_queue:type_name -> whalerein.v1.UpdatePendingQueue
+	107, // 62: whalerein.v1.RequestPayload.list_questions:type_name -> whalerein.v1.ListQuestions
+	108, // 63: whalerein.v1.RequestPayload.get_question:type_name -> whalerein.v1.GetQuestion
+	110, // 64: whalerein.v1.RequestPayload.answer_question:type_name -> whalerein.v1.AnswerQuestion
+	112, // 65: whalerein.v1.RequestPayload.cancel_question_answer:type_name -> whalerein.v1.CancelQuestionAnswer
+	93,  // 66: whalerein.v1.RequestPayload.fork_session:type_name -> whalerein.v1.ForkSession
+	160, // 67: whalerein.v1.RequestPayload.open_attachment:type_name -> whalerein.v1.OpenAttachment
+	137, // 68: whalerein.v1.RequestPayload.list_sources:type_name -> whalerein.v1.ListSources
+	138, // 69: whalerein.v1.RequestPayload.get_runtime_snapshot:type_name -> whalerein.v1.GetRuntimeSnapshot
+	126, // 70: whalerein.v1.ResponsePayload.session_list:type_name -> whalerein.v1.SessionList
+	129, // 71: whalerein.v1.ResponsePayload.approval:type_name -> whalerein.v1.Approval
+	127, // 72: whalerein.v1.ResponsePayload.command_accepted:type_name -> whalerein.v1.CommandAccepted
+	128, // 73: whalerein.v1.ResponsePayload.command_result:type_name -> whalerein.v1.CommandResult
+	124, // 74: whalerein.v1.ResponsePayload.pong:type_name -> whalerein.v1.Pong
+	117, // 75: whalerein.v1.ResponsePayload.approval_list:type_name -> whalerein.v1.ApprovalList
+	156, // 76: whalerein.v1.ResponsePayload.history_page:type_name -> whalerein.v1.HistoryPage
+	172, // 77: whalerein.v1.ResponsePayload.watch_ready:type_name -> whalerein.v1.WatchReady
+	175, // 78: whalerein.v1.ResponsePayload.version_checks:type_name -> whalerein.v1.VersionChecks
+	125, // 79: whalerein.v1.ResponsePayload.session_info:type_name -> whalerein.v1.SessionSummary
+	163, // 80: whalerein.v1.ResponsePayload.message_reply:type_name -> whalerein.v1.MessageReply
+	81,  // 81: whalerein.v1.ResponsePayload.host_capabilities:type_name -> whalerein.v1.HostCapabilities
+	89,  // 82: whalerein.v1.ResponsePayload.model_catalog:type_name -> whalerein.v1.ModelCatalog
+	90,  // 83: whalerein.v1.ResponsePayload.session_model:type_name -> whalerein.v1.SessionModel
+	92,  // 84: whalerein.v1.ResponsePayload.model_selection_receipt:type_name -> whalerein.v1.ModelSelectionReceipt
+	181, // 85: whalerein.v1.ResponsePayload.session_wait_result:type_name -> whalerein.v1.SessionWaitResult
+	182, // 86: whalerein.v1.ResponsePayload.session_wait_state_result:type_name -> whalerein.v1.SessionWaitStateResult
+	95,  // 87: whalerein.v1.ResponsePayload.lifecycle_receipt:type_name -> whalerein.v1.LifecycleReceipt
+	185, // 88: whalerein.v1.ResponsePayload.pending_queue:type_name -> whalerein.v1.PendingQueue
+	109, // 89: whalerein.v1.ResponsePayload.question_page:type_name -> whalerein.v1.QuestionPage
+	106, // 90: whalerein.v1.ResponsePayload.question_batch:type_name -> whalerein.v1.QuestionBatch
+	111, // 91: whalerein.v1.ResponsePayload.question_receipt:type_name -> whalerein.v1.QuestionReceipt
+	113, // 92: whalerein.v1.ResponsePayload.question_cancel_receipt:type_name -> whalerein.v1.QuestionCancelReceipt
+	161, // 93: whalerein.v1.ResponsePayload.open_attachment_result:type_name -> whalerein.v1.OpenAttachmentResult
+	136, // 94: whalerein.v1.ResponsePayload.source_catalog:type_name -> whalerein.v1.SourceCatalog
+	139, // 95: whalerein.v1.ResponsePayload.runtime_snapshot:type_name -> whalerein.v1.RuntimeSnapshotView
+	2,   // 96: whalerein.v1.ResponsePayload.error_code:type_name -> whalerein.v1.ErrorCode
+	85,  // 97: whalerein.v1.ModelEntry.efforts:type_name -> whalerein.v1.ModelEffort
+	86,  // 98: whalerein.v1.ModelProvider.models:type_name -> whalerein.v1.ModelEntry
+	2,   // 99: whalerein.v1.ModelProviderFailure.code:type_name -> whalerein.v1.ErrorCode
+	84,  // 100: whalerein.v1.ModelCatalog.default_selection:type_name -> whalerein.v1.ModelChoice
+	87,  // 101: whalerein.v1.ModelCatalog.groups:type_name -> whalerein.v1.ModelProvider
+	88,  // 102: whalerein.v1.ModelCatalog.failures:type_name -> whalerein.v1.ModelProviderFailure
+	84,  // 103: whalerein.v1.SessionModel.pending:type_name -> whalerein.v1.ModelChoice
+	84,  // 104: whalerein.v1.SessionModel.last_used:type_name -> whalerein.v1.ModelChoice
+	84,  // 105: whalerein.v1.SessionModel.default_selection:type_name -> whalerein.v1.ModelChoice
+	84,  // 106: whalerein.v1.SessionModel.next:type_name -> whalerein.v1.ModelChoice
+	84,  // 107: whalerein.v1.ModelSelectionReceipt.selected:type_name -> whalerein.v1.ModelChoice
+	13,  // 108: whalerein.v1.LifecycleReceipt.disposition:type_name -> whalerein.v1.LifecycleDisposition
+	213, // 109: whalerein.v1.QuestionLocalizedText.translations:type_name -> whalerein.v1.QuestionLocalizedText.TranslationsEntry
+	98,  // 110: whalerein.v1.QuestionDisplay.question:type_name -> whalerein.v1.QuestionLocalizedText
+	98,  // 111: whalerein.v1.QuestionDisplay.detail:type_name -> whalerein.v1.QuestionLocalizedText
+	98,  // 112: whalerein.v1.QuestionDisplay.approve:type_name -> whalerein.v1.QuestionLocalizedText
+	99,  // 113: whalerein.v1.QuestionIntent.subject:type_name -> whalerein.v1.QuestionSubject
+	100, // 114: whalerein.v1.QuestionIntent.display:type_name -> whalerein.v1.QuestionDisplay
+	97,  // 115: whalerein.v1.QuestionItem.options:type_name -> whalerein.v1.QuestionOption
+	101, // 116: whalerein.v1.QuestionItem.intent:type_name -> whalerein.v1.QuestionIntent
+	9,   // 117: whalerein.v1.QuestionDescriptor.availability:type_name -> whalerein.v1.QuestionAvailability
+	104, // 118: whalerein.v1.QuestionDescriptor.stamp:type_name -> whalerein.v1.QuestionStamp
+	14,  // 119: whalerein.v1.QuestionBatch.phase:type_name -> whalerein.v1.QuestionPhase
+	102, // 120: whalerein.v1.QuestionBatch.questions:type_name -> whalerein.v1.QuestionItem
+	106, // 121: whalerein.v1.QuestionPage.batches:type_name -> whalerein.v1.QuestionBatch
+	104, // 122: whalerein.v1.QuestionPage.stamp:type_name -> whalerein.v1.QuestionStamp
+	14,  // 123: whalerein.v1.AnswerQuestion.expected_phase:type_name -> whalerein.v1.QuestionPhase
+	103, // 124: whalerein.v1.AnswerQuestion.answers:type_name -> whalerein.v1.QuestionAnswerItem
+	14,  // 125: whalerein.v1.QuestionReceipt.phase:type_name -> whalerein.v1.QuestionPhase
+	129, // 126: whalerein.v1.ApprovalList.approvals:type_name -> whalerein.v1.Approval
+	16,  // 127: whalerein.v1.SendMessage.delivery_mode:type_name -> whalerein.v1.DeliveryMode
+	120, // 128: whalerein.v1.SendMessage.images:type_name -> whalerein.v1.ImageInput
+	8,   // 129: whalerein.v1.ResolveApproval.decision:type_name -> whalerein.v1.ApprovalDecision
+	134, // 130: whalerein.v1.SessionSummary.source_capabilities:type_name -> whalerein.v1.SourceCapabilities
+	125, // 131: whalerein.v1.SessionList.sessions:type_name -> whalerein.v1.SessionSummary
+	0,   // 132: whalerein.v1.CommandResult.status:type_name -> whalerein.v1.OnlineStatus
+	2,   // 133: whalerein.v1.CommandResult.error_code:type_name -> whalerein.v1.ErrorCode
+	7,   // 134: whalerein.v1.Approval.state:type_name -> whalerein.v1.ApprovalState
+	8,   // 135: whalerein.v1.Approval.decision:type_name -> whalerein.v1.ApprovalDecision
+	4,   // 136: whalerein.v1.Approval.review_availability:type_name -> whalerein.v1.ApprovalReviewAvailability
+	38,  // 137: whalerein.v1.EventEnvelope.payload_reference:type_name -> whalerein.v1.PayloadReference
+	169, // 138: whalerein.v1.EventPayload.update:type_name -> whalerein.v1.SessionUpdate
+	132, // 139: whalerein.v1.EventPayload.watch_closed:type_name -> whalerein.v1.WatchClosed
+	133, // 140: whalerein.v1.WatchClosed.session:type_name -> whalerein.v1.SessionKey
+	16,  // 141: whalerein.v1.SourceCapabilities.delivery_modes:type_name -> whalerein.v1.DeliveryMode
+	15,  // 142: whalerein.v1.SourceInstance.availability:type_name -> whalerein.v1.SourceAvailability
+	134, // 143: whalerein.v1.SourceInstance.capabilities:type_name -> whalerein.v1.SourceCapabilities
+	135, // 144: whalerein.v1.SourceCatalog.instances:type_name -> whalerein.v1.SourceInstance
+	20,  // 145: whalerein.v1.LiveBlockDelta.kind:type_name -> whalerein.v1.BlockKind
+	20,  // 146: whalerein.v1.LiveBlockReset.kind:type_name -> whalerein.v1.BlockKind
+	141, // 147: whalerein.v1.ToolResultPart.text:type_name -> whalerein.v1.TextContent
+	148, // 148: whalerein.v1.ToolResultPart.attachment:type_name -> whalerein.v1.AttachmentContent
+	21,  // 149: whalerein.v1.ToolActivity.stages:type_name -> whalerein.v1.ToolStage
+	145, // 150: whalerein.v1.ToolActivity.result:type_name -> whalerein.v1.ToolResultPart
+	22,  // 151: whalerein.v1.ToolActivity.outcome:type_name -> whalerein.v1.ToolOutcome
+	23,  // 152: whalerein.v1.NoticeContent.category:type_name -> whalerein.v1.NoticeCategory
+	24,  // 153: whalerein.v1.NoticeContent.state:type_name -> whalerein.v1.NoticeState
+	141, // 154: whalerein.v1.ContentBlock.text:type_name -> whalerein.v1.TextContent
+	146, // 155: whalerein.v1.ContentBlock.tool_activity:type_name -> whalerein.v1.ToolActivity
+	147, // 156: whalerein.v1.ContentBlock.notice:type_name -> whalerein.v1.NoticeContent
+	148, // 157: whalerein.v1.ContentBlock.attachment:type_name -> whalerein.v1.AttachmentContent
+	142, // 158: whalerein.v1.ContentBlock.reasoning:type_name -> whalerein.v1.ReasoningContent
+	17,  // 159: whalerein.v1.ConversationMessage.role:type_name -> whalerein.v1.MessageRole
+	149, // 160: whalerein.v1.ConversationMessage.blocks:type_name -> whalerein.v1.ContentBlock
+	150, // 161: whalerein.v1.MessageUpsert.message:type_name -> whalerein.v1.ConversationMessage
+	140, // 162: whalerein.v1.MessageUpsert.origin:type_name -> whalerein.v1.AttemptRef
+	151, // 163: whalerein.v1.HistoryBatch.changes:type_name -> whalerein.v1.MessageUpsert
+	133, // 164: whalerein.v1.CommittedMessageRef.session:type_name -> whalerein.v1.SessionKey
+	153, // 165: whalerein.v1.HistoryRead.page:type_name -> whalerein.v1.HistoryPageSelection
+	154, // 166: whalerein.v1.HistoryRead.exact:type_name -> whalerein.v1.CommittedMessageRef
+	25,  // 167: whalerein.v1.HistoryRead.source:type_name -> whalerein.v1.HistorySource
+	133, // 168: whalerein.v1.HistoryPage.session:type_name -> whalerein.v1.SessionKey
+	152, // 169: whalerein.v1.HistoryPage.batch:type_name -> whalerein.v1.HistoryBatch
+	25,  // 170: whalerein.v1.HistoryPage.source:type_name -> whalerein.v1.HistorySource
+	38,  // 171: whalerein.v1.AttachmentObject.object:type_name -> whalerein.v1.PayloadReference
+	133, // 172: whalerein.v1.AttachmentMetadata.session:type_name -> whalerein.v1.SessionKey
+	157, // 173: whalerein.v1.AttachmentMetadata.policy:type_name -> whalerein.v1.AttachmentPolicy
+	158, // 174: whalerein.v1.AttachmentMetadata.object:type_name -> whalerein.v1.AttachmentObject
+	133, // 175: whalerein.v1.OpenAttachment.session:type_name -> whalerein.v1.SessionKey
+	159, // 176: whalerein.v1.OpenAttachmentResult.attachment:type_name -> whalerein.v1.AttachmentMetadata
+	26,  // 177: whalerein.v1.MessageReply.state:type_name -> whalerein.v1.MessageReplyState
+	154, // 178: whalerein.v1.MessageReply.committed:type_name -> whalerein.v1.CommittedMessageRef
+	28,  // 179: whalerein.v1.MessageReply.pending_input:type_name -> whalerein.v1.InputKind
+	19,  // 180: whalerein.v1.AttemptEnded.outcome:type_name -> whalerein.v1.AttemptOutcome
+	140, // 181: whalerein.v1.LiveFrame.attempt:type_name -> whalerein.v1.AttemptRef
+	164, // 182: whalerein.v1.LiveFrame.started:type_name -> whalerein.v1.AttemptStarted
+	143, // 183: whalerein.v1.LiveFrame.delta:type_name -> whalerein.v1.LiveBlockDelta
+	144, // 184: whalerein.v1.LiveFrame.reset:type_name -> whalerein.v1.LiveBlockReset
+	165, // 185: whalerein.v1.LiveFrame.ended:type_name -> whalerein.v1.AttemptEnded
+	133, // 186: whalerein.v1.SessionState.session:type_name -> whalerein.v1.SessionKey
+	18,  // 187: whalerein.v1.SessionState.run_phase:type_name -> whalerein.v1.RunPhase
+	105, // 188: whalerein.v1.SessionState.questions:type_name -> whalerein.v1.QuestionDescriptor
+	133, // 189: whalerein.v1.SessionUpdate.session:type_name -> whalerein.v1.SessionKey
+	152, // 190: whalerein.v1.SessionUpdate.history:type_name -> whalerein.v1.HistoryBatch
+	166, // 191: whalerein.v1.SessionUpdate.live:type_name -> whalerein.v1.LiveFrame
+	167, // 192: whalerein.v1.SessionUpdate.state:type_name -> whalerein.v1.SessionState
+	168, // 193: whalerein.v1.SessionUpdate.reset:type_name -> whalerein.v1.HistoryReset
+	105, // 194: whalerein.v1.SessionUpdate.questions:type_name -> whalerein.v1.QuestionDescriptor
+	170, // 195: whalerein.v1.WatchSession.interests:type_name -> whalerein.v1.ObservationInterests
+	167, // 196: whalerein.v1.WatchReady.state:type_name -> whalerein.v1.SessionState
+	105, // 197: whalerein.v1.WatchReady.questions:type_name -> whalerein.v1.QuestionDescriptor
+	18,  // 198: whalerein.v1.VersionCheck.run_phase:type_name -> whalerein.v1.RunPhase
+	105, // 199: whalerein.v1.VersionCheck.questions:type_name -> whalerein.v1.QuestionDescriptor
+	174, // 200: whalerein.v1.VersionChecks.checks:type_name -> whalerein.v1.VersionCheck
+	28,  // 201: whalerein.v1.SessionWaitState.pending_input:type_name -> whalerein.v1.InputKind
+	27,  // 202: whalerein.v1.SessionWaitResult.reason:type_name -> whalerein.v1.WaitReason
+	180, // 203: whalerein.v1.SessionWaitResult.state:type_name -> whalerein.v1.SessionWaitState
+	180, // 204: whalerein.v1.SessionWaitStateResult.state:type_name -> whalerein.v1.SessionWaitState
+	29,  // 205: whalerein.v1.PendingQueueItem.placement:type_name -> whalerein.v1.QueuePlacement
+	149, // 206: whalerein.v1.PendingQueueItem.blocks:type_name -> whalerein.v1.ContentBlock
+	30,  // 207: whalerein.v1.PendingQueueItem.actions:type_name -> whalerein.v1.QueueAction
+	184, // 208: whalerein.v1.PendingQueue.items:type_name -> whalerein.v1.PendingQueueItem
+	30,  // 209: whalerein.v1.UpdatePendingQueue.action:type_name -> whalerein.v1.QueueAction
+	31,  // 210: whalerein.v1.HostRoute.state:type_name -> whalerein.v1.RouteState
+	32,  // 211: whalerein.v1.HostRouteAttachReceipt.outcome:type_name -> whalerein.v1.RouteOutcome
+	191, // 212: whalerein.v1.HostRouteAttachReceipt.route:type_name -> whalerein.v1.HostRoute
+	2,   // 213: whalerein.v1.HostRouteAttachReceipt.error_code:type_name -> whalerein.v1.ErrorCode
+	32,  // 214: whalerein.v1.HostRouteCloseReceipt.outcome:type_name -> whalerein.v1.RouteOutcome
+	191, // 215: whalerein.v1.HostRouteCloseReceipt.route:type_name -> whalerein.v1.HostRoute
+	2,   // 216: whalerein.v1.HostRouteCloseReceipt.error_code:type_name -> whalerein.v1.ErrorCode
+	191, // 217: whalerein.v1.NodeInventory.routes:type_name -> whalerein.v1.HostRoute
+	191, // 218: whalerein.v1.NodeInventoryAck.routes:type_name -> whalerein.v1.HostRoute
+	191, // 219: whalerein.v1.RouteDiscovery.route:type_name -> whalerein.v1.HostRoute
+	199, // 220: whalerein.v1.AuthorityRenewalResponse.authority:type_name -> whalerein.v1.ScopedAuthority
+	2,   // 221: whalerein.v1.AuthorityRenewalResponse.error_code:type_name -> whalerein.v1.ErrorCode
+	33,  // 222: whalerein.v1.RevocationStatus.state:type_name -> whalerein.v1.RevocationState
+	204, // 223: whalerein.v1.HostEnrollmentRequest.authorization:type_name -> whalerein.v1.ExternalAuthorization
+	34,  // 224: whalerein.v1.HostEnrollmentStatus.state:type_name -> whalerein.v1.EnrollmentState
+	207, // 225: whalerein.v1.HostEnrollmentResponse.status:type_name -> whalerein.v1.HostEnrollmentStatus
+	206, // 226: whalerein.v1.HostEnrollmentResponse.credential:type_name -> whalerein.v1.HostCredential
+	35,  // 227: whalerein.v1.OperationStatus.state:type_name -> whalerein.v1.OperationState
+	228, // [228:228] is the sub-list for method output_type
+	228, // [228:228] is the sub-list for method input_type
+	228, // [228:228] is the sub-list for extension type_name
+	228, // [228:228] is the sub-list for extension extendee
+	0,   // [0:228] is the sub-list for field type_name
 }
 
 func init() { file_whalerein_proto_init() }
@@ -18876,7 +19212,6 @@ func file_whalerein_proto_init() {
 		(*ResponsePayload_SourceCatalog)(nil),
 		(*ResponsePayload_RuntimeSnapshot)(nil),
 	}
-	file_whalerein_proto_msgTypes[46].OneofWrappers = []any{}
 	file_whalerein_proto_msgTypes[48].OneofWrappers = []any{}
 	file_whalerein_proto_msgTypes[55].OneofWrappers = []any{}
 	file_whalerein_proto_msgTypes[58].OneofWrappers = []any{}
@@ -18888,6 +19223,7 @@ func file_whalerein_proto_init() {
 	file_whalerein_proto_msgTypes[66].OneofWrappers = []any{}
 	file_whalerein_proto_msgTypes[67].OneofWrappers = []any{}
 	file_whalerein_proto_msgTypes[90].OneofWrappers = []any{}
+	file_whalerein_proto_msgTypes[99].OneofWrappers = []any{}
 	file_whalerein_proto_msgTypes[109].OneofWrappers = []any{
 		(*ToolResultPart_Text)(nil),
 		(*ToolResultPart_Attachment)(nil),
@@ -18919,7 +19255,7 @@ func file_whalerein_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_whalerein_proto_rawDesc), len(file_whalerein_proto_rawDesc)),
-			NumEnums:      35,
+			NumEnums:      36,
 			NumMessages:   178,
 			NumExtensions: 0,
 			NumServices:   0,

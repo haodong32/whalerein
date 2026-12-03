@@ -373,15 +373,16 @@ async fn host_offline_is_reported_without_fabricating_success() {
 }
 
 #[tokio::test]
-async fn second_pairing_is_a_conflict() {
+async fn pairing_on_a_different_access_origin_is_a_conflict() {
     let access = FakeAccess::start().await;
     let dir = tempfile::tempdir().unwrap();
     let (core, _) = core(dir.path());
     core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
         .await
         .unwrap();
+    let other_access = FakeAccess::start().await;
     let error = core
-        .pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .pair(&other_access.pairing_uri(), |_| PairingDecision::approve())
         .await
         .unwrap_err();
     assert!(matches!(error, CoreError::Conflict(_)));
@@ -424,6 +425,7 @@ async fn explicit_sync_delivers_typed_committed_messages() {
 #[tokio::test]
 async fn model_selection_uses_fresh_capability_and_preserves_receipt() {
     let access = FakeAccess::start().await;
+    access.host.lock().unwrap().routing_version = 1;
     let dir = tempfile::tempdir().unwrap();
     let (core, _) = core(dir.path());
     core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
@@ -477,8 +479,10 @@ async fn model_selection_uses_fresh_capability_and_preserves_receipt() {
     assert_eq!(receipt.effect_scope, "session_and_source_default_attempt");
     assert_eq!(access.host.lock().unwrap().commands_seen, 1);
     access.host.lock().unwrap().query_error = Some(whalerein_proto::ErrorCode::InvalidArgument);
-    let legacy = core.host_capabilities("host-1").await.unwrap();
-    assert!(!legacy.model_catalog && !legacy.model_read);
+    assert!(matches!(
+        core.host_capabilities("host-1").await,
+        Err(CoreError::ProtocolIncompatible)
+    ));
     access.host.lock().unwrap().query_error = Some(whalerein_proto::ErrorCode::Unauthorized);
     assert!(core.host_capabilities("host-1").await.is_err());
 }
@@ -680,6 +684,7 @@ async fn cancelling_a_wait_attempts_to_cancel_its_exact_remote_observation() {
 #[tokio::test]
 async fn creation_requires_live_supported_host_without_submitting_a_mutation() {
     let access = FakeAccess::start().await;
+    access.host.lock().unwrap().routing_version = 1;
     let dir = tempfile::tempdir().unwrap();
     let (core, _) = core(dir.path());
     core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
@@ -693,7 +698,7 @@ async fn creation_requires_live_supported_host_without_submitting_a_mutation() {
         assert!(matches!(
             core.create_session("host-1", CreateSessionInput::default())
                 .await,
-            Err(CoreError::Unsupported)
+            Err(CoreError::ProtocolIncompatible)
         ));
         assert_eq!(access.host.lock().unwrap().commands_seen, 0);
     }
@@ -714,6 +719,7 @@ async fn creation_requires_live_supported_host_without_submitting_a_mutation() {
 #[tokio::test]
 async fn model_operations_do_not_cache_or_defer_when_host_is_offline() {
     let access = FakeAccess::start().await;
+    access.host.lock().unwrap().routing_version = 1;
     let dir = tempfile::tempdir().unwrap();
     let (core, _) = core(dir.path());
     core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
@@ -1013,8 +1019,9 @@ async fn wait_rejects_a_foreign_channel_error_body_without_retrying() {
 }
 
 #[tokio::test]
-async fn legacy_host_creation_capability_errors_preserve_existing_controls() {
+async fn rejected_agent_creation_capability_query_preserves_session_controls() {
     let access = FakeAccess::start().await;
+    access.host.lock().unwrap().routing_version = 1;
     let dir = tempfile::tempdir().unwrap();
     let (core, _) = core(dir.path());
     core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
@@ -1026,11 +1033,11 @@ async fn legacy_host_creation_capability_errors_preserve_existing_controls() {
     ] {
         access.host.lock().unwrap().legacy_capabilities_error = Some(code);
         let before = access.host.lock().unwrap().commands_seen;
-        assert!(matches!(
-            core.create_session("host-1", CreateSessionInput::default())
-                .await,
-            Err(CoreError::Unsupported)
-        ));
+        let error = core
+            .create_session("host-1", CreateSessionInput::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), code.as_str_name());
         assert_eq!(access.host.lock().unwrap().commands_seen, before);
         assert_eq!(
             core.sessions("host-1").await.unwrap().sessions[0].session_id,
@@ -1049,13 +1056,6 @@ async fn legacy_host_creation_capability_errors_preserve_existing_controls() {
                 .unwrap()
                 .status,
             OnlineStatus::Succeeded
-        );
-        assert_eq!(
-            core.approve("host-1", "approval-1", &[0xab; 32], 3)
-                .await
-                .unwrap()
-                .status,
-            OnlineStatus::HostAccepted
         );
     }
 }

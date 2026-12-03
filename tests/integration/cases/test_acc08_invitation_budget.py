@@ -7,7 +7,7 @@ import urllib.request
 
 import pytest
 
-from environment import Device, http
+from environment import Device
 
 pytestmark = pytest.mark.chain
 
@@ -22,7 +22,7 @@ def _claim(token, claim_id, timeout=30):
             "phase": "PAIRING_PHASE_HELLO",
             "noiseMessage": base64.b64encode(b"offline-probe-noise").decode(),
             "deviceId": "budget-probe",
-            "protocolVersion": 1,
+            "protocolVersion": 2,
         }
     ).encode()
     request = urllib.request.Request(
@@ -42,9 +42,7 @@ def _claim(token, claim_id, timeout=30):
     "Repeated HELLO claims while the host is offline answer unavailable without consuming the invitation failure budget, so pairing succeeds after the host returns."
 )
 def test_offline_host_does_not_lock_a_legitimate_invitation(scenario):
-    invitation = http(
-        "/v1/pairing/invitations", {"hostId": scenario.host}, scenario.admin
-    )
+    invitation = scenario.create_invitation()
     token = invitation["token"]
 
     scenario.plugin.close()

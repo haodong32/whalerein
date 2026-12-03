@@ -84,14 +84,15 @@ function watchFixture(t, observation, access = null) {
   return { events, source, store, security, channel, access: resolvedAccess }
 }
 
-test('latency/AC-01.coalesce coalesces adjacent previews into one typed fact', async () => {
+test('latency/AC-01.coalesce coalesces adjacent previews into one typed fact', t => {
+  t.mock.method(performance, 'now', () => 0)
   const facts = []
   const published = []
   const buffer = new LiveBuffer(update => published.push(update), 5, 8192, coalesced => facts.push(coalesced))
   buffer.push(live(1, 'ab'))
   buffer.push(live(2, 'cd'))
   buffer.push(live(3, 'ef'))
-  await settle(20)
+  buffer.flush()
   assert.deepEqual(facts.map(fact => [fact.frames, fact.bytes, fact.seq_start, fact.seq_end]), [
     [1, 2, 1, 1], [2, 4, 2, 3],
   ])
@@ -197,7 +198,7 @@ test('latency/AC-01.inline records local MQTT publish attempts and results', asy
   await access.waitForConnected(3000)
   const payload = proto.encode('whalerein.v1.HostResult', {
     request_id: 'raw-request', host_id: 'host-1', device_id: 'd1', status: 'succeeded',
-    result_body: new Uint8Array([1]), protocol_version: 1, relay_version: 6,
+    result_body: new Uint8Array([1]), protocol_version: 2, relay_version: 6,
   })
   await access.publishResult(payload, { requestId: 'raw-request', expiresAt: Date.now() + 30_000 })
   const preview = proto.encode('whalerein.v1.EventEnvelope', {
@@ -225,7 +226,7 @@ test('a disconnected MQTT publish reports failure without touching product deliv
   })
   const payload = proto.encode('whalerein.v1.HostResult', {
     request_id: 'raw-request', host_id: 'host-1', device_id: 'd1', status: 'succeeded',
-    result_body: new Uint8Array([1]), protocol_version: 1, relay_version: 6,
+    result_body: new Uint8Array([1]), protocol_version: 2, relay_version: 6,
   })
   await assert.rejects(access.publishResult(payload, { requestId: 'raw-request' }))
   const failed = eventsOf(observation.facts, 'host_publish', fact => fact.data.outcome === 'failed')
@@ -247,7 +248,7 @@ test('latency/AC-02.expired exposes command start and finish with the measured o
   const request = {
     request_id: 'raw-request', host_id: 'host-1', device_id: 'device-1', kind: 'REQUEST_KIND_COMMAND',
     command_id: 'cmd-1', payload_digest: sha256Bytes(body), expires_at_unix_ms: 10_000,
-    protocol_version: 1, channel_id: 'channel-1', body,
+    protocol_version: 2, channel_id: 'channel-1', body,
   }
   const result = await service.handle({ request, payload: { send_message: { session_id: 's1', text: 'hello' } } })
   assert.equal(result.status, 'succeeded')

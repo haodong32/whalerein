@@ -24,31 +24,36 @@ receipt, resolves the confirmed canonical message through Core's public history
 read, and renders its typed blocks in the original command under one remaining
 deadline.
 
-`sources` (alias `instances`) prints the checked source catalog for one Host:
-visibility generation, routed contract version, and each instance's public id,
-product, label, availability, checked state and capabilities. `--json` emits the
-same typed value under `source.list`.
+`host list` reads the selected service's directory once. The table shows
+`HOST`, `NAME`, `STATE`, `AGENTS`, `CLIENTS`, and `LAST SEEN (UNIX MS)`.
+Counts describe the Host's last signed summary. When the directory marks it
+stale, the timestamp carries a stale marker. Missing summaries show dashes for
+counts and an unknown timestamp. JSON under `host.list` includes `host_id`,
+`display_name`, `agent_count`, `connected_clients`, `summary_observed_at_unix_ms`,
+and `summary_stale` in each `hosts` row, along with service directory metadata.
 
-`--instance <id>` selects a source instance for session creation, session
-listing and model catalog/selection. An empty selector is valid only when one
-instance is eligible; several produce `selection_required` (exit 2) and zero or
-a named unavailable/unknown instance produces `instance_unavailable` (exit 8).
-Both fail before dispatch and print the `sources` command that refreshes the
-choice. Session lists show the origin instance in both human and JSON output;
-the cache identity remains the public session id. A peer without the routed
-contract keeps base session operations and rejects a selector with
-`protocol_version_incompatible`.
+`host status` opens this client's Host connection, waits a bounded time, and
+reports its authoritative connection `state`, terminal `code`, and
+`since_unix_ms`.
 
-`host list` reports directory presence derived by Access from Broker lifecycle
-events and snapshots. It answers whether the Host is ready in the deployment,
-not whether this client can reach it.
+`host show --host HOST` reads the Host's live Agent catalog and connected-client
+count. JSON under `host.show` includes `host_id`, `connected_clients`, and
+`agents`.
 
-`host status` is the explicit local connection probe: it opens this client's
-Host connection, waits a bounded time for a usable state, and reports the
-authoritative `state`, terminal `code` and `since_unix_ms`. It needs no session
-and never reads a cached value; a Host that cannot be reached keeps its current
-state instead of failing the command. A device-only network loss changes this
-local status without changing `host list` presence.
+`agent list --host HOST` displays Agent name, product, status, sessions, and
+clients for one Host. Omit `--host` to use the default or sole eligible Host.
+`agent show AGENT --host HOST` accepts a stable Agent ID or an exact name and
+shows the current incarnation separately. JSON under `agent.list` includes
+`host_id` and `agents`. JSON under `agent.show` includes `host_id` and `agent`.
+Agent rows include `agent_id`, `name`, `product`, `profile`, `status`, `conflict`,
+`sessions`, `clients`, `last_seen_unix_ms`, `current_instance_id`, `availability`,
+`capabilities`, `checked`, and `store_scope`.
+
+`session create --agent AGENT_ID` and `session models --agent AGENT_ID` use
+the catalog's logical Agent ID. An omitted selector uses the sole eligible
+Agent. Multiple eligible Agents produce `selection_required` (exit 2).
+An unknown or unavailable selector produces `instance_unavailable` (exit 8)
+during client preflight. Session lists carry their originating Agent ID.
 
 `doctor` captures one immutable, redacted document. When an authorized Host
 resolves, it consumes that Host's canonical `RuntimeSnapshot` through one

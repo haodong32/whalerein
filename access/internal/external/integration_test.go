@@ -589,7 +589,7 @@ func (acceptAdmin) ListHosts(context.Context, auth.Identity, int, int) ([]auth.H
 }
 func (acceptAdmin) RevokeDevice(context.Context, string) error                    { return nil }
 func (acceptAdmin) AuthenticateHostRequest(context.Context, auth.HostProof) error { return nil }
-func (acceptAdmin) RevokeHostGrant(context.Context, string, string) error         { return nil }
+func (acceptAdmin) RevokeHostGrantProof(context.Context, auth.HostProof) error    { return nil }
 func (acceptAdmin) AuthenticateBroker(context.Context, string, string, string) (auth.BrokerIdentity, error) {
 	return auth.BrokerIdentity{}, errors.New("unused")
 }

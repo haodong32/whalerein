@@ -3,7 +3,7 @@ import re
 import urllib.parse
 
 import pytest
-from environment import Device, http
+from environment import Device
 
 pytestmark = pytest.mark.chain
 
@@ -17,9 +17,7 @@ TOKEN = re.compile(r"[A-Za-z0-9._~-]{8,}")
     "expiry that the mobile parser accepts"
 )
 def test_invitation_uri_matches_the_cross_component_contract(scenario):
-    invitation = http(
-        "/v1/pairing/invitations", {"hostId": scenario.host}, scenario.admin
-    )
+    invitation = scenario.create_invitation()
     uri = urllib.parse.urlsplit(invitation["pairingUri"])
     assert uri.scheme == "whalerein"
     assert uri.netloc == "pair"

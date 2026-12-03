@@ -326,6 +326,49 @@ jobs:
           WHALEREIN_E2E_NO_BUILD: '1'
         run: tools/e2e/attachment-cos/run.sh --backend files --no-build --strict
 
+      - name: Verify Agent routing through the native relay
+        id: agent-routing
+        env:
+          WORK_DIR: ${{ runner.temp }}/agent-identity-e2e
+          ACCESS_BIN: ${{ github.workspace }}/.data/bin/whalerein-access
+          CLI_BIN: ${{ github.workspace }}/target/debug/whalerein
+          RELAY_BIN: ${{ github.workspace }}/target/debug/examples/relay_host
+          WHALEREIN_E2E_NO_BUILD: '1'
+        run: tools/e2e/attachment-cos/run.sh --backend files --scenario agent-identity --no-build --strict
+
+      - name: Upload Agent routing evidence
+        if: always() && steps.agent-routing.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agent-routing-e2e-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/agent-identity-e2e/run/provenance.json
+            ${{ runner.temp }}/agent-identity-e2e/run/results.json
+            ${{ runner.temp }}/agent-identity-e2e/run/agent-identity/*.json
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Verify Standalone approval, recovery and fenced revocation
+        id: standalone-pairing
+        env:
+          WORK_DIR: ${{ runner.temp }}/standalone-pairing-e2e
+          ACCESS_BIN: ${{ github.workspace }}/.data/bin/whalerein-access
+          CLI_BIN: ${{ github.workspace }}/target/debug/whalerein
+          RELAY_BIN: ${{ github.workspace }}/target/debug/examples/relay_host
+        run: tools/e2e/attachment-cos/run.sh --backend files --scenario pairing --no-build --strict
+
+      - name: Upload Standalone pairing evidence
+        if: always() && steps.standalone-pairing.outcome != 'skipped'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: standalone-pairing-e2e-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/standalone-pairing-e2e/run/provenance.json
+            ${{ runner.temp }}/standalone-pairing-e2e/run/results.json
+            ${{ runner.temp }}/standalone-pairing-e2e/run/pairing-checks.log
+          if-no-files-found: warn
+          retention-days: 7
+
       - name: Upload attachment E2E evidence
         if: failure() || cancelled()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

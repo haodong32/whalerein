@@ -519,7 +519,7 @@ def test_native_question_cancel_scopes_cancellation_to_the_owner(scenario, paire
     answer = scenario.directory / "answer.json"
     answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
     second = Device(scenario.directory / "cancel-second-device")
-    invitation = http("/v1/pairing/invitations", {"hostId": scenario.host}, scenario.admin)
+    invitation = scenario.create_invitation()
     second.pair(invitation["pairingUri"])
     assert second.identity["device_id"] != paired_device.identity["device_id"]
     assert second.call("host", "list")["hosts"]
@@ -1205,7 +1205,7 @@ def test_native_fork_proven_concurrent_watches(scenario, paired_device):
     second_dir = scenario.directory / "second-device"
     second_dir.mkdir()
     second = Device(second_dir)
-    invitation = http("/v1/pairing/invitations", {"hostId": scenario.host}, scenario.admin)
+    invitation = scenario.create_invitation()
     second.pair(invitation["pairingUri"])
     parent_tail = scenario.tail(paired_device, parent, baseline=True)
     child_tail = scenario.tail(second, child, baseline=True)
@@ -1236,7 +1236,7 @@ def test_native_fork_start_while_watch_baselines_inflight(scenario, paired_devic
     second_dir = scenario.directory / "second-device"
     second_dir.mkdir()
     second = Device(second_dir)
-    invitation = http("/v1/pairing/invitations", {"hostId": scenario.host}, scenario.admin)
+    invitation = scenario.create_invitation()
     second.pair(invitation["pairingUri"])
     scenario.request("arm-watch-baseline-barrier")
     parent_tail = scenario.tail(paired_device, parent)
@@ -1498,22 +1498,15 @@ def test_native_browser_bad_draft_is_read_only(scenario):
     assert scenario.request("ready")["connected"]
 
 
-def test_native_browser_invitation_and_revoke(scenario):
-    """When the real settings page generates an invitation and revokes its paired CLI, pairing succeeds and the old transport credential is rejected afterward."""
-    from environment import Device
-
-    invitation = scenario.directory / "browser-invitation.txt"
+def test_native_browser_invitation_and_revoke(scenario, paired_device):
+    """The DSH browser cannot issue Standalone invitations or revoke a Device."""
     scenario.browser(
-        "invite",
-        invitationFile=str(invitation),
+        "standalone-owner-boundary",
         hostToken=scenario.env["WHALEREIN_HOST_PROVISIONING_TOKEN"],
     )
-    device = Device(scenario.directory)
-    device.pair(invitation.read_text())
-    with scenario.fixture_bearer(device) as bearer:
-        scenario.browser(
-            "revoke", hostToken=scenario.env["WHALEREIN_HOST_PROVISIONING_TOKEN"]
-        )
+    assert scenario.host in {host["host_id"] for host in paired_device.hosts()}
+    with scenario.fixture_bearer(paired_device) as bearer:
+        scenario.revoke_from_host(paired_device)
         with pytest.raises(RuntimeError, match=r"HTTP (401|403)"):
             http("/v1/hosts", token=bearer)
 
@@ -1766,7 +1759,7 @@ def test_native_pending_queue_concurrent_mutations(scenario, paired_device):
     other_dir = scenario.directory / "queue-second-device"
     other_dir.mkdir()
     other = Device(other_dir)
-    invitation = http("/v1/pairing/invitations", {"hostId": scenario.host}, scenario.admin)
+    invitation = scenario.create_invitation()
     other.pair(invitation["pairingUri"])
     session = scenario.create()
     scenario.model.plan(hold=True)
@@ -2626,7 +2619,7 @@ def test_native_steer_during_abort_targets_next_turn(scenario, paired_device):
     """A steering delivery admitted during native cancellation uses native next-turn placement."""
     from environment import Device, http
     other = Device(scenario.directory / "interrupt-device")
-    invitation = http("/v1/pairing/invitations", {"hostId": scenario.host}, scenario.admin)
+    invitation = scenario.create_invitation()
     other.pair(invitation["pairingUri"])
     scenario.request("enable-delivery-for-test")
     session = scenario.create()
@@ -2913,7 +2906,7 @@ def test_native_queue_unknown_receipt_is_bound_to_origin_device(scenario, paired
     other_dir = scenario.directory / "queue-recovery-other"
     other_dir.mkdir()
     other = Device(other_dir)
-    invitation = http("/v1/pairing/invitations", {"hostId": scenario.host}, scenario.admin)
+    invitation = scenario.create_invitation()
     other.pair(invitation["pairingUri"])
     session = scenario.create()
     scenario.model.plan(hold=True)
@@ -3154,7 +3147,7 @@ def test_native_question_two_remote_providers_and_reused_call(scenario, paired_d
     directory = scenario.directory / "second-question-device"
     directory.mkdir()
     second = Device(directory)
-    invitation = http("/v1/pairing/invitations", {"hostId": scenario.host}, scenario.admin)
+    invitation = scenario.create_invitation()
     second.pair(invitation["pairingUri"])
     assert scenario.request("question-enable-remote-fixture")["enabled"]
     session = scenario.create()

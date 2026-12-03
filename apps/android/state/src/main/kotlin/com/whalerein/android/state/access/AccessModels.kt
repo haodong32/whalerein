@@ -78,6 +78,10 @@ data class DirectoryHostView(
     val online: Boolean,
     val availability: HostAvailability,
     val connectable: Boolean,
+    val agentCount: UInt = 0u,
+    val connectedClients: UInt = 0u,
+    val summaryObservedAtMillis: Long = 0L,
+    val summaryStale: Boolean = true,
 )
 
 /** Verified Cloud account and workspace binding. */

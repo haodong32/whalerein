@@ -746,7 +746,7 @@ func (s *Service) publishAccessReady(hostID string, advertisement *whalereinv1.R
 		HostId:          hostID,
 		Kind:            whalereinv1.RequestKind_REQUEST_KIND_ACCESS_READY,
 		Body:            body,
-		ProtocolVersion: 1,
+		ProtocolVersion: config.MinSupportedProtocolVersion,
 		RelayVersion:    RelayEpoch,
 		ExpiresAtUnixMs: s.now().Add(5 * time.Minute).UnixMilli(),
 	}

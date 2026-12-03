@@ -104,57 +104,63 @@ async fn reconcile(
         return;
     };
 
-    for instance in catalog {
-        let candidate = discovered.iter().find(|source| {
-            source.product_key == instance.product_key
-                && source.candidate.label == instance.label
-                && source.candidate.live
-                && source.candidate.install == InstallState::Installed
-        });
+    let mut candidates: HashMap<String, Vec<_>> = HashMap::new();
+    for source in &discovered {
+        if !source.candidate.live || source.candidate.install != InstallState::Installed {
+            continue;
+        }
+        if let Some(agent_id) = hub.agent_for_source(source) {
+            candidates.entry(agent_id).or_default().push(source);
+        }
+    }
 
-        let Some(source) = candidate else {
-            // Do not trust one empty discovery pass: a bridge may be
-            // restarting. Three consecutive misses (~6s) are a stable signal
-            // that the native agent is gone.
-            let count = misses.entry(instance.public_id.clone()).or_insert(0);
+    for instance in catalog {
+        let agent_id = &instance.public_id;
+        if instance.conflict {
+            let _ = hub.resolve_agent_conflict(agent_id).await;
+        }
+        let Some(sources) = candidates.get(agent_id) else {
+            // Allow three consecutive discovery misses before marking a
+            // previously active Agent offline.
+            let count = misses.entry(agent_id.clone()).or_insert(0);
             *count = count.saturating_add(1);
             if *count >= 3 && instance.availability != whalerein_hub::Availability::Offline {
-                let _ = hub.mark_offline(&instance.public_id);
+                let _ = hub.mark_offline(agent_id);
             }
             continue;
         };
-        misses.remove(&instance.public_id);
-
-        if instance.connected {
-            continue;
-        }
-        let retry = backoff.entry(instance.public_id.clone()).or_insert(Retry {
-            next: Instant::now(),
-            delay: Duration::from_secs(1),
-        });
-        if !retry.ready() {
-            continue;
-        }
-        match hub.attach(source).await {
-            Ok(_) => {
-                backoff.remove(&instance.public_id);
+        misses.remove(agent_id);
+        for source in sources {
+            if hub.has_source_incarnation(agent_id, source) {
+                continue;
             }
-            Err(_) => {
-                // One failed attach produces one diagnostic and one counter
-                // increment; the retry backoff still governs the next attempt.
-                diagnostics.record_error(
-                    "adapter_attach_failed",
-                    ErrorLayer::Adapter,
-                    None::<String>,
-                    format!(
-                        "the {} source could not attach; retrying",
-                        source.product_key
-                    ),
-                );
-                metrics.record_adapter_attach_failure();
-                metrics.record_error();
-                metrics.set_recent_errors(diagnostics.len() as u64);
-                retry.failed();
+            let fingerprint = &source.candidate.endpoint.fingerprint;
+            let retry = backoff.entry(fingerprint.clone()).or_insert(Retry {
+                next: Instant::now(),
+                delay: Duration::from_secs(1),
+            });
+            if !retry.ready() {
+                continue;
+            }
+            match hub.attach(source).await {
+                Ok(_) => {
+                    backoff.remove(fingerprint);
+                }
+                Err(_) => {
+                    diagnostics.record_error(
+                        "adapter_attach_failed",
+                        ErrorLayer::Adapter,
+                        None::<String>,
+                        format!(
+                            "the {} source could not attach; retrying",
+                            source.product_key
+                        ),
+                    );
+                    metrics.record_adapter_attach_failure();
+                    metrics.record_error();
+                    metrics.set_recent_errors(diagnostics.len() as u64);
+                    retry.failed();
+                }
             }
         }
     }
@@ -187,12 +193,12 @@ mod reporter_tests {
     use whalerein_hub::observe::metrics::HubMetrics;
     use whalerein_hub::observe::Diagnostics;
     use whalerein_hub::{
-        AdapterError, AgentAdapter, AttachedInstance, AuthorityId, DiscoveryCandidate, Hub,
-        HubConfig, InstallState, ServiceMode, StoreKind, SyntheticAdapter, SyntheticInstanceSpec,
+        AdapterError, AgentAdapter, AgentCandidate, AttachedInstance, AuthorityId, Hub, HubConfig,
+        InstallState, ServiceMode, StoreKind, SyntheticAdapter, SyntheticInstanceSpec,
     };
 
     struct FailingAttachAdapter {
-        candidate: DiscoveryCandidate,
+        candidate: AgentCandidate,
     }
 
     #[async_trait]
@@ -201,13 +207,13 @@ mod reporter_tests {
             "synthetic"
         }
 
-        async fn discover(&self) -> Result<Vec<DiscoveryCandidate>, AdapterError> {
+        async fn discover(&self) -> Result<Vec<AgentCandidate>, AdapterError> {
             Ok(vec![self.candidate.clone()])
         }
 
         async fn attach(
             &self,
-            _candidate: &DiscoveryCandidate,
+            _candidate: &AgentCandidate,
         ) -> Result<AttachedInstance, AdapterError> {
             Err(AdapterError::AttachmentRejected(
                 "native runtime is not available".into(),
@@ -255,7 +261,7 @@ mod reporter_tests {
         hub.set_authority(authority, ServiceMode::Standalone)
             .expect("authority");
         hub.register_adapter(Arc::new(FailingAttachAdapter {
-            candidate: DiscoveryCandidate {
+            candidate: AgentCandidate {
                 install: InstallState::Installed,
                 live: true,
                 ..candidate

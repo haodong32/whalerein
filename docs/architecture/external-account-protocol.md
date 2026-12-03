@@ -154,7 +154,7 @@ instants, not durations, and an inverted window is a configuration error.
 | Operation status | Read recorded progress | original endpoint proof | read-only | state, barrier, bindings, never a credential |
 | Credential recovery | Recover a credential after a lost reply | original endpoint proof + current authority | operation ID | recovery window, scoped credential |
 | Management apply | Apply one versioned resource change | regional mTLS identity | operation ID + payload digest | recorded, applied, enforced, revision, contiguous position |
-| Standalone invitation pairing | Unchanged | admin bearer or Host signature | unchanged | unchanged |
+| Standalone invitation pairing | Unchanged | Host-signed owner invitation | post-FINISH local owner approval | fenced by grant ID and generation |
 
 ## Invariants carried from the current implementation
 

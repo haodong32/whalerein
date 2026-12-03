@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"time"
 
+	"github.com/whalerein/whalerein/access/internal/config"
 	"github.com/whalerein/whalerein/access/internal/store"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"google.golang.org/protobuf/proto"
@@ -81,7 +82,7 @@ func (s *Service) observeHostClients(ctx context.Context, hostID string) (map[st
 		RequestId:       store.NewOperationID(),
 		HostId:          hostID,
 		Kind:            whalereinv1.RequestKind_REQUEST_KIND_HOST_CLIENTS,
-		ProtocolVersion: 1,
+		ProtocolVersion: config.MinSupportedProtocolVersion,
 		ExpiresAtUnixMs: s.now().Add(timeout).UnixMilli(),
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -153,7 +154,7 @@ func (s *Service) publishHostRequest(
 		HostId:          hostID,
 		DeviceId:        deviceID,
 		Kind:            kind,
-		ProtocolVersion: 1,
+		ProtocolVersion: config.MinSupportedProtocolVersion,
 		ChannelId:       channelID,
 		ExpiresAtUnixMs: s.now().Add(timeout).UnixMilli(),
 		Body:            body,

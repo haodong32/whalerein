@@ -27,6 +27,7 @@ enum SessionCreateValidation: Equatable, Sendable {
 /// Form values for Host-scoped creation. Values are forwarded unchanged; an
 /// empty field is omitted, not defaulted.
 struct SessionCreateForm: Equatable, Sendable {
+    var agentId: String?
     var useDefaults = true
     var workspaceId = ""
     var cwd = ""
@@ -34,8 +35,13 @@ struct SessionCreateForm: Equatable, Sendable {
     var preferredSessionId = ""
 
     var input: SessionCreateInput {
-        guard !useDefaults else { return .defaults }
+        if useDefaults {
+            var input = SessionCreateInput.defaults
+            input.agentId = agentId
+            return input
+        }
         return SessionCreateInput(
+            agentId: agentId,
             cwd: cwd.isEmpty ? nil : cwd,
             workspaceId: workspaceId.isEmpty ? nil : workspaceId,
             agentPreset: agentPreset.isEmpty ? nil : agentPreset,
@@ -150,6 +156,15 @@ final class SessionManagementModel {
 
     // MARK: - Create
 
+    private var createAgents: [String: [SessionAgentChoice]] = [:]
+
+    func agentChoices(hostId: String) -> [SessionAgentChoice] { createAgents[hostId] ?? [] }
+
+    func agentSelected(hostId: String) -> Bool {
+        let choices = agentChoices(hostId: hostId)
+        return choices.count <= 1 || choices.contains { $0.id == createForm.agentId }
+    }
+
     func canCreate(hostId: String) -> Bool { createSupport[hostId] == true }
 
     func createSupportKnown(hostId: String) -> Bool { createSupport[hostId] != nil }
@@ -159,7 +174,12 @@ final class SessionManagementModel {
     func loadCreateSupport(hostId: String) async {
         guard createSupport[hostId] == nil else { return }
         do {
-            createSupport[hostId] = try await service.sessionCreateSupported(hostId: hostId)
+            if let agents = try await service.sessionCreateAgents(hostId: hostId) {
+                createAgents[hostId] = agents
+                createSupport[hostId] = !agents.isEmpty
+            } else {
+                createSupport[hostId] = try await service.sessionCreateSupported(hostId: hostId)
+            }
         } catch {
             createSupport[hostId] = false
         }
@@ -169,6 +189,7 @@ final class SessionManagementModel {
     /// older sheet out of this one and clears any completed receipt so the
     /// same sheet is reusable.
     func prepareCreate(hostId: String) {
+        if createScope != hostId { createForm.agentId = nil }
         createScope = hostId
         createToken &+= 1
         isCreating = false
@@ -181,6 +202,7 @@ final class SessionManagementModel {
             createState = .rejected(validation)
             return nil
         }
+        guard agentSelected(hostId: hostId) else { return nil }
         guard canCreate(hostId: hostId) else {
             createState = .failed(
                 createSupportKnown(hostId: hostId) ? .unsupportedCapability : .unavailable
@@ -204,10 +226,11 @@ final class SessionManagementModel {
         }
         createState = .creating
         do {
-            let outcome = try await service.createSession(
-                hostId: hostId,
-                input: createForm.input
-            )
+            var input = createForm.input
+            if input.agentId == nil, agentChoices(hostId: hostId).count == 1 {
+                input.agentId = agentChoices(hostId: hostId).first?.id
+            }
+            let outcome = try await service.createSession(hostId: hostId, input: input)
             guard token == createToken, createScope == hostId else { return nil }
             createState = .result(outcome)
             return outcome
@@ -357,7 +380,7 @@ final class SessionManagementModel {
         // failing must not hide the other. A newer load or scope change fences
         // every earlier response.
         do {
-            let loadedCatalog = try await service.modelCatalog(hostId: hostId)
+            let loadedCatalog = try await service.sessionModelCatalog(hostId: hostId, sessionId: sessionId)
             guard token == modelToken, modelScope == scope else { return }
             catalog = loadedCatalog
             catalogError = nil

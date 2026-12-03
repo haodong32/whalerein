@@ -289,3 +289,18 @@ func TestProviderURLsArePinnedToTheConfiguredOrigin(t *testing.T) {
 		t.Fatal("non-http endpoint was accepted")
 	}
 }
+
+func TestProviderContentRequiresMatchingCiphertextDigest(t *testing.T) {
+	digest := make([]byte, 32)
+	badDigest := make([]byte, 32)
+	badDigest[0] = 1
+	object := store.PayloadObject{Length: 4, Digest: digest}
+	for _, invalid := range []providerHead{{Length: 4}, {Length: 4, Digest: badDigest}} {
+		if err := verifyProviderContent(object, invalid); !errors.Is(err, ErrFailed) {
+			t.Fatalf("unproved content = %v", err)
+		}
+	}
+	if err := verifyProviderContent(object, providerHead{Length: 4, Digest: digest}); err != nil {
+		t.Fatalf("matching ciphertext = %v", err)
+	}
+}

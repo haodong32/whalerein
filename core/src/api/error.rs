@@ -477,6 +477,7 @@ pub fn error_code_name(code: ErrorCode) -> &'static str {
         ErrorCode::SelectionRequired => "selection_required",
         ErrorCode::InstanceUnavailable => "instance_unavailable",
         ErrorCode::ChannelReplaced => "channel_replaced",
+        ErrorCode::ApprovalRejected => "approval_rejected",
     }
 }
 
@@ -504,7 +505,9 @@ pub fn error_code_action(code: ErrorCode) -> &'static str {
         | ErrorCode::ApprovalAlreadyResolved => "refresh",
         ErrorCode::SnapshotRequired | ErrorCode::InstanceUnavailable => "resync",
         ErrorCode::SelectionRequired => "fix_input",
-        ErrorCode::PairingFenced | ErrorCode::PairingCommittedUnavailable => "restart_pairing",
+        ErrorCode::PairingFenced
+        | ErrorCode::PairingCommittedUnavailable
+        | ErrorCode::ApprovalRejected => "restart_pairing",
         ErrorCode::PairingCommittedUnconfirmed => "review_pairing",
         ErrorCode::RouteStale => "refresh",
         ErrorCode::ChannelReplaced => "retry",
@@ -516,7 +519,10 @@ pub fn error_code_exit_code(code: ErrorCode) -> u8 {
     match code {
         ErrorCode::InvalidArgument => 2,
         ErrorCode::NotFound => 3,
-        ErrorCode::Unauthorized | ErrorCode::Forbidden | ErrorCode::PolicyDenied => 4,
+        ErrorCode::Unauthorized
+        | ErrorCode::Forbidden
+        | ErrorCode::PolicyDenied
+        | ErrorCode::ApprovalRejected => 4,
         ErrorCode::Unavailable | ErrorCode::PayloadTooLarge | ErrorCode::NodeUnavailable => 5,
         ErrorCode::SelectionRequired => 2,
         ErrorCode::Conflict

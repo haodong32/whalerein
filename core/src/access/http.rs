@@ -561,9 +561,8 @@ impl AccessClient {
         Ok(())
     }
 
-    /// Renew one observation lease. 204 means the Device's grant, session and
-    /// Host enrollment are still current; a typed reason means authority ended.
-    #[allow(dead_code)]
+    /// Read observation authority without extending the watch. Access returns
+    /// 204 while the grant, session and Host enrollment are current.
     pub async fn host_authority(&self, host_id: &str) -> Result<(), AccessError> {
         let url = self.endpoint(&["v1", "hosts", host_id, "authority"])?;
         let response = self
@@ -2090,6 +2089,7 @@ mod transport_tests {
                             online: true,
                             protocol_version: 1,
                             fingerprint: "f".into(),
+                            ..Default::default()
                         }],
                     },
                 ),

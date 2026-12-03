@@ -6,7 +6,9 @@ import urllib.parse
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
-from environment import Device, http
+
+from journey_helpers import committed_pairing_reply
+from environment import Device
 from native_environment import NativeScenario
 
 pytestmark = pytest.mark.__getattr__('native-dsh')
@@ -28,7 +30,7 @@ def test_secondary_pair_finish_loss_preserves_original_grant_and_resumes(scenari
                 response = upstream.getresponse()
                 payload = response.read()
                 claim = json.loads(body) if self.path == '/v1/pairing/claims' else {}
-                if claim.get('phase') == 'PAIRING_PHASE_FINISH' and response.status == 200 and not allow_finish.is_set():
+                if committed_pairing_reply(claim, response.status, payload) and not allow_finish.is_set():
                     lost.set()
                     self.connection.shutdown(socket.SHUT_RDWR)
                     self.connection.close()
@@ -53,7 +55,7 @@ def test_secondary_pair_finish_loss_preserves_original_grant_and_resumes(scenari
     other.http_port = 3110
     other.env = scenario.env.copy()
     def invitation(host):
-        raw = http('/v1/pairing/invitations', {'hostId':host}, scenario.admin)['pairingUri']
+        raw = (scenario if host == scenario.host else other).create_invitation()['pairingUri']
         uri = urllib.parse.urlsplit(raw)
         query = dict(urllib.parse.parse_qsl(uri.query))
         query['access'] = f'http://127.0.0.1:{proxy.server_port}'

@@ -365,6 +365,7 @@ async fn create_recovers_same_confirmed_receipt_after_lost_response_and_core_res
         .unwrap();
     {
         let mut host = access.host.lock().unwrap();
+        host.routing_version = 1;
         host.session_create_supported = true;
         host.drop_command_receipts = true;
     }
@@ -528,6 +529,7 @@ async fn lifecycle_recovery_rejects_a_mismatched_access_request_identity() {
         .unwrap();
     {
         let mut host = access.host.lock().unwrap();
+        host.routing_version = 1;
         host.session_create_supported = true;
         host.drop_command_receipts = true;
     }
@@ -566,6 +568,7 @@ async fn authenticated_lifecycle_result_outweighs_conflicting_access_status() {
             .unwrap();
         {
             let mut host = access.host.lock().unwrap();
+            host.routing_version = 1;
             host.session_create_supported = true;
             host.drop_command_receipts = true;
         }
@@ -602,6 +605,7 @@ async fn lifecycle_access_failure_without_authenticated_host_keeps_unknown_inten
         .unwrap();
     {
         let mut host = access.host.lock().unwrap();
+        host.routing_version = 1;
         host.session_create_supported = true;
         host.drop_command_receipts = true;
     }
@@ -636,6 +640,7 @@ async fn lifecycle_authenticated_host_failure_settles_original_intent() {
         .unwrap();
     {
         let mut host = access.host.lock().unwrap();
+        host.routing_version = 1;
         host.session_create_supported = true;
         host.drop_command_receipts = true;
         host.settled_command_status = whalerein_proto::OnlineStatus::Failed;
@@ -674,6 +679,7 @@ async fn lifecycle_negative_receipt_recovers_authenticated_host_success_without_
             .unwrap();
         {
             let mut host = access.host.lock().unwrap();
+            host.routing_version = 1;
             host.session_create_supported = true;
             host.command_receipt_status_override = Some(misleading);
         }

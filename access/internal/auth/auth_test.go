@@ -284,16 +284,23 @@ func (f *fakeStore) Enrollment(_ context.Context, hostID string) (store.External
 	return store.ExternalEnrollment{}, store.ErrNotFound
 }
 
-func (f *fakeStore) RevokeGrant(_ context.Context, hostID, deviceID string, _ time.Time) error {
+func testGrantProof(hostID, deviceID string) HostProof {
+	return HostProof{HostID: hostID, DeviceID: deviceID, GrantID: "fixture-grant", GrantGeneration: 1}
+}
+
+func (f *fakeStore) RevokeExactGrant(_ context.Context, hostID, deviceID, grantID string, generation uint64, _ time.Time, beforeWrite func()) (bool, error) {
+	key := grantKey(hostID, deviceID)
+	if _, ok := f.grants[key]; !ok || grantID == "" || generation != 1 {
+		return false, nil
+	}
+	if beforeWrite != nil {
+		beforeWrite()
+	}
 	if f.events != nil {
 		*f.events = append(*f.events, "store.revoke_grant")
 	}
-	key := grantKey(hostID, deviceID)
-	if _, ok := f.grants[key]; !ok {
-		return store.ErrNotFound
-	}
 	f.grants[key] = false
-	return nil
+	return true, nil
 }
 
 func (f *fakeStore) PendingRevocations(_ context.Context, hostID string) ([]store.Revocation, error) {
@@ -1052,7 +1059,7 @@ func TestRevocationAuditIncludesOriginEvenWhenHostOffline(t *testing.T) {
 	}
 	output.Reset()
 	fs.grants[grantKey("h1", "device-audit-raw")] = true
-	if err := service.RevokeHostGrant(ctx, "h1", "device-audit-raw"); err != nil {
+	if err := service.RevokeHostGrantProof(ctx, testGrantProof("h1", "device-audit-raw")); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(output.String(), `"source":"host_settings"`) {

@@ -324,7 +324,7 @@ pub struct HistoryReadGate {
 /// Canonical runtime snapshot fixture served by the fake Host.
 pub fn default_runtime_snapshot_json() -> String {
     serde_json::json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "generated_at_unix_ms": 1_700_000_010_000_i64,
         "started_at_unix_ms": 1_700_000_000_000_i64,
         "build": {
@@ -343,7 +343,7 @@ pub fn default_runtime_snapshot_json() -> String {
         },
         "sources": [{
             "product": "codex",
-            "label": "Work",
+            "name": "Work",
             "state": "attached",
             "channels": 1,
             "watches": 1,
@@ -396,6 +396,10 @@ pub struct FakeHost {
     /// a legacy Host that predates Host-owned grants.
     pub pair_grant_id: String,
     pub pair_finish_calls: usize,
+    pub standalone_pairing_status: Option<whalerein_proto::PairingClaimStatus>,
+    pub standalone_pair_status_calls: usize,
+    standalone_finish_request: Option<PairingClaimRequest>,
+    standalone_finish_reply: Option<PairingClaimResponse>,
     pub pair_hello_calls: usize,
     pub pair_hello_delay_ms: u64,
     pub hello_terminal_response: Option<(ErrorCode, u16)>,
@@ -410,6 +414,7 @@ pub struct FakeHost {
     pub hosts_delay_ms: u64,
     /// Advisory pre-pair directory values served by the fake Access route.
     pub directory_display_name: String,
+    pub directory_connected_clients: u32,
     pub directory_os_family: String,
     /// Force the directory route to fail with this status.
     pub directory_status: Option<u16>,
@@ -779,8 +784,12 @@ impl FakeHost {
             fail_revoke_before: false,
             drop_revoke_receipt: false,
             drop_pair_finish_once: false,
-            pair_grant_id: String::new(),
+            pair_grant_id: "grant-1".into(),
             pair_finish_calls: 0,
+            standalone_pairing_status: None,
+            standalone_pair_status_calls: 0,
+            standalone_finish_request: None,
+            standalone_finish_reply: None,
             pair_hello_calls: 0,
             pair_hello_delay_ms: 0,
             hello_terminal_response: None,
@@ -793,6 +802,7 @@ impl FakeHost {
             forbid_hosts: false,
             hosts_delay_ms: 0,
             directory_display_name: "Studio Mac".into(),
+            directory_connected_clients: 0,
             directory_os_family: "macos".into(),
             directory_status: None,
             directory_body: None,
@@ -841,7 +851,15 @@ impl FakeHost {
             channel_capabilities: None,
             routing_version: 0,
             last_hello_routing_version: 0,
-            sources: Vec::new(),
+            sources: vec![whalerein_proto::SourceInstance {
+                agent_id: "test-agent".into(),
+                name: "DSH · default".into(),
+                product: "dsh".into(),
+                status: "ready".into(),
+                checked: true,
+                availability: whalerein_proto::SourceAvailability::SourceOnline as i32,
+                ..Default::default()
+            }],
             visibility_generation: 1,
             list_sources_error: None,
             list_sources_calls: 0,
@@ -994,6 +1012,15 @@ impl FakeHost {
                                 online: self.host_online,
                                 protocol_version: PROTOCOL_VERSION,
                                 fingerprint: sha256_hex(self.identity.public_key()),
+                                display_name: self.directory_display_name.clone(),
+                                agent_count: self
+                                    .sources
+                                    .iter()
+                                    .filter(|source| source.checked)
+                                    .count() as u32,
+                                connected_clients: self.directory_connected_clients,
+                                summary_observed_at_unix_ms: 1_700_000_000_000,
+                                ..Default::default()
                             })
                             .into_iter()
                             .chain(self.extra_host.then(|| HostInfo {
@@ -1001,6 +1028,7 @@ impl FakeHost {
                                 online: self.extra_host_online,
                                 protocol_version: PROTOCOL_VERSION,
                                 fingerprint: sha256_hex(self.identity.public_key()),
+                                ..Default::default()
                             }))
                             .collect(),
                     },
@@ -1173,6 +1201,7 @@ impl FakeHost {
                 cwd: "/work-child".into(),
                 parent_session_id: parent,
                 origin: "fork".into(),
+                instance_id: "test-agent".into(),
                 source_capabilities: Some(whalerein_proto::SourceCapabilities {
                     session_fork: self.session_fork_supported,
                     ..Default::default()
@@ -1208,6 +1237,41 @@ impl FakeHost {
         };
         if claim.token != self.token {
             return error_response(401, ErrorCode::Unauthorized, "invalid token");
+        }
+        if self.standalone_pairing_status.is_some() {
+            let phase = PairingPhase::try_from(claim.phase).unwrap_or_default();
+            if phase == PairingPhase::Finish
+                && self.standalone_finish_request.as_ref() != Some(&claim)
+            {
+                let response =
+                    self.pairing_claim_with_hash(claim.clone(), &sha256_hex(self.token.as_bytes()));
+                if response.status != 200 {
+                    return response;
+                }
+                self.standalone_finish_request = Some(claim.clone());
+                self.standalone_finish_reply = serde_json::from_slice(&response.body).ok();
+            }
+            if matches!(phase, PairingPhase::Finish | PairingPhase::Status) {
+                let mut exact_finish = claim.clone();
+                exact_finish.phase = PairingPhase::Finish as i32;
+                if self.standalone_finish_request.as_ref() != Some(&exact_finish) {
+                    return error_response(403, ErrorCode::Forbidden, "claim proof mismatch");
+                }
+                if phase == PairingPhase::Status {
+                    self.standalone_pair_status_calls += 1;
+                }
+                let status = self.standalone_pairing_status.unwrap();
+                let mut reply = self.standalone_finish_reply.clone().unwrap();
+                reply.phase = phase as i32;
+                reply.status = status as i32;
+                reply.expires_at_unix_ms = crate::util::now_unix_ms() + 10_000;
+                if status != whalerein_proto::PairingClaimStatus::Committed {
+                    reply.device_token.clear();
+                    reply.device_public_key.clear();
+                    reply.grant_id.clear();
+                }
+                return MockResponse::json(200, &reply);
+            }
         }
         self.pairing_claim_with_hash(claim, &sha256_hex(self.token.as_bytes()))
     }
@@ -1290,6 +1354,7 @@ impl FakeHost {
                         device_public_key: noise.remote_static().unwrap().to_vec(),
                         protocol_version: PROTOCOL_VERSION,
                         grant_id: self.pair_grant_id.clone(),
+                        status: whalerein_proto::PairingClaimStatus::Committed as i32,
                         ..Default::default()
                     },
                 )
@@ -2225,7 +2290,7 @@ impl FakeHost {
                 ..Default::default()
             },
             Some(Payload::ListModels(list)) => {
-                self.last_list_models_instance = list.instance_id.clone();
+                self.last_list_models_instance = Some(list.agent_id.clone());
                 ResponsePayload {
                     payload: Some(whalerein_proto::response_payload::Payload::ModelCatalog(
                         whalerein_proto::ModelCatalog {
@@ -3036,6 +3101,7 @@ fn fake_session_summary(session_id: &str) -> SessionSummary {
         cwd: "/work".into(),
         running: true,
         agent_available: true,
+        instance_id: "test-agent".into(),
         source_capabilities: Some(whalerein_proto::SourceCapabilities {
             model_selection: true,
             ..Default::default()

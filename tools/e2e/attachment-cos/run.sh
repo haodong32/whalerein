@@ -40,6 +40,11 @@ cd "$REPO_ROOT"
 source "$SCRIPT_DIR/lib.sh"
 # shellcheck source=stack.sh
 source "$SCRIPT_DIR/stack.sh"
+# shellcheck source=agent-identity.sh
+source "$SCRIPT_DIR/agent-identity.sh"
+
+# shellcheck source=pairing.sh
+source "$SCRIPT_DIR/pairing.sh"
 
 # ---------------------------------------------------------------------------
 # Defaults and argument parsing.
@@ -74,6 +79,8 @@ Options:
   --scenario LIST            Comma-separated scenarios (default: all).
                              Names: baseline,image,restart,devices,limits,
                              presign,multipart,retention,enospc.
+                             agent-identity and pairing run alone.
+                             Run pairing by itself to exercise owner decisions.
   --strict                   Exit 3 when any scenario is BLOCKED.
   --require-cos              Fail when COS credentials are absent.
   --keep                     Keep the work directory on failure.
@@ -131,7 +138,7 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --list)
-            printf '%s\n' baseline image restart devices limits presign multipart retention enospc
+            printf '%s\n' baseline image restart devices limits presign multipart retention enospc pairing agent-identity
             exit 0
             ;;
         -h | --help)
@@ -143,6 +150,10 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+case ",$E2E_SCENARIOS," in
+    *,pairing,*) [ "$E2E_SCENARIOS" = pairing ] || die "pairing must run by itself" ;;
+esac
 
 case "$E2E_BACKEND" in
     files | cos | auto) ;;
@@ -203,6 +214,11 @@ if [ "$E2E_BACKEND" = cos ]; then
             ;;
     esac
 fi
+
+case ",$E2E_SCENARIOS," in
+    *,agent-identity,*) [ "$E2E_SCENARIOS" = agent-identity ] ||
+        die "agent-identity must run as its own scenario" ;;
+esac
 
 SCENARIO_LIST=${E2E_SCENARIOS//,/ }
 scenario_selected() {
@@ -460,7 +476,9 @@ cleanup() {
     local status=$?
     trap - EXIT INT TERM
     stop_watchdog
+    stop_group "$PAIR_PID" "pairing client" || status=1
     stop_stack || status=1
+    stop_group "$AGENT_IDENTITY_DSH_PID" "second DSH profile" || status=1
     if [ -n "$ENOSPC_MNT" ] && [ -d "$ENOSPC_MNT" ]; then
         hdiutil detach "$ENOSPC_MNT" >/dev/null 2>&1 || true
         ENOSPC_MNT=""
@@ -475,6 +493,9 @@ cleanup() {
     fi
     if [ -f "$RUN_DIR/watchdog-fired" ]; then
         printf 'ERROR: run exceeded the total timeout of %ss\n' "$E2E_TOTAL_TIMEOUT" >&2
+        status=1
+    fi
+    if [ "$status" -eq 0 ] && [ "$E2E_SCENARIOS" = pairing ] && [ -z "${E2E_RESULTS[*]:-}" ]; then
         status=1
     fi
     finalize_results "$status" || true
@@ -503,9 +524,22 @@ start_mosquitto
 start_access_checked
 start_dsh
 connect_dsh
+if [ "$E2E_SCENARIOS" = agent-identity ]; then
+    prepare_agent_identity
+fi
 start_host "$LOG_DIR/host-0.log"
 
+if [ "$E2E_SCENARIOS" = pairing ]; then
+    scenario_pairing
+    exit 0
+fi
+
 pair_device a 0
+if [ "$E2E_SCENARIOS" = agent-identity ]; then
+    verify_agent_identity
+    assert_binaries_stable
+    exit 0
+fi
 pair_device b 1
 pair_device c 2
 
@@ -985,7 +1019,57 @@ scenario_restart() {
 # Scenario: two paired devices (A and B) materialize their own device-scoped
 # object; a third paired device cannot read B's object (403).
 # ---------------------------------------------------------------------------
+directory_has_client_count() {
+    local expected="$1" first="$2" second="$3"
+    run_cli_as c host list || return 1
+    python3 - "$RUN_DIR/cli-c.out" "$HOST_ID" "$expected" "$first" "$second" <<'PY'
+import json
+import sys
+
+path, host, clients, *devices = sys.argv[1:]
+with open(path) as source:
+    listing = source.read()
+rows = [row for row in json.loads(listing).get("data", {}).get("hosts", []) if row.get("host_id") == host]
+assert all(device not in listing for device in devices)
+if len(rows) != 1 or rows[0].get("summary_stale") or rows[0].get("agent_count") != 1:
+    sys.exit(1)
+sys.exit(rows[0].get("connected_clients") != int(clients))
+PY
+}
+
+verify_two_client_presence() {
+    local device first_pid second_pid
+    for device in a b; do
+        start_group "$LOG_DIR/presence-watch-$device.log" "$CLI_BIN" \
+            --config "$WORK_DIR/client-$device.toml" --secrets-dir "$WORK_DIR/secrets-$device" \
+            --json session watch "$SID" --host "$HOST_ID" --timeout 45
+        case "$device" in
+            a) first_pid=$STARTED_PID ;;
+            b) second_pid=$STARTED_PID ;;
+        esac
+    done
+    local first second
+    first=$(device_id a)
+    second=$(device_id b)
+    if ! wait_until 25 "two grouped client connections in the signed directory" \
+        directory_has_client_count 2 "$first" "$second"; then
+        stop_group "$first_pid" "first fixture watch"
+        stop_group "$second_pid" "second fixture watch"
+        die "signed directory did not report two clients without identifying either device"
+    fi
+    e2e_log "CLIENT_PRESENCE connected=2 identities=absent"
+    stop_group "$first_pid" "first fixture watch"
+    if ! wait_until 15 "remaining client after the first connection closes" \
+        directory_has_client_count 1 "$first" "$second"; then
+        stop_group "$second_pid" "second fixture watch"
+        die "closed connection did not decrement the signed directory count"
+    fi
+    e2e_log "CLIENT_PRESENCE after_disconnect=1"
+    stop_group "$second_pid" "second fixture watch"
+}
+
 scenario_devices() {
+    verify_two_client_presence
     local file="$WORK_DIR/wr-e2e-devices.txt" bytes=6144
     write_text_fixture "$file" "$bytes"
     local sha

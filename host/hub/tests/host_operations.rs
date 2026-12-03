@@ -5,13 +5,89 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use whalerein_hub::{
-    AdapterError, AgentAdapter, AttachedInstance, Availability, Decision, DeviceId,
-    DiscoveryCandidate, Hub, HubConfig, HubError, OperationKind, OperationPayload, OperationTarget,
-    ReceiptState, Rights, RoutedEvent, RoutedOperation, ServiceMode, SourceEvent, SyntheticAdapter,
+    AdapterError, AgentAdapter, AgentCandidate, AttachedInstance, Availability, Decision, DeviceId,
+    Hub, HubConfig, HubError, OperationKind, OperationPayload, OperationTarget, ReceiptState,
+    Rights, RoutedEvent, RoutedOperation, ServiceMode, SourceEvent, SyntheticAdapter,
     SyntheticInstanceSpec,
 };
 
 use common::*;
+
+#[tokio::test]
+async fn agent_conflict_closes_idle_watches_and_never_merges_native_sessions() {
+    let fixture = fixture(vec![
+        SyntheticInstanceSpec::new("run-a", "Web", "endpoint-a", isolated_store())
+            .with_create()
+            .with_session(session(
+                "colliding-native-id",
+                "First process",
+                true,
+                true,
+                None,
+            )),
+        SyntheticInstanceSpec::new("run-b", "Web", "endpoint-b", isolated_store())
+            .with_create()
+            .with_session(session(
+                "colliding-native-id",
+                "Second process",
+                true,
+                true,
+                None,
+            )),
+    ])
+    .await;
+    fixture.adapter.set_incarnation("run-b", "inc-2");
+    let first = attach_shared(&fixture, "run-a").await;
+    let phone = device(PHONE);
+    let original = session_id(&fixture.hub.sessions(&phone, &first.public_id).unwrap());
+    let mut watch = fixture.hub.watch(&phone, &original).await.unwrap();
+    let mut sibling = fixture.adapter.candidate("run-b").unwrap();
+    sibling.agent_key = fixture.adapter.candidate("run-a").unwrap().agent_key;
+    let duplicate = fixture
+        .hub
+        .attach_candidate(PRODUCT, &sibling)
+        .await
+        .unwrap();
+    assert_eq!(first.public_id, duplicate.public_id);
+    let catalog = fixture.hub.catalog(&phone).unwrap();
+    assert_eq!(catalog.instances.len(), 1);
+    assert!(catalog.instances[0].conflict);
+    assert!(!catalog.instances[0].connected);
+    assert_eq!(
+        catalog.selection,
+        whalerein_hub::CatalogSelection::Unavailable
+    );
+    let gap = tokio::time::timeout(Duration::from_secs(2), watch.events.recv())
+        .await
+        .unwrap();
+    assert!(matches!(gap, Some(RoutedEvent::Gap { reason, .. }) if reason == "agent_conflict"));
+
+    fixture.adapter.set_incarnation("run-a", "closed");
+    fixture
+        .hub
+        .resolve_agent_conflict(&first.public_id)
+        .await
+        .unwrap();
+    fixture
+        .hub
+        .refresh_inventory(&first.public_id)
+        .await
+        .unwrap();
+    let ready = fixture.hub.catalog(&phone).unwrap();
+    assert_eq!(
+        ready.selection,
+        whalerein_hub::CatalogSelection::Single(first.public_id.clone())
+    );
+    let survivor = fixture.hub.sessions(&phone, &first.public_id).unwrap();
+    assert_eq!(survivor.sessions[0].title, "Second process");
+    assert_ne!(survivor.sessions[0].session_id, original);
+    assert_eq!(
+        fixture
+            .hub
+            .session_agent_id(&survivor.sessions[0].session_id),
+        Some(first.public_id)
+    );
+}
 
 #[tokio::test]
 async fn every_routed_operation_reaches_the_adapter_and_returns_typed_results() {
@@ -453,12 +529,12 @@ async fn discovery_and_attachment_failures_are_typed_and_do_not_leak_paths() {
         fn product_key(&self) -> &'static str {
             self.key
         }
-        async fn discover(&self) -> Result<Vec<DiscoveryCandidate>, AdapterError> {
+        async fn discover(&self) -> Result<Vec<AgentCandidate>, AdapterError> {
             Err(AdapterError::Transport("offline".into()))
         }
         async fn attach(
             &self,
-            _candidate: &DiscoveryCandidate,
+            _candidate: &AgentCandidate,
         ) -> Result<AttachedInstance, AdapterError> {
             Err(AdapterError::Transport("offline".into()))
         }

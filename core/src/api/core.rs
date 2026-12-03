@@ -132,14 +132,14 @@ fn bounded_instance_candidates(instances: &[&SourceInstance]) -> String {
         .iter()
         .take(MAX_INSTANCES)
         .map(|instance| {
-            let label = if instance.label.trim().is_empty() {
-                instance.instance_id.as_str()
+            let label = if instance.name.trim().is_empty() {
+                instance.agent_id.as_str()
             } else {
-                instance.label.as_str()
+                instance.name.as_str()
             };
             format!(
                 "{} ({})",
-                instance.instance_id,
+                instance.agent_id,
                 label.chars().take(MAX_CHARS).collect::<String>()
             )
         })
@@ -969,6 +969,23 @@ impl Core {
         )?
         .with_transport_budget(self.transport_budget())
         .with_cloud_session(region.id, self.options.secrets.clone()))
+    }
+
+    pub(crate) async fn check_managed_host_authority(
+        &self,
+        host_id: &str,
+        region: crate::account::native::RegionalSession,
+    ) -> CoreResult<()> {
+        let origin = region
+            .permission
+            .as_ref()
+            .ok_or(CoreError::AuthenticationRequired)?
+            .access_origin
+            .clone();
+        self.regional_access(origin, region)?
+            .host_authority(host_id)
+            .await
+            .map_err(CoreError::from)
     }
 
     pub(crate) async fn access_client(&self) -> CoreResult<AccessClient> {
@@ -2164,10 +2181,10 @@ impl Core {
             let config = self.require_config()?;
             load_or_create_cache_key(&self.options.secrets, &config.device_id)?;
             match self.hosts().await {
-                Ok(hosts)
-                    if parsed.access_url.as_str() == config.access_url
-                        && (parsed.host_id != config.host_id
-                            || !hosts.iter().any(|host| host.host_id == parsed.host_id)) => {}
+                // A signed invitation on the same Access origin starts a
+                // fresh proof. The Host decides whether its old grant is
+                // active, even while Access is awaiting the revocation.
+                Ok(_) if parsed.access_url.as_str() == config.access_url => {}
                 Ok(_) => return Err(CoreError::Conflict("client is already paired".into())),
                 Err(CoreError::Revoked | CoreError::RevokedRetentionUnverified) => {
                     self.runtime.accept_pairing()
@@ -2338,14 +2355,20 @@ impl Core {
             admission_epoch: pairing_epoch.clone(),
         };
         self.save_pending_pairing(&pending, pairing_marker.as_deref())?;
-        let finish_response = match access.pair_claim(&finish).await {
+        let finish_response = match self.await_standalone_approval(&access, &pending).await {
             Ok(reply) => reply,
             Err(error) => {
-                let error = CoreError::from_pairing_access(error);
                 self.settle_pairing_terminal(&pending, &error)?;
                 return Err(error);
             }
         };
+        if finish_response.device_public_key != pending.device_public_key
+            || finish_response.grant_id.is_empty()
+        {
+            return Err(CoreError::Security(
+                "pairing activation response mismatch".into(),
+            ));
+        }
         let completion = session.complete(&finish_response)?;
         #[cfg(feature = "protocol-testing")]
         if let Some(path) = std::env::var_os("WHALEREIN_TEST_PAIR_BEFORE_CONFIG_BARRIER") {
@@ -2843,7 +2866,7 @@ impl Core {
                 [] => Err(CoreError::InstanceUnavailable {
                     instance_id: "none eligible".into(),
                 }),
-                [single] => Ok(Some(single.instance_id.clone())),
+                [single] => Ok(Some(single.agent_id.clone())),
                 many => Err(CoreError::SelectionRequired {
                     candidates: bounded_instance_candidates(many),
                 }),
@@ -2865,7 +2888,7 @@ impl Core {
                 instance_id: selector.to_owned(),
             });
         }
-        Ok(Some(instance.instance_id.clone()))
+        Ok(Some(instance.agent_id.clone()))
     }
 
     pub async fn get_session(&self, key: &SessionKey) -> CoreResult<SessionSummary> {
@@ -2899,41 +2922,53 @@ impl Core {
         Ok(summary)
     }
 
-    /// Read optional host operations. Older peers safely report no operations.
-    pub async fn host_capabilities(&self, host_id: &str) -> CoreResult<HostCapabilities> {
-        let result = self
+    async fn agent_capabilities(
+        &self,
+        host_id: &str,
+        agent_id: &str,
+    ) -> CoreResult<whalerein_proto::HostCapabilities> {
+        let response = self
             .query(
                 host_id,
                 RequestPayload {
                     payload: Some(
                         whalerein_proto::request_payload::Payload::GetHostCapabilities(
-                            whalerein_proto::GetHostCapabilities {},
+                            whalerein_proto::GetHostCapabilities {
+                                agent_id: agent_id.to_owned(),
+                            },
                         ),
                     ),
                 },
             )
-            .await;
-        match result {
-            Ok(response) => match response.payload {
-                Some(whalerein_proto::response_payload::Payload::HostCapabilities(caps)) => {
-                    Ok(caps.into())
+            .await
+            .map_err(|error| {
+                if error.code() == "unsupported_capability" {
+                    CoreError::Unsupported
+                } else {
+                    error
                 }
-                None => Ok(HostCapabilities {
-                    model_catalog: false,
-                    model_read: false,
-                }),
-                _ => Err(CoreError::Internal(
-                    "unexpected host capabilities response".into(),
-                )),
-            },
-            Err(error) if matches!(error.code(), "unsupported_capability" | "invalid_argument") => {
-                Ok(HostCapabilities {
-                    model_catalog: false,
-                    model_read: false,
-                })
-            }
-            Err(error) => Err(error),
+            })?;
+        match response.payload {
+            Some(whalerein_proto::response_payload::Payload::HostCapabilities(caps)) => Ok(caps),
+            None => Ok(whalerein_proto::HostCapabilities::default()),
+            _ => Err(CoreError::Internal(
+                "unexpected Agent capabilities response".into(),
+            )),
         }
+    }
+
+    /// Read optional operations for the selected Agent.
+    pub async fn host_capabilities(&self, host_id: &str) -> CoreResult<HostCapabilities> {
+        let agent_id = self.required_agent(host_id, None).await?;
+        self.agent_capabilities(host_id, &agent_id)
+            .await
+            .map(Into::into)
+    }
+
+    async fn required_agent(&self, host_id: &str, selector: Option<&str>) -> CoreResult<String> {
+        self.select_instance(host_id, selector)
+            .await?
+            .ok_or(CoreError::ProtocolIncompatible)
     }
 
     /// Fetch current source catalog. Offline values are never served from cache.
@@ -2951,8 +2986,22 @@ impl Core {
         host_id: &str,
         instance_id: Option<&str>,
     ) -> CoreResult<ModelCatalog> {
-        let instance_id = self.select_instance(host_id, instance_id).await?;
-        if !self.host_capabilities(host_id).await?.model_catalog {
+        let agent_id = self.required_agent(host_id, instance_id).await?;
+        self.list_agent_models(host_id, agent_id).await
+    }
+
+    /// Read the catalog for the Agent that owns the selected session.
+    pub async fn list_session_models(&self, key: &SessionKey) -> CoreResult<ModelCatalog> {
+        let agent_id = self.required_session_agent(key).await?;
+        self.list_agent_models(&key.host_id, agent_id).await
+    }
+
+    async fn list_agent_models(&self, host_id: &str, agent_id: String) -> CoreResult<ModelCatalog> {
+        if !self
+            .agent_capabilities(host_id, &agent_id)
+            .await?
+            .model_catalog
+        {
             return Err(CoreError::Unsupported);
         }
         let response = self
@@ -2960,7 +3009,7 @@ impl Core {
                 host_id,
                 RequestPayload {
                     payload: Some(whalerein_proto::request_payload::Payload::ListModels(
-                        ListModels { instance_id },
+                        ListModels { agent_id },
                     )),
                 },
             )
@@ -2975,14 +3024,30 @@ impl Core {
         }
     }
 
+    async fn required_session_agent(&self, key: &SessionKey) -> CoreResult<String> {
+        let agent_id = self.get_session(key).await?.instance_id;
+        if agent_id.is_empty() {
+            return Err(CoreError::ProtocolIncompatible);
+        }
+        Ok(agent_id)
+    }
+
+    async fn session_agent_capabilities(
+        &self,
+        key: &SessionKey,
+    ) -> CoreResult<whalerein_proto::HostCapabilities> {
+        let agent_id = self.required_session_agent(key).await?;
+        self.agent_capabilities(&key.host_id, &agent_id).await
+    }
+
     /// Fetch a passive source observation without activating the session.
     pub async fn read_session_model(&self, key: &SessionKey) -> CoreResult<SessionModel> {
         self.authorized_session(key)?;
-        let host = key.host_id.as_str();
-        let session_id = key.session_id.as_str();
-        if !self.host_capabilities(host).await?.model_read {
+        if !self.session_agent_capabilities(key).await?.model_read {
             return Err(CoreError::Unsupported);
         }
+        let host = key.host_id.as_str();
+        let session_id = key.session_id.as_str();
         let response = self
             .query(
                 host,
@@ -3031,7 +3096,10 @@ impl Core {
     ) -> CoreResult<CommandHandle> {
         self.authorized_session(key)?;
         let host = key.host_id.as_str();
-        let instance_id = self.select_instance(host, instance_id).await?;
+        let explicit_agent = match instance_id {
+            Some(id) => Some(self.required_agent(host, Some(id)).await?),
+            None => None,
+        };
         let session_id = key.session_id.as_str();
         let response = self
             .query(
@@ -3045,16 +3113,30 @@ impl Core {
                 },
             )
             .await?;
-        match response.payload {
+        let agent_id = match response.payload {
             Some(whalerein_proto::response_payload::Payload::SessionInfo(session))
                 if session
                     .source_capabilities
                     .as_ref()
-                    .is_some_and(|capabilities| capabilities.model_selection) => {}
+                    .is_some_and(|capabilities| capabilities.model_selection) =>
+            {
+                session.instance_id
+            }
             Some(whalerein_proto::response_payload::Payload::SessionInfo(_)) => {
                 return Err(CoreError::Unsupported);
             }
             _ => return Err(CoreError::Internal("unexpected session response".into())),
+        };
+        if agent_id.is_empty() {
+            return Err(CoreError::ProtocolIncompatible);
+        }
+        if explicit_agent
+            .as_ref()
+            .is_some_and(|explicit| *explicit != agent_id)
+        {
+            return Err(CoreError::Conflict(
+                "the selected Agent does not own this session".into(),
+            ));
         }
         // Re-selecting the effective next model is a no-op: returning a
         // synthesized receipt here avoids journaling a second indistinguishable
@@ -3099,7 +3181,7 @@ impl Core {
                                 provider: provider.to_owned(),
                                 model: model.to_owned(),
                                 effort: effort.map(str::to_owned),
-                                instance_id,
+                                instance_id: Some(agent_id),
                             },
                         ),
                     ),
@@ -3116,35 +3198,28 @@ impl Core {
     // Commands
     // -----------------------------------------------------------------
 
-    /// Query capabilities before submitting any source-owned Host operation.
-    pub async fn session_create_supported(&self, host_id: &str) -> CoreResult<bool> {
-        let response = self
-            .query(
-                host_id,
-                RequestPayload {
-                    payload: Some(
-                        whalerein_proto::request_payload::Payload::GetHostCapabilities(
-                            whalerein_proto::GetHostCapabilities {},
-                        ),
-                    ),
-                },
-            )
-            .await;
-        match response {
-            Ok(value) => match value.payload {
-                Some(whalerein_proto::response_payload::Payload::HostCapabilities(caps)) => {
-                    Ok(caps.session_create)
-                }
-                None => Ok(false),
-                _ => Err(CoreError::Internal(
-                    "unexpected host capabilities response".into(),
-                )),
-            },
-            Err(error) if matches!(error.code(), "unsupported_capability" | "invalid_argument") => {
-                Ok(false)
+    /// Read the currently eligible Agents that advertise session creation.
+    pub async fn session_create_agents(&self, host_id: &str) -> CoreResult<Vec<SourceInstance>> {
+        let catalog = self.list_sources(host_id).await?;
+        let mut agents = Vec::new();
+        for agent in catalog
+            .instances
+            .into_iter()
+            .filter(SourceInstance::eligible)
+        {
+            if self
+                .agent_capabilities(host_id, &agent.agent_id)
+                .await?
+                .session_create
+            {
+                agents.push(agent);
             }
-            Err(error) => Err(error),
         }
+        Ok(agents)
+    }
+
+    pub async fn session_create_supported(&self, host_id: &str) -> CoreResult<bool> {
+        Ok(!self.session_create_agents(host_id).await?.is_empty())
     }
 
     /// Reject create values the Host would reject in preflight.
@@ -3203,8 +3278,12 @@ impl Core {
         instance_id: Option<&str>,
     ) -> CoreResult<CommandHandle> {
         Self::validate_create_input(&input)?;
-        let instance_id = self.select_instance(host_id, instance_id).await?;
-        if !self.session_create_supported(host_id).await? {
+        let agent_id = self.required_agent(host_id, instance_id).await?;
+        if !self
+            .agent_capabilities(host_id, &agent_id)
+            .await?
+            .session_create
+        {
             return Err(CoreError::Unsupported);
         }
         let handle = self
@@ -3217,7 +3296,7 @@ impl Core {
                             workspace_id: input.workspace_id,
                             agent_preset: input.agent_preset,
                             preferred_session_id: input.preferred_session_id,
-                            instance_id,
+                            agent_id,
                         },
                     )),
                 },
@@ -3285,38 +3364,11 @@ impl Core {
 
     async fn fork_session_receipt(&self, key: &SessionKey) -> CoreResult<CommandHandle> {
         self.authorized_session(key)?;
+        if !self.session_agent_capabilities(key).await?.session_fork {
+            return Err(CoreError::Unsupported);
+        }
         let host = key.host_id.as_str();
         let session_id = key.session_id.as_str();
-        let response = self
-            .query(
-                host,
-                RequestPayload {
-                    payload: Some(
-                        whalerein_proto::request_payload::Payload::GetHostCapabilities(
-                            whalerein_proto::GetHostCapabilities {},
-                        ),
-                    ),
-                },
-            )
-            .await;
-        match response {
-            Ok(response) => match response.payload {
-                Some(whalerein_proto::response_payload::Payload::HostCapabilities(c))
-                    if c.session_fork => {}
-                Some(whalerein_proto::response_payload::Payload::HostCapabilities(_)) => {
-                    return Err(CoreError::Unsupported);
-                }
-                _ => {
-                    return Err(CoreError::Internal(
-                        "unexpected host capabilities response".into(),
-                    ));
-                }
-            },
-            Err(error) if matches!(error.code(), "unsupported_capability" | "invalid_argument") => {
-                return Err(CoreError::Unsupported);
-            }
-            Err(error) => return Err(error),
-        }
         let handle = self
             .control(
                 host,

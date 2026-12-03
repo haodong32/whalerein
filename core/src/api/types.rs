@@ -142,9 +142,14 @@ impl OnlineStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostInfo {
     pub host_id: String,
+    pub display_name: String,
+    pub agent_count: u32,
+    pub connected_clients: u32,
+    pub summary_observed_at_unix_ms: i64,
+    pub summary_stale: bool,
     pub online: bool,
     pub protocol_version: u32,
     pub fingerprint: String,
@@ -154,6 +159,11 @@ impl From<whalerein_proto::HostInfo> for HostInfo {
     fn from(value: whalerein_proto::HostInfo) -> Self {
         Self {
             host_id: value.host_id,
+            display_name: value.display_name,
+            agent_count: value.agent_count,
+            connected_clients: value.connected_clients,
+            summary_observed_at_unix_ms: value.summary_observed_at_unix_ms,
+            summary_stale: value.summary_stale,
             online: value.online,
             protocol_version: value.protocol_version,
             fingerprint: value.fingerprint,
@@ -481,14 +491,21 @@ impl From<whalerein_proto::SourceAvailability> for SourceAvailability {
     }
 }
 
-/// One shared source instance from the Host catalog.
+/// One logical Agent in the Host catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceInstance {
-    /// Opaque Hub-issued public instance id.
-    pub instance_id: String,
+    /// Stable Host-owned Agent id scoped to its authority.
+    pub agent_id: String,
     /// Product presentation key. Routing never dispatches on it.
     pub product: String,
-    pub label: String,
+    pub name: String,
+    pub profile: String,
+    pub status: String,
+    pub conflict: bool,
+    pub sessions: u64,
+    pub clients: u64,
+    pub last_seen_unix_ms: i64,
+    pub current_instance_id: Option<String>,
     pub availability: SourceAvailability,
     pub capabilities: SessionCapabilities,
     pub checked: bool,
@@ -500,16 +517,23 @@ impl SourceInstance {
     /// An instance a new routed operation may use without another prompt.
     #[must_use]
     pub fn eligible(&self) -> bool {
-        self.checked && self.availability == SourceAvailability::Online
+        !self.conflict && self.checked && self.availability == SourceAvailability::Online
     }
 }
 
 impl From<whalerein_proto::SourceInstance> for SourceInstance {
     fn from(value: whalerein_proto::SourceInstance) -> Self {
         Self {
-            instance_id: value.instance_id,
+            agent_id: value.agent_id,
             product: value.product,
-            label: value.label,
+            name: value.name,
+            profile: value.profile,
+            status: value.status,
+            conflict: value.conflict,
+            sessions: value.sessions,
+            clients: value.clients,
+            last_seen_unix_ms: value.last_seen_unix_ms,
+            current_instance_id: value.current_instance_id,
             availability: SourceAvailability::from(
                 whalerein_proto::SourceAvailability::try_from(value.availability)
                     .unwrap_or_default(),
@@ -539,7 +563,7 @@ impl SourceCatalog {
     pub fn instance(&self, instance_id: &str) -> Option<&SourceInstance> {
         self.instances
             .iter()
-            .find(|instance| instance.instance_id == instance_id)
+            .find(|instance| instance.agent_id == instance_id)
     }
 
     /// Instances a routed operation may use without an explicit selector.
@@ -756,7 +780,7 @@ pub struct CommandDiagnostics {
 ///
 /// This mirrors the Host's `SNAPSHOT_SCHEMA_VERSION`. Core validates the field
 /// it receives instead of decoding an unknown shape into its own defaults.
-pub const RUNTIME_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+pub const RUNTIME_SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 
 /// One canonical, display-safe snapshot of the Host runtime.
 ///
@@ -771,6 +795,8 @@ pub const RUNTIME_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
 pub struct RuntimeSnapshot {
     pub schema_version: u32,
     pub generated_at_unix_ms: i64,
+    #[serde(default)]
+    pub connected_clients: u64,
     #[serde(default)]
     pub started_at_unix_ms: i64,
     pub build: RuntimeBuild,
@@ -842,6 +868,7 @@ impl RuntimeSnapshot {
             source.product = redact_text(&source.product);
             source.label = redact_text(&source.label);
             source.state = redact_text(&source.state);
+            source.status = redact_text(&source.status);
             if let Some(error) = source.last_error.as_mut() {
                 error.redact();
             }
@@ -876,7 +903,7 @@ pub struct RuntimeBuild {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RuntimeCloud {
     pub state: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authority: Option<String>,
     #[serde(default)]
     pub reconnects: u64,
@@ -889,7 +916,22 @@ pub struct RuntimeCloud {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RuntimeSource {
     pub product: String,
+    #[serde(rename = "name")]
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub conflict: bool,
+    #[serde(default)]
+    pub sessions: u64,
+    #[serde(default)]
+    pub clients: u64,
+    #[serde(default)]
+    pub last_seen_unix_ms: i64,
     pub state: String,
     #[serde(default)]
     pub channels: usize,
@@ -1077,6 +1119,7 @@ impl ExportManifest {
             "report.commands.unknown".into(),
             "report.runtime.schema_version".into(),
             "report.runtime.generated_at_unix_ms".into(),
+            "report.runtime.connected_clients".into(),
             "report.runtime.started_at_unix_ms".into(),
             "report.runtime.build.name".into(),
             "report.runtime.build.version".into(),
@@ -1084,7 +1127,6 @@ impl ExportManifest {
             "report.runtime.build.profile".into(),
             "report.runtime.build.git_commit".into(),
             "report.runtime.cloud.state".into(),
-            "report.runtime.cloud.authority".into(),
             "report.runtime.cloud.reconnects".into(),
             "report.runtime.cloud.last_ready_unix_ms".into(),
             "report.runtime.cloud.last_error".into(),
@@ -1113,6 +1155,7 @@ impl ExportManifest {
             "pairing tokens".into(),
             "full ciphertext".into(),
             "host and device ids".into(),
+            "workspace, authority, and Agent identities".into(),
             "directory names and local host identities".into(),
         ]
     }
@@ -1265,6 +1308,7 @@ mod tests {
                 "report.commands.unknown".to_owned(),
                 "report.runtime.schema_version".to_owned(),
                 "report.runtime.generated_at_unix_ms".to_owned(),
+                "report.runtime.connected_clients".to_owned(),
                 "report.runtime.started_at_unix_ms".to_owned(),
                 "report.runtime.build.name".to_owned(),
                 "report.runtime.build.version".to_owned(),
@@ -1272,7 +1316,6 @@ mod tests {
                 "report.runtime.build.profile".to_owned(),
                 "report.runtime.build.git_commit".to_owned(),
                 "report.runtime.cloud.state".to_owned(),
-                "report.runtime.cloud.authority".to_owned(),
                 "report.runtime.cloud.reconnects".to_owned(),
                 "report.runtime.cloud.last_ready_unix_ms".to_owned(),
                 "report.runtime.cloud.last_error".to_owned(),
@@ -1308,7 +1351,7 @@ mod tests {
         let channel_secret = "channel-secret-2c9";
         let watch_secret = "watch-secret-6d7";
         let document = serde_json::json!({
-            "schema_version": 1,
+            "schema_version": 2,
             "generated_at_unix_ms": 1,
             "started_at_unix_ms": 0,
             "build": {
@@ -1325,7 +1368,7 @@ mod tests {
             },
             "sources": [{
                 "product": "codex",
-                "label": "Work",
+                "name": "Work",
                 "state": format!("failed password={source_secret}")
             }],
             "channels": [{
@@ -1390,7 +1433,7 @@ mod tests {
         document["schema_version"] = serde_json::json!(RUNTIME_SNAPSHOT_SCHEMA_VERSION);
         assert!(RuntimeSnapshot::from_wire_json(&document.to_string()).is_ok());
 
-        for version in [2_u64, 999] {
+        for version in [1_u64, 999] {
             document["schema_version"] = serde_json::json!(version);
             let error = RuntimeSnapshot::from_wire_json(&document.to_string())
                 .expect_err("an unsupported schema version was accepted");
@@ -1410,6 +1453,7 @@ mod tests {
             online: true,
             protocol_version: 1,
             fingerprint: "f".into(),
+            ..Default::default()
         }
         .into();
         assert_eq!(host.host_id, "h");
@@ -1891,12 +1935,15 @@ impl ObservationInterests {
         }
     }
 
+    /// Establish a bounded recent history position while attaching the live observer.
+    pub fn with_recent_history(mut self, max_messages: u32, max_bytes: u32) -> Self {
+        self.recent_page = Some((max_messages, max_bytes));
+        self
+    }
+
     /// Observe a bounded recent conversation and Questions.
     pub fn paged_conversation(max_messages: u32, max_bytes: u32) -> Self {
-        Self {
-            recent_page: Some((max_messages, max_bytes)),
-            ..Self::both()
-        }
+        Self::both().with_recent_history(max_messages, max_bytes)
     }
 
     pub fn is_empty(&self) -> bool {

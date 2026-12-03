@@ -25,6 +25,11 @@ struct HostSummary: Identifiable, Hashable, Codable, Sendable {
     let online: Bool
     let fingerprint: String
     let protocolVersion: String
+    var displayName: String? = nil
+    var agentCount: UInt32? = nil
+    var connectedClients: UInt32? = nil
+    var summaryObservedAtUnixMs: Int64? = nil
+    var summaryStale: Bool? = nil
 
     var id: String { hostId }
 }

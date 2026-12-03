@@ -203,6 +203,13 @@
       "exitCode": 8,
       "action": "resync",
       "meaning": "The named source instance is unknown, unchecked, offline or stale."
+    },
+    {
+      "name": "approval_rejected",
+      "number": 28,
+      "exitCode": 4,
+      "action": "restart_pairing",
+      "meaning": "The local Host owner rejected this standalone pairing request."
     }
   ]
 }

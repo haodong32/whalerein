@@ -34,6 +34,8 @@ async function start(options = {}) {
     features: ['session_list', 'session_events'],
     dshVersion: '0.2.2-rc.1',
     bridgeVersion: '1.0.0',
+    buildId: options.buildId,
+    isReady: options.isReady,
     arbiter,
     getWebPeer: async () => ({
       url: 'http://127.0.0.1:1234/?token=SECRET',
@@ -110,6 +112,38 @@ class FrameClient {
     this.socket.destroy()
   }
 }
+
+test('the authenticated health probe reports the running build without enrolling', async (t) => {
+  const buildId = 'ab'.repeat(32)
+  const hubId = 'hub-health'
+  const nonce = 'cd'.repeat(32)
+  let pinned = null
+  const { server } = await start({
+    buildId,
+    isReady: () => true,
+    onEnroll: (id) => { pinned = id },
+  })
+  t.after(() => server.close())
+  const client = await FrameClient.open(server.port)
+  t.after(() => client.close())
+  client.send({
+    type: 'health',
+    protocol: BRIDGE_PROTOCOL,
+    hub_id: hubId,
+    nonce,
+    mac: helloMac(SECRET, { protocol: BRIDGE_PROTOCOL, hubId, nonce: `health:${nonce}` }),
+  })
+  assert.deepEqual(await client.next(), {
+    type: 'health_ok',
+    build_id: buildId,
+    ready: true,
+    server_mac: helloOkMac(SECRET, {
+      protocol: BRIDGE_PROTOCOL, hubId, nonce: `health:${nonce}:${buildId}:true`,
+      registrationId: 'reg-1', instanceId: 'inst-1',
+    }),
+  })
+  assert.equal(pinned, null)
+})
 
 test('the handshake authenticates the secret and returns a mutual MAC', async (t) => {
   const { server } = await start()

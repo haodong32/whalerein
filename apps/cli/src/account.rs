@@ -62,18 +62,10 @@ pub(crate) async fn run(core: &Core, command: &Command) -> CoreResult<CliOutcome
         }
         Command::Hosts => {
             let hosts = core.account_hosts().await?;
-            // One resolution path for every row: the same live probe and
-            // last-known fallback `host status` uses. The Cloud directory's
-            // presence flag never becomes the connection answer.
-            let mut rows = Vec::with_capacity(hosts.len());
-            for host in hosts {
-                let observation = core.observe_host_connection(&host.host_id).await;
-                rows.push((host, observation));
-            }
             CliOutcome::success(
                 command,
-                account_hosts_data(&rows),
-                render_account_hosts(&rows),
+                account_hosts_data(&hosts),
+                render_account_hosts(&hosts),
             )
         }
         Command::AccountSessions => {

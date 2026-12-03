@@ -323,8 +323,8 @@ var envPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(:-([^}]*))?\}`
 // Access successfully and then reject every real client, so configuration
 // rejects it before any listener opens.
 const (
-	MinSupportedProtocolVersion = 1
-	MaxSupportedProtocolVersion = 1
+	MinSupportedProtocolVersion = 2
+	MaxSupportedProtocolVersion = 2
 )
 
 // Storage backends. One deployment uses exactly one backend for every object;
@@ -448,7 +448,7 @@ func Default() Config {
 			},
 		},
 		Transport: TransportConfig{Profile: whalereinv1.DefaultTransportProfile},
-		Protocol:  ProtocolConfig{Version: 1},
+		Protocol:  ProtocolConfig{Version: MinSupportedProtocolVersion},
 		Log:       LogConfig{Level: "info"},
 	}
 }

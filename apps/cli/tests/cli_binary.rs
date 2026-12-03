@@ -682,9 +682,9 @@ fn history_without_a_pairing_is_a_single_error_envelope() {
 
 fn routed_instance(id: &str, online: bool) -> whalerein_proto::SourceInstance {
     whalerein_proto::SourceInstance {
-        instance_id: id.into(),
+        agent_id: id.into(),
         product: "codex".into(),
-        label: format!("{id} workstation"),
+        name: format!("{id} workstation"),
         availability: if online {
             whalerein_proto::SourceAvailability::SourceOnline as i32
         } else {
@@ -692,6 +692,7 @@ fn routed_instance(id: &str, online: bool) -> whalerein_proto::SourceInstance {
         },
         checked: true,
         store_scope: "isolated".into(),
+        status: if online { "ready" } else { "offline" }.into(),
         capabilities: Some(whalerein_proto::SourceCapabilities {
             history: true,
             live_text: true,
@@ -700,49 +701,181 @@ fn routed_instance(id: &str, online: bool) -> whalerein_proto::SourceInstance {
             session_fork: true,
             ..Default::default()
         }),
+        ..Default::default()
     }
 }
 
 #[test]
-fn sources_command_lists_the_catalog_with_human_and_json_output() {
+fn host_show_reports_live_agents_and_client_count_without_device_identity() {
     let (_runtime, _temp, config, access) = paired_binary();
     {
         let mut host = access.host.lock().unwrap();
         host.routing_version = 1;
-        host.visibility_generation = 3;
-        host.sources = vec![routed_instance("inst-a", true)];
+        host.sources = vec![
+            routed_instance("agent-a", true),
+            routed_instance("agent-b", true),
+        ];
+        let mut snapshot: serde_json::Value = serde_json::from_str(
+            &whalerein_core::api::test_support::default_runtime_snapshot_json(),
+        )
+        .unwrap();
+        snapshot["connected_clients"] = serde_json::json!(1);
+        snapshot["clients"] = serde_json::json!([{"device_id":"owner-only-fixture"}]);
+        host.runtime_snapshot = Some(snapshot.to_string());
     }
     let result = invocation(&config)
-        .args(["sources", "--host", "host-1"])
+        .args(["host", "show", "--host", "host-1"])
+        .output()
+        .unwrap();
+    let view = outcome(&result, 0);
+    assert_eq!(view["command"], "host.show");
+    assert_eq!(view["data"]["connected_clients"], 1);
+    assert_eq!(view["data"]["agents"].as_array().unwrap().len(), 2);
+    assert!(!view.to_string().contains("owner-only-fixture"));
+}
+
+#[test]
+fn agent_catalog_lists_names_and_separates_stable_and_incarnation_ids() {
+    let (_runtime, _temp, config, access) = paired_binary();
+    {
+        let mut host = access.host.lock().unwrap();
+        host.routing_version = 1;
+        host.sources = vec![
+            routed_instance("inst-a", true),
+            routed_instance("inst-b", true),
+        ];
+        host.sources[0].current_instance_id = Some("incarnation-a".into());
+    }
+    let result = invocation(&config)
+        .args(["agent", "list", "--host", "host-1"])
         .output()
         .unwrap();
     let value = outcome(&result, 0);
-    assert_eq!(value["command"], "source.list");
-    assert_eq!(value["data"]["visibility_generation"], 3);
-    assert_eq!(value["data"]["routing_version"], 1);
-    assert_eq!(value["data"]["instances"][0]["instance_id"], "inst-a");
-    assert_eq!(value["data"]["instances"][0]["product"], "codex");
-    assert_eq!(value["data"]["instances"][0]["label"], "inst-a workstation");
-    assert_eq!(value["data"]["instances"][0]["availability"], "online");
-    assert_eq!(value["data"]["instances"][0]["checked"], true);
+    assert_eq!(value["command"], "agent.list");
+    let agents = value["data"]["agents"].as_array().unwrap();
+    assert_eq!(agents.len(), 2);
+    assert_eq!(agents[0]["agent_id"], "inst-a");
+    assert_eq!(agents[0]["name"], "inst-a workstation");
+    assert_eq!(agents[0]["status"], "ready");
+    assert!(agents[0].get("instance_id").is_none());
 
     let human = human_invocation(&config)
-        .args(["sources", "--host", "host-1"])
+        .args(["agent", "list", "--host", "host-1"])
         .output()
         .unwrap();
     assert_eq!(human.status.code(), Some(0), "{human:?}");
     let text = String::from_utf8(human.stdout).unwrap();
-    assert!(text.contains("inst-a"), "{text}");
     assert!(text.contains("inst-a workstation"), "{text}");
-    assert!(text.contains("online"), "{text}");
-    assert!(text.contains("model-selection"), "{text}");
+    assert!(text.contains("inst-b workstation"), "{text}");
+    assert!(!text.contains("incarnation-a"), "{text}");
 
-    // `instances` is an accepted alias for the same leaf command.
-    let alias = human_invocation(&config)
-        .args(["instances", "--host", "host-1"])
+    for selector in ["inst-a", "inst-a workstation"] {
+        let shown = invocation(&config)
+            .args(["agent", "show", selector, "--host", "host-1"])
+            .output()
+            .unwrap();
+        let value = outcome(&shown, 0);
+        assert_eq!(value["command"], "agent.show");
+        assert_eq!(value["data"]["agent"]["agent_id"], "inst-a");
+        assert_eq!(
+            value["data"]["agent"]["current_instance_id"],
+            "incarnation-a"
+        );
+    }
+    let missing = invocation(&config)
+        .args(["agent", "show", "missing", "--host", "host-1"])
         .output()
         .unwrap();
-    assert_eq!(alias.status.code(), Some(0), "{alias:?}");
+    assert_eq!(outcome(&missing, 3)["error"]["code"], "not_found");
+}
+
+#[test]
+fn agent_identity_three_agent_cli_journey() {
+    let (_runtime, _temp, config, access) = paired_binary();
+    let rows = [
+        ("0193a1e9-3870-72a3-9401-b4652e2159b8", "DSH · web", "dsh"),
+        ("0193a1e9-3870-72a3-9401-b4652e2159b9", "DSH · ops", "dsh"),
+        (
+            "0193a1e9-3870-72a3-9401-b4652e2159ba",
+            "Codex · Studio Mac",
+            "codex",
+        ),
+    ];
+    {
+        let mut host = access.host.lock().unwrap();
+        host.routing_version = 1;
+        host.session_create_supported = true;
+        host.directory_connected_clients = 2;
+        host.sources = rows
+            .iter()
+            .map(|(id, name, product)| {
+                let mut entry = routed_instance(id, true);
+                entry.name = (*name).into();
+                entry.product = (*product).into();
+                entry.current_instance_id = Some("opaque-process-id".into());
+                entry
+            })
+            .collect();
+    }
+
+    let listed = human_invocation(&config)
+        .args(["host", "list"])
+        .output()
+        .unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let output = String::from_utf8(listed.stdout).unwrap();
+    let lines: Vec<_> = output.lines().collect();
+    assert_eq!(lines.len(), 2, "{output}");
+    let column = lines[0]
+        .split('\t')
+        .position(|heading| heading == "AGENTS")
+        .unwrap();
+    assert_eq!(lines[1].split('\t').nth(column), Some("3"), "{output}");
+    let clients_column = lines[0]
+        .split('\t')
+        .position(|heading| heading == "CLIENTS")
+        .unwrap();
+    assert_eq!(
+        lines[1].split('\t').nth(clients_column),
+        Some("2"),
+        "{output}"
+    );
+    let hosts = invocation(&config).args(["host", "list"]).output().unwrap();
+    let data = outcome(&hosts, 0);
+    let row = &data["data"]["hosts"][0];
+    assert_eq!(row["agent_count"], 3);
+    assert_eq!(row["connected_clients"], 2);
+    for private_key in ["device_id", "device_ids", "clients"] {
+        assert!(row.get(private_key).is_none());
+    }
+
+    let listed = human_invocation(&config)
+        .args(["agent", "list", "--host", "host-1"])
+        .output()
+        .unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let output = String::from_utf8(listed.stdout).unwrap();
+    assert_eq!(output.lines().count(), 4, "{output}");
+    for (agent_id, name, _) in rows {
+        assert!(output.contains(name), "{output}");
+        assert!(!output.contains(agent_id), "{output}");
+        let result = invocation(&config)
+            .args(["session", "create", "--host", "host-1", "--agent", agent_id])
+            .output()
+            .unwrap();
+        assert_eq!(outcome(&result, 0)["command"], "session.create");
+        let chosen = access
+            .host
+            .lock()
+            .unwrap()
+            .last_create_input
+            .as_ref()
+            .unwrap()
+            .agent_id
+            .clone();
+        assert_eq!(chosen, agent_id);
+    }
+    assert!(!output.contains("opaque-process-id"), "{output}");
 }
 
 #[test]
@@ -768,7 +901,7 @@ fn session_create_and_model_catalog_require_an_instance_when_several_are_eligibl
     assert!(value["error"]["message"]
         .as_str()
         .unwrap()
-        .contains("--instance"));
+        .contains("--agent"));
 
     let models = invocation(&config)
         .args(["session", "models", "--host", "host-1"])
@@ -778,14 +911,7 @@ fn session_create_and_model_catalog_require_an_instance_when_several_are_eligibl
     assert_eq!(value["error"]["code"], "selection_required");
 
     let routed = invocation(&config)
-        .args([
-            "session",
-            "models",
-            "--host",
-            "host-1",
-            "--instance",
-            "inst-b",
-        ])
+        .args(["session", "models", "--host", "host-1", "--agent", "inst-b"])
         .output()
         .unwrap();
     let value = outcome(&routed, 0);
@@ -793,14 +919,7 @@ fn session_create_and_model_catalog_require_an_instance_when_several_are_eligibl
     assert_eq!(value["data"]["default_selection"]["provider"], "provider");
 
     let created = invocation(&config)
-        .args([
-            "session",
-            "create",
-            "--host",
-            "host-1",
-            "--instance",
-            "inst-b",
-        ])
+        .args(["session", "create", "--host", "host-1", "--agent", "inst-b"])
         .output()
         .unwrap();
     let value = outcome(&created, 0);
@@ -822,7 +941,7 @@ fn an_unknown_instance_is_a_typed_unavailable_error() {
             "create",
             "--host",
             "host-1",
-            "--instance",
+            "--agent",
             "inst-missing",
         ])
         .output()

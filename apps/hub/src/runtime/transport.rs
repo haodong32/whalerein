@@ -111,6 +111,19 @@ pub(super) fn start(
             )
         }
     };
+    let ca_path = std::env::var_os("WHALEREIN_HUB_MQTT_CA");
+    let tls = match (secure, ca_path) {
+        (secure, Some(path)) => match std::fs::read(path) {
+            Ok(ca) if secure => Some(mqtt::tls_with_ca_alpn(ca, Some(vec![b"mqtt".to_vec()]))),
+            Ok(ca) => Some(mqtt::tls_with_ca(ca)),
+            Err(_) => return TransportStart::failed("Could not read the configured MQTT CA"),
+        },
+        (true, None) => match mqtt::tls_with_native_roots_alpn() {
+            Ok(transport) => Some(transport),
+            Err(error) => return TransportStart::failed(error),
+        },
+        (false, None) => None,
+    };
     let router = HostRouter::new(Arc::clone(hub), &host_id, identity.clone());
     // The runtime owns the process diagnostics ring and metrics; the router
     // only reads them, so `/debug/state`, `/metrics` and the Host snapshot
@@ -151,17 +164,7 @@ pub(super) fn start(
         username,
         password,
         keep_alive: std::time::Duration::from_secs(30),
-        tls: std::env::var("WHALEREIN_HUB_MQTT_CA")
-            .ok()
-            .and_then(|path| {
-                std::fs::read(path).ok().map(|ca| {
-                    if secure {
-                        mqtt::tls_with_ca_alpn(ca, Some(vec![b"mqtt".to_vec()]))
-                    } else {
-                        mqtt::tls_with_ca(ca)
-                    }
-                })
-            }),
+        tls,
     };
     let (shutdown, receiver) = watch::channel(false);
     TransportStart {

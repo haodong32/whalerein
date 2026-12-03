@@ -18,7 +18,14 @@ export type SnapshotSourceState = 'attached' | 'connecting' | 'offline' | 'faile
  * snapshot, so the merge keeps it instead of guessing from `canToggle`.
  */
 export type SourceControlStatus =
-  'ready' | 'off' | 'notRunning' | 'needsSetup' | 'needsRestart' | 'unsupported' | 'error';
+  | 'ready'
+  | 'off'
+  | 'notRunning'
+  | 'needsSetup'
+  | 'needsRestart'
+  | 'unsupported'
+  | 'identityUnstable'
+  | 'error';
 export type ChannelState = 'open' | 'closing' | 'closed' | 'failed';
 export type WatchState = 'active' | 'replaced' | 'closed' | 'failed';
 export type ErrorLayer =
@@ -131,6 +138,38 @@ export interface CloudEnrollmentStatus {
  * the control-side lifecycle; the runtime snapshot carries live status when the
  * agent is part of the runtime.
  */
+export type BridgeState = 'missing' | 'update' | 'restart' | 'unhealthy' | 'conflict' | 'ready';
+
+export interface DshBridgeHealth {
+  state: BridgeState;
+  bundledVersion: string;
+  installedVersion: string | null;
+  runningVersion: string | null;
+  detail: string | null;
+}
+
+const BRIDGE_STATES = new Set<BridgeState>([
+  'missing',
+  'update',
+  'restart',
+  'unhealthy',
+  'conflict',
+  'ready'
+]);
+
+function projectDshBridge(raw: unknown): DshBridgeHealth | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const value = raw as Record<string, unknown>;
+  if (!BRIDGE_STATES.has(value.state as BridgeState)) return null;
+  return {
+    state: value.state as BridgeState,
+    bundledVersion: safeText(value.bundledVersion, 40),
+    installedVersion: safeText(value.installedVersion, 40) || null,
+    runningVersion: safeText(value.runningVersion, 40) || null,
+    detail: safeText(value.detail, 180) || null
+  };
+}
+
 export interface SourceControl {
   id: string;
   product: string;
@@ -140,6 +179,52 @@ export interface SourceControl {
   canToggle: boolean;
   detail: string | null;
   capabilities: string[];
+  agentId: string | null;
+  profile: string | null;
+  clients: number;
+  conflict: boolean;
+  bridge: DshBridgeHealth | null;
+}
+
+export interface OwnerClient {
+  deviceId: string;
+  displayName: string;
+  platform: string;
+  connectedAt: number | null;
+  lastActivity: number | null;
+  agents: { agentId: string; name: string }[];
+  sessions: number;
+  watches: number;
+}
+
+export interface OwnerPairedDevice {
+  deviceId: string;
+  displayName: string;
+  platform: string;
+  revoked: boolean;
+  lastActivity: number | null;
+  connected: boolean;
+}
+
+export interface OwnerPairingRequest {
+  claimId: string;
+  deviceId: string;
+  displayName: string;
+  platform: string;
+  keyFingerprint: string;
+  expiresAt: number | null;
+}
+
+export interface OwnerSnapshot {
+  clients: OwnerClient[];
+  pairedDevices: OwnerPairedDevice[];
+  pairingRequests: OwnerPairingRequest[];
+}
+
+export interface AgentIncarnation {
+  currentInstanceId: string;
+  endpoint: string;
+  startedAtUnixMs: number | null;
 }
 
 export interface PairingInfo {
@@ -161,6 +246,11 @@ export interface PairingStatus {
 
 export interface HubBridge {
   runtimeSnapshot(): Promise<RuntimeSnapshot>;
+  ownerSnapshot(): Promise<OwnerSnapshot>;
+  ownerAgentIncarnation(agentId: string): Promise<AgentIncarnation | null>;
+  disconnectDevice(deviceId: string): Promise<void>;
+  revokeDevice(deviceId: string): Promise<void>;
+  decidePairing(claimId: string, approve: boolean): Promise<void>;
   diagnosticsEndpoint(): Promise<DiagnosticsEndpoint>;
   serviceSettings(): Promise<ServiceSettings>;
   setServiceMode(mode: ServiceMode, cloudEnvironment: CloudEnvironment): Promise<ServiceSettings>;
@@ -169,6 +259,7 @@ export interface HubBridge {
   restartHub(): Promise<void>;
   openExternalUrl(url: string): Promise<void>;
   listSources(): Promise<SourceControl[]>;
+  applyDshBridge(id: string): Promise<SourceControl[]>;
   setSourceRemoteEnabled(id: string, enabled: boolean): Promise<SourceControl[]>;
   beginStandalonePairing(): Promise<PairingInfo>;
   cancelStandalonePairing(): Promise<void>;
@@ -198,9 +289,12 @@ export interface BridgeCall {
 export interface HubMockControl {
   readonly calls: BridgeCall[];
   setPairingState(state: PairingState, detail?: string | null): void;
+  finishPairingClaim(): void;
   setEnrollmentState(state: string, error?: string | null): void;
   setCloudState(state: CloudState, message?: string | null): void;
   setNetwork(state: 'ok' | 'error'): void;
+  setDiscoveryFailure(enabled: boolean): void;
+  setExternalPresence(agent: boolean, device: boolean): void;
   /**
    * Hold the next source reads open while capturing their response at request
    * time, so a test can prove a stale response never overwrites newer data.
@@ -289,6 +383,7 @@ const SOURCE_CONTROL_STATUSES = new Set<SourceControlStatus>([
   'needsSetup',
   'needsRestart',
   'unsupported',
+  'identityUnstable',
   'error'
 ]);
 const CHANNEL_STATES = new Set<ChannelState>(['open', 'closing', 'closed', 'failed']);
@@ -433,7 +528,7 @@ function projectSnapshotSource(raw: unknown): SnapshotSource | null {
   if (!raw || typeof raw !== 'object') return null;
   const value = raw as Record<string, unknown>;
   const product = safeText(pick(value, 'product'), 40);
-  const label = safeText(pick(value, 'label'), 80);
+  const label = safeText(pick(value, 'name'), 80);
   if (!product && !label) return null;
   const state = pick(value, 'state');
   return {
@@ -567,6 +662,11 @@ function projectSourceControl(raw: unknown): SourceControl | null {
     remoteEnabled: value.remoteEnabled === true,
     canToggle: value.canToggle === true,
     detail: safeText(value.detail, 220) || null,
+    agentId: ownerId(value.agentId),
+    profile: safeText(value.profile, 80) || null,
+    clients: count(value.clients),
+    conflict: value.conflict === true,
+    bridge: projectDshBridge(value.bridge),
     capabilities
   };
 }
@@ -610,10 +710,102 @@ function projectRecovery(raw: unknown): CloudRecovery {
   };
 }
 
+function ownerId(value: unknown): string | null {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value) ? value : null;
+}
+
+function rows<T>(value: unknown, project: (row: Record<string, unknown>) => T | null): T[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((row) => {
+    const projected = row && typeof row === 'object' ? project(row) : null;
+    return projected === null ? [] : [projected];
+  });
+}
+
+function projectOwnerSnapshot(raw: unknown): OwnerSnapshot {
+  const value = (raw ?? {}) as Record<string, unknown>;
+  return {
+    clients: rows(value.clients, (row) => {
+      const deviceId = ownerId(row.device_id);
+      if (!deviceId) return null;
+      return {
+        deviceId,
+        displayName: safeText(row.display_name) || 'Unnamed device',
+        platform: safeText(row.platform, 40) || 'Unknown platform',
+        connectedAt: timestamp(row.connected_at),
+        lastActivity: timestamp(row.last_activity),
+        agents: rows(row.agents, (agent) => {
+          const agentId = ownerId(agent.agent_id);
+          return agentId ? { agentId, name: safeText(agent.name) || 'Unnamed Agent' } : null;
+        }),
+        sessions: count(row.sessions),
+        watches: count(row.watches)
+      };
+    }),
+    pairedDevices: rows(value.paired_devices, (row) => {
+      const deviceId = ownerId(row.device_id);
+      if (!deviceId) return null;
+      return {
+        deviceId,
+        displayName: safeText(row.display_name) || 'Unnamed device',
+        platform: safeText(row.platform, 40) || 'Unknown platform',
+        revoked: row.revoked === true,
+        lastActivity: timestamp(row.last_activity),
+        connected: row.connected === true
+      };
+    }),
+    pairingRequests: rows(value.pairing_requests, (row) => {
+      const claimId = ownerId(row.claim_id);
+      const deviceId = ownerId(row.device_id);
+      if (!claimId || !deviceId) return null;
+      const keyFingerprint =
+        typeof row.key_fingerprint === 'string' &&
+        /^[A-Fa-f0-9: -]{8,100}$/.test(row.key_fingerprint)
+          ? row.key_fingerprint
+          : '';
+      if (!keyFingerprint) return null;
+      return {
+        claimId,
+        deviceId,
+        displayName: safeText(row.display_name) || 'Unnamed device',
+        platform: safeText(row.platform, 40) || 'Unknown platform',
+        keyFingerprint,
+        expiresAt: timestamp(row.expires_at)
+      };
+    })
+  };
+}
+
+function projectIncarnation(raw: unknown): AgentIncarnation | null {
+  const value = (raw ?? {}) as Record<string, unknown>;
+  const currentInstanceId = ownerId(value.current_instance_id);
+  if (!currentInstanceId) return null;
+  return {
+    currentInstanceId,
+    endpoint: safeText(value.endpoint, 80),
+    startedAtUnixMs: timestamp(value.started_at_unix_ms)
+  };
+}
+
 function createTauriBridge(): HubBridge {
   return {
     async runtimeSnapshot() {
       return projectRuntimeSnapshot(await invoke<unknown>('runtime_snapshot'));
+    },
+    async ownerSnapshot() {
+      return projectOwnerSnapshot(await invoke<unknown>('owner_snapshot'));
+    },
+    async ownerAgentIncarnation(agentId) {
+      return projectIncarnation(await invoke<unknown>('owner_agent_incarnation', { agentId }));
+    },
+    async disconnectDevice(deviceId) {
+      await invoke('disconnect_device', { deviceId });
+    },
+    async revokeDevice(deviceId) {
+      await invoke('revoke_device', { deviceId });
+    },
+    async decidePairing(claimId, approve) {
+      await invoke('decide_pairing', { claimId, approve });
     },
     async diagnosticsEndpoint() {
       return projectDiagnosticsEndpoint(await invoke<unknown>('diagnostics_endpoint'));
@@ -642,6 +834,9 @@ function createTauriBridge(): HubBridge {
     },
     async listSources() {
       return projectSourceControls(await invoke<unknown>('list_sources'));
+    },
+    async applyDshBridge(id) {
+      return projectSourceControls(await invoke<unknown>('apply_dsh_bridge', { id }));
     },
     async setSourceRemoteEnabled(id, enabled) {
       return projectSourceControls(
@@ -717,7 +912,8 @@ type Scenario =
   | 'empty'
   | 'loading'
   | 'network-error'
-  | 'discovered';
+  | 'discovered'
+  | 'identity-unstable';
 
 const SCENARIOS = new Set<Scenario>([
   'default',
@@ -747,7 +943,8 @@ const SCENARIOS = new Set<Scenario>([
   'empty',
   'loading',
   'network-error',
-  'discovered'
+  'discovered',
+  'identity-unstable'
 ]);
 
 type MockAgentState =
@@ -1008,6 +1205,21 @@ function baseAgents(): MockAgent[] {
 
 function demoAgents(scenario: Scenario): MockAgent[] {
   if (scenario === 'empty') return [];
+  if (scenario === 'identity-unstable') {
+    return [
+      {
+        id: 'unverified-codex-profile',
+        product: 'Codex',
+        label: 'Codex · Work',
+        status: 'identityUnstable',
+        runtime: null,
+        remoteEnabled: false,
+        canToggle: false,
+        detail: 'Open the Agent with a durable profile before enabling remote control.',
+        capabilities: []
+      }
+    ];
+  }
   if (scenario === 'discovered') {
     const discovered: MockAgent = {
       id: 'registration_codex_restored',
@@ -1373,6 +1585,48 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
   let enrollmentApprovalUrl = '';
   let sourceHoldRemaining = 0;
   let sourceHoldDelayMs = 0;
+  let discoveryFailure = false;
+
+  const ownerFixtures = params.get('owner') === 'devices';
+  if (ownerFixtures) {
+    agents = [{ ...stateToRuntime('ready', true), label: 'DSH · web' }, demoStudio()];
+  }
+  const ownerClients = ownerFixtures
+    ? [
+        {
+          device_id: 'phone-1',
+          display_name: 'Work phone',
+          platform: 'iOS',
+          connected_at: Date.now() - 60_000,
+          last_activity: Date.now(),
+          agents: [{ agent_id: agents[0]?.id ?? 'dsh-agent', name: 'DSH · web' }],
+          sessions: 1,
+          watches: 2
+        },
+        {
+          device_id: 'tablet-2',
+          display_name: 'Studio tablet',
+          platform: 'Android',
+          connected_at: Date.now() - 30_000,
+          last_activity: Date.now(),
+          agents: [{ agent_id: agents[1]?.id ?? 'codex-agent', name: 'Codex · Studio Mac' }],
+          sessions: 2,
+          watches: 1
+        }
+      ]
+    : [];
+  let clients = [...ownerClients];
+  const revoked = new Set<string>();
+  const claimFixture = {
+    claim_id: 'claim-1',
+    device_id: 'new-phone',
+    display_name: 'New phone',
+    platform: 'iOS',
+    key_fingerprint: 'AABBCCDDEEFF0011',
+    expires_at: Date.now() + 60_000
+  };
+  let ownerClaims: (typeof claimFixture)[] = [];
+  let newGrant = false;
 
   function record(command: string, args?: Record<string, unknown>) {
     calls.push({ command, args, at: Date.now() });
@@ -1419,7 +1673,10 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
         remoteEnabled: agent.remoteEnabled,
         canToggle: agent.canToggle,
         detail: agent.detail,
-        capabilities: [...agent.capabilities]
+        capabilities: [...agent.capabilities],
+        agentId: agent.runtime ? agent.id : null,
+        profile: agent.runtime ? 'default' : null,
+        clients: ownerFixtures ? 1 : 0
       }));
   }
 
@@ -1433,7 +1690,7 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
       .filter((agent) => agent.runtime !== null)
       .map((agent) => ({
         product: agent.product,
-        label: agent.label,
+        name: agent.label,
         state: agent.runtime,
         channels: agent.runtime === 'attached' ? 1 : 0,
         watches: agent.runtime === 'attached' ? 1 : 0,
@@ -1459,7 +1716,7 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
       started_unix_ms: now - 50_000
     }));
     return {
-      schema_version: 1,
+      schema_version: 2,
       generated_at_unix_ms: now,
       started_at_unix_ms: startedAtUnixMs,
       build: {
@@ -1506,6 +1763,47 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
     async runtimeSnapshot() {
       record('runtime_snapshot');
       return respondWithSource(() => projectRuntimeSnapshot(snapshotWire()));
+    },
+    async ownerSnapshot() {
+      record('owner_snapshot');
+      ensureNetwork();
+      return projectOwnerSnapshot({
+        clients,
+        paired_devices: [
+          ...ownerClients.map((client) => ({
+            ...client,
+            connected: clients.some((row) => row.device_id === client.device_id),
+            revoked: revoked.has(client.device_id)
+          })),
+          ...(newGrant ? [{ ...claimFixture, connected: false, revoked: false }] : [])
+        ],
+        pairing_requests: ownerClaims
+      });
+    },
+    async ownerAgentIncarnation(agentId) {
+      record('owner_agent_incarnation', { agentId });
+      return projectIncarnation({
+        current_instance_id: 'incarnation-1',
+        endpoint: 'Local bridge',
+        started_at_unix_ms: startedAtUnixMs
+      });
+    },
+    async disconnectDevice(deviceId) {
+      record('disconnect_device', { deviceId });
+      clients = clients.filter((row) => row.device_id !== deviceId);
+    },
+    async revokeDevice(deviceId) {
+      record('revoke_device', { deviceId });
+      revoked.add(deviceId);
+      clients = clients.filter((row) => row.device_id !== deviceId);
+    },
+    async decidePairing(claimId, approve) {
+      record('decide_pairing', { claimId, approve });
+      ownerClaims = ownerClaims.filter((row) => row.claim_id !== claimId);
+      if (approve) {
+        newGrant = true;
+        pairingState = 'paired';
+      }
     },
     async diagnosticsEndpoint() {
       record('diagnostics_endpoint');
@@ -1604,7 +1902,12 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
     },
     async listSources() {
       record('list_sources');
+      if (discoveryFailure) throw new HubBridgeError('Agent discovery failed');
       return respondWithSource(() => cloneControls());
+    },
+    async applyDshBridge(id) {
+      record('apply_dsh_bridge', { id });
+      return cloneControls();
     },
     async setSourceRemoteEnabled(id, enabled) {
       record('set_source_remote_enabled', { id, enabled });
@@ -1712,6 +2015,9 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
 
   const control: HubMockControl = {
     calls,
+    finishPairingClaim() {
+      ownerClaims = [claimFixture];
+    },
     setPairingState(state, detail = null) {
       activePairing = true;
       pairingState = state;
@@ -1738,6 +2044,27 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
     },
     setNetwork(state) {
       network = state;
+    },
+    setDiscoveryFailure(enabled) {
+      discoveryFailure = enabled;
+    },
+    setExternalPresence(agent, device) {
+      agents = agents.filter((entry) => entry.id !== 'external-agent');
+      clients = clients.filter((entry) => entry.device_id !== 'external-device');
+      if (agent) {
+        agents.push({
+          ...stateToRuntime('ready', true),
+          id: 'external-agent',
+          label: 'DSH · External profile'
+        });
+      }
+      if (device && ownerClients[0]) {
+        clients.push({
+          ...ownerClients[0],
+          device_id: 'external-device',
+          display_name: 'External device'
+        });
+      }
     },
     holdNextSourceResponses(count, delayMs = 1000) {
       sourceHoldRemaining = Math.max(0, Math.trunc(count));

@@ -68,6 +68,7 @@ impl SessionDetailView {
 /// Core unchanged; Core and the Host decide default location and identity.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SessionCreateInputView {
+    pub agent_id: Option<String>,
     pub cwd: Option<String>,
     pub workspace_id: Option<String>,
     pub agent_preset: Option<String>,
@@ -108,9 +109,16 @@ impl From<SourceAvailability> for SourceAvailabilityView {
 /// One checked source instance from the Host catalog.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SourceInstanceView {
-    pub instance_id: String,
+    pub agent_id: String,
     pub product: String,
-    pub label: String,
+    pub name: String,
+    pub profile: String,
+    pub status: String,
+    pub conflict: bool,
+    pub sessions: u64,
+    pub clients: u64,
+    pub last_seen_unix_ms: i64,
+    pub current_instance_id: Option<String>,
     pub availability: SourceAvailabilityView,
     pub checked: bool,
     pub store_scope: String,
@@ -120,9 +128,16 @@ pub struct SourceInstanceView {
 impl From<whalerein_core::api::SourceInstance> for SourceInstanceView {
     fn from(value: whalerein_core::api::SourceInstance) -> Self {
         Self {
-            instance_id: value.instance_id,
+            agent_id: value.agent_id,
             product: value.product,
-            label: value.label,
+            name: value.name,
+            profile: value.profile,
+            status: value.status,
+            conflict: value.conflict,
+            sessions: value.sessions,
+            clients: value.clients,
+            last_seen_unix_ms: value.last_seen_unix_ms,
+            current_instance_id: value.current_instance_id,
             availability: value.availability.into(),
             checked: value.checked,
             store_scope: value.store_scope,
@@ -785,6 +800,7 @@ mod tests {
         assert!(validate_id("bad\nid").is_err());
         assert!(validate_optional(&Some("x".repeat(MAX_PATH_BYTES + 1)), MAX_PATH_BYTES).is_err());
         assert!(create_input(SessionCreateInputView {
+            agent_id: None,
             cwd: Some("/work".into()),
             workspace_id: None,
             agent_preset: None,

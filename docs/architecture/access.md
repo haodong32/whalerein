@@ -526,4 +526,13 @@ A valid epoch-6 HostReady re-establishes transport capability after an Access
 restart even when the Host stayed connected. Access answers it with one
 `REQUEST_KIND_ACCESS_READY` request carrying Access's own receive advertisement
 and refreshes it only when the effective budget or connection generation
-changes. No persistent capability table or periodic Host heartbeat is required.
+changes.
+
+A Host also publishes signed directory summaries on its HostReady heartbeat.
+The signature binds the opaque authority scope, Host display name, Agent count,
+connected client count and Host timestamp to that route generation. Access
+checks it with the enrolled Host key in managed mode and the pinned Host key
+in standalone mode. Access records its own receipt time and forwards the exact
+Host signature through the authenticated route attachment channel. Retries
+preserve the receipt time and expire after the summary freshness window.
+The directory reports only the two counts and their server-observed freshness.

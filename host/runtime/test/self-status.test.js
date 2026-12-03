@@ -138,7 +138,7 @@ function frame({ grantId, challenge = CHALLENGE, requestId, expiresAt, overrides
     request_id: requestId ?? `req-${serial}`,
     host_id: HOST_ID,
     kind: 'REQUEST_KIND_SELF_STATUS',
-    protocol_version: 1,
+    protocol_version: 2,
     relay_version: 6,
     expires_at_unix_ms: expiresAt ?? T0 + 5_000,
     body: proto.encode('whalerein.v1.SelfStatusRequest', { grant_id: grantId, challenge }),
@@ -171,7 +171,7 @@ test('an active grant answers succeeded/active and echoes the exact claim', asyn
     assert.equal(result.request_id, request.request_id)
     assert.equal(result.host_id, HOST_ID)
     assert.equal(result.status, 'succeeded')
-    assert.equal(result.protocol_version, 1)
+    assert.equal(result.protocol_version, 2)
     assert.equal(result.relay_version, 6)
     assert.equal(ctx.access.results.length, 0, 'the reply never uses the ordinary result lane')
     const status = decodeStatus(result)

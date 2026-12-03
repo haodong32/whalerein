@@ -49,7 +49,7 @@ pub use types::{
     PreviewPrefixView, QuestionAnswerView, QuestionBatchView, QuestionCancelReceiptView,
     QuestionIntentView, QuestionItemView, QuestionOptionView, QuestionPageView, QuestionStampView,
     QuestionSubjectView, QuestionsView, RetainedOperationView, SendOperationView,
-    SessionCapabilitiesView, SessionKeyView, SessionSummaryView, ToolActivityView,
-    ToolResultPartView, WatchEventScope, WatchHistoryBaseline,
+    SessionCapabilitiesView, SessionKeyView, SessionSummaryView, StandalonePairingOutcomeView,
+    ToolActivityView, ToolResultPartView, WatchEventScope, WatchHistoryBaseline,
 };
 pub use wait::{WaitOutcome, WaitResultView, WaitStateView};

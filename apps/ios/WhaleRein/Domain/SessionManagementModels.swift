@@ -172,7 +172,13 @@ struct SessionMutationReceipt: Identifiable, Hashable, Sendable {
 
 // MARK: - Create and fork outcomes
 
+struct SessionAgentChoice: Hashable, Sendable, Identifiable {
+    let id: String
+    let name: String
+}
+
 struct SessionCreateInput: Hashable, Sendable {
+    var agentId: String? = nil
     let cwd: String?
     let workspaceId: String?
     let agentPreset: String?

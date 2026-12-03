@@ -8,6 +8,8 @@ import (
 	"crypto/sha256"
 	"errors"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -136,5 +138,82 @@ func TestStatRejectsInvalidAndDisabledServices(t *testing.T) {
 	}
 	if _, err := disabledService.Stat(context.Background(), Ref{ObjectID: objectFixture(now).ObjectID}); !errors.Is(err, ErrDisabled) {
 		t.Fatalf("disabled stat = %v, want ErrDisabled", err)
+	}
+}
+
+func TestStatRecoversAnUnreadableSidecarAndRejectsIncompleteCiphertext(t *testing.T) {
+	ctx := context.Background()
+	object := objectFixture(time.Now().UTC())
+	object.State = store.PayloadReady
+	db := &fakeStore{t: t, getFn: func(context.Context, string) (store.PayloadObject, error) { return object, nil }}
+	service := newTestService(t, db, testConfig(t.TempDir()), object.CreatedAt)
+	ref := Ref{ObjectID: object.ObjectID}
+	path := service.finalPath(object.ObjectID)
+	sidecar := service.digestSidecarPath(object.ObjectID)
+	mustWriteFile(t, path, []byte("body"))
+	mustWriteFile(t, sidecar, []byte("invalid digest"))
+	for _, attempt := range []string{"regenerated", "cached"} {
+		stat, err := service.Stat(ctx, ref)
+		if err != nil || !stat.Found || !bytes.Equal(stat.SHA256, object.Digest) {
+			t.Fatalf("%s digest = %+v, %v", attempt, stat, err)
+		}
+	}
+
+	if err := os.Remove(sidecar); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(sidecar, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	stat, err := service.Stat(ctx, ref)
+	if err != nil || !stat.Found || !bytes.Equal(stat.SHA256, object.Digest) {
+		t.Fatalf("valid ciphertext with unavailable sidecar = %+v, %v", stat, err)
+	}
+
+	mustWriteFile(t, path, []byte("cut"))
+	if _, err := service.Stat(ctx, ref); !errors.Is(err, ErrLengthMismatch) {
+		t.Fatalf("truncated ciphertext = %v", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Stat(ctx, ref); err == nil {
+		t.Fatal("directory in place of the ciphertext returned a successful verification")
+	}
+
+	object.OwnerID = "another-node"
+	if _, err := service.Stat(ctx, ref); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("foreign object = %v", err)
+	}
+	db.getFn = func(context.Context, string) (store.PayloadObject, error) {
+		return store.PayloadObject{}, store.ErrUnavailable
+	}
+	if _, err := service.Stat(ctx, ref); !errors.Is(err, store.ErrUnavailable) {
+		t.Fatalf("unavailable metadata = %v", err)
+	}
+}
+
+func TestCommittedCleanupPreservesRetryEvidenceAndRedactsPath(t *testing.T) {
+	final := filepath.Join(t.TempDir(), "object.bin")
+	mustWriteFile(t, filepath.Join(final, "unexpected-child"), []byte("fixture"))
+	mustWriteFile(t, final+".sha256", []byte("digest fixture"))
+	err := removeCommittedFiles(final)
+	if err == nil || strings.Contains(err.Error(), final) {
+		t.Fatalf("cleanup failure lacked a redacted error: %v", err)
+	}
+	if _, err := os.Stat(final + ".sha256"); err != nil {
+		t.Fatalf("failed removal changed the digest sidecar: %v", err)
+	}
+	if err := os.RemoveAll(final); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeCommittedFiles(final); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if _, err := os.Stat(final + ".sha256"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("retry left the digest sidecar: %v", err)
 	}
 }

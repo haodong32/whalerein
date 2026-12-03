@@ -437,15 +437,8 @@ async fn result_objects_are_reserved_uploaded_and_finished() {
     );
 }
 
-#[test]
-fn access_token_defaults_to_the_deployment_environment() {
-    let client = AccessClient::new("http://127.0.0.1:1");
-    let _ = client.token.is_none();
-}
-
 #[tokio::test]
-async fn access_invitation_uses_the_environment_token_when_present() {
-    std::env::set_var("WHALEREIN_HUB_PROVISIONING_TOKEN", "env-token");
+async fn access_invitation_uses_only_the_host_proof() {
     let (url, captured) = serve_once(
         200,
         r#"{"token":"t","hostId":"h","pairingUri":"u","expiresAtUnixMs":"1"}"#,
@@ -455,9 +448,9 @@ async fn access_invitation_uses_the_environment_token_when_present() {
         .create_pairing_invitation("host-1", &HostIdentity::generate())
         .await
         .unwrap();
-    std::env::remove_var("WHALEREIN_HUB_PROVISIONING_TOKEN");
     let request = captured.await.unwrap();
-    assert!(request.to_ascii_lowercase().contains("bearer env-token"));
+    assert!(!request.to_ascii_lowercase().contains("authorization:"));
+    assert!(request.contains("\"signature\""));
 }
 
 #[tokio::test]

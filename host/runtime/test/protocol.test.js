@@ -22,7 +22,7 @@ test('when HostRequest is encoded from an object, its bytes match the cross-lang
     payload_digest: new Uint8Array(0),
     expires_at_unix_ms: Number(json.expiresAtUnixMs),
     trace_id: 'trace-1',
-    protocol_version: 1,
+    protocol_version: json.protocolVersion,
     channel_id: 'channel-1',
     body: new Uint8Array(Buffer.from('hello')),
   }
@@ -47,7 +47,7 @@ test('when canonical proto3 JSON values are encoded, decoding preserves every su
     payload_digest: Buffer.alloc(32, 7).toString('base64'),
     expires_at_unix_ms: '1893456000000',
     trace_id: 't',
-    protocol_version: 1,
+    protocol_version: 2,
     channel_id: 'ch',
     body: Buffer.from('body').toString('base64'),
   }

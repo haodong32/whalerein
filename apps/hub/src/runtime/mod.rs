@@ -251,6 +251,12 @@ impl Runtime {
     }
 
     /// Build the canonical status surface from the handles owned here.
+    pub(crate) fn router(&self) -> Result<&HostRouter, String> {
+        self.router
+            .as_deref()
+            .ok_or_else(|| "The Host relay is unavailable.".to_string())
+    }
+
     pub(crate) fn snapshot(&self) -> RuntimeSnapshot {
         let service = self.hub.service_status();
         let cloud = match self.router.as_ref() {
@@ -349,6 +355,13 @@ fn source_status(
         .copied()
         .unwrap_or(0);
     SourceStatus {
+        agent_id: Some(instance.public_id),
+        profile: instance.profile,
+        status: instance.availability,
+        conflict: instance.conflict,
+        sessions: instance.sessions,
+        clients: instance.clients,
+        last_seen_unix_ms: instance.last_seen_unix_ms,
         product: instance.product_key,
         label: instance.label,
         state: source_state(instance.connected, instance.availability),

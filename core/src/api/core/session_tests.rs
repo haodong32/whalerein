@@ -378,7 +378,11 @@ async fn create_rejects_local_invalid_input_before_contacting_the_host() {
     let access = FakeAccess::start().await;
     let dir = tempfile::tempdir().unwrap();
     let client = paired(&access, &dir).await;
-    access.host.lock().unwrap().session_create_supported = true;
+    {
+        let mut host = access.host.lock().unwrap();
+        host.routing_version = 1;
+        host.session_create_supported = true;
+    }
     let invalid = [
         CreateSessionInput {
             cwd: Some(String::new()),
@@ -439,7 +443,11 @@ async fn create_reports_a_host_preflight_rejection_as_a_failed_lifecycle() {
     let access = FakeAccess::start().await;
     let dir = tempfile::tempdir().unwrap();
     let client = paired(&access, &dir).await;
-    access.host.lock().unwrap().session_create_supported = true;
+    {
+        let mut host = access.host.lock().unwrap();
+        host.routing_version = 1;
+        host.session_create_supported = true;
+    }
     access.host.lock().unwrap().create_reply = LifecycleReply::Failed {
         reason_code: "WORKSPACE_NOT_FOUND".into(),
         retryable: true,
@@ -467,7 +475,11 @@ async fn create_unknown_carries_the_reconcile_contract_and_survives_same_id_retr
     let access = FakeAccess::start().await;
     let dir = tempfile::tempdir().unwrap();
     let client = paired(&access, &dir).await;
-    access.host.lock().unwrap().session_create_supported = true;
+    {
+        let mut host = access.host.lock().unwrap();
+        host.routing_version = 1;
+        host.session_create_supported = true;
+    }
     access.host.lock().unwrap().create_reply = LifecycleReply::Unknown {
         reason_code: "NATIVE_INTERRUPTED".into(),
         reconcile_mode: "PREFERRED_SESSION_ID".into(),

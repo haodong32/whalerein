@@ -379,7 +379,7 @@ test('request routing exposes the open attachment typed result payload', async (
     kind: 'REQUEST_KIND_QUERY',
     expires_at_unix_ms: 100_000,
     trace_id: 'trace-1',
-    protocol_version: 1,
+    protocol_version: 2,
     ...overrides,
   })
   const session = { host_id: 'host-1', session_id: 's1' }
@@ -422,7 +422,7 @@ test('an adapter without attachment support reports unsupported and reads no byt
   const result = await service.handle({
     request: {
       request_id: 'request-1', host_id: 'host-1', device_id: 'device-1', channel_id: 'channel-1',
-      kind: 'REQUEST_KIND_QUERY', expires_at_unix_ms: 100_000, protocol_version: 1,
+      kind: 'REQUEST_KIND_QUERY', expires_at_unix_ms: 100_000, protocol_version: 2,
     },
     payload: { open_attachment: { session: { host_id: 'host-1', session_id: 's1' }, attachment_ref: 'a1' } },
   })

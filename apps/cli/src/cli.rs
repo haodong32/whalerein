@@ -73,13 +73,6 @@ enum AccountArgs {
     Logout,
     /// Inspect configuration, sign-in and Device access.
     Status,
-    /// List the shared source instances this paired Host exposes.
-    #[command(alias = "instances")]
-    Sources {
-        /// Select the Host for this operation.
-        #[arg(long, value_name = "HOST_ID")]
-        host: Option<String>,
-    },
     /// Show the Host runtime snapshot and local unfinished command counts.
     Doctor {
         /// Select the Host whose canonical runtime snapshot is rendered.
@@ -102,6 +95,10 @@ enum AccountArgs {
         #[command(subcommand)]
         action: HostArgs,
     },
+    Agent {
+        #[command(subcommand)]
+        action: AgentArgs,
+    },
     Session {
         #[command(subcommand)]
         action: SessionArgs,
@@ -122,7 +119,6 @@ impl AccountArgs {
             Self::Login => (Command::Login, None),
             Self::Logout => (Command::Logout, None),
             Self::Status => (Command::AccountStatus, None),
-            Self::Sources { host } => (Command::Sources, host),
             Self::Doctor {
                 host,
                 clear_diagnostics,
@@ -143,6 +139,10 @@ impl AccountArgs {
                 None,
             ),
             Self::Host { action } => action.into_command(),
+            Self::Agent { action } => match action {
+                AgentArgs::List { host } => (Command::AgentList, host),
+                AgentArgs::Show { agent, host } => (Command::AgentShow { agent }, host),
+            },
             Self::Session { action } => action.into_command(),
             Self::Device { action } => action.into_command(),
             Self::Operation { action } => action.into_command(),
@@ -189,12 +189,34 @@ enum HostArgs {
         #[arg(long, value_name = "HOST_ID")]
         host: Option<String>,
     },
+    /// Show one Host's live Agent catalog and connected-client count.
+    Show {
+        #[arg(long, value_name = "HOST_ID")]
+        host: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AgentArgs {
+    /// List Agents shared by one Host.
+    List {
+        #[arg(long, value_name = "HOST_ID")]
+        host: Option<String>,
+    },
+    /// Show one Agent by its stable id or exact name.
+    Show {
+        #[arg(value_name = "AGENT")]
+        agent: String,
+        #[arg(long, value_name = "HOST_ID")]
+        host: Option<String>,
+    },
 }
 
 impl HostArgs {
     fn into_command(self) -> (Command, Option<String>) {
         match self {
             Self::List => (Command::Hosts, None),
+            Self::Show { host } => (Command::HostShow, host),
             Self::Connect {
                 host,
                 invite_stdin,
@@ -222,8 +244,8 @@ enum SessionArgs {
         /// Select the Host for this operation.
         #[arg(long, value_name = "HOST_ID")]
         host: Option<String>,
-        /// Filter to one shared source instance.
-        #[arg(long, value_name = "INSTANCE_ID")]
+        /// Filter to one shared Agent.
+        #[arg(long = "agent", value_name = "AGENT_ID")]
         instance: Option<String>,
         /// Include sessions the source reports as archived.
         #[arg(long)]
@@ -239,9 +261,8 @@ enum SessionArgs {
         preset: Option<String>,
         #[arg(long)]
         session_id: Option<String>,
-        /// Create on one shared source instance. Required only when several
-        /// source instances are eligible.
-        #[arg(long, value_name = "INSTANCE_ID")]
+        /// Create on one shared Agent. Required when several Agents are eligible.
+        #[arg(long = "agent", value_name = "AGENT_ID")]
         instance: Option<String>,
         /// Select the Host for this operation.
         #[arg(long, value_name = "HOST_ID")]
@@ -384,8 +405,8 @@ enum SessionArgs {
         /// Select the Host for this operation.
         #[arg(long, value_name = "HOST_ID")]
         host: Option<String>,
-        /// Read the catalog of one shared source instance.
-        #[arg(long, value_name = "INSTANCE_ID")]
+        /// Read the catalog of one shared Agent.
+        #[arg(long = "agent", value_name = "AGENT_ID")]
         instance: Option<String>,
     },
     /// Inspect or change a session's model.
@@ -793,8 +814,11 @@ pub enum Command {
         host: Option<String>,
     },
 
-    /// List the shared source instances this paired Host exposes.
-    Sources,
+    HostShow,
+    AgentList,
+    AgentShow {
+        agent: String,
+    },
 
     /// List sessions on one host.
     Sessions {
@@ -1003,7 +1027,7 @@ pub enum ModelAction {
         #[arg(long)]
         session: String,
         /// Route the selection through one shared source instance.
-        #[arg(long, value_name = "INSTANCE_ID")]
+        #[arg(long = "agent", value_name = "AGENT_ID")]
         instance: Option<String>,
         #[arg(long)]
         provider: String,
@@ -1119,7 +1143,9 @@ impl Command {
             Self::Logout => "logout",
             Self::Hosts => "host.list",
             Self::HostStatus { .. } => "host.status",
-            Self::Sources => "source.list",
+            Self::HostShow => "host.show",
+            Self::AgentList => "agent.list",
+            Self::AgentShow { .. } => "agent.show",
             Self::Sessions { .. } => "session.list",
             Self::Models { .. } => "session.models",
             Self::Model {

@@ -364,7 +364,7 @@ final class LiveSessionService: SessionService {
             try core.pairingDecide(approved: approved, expectedFingerprint: expectedFingerprint)
         }
         guard approved else { return }
-        let outcome = try await awaitPairingOutcome(timeout: .seconds(30))
+        let outcome = try await awaitPairingOutcome(timeout: .seconds(610))
         guard let hostId = outcome.hostId, !hostId.isEmpty else {
             throw SessionServiceError(Self.map(pairingCode: outcome.code))
         }
@@ -418,7 +418,12 @@ final class LiveSessionService: SessionService {
                 hostId: host.hostId,
                 online: host.online,
                 fingerprint: host.fingerprint,
-                protocolVersion: String(host.protocolVersion)
+                protocolVersion: String(host.protocolVersion),
+                displayName: host.displayName,
+                agentCount: host.agentCount,
+                connectedClients: host.connectedClients,
+                summaryObservedAtUnixMs: host.summaryObservedAtUnixMs,
+                summaryStale: host.summaryStale
             )
         }
     }
@@ -1200,7 +1205,7 @@ final class LiveSessionService: SessionService {
         case "succeeded", "confirmed": return .confirmed
         case "received", "host_accepted", "accepted": return .accepted
         case "rejected": return .rejected
-        case "cancelled": return .cancelled
+        case "cancelled", "approval_rejected": return .cancelled
         default: return .uncertain
         }
     }

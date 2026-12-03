@@ -15,6 +15,16 @@ extension LiveSessionService: SessionManagementService {
         }
     }
 
+    func sessionCreateAgents(hostId: String) async throws -> [SessionAgentChoice]? {
+        let core = bindingCore
+        do {
+            let agents = try await bindingCall { try core.sessionCreateAgents(hostId: hostId) }
+            return agents.map { SessionAgentChoice(id: $0.agentId, name: $0.name) }
+        } catch {
+            throw Self.sessionError(error)
+        }
+    }
+
     func createSession(hostId: String, input: SessionCreateInput) async throws -> SessionCreateOutcome {
         let core = bindingCore
         let view: SessionCreateResultView
@@ -23,6 +33,7 @@ extension LiveSessionService: SessionManagementService {
                 try core.createSession(
                     hostId: hostId,
                     input: SessionCreateInputView(
+                        agentId: input.agentId,
                         cwd: input.cwd,
                         workspaceId: input.workspaceId,
                         agentPreset: input.agentPreset,
@@ -138,6 +149,16 @@ extension LiveSessionService: SessionManagementService {
         let core = bindingCore
         do {
             let view = try await bindingCall { try core.modelCatalog(hostId: hostId) }
+            return Self.catalog(view)
+        } catch {
+            throw Self.sessionError(error)
+        }
+    }
+
+    func sessionModelCatalog(hostId: String, sessionId: String) async throws -> ModelCatalog {
+        let core = bindingCore
+        do {
+            let view = try await bindingCall { try core.sessionModelCatalog(hostId: hostId, sessionId: sessionId) }
             return Self.catalog(view)
         } catch {
             throw Self.sessionError(error)

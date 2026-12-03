@@ -673,7 +673,7 @@ func TestCheckConfigRejectsAnUnsupportedProtocolVersionLoudly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	updated := bytes.Replace(body, []byte("version: 1"), []byte("version: 2"), 1)
+	updated := bytes.Replace(body, []byte("version: 2"), []byte("version: 1"), 1)
 	if bytes.Equal(updated, body) {
 		t.Fatal("fixture protocol version not replaced")
 	}
@@ -685,7 +685,7 @@ func TestCheckConfigRejectsAnUnsupportedProtocolVersionLoudly(t *testing.T) {
 	if code != 2 {
 		t.Fatalf("exit = %d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
-	if !strings.Contains(stderr.String(), "supported versions: 1-1") {
+	if !strings.Contains(stderr.String(), "supported versions: 2-2") {
 		t.Fatalf("startup did not name the supported range: %s", stderr.String())
 	}
 	if strings.Contains(stdout.String(), "config ok") {

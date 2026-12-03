@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/whalerein/whalerein/access/internal/broker"
+	"github.com/whalerein/whalerein/access/internal/config"
 	"github.com/whalerein/whalerein/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/access/internal/observation"
 	"github.com/whalerein/whalerein/access/internal/store"
@@ -185,7 +186,7 @@ func (s *Service) Admit(ctx context.Context, message broker.Message) (err error)
 	requestID = request.GetRequestId()
 	requestScope = operationScope(parsed.HostID, parsed.DeviceID)
 	route = queryRoute(&request)
-	if request.GetProtocolVersion() != 1 || request.GetRelayVersion() != broker.RelayEpoch {
+	if request.GetProtocolVersion() != config.MinSupportedProtocolVersion || request.GetRelayVersion() != broker.RelayEpoch {
 		return ErrProtocol
 	}
 	if request.GetKind() != whalereinv1.RequestKind_REQUEST_KIND_QUERY &&

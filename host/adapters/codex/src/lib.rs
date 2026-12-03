@@ -31,7 +31,7 @@ use crate::discovery::{
     EndpointKind,
 };
 use crate::identity::{
-    endpoint_fingerprint, ensure_private_dir, external_incarnation, is_user_private,
+    agent_key, endpoint_fingerprint, ensure_private_dir, external_incarnation, is_user_private,
     managed_incarnation, managed_log_path, managed_provenance_path, managed_run_dir,
     managed_socket_path, new_nonce, process_alive, read_provenance, registration_key,
     socket_identity, write_provenance, ManagedProvenance,
@@ -174,12 +174,18 @@ impl AgentAdapter for CodexAdapter {
         PRODUCT_KEY
     }
 
-    async fn discover(&self) -> Result<Vec<DiscoveryCandidate>, AdapterError> {
+    async fn discover(&self) -> Result<Vec<AgentCandidate>, AdapterError> {
         let mut candidates = Vec::new();
         let (install, _version) = self.install_state().await;
         let managed = EndpointKind::ManagedUnix(managed_socket_path(&self.data_root));
         let descriptor = managed.descriptor();
-        candidates.push(DiscoveryCandidate {
+        candidates.push(AgentCandidate {
+            product: PRODUCT_KEY.into(),
+            agent_key: agent_key(&self.data_root).unwrap_or_default(),
+            profile: "default".into(),
+            locator: self.data_root.to_str().map(str::to_owned),
+            display_hint: self.config.label.clone(),
+            instance_id: None,
             registration_key: registration_key(&descriptor, &self.data_root),
             label: self.config.label.clone(),
             endpoint: EndpointRef {
@@ -199,7 +205,18 @@ impl AgentAdapter for CodexAdapter {
                 .store_id
                 .clone()
                 .unwrap_or_else(|| crate::connection::store_id(&endpoint.data_root));
-            candidates.push(DiscoveryCandidate {
+            candidates.push(AgentCandidate {
+                product: PRODUCT_KEY.into(),
+                agent_key: agent_key(&endpoint.data_root).unwrap_or_default(),
+                profile: endpoint
+                    .data_root
+                    .file_name()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .unwrap_or("default")
+                    .into(),
+                locator: endpoint.data_root.to_str().map(str::to_owned),
+                display_hint: endpoint.label.clone(),
+                instance_id: None,
                 registration_key: registration_key(&endpoint.descriptor, &endpoint.data_root),
                 label: endpoint.label.clone(),
                 endpoint: EndpointRef {
@@ -217,10 +234,7 @@ impl AgentAdapter for CodexAdapter {
         Ok(candidates)
     }
 
-    async fn attach(
-        &self,
-        candidate: &DiscoveryCandidate,
-    ) -> Result<AttachedInstance, AdapterError> {
+    async fn attach(&self, candidate: &AgentCandidate) -> Result<AttachedInstance, AdapterError> {
         let (attached, guard) = self.attach_inner(candidate).await?;
         guard.disarm();
         Ok(attached)
@@ -266,7 +280,7 @@ impl Drop for LaunchGuard {
 impl CodexAdapter {
     async fn attach_inner(
         &self,
-        candidate: &DiscoveryCandidate,
+        candidate: &AgentCandidate,
     ) -> Result<(AttachedInstance, LaunchGuard), AdapterError> {
         if let Some(kind) = parse_descriptor(&candidate.endpoint.descriptor) {
             // `unix:` descriptors are shared by managed and external endpoints,
@@ -290,12 +304,17 @@ impl CodexAdapter {
 
     async fn attach_managed(
         &self,
-        candidate: &DiscoveryCandidate,
+        candidate: &AgentCandidate,
     ) -> Result<(AttachedInstance, LaunchGuard), AdapterError> {
         let socket = managed_socket_path(&self.data_root);
         let descriptor = EndpointKind::ManagedUnix(socket.clone()).descriptor();
         let registration = registration_key(&descriptor, &self.data_root);
-        if candidate.registration_key != registration {
+        let profile_key = agent_key(&self.data_root).ok_or_else(|| {
+            AdapterError::AttachmentRejected(
+                "managed data root is not usable for Agent identity".into(),
+            )
+        })?;
+        if candidate.registration_key != registration || candidate.agent_key != profile_key {
             return Err(AdapterError::AttachmentRejected(
                 "candidate registration does not match the managed data root".into(),
             ));
@@ -460,7 +479,7 @@ impl CodexAdapter {
 
     async fn attach_external(
         &self,
-        candidate: &DiscoveryCandidate,
+        candidate: &AgentCandidate,
         kind: EndpointKind,
     ) -> Result<(AttachedInstance, LaunchGuard), AdapterError> {
         let descriptor = kind.descriptor();
@@ -473,7 +492,9 @@ impl CodexAdapter {
             })?
             .clone();
         let registration = registration_key(&descriptor, &endpoint.data_root);
-        if candidate.registration_key != registration {
+        if candidate.registration_key != registration
+            || agent_key(&endpoint.data_root).as_deref() != Some(candidate.agent_key.as_str())
+        {
             return Err(AdapterError::AttachmentRejected(
                 "candidate registration does not match the configured endpoint".into(),
             ));

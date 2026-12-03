@@ -8,7 +8,8 @@
 //! Callers must still log only structural facts. Message content, prompts,
 //! tool arguments, native paths and credentials never belong in a log call.
 
-use std::io;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -65,7 +66,7 @@ pub fn subscriber(
     config: &LoggingConfig,
 ) -> Result<(impl Subscriber + Send + Sync, WorkerGuard), LoggingError> {
     std::fs::create_dir_all(&config.log_dir)?;
-    let appender = tracing_appender::rolling::daily(&config.log_dir, "hub.jsonl");
+    let appender = PrivateLog::new(config.log_dir.clone())?;
     let (file, worker) = tracing_appender::non_blocking(appender);
     let writer = FanoutWriter {
         stderr: config.stderr,
@@ -160,6 +161,74 @@ fn emit(level: Level, fields: LogFields<'_>, summary: &str) {
 }
 
 /// Write each formatted record exactly once to every enabled sink.
+/// Daily UTC file selection with permission set before the nonblocking writer
+/// appends any event. The tracing appender supplies the buffered worker.
+struct PrivateLog {
+    dir: PathBuf,
+    date: time::Date,
+    file: File,
+}
+
+impl PrivateLog {
+    fn new(dir: PathBuf) -> io::Result<Self> {
+        crate::state_acl::secure_state_directory(&dir).map_err(io::Error::other)?;
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_file()
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("hub.jsonl.")
+            {
+                crate::state_acl::secure_state_file(&entry.path()).map_err(io::Error::other)?;
+            }
+        }
+        let date = time::OffsetDateTime::now_utc().date();
+        let file = Self::open(&dir, date)?;
+        Ok(Self { dir, date, file })
+    }
+
+    fn open(dir: &std::path::Path, date: time::Date) -> io::Result<File> {
+        let mut options = OpenOptions::new();
+        options.append(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+            options.mode(0o600);
+            let file = options.open(dir.join(format!("hub.jsonl.{date}")))?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            Ok(file)
+        }
+        #[cfg(not(unix))]
+        {
+            let path = dir.join(format!("hub.jsonl.{date}"));
+            let file = options.open(&path)?;
+            crate::state_acl::secure_state_file(&path).map_err(io::Error::other)?;
+            Ok(file)
+        }
+    }
+
+    fn roll(&mut self, date: time::Date) -> io::Result<()> {
+        if date > self.date {
+            self.file.flush()?;
+            self.file = Self::open(&self.dir, date)?;
+            self.date = date;
+        }
+        Ok(())
+    }
+}
+
+impl Write for PrivateLog {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.roll(time::OffsetDateTime::now_utc().date())?;
+        self.file.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
 #[derive(Clone)]
 struct FanoutWriter {
     stderr: bool,
@@ -224,6 +293,49 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for FanoutWriter {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[test]
+    fn active_and_rotated_logs_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempdir().unwrap();
+        let mut writer = PrivateLog::new(dir.path().to_path_buf()).unwrap();
+        writer.write_all(b"day one").unwrap();
+        writer.roll(writer.date.next_day().unwrap()).unwrap();
+        writer.write_all(b"day two").unwrap();
+        let entries = std::fs::read_dir(dir.path())
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(entries.len(), 2);
+        for entry in entries {
+            assert_eq!(
+                entry.metadata().unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reopening_logs_secures_prior_rotations_and_preserves_unrelated_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempdir().unwrap();
+        let previous = dir.path().join("hub.jsonl.2000-01-01");
+        let unrelated = dir.path().join("fixture-notes.txt");
+        for path in [&previous, &unrelated] {
+            std::fs::write(path, b"fixture").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let _writer = PrivateLog::new(dir.path().to_path_buf()).unwrap();
+        let mode =
+            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&previous), 0o600);
+        assert_eq!(mode(&unrelated), 0o644);
+        assert_eq!(std::fs::read(&previous).unwrap(), b"fixture");
+    }
 
     fn log_file(directory: &std::path::Path) -> PathBuf {
         let mut entries = std::fs::read_dir(directory)

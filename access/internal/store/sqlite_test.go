@@ -5,8 +5,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"path/filepath"
 	"testing"
+
+	"github.com/whalerein/whalerein/proto/v1/routeproof"
 	"time"
 
 	"github.com/whalerein/whalerein/access/internal/store"
@@ -141,8 +144,9 @@ func sqliteCommittedPairingFixture(t *testing.T, data *store.Store, ctx context.
 	}
 	publicKey := bytes.Repeat([]byte{3}, 32)
 	hash := sha256.Sum256(publicKey)
+	tokenHash := sha256.Sum256([]byte("fixture invitation " + claimID))
 	operation := store.PairingOperation{
-		ClaimID: claimID, TokenHash: bytes.Repeat([]byte{9}, 32),
+		ClaimID: claimID, TokenHash: tokenHash[:],
 		HostID: hostID, DeviceID: deviceID,
 		HelloHash: bytes.Repeat([]byte{1}, 32), HelloResponse: []byte("fixture"),
 		ExpiresAt: at.Add(time.Minute), DeviceGeneration: deviceGeneration, HostGeneration: hostGeneration,
@@ -209,5 +213,135 @@ func TestSQLitePairingOutcomePersistsHostGrantIDAcrossRestart(t *testing.T) {
 	outcome, err = reopened.PairingOutcome(ctx, "claim", "device")
 	if err != nil || outcome.GrantID != "grant_sqlite_persisted" {
 		t.Fatalf("grant after restart = %#v err = %v", outcome, err)
+	}
+}
+
+func TestSQLiteHostSummaryReceiptAndGrantGenerationFence(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	data := openSQLiteAt(t, filepath.Join(t.TempDir(), "access.db"))
+	defer data.Close()
+	const host, device = "host-summary", "device"
+	if _, err := data.EnsureHost(ctx, host); err != nil {
+		t.Fatal(err)
+	}
+	key, op, notice := sqliteCommittedPairingFixture(t, data, ctx, host, device, "claim-g1", now)
+	commit := func(op store.PairingOperation, notice *whalereinv1.HostRequest, grantID string, credential byte) {
+		t.Helper()
+		var proof whalereinv1.PairingClaimResponse
+		if err := proto.Unmarshal(op.FinishResponse, &proof); err != nil {
+			t.Fatal(err)
+		}
+		proof.GrantId = grantID
+		op.FinishResponse, _ = proto.Marshal(&proof)
+		if accepted, err := data.CommitPairing(ctx, op.TokenHash, host, device, key, bytes.Repeat([]byte{credential}, 32), now, notice, &op); err != nil || !accepted {
+			t.Fatalf("commit = %v %v", accepted, err)
+		}
+		before, err := data.AdmissionGrantFor(ctx, host, device)
+		if err != nil || before.Active {
+			t.Fatalf("unconfirmed grant = %#v %v", before, err)
+		}
+		if confirmed, err := data.ConfirmPairingHost(ctx, op.ClaimID, host, device, notice.RequestId, grantID, now); err != nil || !confirmed {
+			t.Fatalf("confirm = %v %v", confirmed, err)
+		}
+	}
+	commit(op, notice, "g1", 4)
+	if revoked, err := data.RevokeExactGrant(ctx, host, device, "other-id", 1, now, nil); err != nil || revoked {
+		t.Fatalf("wrong ID revoked = %v %v", revoked, err)
+	}
+	if revoked, err := data.RevokeExactGrant(ctx, host, device, "g1", 1, now, nil); err != nil || !revoked {
+		t.Fatalf("g1 revoke = %v %v", revoked, err)
+	}
+	key, op, notice = sqliteCommittedPairingFixture(t, data, ctx, host, device, "claim-g2", now)
+	commit(op, notice, "g2", 5)
+	if revoked, err := data.RevokeExactGrant(ctx, host, device, "g1", 1, now, func() {
+		t.Fatal("superseded grant reached the admission fence")
+	}); err != nil || revoked {
+		t.Fatalf("delayed g1 revoke = %v %v", revoked, err)
+	}
+
+	summary := routeproof.Summary{AuthorityID: "authority", DisplayName: "Test Host", AgentCount: 2, ConnectedClients: 1, AtUnixMs: now.Add(-5 * time.Minute).UnixMilli()}
+	if saved, err := data.SetHostSummary(ctx, host, 0, summary, now); err != nil || !saved {
+		t.Fatalf("summary write = %v %v", saved, err)
+	}
+	summary.AtUnixMs--
+	summary.AgentCount++
+	if saved, err := data.SetHostSummary(ctx, host, 0, summary, now.Add(time.Second)); err != nil || saved {
+		t.Fatalf("out-of-order summary write = %v %v", saved, err)
+	}
+	hosts, err := data.ListAuthorizedHostsPage(ctx, device, 10, 0)
+	if err != nil || len(hosts) != 1 || hosts[0].DisplayName != "Test Host" || hosts[0].AgentCount != 2 ||
+		hosts[0].ConnectedClients != 1 || hosts[0].SummaryReceivedAtUnixMs != now.UnixMilli() {
+		t.Fatalf("directory = %#v %v", hosts, err)
+	}
+	if revoked, err := data.RevokeExactGrant(ctx, host, device, "g2", 2, now, nil); err != nil || !revoked {
+		t.Fatalf("g2 revoke = %v %v", revoked, err)
+	}
+	grant, err := data.AdmissionGrantFor(ctx, host, device)
+	if err != nil || grant.Active {
+		t.Fatalf("revoked grant = %#v %v", grant, err)
+	}
+}
+
+func TestSQLitePairingApprovalRejectsMismatchedProof(t *testing.T) {
+	ctx := context.Background()
+	data := openSQLiteAt(t, filepath.Join(t.TempDir(), "access.db"))
+	defer data.Close()
+	now := time.Now().UTC()
+	const host, device, claim = "host", "device", "claim"
+	if _, err := data.EnsureHost(ctx, host); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = sqliteCommittedPairingFixture(t, data, ctx, host, device, claim, now)
+	const pending = whalereinv1.PairingClaimStatus_PAIRING_CLAIM_STATUS_PENDING_APPROVAL
+	digest := bytes.Repeat([]byte{10}, 32)
+	if err := data.SavePairingApproval(ctx, claim, digest, pending); err != nil {
+		t.Fatal(err)
+	}
+	if err := data.SavePairingApproval(ctx, claim, bytes.Repeat([]byte{11}, 32), pending); err != store.ErrConflict {
+		t.Fatalf("mismatched approval digest = %v", err)
+	}
+	stored, status, err := data.PairingApproval(ctx, claim)
+	if err != nil || !bytes.Equal(stored, digest) || status != pending {
+		t.Fatalf("pending record changed (status %v): %v", status, err)
+	}
+}
+
+func TestSQLiteApprovedPairingCredentialWaitsForItsOwnHostAck(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	data := openSQLiteAt(t, filepath.Join(t.TempDir(), "access.db"))
+	defer data.Close()
+	const device, firstHost, nextHost = "same-device", "previous-host", "next-host"
+	for _, host := range []string{firstHost, nextHost} {
+		if _, err := data.EnsureHost(ctx, host); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fingerprint, operation, notice := sqliteCommittedPairingFixture(t, data, ctx, nextHost, device, "next-claim", now)
+	activeHash, proposedHash := bytes.Repeat([]byte{4}, 32), bytes.Repeat([]byte{5}, 32)
+	if err := data.CreatePairedDevice(ctx, firstHost, device, fingerprint, activeHash, now); err != nil {
+		t.Fatal(err)
+	}
+	response := &whalereinv1.PairingClaimResponse{}
+	if err := proto.Unmarshal(operation.FinishResponse, response); err != nil {
+		t.Fatal(err)
+	}
+	response.GrantId = "approved-grant"
+	operation.FinishResponse, _ = proto.Marshal(response)
+	if accepted, err := data.CommitPairing(ctx, operation.TokenHash, nextHost, device, fingerprint, proposedHash, now, notice, &operation); err != nil || !accepted {
+		t.Fatalf("commit = %v %v", accepted, err)
+	}
+	if _, err := data.ActiveDeviceByAuthHash(ctx, activeHash); err != nil {
+		t.Fatalf("the active credential was withdrawn = %v", err)
+	}
+	if _, err := data.ActiveDeviceByAuthHash(ctx, proposedHash); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("the new credential was activated before its Host ack = %v", err)
+	}
+	if confirmed, err := data.ConfirmPairingHost(ctx, operation.ClaimID, nextHost, device, notice.RequestId, response.GrantId, now); err != nil || !confirmed {
+		t.Fatalf("confirm = %v %v", confirmed, err)
+	}
+	if _, err := data.ActiveDeviceByAuthHash(ctx, proposedHash); err != nil {
+		t.Fatalf("confirmed credential not active = %v", err)
 	}
 }

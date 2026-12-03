@@ -129,9 +129,7 @@ def wait_online(device, host, online=True, timeout=30):
 
 
 def invitation(scenario, host=None):
-    return http(
-        "/v1/pairing/invitations", {"hostId": host or scenario.host}, scenario.admin
-    )["pairingUri"]
+    return scenario.create_invitation(host)["pairingUri"]
 
 
 def rewrite_invitation(uri, access_url):
@@ -141,13 +139,22 @@ def rewrite_invitation(uri, access_url):
     return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
 
 
+def committed_pairing_reply(claim, status, payload):
+    """Distinguish a v2 commit result from the initial pending-approval FINISH."""
+    if status != 200 or claim.get("phase") not in {"PAIRING_PHASE_FINISH", "PAIRING_PHASE_STATUS"}:
+        return False
+    result = json.loads(payload)
+    return result.get("status") == "PAIRING_CLAIM_STATUS_COMMITTED" and bool(result.get("deviceToken"))
+
+
 class PairingInterruption:
     """Loopback proxy that can lose one pairing claim reply.
 
     `drop_at="hello"` models a disconnect before any grant commit; the original
     invitation is not consumed. `drop_at="finish"` models a committed pairing
     whose reply never reached the client, which must then resume the retained
-    FINISH instead of pairing again.
+    FINISH instead of pairing again. `drop_at="status"` holds the first commit
+    opportunity by discarding each STATUS request before it reaches Access.
     """
 
     def __init__(self, drop_at=None, listen_port=0, upstream_port=18080):
@@ -155,6 +162,7 @@ class PairingInterruption:
         self.upstream_port = upstream_port
         self.lost = threading.Event()
         self.errors = []
+        self.blocked_claim = None
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -171,24 +179,28 @@ class PairingInterruption:
                         for key, value in self.headers.items()
                         if key.lower() not in {"host", "connection"}
                     }
-                    upstream.request(self.command, self.path, body, headers)
-                    response = upstream.getresponse()
-                    payload = response.read()
                     claim = {}
                     if self.path == "/v1/pairing/claims":
                         try:
                             claim = json.loads(body)
                         except ValueError:
-                            claim = {}
+                            pass
                     phase = claim.get("phase")
+                    if owner.drop_at == "status" and phase == "PAIRING_PHASE_STATUS":
+                        owner.blocked_claim = claim["claimId"]
+                        owner.lost.set()
+                        self.close_connection = True
+                        return
+                    upstream.request(self.command, self.path, body, headers)
+                    response = upstream.getresponse()
+                    payload = response.read()
                     drops = (
                         response.status == 200
                         and owner.drop_at == "hello"
                         and phase == "PAIRING_PHASE_HELLO"
                     ) or (
-                        response.status == 200
-                        and owner.drop_at == "finish"
-                        and phase == "PAIRING_PHASE_FINISH"
+                        owner.drop_at == "finish"
+                        and committed_pairing_reply(claim, response.status, payload)
                     )
                     if drops:
                         # The request reached Access; only the reply is lost.
@@ -247,7 +259,8 @@ class SecondHost:
         wait(lambda: self.socket.exists(), process=self.authority)
         env = {
             "WHALEREIN_DSH_SOCKET": str(self.socket),
-            "WHALEREIN_MQTT_URL": "mqtt://127.0.0.1:1883",
+            "WHALEREIN_MQTT_URL": getattr(scenario, "tls_url", "mqtt://127.0.0.1:1883"),
+            "WHALEREIN_ACCESS_URL": getattr(scenario, "access_url", "http://127.0.0.1:18080"),
             "WHALEREIN_HOST_ID": self.host,
             "WHALEREIN_HOST_TOKEN": scenario.env["WHALEREIN_HOST_PROVISIONING_TOKEN"],
             "WHALEREIN_STATE_DIR": str(self.directory / "plugin"),
@@ -260,6 +273,9 @@ class SecondHost:
                     "WHALEREIN_ALLOW_INSECURE_MQTT": "0",
                 }
             )
+        owner_socket = self.directory / "owner.sock"
+        scenario.owner_sockets[self.host] = owner_socket
+        env["WHALEREIN_FIXTURE_OWNER_SOCKET"] = str(owner_socket)
         self.plugin = Process(
             ["node", str(PLUGIN_FIXTURE)],
             self.directory,

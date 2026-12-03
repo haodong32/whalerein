@@ -2,7 +2,6 @@
 
 import pytest
 
-from environment import http
 from native_environment import NativeScenario
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
@@ -18,7 +17,7 @@ def test_same_named_sessions_use_scoped_model_queue_and_question_reads(scenario,
     other.env = scenario.env.copy()
     try:
         other.start_native()
-        invitation = http("/v1/pairing/invitations", {"hostId": other.host}, scenario.admin)
+        invitation = other.create_invitation()
         paired_device.pair(invitation["pairingUri"])
         assert scenario.request("test-enable-create")["enabled"]
         assert other.request("test-enable-create")["enabled"]

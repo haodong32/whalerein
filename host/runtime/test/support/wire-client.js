@@ -72,7 +72,7 @@ export class MemoryRelayObjects {
   }
 }
 
-const PROTOCOL_VERSION = 1
+const PROTOCOL_VERSION = 2
 
 export class WireError extends Error {
   constructor(status, code) {
@@ -259,7 +259,7 @@ export class FakeAccessSimulator {
     return this.codec.decode('whalerein.v1.PairingClaimResult', terminal.result_body)
   }
 
-  async pairingAuthorize({ claimId, deviceId, devicePublicKey }) {
+  async pairingAuthorize({ claimId, deviceId, devicePublicKey, deviceAuthHash }) {
     let terminal
     for (const phase of ['PAIRING_PHASE_AUTHORIZE', 'PAIRING_PHASE_COMMIT']) {
     const body = this.codec.encode('whalerein.v1.PairingClaim', {
@@ -267,6 +267,8 @@ export class FakeAccessSimulator {
       phase,
       device_id: deviceId,
       device_public_key: devicePublicKey,
+      device_auth_hash: deviceAuthHash,
+      grant_generation: 1,
       expires_at_unix_ms: this.now() + 60_000,
     })
     const request = this.#request('REQUEST_KIND_PAIRING_AUTHORIZE', deviceId, body)
@@ -423,10 +425,12 @@ export class DeviceClient {
     const completed = { ...this.pairing, devicePublicKey: result.device_public_key }
     this.pairing = completed
     if (authorize) {
+      if (result.status === 'PAIRING_CLAIM_STATUS_PENDING_APPROVAL') this.access.approvePairing(completed.claimId)
       const authorized = await this.access.pairingAuthorize({
         claimId: completed.claimId,
         deviceId: this.deviceId,
         devicePublicKey: this.identity.publicKey,
+        deviceAuthHash: new Uint8Array(32).fill(7),
       })
       if (!authorized.authorized) throw new Error('pairing not authorized')
       // The Host COMMIT acknowledgement names the exact grant. A Device binds

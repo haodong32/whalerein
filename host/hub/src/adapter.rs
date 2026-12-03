@@ -28,9 +28,17 @@ pub enum InstallState {
 /// A read-only discovery result. It carries no authority; attaching is a
 /// separate verified step.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DiscoveryCandidate {
-    /// Stable, product-local registration key (for example a profile path hash).
-    /// It is never exposed to clients directly.
+pub struct AgentCandidate {
+    pub product: String,
+    /// Product-local durable profile identity. An empty value means discovery
+    /// could not prove a stable identity and sharing is unavailable.
+    pub agent_key: String,
+    pub profile: String,
+    pub locator: Option<String>,
+    pub display_hint: String,
+    pub instance_id: Option<String>,
+    /// Adapter-private attachment proof. This may change on each launch and
+    /// never participates in logical Agent identity.
     pub registration_key: String,
     pub label: String,
     pub endpoint: EndpointRef,
@@ -104,14 +112,11 @@ pub trait AgentAdapter: Send + Sync {
     fn product_key(&self) -> &'static str;
 
     /// Read-only discovery of installed/supported products and running sources.
-    async fn discover(&self) -> Result<Vec<DiscoveryCandidate>, AdapterError>;
+    async fn discover(&self) -> Result<Vec<AgentCandidate>, AdapterError>;
 
     /// Verify a candidate and return one live incarnation. The adapter must not
     /// attach to a runtime it cannot prove.
-    async fn attach(
-        &self,
-        candidate: &DiscoveryCandidate,
-    ) -> Result<AttachedInstance, AdapterError>;
+    async fn attach(&self, candidate: &AgentCandidate) -> Result<AttachedInstance, AdapterError>;
 }
 
 /// A live source connection. Dropping it detaches; it never stops native work.
@@ -128,6 +133,11 @@ pub trait AgentConnection: Send + Sync {
     /// One page of the session inventory. The final complete page for a scope
     /// carries `Completeness::Complete`.
     async fn list_sessions(&self, cursor: Option<String>) -> Result<SessionPage, AdapterError>;
+
+    /// Probe the existing runtime connection before replacing an incarnation.
+    async fn probe_live(&self) -> bool {
+        self.list_sessions(None).await.is_ok()
+    }
 
     async fn read_history(
         &self,

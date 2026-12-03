@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/whalerein/whalerein/access/internal/auth"
+	"github.com/whalerein/whalerein/access/internal/config"
 	"github.com/whalerein/whalerein/access/internal/requests"
 	"github.com/whalerein/whalerein/access/internal/selfstatus"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
@@ -117,7 +118,7 @@ func validateSelfStatusEnvelope(envelope *whalereinv1.HostRequest, hostID string
 		envelope.GetGrantGeneration() != 0 || envelope.GetEnrollmentGeneration() != 0 {
 		return fmt.Errorf("%w: ordinary request fields are not admitted", selfstatus.ErrInvalid)
 	}
-	if envelope.GetProtocolVersion() != 0 && envelope.GetProtocolVersion() != 1 {
+	if envelope.GetProtocolVersion() != 0 && envelope.GetProtocolVersion() != config.MinSupportedProtocolVersion {
 		return fmt.Errorf("%w: protocol version", selfstatus.ErrInvalid)
 	}
 	if envelope.GetRelayVersion() != 0 && envelope.GetRelayVersion() != requests.RelayEpoch {

@@ -678,7 +678,7 @@ type listUploadsResult struct {
 type listUpload struct {
 	Key       string `xml:"Key"`
 	UploadID  string `xml:"UploadId"`
-	Initiated string `xml:"Initiated"`
+	Initiated string `xml:"Initiated,omitempty"`
 }
 
 func (f *fakeS3) listUploads(w http.ResponseWriter, r *http.Request) {

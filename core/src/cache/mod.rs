@@ -577,6 +577,7 @@ impl Cache {
                 online: false,
                 protocol_version: row.get(1)?,
                 fingerprint: row.get(2)?,
+                ..Default::default()
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -1301,6 +1302,7 @@ mod tests {
                 online: true,
                 protocol_version: 1,
                 fingerprint: "fixture".into(),
+                ..Default::default()
             }])
             .unwrap();
         assert!(!cache.load_hosts().unwrap()[0].online);

@@ -16,6 +16,7 @@ import { readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, join, resolve } from 'node:path'
 
+import { BUILD_ID } from './src/build.js'
 import { createArbiter } from './src/arbiter.js'
 import { createAttachmentHandles } from './src/attachments.js'
 import { createChannelServer } from './src/channel.js'
@@ -33,7 +34,7 @@ import {
 } from './src/state.js'
 
 export const name = 'whalerein-hub-dsh-bridge'
-export const inject = ['connection', 'webServer']
+export const inject = ['connection', 'webServer', 'sessionController']
 
 export function apply(ctx, config = {}) {
   const home = config.dsh_home ? resolve(String(config.dsh_home)) : resolveDshHome()
@@ -133,6 +134,21 @@ export function apply(ctx, config = {}) {
     return { url, origin }
   }
 
+  let healthCheck = null
+  let healthCheckAt = 0
+
+  function probeReadiness() {
+    if (healthCheck && Date.now() - healthCheckAt < 2_000) return healthCheck
+    healthCheckAt = Date.now()
+    healthCheck = (async () => {
+      const controller = ctx.get?.('sessionController')
+      if (!ctx.webServer?.getOrigin() || typeof controller?.list !== 'function') return false
+      const result = await controller.list({}, AbortSignal.timeout(300))
+      return Array.isArray(result?.items)
+    })()
+    return healthCheck
+  }
+
   async function start() {
     // Refuse an unsupported DSH before any registration or announcement state
     // is touched, so a profile is never half-enrolled on an incompatible host.
@@ -187,6 +203,8 @@ export function apply(ctx, config = {}) {
       features,
       dshVersion,
       bridgeVersion: BRIDGE_VERSION,
+      buildId: BUILD_ID,
+      isReady: probeReadiness,
       arbiter,
       getWebPeer,
       enrolledHub: state.hub_id,
@@ -213,6 +231,7 @@ export function apply(ctx, config = {}) {
       {
         protocol: BRIDGE_PROTOCOL,
         bridge_version: BRIDGE_VERSION,
+        build_id: BUILD_ID,
         dsh_version: dshVersion,
         profile,
         registration_id: state.registration_id,

@@ -11,7 +11,7 @@
 //! which releases the Hub isolation permit deterministically instead of
 //! waiting for an unrelated request.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::oneshot;
@@ -39,21 +39,26 @@ pub(crate) enum RegistryError {
     DeviceMismatch,
     MissingGrant,
     ChannelConflict,
+    ConnectionClosed,
 }
 
 struct Channel {
     device: String,
     grant_id: String,
+    connection_ref: String,
     secure: Arc<SecureChannel>,
     opened_at_unix_ms: i64,
     last_used_unix_ms: i64,
+    last_activity_unix_ms: i64,
     state: ChannelState,
+    session: Option<(String, String)>,
 }
 
 struct Watch {
     channel_id: String,
     device: String,
     session: String,
+    agent: Option<String>,
     started_unix_ms: i64,
     expires_at_unix_ms: i64,
     /// Watches this entry superseded when it was installed. Matches the
@@ -63,9 +68,19 @@ struct Watch {
 }
 
 #[derive(Default)]
+pub(crate) struct ClientPresence {
+    pub(crate) connected_at: i64,
+    pub(crate) last_activity: i64,
+    pub(crate) agents: BTreeSet<String>,
+    pub(crate) sessions: BTreeSet<String>,
+    pub(crate) watches: usize,
+}
+
+#[derive(Default)]
 struct State {
     channels: HashMap<String, Channel>,
     watches: HashMap<String, Watch>,
+    closed_connections: HashMap<String, i64>,
     /// Watches removed by [`ChannelRegistry::prepare_watch`] for one Device
     /// session, waiting for the replacement watch to be installed. The next
     /// install consumes the count so the surviving watch reports how many
@@ -100,10 +115,18 @@ impl ChannelRegistry {
         channel_id: &str,
         device: &str,
         grant_id: String,
+        connection_ref: String,
         secure: Arc<SecureChannel>,
         now: i64,
     ) -> Result<(), RegistryError> {
         let mut state = self.lock();
+        if state
+            .closed_connections
+            .get(&connection_ref)
+            .is_some_and(|until| now < *until)
+        {
+            return Err(RegistryError::ConnectionClosed);
+        }
         if state
             .channels
             .get(channel_id)
@@ -134,10 +157,13 @@ impl ChannelRegistry {
             Channel {
                 device: device.to_string(),
                 grant_id,
+                connection_ref,
                 secure,
                 opened_at_unix_ms: now,
                 last_used_unix_ms: now,
+                last_activity_unix_ms: now,
                 state: ChannelState::Idle,
+                session: None,
             },
         );
         drop(state);
@@ -167,7 +193,8 @@ impl ChannelRegistry {
             if channel.grant_id.is_empty() {
                 return Err(RegistryError::MissingGrant);
             }
-            channel.last_used_unix_ms = now.max(channel.opened_at_unix_ms);
+            channel.last_used_unix_ms = now.max(channel.last_used_unix_ms);
+            channel.last_activity_unix_ms = now.max(channel.last_activity_unix_ms);
             Arc::clone(&channel.secure)
         };
         // A connection-bound watch ends with its channel, so activity on the
@@ -272,8 +299,14 @@ impl ChannelRegistry {
         if channel.device != device {
             return Err(RegistryError::DeviceMismatch);
         }
-        channel.last_used_unix_ms = now;
+        channel.last_used_unix_ms = now.max(channel.last_used_unix_ms);
+        channel.last_activity_unix_ms = now.max(channel.last_activity_unix_ms);
         channel.state = ChannelState::Watching;
+        let channel_session_agent = channel
+            .session
+            .as_ref()
+            .filter(|(target, _)| target == session)
+            .map(|(_, agent)| agent.clone());
         let prepared = state
             .prepared_replacements
             .remove(&(device.to_string(), session.to_string()))
@@ -301,6 +334,7 @@ impl ChannelRegistry {
                 channel_id: channel_id.to_string(),
                 device: device.to_string(),
                 session: session.to_string(),
+                agent: channel_session_agent,
                 started_unix_ms: now,
                 expires_at_unix_ms: now.saturating_add(CHANNEL_IDLE_TTL_MS),
                 replacements,
@@ -317,6 +351,69 @@ impl ChannelRegistry {
         drop(state);
         cancel_watches(cancelled);
         Ok(replaced)
+    }
+
+    pub(crate) fn associate_session(&self, channel_id: &str, session: &str, agent: String) {
+        if let Some(channel) = self.lock().channels.get_mut(channel_id) {
+            channel.session = Some((session.to_string(), agent));
+        }
+    }
+
+    pub(crate) fn note_watch_delivery(&self, watch_id: &str, now: i64) {
+        let mut state = self.lock();
+        if let Some(watch) = state.watches.get(watch_id) {
+            let channel_id = watch.channel_id.clone();
+            if let Some(channel) = state.channels.get_mut(&channel_id) {
+                channel.last_activity_unix_ms = channel.last_activity_unix_ms.max(now);
+            }
+        }
+    }
+
+    pub(crate) fn connected_client_count(&self) -> usize {
+        self.lock()
+            .channels
+            .values()
+            .map(|channel| &channel.device)
+            .collect::<HashSet<_>>()
+            .len()
+    }
+
+    pub(crate) fn agent_client_counts(&self) -> HashMap<String, usize> {
+        let mut counts = HashMap::new();
+        for client in self.client_presence().into_values() {
+            for agent in client.agents {
+                *counts.entry(agent).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
+    pub(crate) fn client_presence(&self) -> BTreeMap<String, ClientPresence> {
+        let state = self.lock();
+        let mut clients = BTreeMap::<String, ClientPresence>::new();
+        for channel in state.channels.values() {
+            let client = clients
+                .entry(channel.device.clone())
+                .or_insert_with(|| ClientPresence {
+                    connected_at: channel.opened_at_unix_ms,
+                    last_activity: channel.last_activity_unix_ms,
+                    ..Default::default()
+                });
+            client.connected_at = client.connected_at.min(channel.opened_at_unix_ms);
+            client.last_activity = client.last_activity.max(channel.last_activity_unix_ms);
+            if let Some((session, agent)) = &channel.session {
+                client.sessions.insert(session.clone());
+                client.agents.insert(agent.clone());
+            }
+        }
+        for watch in state.watches.values() {
+            if let Some(client) = clients.get_mut(&watch.device) {
+                client.watches += 1;
+                client.sessions.insert(watch.session.clone());
+                client.agents.extend(watch.agent.iter().cloned());
+            }
+        }
+        clients
     }
 
     /// Display-safe snapshot of the live channels and watches.
@@ -338,7 +435,7 @@ impl ChannelRegistry {
                 state: SnapshotChannelState::Open,
                 watches: per_channel.get(id.as_str()).copied().unwrap_or(0),
                 opened_unix_ms: channel.opened_at_unix_ms,
-                last_activity_unix_ms: Some(channel.last_used_unix_ms),
+                last_activity_unix_ms: Some(channel.last_activity_unix_ms),
             })
             .collect();
         let watches = state
@@ -418,9 +515,31 @@ impl ChannelRegistry {
         let channels = std::mem::take(&mut state.channels);
         let watches = std::mem::take(&mut state.watches);
         state.prepared_replacements.clear();
+        state.closed_connections.clear();
         drop(state);
         drop(channels);
         cancel_watches(watches.into_values().collect());
+    }
+
+    pub(crate) fn close_connection(&self, device: &str, connection: &str, now: i64) {
+        let mut state = self.lock();
+        state
+            .closed_connections
+            .insert(connection.to_owned(), now.saturating_add(60_000));
+        let closed: Vec<_> = state
+            .channels
+            .iter()
+            .filter(|(_, channel)| channel.device == device && channel.connection_ref == connection)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut cancelled = Vec::new();
+        for id in closed {
+            state.channels.remove(&id);
+            cancelled.extend(take_channel_watches(&mut state, &id));
+        }
+        prune_prepared_for_device(&mut state, device);
+        drop(state);
+        cancel_watches(cancelled);
     }
 
     /// Drop every channel and watch for revoked devices.
@@ -459,6 +578,7 @@ impl ChannelRegistry {
     /// Reap expired watches and idle channels in one cleanup pass.
     pub(crate) fn prune(&self, now: i64) {
         let mut state = self.lock();
+        state.closed_connections.retain(|_, until| now < *until);
         let mut cancelled = Vec::new();
         let expired_watches: Vec<String> = state
             .watches
@@ -535,7 +655,6 @@ impl ChannelRegistry {
     }
 }
 
-#[cfg(test)]
 fn prune_prepared_for_device(state: &mut State, device: &str) {
     if !state
         .channels
@@ -594,7 +713,14 @@ mod tests {
 
     fn install(registry: &ChannelRegistry, id: &str, device: &str, now: i64) {
         registry
-            .install(id, device, format!("grant-{id}"), channel(id), now)
+            .install(
+                id,
+                device,
+                format!("grant-{id}"),
+                format!("connection-{id}"),
+                channel(id),
+                now,
+            )
             .unwrap();
     }
 
@@ -669,6 +795,36 @@ mod tests {
             registry.channel_state("watched"),
             Some(ChannelState::Watching)
         );
+    }
+
+    #[test]
+    fn broker_disconnect_clears_only_its_channel_and_fences_late_handshake() {
+        let registry = ChannelRegistry::new();
+        install(&registry, "old", "d1", 100);
+        let mut cancelled = watch(&registry, "watch", "old", "d1", "s1", 105);
+        install(&registry, "new", "d1", 110);
+        install(&registry, "other", "d2", 110);
+
+        registry.close_connection("d1", "connection-old", 120);
+        assert!(registry.contains("new"));
+        assert!(registry.contains("other"));
+        assert!(!registry.contains("old"));
+        assert!(cancelled.try_recv().is_ok());
+        assert_eq!(registry.connected_client_count(), 2);
+        assert_eq!(registry.client_presence()["d1"].watches, 0);
+        assert_eq!(
+            registry.install(
+                "late",
+                "d1",
+                "grant".into(),
+                "connection-old".into(),
+                channel("late"),
+                125
+            ),
+            Err(RegistryError::ConnectionClosed),
+        );
+        registry.close_connection("d1", "connection-new", 130);
+        assert_eq!(registry.connected_client_count(), 1);
     }
 
     #[test]

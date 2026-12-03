@@ -48,11 +48,13 @@ type HostSignatureReplayStore interface {
 // HostProof is a host-signed request. HostID is the only host the signature
 // can authorize.
 type HostProof struct {
-	Purpose        string
-	HostID         string
-	DeviceID       string
-	SignedAtUnixMs int64
-	Signature      []byte
+	Purpose         string
+	HostID          string
+	DeviceID        string
+	GrantID         string
+	GrantGeneration uint64
+	SignedAtUnixMs  int64
+	Signature       []byte
 }
 
 func hostAuthMessage(purpose, hostID, deviceID string, signedAt int64) []byte {
@@ -72,14 +74,15 @@ func (s *Service) RememberHostAuthorizationKey(ctx context.Context, hostID strin
 	return nil
 }
 
-// AuthenticateHostRequest checks a host signature against the key registered
-// for proof.HostID. A signature outside the acceptance window is expired. A
-// signature already seen inside that window is rejected.
+// AuthenticateHostRequest checks a Host signature against its pinned key.
+// Invitations consume their signatures once. A signed, generation-fenced
+// grant revocation supports an idempotent retry during its acceptance window.
 func (s *Service) AuthenticateHostRequest(ctx context.Context, proof HostProof) error {
 	if proof.HostID == "" || (proof.Purpose != HostAuthInvitation && proof.Purpose != HostAuthRevoke) {
 		return ErrUnauthorized
 	}
-	if proof.Purpose == HostAuthRevoke && proof.DeviceID == "" {
+	if proof.Purpose == HostAuthRevoke &&
+		(proof.DeviceID == "" || proof.GrantID == "" || proof.GrantGeneration == 0) {
 		return ErrUnauthorized
 	}
 	if proof.Purpose == HostAuthInvitation && proof.DeviceID != "" {
@@ -101,12 +104,56 @@ func (s *Service) AuthenticateHostRequest(ctx context.Context, proof HostProof) 
 		return fmt.Errorf("authenticate host request: %w", err)
 	}
 	message := hostAuthMessage(proof.Purpose, proof.HostID, proof.DeviceID, proof.SignedAtUnixMs)
-	if !ed25519.Verify(ed25519.PublicKey(publicKey), message, proof.Signature) {
+	if proof.Purpose == HostAuthRevoke {
+		message = hostGrantRevocationMessage(proof)
+	}
+	if len(publicKey) != ed25519.PublicKeySize || !ed25519.Verify(ed25519.PublicKey(publicKey), message, proof.Signature) {
 		return ErrUnauthorized
+	}
+	// Revocation retries are safe against the signed generation and grant ID, so
+	// an identical request may recover a lost acknowledgement.
+	if proof.Purpose == HostAuthRevoke {
+		return nil
 	}
 	if err := s.rememberSignatureOnce(ctx, proof); err != nil {
 		return err
 	}
+	return nil
+}
+
+func hostGrantRevocationMessage(proof HostProof) []byte {
+	return []byte(fmt.Sprintf("%s|%s|%s|%s|%s|%d|%d", hostAuthPrefix, HostAuthRevoke,
+		proof.HostID, proof.DeviceID, proof.GrantID, proof.GrantGeneration, proof.SignedAtUnixMs))
+}
+
+// RevokeHostGrantProof applies only the signed grant tuple. A superseded
+// proof may be retried safely and has no effect on newer authorization.
+func (s *Service) RevokeHostGrantProof(ctx context.Context, proof HostProof) error {
+	if proof.HostID == "" || proof.DeviceID == "" || proof.GrantID == "" || proof.GrantGeneration == 0 {
+		return ErrBadRequest
+	}
+	grant, err := s.store.AdmissionGrantFor(ctx, proof.HostID, proof.DeviceID)
+	if errors.Is(err, store.ErrNotFound) || (err == nil && grant.GrantGeneration != proof.GrantGeneration) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	scope := grantScope(grant, proof.HostID, proof.DeviceID)
+	at := s.now()
+	finish := func() {}
+	revoked, err := s.store.RevokeExactGrant(ctx, proof.HostID, proof.DeviceID, proof.GrantID, proof.GrantGeneration, at, func() {
+		finish = s.admission.BeginGrantRevoke(proof.HostID, proof.DeviceID)
+	})
+	finish()
+	if err != nil || !revoked {
+		return err
+	}
+	if _, err := s.enforceFrozenGrant(ctx, scope, false); err != nil {
+		return fmt.Errorf("revoke grant policy: %w", err)
+	}
+	s.logger.Info("revocation committed", "source", "host_settings", "trace_id", diagnostics.TraceID(ctx),
+		"host", s.masker.Host(proof.HostID), "device", s.masker.Device(proof.DeviceID), "revoked_at_unix_ms", at.UnixMilli())
 	return nil
 }
 
@@ -168,35 +215,4 @@ func (s *Service) rememberSignature(proof HostProof) bool {
 	}
 	s.seen[key] = proof.SignedAtUnixMs
 	return true
-}
-
-// RevokeHostGrant revokes one host's grant and enforces exactly that frozen
-// grant scope on the Broker: the admitted connection instances are denied and
-// closed only while they still carry the revoked generation. Other hosts'
-// grants are left in place.
-func (s *Service) RevokeHostGrant(ctx context.Context, hostID, deviceID string) error {
-	if hostID == "" || deviceID == "" {
-		return ErrBadRequest
-	}
-	at := s.now()
-	// Freeze the authorization before the durable write. Enforcement must never
-	// re-read a newer generation after a retry or a concurrent re-pair.
-	grant, err := s.store.AdmissionGrantFor(ctx, hostID, deviceID)
-	if err != nil {
-		return err
-	}
-	scope := grantScope(grant, hostID, deviceID)
-	// Fence realtime admission before the durable write so a concurrent
-	// dispatch cannot use the grant being revoked.
-	finishRevoke := s.admission.BeginGrantRevoke(hostID, deviceID)
-	err = s.store.RevokeGrant(ctx, hostID, deviceID, at)
-	finishRevoke()
-	if err != nil {
-		return err
-	}
-	if _, err := s.enforceFrozenGrant(ctx, scope, false); err != nil {
-		return fmt.Errorf("revoke grant policy: %w", err)
-	}
-	s.logger.Info("revocation committed", "source", "host_settings", "trace_id", diagnostics.TraceID(ctx), "host", s.masker.Host(hostID), "device", s.masker.Device(deviceID), "revoked_at_unix_ms", at.UnixMilli())
-	return nil
 }

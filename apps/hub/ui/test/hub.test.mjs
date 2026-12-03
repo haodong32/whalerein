@@ -16,6 +16,7 @@ function url(path, options = {}) {
   const params = new URLSearchParams();
   if (options.scenario) params.set('scenario', options.scenario);
   if (options.pairing) params.set('pairing', options.pairing);
+  if (options.owner) params.set('owner', options.owner);
   return `${harness.baseURL}/?${params.toString()}#${path}`;
 }
 
@@ -469,13 +470,13 @@ test('unsaved connection changes are marked and confirmed before closing', async
   const { context, page } = await open('/settings');
   try {
     await phase(page, 'ready');
-    await page.locator('summary').click();
+    await page.locator('.advanced-summary').click();
     await page.getByRole('radio', { name: 'Cloud' }).click();
-    contains(await page.locator('summary').innerText(), 'Advanced · Unsaved changes');
+    contains(await page.locator('.advanced-summary').innerText(), 'Advanced · Unsaved changes');
 
     await page.getByRole('button', { name: 'Discard', exact: true }).click();
     await page.waitForFunction(
-      () => !document.querySelector('summary')?.textContent?.includes('Unsaved changes')
+      () => !document.querySelector('.advanced-summary')?.textContent?.includes('Unsaved changes')
     );
     assert.equal(
       await page.getByRole('radio', { name: 'Standalone' }).getAttribute('aria-checked'),
@@ -492,7 +493,7 @@ test('unsaved connection changes are marked and confirmed before closing', async
     await dialog.getByRole('button', { name: 'Keep editing' }).click();
     await dialog.waitFor({ state: 'hidden' });
     assert.equal(await callCount(page, 'close_window'), 0);
-    contains(await page.locator('summary').innerText(), 'Advanced · Unsaved changes');
+    contains(await page.locator('.advanced-summary').innerText(), 'Advanced · Unsaved changes');
 
     await page.getByRole('button', { name: 'Close window' }).click();
     await dialog.waitFor();
@@ -796,7 +797,7 @@ test('Advanced applies the connection and restarts once', async () => {
     await environment.waitFor();
     await environment.click();
     await page.getByRole('option', { name: 'Production' }).click();
-    contains(await page.locator('summary').innerText(), 'Advanced · Unsaved changes');
+    contains(await page.locator('.advanced-summary').innerText(), 'Advanced · Unsaved changes');
 
     assert.equal(await page.getByRole('button', { name: 'Apply', exact: true }).count(), 0);
     const apply = page.getByRole('button', { name: 'Apply & Restart' });
@@ -811,7 +812,7 @@ test('Advanced applies the connection and restarts once', async () => {
     await page.getByRole('button', { name: 'Turn on remote access' }).waitFor();
     assert.equal(await environment.innerText(), 'Production');
     excludes(await bodyText(page), 'Apply & Restart');
-    excludes(await page.locator('summary').innerText(), 'Unsaved changes');
+    excludes(await page.locator('.advanced-summary').innerText(), 'Unsaved changes');
   } finally {
     await context.close();
   }
@@ -1525,7 +1526,7 @@ test('the diagnostics endpoint is Advanced-only and has a copy action', async ()
     await page.waitForFunction(() => window.__copied === '127.0.0.1:39471');
     assert.equal(await copy.innerText(), 'Copied');
 
-    await page.locator('summary').click();
+    await page.locator('.advanced-summary').click();
     await page.waitForFunction(() => !document.body.innerHTML.includes('127.0.0.1:39471'), null, {
       timeout: 8000
     });
@@ -1734,6 +1735,108 @@ test('host_transport_pseudo_source_is_not_merged_as_an_agent', async () => {
       0,
       'the Host pseudo-source stays out of the expanded list too'
     );
+  } finally {
+    await context.close();
+  }
+});
+
+test('an Agent with unstable identity shows the local resolution action', async () => {
+  const { context, page } = await open('/settings', { scenario: 'identity-unstable' });
+  try {
+    await phase(page, 'ready');
+    const row = agentRow(page, 'Codex · Work');
+    await row.getByText('Identity needs setup', { exact: true }).waitFor();
+    contains(
+      await row.innerText(),
+      'Open the Agent with a durable profile before enabling remote control.'
+    );
+    assert.equal(await agentSwitch(page, 'Codex · Work').isDisabled(), true);
+  } finally {
+    await context.close();
+  }
+});
+
+test('owner can inspect Agent details and disconnect and revoke individual devices', async () => {
+  const { context, page } = await open('/settings', { owner: 'devices' });
+  try {
+    await phase(page, 'ready');
+    contains(await bodyText(page), '1 Hub · 2 agents · 2 devices connected');
+    await page.getByRole('heading', { name: 'DSH · web', exact: true }).waitFor();
+    await page.getByRole('heading', { name: 'Codex · Studio Mac', exact: true }).waitFor();
+    excludes(await bodyText(page), ':3080');
+    const connections = page.getByRole('heading', { name: 'Connections', exact: true });
+    await connections.waitFor({ state: 'visible' });
+    const phone = page.getByRole('heading', { name: 'Work phone', exact: true, level: 3 });
+    const tablet = page.getByRole('heading', { name: 'Studio tablet', exact: true, level: 3 });
+    await phone.waitFor({ state: 'visible' });
+    await tablet.waitFor({ state: 'visible' });
+    contains(await phone.locator('..').innerText(), 'Watches\n2');
+
+    const details = page.getByLabel(/Agent details for /).first();
+    await details.click();
+    const detailPanel = details.locator('..');
+    await detailPanel.getByText('incarnation-1', { exact: true }).waitFor();
+    contains(await detailPanel.innerText(), 'Agent ID');
+    contains(await detailPanel.innerText(), 'Current incarnation');
+
+    await page.getByRole('button', { name: 'Disconnect Work phone' }).click();
+    await page
+      .getByRole('alertdialog')
+      .getByRole('button', { name: 'Disconnect', exact: true })
+      .click();
+    await phone.waitFor({ state: 'detached' });
+    await tablet.waitFor({ state: 'visible' });
+    await waitForCall(page, 'disconnect_device', { deviceId: 'phone-1' });
+
+    await page.getByRole('button', { name: 'Revoke access for Studio tablet' }).click();
+    await page
+      .getByRole('alertdialog')
+      .getByRole('button', { name: 'Revoke access', exact: true })
+      .click();
+    await tablet.waitFor({ state: 'detached' });
+    await page.getByText('Revoked', { exact: true }).waitFor();
+    await waitForCall(page, 'revoke_device', { deviceId: 'tablet-2' });
+  } finally {
+    await context.close();
+  }
+});
+
+test('Agent and device changes appear automatically even when discovery fails', async () => {
+  const { context, page } = await open('/settings', { owner: 'devices' });
+  try {
+    await phase(page, 'ready');
+    const agent = page.getByRole('heading', { name: 'DSH · External profile', exact: true });
+    const device = page.getByRole('heading', { name: 'External device', exact: true });
+    await page.evaluate(() => {
+      window.__whaleReinHubMock.setDiscoveryFailure(true);
+      window.__whaleReinHubMock.setExternalPresence(true, true);
+    });
+    await device.waitFor({ timeout: 2300 });
+    assert.equal(await agent.count(), 0);
+
+    await page.evaluate(() => window.__whaleReinHubMock.setDiscoveryFailure(false));
+    await agent.waitFor({ timeout: 2300 });
+    await page.evaluate(() => window.__whaleReinHubMock.setExternalPresence(false, false));
+    await agent.waitFor({ state: 'detached', timeout: 2300 });
+    await device.waitFor({ state: 'detached', timeout: 2300 });
+  } finally {
+    await context.close();
+  }
+});
+
+test('owner approval appears after FINISH and confirms the paired device', async () => {
+  const { context, page } = await open('/pairing', { owner: 'devices' });
+  try {
+    await phase(page, 'waiting');
+    assert.equal(await page.getByRole('button', { name: 'Approve', exact: true }).count(), 0);
+    await page.evaluate(() => window.__whaleReinHubMock.finishPairingClaim());
+    const request = page.getByRole('region', { name: 'Pairing request from New phone' });
+    await request.waitFor();
+    contains(await request.innerText(), 'Device-reported name');
+    contains(await request.innerText(), 'AABBCCDDEEFF0011');
+    await request.getByRole('button', { name: 'Approve', exact: true }).click();
+    await waitForCall(page, 'decide_pairing', { claimId: 'claim-1', approve: true });
+    await phase(page, 'paired');
   } finally {
     await context.close();
   }

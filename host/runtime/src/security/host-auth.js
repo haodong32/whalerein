@@ -16,3 +16,10 @@ export function hostAuthMessage(purpose, hostId, deviceId, signedAtUnixMs) {
 export function signHostAuth(privateKey, purpose, hostId, deviceId, signedAtUnixMs) {
   return ed25519.sign(hostAuthMessage(purpose, hostId, deviceId, signedAtUnixMs), privateKey)
 }
+
+export function signHostGrantRevocation(privateKey, { hostId, deviceId, grantId, grantGeneration, signedAtUnixMs }) {
+  const bytes = new TextEncoder().encode(
+    `${HOST_AUTH_PREFIX}|revoke|${hostId}|${deviceId}|${grantId}|${grantGeneration}|${signedAtUnixMs}`,
+  )
+  return ed25519.sign(bytes, privateKey)
+}

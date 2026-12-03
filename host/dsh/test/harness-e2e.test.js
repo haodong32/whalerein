@@ -231,7 +231,12 @@ test('after revocation replay, the host removes the peer and rejects new handsha
   try {
     const device = await harness.newPairedDevice('device-1')
     const replayBefore = harness.access.revocationResults.length
-    harness.access.queueRevocations([{ replay_id: 'revoke-1', device_ids: ['device-1'], final: true, revoked_at_unix_ms: 10 }])
+    const generation = harness.host.security.grantGeneration('device-1')
+    assert.equal(generation, 1)
+    harness.access.queueRevocations([{
+      replay_id: 'revoke-1', device_ids: ['device-1'], grant_generations: { 'device-1': generation },
+      final: true, revoked_at_unix_ms: 10,
+    }])
     harness.broker.disconnectClientId('whalerein-host-host-1')
     await waitFor(() => harness.access.revocationResults.length > replayBefore, 5000)
     await waitFor(() => harness.host.security.revocationsPending === false, 5000)

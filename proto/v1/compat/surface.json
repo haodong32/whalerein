@@ -18,6 +18,7 @@
     "whalerein.v1.NoticeState",
     "whalerein.v1.OnlineStatus",
     "whalerein.v1.OperationState",
+    "whalerein.v1.PairingClaimStatus",
     "whalerein.v1.PairingPhase",
     "whalerein.v1.PayloadPurpose",
     "whalerein.v1.QuestionAvailability",
@@ -65,7 +66,8 @@
     "policy_denied",
     "node_unavailable",
     "selection_required",
-    "instance_unavailable"
+    "instance_unavailable",
+    "approval_rejected"
   ],
   "harnessTypes": {
     "ApprovalState": "Approval",

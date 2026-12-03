@@ -16,7 +16,7 @@ pub const PROFILES_DIR: &str = "profiles";
 /// Package name of the thin plugin. One dependency entry identifies an install.
 pub const PLUGIN_PACKAGE: &str = "@whalerein/hub-dsh-bridge";
 /// Version of the bundled plugin source.
-pub const BUNDLE_VERSION: &str = "1.0.0";
+pub const BUNDLE_VERSION: &str = env!("WHALEREIN_DSH_BRIDGE_VERSION");
 
 /// Resolve the DSH home: explicit override, then `$DSH_HOME`, then `~/.dsh`.
 pub fn resolve_dsh_home(explicit: Option<&Path>) -> Option<PathBuf> {
@@ -53,6 +53,45 @@ pub fn registration_key(profile_dir: &Path) -> String {
     let mut hasher = Sha256::new();
     hasher.update(normalize_path(profile_dir).as_bytes());
     hex::encode(&hasher.finalize()[..16])
+}
+
+const PROFILE_AGENT_ID: &str = ".whalerein-agent-id";
+
+fn canonical_profile_key(profile: &Path) -> std::io::Result<String> {
+    let canonical = profile.canonicalize()?;
+    let mut digest = Sha256::new();
+    digest.update(b"whalerein/dsh/profile/v1\0");
+    digest.update(canonical.as_os_str().as_encoded_bytes());
+    Ok(hex::encode(digest.finalize()))
+}
+
+pub(crate) fn agent_key(profile: &Path) -> std::io::Result<String> {
+    match std::fs::read_to_string(profile.join(PROFILE_AGENT_ID)) {
+        Ok(value) => {
+            let key = value.trim();
+            if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid DSH Agent identity file",
+                ));
+            }
+            Ok(key.to_ascii_lowercase())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            canonical_profile_key(profile)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Only installation writes this file. Persisting the same value as the path
+/// fallback preserves identity for profiles that were previously discovered.
+pub(crate) fn persist_agent_key(profile: &Path) -> std::io::Result<()> {
+    let identity_file = profile.join(PROFILE_AGENT_ID);
+    if identity_file.try_exists()? {
+        return agent_key(profile).map(|_| ());
+    }
+    write_private_file(&identity_file, canonical_profile_key(profile)?.as_bytes())
 }
 
 /// A file-name-safe instance key derived from a random instance id and profile.
@@ -222,5 +261,36 @@ mod tests {
         let stem = instance_file_stem("web/../x", "ab-cd");
         assert!(!stem.contains('/'));
         assert!(stem.contains("ab-cd"));
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn fallback_follows_the_canonical_profile_until_the_key_is_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original");
+        let moved = dir.path().join("moved");
+        std::fs::create_dir(&original).unwrap();
+        let first = agent_key(&original).unwrap();
+        std::fs::rename(&original, &moved).unwrap();
+        let second = agent_key(&moved).unwrap();
+        assert_ne!(first, second);
+
+        persist_agent_key(&moved).unwrap();
+        assert_eq!(second, agent_key(&moved).unwrap());
+        persist_agent_key(&moved).unwrap();
+        std::fs::rename(&moved, &original).unwrap();
+        assert_eq!(second, agent_key(&original).unwrap());
+    }
+
+    #[test]
+    fn identity_file_corruption_does_not_silently_use_the_path_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(PROFILE_AGENT_ID), "invalid profile key").unwrap();
+        assert!(agent_key(dir.path()).is_err());
+        assert!(persist_agent_key(dir.path()).is_err());
     }
 }

@@ -23,6 +23,7 @@ data class SessionListUiState(
     val details: SessionDetailsUiState = SessionDetailsUiState.None,
     val createFormVisible: Boolean = false,
     val createInput: CreateSessionInput = CreateSessionInput(),
+    val agents: List<SessionAgentChoice> = emptyList(),
     val create: CreateSessionUiState = CreateSessionUiState.Idle,
     val fork: ForkSessionUiState = ForkSessionUiState.Idle,
 )
@@ -160,7 +161,10 @@ class SessionListViewModel(
         if (state.value.create is CreateSessionUiState.InFlight) {
             return
         }
-        validationFailure(input)?.let { typed ->
+        val agents = state.value.agents
+        if (agents.size > 1 && agents.none { it.id == input.agentId }) return
+        val targetInput = if (input.agentId == null) input.copy(agentId = agents.singleOrNull()?.id) else input
+        validationFailure(targetInput)?.let { typed ->
             edit { copy(create = typed, createInput = input) }
             return
         }
@@ -172,7 +176,7 @@ class SessionListViewModel(
         }
         scope.launch {
             val result = try {
-                port.create(host, input)
+                port.create(host, targetInput)
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (throwable: Throwable) {
@@ -368,6 +372,7 @@ class SessionListViewModel(
                                 sessions = snapshot.sessions,
                                 cached = snapshot.cached,
                                 capabilities = snapshot.capabilities,
+                                agents = snapshot.agents,
                                 failure = null,
                             )
                         }

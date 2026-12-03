@@ -81,7 +81,7 @@ async fn diagnostics_preview_is_redacted_json_and_writes_no_file() {
     let value: serde_json::Value = serde_json::from_str(&preview).unwrap();
     assert_eq!(value["schema"], "whalerein/v1");
     assert!(!value["core_version"].as_str().unwrap().is_empty());
-    assert_eq!(value["protocol_version"], 1);
+    assert_eq!(value["protocol_version"], whalerein_proto::PROTOCOL_VERSION);
     assert_eq!(value["capture_id"], snapshot.capture_id);
     assert!(value["captured_at_unix_ms"].is_number());
     assert_eq!(value["report"]["address"], core.access_address().unwrap());

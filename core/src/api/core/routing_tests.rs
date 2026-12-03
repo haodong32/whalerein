@@ -16,9 +16,9 @@ fn proto_instance(
     checked: bool,
 ) -> whalerein_proto::SourceInstance {
     whalerein_proto::SourceInstance {
-        instance_id: id.into(),
+        agent_id: id.into(),
         product: "codex".into(),
-        label: format!("{id} label"),
+        name: format!("{id} label"),
         availability: availability as i32,
         capabilities: Some(whalerein_proto::SourceCapabilities {
             history: true,
@@ -30,6 +30,7 @@ fn proto_instance(
         }),
         checked,
         store_scope: "isolated".into(),
+        ..Default::default()
     }
 }
 
@@ -124,21 +125,13 @@ async fn a_legacy_host_keeps_base_operations_and_refuses_routed_ones() {
     assert_eq!(client.sessions("host-1").await.unwrap().sessions.len(), 1);
     assert_eq!(client.routing_version("host-1"), 0);
     assert_eq!(access.host.lock().unwrap().last_hello_routing_version, 1);
-    let created = client
-        .create_session("host-1", CreateSessionInput::default())
-        .await
-        .unwrap();
-    assert_eq!(created.status, OnlineStatus::Succeeded);
-    assert_eq!(access.host.lock().unwrap().create_calls, 1);
-    assert!(access
-        .host
-        .lock()
-        .unwrap()
-        .last_create_input
-        .as_ref()
-        .unwrap()
-        .instance_id
-        .is_none());
+    assert!(matches!(
+        client
+            .create_session("host-1", CreateSessionInput::default())
+            .await,
+        Err(CoreError::ProtocolIncompatible)
+    ));
+    assert_eq!(access.host.lock().unwrap().create_calls, 0);
 
     // A routed catalog or selector cannot be served without the contract.
     assert!(matches!(
@@ -160,7 +153,7 @@ async fn a_legacy_host_keeps_base_operations_and_refuses_routed_ones() {
         Err(CoreError::ProtocolIncompatible)
     ));
     // None of the refused routed operations dispatched a source call.
-    assert_eq!(access.host.lock().unwrap().create_calls, 1);
+    assert_eq!(access.host.lock().unwrap().create_calls, 0);
     assert_eq!(access.host.lock().unwrap().list_sources_calls, 0);
 }
 
@@ -240,14 +233,7 @@ async fn one_eligible_instance_is_used_directly() {
     assert_eq!(created.status, OnlineStatus::Succeeded);
     {
         let host = access.host.lock().unwrap();
-        assert_eq!(
-            host.last_create_input
-                .as_ref()
-                .unwrap()
-                .instance_id
-                .as_deref(),
-            Some("inst-a")
-        );
+        assert_eq!(host.last_create_input.as_ref().unwrap().agent_id, "inst-a");
     }
     client.list_models_in("host-1", None).await.unwrap();
     assert_eq!(
@@ -304,9 +290,8 @@ async fn several_eligible_instances_require_an_explicit_selection() {
             .last_create_input
             .as_ref()
             .unwrap()
-            .instance_id
-            .as_deref(),
-        Some("inst-b")
+            .agent_id,
+        "inst-b"
     );
 }
 
@@ -554,9 +539,9 @@ async fn catalog_cache_advances_only_with_the_visibility_generation() {
     }
     let stale = client.list_sources("host-1").await.unwrap();
     assert_eq!(stale.visibility_generation, 5);
-    assert_eq!(stale.instances[0].instance_id, "inst-a");
+    assert_eq!(stale.instances[0].agent_id, "inst-a");
     assert_eq!(
-        client.cached_sources("host-1").unwrap().instances[0].instance_id,
+        client.cached_sources("host-1").unwrap().instances[0].agent_id,
         "inst-a"
     );
 
@@ -568,7 +553,7 @@ async fn catalog_cache_advances_only_with_the_visibility_generation() {
     }
     let fresh = client.list_sources("host-1").await.unwrap();
     assert_eq!(fresh.visibility_generation, 6);
-    assert_eq!(fresh.instances[0].instance_id, "inst-b");
+    assert_eq!(fresh.instances[0].agent_id, "inst-b");
     assert!(fresh.instances[0].capabilities.history);
 }
 
@@ -721,7 +706,7 @@ fn source_catalog_and_session_origin_serialize_without_native_ids() {
         routing_version: 1,
     });
     let json = serde_json::to_value(&catalog).unwrap();
-    assert_eq!(json["instances"][0]["instance_id"], "inst-a");
+    assert_eq!(json["instances"][0]["agent_id"], "inst-a");
     assert_eq!(json["instances"][0]["availability"], "online");
     assert_eq!(json["routing_version"], 1);
 

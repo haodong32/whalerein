@@ -65,6 +65,7 @@
                 "node_unavailable": 25,
                 "selection_required": 26,
                 "instance_unavailable": 27,
+                "approval_rejected": 28,
                 "channel_replaced": 220
               }
             },
@@ -94,7 +95,18 @@
                 "PAIRING_PHASE_HELLO": 1,
                 "PAIRING_PHASE_FINISH": 2,
                 "PAIRING_PHASE_AUTHORIZE": 3,
-                "PAIRING_PHASE_COMMIT": 4
+                "PAIRING_PHASE_COMMIT": 4,
+                "PAIRING_PHASE_STATUS": 5
+              }
+            },
+            "PairingClaimStatus": {
+              "values": {
+                "PAIRING_CLAIM_STATUS_UNSPECIFIED": 0,
+                "PAIRING_CLAIM_STATUS_PENDING_APPROVAL": 1,
+                "PAIRING_CLAIM_STATUS_APPROVED_PENDING_COMMIT": 2,
+                "PAIRING_CLAIM_STATUS_COMMITTED": 3,
+                "PAIRING_CLAIM_STATUS_REJECTED": 4,
+                "PAIRING_CLAIM_STATUS_EXPIRED": 5
               }
             },
             "ApprovalState": {
@@ -867,6 +879,26 @@
                 "fingerprint": {
                   "type": "string",
                   "id": 4
+                },
+                "display_name": {
+                  "type": "string",
+                  "id": 5
+                },
+                "agent_count": {
+                  "type": "uint32",
+                  "id": 6
+                },
+                "connected_clients": {
+                  "type": "uint32",
+                  "id": 7
+                },
+                "summary_observed_at_unix_ms": {
+                  "type": "int64",
+                  "id": 8
+                },
+                "summary_stale": {
+                  "type": "bool",
+                  "id": 9
                 }
               }
             },
@@ -1016,6 +1048,10 @@
                 "grant_id": {
                   "type": "string",
                   "id": 12
+                },
+                "status": {
+                  "type": "PairingClaimStatus",
+                  "id": 13
                 }
               }
             },
@@ -1056,6 +1092,14 @@
                 "device_auth_hash": {
                   "type": "bytes",
                   "id": 9
+                },
+                "display_name": {
+                  "type": "string",
+                  "id": 10
+                },
+                "platform": {
+                  "type": "string",
+                  "id": 11
                 }
               }
             },
@@ -1092,6 +1136,10 @@
                 "grant_id": {
                   "type": "string",
                   "id": 8
+                },
+                "status": {
+                  "type": "PairingClaimStatus",
+                  "id": 9
                 }
               }
             },
@@ -1199,6 +1247,22 @@
                 "os_family": {
                   "type": "string",
                   "id": 17
+                },
+                "authority_id": {
+                  "type": "string",
+                  "id": 18
+                },
+                "agent_count": {
+                  "type": "uint32",
+                  "id": 19
+                },
+                "connected_clients": {
+                  "type": "uint32",
+                  "id": 20
+                },
+                "summary_at_unix_ms": {
+                  "type": "int64",
+                  "id": 21
                 }
               },
               "reserved": [
@@ -1218,6 +1282,14 @@
                 "signature": {
                   "type": "bytes",
                   "id": 2
+                },
+                "grant_id": {
+                  "type": "string",
+                  "id": 3
+                },
+                "grant_generation": {
+                  "type": "uint64",
+                  "id": 4
                 }
               }
             },
@@ -1736,7 +1808,12 @@
               }
             },
             "GetHostCapabilities": {
-              "fields": {}
+              "fields": {
+                "agent_id": {
+                  "type": "string",
+                  "id": 1
+                }
+              }
             },
             "HostCapabilities": {
               "fields": {
@@ -1759,20 +1836,10 @@
               }
             },
             "ListModels": {
-              "oneofs": {
-                "_instance_id": {
-                  "oneof": [
-                    "instance_id"
-                  ]
-                }
-              },
               "fields": {
-                "instance_id": {
+                "agent_id": {
                   "type": "string",
-                  "id": 1,
-                  "options": {
-                    "proto3_optional": true
-                  }
+                  "id": 1
                 }
               }
             },
@@ -2017,11 +2084,6 @@
                   "oneof": [
                     "preferred_session_id"
                   ]
-                },
-                "_instance_id": {
-                  "oneof": [
-                    "instance_id"
-                  ]
                 }
               },
               "fields": {
@@ -2053,12 +2115,9 @@
                     "proto3_optional": true
                   }
                 },
-                "instance_id": {
+                "agent_id": {
                   "type": "string",
-                  "id": 5,
-                  "options": {
-                    "proto3_optional": true
-                  }
+                  "id": 5
                 }
               }
             },
@@ -3047,8 +3106,15 @@
               }
             },
             "SourceInstance": {
+              "oneofs": {
+                "_current_instance_id": {
+                  "oneof": [
+                    "current_instance_id"
+                  ]
+                }
+              },
               "fields": {
-                "instance_id": {
+                "agent_id": {
                   "type": "string",
                   "id": 1
                 },
@@ -3056,7 +3122,7 @@
                   "type": "string",
                   "id": 2
                 },
-                "label": {
+                "name": {
                   "type": "string",
                   "id": 3
                 },
@@ -3075,6 +3141,37 @@
                 "store_scope": {
                   "type": "string",
                   "id": 7
+                },
+                "profile": {
+                  "type": "string",
+                  "id": 8
+                },
+                "status": {
+                  "type": "string",
+                  "id": 9
+                },
+                "conflict": {
+                  "type": "bool",
+                  "id": 10
+                },
+                "sessions": {
+                  "type": "uint64",
+                  "id": 11
+                },
+                "clients": {
+                  "type": "uint64",
+                  "id": 12
+                },
+                "last_seen_unix_ms": {
+                  "type": "int64",
+                  "id": 13
+                },
+                "current_instance_id": {
+                  "type": "string",
+                  "id": 14,
+                  "options": {
+                    "proto3_optional": true
+                  }
                 }
               }
             },
@@ -4367,6 +4464,30 @@
                 "node_incarnation": {
                   "type": "string",
                   "id": 14
+                },
+                "authority_id": {
+                  "type": "string",
+                  "id": 15
+                },
+                "display_name": {
+                  "type": "string",
+                  "id": 16
+                },
+                "agent_count": {
+                  "type": "uint32",
+                  "id": 17
+                },
+                "connected_clients": {
+                  "type": "uint32",
+                  "id": 18
+                },
+                "summary_at_unix_ms": {
+                  "type": "int64",
+                  "id": 19
+                },
+                "summary_received_at_unix_ms": {
+                  "type": "int64",
+                  "id": 20
                 }
               }
             },

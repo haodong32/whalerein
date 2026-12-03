@@ -213,7 +213,7 @@ export class ProtoCodec {
 }
 
 /** Application protocol window this build supports. */
-export const PROTOCOL_WINDOW = Object.freeze({ min: 1, max: 1 })
+export const PROTOCOL_WINDOW = Object.freeze({ min: 2, max: 2 })
 
 const LONG_TYPES = new Set(['int64', 'uint64', 'sint64', 'fixed64', 'sfixed64'])
 

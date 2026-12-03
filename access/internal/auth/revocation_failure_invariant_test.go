@@ -14,8 +14,9 @@ import (
 
 type failedGrantRevocation struct{ *fakeStore }
 
-func (failedGrantRevocation) RevokeGrant(context.Context, string, string, time.Time) error {
-	return errors.New("synthetic revocation persistence failure")
+func (failedGrantRevocation) RevokeExactGrant(_ context.Context, _, _, _ string, _ uint64, _ time.Time, beforeWrite func()) (bool, error) {
+	beforeWrite()
+	return false, errors.New("synthetic revocation persistence failure")
 }
 
 type replayMarkAttempt struct {
@@ -58,14 +59,14 @@ func TestHostGrantRevocationDoesNotNotifyBeforeStoreSuccess(t *testing.T) {
 	ctx := context.Background()
 	fs.grants[grantKey("h1", "d1")] = true
 	presence.online["h1"] = true
-	if err := service.RevokeHostGrant(ctx, "missing", "d1"); !errors.Is(err, store.ErrNotFound) {
+	if err := service.RevokeHostGrantProof(ctx, testGrantProof("missing", "d1")); err != nil {
 		t.Fatalf("missing grant error = %v", err)
 	}
 	if len(transport.disconnected) != 0 || len(transport.awaited) != 0 {
 		t.Fatal("missing grant reached transport")
 	}
 	service.store = failedGrantRevocation{fs}
-	if err := service.RevokeHostGrant(ctx, "h1", "d1"); err == nil {
+	if err := service.RevokeHostGrantProof(ctx, testGrantProof("h1", "d1")); err == nil {
 		t.Fatal("revocation persistence failure was hidden")
 	}
 	if len(transport.disconnected) != 0 || len(transport.awaited) != 0 || !fs.grants[grantKey("h1", "d1")] {
@@ -84,7 +85,7 @@ func TestHostGrantEnforcementFailureKeepsTheScopedOperationRetryable(t *testing.
 	presence.online["h1"] = true
 	transport.awaitFn = successAck
 	enforcer.err = errors.New("synthetic broker failure")
-	if err := service.RevokeHostGrant(ctx, "h1", "d1"); err == nil {
+	if err := service.RevokeHostGrantProof(ctx, testGrantProof("h1", "d1")); err == nil {
 		t.Fatal("Broker enforcement failure was hidden")
 	}
 	if len(transport.awaited) != 0 {
@@ -94,7 +95,7 @@ func TestHostGrantEnforcementFailureKeepsTheScopedOperationRetryable(t *testing.
 		t.Fatal("durable revocation was rolled back by the Broker failure")
 	}
 	enforcer.err = nil
-	if err := service.RevokeHostGrant(ctx, "h1", "d1"); err != nil {
+	if err := service.RevokeHostGrantProof(ctx, testGrantProof("h1", "d1")); err != nil {
 		t.Fatal(err)
 	}
 	if len(transport.awaited) != 1 {
@@ -118,7 +119,7 @@ func TestHostGrantNoticeMarkFailureRetainsPendingUntilReplay(t *testing.T) {
 	service.now = func() time.Time { return observedAt }
 	presence.online["h1"] = true
 	transport.awaitFn = successAck
-	if err := service.RevokeHostGrant(ctx, "h1", "d1"); !errors.Is(err, sentinel) {
+	if err := service.RevokeHostGrantProof(ctx, testGrantProof("h1", "d1")); !errors.Is(err, sentinel) {
 		t.Fatalf("mark error = %v", err)
 	}
 	expected := replayMarkAttempt{host: "h1", devices: []string{"d1"}, revokedBefore: revokedAt, markedAt: observedAt, generations: map[string]uint64{"d1": 4}}

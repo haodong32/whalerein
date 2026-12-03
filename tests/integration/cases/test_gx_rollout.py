@@ -261,7 +261,7 @@ def test_gx05_native_disable_continued_answer_during_admission(scenario, paired_
     session = scenario.create()
     paired_device.sessions(scenario.host)
     other = Device(scenario.directory / "gx-other-device")
-    invitation = http("/v1/pairing/invitations", {"hostId":scenario.host}, scenario.admin)
+    invitation = scenario.create_invitation()
     other.identity = other.call('host', 'connect', '--invite-stdin', '--yes', stdin_text=invitation["pairingUri"])
     other.sessions(scenario.host)
     scenario.model.plan("question", hold=True)

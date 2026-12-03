@@ -113,6 +113,7 @@ enum ErrorCode {
   selection_required = 26;
   // The named instance is not checked, offline, stale or unknown.
   instance_unavailable = 27;
+  approval_rejected = 28;
   // The authenticated Host replaced the channel that owned this observation.
   channel_replaced = 220;
 }
@@ -147,6 +148,17 @@ enum PairingPhase {
   PAIRING_PHASE_AUTHORIZE = 3;
   // Internal commit after Access atomically activates the grant.
   PAIRING_PHASE_COMMIT = 4;
+  // Poll the same authenticated claim after standalone FINISH.
+  PAIRING_PHASE_STATUS = 5;
+}
+
+enum PairingClaimStatus {
+  PAIRING_CLAIM_STATUS_UNSPECIFIED = 0;
+  PAIRING_CLAIM_STATUS_PENDING_APPROVAL = 1;
+  PAIRING_CLAIM_STATUS_APPROVED_PENDING_COMMIT = 2;
+  PAIRING_CLAIM_STATUS_COMMITTED = 3;
+  PAIRING_CLAIM_STATUS_REJECTED = 4;
+  PAIRING_CLAIM_STATUS_EXPIRED = 5;
 }
 
 
@@ -595,6 +607,11 @@ message HostInfo {
   bool online = 2;
   uint32 protocol_version = 3;
   string fingerprint = 4;
+  string display_name = 5;
+  uint32 agent_count = 6;
+  uint32 connected_clients = 7;
+  int64 summary_observed_at_unix_ms = 8;
+  bool summary_stale = 9;
 }
 
 message HostList {
@@ -667,6 +684,7 @@ message PairingClaimResponse {
   // FINISH. It is opaque, stable for the life of the grant and never derived
   // from a label.
   string grant_id = 12;
+  PairingClaimStatus status = 13;
 }
 
 // Access -> host, carried as the body of a REQUEST_KIND_PAIRING_CLAIM request.
@@ -685,6 +703,8 @@ message PairingClaim {
   uint64 grant_generation = 8;
   // SHA-256 of the client transport credential, verified against Noise FINISH.
   bytes device_auth_hash = 9;
+  string display_name = 10;
+  string platform = 11;
 }
 
 // Host -> Access, carried as HostResult.result_body for a pairing claim.
@@ -699,6 +719,7 @@ message PairingClaimResult {
   // The committed Host-owned grant for this candidate. Returned on the COMMIT
   // acknowledgement so Access can pass it to the Device.
   string grant_id = 8;
+  PairingClaimStatus status = 9;
 }
 
 // Access -> host, carried as the body of a REQUEST_KIND_REVOCATION request.
@@ -756,13 +777,19 @@ message HostReady {
   // device grant exists.
   string display_name = 16;
   string os_family = 17;
+  string authority_id = 18;
+  uint32 agent_count = 19;
+  uint32 connected_clients = 20;
+  int64 summary_at_unix_ms = 21;
 }
 
 // Host-scoped grant revocation. The host id and device id come from the URL.
-// The signature covers whalerein/v1/host-auth|revoke|{host_id}|{device_id}|{signed_at_unix_ms}.
+// The signature covers whalerein/v1/host-auth|revoke|{host_id}|{device_id}|{grant_id}|{grant_generation}|{signed_at_unix_ms}.
 message HostGrantRevocation {
   int64 signed_at_unix_ms = 1;
   bytes signature = 2;
+  string grant_id = 3;
+  uint64 grant_generation = 4;
 }
 
 // ---------------------------------------------------------------------------
@@ -945,11 +972,11 @@ message ResponsePayload {
 }
 
 // Model selection values are owned by the source, never cached as authority.
-message GetHostCapabilities {}
+message GetHostCapabilities { string agent_id = 1; }
 message HostCapabilities { bool model_catalog = 200; bool model_read = 201; bool session_create = 240; bool session_fork = 300; }
 message ListModels {
-  // Source-specific catalogs are answered by exactly one instance.
-  optional string instance_id = 1;
+  // The stable Agent id from the Host catalog is required.
+  string agent_id = 1;
 }
 message ReadSessionModel { string session_id = 1; }
 message ModelChoice { string provider = 1; string model = 2; optional string effort = 3; }
@@ -968,10 +995,8 @@ message CreateSession {
   optional string workspace_id = 2;
   optional string agent_preset = 3;
   optional string preferred_session_id = 4;
-  // Explicit target for creation when more than one eligible instance exists.
-  // With exactly one eligible source it may stay empty; with zero or several
-  // the Hub returns a typed error before dispatch.
-  optional string instance_id = 5;
+  // The stable Agent id from the Host catalog is required.
+  string agent_id = 5;
 }
 enum LifecycleDisposition {
   LIFECYCLE_DISPOSITION_UNSPECIFIED = 0;
@@ -1310,19 +1335,25 @@ enum SourceAvailability {
 }
 
 message SourceInstance {
-  // Opaque Hub-issued public instance id. Stable for the life of the
-  // registration and never derived from a path, label or endpoint.
-  string instance_id = 1;
+  // Stable Host-owned logical Agent id scoped to the current authority.
+  string agent_id = 1;
   // Product presentation key (for example `codex` or `dsh`). Routing and
   // authorization never dispatch on it.
   string product = 2;
-  string label = 3;
+  string name = 3;
   SourceAvailability availability = 4;
   SourceCapabilities capabilities = 5;
   bool checked = 6;
   // Presentation-only store scope: `isolated` or `shared`. An explicit wider
   // read scope is a separate owner consent, not a catalog flag.
   string store_scope = 7;
+  string profile = 8;
+  string status = 9;
+  bool conflict = 10;
+  uint64 sessions = 11;
+  uint64 clients = 12;
+  int64 last_seen_unix_ms = 13;
+  optional string current_instance_id = 14;
 }
 
 message SourceCatalog {
@@ -1777,6 +1808,12 @@ message HostRouteAttach {
   // True only when the node observed an authenticated Host transport.
   bool node_observed = 13;
   string node_incarnation = 14;
+  string authority_id = 15;
+  string display_name = 16;
+  uint32 agent_count = 17;
+  uint32 connected_clients = 18;
+  int64 summary_at_unix_ms = 19;
+  int64 summary_received_at_unix_ms = 20;
 }
 
 message HostRoute {

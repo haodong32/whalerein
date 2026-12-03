@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use whalerein_hub::runtime::RuntimeSnapshot;
 use whalerein_hub::transport::crypto::HostIdentity;
-use whalerein_hub::{AuthorityId, Hub, HubConfig, PairingInvitation, ServiceMode};
+use whalerein_hub::{AuthorityId, Hub, HubConfig, ServiceMode};
 
 use crate::runtime::Runtime;
 use crate::service::{
@@ -17,18 +17,13 @@ pub struct Discovered {
     pub source: whalerein_hub::DiscoveredSource,
 }
 
-/// Pending Standalone invitation shown in the pairing window.
-pub struct PendingPairing {
-    pub invitation: PairingInvitation,
-}
-
 /// Shared tray state. The Hub is absent only when startup failed; the error is
 /// kept so the UI can explain the failure instead of crashing.
 pub struct AppState {
     runtime: Mutex<Option<Arc<Runtime>>>,
     startup_error: Mutex<Option<String>>,
     pub(crate) discovery: Mutex<Vec<Discovered>>,
-    pub(crate) pairing: Mutex<Option<PendingPairing>>,
+    pub(crate) pairing_expiry: Mutex<Option<i64>>,
     service: Mutex<ServiceRuntime>,
     enrollment: Mutex<EnrollmentState>,
     enrollment_generation: AtomicU64,
@@ -41,7 +36,7 @@ impl AppState {
             runtime: Mutex::new(None),
             startup_error: Mutex::new(None),
             discovery: Mutex::new(Vec::new()),
-            pairing: Mutex::new(None),
+            pairing_expiry: Mutex::new(None),
             service: Mutex::new(ServiceRuntime::default()),
             enrollment: Mutex::new(EnrollmentState::default()),
             enrollment_generation: AtomicU64::new(0),
@@ -50,7 +45,7 @@ impl AppState {
     }
 
     /// The running runtime, or the startup failure that prevented one.
-    fn runtime(&self) -> Result<Arc<Runtime>, String> {
+    pub(crate) fn runtime(&self) -> Result<Arc<Runtime>, String> {
         self.runtime
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -460,9 +455,9 @@ fn register_builtin_adapters(
         .unwrap_or_else(|| "local".to_string());
     let bundle_dir = dsh_bundle_dir(app).unwrap_or_else(|| state_dir.join("dsh-plugin"));
     if bundle_dir.exists() {
-        if let Ok(dsh) = whalerein_hub_dsh::DshAdapter::new(whalerein_hub_dsh::DshConfig::new(
-            hub_id, bundle_dir,
-        )) {
+        let mut config = whalerein_hub_dsh::DshConfig::new(hub_id, bundle_dir);
+        config.bundle_cache = Some(state_dir.join("dsh-bridge-bundles"));
+        if let Ok(dsh) = whalerein_hub_dsh::DshAdapter::new(config) {
             let dsh = Arc::new(dsh);
             let _ = hub.register_adapter(dsh.clone());
             return Some(dsh);

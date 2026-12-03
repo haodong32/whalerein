@@ -650,6 +650,13 @@ mod tests {
                 ..CloudStatus::default()
             },
             vec![SourceStatus {
+                agent_id: None,
+                profile: String::new(),
+                status: crate::Availability::Offline,
+                conflict: false,
+                sessions: 0,
+                clients: 0,
+                last_seen_unix_ms: 0,
                 product: "codex".to_string(),
                 label: "Work".to_string(),
                 state: SourceState::Attached,
@@ -705,6 +712,13 @@ mod tests {
             vec![
                 // The Host-owned transport row is not an agent instance.
                 SourceStatus {
+                    agent_id: None,
+                    profile: String::new(),
+                    status: crate::Availability::Offline,
+                    conflict: false,
+                    sessions: 0,
+                    clients: 0,
+                    last_seen_unix_ms: 0,
                     product: HOST_SOURCE.to_string(),
                     label: "Host".to_string(),
                     state: SourceState::Attached,
@@ -714,6 +728,13 @@ mod tests {
                     last_error: None,
                 },
                 SourceStatus {
+                    agent_id: None,
+                    profile: String::new(),
+                    status: crate::Availability::Offline,
+                    conflict: false,
+                    sessions: 0,
+                    clients: 0,
+                    last_seen_unix_ms: 0,
                     product: "codex".to_string(),
                     label: "Work".to_string(),
                     state: SourceState::Offline,

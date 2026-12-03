@@ -441,13 +441,10 @@ def paired_device(scenario):
 def paired_client(scenario):
     """Connect a fresh CLI instance through the selected Standalone TOML."""
     from client_environment import CutoverClient, isolated_keyring
-    from environment import http
 
     with isolated_keyring(scenario.directory) as keyring:
         client = CutoverClient(scenario.directory, "selected-client", keyring)
-        invitation = http(
-            "/v1/pairing/invitations", {"hostId": scenario.host}, scenario.admin
-        )["pairingUri"]
+        invitation = scenario.create_invitation()["pairingUri"]
         client.identity = client.call(
             "host", "connect", "--invite-stdin", "--yes", input_text=invitation
         )

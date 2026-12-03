@@ -48,7 +48,7 @@ type AuthService interface {
 	ListHosts(ctx context.Context, identity auth.Identity, limit, offset int) ([]auth.HostView, bool, error)
 	RevokeDevice(ctx context.Context, deviceID string) error
 	AuthenticateHostRequest(ctx context.Context, proof auth.HostProof) error
-	RevokeHostGrant(ctx context.Context, hostID, deviceID string) error
+	RevokeHostGrantProof(ctx context.Context, proof auth.HostProof) error
 	AuthenticateBroker(ctx context.Context, clientID, username, password string) (auth.BrokerIdentity, error)
 	BrokerPolicy(ctx context.Context, identity auth.BrokerIdentity) (policy.Connection, error)
 }

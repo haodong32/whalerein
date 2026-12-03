@@ -38,10 +38,12 @@ whalerein status
 whalerein login
 whalerein host list
 whalerein host connect <host-id>
-whalerein sources                 # checked source instances for the selected Host
+whalerein host show               # Agents and client total for the selected Host
+whalerein agent list              # shared Agents for the selected Host
+whalerein agent show <agent-id>    # stable identity and current incarnation
 whalerein session list            # archived sessions are hidden
 whalerein session list --all      # include archived sessions
-whalerein session create --instance <instance-id>   # when several are eligible
+whalerein session create --agent <agent-id>   # when several are eligible
 whalerein session history <session-id>
 whalerein session send <session-id> "Hello"
 ```
@@ -63,17 +65,18 @@ whalerein session list
 
 Compare the fingerprint with a value obtained from the Host. For
 non-interactive pairing, pass the verified `--fingerprint <hex>` or `--yes`.
-Use `--help` on each leaf command to see its arguments. Where supported,
+The Hub owner must also approve the device in the local Hub window before
+Access activates the grant. Use `--help` on each leaf command to see its arguments. Where supported,
 `--host <id>` follows the leaf command and overrides its Host selection.
-`--instance <id>` selects one shared source instance for `session create`,
-`session list`, `session models` and `session model set`; without it, one
-eligible instance is used directly and several are `selection_required`.
+`--agent <id>` selects a shared Agent by its stable ID for `session create`
+and `session models`, or filters `session list`. If several Agents are
+eligible for creation or model lookup, the CLI requires a selection.
 Session IDs belong to the selected Host.
 
 ## Commands
 
-- `host list` reports the Access/Broker-derived directory presence. `host
-  status` reports this device's own MQTT connection and access state: a
+- `host list` reports directory presence and the latest signed Agent and
+  connected-client counts with a freshness marker. `host status` reports this device's own MQTT connection and access state: a
   device-only network loss can make the local status reconnect while the Host
   remains online in the directory.
 - `status` inspects selected paths, service, sign-in and Device access.
@@ -89,7 +92,12 @@ Session IDs belong to the selected Host.
   `--yes` for non-interactive destructive commands.
 - `session show <id>` remains a finite metadata summary. `session fork <id>`,
   `session watch <id>`, `session wait <id>` and `session interrupt <id>` operate
-  on one Session.
+  on one Session. Watch uses a bounded recent history window while attaching
+  to live updates. Human output reports connection progress on stderr and
+  streams new session output on stdout. Human output labels live deltas as
+  `[preview: …]`, complete block snapshots as `[snapshot: …]`, and committed
+  messages as `[committed: …]`. A snapshot can contain the same text as its
+  earlier preview.
 - `session history <id>` reads one bounded committed-history page, newest first,
   without creating a watch lease or changing the cache. Messages are
   chronological inside the page. `--continuation <token>` walks toward older

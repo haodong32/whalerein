@@ -266,7 +266,7 @@ async fn ac13_revocation_stops_an_already_open_watch() {
 }
 
 #[tokio::test]
-async fn ac13_unproved_replacement_is_a_new_unchecked_instance() {
+async fn ac13_a_distinct_agent_key_registers_a_new_unchecked_agent() {
     let replacement_spec =
         SyntheticInstanceSpec::new("reg-a", "Replacement", "fp-replacement", isolated_store())
             .with_session(session("native-a", "Replaced", true, true, None));
@@ -276,7 +276,10 @@ async fn ac13_unproved_replacement_is_a_new_unchecked_instance() {
     ])
     .await;
     let original = attach_shared(&fixture, "reg-a").await;
-    let candidate = replacement_spec.candidate();
+    let mut candidate = replacement_spec.candidate();
+    // The process reused the adapter registration but presented a distinct
+    // durable profile key. Its checked state must stay isolated.
+    candidate.agent_key = "replacement-profile".into();
     let registered = fixture
         .hub
         .attach_candidate(PRODUCT, &candidate)

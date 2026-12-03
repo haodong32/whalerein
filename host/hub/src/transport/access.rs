@@ -57,7 +57,6 @@ impl std::fmt::Debug for Invitation {
 pub struct AccessClient {
     base_url: String,
     http: reqwest::Client,
-    token: Option<String>,
 }
 
 fn json_u64(value: &serde_json::Value) -> Option<u64> {
@@ -71,8 +70,42 @@ impl AccessClient {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             http: reqwest::Client::new(),
-            token: std::env::var("WHALEREIN_HUB_PROVISIONING_TOKEN").ok(),
         }
+    }
+
+    pub(super) async fn revoke_device(
+        &self,
+        host_id: &str,
+        device_id: &str,
+        grant_id: &str,
+        generation: i64,
+        identity: &HostIdentity,
+    ) -> Result<(), AccessError> {
+        let signed_at = crate::util::now_unix_ms();
+        let message = format!("whalerein/v1/host-auth|revoke|{host_id}|{device_id}|{grant_id}|{generation}|{signed_at}");
+        let signature = identity.sign_authorization(message.as_bytes());
+        let response = self
+            .http
+            .post(format!(
+                "{}/v1/hosts/{host_id}/devices/{device_id}/revocation",
+                self.base_url
+            ))
+            .timeout(std::time::Duration::from_secs(10))
+            .json(&serde_json::json!({
+                "signedAtUnixMs": signed_at.to_string(),
+                "signature": STANDARD.encode(signature),
+                "grantId": grant_id,
+                "grantGeneration": generation.to_string(),
+            }))
+            .send()
+            .await
+            .map_err(|error| AccessError::Transport(error.to_string()))?;
+        if !response.status().is_success() {
+            return Err(AccessError::Rejected {
+                status: response.status().as_u16(),
+            });
+        }
+        Ok(())
     }
 
     /// Ask Access for one invitation bound to this Host.
@@ -89,14 +122,11 @@ impl AccessClient {
             "signedAtUnixMs": signed_at,
             "signature": STANDARD.encode(signature),
         });
-        let mut request = self
+        let request = self
             .http
             .post(format!("{}/v1/pairing/invitations", self.base_url))
             .header("content-type", "application/json")
             .header("accept", "application/json");
-        if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
-        }
         let response = request
             .json(&body)
             .send()

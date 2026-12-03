@@ -155,12 +155,16 @@ export class StateStore {
       CREATE INDEX IF NOT EXISTS commands_status ON commands (status);
       CREATE INDEX IF NOT EXISTS commands_result_expiry ON commands(expires_at)
         WHERE result_payload IS NOT NULL AND status IN ('succeeded','failed');
+      CREATE TABLE IF NOT EXISTS owner_revocations (
+        grant_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, generation INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS pending_peers (
         claim_id TEXT PRIMARY KEY, device_id TEXT NOT NULL, public_key BLOB NOT NULL,
         display_name TEXT NOT NULL, os TEXT NOT NULL, expires_at INTEGER NOT NULL
       );
     `)
-    for (const [name,type] of [['finish_hash','BLOB'],['auth_hash','BLOB'],['token_hash','TEXT']]) {
+    for (const [name,type] of [['finish_hash','BLOB'],['auth_hash','BLOB'],['token_hash','TEXT'],
+      ['approval_state',"TEXT NOT NULL DEFAULT ''"],['approval_grant_id',"TEXT NOT NULL DEFAULT ''"]]) {
       if (!this.#db.prepare('PRAGMA table_info(pending_peers)').all().some(column=>column.name===name)) {
         this.#db.exec(`ALTER TABLE pending_peers ADD COLUMN ${name} ${type}`)
       }
@@ -314,18 +318,56 @@ export class StateStore {
     }
   }
 
-  stagePeer({ claimId, deviceId, publicKey, displayName = '', os = '', expiresAt, finishHash = null, authHash = null, tokenHash = null }) {
+  stagePeer({ claimId, deviceId, publicKey, displayName = '', os = '', expiresAt, finishHash = null, authHash = null, tokenHash = null, approvalState = '' }) {
     this.#db.prepare('DELETE FROM pending_peers WHERE expires_at <= ?').run(this.#now())
     const existing = this.getPendingPeer(claimId)
     if (existing && (existing.deviceId !== deviceId || !Buffer.from(existing.publicKey).equals(publicKey))) throw new PluginError('conflict', 'pending pairing identity changed')
+    if (approvalState && !existing && this.#db.prepare(
+      'SELECT 1 FROM pending_peers WHERE token_hash = ? AND approval_state != ?'
+    ).get(tokenHash, '')) throw new PluginError('pairing_fenced', 'invitation already claimed')
     const count = this.#db.prepare('SELECT count(*) AS count FROM pending_peers').get().count
     if (count >= 64 && !this.getPendingPeer(claimId)) throw new PluginError('rate_limited', 'pending pairing budget exhausted')
-    this.#db.prepare(`INSERT INTO pending_peers (claim_id,device_id,public_key,display_name,os,expires_at,finish_hash,auth_hash,token_hash) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(claim_id) DO UPDATE SET expires_at=excluded.expires_at`).run(claimId,deviceId,blob(publicKey),displayName,os,expiresAt,blob(finishHash),blob(authHash),tokenHash)
+    this.#db.prepare(`INSERT INTO pending_peers (claim_id,device_id,public_key,display_name,os,expires_at,finish_hash,auth_hash,token_hash,approval_state) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(claim_id) DO UPDATE SET expires_at=excluded.expires_at`).run(claimId,deviceId,blob(publicKey),displayName,os,expiresAt,blob(finishHash),blob(authHash),tokenHash,approvalState)
   }
 
   getPendingPeer(claimId) {
     const row = this.#db.prepare('SELECT * FROM pending_peers WHERE claim_id=? AND expires_at>?').get(claimId,this.#now())
-    return row ? {deviceId:row.device_id,publicKey:Buffer.from(row.public_key),displayName:row.display_name,os:row.os,expiresAt:row.expires_at,finishHash:row.finish_hash?Buffer.from(row.finish_hash):null,authHash:row.auth_hash?Buffer.from(row.auth_hash):null,tokenHash:row.token_hash} : null
+    return row ? {deviceId:row.device_id,publicKey:Buffer.from(row.public_key),displayName:row.display_name,os:row.os,expiresAt:row.expires_at,finishHash:row.finish_hash?Buffer.from(row.finish_hash):null,authHash:row.auth_hash?Buffer.from(row.auth_hash):null,tokenHash:row.token_hash,approvalState:row.approval_state,approvalGrantId:row.approval_grant_id} : null
+  }
+
+  enqueueOwnerRevocation({ deviceId, grantId, grantGeneration }) {
+    this.#db.prepare('INSERT OR IGNORE INTO owner_revocations VALUES (?, ?, ?)')
+      .run(grantId, deviceId, grantGeneration)
+  }
+
+  ownerRevocations() {
+    return this.#db.prepare(`SELECT grant_id AS grantId, device_id AS deviceId,
+      generation AS grantGeneration FROM owner_revocations ORDER BY generation`).all()
+  }
+
+  acknowledgeOwnerRevocation(grantId) {
+    this.#db.prepare('DELETE FROM owner_revocations WHERE grant_id = ?').run(grantId)
+  }
+
+  pendingOwnerPairings() {
+    return this.#db.prepare(`SELECT claim_id AS claimId, device_id AS deviceId, public_key AS publicKey,
+      display_name AS displayName, os, expires_at AS expiresAt FROM pending_peers
+      WHERE approval_state = 'pending' AND expires_at > ? ORDER BY expires_at, claim_id`).all(this.#now())
+  }
+
+  decideOwnerPairing(claimId, approved, grantId) {
+    const result = this.#db.prepare(`UPDATE pending_peers SET approval_state = ?, approval_grant_id = ?
+      WHERE claim_id = ? AND expires_at > ? AND approval_state = 'pending'
+        AND (NOT ? OR (
+          NOT EXISTS (SELECT 1 FROM device_grants active
+            WHERE active.device_id = pending_peers.device_id AND active.state = 'active')
+          AND NOT EXISTS (SELECT 1 FROM pending_peers other
+            WHERE other.device_id = pending_peers.device_id AND other.approval_state = 'approved'
+              AND other.expires_at > ?)
+        ))`)
+      .run(approved ? 'approved' : 'rejected', approved ? grantId : '', claimId, this.#now(),
+        Number(approved), this.#now())
+    if (result.changes !== 1) throw new PluginError('expired', 'pairing request is no longer pending')
   }
 
   deletePendingPeer(claimId) { this.#db.prepare('DELETE FROM pending_peers WHERE claim_id=?').run(claimId) }

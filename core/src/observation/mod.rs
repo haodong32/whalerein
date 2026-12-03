@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use prost::Message;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use whalerein_proto::{
     request_payload, response_payload, session_update, CheckVersions, EventEnvelope,
@@ -852,9 +852,10 @@ async fn run_connection(
     let live_depth = subscription.live_depth.clone();
     let control_rx = subscription.control;
     let live_rx = subscription.live;
-    // A cloud region change invalidates the token this transport connected
-    // with. The watch notices it and closes the shared connection; the
-    // binding re-attaches when the session settles.
+    // A managed watch cannot learn a closed Access grant from an
+    // end-to-end encrypted stream. Keep the regional session binding and
+    // check the existing authority endpoint without extending watch ownership.
+    let (authority_tx, authority_rx) = oneshot::channel();
     let renewal = regional.map(|session| {
         let core = core.clone();
         let host_id = key.host_id.clone();
@@ -866,21 +867,36 @@ async fn run_connection(
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                match core.cloud_transport().await {
+                let active = match core.cloud_transport().await {
                     Ok(Some(active))
                         if active.id == expected
                             && active.permission.as_ref().is_some_and(|permit| {
                                 permit.access_origin.as_str() == access_url
-                            }) => {}
-                    Err(CoreError::Unavailable(_) | CoreError::Timeout) => {}
+                            }) =>
+                    {
+                        active
+                    }
+                    Err(CoreError::Unavailable(_) | CoreError::Timeout) => continue,
+                    Err(error) if watch_fatal(&error) => {
+                        let _ = authority_tx.send(error);
+                        return;
+                    }
                     _ => {
                         core.disconnect_host(&host_id);
+                        return;
+                    }
+                };
+                let check = core.check_managed_host_authority(&host_id, active);
+                if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(3), check).await {
+                    if watch_fatal(&error) {
+                        let _ = authority_tx.send(error);
                         return;
                     }
                 }
             }
         })
     });
+    let authority_end = renewal.as_ref().map(|_| authority_rx);
     let pump = Pump {
         renewal,
         _detach: detach,
@@ -1031,7 +1047,7 @@ async fn run_connection(
         None
     };
     let watch_id_for_close = ready.watch_id.clone();
-    let result = conversation_loop(
+    let conversation = conversation_loop(
         core,
         &connection,
         connection_generation,
@@ -1065,8 +1081,22 @@ async fn run_connection(
         depth,
         live_depth,
         sync,
-    )
-    .await;
+    );
+    let closed_authority = async {
+        if let Some(end) = authority_end {
+            if let Ok(error) = end.await {
+                return error;
+            }
+        }
+        std::future::pending().await
+    };
+    // A denied grant can make the Broker drop MQTT requests without a
+    // reply. The Access answer must end the observation even in that case.
+    let result = tokio::select! {
+        biased;
+        error = closed_authority => Err(error),
+        result = conversation => result,
+    };
     emit_join(
         core,
         &watch_id_for_close,
@@ -1338,10 +1368,8 @@ async fn conversation_loop(
                     pump.finish().await;
                     return Ok(End::Reconnect);
                 }
-                // The check is read-only. Ownership comes from the authenticated
-                // connection instance, and a revoked query or terminal
-                // connection state ends the observation; there is no HTTP
-                // authority read and no renewal effect.
+                // The read-only version check uses the authenticated MQTT
+                // connection. The managed authority signal races this loop.
                 let failure = error.lock().expect("watch error mutex").take();
                 if let Some(failure) = failure {
                     return Err(failure);

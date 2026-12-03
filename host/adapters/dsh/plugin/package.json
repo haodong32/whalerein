@@ -1,6 +1,7 @@
 {
   "name": "@whalerein/hub-dsh-bridge",
-  "version": "1.0.0",
+  "version": "1.0.1",
+  "whalereinBridgeProtocol": 1,
   "description": "WhaleRein Hub thin bridge for a DSH Web profile: local enrollment, Web peer handoff and approval arbitration",
   "type": "module",
   "main": "index.js",

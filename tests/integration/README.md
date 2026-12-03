@@ -80,6 +80,13 @@ control uses the plugin-owned DshAdapter seam over a private Unix socket. The
 FakeDSH authority survives plugin restart, preserving sessions and credentials.
 Recovery cases retain durable state within their own case only.
 
+Pairing uses the v2 Standalone owner flow. The case-local owner socket asks the
+running Host to sign the invitation. The fixture owner approves only an
+invitation it has armed and only after a proved FINISH reaches the Host. For
+loss and recovery cases, distinguish the pending HTTP reply from a committed
+reply with a Device token. Negative cases can leave an invitation unapproved
+or explicitly reject the pending request through the same owner surface.
+
 Fixtures stop owned processes and drop their schemas in `finally` blocks, including
 partial setup failures. Readiness waits are bounded and detect exited children;
 commands and native drivers have deadlines. Business controls are never retried

@@ -117,20 +117,16 @@ try {
       await page.reload({ waitUntil: 'domcontentloaded' })
       await openSettings()
       assert.equal(await token.inputValue(), '')
-    } else if (input.action === 'invite') {
-      stage = 'generate-invitation'
+    } else if (input.action === 'standalone-owner-boundary') {
+      stage = 'reject-browser-invitation'
       await panel.getByRole('button', { name: /Generate pairing link|生成配对链接/ }).click()
-      const link = panel.locator('code').filter({ hasText: /^whalerein:\/\/pair/ })
-      await link.waitFor()
-      const uri = await link.textContent()
-      assert(uri.startsWith('whalerein://pair?'))
-      fs.writeFileSync(input.invitationFile, uri, { mode: 0o600 })
-    } else if (input.action === 'revoke') {
-      stage = 'device-list'
-      await panel.getByRole('button', { name: /Revoke pairing|撤销配对/ }).first().click()
-      stage = 'revoke-confirm'
+      await panel.getByRole('alert').first().waitFor()
+      assert.equal(await panel.locator('code').filter({ hasText: /^whalerein:\/\/pair/ }).count(), 0)
+      stage = 'reject-browser-revocation'
+      const revoke = panel.getByRole('button', { name: /Revoke pairing|撤销配对/ }).first()
+      await revoke.click()
       await panel.getByRole('button', { name: /Revoke this device|确认撤销/ }).click()
-      await panel.getByText(/No paired devices yet|还没有已配对设备|暂无已配对设备/).waitFor()
+      await panel.getByText(/Could not revoke this device|暂时无法撤销这台设备/).waitFor()
     } else if (input.action === 'settings-advanced') {
       stage = 'advanced-open'
       await panel.getByRole('button', { name: /^Advanced$|^高级配置$/ }).click()

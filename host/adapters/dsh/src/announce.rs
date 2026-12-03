@@ -15,6 +15,8 @@ use crate::paths::{confined_join, instances_dir, redact_path};
 pub struct Announcement {
     pub protocol: u32,
     pub bridge_version: String,
+    #[serde(default)]
+    pub build_id: Option<String>,
     pub dsh_version: String,
     pub profile: String,
     /// Durable registration identity for this profile slot.
@@ -133,6 +135,7 @@ mod tests {
         Announcement {
             protocol: crate::protocol::BRIDGE_PROTOCOL,
             bridge_version: "1.0.0".into(),
+            build_id: None,
             dsh_version: "0.2.2-rc.1".into(),
             profile: "web".into(),
             registration_id: "reg".into(),

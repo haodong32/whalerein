@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/whalerein/whalerein/access/internal/broker"
+	"github.com/whalerein/whalerein/access/internal/config"
 	"github.com/whalerein/whalerein/access/internal/diagnostics"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"google.golang.org/protobuf/proto"
@@ -302,7 +303,7 @@ func (s *Service) Submit(ctx context.Context, input Input) (*whalereinv1.SelfSta
 		HostId:          input.HostID,
 		Kind:            whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS,
 		ExpiresAtUnixMs: w.deadline.UnixMilli(),
-		ProtocolVersion: 1,
+		ProtocolVersion: config.MinSupportedProtocolVersion,
 		RelayVersion:    broker.RelayEpoch,
 		Body:            mustMarshalFrame(input.GrantID, challenge),
 	}

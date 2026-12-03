@@ -15,7 +15,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::error::HubResult;
-use crate::store::{InstanceRow, SessionRow, Store};
+use crate::store::{Availability, InstanceRow, SessionRow, Store};
 use crate::types::{Completeness, SessionPage, StoreKind};
 
 /// Outcome of applying one inventory page.
@@ -110,7 +110,7 @@ impl Inventory {
         authority: &str,
         instance: &InstanceRow,
     ) -> HubResult<Vec<SessionRow>> {
-        if !instance.checked {
+        if !instance.checked || instance.availability == Availability::Conflict {
             return Ok(Vec::new());
         }
         let rows = self
@@ -143,7 +143,11 @@ impl Inventory {
         instance: &InstanceRow,
         session: &SessionRow,
     ) -> HubResult<bool> {
-        if !instance.checked || !session.active || session.registration != instance.registration {
+        if !instance.checked
+            || instance.availability == Availability::Conflict
+            || !session.active
+            || session.agent_id != instance.public_id
+        {
             return Ok(false);
         }
         match &instance.store {
@@ -188,7 +192,6 @@ mod tests {
                 "fp",
                 &BTreeSet::new(),
                 Availability::Online,
-                crate::util::now_unix_ms(),
             )
             .expect("instance");
         store

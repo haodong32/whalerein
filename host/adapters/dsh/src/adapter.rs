@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 
 use whalerein_hub::{
-    AdapterError, AgentAdapter, AttachedInstance, CapabilitySet, DiscoveryCandidate, EndpointRef,
+    AdapterError, AgentAdapter, AgentCandidate, AttachedInstance, CapabilitySet, EndpointRef,
     InstallState, InstanceIdentity, StoreKind,
 };
 
@@ -33,6 +33,7 @@ use crate::protocol::{capability_set, BridgeFeature, BRIDGE_PROTOCOL, BRIDGE_VER
 #[derive(Clone, Debug)]
 pub struct DshConfig {
     pub dsh_home: Option<PathBuf>,
+    pub bundle_cache: Option<PathBuf>,
     pub hub_id: String,
     pub bundle_dir: PathBuf,
     pub dsh_bin: String,
@@ -42,6 +43,7 @@ impl DshConfig {
     pub fn new(hub_id: impl Into<String>, bundle_dir: impl Into<PathBuf>) -> Self {
         Self {
             dsh_home: None,
+            bundle_cache: None,
             hub_id: hub_id.into(),
             bundle_dir: bundle_dir.into(),
             dsh_bin: "dsh".into(),
@@ -59,10 +61,39 @@ impl DshConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BridgeState {
+    Missing,
+    Update,
+    Restart,
+    Unhealthy,
+    Conflict,
+    Ready,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeHealth {
+    pub state: BridgeState,
+    pub bundled_version: &'static str,
+    pub installed_version: Option<String>,
+    pub running_version: Option<String>,
+    pub detail: Option<&'static str>,
+}
+
+struct PendingRestart {
+    process: Option<u32>,
+    instance: Option<String>,
+    bridge_absent_since: Option<std::time::Instant>,
+}
+
 pub struct DshAdapter {
     config: DshConfig,
     installer: PluginInstaller,
     runner: Arc<dyn crate::installer::CommandRunner>,
+    install_lock: tokio::sync::Mutex<()>,
+    restart: std::sync::Mutex<BTreeMap<PathBuf, PendingRestart>>,
     running: Arc<dyn Fn() -> Vec<RunningDsh> + Send + Sync>,
 }
 
@@ -101,6 +132,8 @@ impl DshAdapter {
             config,
             installer,
             runner,
+            install_lock: tokio::sync::Mutex::new(()),
+            restart: std::sync::Mutex::new(BTreeMap::new()),
             running,
         })
     }
@@ -186,16 +219,50 @@ impl AgentAdapter for DshAdapter {
         "dsh"
     }
 
-    async fn discover(&self) -> Result<Vec<DiscoveryCandidate>, AdapterError> {
-        let home = self.home()?;
-        let installer = self.installer_for(&home);
+    async fn discover(&self) -> Result<Vec<AgentCandidate>, AdapterError> {
+        let base = self.home()?;
+        let base = base.canonicalize().unwrap_or(base);
+        let mut homes = BTreeMap::new();
+        homes.insert(base.clone(), Vec::new());
+        for process in (self.running)() {
+            let home = process.home.as_ref().unwrap_or(&base);
+            if self.config.dsh_home.is_none() || home == &base {
+                homes.entry(home.clone()).or_default().push(process);
+            }
+        }
+        let mut candidates: Vec<_> = homes
+            .into_iter()
+            .flat_map(|(home, running)| self.discover_home(&home, &running, home != base))
+            .collect();
+        candidates.sort_by(|left, right| {
+            left.label
+                .cmp(&right.label)
+                .then(left.endpoint.fingerprint.cmp(&right.endpoint.fingerprint))
+        });
+        Ok(candidates)
+    }
+
+    async fn attach(&self, candidate: &AgentCandidate) -> Result<AttachedInstance, AdapterError> {
+        Ok(self.attach_inner(candidate).await?.0)
+    }
+}
+
+impl DshAdapter {
+    fn discover_home(
+        &self,
+        home: &Path,
+        running: &[RunningDsh],
+        verify_listener: bool,
+    ) -> Vec<AgentCandidate> {
+        let installer = self.installer_for(home);
         let mut by_profile: BTreeMap<String, Vec<Announcement>> = BTreeMap::new();
-        for (_, announcement) in list_announcements(&home) {
+        for (_, announcement) in list_announcements(home) {
             // An announcement without a usable identity cannot be attached, so
             // it is not a source.
             if announcement.registration_id.is_empty()
                 || announcement.instance_id.is_empty()
                 || !valid_profile_name(&announcement.profile)
+                || (verify_listener && !crate::process::bridge_listening(&announcement.addr))
             {
                 continue;
             }
@@ -216,17 +283,22 @@ impl AgentAdapter for DshAdapter {
         for (profile, announcements) in &by_profile {
             let installation = installer.inspect(profile);
             let install = install_state(&installation);
-            let profile_path = profile_dir(&home, profile);
-            let instances: Vec<&str> = announcements
-                .iter()
-                .map(|announcement| announcement.instance_id.as_str())
-                .collect();
-            let suffixes = instance_suffixes(&instances);
-            for (announcement, suffix) in announcements.iter().zip(suffixes) {
-                let fingerprint = profile_fingerprint(&profile_path, &announcement.instance_id);
-                candidates.push(DiscoveryCandidate {
+            let profile_path = profile_dir(home, profile);
+            let key = crate::paths::agent_key(&profile_path).unwrap_or_default();
+            for announcement in announcements {
+                let fingerprint = profile_fingerprint(
+                    &profile_path,
+                    &format!("{}:{}", announcement.instance_id, announcement.addr),
+                );
+                candidates.push(AgentCandidate {
+                    product: "dsh".into(),
+                    agent_key: key.clone(),
+                    profile: profile.clone(),
+                    locator: profile_path.to_str().map(str::to_owned),
+                    display_hint: profile.clone(),
+                    instance_id: Some(announcement.instance_id.clone()),
                     registration_key: announcement.registration_id.clone(),
-                    label: format!("DSH · {profile} · {suffix}"),
+                    label: format!("DSH · {profile}"),
                     endpoint: EndpointRef {
                         fingerprint,
                         descriptor: descriptor_for(announcement),
@@ -241,12 +313,12 @@ impl AgentAdapter for DshAdapter {
         // A running profile without a bridge announcement is still useful: the
         // UI can explain that the plugin is missing. It is always offline
         // because attachment requires an announcement.
-        for running in (self.running)() {
+        for running in running {
             if !valid_profile_name(&running.profile) || announced.contains(running.profile.as_str())
             {
                 continue;
             }
-            let profile_path = profile_dir(&home, &running.profile);
+            let profile_path = profile_dir(home, &running.profile);
             // A process whose profile was removed cannot load the plugin or
             // accept an install. Hiding it avoids a permanent "Setup needed"
             // row that can never succeed.
@@ -255,9 +327,15 @@ impl AgentAdapter for DshAdapter {
             }
             let installation = installer.inspect(&running.profile);
             let install = install_state(&installation);
-            candidates.push(DiscoveryCandidate {
+            candidates.push(AgentCandidate {
+                product: "dsh".into(),
+                agent_key: crate::paths::agent_key(&profile_path).unwrap_or_default(),
+                profile: running.profile.clone(),
+                locator: profile_path.to_str().map(str::to_owned),
+                display_hint: running.profile.clone(),
+                instance_id: None,
                 registration_key: crate::paths::registration_key(&profile_path),
-                label: format!("DSH · {} · :{}", running.profile, running.port),
+                label: format!("DSH · {}", running.profile),
                 endpoint: EndpointRef {
                     fingerprint: profile_fingerprint(
                         &profile_path,
@@ -271,28 +349,196 @@ impl AgentAdapter for DshAdapter {
             });
         }
 
-        candidates.sort_by(|left, right| {
-            left.label
-                .cmp(&right.label)
-                .then(left.endpoint.fingerprint.cmp(&right.endpoint.fingerprint))
+        candidates
+    }
+
+    fn candidate_home(&self, candidate: &AgentCandidate) -> Result<PathBuf, AdapterError> {
+        let base = self.home()?;
+        let base = base.canonicalize().unwrap_or(base);
+        if !valid_profile_name(&candidate.profile) {
+            return Err(AdapterError::AttachmentRejected(
+                "invalid DSH profile".into(),
+            ));
+        }
+        if let Some(path) = candidate.locator.as_deref().map(Path::new) {
+            if let Some(home) = path.parent().and_then(Path::parent) {
+                if path == profile_dir(home, &candidate.profile)
+                    && (home == base || (self.config.dsh_home.is_none() && home.is_absolute()))
+                {
+                    return Ok(home.to_path_buf());
+                }
+            }
+            return Err(AdapterError::AttachmentRejected(
+                "invalid DSH profile location".into(),
+            ));
+        }
+        Ok(base)
+    }
+
+    pub async fn bridge_health(&self, candidate: &AgentCandidate) -> Option<BridgeHealth> {
+        self.config.bundle_cache.as_ref()?;
+        let home = self.candidate_home(candidate).ok()?;
+        let profile = profile_dir(&home, &candidate.profile);
+        let package = profile
+            .join("node_modules")
+            .join(crate::paths::PLUGIN_PACKAGE);
+        let installed_version = crate::installer::resolved_version(&package);
+        let expected = crate::installer::bundle_id(&self.config.bundle_dir);
+        let installed = crate::installer::bundle_id(&package);
+        let mut live = list_announcements(&home);
+        live.retain(|(_, item)| {
+            item.profile == candidate.profile && crate::process::bridge_listening(&item.addr)
         });
-        Ok(candidates)
+        let running_version = live.first().map(|(_, item)| item.bridge_version.clone());
+        let current_instance = live.first().map(|(_, item)| item.instance_id.as_str());
+        let awaiting_restart = {
+            let mut restart = self.restart.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(pending) = restart.get_mut(&profile) {
+                let still_waiting = if let Some(instance) = current_instance {
+                    pending.instance.as_deref() == Some(instance)
+                } else {
+                    let active = crate::process::profile_process(&home, &candidate.profile)
+                        .map(|(pid, _)| pid);
+                    active == pending.process && active.is_some()
+                        || pending
+                            .bridge_absent_since
+                            .get_or_insert_with(std::time::Instant::now)
+                            .elapsed()
+                            < std::time::Duration::from_secs(12)
+                };
+                if !still_waiting {
+                    restart.remove(&profile);
+                }
+                still_waiting
+            } else {
+                false
+            }
+        };
+        let state = if live.len() > 1 {
+            BridgeState::Conflict
+        } else if expected.is_none() {
+            BridgeState::Unhealthy
+        } else if installed_version.is_none() {
+            if package.symlink_metadata().is_ok() {
+                BridgeState::Unhealthy
+            } else {
+                BridgeState::Missing
+            }
+        } else if installed_version.as_deref() != Some(BRIDGE_VERSION) {
+            BridgeState::Update
+        } else if installed != expected {
+            BridgeState::Unhealthy
+        } else if let Some((_, announcement)) = live.first() {
+            let expected = expected.as_deref().unwrap_or_default();
+            if awaiting_restart
+                || announcement.bridge_version != BRIDGE_VERSION
+                || !announcement.is_protocol_compatible()
+                || announcement.build_id.as_deref() != Some(expected)
+            {
+                BridgeState::Restart
+            } else if LocalChannel::probe_health(&home, announcement, &self.config.hub_id, expected)
+                .await
+            {
+                BridgeState::Ready
+            } else {
+                BridgeState::Unhealthy
+            }
+        } else if awaiting_restart {
+            BridgeState::Restart
+        } else {
+            BridgeState::Unhealthy
+        };
+        let detail = (state == BridgeState::Unhealthy).then(|| {
+            if expected.is_none() {
+                "Hub could not read its bundled bridge."
+            } else if installed != expected {
+                "The installed bridge files do not match the bundle."
+            } else if current_instance.is_none() {
+                "The running DSH profile did not announce a live bridge."
+            } else {
+                "The bridge failed its authenticated session check."
+            }
+        });
+        Some(BridgeHealth {
+            state,
+            bundled_version: BRIDGE_VERSION,
+            installed_version,
+            running_version,
+            detail,
+        })
     }
 
-    async fn attach(
-        &self,
-        candidate: &DiscoveryCandidate,
-    ) -> Result<AttachedInstance, AdapterError> {
-        Ok(self.attach_inner(candidate).await?.0)
+    pub async fn apply_bundled_bridge(&self, candidate: &AgentCandidate) -> Result<(), String> {
+        let _slot = self
+            .install_lock
+            .try_lock()
+            .map_err(|_| "Another bridge installation is in progress.")?;
+        let cache = self
+            .config
+            .bundle_cache
+            .as_deref()
+            .ok_or("The Hub bridge bundle is unavailable.")?;
+        let home = self
+            .candidate_home(candidate)
+            .map_err(|err| err.to_string())?;
+        let state = self
+            .bridge_health(candidate)
+            .await
+            .ok_or("The DSH profile is unavailable.")?
+            .state;
+        let repair = match state {
+            BridgeState::Missing | BridgeState::Update => false,
+            BridgeState::Unhealthy => true,
+            _ => return Err("This DSH profile does not need installation right now.".into()),
+        };
+        let profile = profile_dir(&home, &candidate.profile);
+        let previous = list_announcements(&home).into_iter().find_map(|(_, item)| {
+            (item.profile == candidate.profile && crate::process::bridge_listening(&item.addr))
+                .then_some(item.instance_id)
+        });
+        let process = crate::process::profile_process(&home, &candidate.profile);
+        let pid = process.as_ref().map(|(pid, _)| *pid);
+        let dsh_bin = process
+            .and_then(|(_, executable)| executable)
+            .and_then(|path| path.into_os_string().into_string().ok())
+            .unwrap_or_else(|| self.config.dsh_bin.clone());
+        let installer = PluginInstaller::new(
+            home,
+            self.config.bundle_dir.clone(),
+            dsh_bin,
+            self.runner.clone(),
+        );
+        installer
+            .install_bundled(&candidate.profile, cache, repair)
+            .await?;
+        self.restart
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(
+                profile,
+                PendingRestart {
+                    process: pid,
+                    instance: previous,
+                    bridge_absent_since: None,
+                },
+            );
+        Ok(())
     }
-}
 
-impl DshAdapter {
+    pub async fn install_candidate_plugin(&self, candidate: &AgentCandidate) -> InstallOutcome {
+        match self.candidate_home(candidate) {
+            Ok(home) => self.installer_for(&home).install(&candidate.profile).await,
+            Err(error) => InstallOutcome::Failed {
+                detail: error.to_string(),
+            },
+        }
+    }
+
     pub(crate) async fn attach_inner(
         &self,
-        candidate: &DiscoveryCandidate,
+        candidate: &AgentCandidate,
     ) -> Result<(AttachedInstance, Arc<DshConnection>), AdapterError> {
-        let home = self.home()?;
+        let home = self.candidate_home(candidate)?;
         let Some((registration, instance, profile)) =
             descriptor_parts(&candidate.endpoint.descriptor)
         else {
@@ -306,9 +552,11 @@ impl DshAdapter {
             ));
         }
         let profile_path = profile_dir(&home, profile);
-        if profile_fingerprint(&profile_path, instance) != candidate.endpoint.fingerprint {
+        if crate::paths::agent_key(&profile_path).ok().as_deref()
+            != Some(candidate.agent_key.as_str())
+        {
             return Err(AdapterError::AttachmentRejected(
-                "discovery fingerprint does not match the running instance".into(),
+                "DSH profile identity no longer matches discovery".into(),
             ));
         }
         let announcement = list_announcements(&home)
@@ -322,6 +570,13 @@ impl DshAdapter {
             .ok_or_else(|| {
                 AdapterError::AttachmentRejected("DSH instance is no longer announcing".into())
             })?;
+        if profile_fingerprint(&profile_path, &format!("{instance}:{}", announcement.addr))
+            != candidate.endpoint.fingerprint
+        {
+            return Err(AdapterError::AttachmentRejected(
+                "discovery fingerprint does not match the running instance".into(),
+            ));
+        }
         if announcement.protocol != BRIDGE_PROTOCOL {
             return Err(AdapterError::Protocol(format!(
                 "live bridge protocol {} cannot be negotiated (expected {BRIDGE_PROTOCOL})",
@@ -363,18 +618,6 @@ impl DshAdapter {
                 "live bridge identity does not match its announcement".into(),
             ));
         }
-        for required in [
-            BridgeFeature::SessionList,
-            BridgeFeature::SessionEvents,
-            BridgeFeature::SessionState,
-        ] {
-            if !hello.has(required) {
-                return Err(AdapterError::AttachmentRejected(format!(
-                    "live bridge did not prove required operation {required:?}"
-                )));
-            }
-        }
-
         let peer = channel
             .web_peer()
             .await
@@ -386,21 +629,51 @@ impl DshAdapter {
         );
         // Probe inventory and catalog before advertising. A missing catalog only
         // removes model operations; a missing inventory rejects the attachment.
-        let probe = web
+        let inventory = web
             .call("session/list", serde_json::json!({"_request": {}}))
-            .await;
-        if probe.is_err() {
-            return Err(AdapterError::AttachmentRejected(
-                "live DSH Web peer did not answer session/list".into(),
-            ));
-        }
+            .await
+            .ok()
+            .and_then(|value| serde_json::from_value::<crate::protocol::WireSessionList>(value).ok())
+            .ok_or_else(|| AdapterError::AttachmentRejected(
+                "DSH Web did not return a valid session list. Check the DSH profile and try again.".into()
+            ))?;
         let catalog_ok = web
             .call("session/modelCatalog", serde_json::json!({}))
             .await
             .is_ok();
 
-        let mut features: std::collections::BTreeSet<BridgeFeature> =
-            hello.features.iter().copied().collect();
+        let mut features: BTreeSet<BridgeFeature> = hello.features.iter().copied().collect();
+        // Older bridges can omit session capabilities even though their
+        // authenticated Web peer serves them. Advertise only verified reads.
+        features.insert(BridgeFeature::SessionList);
+        if let Some(first) = inventory.items.first() {
+            let id = &first.session_id;
+            if !features.contains(&BridgeFeature::SessionState)
+                && web
+                    .call(
+                        "session/state",
+                        serde_json::json!({"request": {"sessionId": id}}),
+                    )
+                    .await
+                    .is_ok()
+            {
+                features.insert(BridgeFeature::SessionState);
+            }
+            if !features.contains(&BridgeFeature::SessionEvents)
+                && web
+                    .call(
+                        "session/events",
+                        serde_json::json!({"request": {
+                            "address": {"kind": "session", "sessionId": id},
+                            "maxMessages": 1
+                        }}),
+                    )
+                    .await
+                    .is_ok()
+            {
+                features.insert(BridgeFeature::SessionEvents);
+            }
+        }
         if !catalog_ok {
             features.remove(&BridgeFeature::SessionModelCatalog);
             features.remove(&BridgeFeature::SessionSelectModel);
@@ -410,7 +683,7 @@ impl DshAdapter {
             product_key: "dsh".into(),
             registration: hello.registration_id.clone(),
             incarnation: hello.instance_id.clone(),
-            label: live_label(profile, &hello.instance_id),
+            label: format!("DSH · {profile}"),
             store: StoreKind::Isolated,
         };
         let connection = DshConnection::new(
@@ -461,46 +734,6 @@ fn install_state(installation: &PluginInstallation) -> InstallState {
     } else {
         InstallState::InstalledWithoutPlugin
     }
-}
-
-fn live_label(profile: &str, instance_id: &str) -> String {
-    let suffix = instance_suffixes(&[instance_id])
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| instance_id.to_string());
-    format!("DSH · {profile} · {suffix}")
-}
-
-/// Short instance suffixes that stay distinguishable when one profile has more
-/// than one live process. Names up to twelve characters stay whole; longer
-/// incarnations use a suffix, which grows further only when it collides.
-fn instance_suffixes(instances: &[&str]) -> Vec<String> {
-    let longest = instances
-        .iter()
-        .map(|instance| instance.chars().count())
-        .max()
-        .unwrap_or(0);
-    let start = if longest <= 12 { longest.max(1) } else { 8 };
-    for length in start..=longest {
-        let suffixes: Vec<String> = instances
-            .iter()
-            .map(|instance| tail(instance, length))
-            .collect();
-        let unique = suffixes.iter().collect::<BTreeSet<_>>().len() == suffixes.len();
-        if unique {
-            return suffixes;
-        }
-    }
-    instances
-        .iter()
-        .map(|instance| (*instance).to_string())
-        .collect()
-}
-
-fn tail(value: &str, length: usize) -> String {
-    let chars: Vec<char> = value.chars().collect();
-    let start = chars.len().saturating_sub(length);
-    chars[start..].iter().collect()
 }
 
 fn descriptor_parts(descriptor: &str) -> Option<(&str, &str, &str)> {
@@ -584,7 +817,7 @@ mod tests {
         (temp, dsh, plugin, adapter)
     }
 
-    async fn live_candidate(adapter: &DshAdapter) -> DiscoveryCandidate {
+    async fn live_candidate(adapter: &DshAdapter) -> AgentCandidate {
         let candidates = adapter.discover().await.unwrap();
         candidates
             .into_iter()
@@ -598,6 +831,34 @@ mod tests {
         let error =
             DshAdapter::new(DshConfig::new("", "/bundle").with_dsh_home(temp.path())).unwrap_err();
         assert!(matches!(error, AdapterError::Internal(_)));
+    }
+
+    #[tokio::test]
+    async fn discovery_follows_running_profile_home_without_using_the_default() {
+        let (other, _dsh, _plugin, _) = fixture(Default::default()).await;
+        let other = other.path();
+        let configured = tempfile::tempdir().unwrap();
+        let base = configured.path();
+        std::fs::create_dir_all(profile_dir(base, "web")).unwrap();
+        let adapter = DshAdapter::new(DshConfig::new("hub", "/bundle")).unwrap();
+
+        let running = [RunningDsh {
+            profile: "web".into(),
+            port: 3080,
+            home: Some(other.to_path_buf()),
+        }];
+        assert!(adapter.discover_home(base, &[], true).is_empty());
+        let candidates = adapter.discover_home(other, &running, true);
+        assert_eq!(candidates.len(), 1);
+        let candidate = &candidates[0];
+        assert!(candidate.live);
+        assert_eq!(candidate.install, InstallState::Installed);
+        assert_eq!(adapter.candidate_home(candidate).unwrap(), other);
+        assert_ne!(
+            candidate.agent_key,
+            crate::paths::agent_key(&profile_dir(base, "web")).unwrap()
+        );
+        assert!(adapter.attach(candidate).await.is_ok());
     }
 
     #[tokio::test]
@@ -650,8 +911,8 @@ mod tests {
             .iter()
             .map(|candidate| candidate.label.as_str())
             .collect();
-        assert!(labels.contains(&"DSH · ops · inst-ops"));
-        assert!(labels.contains(&"DSH · web · inst-web"));
+        assert!(labels.contains(&"DSH · ops"));
+        assert!(labels.contains(&"DSH · web"));
         assert!(!labels.iter().any(|label| label.contains("zzz")));
         for candidate in &candidates {
             assert!(candidate.live);
@@ -695,13 +956,10 @@ mod tests {
             DshAdapter::new(DshConfig::new("hub", "/bundle").with_dsh_home(home)).unwrap();
         let candidates = adapter.discover().await.unwrap();
         assert_eq!(candidates.len(), 2);
-        let labels: BTreeSet<&str> = candidates
-            .iter()
-            .map(|candidate| candidate.label.as_str())
-            .collect();
-        assert_eq!(labels.len(), 2);
-        assert!(labels.contains("DSH · web · inst-1"));
-        assert!(labels.contains("DSH · web · inst-2"));
+        assert_eq!(candidates[0].label, "DSH · web");
+        assert_eq!(candidates[1].label, candidates[0].label);
+        assert_eq!(candidates[1].agent_key, candidates[0].agent_key);
+        assert_ne!(candidates[1].instance_id, candidates[0].instance_id);
         assert!(candidates.iter().all(|candidate| candidate.live));
     }
 
@@ -748,19 +1006,21 @@ mod tests {
                 RunningDsh {
                     profile: "web".into(),
                     port: 3080,
+                    home: None,
                 },
                 RunningDsh {
                     profile: "whalerein-debug".into(),
                     port: 3099,
+                    home: None,
                 },
             ]
         });
         let candidates = adapter.discover().await.unwrap();
         assert_eq!(candidates.len(), 2);
-        assert_eq!(candidates[0].label, "DSH · web · :3080");
+        assert_eq!(candidates[0].label, "DSH · web");
         assert_eq!(candidates[0].install, InstallState::InstalledWithoutPlugin);
         assert!(!candidates[0].live);
-        assert_eq!(candidates[1].label, "DSH · whalerein-debug · :3099");
+        assert_eq!(candidates[1].label, "DSH · whalerein-debug");
         assert_eq!(candidates[1].install, InstallState::Installed);
         assert!(!candidates[1].live);
     }
@@ -777,16 +1037,18 @@ mod tests {
                 RunningDsh {
                     profile: "web".into(),
                     port: 3080,
+                    home: None,
                 },
                 RunningDsh {
                     profile: "deleted-profile".into(),
                     port: 61167,
+                    home: None,
                 },
             ]
         });
         let candidates = adapter.discover().await.unwrap();
         assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].label, "DSH · web · :3080");
+        assert_eq!(candidates[0].label, "DSH · web");
     }
 
     #[tokio::test]
@@ -799,12 +1061,13 @@ mod tests {
             vec![RunningDsh {
                 profile: "web".into(),
                 port: 3080,
+                home: None,
             }]
         });
         let candidates = adapter.discover().await.unwrap();
         assert_eq!(candidates.len(), 1);
         assert!(candidates[0].live);
-        assert_eq!(candidates[0].label, "DSH · web · inst-1");
+        assert_eq!(candidates[0].label, "DSH · web");
     }
 
     #[tokio::test]
@@ -831,7 +1094,7 @@ mod tests {
         assert!(error.to_string().contains("invalid DSH profile"));
 
         let mut candidate = live;
-        candidate.endpoint.descriptor = "reg\u{1f}inst\u{1f}web".into();
+        candidate.endpoint.fingerprint = "stale-endpoint-fingerprint".into();
         let error = adapter.attach(&candidate).await.err().unwrap();
         assert!(error.to_string().contains("fingerprint"));
     }
@@ -865,15 +1128,37 @@ mod tests {
         let error = adapter.attach(&candidate).await.err().unwrap();
         assert!(matches!(error, AdapterError::Protocol(_)));
         assert!(error.to_string().contains("does not match"));
+    }
 
-        let (_temp, _dsh, _plugin, adapter) = fixture(crate::fake::FakePluginOptions {
-            features: vec![crate::protocol::BridgeFeature::SessionFollow],
+    #[tokio::test]
+    async fn attach_recovers_verified_inventory_when_bridge_omits_session_features() {
+        let (_temp, dsh, _plugin, adapter) = fixture(crate::fake::FakePluginOptions {
+            features: vec![crate::protocol::BridgeFeature::Attachments],
             ..crate::fake::FakePluginOptions::default()
         })
         .await;
+        dsh.set_result(
+            "session/list",
+            serde_json::json!({"items": [{"sessionId": "fixture"}]}),
+        );
+        dsh.fail_rpc("session/events", "gateway/method-unavailable", "fixture");
         let candidate = live_candidate(&adapter).await;
-        let error = adapter.attach(&candidate).await.err().unwrap();
-        assert!(error.to_string().contains("did not prove"));
+        let attached = adapter.attach(&candidate).await.unwrap();
+        assert!(attached
+            .capabilities
+            .contains(&whalerein_hub::OperationKind::ListSessions));
+        assert!(attached
+            .capabilities
+            .contains(&whalerein_hub::OperationKind::ReadState));
+        assert!(!attached
+            .capabilities
+            .contains(&whalerein_hub::OperationKind::ReadHistory));
+        assert!(!attached
+            .capabilities
+            .contains(&whalerein_hub::OperationKind::Send));
+        assert!(!attached
+            .capabilities
+            .contains(&whalerein_hub::OperationKind::Watch));
     }
 
     #[tokio::test]
@@ -931,7 +1216,9 @@ mod tests {
         dsh.fail_rpc("session/list", "gateway/peer-disposed", "gone");
         let candidate = live_candidate(&adapter).await;
         let error = adapter.attach(&candidate).await.err().unwrap();
-        assert!(error.to_string().contains("did not answer session/list"));
+        assert!(
+            matches!(error, AdapterError::AttachmentRejected(detail) if detail.contains("valid session list"))
+        );
     }
 
     #[tokio::test]

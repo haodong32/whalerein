@@ -1,6 +1,8 @@
 import { FixtureAdapter } from './adapter.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
+import net from 'node:net'
+import { pairingOwner } from './pairing-owner.mjs'
 import { codec } from '../../../host/runtime/src/protocol.js'
 // Start the real WhaleRein DSH plugin runtime with FakeDSH for the integration
 // harness. All settings come from WHALEREIN_* environment variables:
@@ -88,6 +90,44 @@ adapter.waitSession = (...args) => {
   waitChannelId = host.security.listChannels().at(-1)?.channelId
   return waitSession(...args)
 }
+const owner = pairingOwner(() => host, config.state_dir)
+const ownerSocket = process.env.WHALEREIN_FIXTURE_OWNER_SOCKET
+let ownerServer
+let ownerTimer
+async function startOwner() {
+  if (!ownerSocket) return
+  fs.rmSync(ownerSocket, { force: true })
+  ownerServer = net.createServer(socket => {
+    socket.setEncoding('utf8')
+    let data = ''
+    socket.on('error', () => socket.destroy())
+    socket.on('data', chunk => {
+      data += chunk
+      if (data.length > 4096) { socket.destroy(); return }
+      if (!data.includes('\n')) return
+      socket.pause()
+      Promise.resolve().then(async () => {
+        const request = JSON.parse(data.split('\n', 1)[0])
+        if (request.method === 'owner-invite') return owner.invite(request)
+        if (request.method === 'owner-revoke') return owner.revoke(request.deviceId)
+        if (request.method === 'owner-pending') return owner.pending()
+        if (request.method === 'owner-decide') return owner.decide(request.claimId, request.approved)
+        throw new Error('unsupported owner fixture operation')
+      }).then(result => socket.end(JSON.stringify({ ok: true, result }) + '\n'), () => {
+        socket.end(JSON.stringify({ ok: false }) + '\n')
+      })
+    })
+  })
+  await new Promise((resolve, reject) => {
+    ownerServer.once('error', reject)
+    ownerServer.listen(ownerSocket, () => {
+      fs.chmodSync(ownerSocket, 0o600)
+      resolve()
+    })
+  })
+  ownerTimer = setInterval(owner.reviewPending, 25)
+  ownerTimer.unref()
+}
 // Keep the process alive while waiting for the first broker connection; the
 // wait timer itself is unref'd.
 const keepAlive = setInterval(() => {}, 1 << 30)
@@ -159,6 +199,7 @@ try {
     await new Promise(resolve => setTimeout(resolve, 25))
   }
   clearInterval(keepAlive)
+  await startOwner()
   console.log('plugin ready')
 } catch (error) {
   console.error(`plugin failed to start: ${error?.code || error?.message || error}`)
@@ -170,6 +211,8 @@ async function shutdown() {
   if (stopping) return
   stopping = true
   try {
+    clearInterval(ownerTimer)
+    await new Promise(resolve => ownerServer ? ownerServer.close(resolve) : resolve())
     await host.stop()
   } finally {
     process.exit(0)

@@ -1,3 +1,4 @@
+import { pairingOwner } from '../fixtures/pairing-owner.mjs'
 // Test-only native setup and observations. Never part of the published connector.
 import net from 'node:net'
 import fs from 'node:fs'
@@ -120,6 +121,9 @@ let channelQueueBarrier = null
       },
     }))
     const host = () => ctx.get('whalereinSettings')?.host
+    const pairing = pairingOwner(host, process.env.WHALEREIN_NATIVE_STATE_DIR)
+    const pairingTimer = setInterval(pairing.reviewPending, 25)
+    pairingTimer.unref()
     // Structural probe helpers export event and field shapes only. Message
     // bodies, tool arguments and attachment names never leave the fixture.
     const sha = value => createHash('sha256').update(typeof value === 'string' ? value : Buffer.from(value)).digest('hex')
@@ -379,7 +383,7 @@ let channelQueueBarrier = null
         const line = buffer.slice(0, buffer.indexOf('\n'))
         buffer = ''
         Promise.resolve().then(async () => {
-          const { method, sessionId, itemId, deviceId, config, selection, otherSelection, timeoutMs, count, cold, beforeSeq, throughSeq, maxMessages, maxPages, cancel, occurrenceKind, fromSeq, toSeq, bytes, turns, turnOffset } = JSON.parse(line)
+          const { method, sessionId, itemId, deviceId, config, selection, otherSelection, timeoutMs, count, cold, beforeSeq, throughSeq, maxMessages, maxPages, cancel, occurrenceKind, fromSeq, toSeq, bytes, turns, turnOffset, approve, futureField, grant, claimId } = JSON.parse(line)
           const signal = AbortSignal.timeout(15000)
           if (method === 'cycle-controller') {
             const raw = ctx.sessionController[Symbol.for('cordis.original')]
@@ -407,6 +411,11 @@ let channelQueueBarrier = null
               newHost: Boolean(old?.host && host() && host() !== old.host) }
           }
           if (method === 'booted') return { ready: true }
+          if (method === 'owner-invite') return pairing.invite({ approve, futureField })
+          if (method === 'owner-revoke') return pairing.revoke(deviceId)
+          if (method === 'owner-approval-state') return host()?.store?.getPendingPeer(claimId)?.approvalState ?? null
+          if (method === 'owner-current-grant') return pairing.currentGrant(deviceId)
+          if (method === 'owner-send-revocation') return pairing.sendRevocation(grant)
           if (method === 'effects') return { count: effects }
           if (method === 'install') {
             const result = await ctx.pluginManager.installBundle('/workspace/host/dsh')
@@ -1997,7 +2006,7 @@ let channelQueueBarrier = null
           }
           if (method === 'gx-held-pair-commit-result') return {entered:gxHeldPairCommitResult?.entered===true}
           if (method === 'gx-release-pair-commit-result') { const state=gxHeldPairCommitResult;if(!state)throw new Error('not armed');state.access.publishResult=state.publish;state.release.resolve();gxHeldPairCommitResult=null;return {released:true} }
-          if (method === 'gx-revoke-host-grant') { await ctx.get('whalereinSettings').revoke(deviceId); return {revoked:true} }
+          if (method === 'gx-revoke-host-grant') { await pairing.revoke(deviceId); return {revoked:true} }
           if (method === 'channel-revoke-peer') { const result=host().security.forgetPairedDevice(deviceId);return {revoked:Boolean(result?.applied?.includes(deviceId))} }
           if (method === 'queue-native-meta') { const state=await ctx.sessionController.state({sessionId},signal);return {items:(state.queue ?? []).map(item=>({id:item.id,placement:item.placement,rpcId:item.rpcId ?? ''}))} }
           if (method === 'arm-queue-receipt-loss') {
@@ -2496,6 +2505,7 @@ let channelQueueBarrier = null
     })
     server.listen(socketPath, () => fs.chmodSync(socketPath, 0o600))
     return async () => {
+      clearInterval(pairingTimer)
       if (questionResolve) questionResolve({ answers: [{ id: 'model-fixture-question', selected: [], custom: 'fixture cleanup' }] })
       removeQuestion?.()
       removeTool?.()

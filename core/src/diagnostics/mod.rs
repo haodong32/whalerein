@@ -130,6 +130,45 @@ const MAX_SUMMARY_CHARS: usize = 4096;
 /// Bound for one summary value rendered into the preview.
 const MAX_SUMMARY_VALUE_CHARS: usize = 160;
 
+fn export_report(report: &DoctorReport) -> DoctorReport {
+    let mut report = report.clone();
+    if let Some(runtime) = &mut report.runtime {
+        runtime.cloud.authority = None;
+        for (index, source) in runtime.sources.iter_mut().enumerate() {
+            source.label = format!("Agent {}", index + 1);
+            source.agent_id = None;
+            source.profile = None;
+        }
+        let mut channel_labels = BTreeMap::new();
+        for (index, channel) in runtime.channels.iter_mut().enumerate() {
+            let label = format!("Channel {}", index + 1);
+            channel_labels.insert(std::mem::replace(&mut channel.id, label.clone()), label);
+            channel.source = bounded_product(&channel.source).into();
+        }
+        for (index, watch) in runtime.watches.iter_mut().enumerate() {
+            watch.id = format!("Watch {}", index + 1);
+            watch.channel = channel_labels
+                .get(&watch.channel)
+                .cloned()
+                .unwrap_or_else(|| "Unknown channel".into());
+            watch.source = bounded_product(&watch.source).into();
+        }
+        for source in &mut runtime.sources {
+            source.product = bounded_product(&source.product).into();
+        }
+    }
+    report
+}
+
+fn bounded_product(value: &str) -> &'static str {
+    match value {
+        "dsh" => "dsh",
+        "codex" => "codex",
+        "host" => "host",
+        _ => "other",
+    }
+}
+
 /// Serialize one immutable, redacted diagnostic capture from allowlisted facts.
 ///
 /// This is the only report builder. Preview, save and share consume the
@@ -179,7 +218,7 @@ pub fn capture(input: CaptureInput<'_>) -> CoreResult<DiagnosticsSnapshot> {
         "protocol_version": input.protocol_version,
         "capture_id": capture_id,
         "captured_at_unix_ms": capture_time_unix_ms,
-        "report": input.report,
+        "report": export_report(input.report),
         "cache_warning": input.cache_warning,
         "hosts": hosts,
         "metrics": metrics,
@@ -375,7 +414,7 @@ fn summarize_runtime(runtime: &serde_json::Map<String, serde_json::Value>, out: 
         out.push_str(&format!(
             "  - {} {}: {} (channels {}, watches {})\n",
             display_value(text(source, "product").unwrap_or("?")),
-            display_value(text(source, "label").unwrap_or("?")),
+            display_value(text(source, "name").unwrap_or("?")),
             display_value(text(source, "state").unwrap_or("?")),
             number(source, "channels"),
             number(source, "watches")
@@ -464,6 +503,7 @@ mod tests {
                 online: true,
                 protocol_version: 1,
                 fingerprint: "f".into(),
+                ..Default::default()
             }])
             .unwrap();
         cache
@@ -483,7 +523,8 @@ mod tests {
                 unknown: 1,
             },
             runtime: Some(RuntimeSnapshot {
-                schema_version: 1,
+                schema_version: 2,
+                connected_clients: 1,
                 generated_at_unix_ms: 1_700_000_010_000,
                 started_at_unix_ms: 1_700_000_000_000,
                 build: RuntimeBuild {
@@ -503,11 +544,14 @@ mod tests {
                 sources: vec![RuntimeSource {
                     product: "codex".into(),
                     label: "Work".into(),
+                    agent_id: Some("private-agent-01".into()),
+                    profile: Some("private-profile-01".into()),
                     state: "attached".into(),
                     channels: 1,
                     watches: 1,
                     last_attached_unix_ms: None,
                     last_error: None,
+                    ..Default::default()
                 }],
                 channels: vec![RuntimeChannel {
                     id: "channel-1".into(),
@@ -543,6 +587,19 @@ mod tests {
             protocol_version: Some(1),
         })
         .unwrap();
+        for identity in [
+            "cloud:workspace:region",
+            "Work",
+            "channel-1",
+            "watch-1",
+            "private-agent-01",
+            "private-profile-01",
+        ] {
+            assert!(
+                !snapshot.text.contains(identity),
+                "export leaked {identity}"
+            );
+        }
         for section in [
             "Build:",
             "Uptime: 10s",
@@ -565,6 +622,7 @@ mod tests {
         for field in [
             "report.runtime.schema_version",
             "report.runtime.generated_at_unix_ms",
+            "report.runtime.connected_clients",
             "report.runtime.started_at_unix_ms",
             "report.runtime.build.name",
             "report.runtime.build.version",
@@ -572,7 +630,6 @@ mod tests {
             "report.runtime.build.profile",
             "report.runtime.build.git_commit",
             "report.runtime.cloud.state",
-            "report.runtime.cloud.authority",
             "report.runtime.cloud.reconnects",
             "report.runtime.cloud.last_ready_unix_ms",
             "report.runtime.cloud.last_error",

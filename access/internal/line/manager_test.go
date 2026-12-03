@@ -1030,3 +1030,22 @@ func TestValidateManagedSessionsRequiresAPublisher(t *testing.T) {
 		t.Fatalf("configured publisher rejected: %v", err)
 	}
 }
+
+func TestReconcileKeepsPolicyRecordedDuringBrokerAuthentication(t *testing.T) {
+	grant := store.AdmissionGrant{HostID: "h1", DeviceID: "d1", Active: true, GrantGeneration: 1}
+	control, requests := newTestControl(t, func(request recordedRequest) (string, error) {
+		if request.op == "snapshot" {
+			return "seq 50\nclient whalerein-device-d1 device - d1 2 1 connected 51 1001\n", nil
+		}
+		return "", nil
+	})
+	manager := newTestManager(t, &fakeStore{grants: []store.AdmissionGrant{grant}}, control, &fakeApplier{}, testPresence(t))
+	manager.RecordPolicy(grant.DeviceID, policy.Revision(grant))
+	if err := manager.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := requests.snapshot()
+	if len(got) != 2 || got[0].op != "snapshot" || got[1].op != "ping" {
+		t.Fatalf("reconcile reinstalled a current policy: %+v", got)
+	}
+}

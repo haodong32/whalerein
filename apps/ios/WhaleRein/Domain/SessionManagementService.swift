@@ -10,6 +10,8 @@ protocol SessionManagementService: AnyObject {
     var instanceId: String { get }
     /// Whether the Host advertises native session creation.
     func sessionCreateSupported(hostId: String) async throws -> Bool
+    /// Eligible signed-in Agent choices for this Host.
+    func sessionCreateAgents(hostId: String) async throws -> [SessionAgentChoice]?
     /// Create a session with optional Host-owned inputs passed unchanged.
     func createSession(hostId: String, input: SessionCreateInput) async throws -> SessionCreateOutcome
     /// Read the selected Host's summary for exactly this session.
@@ -18,6 +20,7 @@ protocol SessionManagementService: AnyObject {
     func forkSession(hostId: String, sessionId: String) async throws -> SessionForkOutcome
     /// Read the current source catalog; never a cached or offline value.
     func modelCatalog(hostId: String) async throws -> ModelCatalog
+    func sessionModelCatalog(hostId: String, sessionId: String) async throws -> ModelCatalog
     /// Read the passive session model observation.
     func readSessionModel(hostId: String, sessionId: String) async throws -> SessionModelState
     /// Submit exactly one native model selection. No prompt is sent.
@@ -26,6 +29,13 @@ protocol SessionManagementService: AnyObject {
         sessionId: String,
         choice: ModelChoice
     ) async throws -> ModelSelectionOutcome
+}
+
+extension SessionManagementService {
+    func sessionCreateAgents(hostId: String) async throws -> [SessionAgentChoice]? { nil }
+    func sessionModelCatalog(hostId: String, sessionId: String) async throws -> ModelCatalog {
+        try await modelCatalog(hostId: hostId)
+    }
 }
 
 /// Used when the active service predates the management adapter (for example a

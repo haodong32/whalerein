@@ -212,6 +212,65 @@ impl LocalChannel {
         }
     }
 
+    /// Verify the running build without enrolling a new Hub or exposing a Web peer.
+    pub async fn probe_health(
+        home: &Path,
+        announcement: &Announcement,
+        hub_id: &str,
+        build_id: &str,
+    ) -> bool {
+        async fn probe(
+            home: &Path,
+            announcement: &Announcement,
+            hub_id: &str,
+            build_id: &str,
+        ) -> Option<bool> {
+            let secret = read_channel_secret(announcement, home)?;
+            let address: std::net::SocketAddr = announcement.addr.parse().ok()?;
+            if !address.ip().is_loopback() || !announcement.is_protocol_compatible() {
+                return None;
+            }
+            let stream = TcpStream::connect(address).await.ok()?;
+            let (reader, mut writer) = stream.into_split();
+            let nonce = hex::encode(rand::random::<[u8; 32]>());
+            let protocol = announcement.protocol;
+            let mac = hello_mac(&secret, protocol, hub_id, &format!("health:{nonce}"));
+            let request = serde_json::json!({
+                "type": "health", "hub_id": hub_id, "protocol": protocol, "nonce": nonce, "mac": mac,
+            });
+            write_frame(&mut writer, &request).await.ok()?;
+            let ChannelMessage::HealthOk {
+                build_id: actual,
+                ready,
+                server_mac,
+            } = read_frame(&mut BufReader::new(reader)).await.ok()?
+            else {
+                return None;
+            };
+            let expected = hello_ok_mac(
+                &secret,
+                protocol,
+                hub_id,
+                &format!("health:{nonce}:{build_id}:{ready}"),
+                &announcement.registration_id,
+                &announcement.instance_id,
+            );
+            Some(
+                ready
+                    && actual == build_id
+                    && constant_time_eq(expected.as_bytes(), server_mac.as_bytes()),
+            )
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            probe(home, announcement, hub_id, build_id),
+        )
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+    }
+
     pub fn hello(&self) -> &HelloOk {
         &self.hello
     }
@@ -505,6 +564,7 @@ mod tests {
         Announcement {
             protocol,
             bridge_version: "1.0.0".into(),
+            build_id: None,
             dsh_version: "0.2.2-rc.1".into(),
             profile: "web".into(),
             registration_id: "reg".into(),
@@ -527,6 +587,78 @@ mod tests {
             SECRET_HEX.as_bytes(),
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn health_probe_requires_the_expected_authenticated_running_build() {
+        let home = tempfile::tempdir().unwrap();
+        for (build, ready, valid_mac, expected) in [
+            ("expected", true, true, true),
+            ("stale", true, true, false),
+            ("expected", false, true, false),
+            ("expected", true, false, false),
+        ] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let announcement = announcement(
+                listener.local_addr().unwrap(),
+                crate::protocol::BRIDGE_PROTOCOL,
+            );
+            write_state(home.path(), &announcement);
+            let peer = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (reader, mut writer) = stream.into_split();
+                let mut request = String::new();
+                BufReader::new(reader)
+                    .read_line(&mut request)
+                    .await
+                    .unwrap();
+                let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+                assert_eq!(request["type"], "health");
+                assert_eq!(request["hub_id"], "hub");
+                let nonce = request["nonce"].as_str().unwrap();
+                let protocol = crate::protocol::BRIDGE_PROTOCOL;
+                let secret = secret_bytes();
+                assert_eq!(
+                    request["mac"],
+                    hello_mac(&secret, protocol, "hub", &format!("health:{nonce}"))
+                );
+                let mac = if valid_mac {
+                    hello_ok_mac(
+                        &secret,
+                        protocol,
+                        "hub",
+                        &format!("health:{nonce}:{build}:{ready}"),
+                        "reg",
+                        "inst",
+                    )
+                } else {
+                    "invalid".to_string()
+                };
+                write_frame(
+                    &mut writer,
+                    &ChannelMessage::HealthOk {
+                        build_id: build.into(),
+                        ready,
+                        server_mac: mac,
+                    },
+                )
+                .await
+                .unwrap();
+            });
+            assert_eq!(
+                LocalChannel::probe_health(home.path(), &announcement, "hub", "expected").await,
+                expected
+            );
+            peer.await.unwrap();
+        }
+        let remote = announcement(
+            "192.0.2.1:9999".parse().unwrap(),
+            crate::protocol::BRIDGE_PROTOCOL,
+        );
+        write_state(home.path(), &remote);
+        assert!(!LocalChannel::probe_health(home.path(), &remote, "hub", "expected").await);
     }
 
     enum Mode {

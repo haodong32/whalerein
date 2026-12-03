@@ -94,11 +94,11 @@ func (f *fakeAuth) AuthenticateHostRequest(_ context.Context, proof auth.HostPro
 	return nil
 }
 
-func (f *fakeAuth) RevokeHostGrant(_ context.Context, hostID, deviceID string) error {
+func (f *fakeAuth) RevokeHostGrantProof(_ context.Context, proof auth.HostProof) error {
 	if f.revokeErr != nil {
 		return f.revokeErr
 	}
-	f.hostGrants = append(f.hostGrants, hostID+"|"+deviceID)
+	f.hostGrants = append(f.hostGrants, proof.HostID+"|"+proof.DeviceID)
 	return nil
 }
 
@@ -258,8 +258,8 @@ func doRequest(t *testing.T, handler http.Handler, method, path string, body []b
 
 func TestPublicInvitationAuthenticatesAndReturnsInvitation(t *testing.T) {
 	f := newAPIFixture(t)
-	body := []byte(`{"hostId":"h1"}`)
-	recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/pairing/invitations", body, map[string]string{"Authorization": "Bearer admin-token"})
+	body := []byte(`{"hostId":"h1","signedAtUnixMs":"1700000000000","signature":"AQ=="}`)
+	recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/pairing/invitations", body, nil)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
 	}
@@ -274,7 +274,7 @@ func TestPublicInvitationAuthenticatesAndReturnsInvitation(t *testing.T) {
 		t.Fatal("trace header missing")
 	}
 
-	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/pairing/invitations", body, nil)
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/pairing/invitations", []byte(`{"hostId":"h1"}`), nil)
 	assertError(t, recorder, http.StatusUnauthorized, whalereinv1.ErrorCode_unauthorized)
 
 	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/pairing/invitations", []byte("bad"), map[string]string{"Authorization": "Bearer admin-token"})
@@ -294,7 +294,7 @@ func TestPublicInvitationAuthenticatesAndReturnsInvitation(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := newAPIFixture(t)
 			f.pairing.inviteErr = tc.err
-			recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/pairing/invitations", body, map[string]string{"Authorization": "Bearer admin-token"})
+			recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/pairing/invitations", body, nil)
 			assertError(t, recorder, tc.status, tc.code)
 		})
 	}
@@ -935,8 +935,9 @@ func TestHostSignatureAuthorizesInvitationAndSingleGrantRevocation(t *testing.T)
 		t.Fatalf("invited %q", f.pairing.invited)
 	}
 	admin := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/pairing/invitations", []byte(`{"hostId":"h2"}`), map[string]string{"Authorization": "Bearer admin-token"})
-	if admin.Code != http.StatusOK || f.pairing.invited != "h2" {
-		t.Fatalf("admin invitation status %d host %q", admin.Code, f.pairing.invited)
+	assertError(t, admin, http.StatusUnauthorized, whalereinv1.ErrorCode_unauthorized)
+	if f.pairing.invited != "h1" {
+		t.Fatalf("admin invitation changed host to %q", f.pairing.invited)
 	}
 	f.pairing.invited = ""
 	wrong := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/pairing/invitations", body, map[string]string{"Authorization": "Bearer wrong"})
@@ -949,7 +950,7 @@ func TestHostSignatureAuthorizesInvitationAndSingleGrantRevocation(t *testing.T)
 	assertError(t, expired, http.StatusGone, whalereinv1.ErrorCode_expired)
 	f.auth.hostErr = nil
 
-	revokeBody := []byte(`{"signedAtUnixMs":"1700000000001","signature":"AQ=="}`)
+	revokeBody := []byte(`{"signedAtUnixMs":"1700000000001","signature":"AQ==","grantId":"grant-a","grantGeneration":"1"}`)
 	revoked := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/hosts/h1/devices/d1/revocation", revokeBody, nil)
 	if revoked.Code != http.StatusNoContent {
 		t.Fatalf("revoke status %d", revoked.Code)

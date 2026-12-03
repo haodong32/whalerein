@@ -94,6 +94,21 @@ pub fn tls_with_ca_alpn(ca: Vec<u8>, alpn: Option<Vec<Vec<u8>>>) -> Transport {
     })
 }
 
+/// TLS for Cloud ingress using the platform trust store and MQTT ALPN.
+pub fn tls_with_native_roots_alpn() -> Result<Transport, String> {
+    use rumqttc::tokio_rustls::rustls::{ClientConfig, RootCertStore};
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    if roots.is_empty() {
+        return Err("No platform TLS root certificates are available for Cloud MQTT".into());
+    }
+    let mut config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"mqtt".to_vec()];
+    Ok(Transport::Tls(config.into()))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum MqttError {
     #[error("mqtt client failed: {0}")]
@@ -150,12 +165,43 @@ fn outbound_message(
     }
 }
 
+#[derive(serde::Deserialize)]
+struct PresenceEvent {
+    event: String,
+    device_id: String,
+    connection_ref: String,
+}
+
+impl PresenceEvent {
+    fn closed_connection(bytes: &[u8]) -> Option<Self> {
+        let notice: Self = serde_json::from_slice(bytes).ok()?;
+        (notice.event == "connection_closed").then_some(notice)
+    }
+}
+
+fn summary_due(elapsed: Duration, changed: bool) -> bool {
+    elapsed >= Duration::from_secs(9) || (changed && elapsed >= Duration::from_secs(1))
+}
+
 /// Run the MQTT transport until `shutdown` changes.
 pub async fn run(
     router: Arc<HostRouter>,
     config: MqttConfig,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), MqttError> {
+    let revocation_router = Arc::downgrade(&router);
+    let mut revocations = tokio::task::JoinSet::new();
+    revocations.spawn(async move {
+        let mut retry = tokio::time::interval(Duration::from_secs(2));
+        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            retry.tick().await;
+            let Some(router) = revocation_router.upgrade() else {
+                break;
+            };
+            router.flush_owner_revocations().await;
+        }
+    });
     let permits = Arc::new(Semaphore::new(request_concurrency()));
     let topics = Topics::new(router.host_id());
     let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -190,7 +236,9 @@ pub async fn run(
         // it while a reconnect mints the next monotonic value.
         let connection_generation = super::router::next_receive_generation();
         let mut ready = false;
-        let mut presence = tokio::time::interval(Duration::from_secs(10));
+        let mut presence = tokio::time::interval(Duration::from_millis(1500));
+        let mut last_presence = None;
+        let mut last_counts = (0, 0);
         presence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
@@ -223,8 +271,14 @@ pub async fn run(
                     // Release channels (and their watches) once a disconnected
                     // Device's channel expires, even if no new handshake arrives.
                     router.prune_expired();
-                    if ready {
+                    let now = tokio::time::Instant::now();
+                    let counts = router.presence_counts();
+                    if ready && last_presence.is_none_or(|last| {
+                        summary_due(now.duration_since(last), counts != last_counts)
+                    }) {
                         let ready_body = host_ready(&router, false, connection_generation);
+                        last_counts = (ready_body.agent_count, ready_body.connected_clients);
+                        last_presence = Some(now);
                         let result = HostResult {
                             request_id: String::new(),
                             host_id: router.host_id().to_string(),
@@ -251,10 +305,15 @@ pub async fn run(
                                 return Err(MqttError::Client(error.to_string()));
                             }
                             let _ = client.subscribe(&topics.self_status_request, QoS::AtLeastOnce).await;
+                            if let Err(error) = client.subscribe(&topics.presence, QoS::AtLeastOnce).await {
+                                return Err(MqttError::Client(error.to_string()));
+                            }
                             ready = true;
                             reported_connection_failure = false;
                             router.note_cloud_ready();
                             let ready_body = host_ready(&router, false, connection_generation);
+                            last_counts = (ready_body.agent_count, ready_body.connected_clients);
+                            last_presence = Some(tokio::time::Instant::now());
                             let result = HostResult {
                                 request_id: String::new(),
                                 host_id: router.host_id().to_string(),
@@ -284,6 +343,12 @@ pub async fn run(
                             }
                         }
                         Ok(Event::Incoming(Incoming::Publish(publish))) => {
+                            if publish.topic == topics.presence {
+                                if let Some(notice) = PresenceEvent::closed_connection(&publish.payload) {
+                                    router.close_device_connection(&notice.device_id, &notice.connection_ref);
+                                }
+                                continue;
+                            }
                             if publish.topic == topics.request
                                 || publish.topic == topics.self_status_request
                             {
@@ -401,22 +466,38 @@ fn host_ready(router: &HostRouter, closing: bool, connection_generation: u64) ->
         os_family: std::env::var("WHALEREIN_HUB_OS").unwrap_or_default(),
         ..Default::default()
     };
-    if let Some(proof) = router.cloud_route_proof() {
-        ready.route_generation = proof.generation;
-        ready.route_challenge = proof.challenge;
-        ready.route_signed_at_unix_ms = proof.signed_at_unix_ms;
-        ready.route_signature = proof.signature;
-        ready.route_service = proof.service;
-        ready.route_environment = proof.environment;
-        ready.route_signing_public_key = proof.signing_public_key;
-        ready.route_noise_public_key = proof.noise_public_key;
-    }
+    router.sign_readiness(&mut ready);
     ready
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn presence_only_accepts_a_connection_close_with_its_exact_scope() {
+        let closed = PresenceEvent::closed_connection(
+            br#"{"event":"connection_closed","device_id":"fixture","connection_ref":"0123:old"}"#,
+        )
+        .unwrap();
+        assert_eq!(closed.device_id, "fixture");
+        assert_eq!(closed.connection_ref, "0123:old");
+        for other in [
+            &br#"{"event":"request_stale","device_id":"fixture","connection_ref":"0123:old"}"#[..],
+            &br#"{"event":"connection_closed","device_id":"fixture"}"#[..],
+            &b"invalid"[..],
+        ] {
+            assert!(PresenceEvent::closed_connection(other).is_none());
+        }
+    }
+
+    #[test]
+    fn readiness_coalesces_count_changes_and_refreshes_unchanged_counts() {
+        assert!(!summary_due(Duration::from_millis(900), true));
+        assert!(summary_due(Duration::from_millis(1500), true));
+        assert!(!summary_due(Duration::from_millis(1500), false));
+        assert!(summary_due(Duration::from_secs(9), false));
+    }
 
     #[test]
     fn topics_are_host_scoped() {

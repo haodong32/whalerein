@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use whalerein_hub::{OperationKind, RejectCode};
 
-/// Protocol version this adapter understands on the local bridge channel.
-pub const BRIDGE_PROTOCOL: u32 = 1;
+// The protocol version is generated from the bundled plugin manifest.
+include!(concat!(env!("OUT_DIR"), "/bridge_protocol.rs"));
 /// Version of the bundled plugin package.
 pub const BRIDGE_VERSION: &str = crate::paths::BUNDLE_VERSION;
 /// Domain separator for bridge HMACs.
@@ -81,10 +81,7 @@ impl BridgeFeature {
 
     /// Inventory is the minimum a connection must prove before it can attach.
     pub fn required_for_attach(self) -> bool {
-        matches!(
-            self,
-            Self::SessionList | Self::SessionEvents | Self::SessionState
-        )
+        matches!(self, Self::SessionList)
     }
 }
 
@@ -181,6 +178,11 @@ pub enum ChannelMessage {
         features: Vec<BridgeFeature>,
         /// True when this hello established first enrollment.
         enrolled: bool,
+    },
+    HealthOk {
+        build_id: String,
+        ready: bool,
+        server_mac: String,
     },
     Response {
         id: u64,

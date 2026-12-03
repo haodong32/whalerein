@@ -13,8 +13,8 @@
 //! WHALEREIN_HUB_HOST_KEY_HEX="$(cat host-key.hex)" \
 //! WHALEREIN_HUB_MQTT=127.0.0.1:1883 \
 //! WHALEREIN_HUB_MQTT_PASSWORD="$(cat host-broker-token)" \
-//! WHALEREIN_HUB_PROVISIONING_TOKEN="$(cat access-admin-token)" \
 //! WHALEREIN_HUB_ACCESS=http://127.0.0.1:8080 \
+//! WHALEREIN_HUB_INVITATION_DIR=/tmp/wr-invitations \
 //! WHALEREIN_DSH_HOME=/tmp/wr-dsh-home \
 //! WHALEREIN_DSH_BUNDLE=/path/to/repo/host/adapters/dsh/plugin \
 //! cargo run -p whalerein-hub-dsh --example relay_host -- --invitations 2
@@ -31,13 +31,13 @@
 //! | `WHALEREIN_DSH_HOME` | Isolated DSH home containing the installed bridge plugin. |
 //! | `WHALEREIN_DSH_BUNDLE` | Path to `host/adapters/dsh/plugin`. |
 //! | `WHALEREIN_HUB_ACCESS` | Access public base URL, for example `http://127.0.0.1:8080`. |
+//! | `WHALEREIN_HUB_INVITATION_DIR` | Existing private output directory for one-time invitation files. |
 //!
 //! Optional environment:
 //!
 //! | Variable | Meaning |
 //! | --- | --- |
 //! | `WHALEREIN_HUB_HOST_KEY_HEX` | 32-byte Host private key as hex; generated when absent. |
-//! | `WHALEREIN_HUB_PROVISIONING_TOKEN` | Bearer used only for the Access invitation call. |
 //! | `WHALEREIN_DSH_HUB_ID` | Hub id pinned into the DSH bridge; defaults to the Host id. |
 //!
 //! Output is deliberately line-oriented for scripts:
@@ -46,14 +46,14 @@
 //! HOST_ID=hub-local
 //! FINGERPRINT=<hex>
 //! ATTACHED_INSTANCE=<opaque id>
-//! PAIRING_URI_0=whalerein://pair?...
 //! EXPIRES_AT_0=<unix ms>
 //! RELAY_READY=1
 //! ```
 //!
-//! The process runs until SIGINT/SIGTERM. Invitations contain one-time secrets;
-//! redirect this output to a private file and delete it with the test stack.
+//! The process runs until SIGINT/SIGTERM. Delete the private invitation
+//! files with the rest of the test stack.
 
+use std::io::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -64,6 +64,7 @@ use whalerein_hub::transport::crypto::HostIdentity;
 use whalerein_hub::transport::mqtt::{self, MqttConfig};
 use whalerein_hub::transport::router::HostRouter;
 use whalerein_hub::{AgentAdapter, AuthorityId, Hub, HubConfig, ServiceMode};
+use whalerein_hub_codex::{CodexAdapter, CodexAdapterConfig, ExternalEndpoint};
 use whalerein_hub_dsh::{DshAdapter, DshConfig};
 
 /// Number of invitations to request. Defaults to two so a caller can retry a
@@ -150,6 +151,115 @@ async fn create_invitation(
     }
 }
 
+type BrokerTask = (
+    tokio::sync::watch::Sender<bool>,
+    tokio::task::JoinHandle<Result<(), mqtt::MqttError>>,
+);
+
+fn start_broker(router: &Arc<HostRouter>, config: &MqttConfig) -> BrokerTask {
+    let (shutdown, receiver) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(mqtt::run(Arc::clone(router), config.clone(), receiver));
+    (shutdown, task)
+}
+
+async fn stop_broker(relay: BrokerTask) {
+    let (shutdown, mut task) = relay;
+    let _ = shutdown.send(true);
+    if tokio::time::timeout(Duration::from_secs(2), &mut task)
+        .await
+        .is_err()
+    {
+        task.abort();
+        let _ = task.await;
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum OwnerCommand {
+    Snapshot,
+    Decide { claim_id: String, approve: bool },
+    DisconnectAndApprove { claim_id: String },
+    ResumeRelay,
+    HoldRevocations,
+    ReleaseRevocations,
+    Revoke { device_id: String },
+}
+
+async fn fixture_command(
+    router: &Arc<HostRouter>,
+    access: &AccessClient,
+    config: &MqttConfig,
+    relay: &mut Option<BrokerTask>,
+    command: OwnerCommand,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    use OwnerCommand::*;
+    match command {
+        Snapshot => {
+            return Ok(serde_json::to_value(
+                router.owner_snapshot(Default::default()),
+            )?)
+        }
+        Decide { claim_id, approve } => router.decide_pairing(&claim_id, approve)?,
+        DisconnectAndApprove { claim_id } => {
+            stop_broker(relay.take().ok_or("fixture broker is stopped")?).await;
+            router.decide_pairing(&claim_id, true)?;
+        }
+        ResumeRelay => {
+            if relay.is_some() {
+                return Err("fixture broker is running".into());
+            }
+            *relay = Some(start_broker(router, config));
+        }
+        HoldRevocations => router.set_access(AccessClient::new("http://127.0.0.1:0")),
+        ReleaseRevocations => router.set_access(access.clone()),
+        Revoke { device_id } => router.revoke_device(&device_id)?,
+    }
+    Ok(serde_json::Value::Null)
+}
+
+async fn run_owner_fixture(
+    directory: &Path,
+    router: &Arc<HostRouter>,
+    access: &AccessClient,
+    config: &MqttConfig,
+    relay: &mut Option<BrokerTask>,
+) -> std::io::Result<()> {
+    use std::fs;
+    let command = directory.join("owner-command.json");
+    let reply = directory.join("owner-reply.json");
+    let temporary_reply = directory.join("owner-reply.tmp");
+    let mut checks = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        checks.tick().await;
+        let bytes = match fs::read(&command) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        fs::remove_file(&command)?;
+        let result = match serde_json::from_slice(&bytes) {
+            Ok(command) => fixture_command(router, access, config, relay, command).await,
+            Err(error) => Err(error.into()),
+        };
+        let answer = match result {
+            Ok(data) => serde_json::json!({ "ok": true, "data": data }),
+            Err(error) => serde_json::json!({ "ok": false, "error": error.to_string() }),
+        };
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        options
+            .open(&temporary_reply)?
+            .write_all(&serde_json::to_vec(&answer)?)?;
+        fs::rename(&temporary_reply, &reply)?;
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = std::env::var("WHALEREIN_HUB_STATE_DIR")
@@ -159,6 +269,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dsh_home = required("WHALEREIN_DSH_HOME")?;
     let bundle = required("WHALEREIN_DSH_BUNDLE")?;
     let access_url = required("WHALEREIN_HUB_ACCESS")?;
+    let invitation_dir = required("WHALEREIN_HUB_INVITATION_DIR")?;
     let dsh_hub_id = std::env::var("WHALEREIN_DSH_HUB_ID").unwrap_or_else(|_| host_id.clone());
 
     // One Hub owns one authority. A disposable stack is Standalone.
@@ -173,25 +284,75 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let adapter = Arc::new(DshAdapter::new(
         DshConfig::new(&dsh_hub_id, &bundle).with_dsh_home(&dsh_home),
     )?);
-    let candidates = adapter.discover().await?;
-    eprintln!("discovered {} DSH candidate(s)", candidates.len());
-    for candidate in &candidates {
-        eprintln!(
-            "  label={:?} live={} install={:?}",
-            candidate.label, candidate.live, candidate.install
-        );
-    }
-    let candidate = candidates
-        .iter()
-        .find(|candidate| candidate.live)
-        .ok_or("no live DSH bridge announcement")?
-        .clone();
+    let codex_fixture = optional("WHALEREIN_E2E_CODEX_FIXTURE");
+    let profiles: &[&str] = if codex_fixture.is_some() {
+        &["web", "studio"]
+    } else {
+        &["web"]
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let candidates = loop {
+        let discovered = adapter.discover().await?;
+        let candidates = profiles
+            .iter()
+            .map(|profile| {
+                discovered
+                    .iter()
+                    .find(|candidate| candidate.live && candidate.profile == *profile)
+                    .cloned()
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(candidates) = candidates {
+            break candidates;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("the required live DSH bridge announcements did not appear".into());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
 
     hub.register_adapter(adapter.clone())?;
-    let instance = hub.attach_candidate("dsh", &candidate).await?;
-    hub.set_checked(&instance.public_id, true)?;
-    let refresh = hub.refresh_inventory(&instance.public_id).await?;
-    eprintln!("inventory refreshed: {refresh:?}");
+    let mut instances = Vec::new();
+    for candidate in &candidates {
+        let instance = hub.attach_candidate("dsh", candidate).await?;
+        hub.set_checked(&instance.public_id, true)?;
+        hub.refresh_inventory(&instance.public_id).await?;
+        instances.push(instance);
+    }
+    let instance = &instances[0];
+
+    if let Some(fixture) = codex_fixture {
+        let data_root = Path::new(&state).join("codex");
+        std::fs::create_dir_all(&data_root)?;
+        let descriptor = format!("stdio:{fixture}");
+        let fixture_store = "agent-identity-fixture";
+        let codex = Arc::new(CodexAdapter::new(CodexAdapterConfig {
+            binary: Some(fixture.into()),
+            data_root: Some(data_root.clone()),
+            externals: vec![ExternalEndpoint {
+                descriptor: descriptor.clone(),
+                data_root,
+                label: "Studio Mac".into(),
+                opt_in: true,
+                expected_account: Some("apiKey".into()),
+                store_id: Some(fixture_store.into()),
+            }],
+            ..CodexAdapterConfig::default()
+        }));
+        let candidate = codex
+            .discover()
+            .await?
+            .into_iter()
+            .find(|candidate| candidate.endpoint.descriptor == descriptor)
+            .ok_or("the Codex fixture candidate did not appear")?;
+        hub.register_adapter(codex)?;
+        let codex_instance = hub.attach_candidate("codex", &candidate).await?;
+        // The owner enables read visibility only for this disposable external
+        // App Server store. Device access alone never enables shared reads.
+        hub.set_store_consent(fixture_store, true)?;
+        hub.set_checked(&codex_instance.public_id, true)?;
+        hub.refresh_inventory(&codex_instance.public_id).await?;
+    }
 
     let identity = host_identity()?;
     let router = Arc::new(HostRouter::new(
@@ -210,7 +371,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("FINGERPRINT={}", identity.fingerprint());
     println!("ATTACHED_INSTANCE={}", instance.public_id);
 
-    let (shutdown, receiver) = tokio::sync::watch::channel(false);
     let config = MqttConfig {
         host: broker_host,
         port: broker_port,
@@ -220,21 +380,52 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         keep_alive: Duration::from_secs(30),
         tls: None,
     };
-    let mqtt_task = tokio::spawn(mqtt::run(router, config, receiver));
+    let mut relay = Some(start_broker(&router, &config));
     // The MQTT loop connects asynchronously. Invitations retry until Access has
     // observed the Host, so no fixed startup delay is needed here.
 
     for index in 0..invitation_count() {
         let invitation = create_invitation(&access, &host_id, &identity).await?;
-        println!("PAIRING_URI_{index}={}", invitation.pairing_uri);
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file =
+            options.open(Path::new(&invitation_dir).join(format!("invitation-{index}.txt")))?;
+        writeln!(file, "{}", invitation.pairing_uri)?;
         println!("EXPIRES_AT_{index}={}", invitation.expires_at_unix_ms);
     }
     println!("RELAY_READY=1");
 
-    wait_for_shutdown().await?;
-    let _ = shutdown.send(true);
-    // Give the MQTT loop a moment to publish its closing HostReady frame.
-    let _ = tokio::time::timeout(Duration::from_secs(2), mqtt_task).await;
+    let fixture_approves = std::env::args().any(|argument| argument == "--approve-fixture-claims");
+    let owner_directory = optional("WHALEREIN_HUB_FIXTURE_OWNER_DIR");
+    if fixture_approves && owner_directory.is_some() {
+        return Err("fixture approval mode is mutually exclusive".into());
+    }
+    tokio::select! {
+        signal = wait_for_shutdown() => signal?,
+        _ = async {
+            let mut checks = tokio::time::interval(Duration::from_millis(150));
+            loop {
+                checks.tick().await;
+                for request in router.owner_snapshot(Default::default()).pairing_requests {
+                    let _ = router.decide_pairing(&request.claim_id, true);
+                }
+            }
+        }, if fixture_approves => {}
+        result = async {
+            if let Some(directory) = owner_directory.as_deref() {
+                run_owner_fixture(Path::new(directory), &router, &access, &config, &mut relay).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        }, if owner_directory.is_some() => result?,
+    }
+    if let Some(relay) = relay {
+        stop_broker(relay).await;
+    }
     hub.close();
     Ok(())
 }

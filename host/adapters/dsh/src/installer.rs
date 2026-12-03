@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::announce::{list_announcements, read_announcement};
 use crate::paths::{
@@ -95,19 +96,40 @@ pub struct CommandOutput {
 
 #[async_trait]
 pub trait CommandRunner: Send + Sync {
-    async fn run(&self, program: &str, args: &[String]) -> Result<CommandOutput, String>;
+    async fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        home: &Path,
+    ) -> Result<CommandOutput, String>;
 }
 
 pub struct ProcessRunner;
 
 #[async_trait]
 impl CommandRunner for ProcessRunner {
-    async fn run(&self, program: &str, args: &[String]) -> Result<CommandOutput, String> {
+    async fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        home: &Path,
+    ) -> Result<CommandOutput, String> {
         let program = program.to_string();
         let args = args.to_vec();
+        let home = home.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            let output = std::process::Command::new(&program)
+            let mut command = std::process::Command::new(&program);
+            if let Some(directory) = Path::new(&program).parent().filter(|p| p.is_absolute()) {
+                let path = std::env::var_os("PATH").unwrap_or_default();
+                if let Ok(path) = std::env::join_paths(
+                    std::iter::once(directory.to_path_buf()).chain(std::env::split_paths(&path)),
+                ) {
+                    command.env("PATH", path);
+                }
+            }
+            let output = command
                 .args(&args)
+                .env("DSH_HOME", home)
                 .output()
                 .map_err(|error| format!("could not start {program}: {error}"))?;
             Ok(CommandOutput {
@@ -199,6 +221,11 @@ impl PluginInstaller {
                 detail: "DSH profile does not exist; start it once first".into(),
             };
         }
+        if crate::paths::persist_agent_key(&profile_dir(&self.home, profile)).is_err() {
+            return InstallOutcome::Failed {
+                detail: "DSH profile Agent identity is unavailable".into(),
+            };
+        }
         let current = self.inspect(profile);
         if current.installed_version.as_deref() == Some(crate::paths::BUNDLE_VERSION)
             && !current.restart_required
@@ -212,7 +239,7 @@ impl PluginInstaller {
             "add".to_string(),
             self.bundle_dir.to_string_lossy().into_owned(),
         ];
-        let result = match self.runner.run(&self.dsh_bin, &args).await {
+        let result = match self.runner.run(&self.dsh_bin, &args, &self.home).await {
             Ok(result) => result,
             Err(detail) => return InstallOutcome::Failed { detail },
         };
@@ -230,6 +257,66 @@ impl PluginInstaller {
         InstallOutcome::Installed {
             restart_required: after.restart_required || !after.live.is_empty(),
         }
+    }
+
+    /// Install into exactly one profile with a durable link target. Repair uses
+    /// a new package path so DSH cannot reuse a damaged same-version link.
+    pub async fn install_bundled(
+        &self,
+        profile: &str,
+        cache: &Path,
+        repair: bool,
+    ) -> Result<(), String> {
+        let profile_path = profile_dir(&self.home, profile);
+        if !valid_profile_name(profile) || !profile_path.is_dir() {
+            return Err("The DSH profile is unavailable.".into());
+        }
+        let expected = bundle_id(&self.bundle_dir).ok_or("The Hub bridge bundle is invalid.")?;
+        let installed = profile_path.join("node_modules").join(PLUGIN_PACKAGE);
+        if !repair && bundle_id(&installed).as_deref() == Some(&expected) {
+            return Ok(());
+        }
+        crate::paths::persist_agent_key(&profile_path)
+            .map_err(|_| "The DSH profile identity could not be saved.")?;
+        let cache = cache.join(&expected);
+        std::fs::create_dir_all(&cache).map_err(|_| "The Hub bridge cache is unavailable.")?;
+        let prepared = tempfile::Builder::new()
+            .prefix("bundle-")
+            .tempdir_in(&cache)
+            .map_err(|_| "The Hub bridge package could not be prepared.")?;
+        let files = bundle_files(&self.bundle_dir).ok_or("The Hub bridge bundle is invalid.")?;
+        for file in files {
+            let target = prepared.path().join(&file);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|_| "The Hub bridge package could not be prepared.")?;
+            }
+            std::fs::copy(self.bundle_dir.join(&file), target)
+                .map_err(|_| "The Hub bridge package could not be copied.")?;
+        }
+        if bundle_id(prepared.path()).as_deref() != Some(&expected) {
+            return Err("The prepared Hub bridge did not match its bundled build.".into());
+        }
+        // Keep the immutable target because the DSH manager may retain a link.
+        let target = prepared.keep();
+        let args = [
+            "plugin".to_string(),
+            "--profile".into(),
+            profile.into(),
+            "add".into(),
+            target.to_string_lossy().into_owned(),
+        ];
+        let result = self.runner.run(&self.dsh_bin, &args, &self.home).await?;
+        if !result.success {
+            return Err(format!(
+                "DSH could not install the bridge. {}",
+                crate::channel::sanitize(&result.stderr)
+            ));
+        }
+        if bundle_id(&installed).as_deref() != Some(&expected) {
+            return Err("DSH did not install the bundled bridge files.".into());
+        }
+        Ok(())
     }
 
     /// Read-only uninstall preview. It must be shown before confirmation and
@@ -294,7 +381,7 @@ impl PluginInstaller {
             "remove".to_string(),
             PLUGIN_PACKAGE.to_string(),
         ];
-        match self.runner.run(&self.dsh_bin, &args).await {
+        match self.runner.run(&self.dsh_bin, &args, &self.home).await {
             Ok(result) if result.success => UninstallOutcome::Removed,
             Ok(result) => UninstallOutcome::CleanupPending {
                 detail: crate::channel::sanitize(&result.stderr),
@@ -373,6 +460,40 @@ fn owned_registration_ids(home: &Path, profile: &str) -> Vec<String> {
     ids
 }
 
+fn bundle_files(root: &Path) -> Option<Vec<String>> {
+    let mut files = vec![
+        "index.js".into(),
+        "package.json".into(),
+        "cordis.patch.yml".into(),
+    ];
+    for entry in std::fs::read_dir(root.join("src")).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name().into_string().ok()?;
+        if name.ends_with(".js") {
+            files.push(format!("src/{name}"));
+        }
+    }
+    files.sort();
+    Some(files)
+}
+
+pub(crate) fn bundle_id(root: &Path) -> Option<String> {
+    let mut hash = Sha256::new();
+    for file in bundle_files(root)? {
+        hash.update(file.as_bytes());
+        hash.update([0]);
+        hash.update(Sha256::digest(std::fs::read(root.join(file)).ok()?));
+    }
+    Some(hex::encode(hash.finalize()))
+}
+
+pub(crate) fn resolved_version(dir: &Path) -> Option<String> {
+    let bytes = std::fs::read(dir.join("package.json")).ok()?;
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    let version = value.get("version")?.as_str()?;
+    (value.get("name")?.as_str()? == PLUGIN_PACKAGE).then(|| version.to_string())
+}
+
 fn installed_version(dir: &Path) -> Option<String> {
     let node_module = dir
         .join("node_modules")
@@ -437,7 +558,12 @@ mod tests {
 
     #[async_trait]
     impl CommandRunner for RecordingRunner {
-        async fn run(&self, program: &str, args: &[String]) -> Result<CommandOutput, String> {
+        async fn run(
+            &self,
+            program: &str,
+            args: &[String],
+            _home: &Path,
+        ) -> Result<CommandOutput, String> {
             self.calls.lock().unwrap().push(
                 std::iter::once(program.to_string())
                     .chain(args.iter().cloned())
@@ -458,11 +584,76 @@ mod tests {
             dir.join("package.json"),
             serde_json::to_vec(&serde_json::json!({
                 "name": format!("dsh-profile-{name}"),
-                "dependencies": {"@whalerein/hub-dsh-bridge": "1.0.0"},
+                "dependencies": {"@whalerein/hub-dsh-bridge": crate::paths::BUNDLE_VERSION},
             }))
             .unwrap(),
         )
         .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn repair_uses_a_fresh_package_location_and_preserves_profile_enrollment() {
+        struct LinkingManager;
+        #[async_trait]
+        impl CommandRunner for LinkingManager {
+            async fn run(
+                &self,
+                _: &str,
+                args: &[String],
+                home: &Path,
+            ) -> Result<CommandOutput, String> {
+                assert_eq!(&args[..4], ["plugin", "--profile", "web", "add"]);
+                let package = profile_dir(home, "web")
+                    .join("node_modules")
+                    .join(PLUGIN_PACKAGE);
+                std::fs::create_dir_all(package.parent().unwrap()).unwrap();
+                if package.symlink_metadata().is_ok() {
+                    std::fs::remove_file(&package).unwrap();
+                }
+                std::os::unix::fs::symlink(&args[4], package).unwrap();
+                Ok(CommandOutput {
+                    success: true,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        profile(fixture.path(), "web");
+        let cache = fixture.path().join("cache");
+        let bundle = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugin");
+        let installer = PluginInstaller::new(
+            fixture.path().into(),
+            bundle.clone(),
+            "dsh",
+            Arc::new(LinkingManager),
+        );
+        let enrollment = instances_dir(fixture.path()).join("web-registration.json");
+        std::fs::create_dir_all(enrollment.parent().unwrap()).unwrap();
+        std::fs::write(&enrollment, b"fixture enrollment").unwrap();
+        installer
+            .install_bundled("web", &cache, false)
+            .await
+            .unwrap();
+        let package = profile_dir(fixture.path(), "web")
+            .join("node_modules")
+            .join(PLUGIN_PACKAGE);
+        let previous = package.canonicalize().unwrap();
+        installer
+            .install_bundled("web", &cache, false)
+            .await
+            .unwrap();
+        assert_eq!(package.canonicalize().unwrap(), previous);
+        std::fs::write(package.join("index.js"), b"corrupt").unwrap();
+        assert_ne!(bundle_id(&package), bundle_id(&bundle));
+        installer
+            .install_bundled("web", &cache, true)
+            .await
+            .unwrap();
+        assert_ne!(package.canonicalize().unwrap(), previous);
+        assert_eq!(bundle_id(&package), bundle_id(&bundle));
+        assert_eq!(std::fs::read(enrollment).unwrap(), b"fixture enrollment");
     }
 
     #[test]
@@ -473,7 +664,10 @@ mod tests {
         let installer =
             PluginInstaller::default_runner(home.to_path_buf(), PathBuf::from("/bundle"), "dsh");
         let preview = installer.preview_uninstall("web");
-        assert_eq!(preview.installed_version.as_deref(), Some("1.0.0"));
+        assert_eq!(
+            preview.installed_version.as_deref(),
+            Some(crate::paths::BUNDLE_VERSION)
+        );
         assert!(preview.registrations.is_empty());
         assert!(instances_dir(home).exists() || !instances_dir(home).exists());
     }
@@ -560,7 +754,12 @@ mod tests {
 
     #[async_trait]
     impl CommandRunner for ScriptedRunner {
-        async fn run(&self, program: &str, args: &[String]) -> Result<CommandOutput, String> {
+        async fn run(
+            &self,
+            program: &str,
+            args: &[String],
+            _home: &Path,
+        ) -> Result<CommandOutput, String> {
             self.calls.lock().unwrap().push(
                 std::iter::once(program.to_string())
                     .chain(args.iter().cloned())
@@ -608,6 +807,7 @@ mod tests {
         let announcement = crate::announce::Announcement {
             protocol,
             bridge_version: version.into(),
+            build_id: None,
             dsh_version: "0.2.2-rc.1".into(),
             profile: profile.into(),
             registration_id: format!("reg-{instance}"),

@@ -3,7 +3,7 @@
 
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
 import { validateTopicId } from 'whalerein-host/config.js'
-import { signHostAuth } from 'whalerein-host/security/host-auth.js'
+import { signHostAuth, signHostGrantRevocation } from 'whalerein-host/security/host-auth.js'
 
 function fail(code) {
   return new RemoteError(code, code, {})
@@ -85,7 +85,7 @@ export async function createInvitation({ accessUrl, hostId, privateKey, signedAt
  * @param {typeof fetch} [options.fetchImpl] HTTP implementation.
  * @returns {Promise<{ deviceId: string }>}
  */
-export async function revokeDevice({ accessUrl, hostId, deviceId, privateKey, signedAtUnixMs, now, fetchImpl = globalThis.fetch } = {}) {
+export async function revokeDevice({ accessUrl, hostId, deviceId, grantId, grantGeneration, privateKey, signedAtUnixMs, now, fetchImpl = globalThis.fetch } = {}) {
   if (!accessUrl || !hostId) throw fail('whalerein/server-missing')
   let id = ''
   try {
@@ -94,7 +94,12 @@ export async function revokeDevice({ accessUrl, hostId, deviceId, privateKey, si
   } catch {
     throw fail('whalerein/not-found')
   }
-  const proof = hostSignature(privateKey, 'revoke', hostId, id, signedAtUnixMs, now)
+  if (!grantId || !Number.isSafeInteger(grantGeneration) || grantGeneration <= 0) throw fail('whalerein/not-found')
+  const signedAt = Number.isSafeInteger(signedAtUnixMs) ? signedAtUnixMs : (now ?? Date.now)()
+  const signature = signHostGrantRevocation(privateKey, {
+    hostId, deviceId: id, grantId, grantGeneration, signedAtUnixMs: signedAt,
+  })
+  const proof = { grantId, grantGeneration, signedAtUnixMs: signedAt, signature: Buffer.from(signature).toString('base64') }
   let response
   try {
     response = await fetchImpl(new URL(`/v1/hosts/${encodeURIComponent(hostId)}/devices/${encodeURIComponent(id)}/revocation`, accessUrl), {

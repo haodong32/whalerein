@@ -5,13 +5,13 @@ import json
 import os
 import re
 import signal
+import shutil
 import subprocess
 from pathlib import Path
 import pytest
-import shutil
 
-from environment import Device
-from environment import ROOT, wait
+from environment import Device, ROOT, wait
+from journey_helpers import committed_pairing_reply
 
 pytestmark = pytest.mark.chain
 
@@ -111,7 +111,7 @@ def test_invitation_directory_discloses_display_metadata_before_pairing(scenario
 
     from environment import Device, http
 
-    invitation = http("/v1/pairing/invitations", {"hostId": scenario.host}, scenario.admin)
+    invitation = scenario.create_invitation()
     token = urllib.parse.parse_qs(urllib.parse.urlparse(invitation["pairingUri"]).query)["token"][0]
     directory = http(f"/v1/hosts/{scenario.host}/directory", token=token)
     assert directory["hostId"] == scenario.host
@@ -836,7 +836,7 @@ def test_pairing_receipt_survives_lost_response_and_both_restarts(scenario):
                 response = upstream.getresponse()
                 payload = response.read()
                 claim = json.loads(body) if self.path == "/v1/pairing/claims" else {}
-                if claim.get("phase") == "PAIRING_PHASE_FINISH" and response.status == 200 and not allow_finish.is_set():
+                if committed_pairing_reply(claim, response.status, payload) and not allow_finish.is_set():
                     lost.set()
                     self.connection.shutdown(socket.SHUT_RDWR)
                     self.connection.close()
@@ -859,7 +859,7 @@ def test_pairing_receipt_survives_lost_response_and_both_restarts(scenario):
     thread = threading.Thread(target=proxy.serve_forever, daemon=True)
     thread.start()
     try:
-        invitation = http("/v1/pairing/invitations", {"hostId": scenario.host}, scenario.admin)
+        invitation = scenario.create_invitation()
         uri = urllib.parse.urlsplit(invitation["pairingUri"])
         query = dict(urllib.parse.parse_qsl(uri.query))
         query["access"] = f"http://127.0.0.1:{proxy.server_port}"
@@ -1307,7 +1307,7 @@ def test_delivery_other_paired_device_cannot_replay_another_device_command(scena
     from environment import Device, http
 
     second = Device(scenario.directory / "delivery-second-device")
-    invite = http("/v1/pairing/invitations", {"hostId": scenario.host}, scenario.admin)
+    invite = scenario.create_invitation()
     second.identity = second.pair(invite["pairingUri"])
     assert second.identity["device_id"] != paired_device.identity["device_id"]
     paired_device.call("session", "send", session_id, "synthetic first device delivery", "--timeout", "15")

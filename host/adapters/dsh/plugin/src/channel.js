@@ -68,6 +68,8 @@ export async function createChannelServer(options) {
     features,
     dshVersion,
     bridgeVersion,
+    buildId,
+    isReady,
     arbiter,
     getWebPeer,
     enrolledHub,
@@ -88,6 +90,7 @@ export async function createChannelServer(options) {
     socket.setNoDelay(true)
     let buffer = ''
     let helloDone = false
+    let healthOnly = false
 
     const send = (value) => {
       if (revoked || socket.destroyed) return
@@ -109,8 +112,9 @@ export async function createChannelServer(options) {
           socket.destroy()
           return
         }
+        if (healthOnly) return
         if (!helloDone) {
-          handleHello(frame)
+          void handleHello(frame)
         } else {
           void handleRequest(frame, send, () => {
             subscribers.add(send)
@@ -128,10 +132,32 @@ export async function createChannelServer(options) {
       subscribers.delete(send)
     })
 
-    function handleHello(frame) {
+    async function handleHello(frame) {
       if (revoked) {
         send({ type: 'error', code: 'revoked', message: 'bridge access was withdrawn' })
         socket.destroy()
+        return
+      }
+      if (frame.type === 'health' && buildId) {
+        healthOnly = true
+        const { protocol, hub_id: hubId, nonce } = frame
+        const expected = helloMac(secret, { protocol, hubId, nonce: `health:${nonce}` })
+        if (protocol !== BRIDGE_PROTOCOL || !/^[0-9a-f]{64}$/.test(nonce) ||
+            !macMatches(expected, frame.mac)) {
+          socket.destroy()
+          return
+        }
+        let ready = false
+        if (pinnedHub === null || pinnedHub === hubId) {
+          try { ready = Boolean(await isReady?.()) } catch { /* DSH is still starting. */ }
+        }
+        const serverMac = helloOkMac(secret, {
+          protocol, hubId, nonce: `health:${nonce}:${buildId}:${ready}`,
+          registrationId, instanceId,
+        })
+        socket.end(encodeFrame({
+          type: 'health_ok', build_id: buildId, ready, server_mac: serverMac,
+        }))
         return
       }
       if (frame.type !== 'hello' || frame.protocol !== BRIDGE_PROTOCOL) {

@@ -87,8 +87,7 @@ func (w *Worker) Renew(ctx context.Context) error {
 			w.Publications.Failed(scope, err.Error(), now)
 			errs = append(errs, err)
 			if w.Logger != nil {
-				w.Logger.Warn("authority renewal failed", "host_id", scope.HostID,
-					"session_id", scope.SessionID, "error", err.Error())
+				w.Logger.Warn("authority renewal failed", "code", "authority_unavailable")
 			}
 			continue
 		}
@@ -97,8 +96,7 @@ func (w *Worker) Renew(ctx context.Context) error {
 			w.Publications.Failed(scope, err.Error(), now)
 			errs = append(errs, err)
 			if w.Logger != nil {
-				w.Logger.Warn("authority delivery failed", "host_id", scope.HostID,
-					"session_id", scope.SessionID, "error", err.Error())
+				w.Logger.Warn("authority delivery failed", "code", "authority_delivery_unavailable")
 			}
 			continue
 		}
@@ -106,8 +104,7 @@ func (w *Worker) Renew(ctx context.Context) error {
 			w.Publications.Failed(scope, err.Error(), now)
 			errs = append(errs, err)
 			if w.Logger != nil {
-				w.Logger.Warn("authority delivery failed", "host_id", scope.HostID,
-					"session_id", scope.SessionID, "error", err.Error())
+				w.Logger.Warn("authority delivery failed", "code", "authority_delivery_unavailable")
 			}
 			continue
 		}

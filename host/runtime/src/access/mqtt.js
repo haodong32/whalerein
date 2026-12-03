@@ -5,7 +5,7 @@
 // private self-status service reply topic plus the QoS 0 live topic.
 
 import { readFileSync } from 'node:fs'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import mqtt from 'mqtt'
 import { ConfigError, topics, PROTOCOL_VERSION } from '../config.js'
 import { PluginError } from '../errors.js'
@@ -56,7 +56,12 @@ export function sanitizeReadyDisplayName(value) {
   const text = String(value ?? '')
     .replace(/[\u0000-\u001F\u007F-\u009F]/g, '')
     .trim()
-  return Array.from(text).slice(0, READY_DISPLAY_NAME_MAX).join('').trim()
+  let bounded = ''
+  for (const character of text) {
+    if (Buffer.byteLength(bounded + character) > READY_DISPLAY_NAME_MAX) break
+    bounded += character
+  }
+  return bounded.trimEnd()
 }
 
 /** Bounded OS family for HostReady; anything outside the grammar is omitted. */
@@ -119,6 +124,8 @@ export class MqttAccess {
   #transport
   #accessReceive = null
   #lastPublish = { kind: 'none', bytes: 0 }
+  #summaryAt = 0
+  #routeChallenge = randomBytes(16).toString('hex')
 
   /**
    * @param {object} options
@@ -614,23 +621,37 @@ export class MqttAccess {
     if (this.osFamily !== '') ready.os_family = this.osFamily
     if (closing) ready.route_closing = true
     const route = this.route
-    if (route.generation > 0 && route.nodeId && route.incarnation && route.service && route.environment &&
-        route.noisePublicKey && this.authorizationPrivateKey) {
+    if (route.noisePublicKey && this.authorizationPrivateKey) {
       const signedAtUnixMs = this.now()
-      const challenge = randomBytes(16).toString('hex')
+      const counts = this.#handlers.presenceSummary?.() ?? { agentCount: 0, connectedClients: 0 }
+      const summaryAtUnixMs = this.#handlers.nextSummaryTime?.(signedAtUnixMs)
+        ?? Math.max(signedAtUnixMs, this.#summaryAt + 1)
+      this.#summaryAt = summaryAtUnixMs
+      const authorityId = createHash('sha256').update([
+        'whalerein/v2/readiness-scope', route.service, route.environment, this.hostId,
+      ].join('|')).digest('hex')
+      const managed = route.generation > 0 && route.nodeId && route.incarnation && route.service && route.environment
+      const challenge = managed ? this.#routeChallenge : ''
       const tuple = {
-        service: route.service, environment: route.environment, hostId: this.hostId,
-        nodeId: route.nodeId, incarnation: route.incarnation, challenge,
-        generation: route.generation, noiseKey: route.noisePublicKey, signedAtUnixMs,
+        service: managed ? route.service : '', environment: managed ? route.environment : '',
+        hostId: this.hostId, nodeId: managed ? route.nodeId : '', incarnation: managed ? route.incarnation : '',
+        challenge, generation: managed ? route.generation : 0, noiseKey: route.noisePublicKey,
+        signedAtUnixMs, authorityId, displayName: this.displayName, summaryAtUnixMs, ...counts,
       }
-      ready.route_generation = route.generation
-      ready.route_challenge = challenge
-      ready.route_signed_at_unix_ms = signedAtUnixMs
-      ready.route_signature = signRouteAttach(this.authorizationPrivateKey, tuple)
-      ready.route_service = route.service
-      ready.route_environment = route.environment
-      ready.route_signing_public_key = this.authorizationPublicKey ?? new Uint8Array()
-      ready.route_noise_public_key = route.noisePublicKey
+      Object.assign(ready, {
+        route_generation: tuple.generation,
+        route_challenge: challenge,
+        route_signed_at_unix_ms: signedAtUnixMs,
+        route_signature: signRouteAttach(this.authorizationPrivateKey, tuple),
+        route_service: tuple.service,
+        route_environment: tuple.environment,
+        route_signing_public_key: this.authorizationPublicKey ?? new Uint8Array(),
+        route_noise_public_key: route.noisePublicKey,
+        authority_id: authorityId,
+        agent_count: counts.agentCount,
+        connected_clients: counts.connectedClients,
+        summary_at_unix_ms: summaryAtUnixMs,
+      })
     }
     const body = this.codec.encode('whalerein.v1.HostReady', ready)
     const result = this.codec.encode('whalerein.v1.HostResult', {

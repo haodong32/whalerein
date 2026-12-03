@@ -21,6 +21,11 @@ fn main() {
         .manage(state::AppState::new())
         .invoke_handler(tauri::generate_handler![
             commands::runtime_snapshot,
+            commands::owner_snapshot,
+            commands::owner_agent_incarnation,
+            commands::disconnect_device,
+            commands::revoke_device,
+            commands::decide_pairing,
             commands::diagnostics_endpoint,
             commands::list_sources,
             commands::refresh_sources,
@@ -28,6 +33,7 @@ fn main() {
             commands::set_checked,
             commands::attach_source,
             commands::install_dsh_plugin,
+            commands::apply_dsh_bridge,
             commands::begin_standalone_pairing,
             commands::cancel_standalone_pairing,
             commands::pairing_status,

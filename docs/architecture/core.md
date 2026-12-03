@@ -220,7 +220,10 @@ seconds Core issues one read-only `CheckVersions{session_id}` query per actively
 observed Host, with at most one check in flight; Host coalesces overlapping
 checks by session and facet and returns `VersionChecks`. A lost final
 notification is therefore repaired from authoritative markers without
-subsequent event traffic, and the check never extends the observation.
+subsequent event traffic, and the check never extends the observation. A managed
+observation also reads its Access authority every five seconds with a
+three-second request budget. A terminal grant, App session, or Host enrollment
+decision ends the observation even if a version query is still in flight.
 For the comprehensive CLI observation, a cold-cache snapshot is committed
 locally without being reported as new output.
 Changes after the synchronized cut and later live updates are delivered.
