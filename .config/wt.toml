@@ -1,0 +1,2 @@
+[pre-start]
+cargo-cache = "if command -v uv >/dev/null 2>&1; then uv run tools/worktree-cache.py || printf '%s\\n' 'Cargo will build using a fresh target directory.'; fi"
