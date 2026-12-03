@@ -21,8 +21,12 @@ final class SessionListModel {
     /// part and the cached indicator.
     private(set) var state = SessionsState()
 
-    var sessions: [SessionSummary] { state.sessionList }
-    var isShowingCached: Bool { state.showingCached }
+    var sessions: [SessionSummary] { state.sessions.value ?? snapshots[hostId]?.sessions ?? [] }
+    var isShowingCached: Bool {
+        if case .failed = state.sessions, hasSavedSnapshot { return true }
+        return state.sessions.value != nil ? state.showingCached : (snapshots[hostId]?.cached ?? false)
+    }
+    var hasSavedSnapshot: Bool { snapshots[hostId] != nil }
     var hostId: String { state.hostId }
     var loadState: LoadState { Self.legacy(state.sessions) }
     var errorKey: L10nKey? { state.sessions.error.map { L10nKey.errorKey(for: $0) } }
@@ -46,6 +50,8 @@ final class SessionListModel {
     private var reloadRequested = false
     private var requestedHostId = ""
     private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var snapshots: [String: (sessions: [SessionSummary], cached: Bool)] = [:]
+    private var cacheGeneration: UInt64 = 0
 
     init(service: any SessionService, preferences: PreferencesStore) {
         self.service = service
@@ -108,6 +114,17 @@ final class SessionListModel {
         }
     }
 
+    /// Reuses a snapshot only for the Host that produced it.
+    @discardableResult
+    func restoreSnapshot(hostId: String) -> Bool {
+        guard let snapshot = snapshots[hostId] else { return false }
+        requestedHostId = hostId
+        reloadRequested = false
+        state = SessionsReduce.reduce(state, .sessionsLoadStarted(hostId: hostId))
+        state = SessionsReduce.reduce(state, .sessionsLoaded(snapshot.sessions, cached: snapshot.cached))
+        return true
+    }
+
     func rememberOpened(_ session: SessionSummary) {
         preferences.update {
             $0.lastHostId = hostId
@@ -123,41 +140,48 @@ final class SessionListModel {
 
     func reset() {
         state = SessionsReduce.reduce(state, .reset)
+        snapshots.removeAll()
+        cacheGeneration &+= 1
         requestedHostId = ""
         reloadRequested = false
     }
 
     private func fetch(hostId: String) async {
+        let generation = cacheGeneration
         state = SessionsReduce.reduce(state, .sessionsLoadStarted(hostId: hostId))
         do {
             let loaded = try await service.sessions(hostId: hostId)
-            apply(loaded)
+            apply(loaded, hostId: hostId, generation: generation)
         } catch {
             let code = (error as? SessionServiceError)?.code ?? .internalError
             if code == .hostOffline {
                 do {
                     let cached = try await service.cachedSessions(hostId: hostId)
-                    apply(cached, cached: true)
+                    apply(cached, hostId: hostId, generation: generation, cached: true)
                 } catch {
-                    fail(error)
+                    fail(error, hostId: hostId, generation: generation)
                 }
             } else {
-                fail(error)
+                fail(error, hostId: hostId, generation: generation)
             }
         }
     }
 
-    private func apply(_ loaded: [SessionSummary], cached: Bool = false) {
+    private func apply(_ loaded: [SessionSummary], hostId: String, generation: UInt64, cached: Bool = false) {
+        guard generation == cacheGeneration else { return }
         let sorted = loaded.sorted { lhs, rhs in
             if lhs.updatedAtUnixMs == rhs.updatedAtUnixMs {
                 return lhs.sessionId < rhs.sessionId
             }
             return lhs.updatedAtUnixMs > rhs.updatedAtUnixMs
         }
+        snapshots[hostId] = (sorted, cached)
+        guard requestedHostId == hostId else { return }
         state = SessionsReduce.reduce(state, .sessionsLoaded(sorted, cached: cached))
     }
 
-    private func fail(_ error: Error) {
+    private func fail(_ error: Error, hostId: String, generation: UInt64) {
+        guard generation == cacheGeneration, requestedHostId == hostId else { return }
         let code = (error as? SessionServiceError)?.code ?? .internalError
         state = SessionsReduce.reduce(state, .sessionsFailed(code))
     }

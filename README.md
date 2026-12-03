@@ -220,3 +220,7 @@ prominently offer those users access to its Corresponding Source as required by
 Section 13.
 
 Third-party components retain their respective licenses and notices.
+
+WhaleRein brand assets in [`assets/brand/`](assets/brand/README.md) are
+governed separately by [`assets/brand/LICENSE`](assets/brand/LICENSE) and are
+not licensed under `AGPL-3.0-only`.

@@ -1,0 +1,24 @@
+Copyright (c) 2026 haodong32. All rights reserved.
+
+The WhaleRein name, logo, icon marks, and visual brand assets in
+`assets/brand/svg/` and `assets/brand/png/` ("Brand Assets") are proprietary
+brand identifiers and are NOT licensed under the GNU Affero General Public
+License v3.0 (`AGPL-3.0-only`).
+
+Permitted use:
+- You may use the Brand Assets unmodified to refer to, link to, document, or
+  describe official WhaleRein software, repositories, or releases in accordance
+  with `assets/brand/README.md`.
+
+Restricted use (requires prior written permission):
+- Modifying, distorting, recoloring, or creating derivative logos from the
+  Brand Assets.
+- Using the Brand Assets as the application icon, product logo, or primary
+  branding of a fork, modified build, hosted service, or third-party product.
+- Using the Brand Assets in any manner that implies official sponsorship,
+  affiliation, or endorsement.
+
+Code boundary:
+- `assets/brand/generate.py` is source code licensed under `AGPL-3.0-only`,
+  consistent with the repository license. That code license does not grant
+  trademark or brand rights to the WhaleRein Brand Assets it produces.

@@ -32,7 +32,12 @@ final class LifecycleAndRecoveryUITests: WhaleReinUITestCase {
 
         let restored = waitFor("composer.field", timeout: 20)
         XCTAssertEqual(restored.value as? String, "resume draft")
-        XCTAssertFalse(element("privacy.shield").exists)
+        // The shield drops once the resumed app has unlocked its state; give
+        // that asynchronous resume a bounded window instead of sampling once.
+        XCTAssertTrue(
+            waitForDisappearance("privacy.shield", timeout: 10),
+            "the privacy shield stayed up after a successful resume"
+        )
         XCTAssertTrue(waitFor("message.msg-0320").waitForExistence(timeout: 20))
     }
 
@@ -77,18 +82,22 @@ final class LifecycleAndRecoveryUITests: WhaleReinUITestCase {
         launchAndOpenConversation(scenario: "conversation.send-uncertain")
 
         typeAndSend("uncertain journey")
-        let status = waitFor("conversation.sendStatus")
-        XCTAssertEqual(
-            status.label,
-            "Delivery is uncertain. The original request will be recovered."
-        )
-
-        let accepted = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "label == %@", "Sent"),
-            object: element("conversation.sendStatus")
-        )
-        XCTAssertEqual(XCTWaiter().wait(for: [accepted], timeout: 15), .completed)
+        let status = app.staticTexts["Delivery unconfirmed"]
+        XCTAssertTrue(status.waitForExistence(timeout: 10))
+        XCTAssertTrue(status.waitForNonExistence(timeout: 15))
         XCTAssertTrue(app.staticTexts["uncertain journey"].waitForExistence(timeout: 10))
+    }
+
+    func testRejectedSendStaysInTranscriptWithFailureStatus() {
+        launchAndOpenConversation(scenario: "conversation.send-rejected")
+        let prompt = "Rejected fixture prompt"
+        typeAndSend(prompt)
+        XCTAssertTrue(app.staticTexts[prompt].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Failed to send"].waitForExistence(timeout: 10))
+        XCTAssertFalse(element("conversation.sendStatus").exists)
+        tap(waitForEnabled("composer.send"))
+        XCTAssertTrue(app.staticTexts["Failed to send"].waitForExistence(timeout: 10))
+        XCTAssertEqual(countElements(label: prompt), 1)
     }
 
     func testEchoedSendDoesNotDuplicateTheBubble() {
@@ -256,7 +265,8 @@ final class LifecycleAndRecoveryUITests: WhaleReinUITestCase {
 
     func testDiagnosticsFailureShowsRetryBranch() {
         launchAndOpenConversation(scenario: "conversation.diagnostics-failure")
-        tap(waitFor("conversation.diagnostics"))
+        tap(waitFor("conversation.settings"))
+        tap(scrollTo("settings.diagnostics.open"))
 
         XCTAssertTrue(waitFor("diagnostics.error", timeout: 15).exists)
         XCTAssertTrue(waitFor("diagnostics.retry").exists)

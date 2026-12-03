@@ -24,7 +24,6 @@ import SwiftUI
             account: nil,
             operations: nil,
             cloud: nil,
-            dataPath: directory.path,
             serviceSelection: ServiceSelectionContext(
                 configuration: nil,
                 activeInstance: nil,

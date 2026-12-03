@@ -8,7 +8,7 @@ final class ConversationRegressionUITests: WhaleReinUITestCase {
         let prompt = "Outgoing fixture prompt"
         field.typeText(prompt)
         tap(waitFor("composer.send"))
-        _ = waitFor("conversation.sendStatus")
+        XCTAssertTrue(app.staticTexts[prompt].waitForExistence(timeout: 10))
 
         continueAfterFailure = true
         XCTAssertEqual(countElements(label: prompt), 1, "After acceptance")

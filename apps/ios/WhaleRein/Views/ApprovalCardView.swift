@@ -27,17 +27,28 @@ struct ApprovalCardView: View {
                     .accessibilityHidden(true)
                 Text(L10n.approvalTitle.key)
                     .font(.headline)
-                Spacer()
-                Text(String(format: L10n.approvalVersion.string, Int64(approval.version)))
-                    .font(.caption)
+                Spacer(minLength: 0)
+                Text(stateKey.key)
+                    .font(.caption.weight(.medium))
                     .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("approval.state.\(approval.approvalId)")
+                    .accessibilityLabel(L10n.approvalTitle.key)
+                    .accessibilityValue(stateKey.key)
+                Button {
+                    Task { await model.refreshApprovalStatus(approval) }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .disabled(model.approvalStatusRefresh[approval.approvalId] == .refreshing)
+                .accessibilityLabel(L10nKey.approvalRefresh.key)
+                .accessibilityIdentifier("approval.refresh.\(approval.approvalId)")
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                row(L10n.approvalTool, approval.toolName)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: approval.toolName)
+                    .font(.subheadline.weight(.semibold))
                 if let review = model.approvalReview(approval) {
-                    // Verified, credential-masked facts from the Host
-                    // projection. Nothing is inferred from the tool name.
                     reviewRows(review)
                         .accessibilityElement(children: .ignore)
                         .accessibilityLabel(
@@ -48,38 +59,21 @@ struct ApprovalCardView: View {
                         )
                         .accessibilityIdentifier("approval.review.\(approval.approvalId)")
                 }
-                row(L10n.approvalReason, approval.reason)
-                row(L10n.approvalExpires, Self.expiryText(for: approval))
+                Text(verbatim: approval.reason)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Text(Self.expiryText(for: approval))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
-            .font(.subheadline)
+            .textSelection(.enabled)
 
-            Text(stateKey.key)
-                .font(.footnote.weight(.semibold))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(Color(.tertiarySystemFill), in: Capsule())
-                .accessibilityIdentifier("approval.state.\(approval.approvalId)")
-                .accessibilityLabel(L10n.approvalTitle.key)
-                .accessibilityValue(stateKey.key)
-
-            HStack(spacing: 8) {
-                Button {
-                    Task { await model.refreshApprovalStatus(approval) }
-                } label: {
-                    Label(L10nKey.approvalRefresh.key, systemImage: "arrow.clockwise")
-                        .font(.caption2)
-                }
-                .buttonStyle(.borderless)
-                .disabled(model.approvalStatusRefresh[approval.approvalId] == .refreshing)
-                .accessibilityIdentifier("approval.refresh.\(approval.approvalId)")
-
-                if let status = model.approvalStatusRefresh[approval.approvalId],
-                   status != .refreshing {
-                    Text(L10nKey.approvalStatusKey(for: status).key)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("approval.status.\(approval.approvalId)")
-                }
+            if let status = model.approvalStatusRefresh[approval.approvalId],
+               status != .refreshing {
+                Text(L10nKey.approvalStatusKey(for: status).key)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("approval.status.\(approval.approvalId)")
             }
 
             if effectiveState == .changed {
@@ -177,14 +171,16 @@ struct ApprovalCardView: View {
 
     @ViewBuilder
     private func reviewRows(_ review: ApprovalReviewDetails) -> some View {
-        if let action = review.action, !action.isEmpty {
-            row(L10n.approvalAction, action)
-        }
-        if let target = review.target, !target.isEmpty {
-            row(L10n.approvalTarget, target)
-        }
-        if let impact = review.impact, !impact.isEmpty {
-            row(L10n.approvalImpact, impact)
+        VStack(alignment: .leading, spacing: 8) {
+            if let action = review.action, !action.isEmpty {
+                row(L10n.approvalAction, action)
+            }
+            if let target = review.target, !target.isEmpty {
+                row(L10n.approvalTarget, target)
+            }
+            if let impact = review.impact, !impact.isEmpty {
+                row(L10n.approvalImpact, impact)
+            }
         }
     }
 

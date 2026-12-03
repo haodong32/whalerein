@@ -1,10 +1,8 @@
 # WhaleRein iOS client
 
-Native SwiftUI client for the OpenSpec change `add-ios-client`. The app ships
-both a deterministic fixture service for UI/unit tests and `LiveSessionService`,
-which talks to the real Rust Core through the UniFFI `WhaleReinMobile` module.
-A normal launch and `-integration-fixtures` use the live service; `-ui-fixtures`
-keeps the fixture path.
+Native SwiftUI client using `LiveSessionService` to access Rust Core through
+the UniFFI `WhaleReinMobile` module. Debug builds also include deterministic
+fixture services for the State Gallery, previews, and UI/unit tests.
 
 - Product/app target: `WhaleRein`
 - Bundle identifier: `com.whalerein.ios` (staging `com.whalerein.ios.staging`)
@@ -201,34 +199,15 @@ snapshot and before any asynchronous work starts.
 
 ### Launch arguments
 
-| Argument | Behavior |
-| --- | --- |
-| `-ui-fixtures` | Select the deterministic fixture service |
-| `-ui-test-reset` | Wipe `Application Support/WhaleRein` before launch |
-| `-ui-fixture-paired` | Seed a paired fixture Device and restore the default conversation. Applies when both `-ui-fixtures` and `-ui-test-reset` are present. |
-| `-integration-fixtures` | Select `LiveSessionService` (the default without `-ui-fixtures`) |
-| `-ui-large-text` | Force Dynamic Type `.accessibility1` for UI tests |
-| `-ui-stream-on-open` | Start a scripted live preview stream when a conversation opens |
-| `-ui-approval-state current\|expired\|changed` | Select the approval fixture variant |
-| `-ui-late-event` | Emit a late event for the previous watch after a Host switch |
-| `-ui-send-uncertain` | Return an uncertain send receipt and settle it later |
-| `-ui-send-echo` | Echo the committed user message with a Core id (dedupe fixture) |
-| `-ui-approval-state current\|expired\|changed\|fast-clock\|short-lived\|unavailable` | Select the approval fixture variant |
-| `-ui-approval-refresh-after-decision` | Emit a pending-only approval refresh after a decision |
-| `-ui-revoked-on-open` | Emit a remote revocation after the first watch reset |
-| `-ui-watch-ended` | End the first watch after it starts |
-| `-ui-offline` | Report the Host offline after the watch reset |
-| `-ui-incompatible-protocol` | Report Host protocol major version 2 |
-| `-ui-legacy-protocol` | Report a Host without a usable protocol version |
-| `-ui-slow-pairing` | Delay pairing so a queued deep link can be exercised |
-| `-ui-diagnostics-failure` | Make the diagnostics preview fail |
-| `-ui-staging` | Show the staging indicator |
-| `-AppleLanguages (zh-Hans)`, `-AppleInterfaceStyle Dark` | Handled by the system |
+A Debug build accepts `-ui-scenario <id>` to launch a scenario from
+`Debug/Scenario/ScenarioCatalog.swift` using a fresh isolated fixture root. A
+normal launch and `-integration-fixtures` use the live Core service. The system
+handles options such as `-AppleLanguages (zh-Hans)` and `-AppleInterfaceStyle Dark`.
 
-Without `-ui-fixtures` the app uses the live Core service. If the binding or
-Keychain cannot initialize, the app runs with a localized unavailable error
-state instead of crashing. Integration tests construct `LiveSessionService`
-directly with a temporary data directory and an isolated Keychain service.
+Developer Tools is available before pairing and under Developer in Settings.
+State Gallery uses the same scenario catalog as previews and UI tests. Exiting a
+fixture returns to the live runtime. Fixture data and logs use a separate
+app-owned temporary directory.
 
 ### Storage
 
@@ -285,15 +264,13 @@ directly with a temporary data directory and an isolated Keychain service.
    session came from cached sessions.
 5. Diagnostics: HTTPS/MQTT stages per Host, versions, correlation IDs, redacted
    preview, explicit Cancel/Share confirmation, system share sheet with the
-   exported file only after confirmation. Reachable in one tap from the
-   conversation toolbar (`conversation.diagnostics`).
-6. Settings: Core revision, language note (follows system), data location,
-   staging/fixture indicators, service selector with explicit switch
-   confirmation, Standalone private-CA import/removal with validation errors,
+   exported file only after confirmation. Reachable from Settings.
+6. Settings: app version, language note, production/standalone service selector
+   with explicit switch confirmation, Standalone private-CA import/removal,
    forget/revoke with confirmation. Reachable in one tap from the conversation
-   toolbar (`conversation.settings`). Forget and revoke return to the invitation
-   flow and clear switcher state. The App-section reasoning flag is readable and
-   writable on the model but has no reasoning UI in this change.
+   toolbar (`conversation.settings`). Debug builds group developer tools, Core
+   revision, data location, Staging, Local and State Gallery under Developer.
+   Forget and revoke return to the invitation flow and clear switcher state.
 
 ### Fixtures and determinism
 
@@ -313,7 +290,7 @@ service for tests.
   `LocalizationTests` fails if either language misses a key or loses a format
   specifier.
 - Stable accessibility identifiers include `invitation.*`, `pairing.*`,
-  `conversation.switcher`, `conversation.diagnostics`, `conversation.settings`,
+  `conversation.switcher`, `conversation.settings`,
   `conversation.restoring`, `conversation.chooseSession`, `conversation.cached`,
   `switcher.close`, `session.sidebar`, `host.row.<hostId>`, `session.row.<sessionId>`,
   `sessions.cached`, `sessions.loading`, `sessions.error`, `sessions.empty`,
@@ -345,9 +322,8 @@ density; the wide sidebar keeps `.sidebar` styling.
 
 ### Diagnostics visibility
 
-`conversation.diagnostics` is compiled behind `#if DEBUG`. Unit and UI plans run
-Debug builds, so the flow stays covered; Release builds omit the toolbar entry
-point.
+Diagnostics is available from Settings in Debug and Release. Debug Developer
+Tools also provides a shortcut to the same diagnostics view.
 
 ## Tests
 

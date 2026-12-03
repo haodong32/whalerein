@@ -43,7 +43,6 @@ configuration:
 |---|---|---|---|
 | `access` | 10 MiB | 3 | 30 MiB |
 | `mosquitto` | 10 MiB | 3 | 30 MiB |
-| `postgres` | 10 MiB | 3 | 30 MiB |
 
 Verify the effective configuration after `up`:
 
@@ -268,8 +267,9 @@ curl --fail --silent --show-error http://127.0.0.1:8080/readyz
 `/readyz` requires the SQLite write probe, the subscribed MQTT session and
 broker policy reconciliation; when storage is enabled it also requires a
 writable payload directory with headroom. It does not prove that a historical
-restore, a read-only storage event or a matching Host/client relay epoch was
-handled; use the acceptance cases and the cutover gate for those semantics.
+restore or a matching Host/client relay epoch was handled; use the deployment
+acceptance cases for those semantics. Read-only or full-disk write failures are
+covered by the store fault-injection tests.
 
 ## Backup and restore validation
 

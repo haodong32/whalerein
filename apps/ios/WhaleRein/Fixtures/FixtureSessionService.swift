@@ -487,6 +487,11 @@ final class FixtureSessionService: SessionService {
 
         commandCounter += 1
         let receiptId = String(format: "cmd-%04d", commandCounter)
+        if options.sendRejected {
+            return CommandReceipt(
+                commandId: receiptId, requestId: "req-\(receiptId)", status: .rejected, delivery: delivery
+            )
+        }
         let uncertain = options.sendUncertain && !didReturnUncertain
         if uncertain { didReturnUncertain = true }
         if !capabilities.running {
@@ -900,7 +905,9 @@ final class FixtureSessionService: SessionService {
         if options.delayQuestionRemoval {
             let task = Task { [weak self] in
                 guard let self else { return }
-                await self.clock.sleep(for: .milliseconds(1_500))
+                // Long enough for a UI test to observe the read-only submitted
+                // card before the Host observation removes the batch.
+                await self.clock.sleep(for: .milliseconds(10_000))
                 guard !Task.isCancelled else { return }
                 self.questionBatchesBySession[sessionId] = []
                 self.questionRevisionBySession[sessionId] =

@@ -4,6 +4,34 @@
 import XCTest
 
 final class NavigationAndConversationUITests: WhaleReinUITestCase {
+    func testPendingQueueOnlyAppearsAboveComposerWhenItHasItems() {
+        launchAndOpenConversation(scenario: "conversation.baseline")
+        XCTAssertFalse(element("queue.surface").exists)
+        launchAndOpenConversation(scenario: "queue.pending")
+        let queue = waitFor("queue.surface")
+        XCTAssertTrue(waitFor("queue.item.queue-1").exists)
+        XCTAssertLessThanOrEqual(queue.frame.maxY, waitFor("composer.field").frame.minY)
+    }
+
+    func testComposerModelAndReasoningSelection() {
+        launchAndOpenConversation(scenario: "conversation.baseline")
+        let model = waitFor("composer.model")
+        XCTAssertTrue(model.label.contains("Sonnet"))
+        tap(model)
+        XCTAssertTrue(waitFor("composer.model.anthropic.sonnet").isSelected)
+        tap(waitFor("composer.model.anthropic.opus"))
+        let low = waitFor("composer.effort.low")
+        if !low.isHittable {
+            app.swipeUp()
+        }
+        tap(low)
+        let selected = XCTNSPredicateExpectation(predicate: NSPredicate(format: "isSelected == true"), object: low)
+        XCTAssertEqual(XCTWaiter.wait(for: [selected], timeout: 10), .completed)
+        tap(app.buttons["Done"])
+        XCTAssertTrue(waitFor("composer.model").label.contains("Opus"))
+        XCTAssertTrue(waitFor("composer.reasoning").label.contains("Low"))
+    }
+
     func testPairingToConversation() {
         launchApp()
         waitForLabel("Pair your iPhone")
@@ -24,6 +52,22 @@ final class NavigationAndConversationUITests: WhaleReinUITestCase {
         waitFor("composer.field")
     }
 
+    func testSwitcherRetainsSessionsAndOffersCreateInToolbar() {
+        launchAndOpenConversation(scenario: "conversation.baseline")
+        openSwitcher()
+        XCTAssertTrue(waitFor("session.row.s-001").exists)
+        XCTAssertFalse(element("switcher.addHost").exists)
+        let create = waitFor("sessions.create")
+        XCTAssertLessThan(create.frame.minY, waitFor("host.picker").frame.minY)
+        tap(waitFor("switcher.close"))
+
+        openSwitcher()
+        XCTAssertTrue(waitFor("session.row.s-001").exists)
+        XCTAssertFalse(element("sessions.loading").exists)
+        tap(waitFor("sessions.create"))
+        XCTAssertTrue(waitFor("create.useDefaults").exists)
+    }
+
     func testSendWhileIdleAndWhileRunning() {
         launchAndOpenConversation()
 
@@ -33,13 +77,9 @@ final class NavigationAndConversationUITests: WhaleReinUITestCase {
         tap(waitFor("composer.send"))
 
         XCTAssertTrue(app.staticTexts["UI test message one"].waitForExistence(timeout: 10))
-        let running = waitFor("conversation.running")
-        XCTAssertTrue(running.exists)
-        let delivery = waitFor("composer.delivery")
-        // Ordinary Send defaults to the native queue, matching the CLI. Steer
-        // stays an explicit choice when the Source advertises it.
-        XCTAssertEqual(delivery.value as? String, "Queue", "Running work should default to Queue")
-        _ = waitFor("conversation.sendStatus")
+        XCTAssertTrue(waitFor("composer.stop").exists)
+        XCTAssertFalse(element("conversation.controls").exists)
+        XCTAssertFalse(element("conversation.sendStatus").exists)
 
         field.tap()
         field.typeText("UI test message two")

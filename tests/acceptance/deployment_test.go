@@ -3,139 +3,101 @@
 package acceptance
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 )
 
-// TestPostgresRestartAndReadOnlyFence proves two operational properties:
+// TestAccessRestartKeepsInFlightRequestDurable proves an Access restart does
+// not settle an in-flight request or clear its durable body: the node resumes
+// reading the same SQLite state after the container comes back.
 //
-//   - a PostgreSQL restart does not settle an in-flight request or clear its
-//     durable body; Access resumes reading the same state after reconnect;
-//   - when database writes fail (read-only storage), a revoke is reported as a
-//     failure rather than accepted, and after writes recover the revocation
-//     fence is persisted and survives an Access restart.
-//
-// The read-only database is a deterministic stand-in for a full disk or a
-// failed write path. A real disk-full run remains an environment-specific
-// limitation because PostgreSQL has no portable per-test disk quota.
-func TestPostgresRestartAndReadOnlyFence(t *testing.T) {
+// A write-failure drill (a read-only or full database) is covered
+// deterministically by the store fault-injection tests, because a container has
+// no portable per-test disk quota. See docs/deploy.md#backup-and-restore-validation.
+func TestAccessRestartKeepsInFlightRequestDurable(t *testing.T) {
 	s := newStack(t)
-	s.restartPostgres = requireConfig(t, "WHALEREIN_ACCEPTANCE_RESTART_POSTGRES", s.restartPostgres)
 	device := s.devices[0]
 	token := s.tokens[0]
 	requestID := uniqueID("accept-inflight")
 	inFlightBody := []byte("ciphertext-in-flight")
-	insertRequest(t, s.db, s.hostID, device, requestID, "", 3, "host_accepted", time.Now().Add(time.Hour), "published", inFlightBody, nil)
-	t.Cleanup(func() {
-		_, _ = s.db.Exec(context.Background(), "DELETE FROM requests WHERE request_id=$1", requestID)
+	s.withStoppedDatabase(t, func(db *sql.DB) {
+		insertRequest(t, db, s.hostID, device, requestID, "", 3, "host_accepted", time.Now().Add(time.Hour), "published", inFlightBody, nil)
+		var initialStatus string
+		if err := db.QueryRowContext(context.Background(), "SELECT status FROM requests WHERE request_id=$1", requestID).Scan(&initialStatus); err != nil {
+			t.Fatalf("read request status: %v", err)
+		}
+		if initialStatus != "host_accepted" {
+			t.Fatalf("request status before restart = %q", initialStatus)
+		}
 	})
 
-	var initialStatus string
-	if err := s.db.QueryRow(context.Background(), "SELECT status FROM requests WHERE request_id=$1", requestID).Scan(&initialStatus); err != nil {
-		t.Fatalf("read request status: %v", err)
-	}
-	if initialStatus != "host_accepted" {
-		t.Fatalf("request status before restart = %q", initialStatus)
-	}
+	restart(t, s.restartAccess)
+	waitReady(t, s.accessURL)
 
-	t.Run("PostgreSQL restart keeps an in-flight request durable", func(t *testing.T) {
-		restart(t, s.restartPostgres)
-		waitDatabase(t, s.db)
-		waitReady(t, s.accessURL)
-
-		if state, status := requestState(t, s, token, requestID); status != http.StatusOK {
-			t.Fatalf("request read after restart = %d", status)
-		} else if state.GetStatus().String() != "host_accepted" {
-			t.Fatalf("request status after restart = %s, want host_accepted (not falsely settled)", state.GetStatus())
-		}
-		var status, body string
-		if err := s.db.QueryRow(context.Background(), "SELECT status, encode(request_body, 'escape') FROM requests WHERE request_id=$1", requestID).Scan(&status, &body); err != nil {
+	if state, status := requestState(t, s, token, requestID); status != http.StatusOK {
+		t.Fatalf("request read after restart = %d", status)
+	} else if state.GetStatus().String() != "host_accepted" {
+		t.Fatalf("request status after restart = %s, want host_accepted (not falsely settled)", state.GetStatus())
+	}
+	s.withStoppedDatabase(t, func(db *sql.DB) {
+		var statusName string
+		var body []byte
+		if err := db.QueryRowContext(context.Background(), "SELECT status, request_body FROM requests WHERE request_id=$1", requestID).Scan(&statusName, &body); err != nil {
 			t.Fatalf("read request after restart: %v", err)
 		}
-		if status != "host_accepted" {
-			t.Fatalf("request status after restart = %q, want host_accepted (not falsely settled)", status)
+		if statusName != "host_accepted" {
+			t.Fatalf("request status after restart = %q, want host_accepted (not falsely settled)", statusName)
 		}
-		if body != string(inFlightBody) {
+		if !bytes.Equal(body, inFlightBody) {
 			t.Fatalf("request body after restart = %q, want durable body", body)
 		}
 	})
+}
 
-	t.Run("read-only database rejects the revoke and keeps the fence", func(t *testing.T) {
-		database := ""
-		if err := s.db.QueryRow(context.Background(), "SELECT current_database()").Scan(&database); err != nil {
-			t.Fatalf("current database: %v", err)
-		}
-		alter := func(statement string) {
-			if _, err := s.db.Exec(context.Background(), statement); err != nil {
-				t.Fatalf("database statement %q: %v", statement, err)
-			}
-		}
-		alter(`ALTER DATABASE "` + strings.ReplaceAll(database, `"`, `""`) + `" SET default_transaction_read_only = on`)
-		t.Cleanup(func() {
-			// Best-effort recovery even when the test body failed.
-			execBestEffort(s.db, `ALTER DATABASE "`+strings.ReplaceAll(database, `"`, `""`)+`" RESET default_transaction_read_only`)
-			execBestEffort(s.db, `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()`)
-			runCommandBestEffort(s.restartAccess)
-		})
-		// Terminate pooled sessions so Access reconnects under the read-only
-		// default; existing sessions keep their original mode. Do not restart
-		// Access: a read-only database would also block startup migrations, so
-		// that path would test startup failure instead of a failing write.
-		terminateDatabaseSessions(t, s.db)
-		// The write probe intentionally fails closed on a read-only database:
-		// /readyz must leave rotation even though the process still serves
-		// direct requests. Send the revoke directly and assert the write fence.
-		waitNotReady(t, s.accessURL)
+// TestRevocationFenceSurvivesRestart proves a successful revoke is a durable
+// fence, not just an in-memory denial: the grant, the device revocation
+// generation and the rejected credential all survive an Access restart.
+func TestRevocationFenceSurvivesRestart(t *testing.T) {
+	s := newStack(t)
+	device := s.devices[0]
+	token := s.tokens[0]
 
-		status, body := s.request(t, http.MethodDelete, "/v1/devices/"+device, s.adminToken)
-		if status == http.StatusNoContent {
-			t.Fatal("revoke was accepted while the database rejected writes")
-		}
-		if status < 400 {
-			t.Fatalf("revoke status %d with body %s, want an error", status, body)
-		}
-		var revokedAt *time.Time
-		if err := s.db.QueryRow(context.Background(), "SELECT revoked_at FROM grants WHERE host_id=$1 AND device_id=$2", s.hostID, device).Scan(&revokedAt); err != nil {
-			t.Fatalf("read grant after failed revoke: %v", err)
-		}
-		if revokedAt != nil {
-			t.Fatal("failed revoke still recorded a revocation fence")
-		}
-
-		alter(`ALTER DATABASE "` + strings.ReplaceAll(database, `"`, `""`) + `" RESET default_transaction_read_only`)
-		terminateDatabaseSessions(t, s.db)
-		waitReady(t, s.accessURL)
-
-		if status, body := s.request(t, http.MethodDelete, "/v1/devices/"+device, s.adminToken); status != http.StatusNoContent {
-			t.Fatalf("revoke after recovery status %d: %s", status, body)
-		}
-		var generation int64
-		var revoked bool
-		if err := s.db.QueryRow(context.Background(), "SELECT revoked_at IS NOT NULL FROM grants WHERE host_id=$1 AND device_id=$2", s.hostID, device).Scan(&revoked); err != nil {
+	if status, body := s.request(t, http.MethodDelete, "/v1/devices/"+device, s.adminToken); status != http.StatusNoContent {
+		t.Fatalf("revoke status %d: %s", status, body)
+	}
+	var generation int64
+	s.withStoppedDatabase(t, func(db *sql.DB) {
+		var revoked int
+		if err := db.QueryRowContext(context.Background(), "SELECT revoked_at IS NOT NULL FROM grants WHERE host_id=$1 AND device_id=$2", s.hostID, device).Scan(&revoked); err != nil {
 			t.Fatalf("read durable grant revocation: %v", err)
 		}
-		if !revoked {
+		if revoked == 0 {
 			t.Fatal("successful revoke did not persist revoked_at")
 		}
-		if err := s.db.QueryRow(context.Background(), "SELECT revocation_generation FROM devices WHERE device_id=$1", device).Scan(&generation); err != nil {
+		if err := db.QueryRowContext(context.Background(), "SELECT revocation_generation FROM devices WHERE device_id=$1", device).Scan(&generation); err != nil {
 			t.Fatalf("read device revocation generation: %v", err)
 		}
 		if generation < 1 {
 			t.Fatalf("device revocation generation = %d, want a durable fence", generation)
 		}
+	})
+	if err := tryDeviceConnect(s.mqttAddr, device, token); err == nil {
+		t.Fatal("revoked device credential was still accepted")
+	}
 
-		// The fence survives an Access restart and still blocks the credential.
-		// A repeated DELETE is idempotent; the durable state and the rejected
-		// credential are the properties under test.
-		restart(t, s.restartAccess)
-		waitReady(t, s.accessURL)
-		if err := tryDeviceConnect(s.mqttAddr, device, token); err == nil {
-			t.Fatal("revoked device credential was still accepted after restart")
-		}
-		if err := s.db.QueryRow(context.Background(), "SELECT revocation_generation FROM devices WHERE device_id=$1", device).Scan(&generation); err != nil {
+	restart(t, s.restartAccess)
+	waitReady(t, s.accessURL)
+
+	if err := tryDeviceConnect(s.mqttAddr, device, token); err == nil {
+		t.Fatal("revoked device credential was still accepted after restart")
+	}
+	s.withStoppedDatabase(t, func(db *sql.DB) {
+		if err := db.QueryRowContext(context.Background(), "SELECT revocation_generation FROM devices WHERE device_id=$1", device).Scan(&generation); err != nil {
 			t.Fatalf("read generation after restart: %v", err)
 		}
 		if generation < 1 {
@@ -163,9 +125,8 @@ func TestGracefulShutdownAndLogRotation(t *testing.T) {
 	}
 
 	requestID := uniqueID("accept-shutdown")
-	insertRequest(t, s.db, s.hostID, s.devices[0], requestID, "", 3, "host_accepted", time.Now().Add(time.Hour), "published", []byte("durable-body"), nil)
-	t.Cleanup(func() {
-		_, _ = s.db.Exec(context.Background(), "DELETE FROM requests WHERE request_id=$1", requestID)
+	s.withStoppedDatabase(t, func(db *sql.DB) {
+		insertRequest(t, db, s.hostID, s.devices[0], requestID, "", 3, "host_accepted", time.Now().Add(time.Hour), "published", []byte("durable-body"), nil)
 	})
 
 	// Keep a client polling the in-flight request while SIGTERM arrives.
@@ -219,11 +180,14 @@ func TestGracefulShutdownAndLogRotation(t *testing.T) {
 	restart(t, s.startAccess)
 	waitReady(t, s.accessURL)
 
-	var status, body string
-	if err := s.db.QueryRow(context.Background(), "SELECT status, encode(request_body, 'escape') FROM requests WHERE request_id=$1", requestID).Scan(&status, &body); err != nil {
-		t.Fatalf("read durable request: %v", err)
-	}
-	if status != "host_accepted" || body != "durable-body" {
-		t.Fatalf("shutdown changed in-flight state: status=%q body=%q", status, body)
-	}
+	s.withStoppedDatabase(t, func(db *sql.DB) {
+		var status string
+		var body []byte
+		if err := db.QueryRowContext(context.Background(), "SELECT status, request_body FROM requests WHERE request_id=$1", requestID).Scan(&status, &body); err != nil {
+			t.Fatalf("read durable request: %v", err)
+		}
+		if status != "host_accepted" || !bytes.Equal(body, []byte("durable-body")) {
+			t.Fatalf("shutdown changed in-flight state: status=%q body=%q", status, body)
+		}
+	})
 }

@@ -1,5 +1,4 @@
-// Settings and about: localized versions, language note, staging/fixture
-// indicators, data location, and confirmed forget/revoke actions.
+// User settings, support, and a Debug-only developer tools entry.
 
 import SwiftUI
 
@@ -9,7 +8,6 @@ struct SettingsView: View {
     let account: AccountSettingsModel?
     let operations: OperationRecoveryModel?
     let cloud: CloudSignInModel?
-    let dataPath: String
     let serviceSelection: ServiceSelectionContext
     /// Authoritative Host status for the default-computer list.
     let hostConnectivity: HostConnectivityModel
@@ -18,8 +16,10 @@ struct SettingsView: View {
     let setReasoningVisible: (Bool) -> AppErrorCode?
     let onSignOutCloud: () -> Void
     let onAddHost: () -> Void
+    var onDeveloperTools: () -> Void = {}
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.runtimeDisplayContext) private var runtimeDisplayContext
     /// The destructive action awaiting confirmation, owned by the model.
     private var pendingAction: SettingsAction? { settings.state.pendingConfirmation }
     @State private var reasoningErrorKey: L10nKey?
@@ -28,134 +28,6 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section(L10n.settingsAbout.key) {
-                    LabeledContent(L10n.settingsCoreRevision.key) {
-                        Text(verbatim: settings.coreRevision)
-                            .font(.footnote.monospaced())
-                            .accessibilityIdentifier("settings.coreRevision")
-                    }
-                    LabeledContent(L10n.settingsAppVersion.key) {
-                        Text(verbatim: settings.appVersion)
-                            .accessibilityIdentifier("settings.appVersion")
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(L10n.settingsLanguage.key)
-                        Text(L10n.settingsLanguageNote.key)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityIdentifier("settings.languageNote")
-                }
-
-                Section {
-                    if settings.isStaging {
-                        Label(L10n.settingsStaging.key, systemImage: "flag")
-                            .accessibilityIdentifier("settings.staging")
-                    }
-                    if settings.isFixtureBacked {
-                        Label(L10n.settingsFixtureData.key, systemImage: "shippingbox")
-                            .accessibilityIdentifier("settings.fixtureData")
-                    }
-                    if let statusKey = settings.statusKey {
-                        Text(statusKey.key)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .accessibilityIdentifier("settings.status")
-                    }
-                    if let errorKey = settings.errorKey {
-                        Text(errorKey.key)
-                            .font(.footnote)
-                            .foregroundStyle(.red)
-                            .accessibilityIdentifier("settings.error")
-                    }
-                }
-
-                Section(L10n.settingsData.key) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(L10n.settingsStorage.key)
-                        Text(verbatim: dataPath)
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
-                        Text(L10n.settingsStorageNote.key)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityIdentifier("settings.dataPath")
-                }
-
-                Section {
-                    Button(role: .destructive) {
-                        settings.requestConfirmation(.forgetDevice)
-                    } label: {
-                        Text(L10n.settingsForget.key)
-                    }
-                    .disabled(settings.isBusy)
-                    .accessibilityIdentifier("settings.forget")
-
-                    Button(role: .destructive) {
-                        settings.requestConfirmation(.revokeDevice)
-                    } label: {
-                        Text(L10n.settingsRevoke.key)
-                    }
-                    .disabled(settings.isBusy)
-                    .accessibilityIdentifier("settings.revoke")
-                }
-
-                Section(L10n.settingsAppSection.key) {
-                    Toggle(
-                        L10n.settingsReasoning.key,
-                        isOn: Binding(
-                            get: { reasoningVisible },
-                            set: { visible in
-                                if let code = setReasoningVisible(visible) {
-                                    reasoningErrorKey = L10nKey.errorKey(for: code)
-                                } else {
-                                    reasoningErrorKey = nil
-                                }
-                            }
-                        )
-                    )
-                    .accessibilityIdentifier("settings.reasoning")
-                    Text(L10n.settingsReasoningNote.key)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    if let reasoningErrorKey {
-                        Text(reasoningErrorKey.key)
-                            .font(.footnote)
-                            .foregroundStyle(.red)
-                            .accessibilityIdentifier("settings.reasoningError")
-                    }
-                }
-
-                SettingsOperationsView(model: operations)
-
-                Section(L10n.settingsLogs.key) {
-                    if let url = settings.state.logExport.fileURL {
-                        ShareLink(item: url) {
-                            Text(L10n.settingsShareLogs.key)
-                        }
-                        .accessibilityIdentifier("settings.shareLogs")
-                    } else {
-                        Button {
-                            settings.prepareLogExport()
-                        } label: {
-                            Text(L10n.settingsExportLogs.key)
-                        }
-                        .disabled(settings.state.logExport == .preparing)
-                        .accessibilityIdentifier("settings.exportLogs")
-                    }
-                    Text(L10n.settingsExportLogsNote.key)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-
-
-                Section {
-                    ServiceSelectionView(showsStandaloneCA: true, context: serviceSelection)
-                }
-
                 if let cloud = cloud {
                     Section(L10n.cloudSettingsTitle.key) {
                         if let account = cloud.account {
@@ -194,9 +66,12 @@ struct SettingsView: View {
 
                 SettingsAccountView(
                     account: account,
-                    hostConnectivity: hostConnectivity,
-                    showDiagnostics: $showDiagnostics
+                    hostConnectivity: hostConnectivity
                 )
+
+                Section {
+                    ServiceSelectionView(showsStandaloneCA: true, context: serviceSelection)
+                }
 
                 Section(L10n.hostsTitle.key) {
                     Button {
@@ -213,6 +88,121 @@ struct SettingsView: View {
                     .accessibilityIdentifier("settings.addHost")
                 }
 
+                Section {
+                    if let statusKey = settings.statusKey {
+                        Text(statusKey.key)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("settings.status")
+                    }
+                    if let errorKey = settings.errorKey {
+                        Text(errorKey.key)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                            .accessibilityIdentifier("settings.error")
+                    }
+                }
+
+                Section(L10nKey.settingsStatusDeviceAccess.key) {
+                    Button(role: .destructive) {
+                        settings.requestConfirmation(.forgetDevice)
+                    } label: {
+                        Text(L10n.settingsForget.key)
+                    }
+                    .disabled(settings.isBusy)
+                    .accessibilityIdentifier("settings.forget")
+
+                    Button(role: .destructive) {
+                        settings.requestConfirmation(.revokeDevice)
+                    } label: {
+                        Text(L10n.settingsRevoke.key)
+                    }
+                    .disabled(settings.isBusy)
+                    .accessibilityIdentifier("settings.revoke")
+                }
+
+                Section(L10n.settingsAppSection.key) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(L10n.settingsLanguage.key)
+                        Text(L10n.settingsLanguageNote.key)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("settings.languageNote")
+                    Toggle(
+                        L10n.settingsReasoning.key,
+                        isOn: Binding(
+                            get: { reasoningVisible },
+                            set: { visible in
+                                if let code = setReasoningVisible(visible) {
+                                    reasoningErrorKey = L10nKey.errorKey(for: code)
+                                } else {
+                                    reasoningErrorKey = nil
+                                }
+                            }
+                        )
+                    )
+                    .accessibilityIdentifier("settings.reasoning")
+                    Text(L10n.settingsReasoningNote.key)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    if let reasoningErrorKey {
+                        Text(reasoningErrorKey.key)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                            .accessibilityIdentifier("settings.reasoningError")
+                    }
+                }
+
+                SettingsDiagnosticsSection(showDiagnostics: $showDiagnostics)
+
+                if operations != nil {
+                    SettingsOperationsView(model: operations)
+                }
+
+                Section(L10n.settingsLogs.key) {
+                    if let url = settings.state.logExport.fileURL {
+                        ShareLink(item: url) {
+                            Text(L10n.settingsShareLogs.key)
+                        }
+                        .accessibilityIdentifier("settings.shareLogs")
+                    } else {
+                        Button {
+                            settings.prepareLogExport()
+                        } label: {
+                            Text(L10n.settingsExportLogs.key)
+                        }
+                        .disabled(settings.state.logExport == .preparing)
+                        .accessibilityIdentifier("settings.exportLogs")
+                    }
+                    Text(L10n.settingsExportLogsNote.key)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
+
+                Section(L10n.settingsAbout.key) {
+                    LabeledContent(L10n.settingsAppVersion.key) {
+                        Text(verbatim: settings.appVersion)
+                            .accessibilityIdentifier("settings.appVersion")
+                    }
+                }
+
+                #if DEBUG
+                Section(DeveloperText.section) {
+                    Button(action: onDeveloperTools) {
+                        HStack {
+                            Label(DeveloperText.title, systemImage: "hammer")
+                            Spacer()
+                            Text("DEBUG").font(.caption.weight(.semibold))
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityIdentifier("settings.developer")
+                }
+                #endif
+
             }
             .navigationTitle(L10n.settingsTitle.key)
             .inlineNavigationTitle()
@@ -226,6 +216,11 @@ struct SettingsView: View {
             }
             .sheet(isPresented: $showDiagnostics) {
                 DiagnosticsView(model: diagnostics)
+                    .modifier(RuntimeContextMarker(
+                        environment: runtimeDisplayContext.environment,
+                        isFixture: runtimeDisplayContext.isFixture,
+                        hidesDeveloperStatus: runtimeDisplayContext.hidesDeveloperStatus
+                    ))
                     .privacyShieldFromEnvironment()
             }
             .alert(

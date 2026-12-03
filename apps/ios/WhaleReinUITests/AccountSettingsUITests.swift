@@ -22,15 +22,13 @@ final class AccountSettingsUITests: WhaleReinUITestCase {
     private func openSettings() {
         launchAndOpenConversation(scenario: "conversation.cloud-account")
         tap(waitFor("conversation.settings"))
-        XCTAssertTrue(waitFor("settings.coreRevision").exists)
+        XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 10))
     }
 
-    func testLocalEnvironmentIsVisibleInDebugSettings() {
+    func testFixtureEnvironmentIsIdentifiedInDeveloperTools() {
         openSettings()
-        XCTAssertTrue(
-            revealInSettings("service.option.cloud-local").waitForExistence(timeout: 10)
-        )
-        XCTAssertTrue(element("service.option.cloud-staging").exists)
+        tap(revealInSettings("settings.developer"))
+        XCTAssertTrue(waitFor("developer.tools.exitFixture").exists)
     }
 
     func testSettingsShowsTypedStatusAndScopedAppSessions() {
@@ -81,7 +79,10 @@ final class AccountSettingsUITests: WhaleReinUITestCase {
 
         // The local app sign-in ends and Core's pending remote sign-out is
         // presented as typed state rather than a confirmed sign-out.
-        let pending = revealInSettings("settings.status.pendingSignOut")
+        let pending = element("settings.status.pendingSignOut")
+        for _ in 0..<10 where !pending.exists {
+            app.swipeDown()
+        }
         XCTAssertTrue(pending.waitForExistence(timeout: 15))
     }
 
@@ -98,21 +99,26 @@ final class AccountSettingsUITests: WhaleReinUITestCase {
         openSettings()
         tap(revealInSettings("settings.diagnostics.open"))
 
+        // The full report is collapsed by default; expanding it must not
+        // reveal private markers.
+        tap(waitFor("diagnostics.fullReport"))
         let preview = waitFor("diagnostics.preview")
-        XCTAssertTrue(preview.label.contains("corr-https-0001"))
+        XCTAssertTrue(preview.label.contains("\"schema\": \"whalerein/v1\""))
+        XCTAssertTrue(preview.label.contains("\"hosts\""))
         XCTAssertFalse(preview.label.contains("inv_SENSITIVE_VALUE"))
         XCTAssertFalse(preview.label.contains("PRIVATE_KEY_MATERIAL"))
 
+        // Sharing opens the system activity sheet directly; cancelling it
+        // leaves the capture shareable and never surfaces private markers.
         tap(waitFor("diagnostics.share"))
-        let alert = app.alerts.firstMatch
-        XCTAssertTrue(alert.waitForExistence(timeout: 10))
-        alert.buttons
-            .matching(NSPredicate(format: "label == %@", "Cancel"))
-            .firstMatch
-            .tap()
-
-        let status = waitFor("diagnostics.status")
-        XCTAssertTrue(status.label.contains("cancelled"))
+        let activity = app.otherElements["ActivityListView"]
+        XCTAssertTrue(activity.waitForExistence(timeout: 10))
+        if app.buttons["Close"].waitForExistence(timeout: 2) {
+            app.buttons["Close"].tap()
+        } else {
+            app.swipeDown()
+        }
+        XCTAssertTrue(waitFor("diagnostics.share").waitForExistence(timeout: 10))
     }
 
     func testRevokeAndForgetHaveDistinctConfirmations() {

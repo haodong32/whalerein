@@ -14,6 +14,38 @@
     },
     {
       "appearances" : [
+        { "appearance" : "luminosity", "value" : "light" },
+        { "appearance" : "contrast", "value" : "high" }
+      ],
+      "color" : {
+        "color-space" : "srgb",
+        "components" : {
+          "alpha" : "1.000",
+          "blue" : "0.450",
+          "green" : "0.270",
+          "red" : "0.080"
+        }
+      },
+      "idiom" : "universal"
+    },
+    {
+      "appearances" : [
+        { "appearance" : "luminosity", "value" : "dark" },
+        { "appearance" : "contrast", "value" : "high" }
+      ],
+      "color" : {
+        "color-space" : "srgb",
+        "components" : {
+          "alpha" : "1.000",
+          "blue" : "0.950",
+          "green" : "0.750",
+          "red" : "0.480"
+        }
+      },
+      "idiom" : "universal"
+    },
+    {
+      "appearances" : [
         {
           "appearance" : "luminosity",
           "value" : "dark"

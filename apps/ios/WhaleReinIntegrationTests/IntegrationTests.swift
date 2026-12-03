@@ -1181,6 +1181,79 @@ extension IntegrationTestCase {
 // MARK: - AC-10 device lifecycle
 
 extension IntegrationTestCase {
+    #if DEBUG
+    func testDeveloperFixtureRoundTripPreservesLiveState() async throws {
+        let environment = try environment()
+        let live = try await makeLive(environment)
+        _ = try await live.pairFreshInvitation()
+        _ = try await live.waitForHost()
+
+        let draft = "fixture isolation draft"
+        try await live.service.saveDraft(hostId: environment.hostId, sessionId: environment.sessionId, text: draft)
+        let configurationURL = AppStorageLocations.appConfigurationURL(in: live.dataDirectory)
+        let preferenceDirectory = live.dataDirectory.appendingPathComponent("ui-preferences")
+        try FileManager.default.createDirectory(at: preferenceDirectory, withIntermediateDirectories: true)
+        let preferences = PreferencesStore(directory: preferenceDirectory)
+        preferences.update {
+            $0.paired = true
+            $0.lastHostId = environment.hostId
+            $0.lastSessionId = environment.sessionId
+        }
+        let log = AppLog(
+            store: AppLogStore(
+                directory: live.dataDirectory.appendingPathComponent("ui-log"),
+                exportDirectory: live.dataDirectory.appendingPathComponent("ui-log-export")
+            ),
+            appVersion: "integration"
+        )
+        let service = try XCTUnwrap(live.service)
+        let shell = AppShellModel(
+            service: service, preferences: preferences, dataDirectory: live.dataDirectory,
+            options: LaunchOptions(), appLog: log
+        )
+        let appEnvironment = AppEnvironment(
+            appVersion: "integration", dataDirectory: live.dataDirectory, scenario: .normal,
+            clock: SystemClock(), uuid: { UUID() }, configuration: nil, activeInstance: nil,
+            usesFixtures: false, serviceFactory: { _ in service }, preferencesFactory: { _, _ in preferences }
+        )
+        let previousLog = AppLog.shared
+        defer {
+            log.close()
+            AppLog.install(previousLog)
+        }
+        AppLog.install(log)
+        let runtime = AppRuntime(environment: appEnvironment, legacy: shell, liveLog: log)
+        await runtime.start()
+        let _: Bool = try await waitUntil(timeout: 30) {
+            runtime.legacy.conversation?.draft == draft ? true : nil
+        }
+        let configuration = try Data(contentsOf: configurationURL)
+        let keychainItems = try live.keychain.itemCount()
+
+        let scenario = try XCTUnwrap(ScenarioCatalog.scenario(id: "onboarding.unpaired"))
+        let entered = await runtime.apply(scenario)
+        XCTAssertTrue(entered)
+        XCTAssertEqual(try Data(contentsOf: configurationURL), configuration)
+        XCTAssertEqual(try live.keychain.itemCount(), keychainItems)
+        let savedDraft = try await service.loadDraft(hostId: environment.hostId, sessionId: environment.sessionId)
+        XCTAssertEqual(savedDraft, draft)
+
+        await runtime.exitFixture()
+        await runtime.start()
+        let _: Bool = try await waitUntil(timeout: 30) {
+            guard let conversation = runtime.legacy.conversation,
+                  conversation.hostId == environment.hostId,
+                  conversation.sessionId == environment.sessionId,
+                  conversation.draft == draft else { return nil }
+            return true
+        }
+        let restored = try XCTUnwrap(runtime.legacy.conversation)
+        restored.close()
+        await restored.closeDraftFlushTask?.value
+        runtime.legacy.connectivity.stopMonitoring()
+    }
+    #endif
+
     func testAC10_sameDeviceRestart() async throws {
         let environment = try environment()
         let live = try await makeLive(environment)

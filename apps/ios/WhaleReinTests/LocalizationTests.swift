@@ -24,6 +24,44 @@ struct LocalizationTests {
         #expect(bundle(for: "zh-Hans") != nil, "zh-Hans.lproj missing from the app bundle")
     }
 
+    #if DEBUG
+    @Test("developer tools are localized in both supported languages")
+    func developerToolsTranslations() throws {
+        let keys = [
+            "section", "title", "fixture", "exitFixture", "environment", "configurationUnavailable",
+            "information", "fixtureError", "switchEnvironment", "fixtureData", "resetFixture",
+            "resetFixtureConfirm", "build", "currentScenario", "galleryTitle", "searchScenarios",
+            "opensScenario", "stagingBuild", "continueApp", "retryStartup", "startupLoading", "restoringLive",
+            "cleanupError"
+        ]
+        for language in ["en", "zh-Hans"] {
+            let localized = try #require(bundle(for: language))
+            for suffix in keys {
+                let key = "developer.\(suffix)"
+                let text = localized.localizedString(forKey: key, value: nil, table: "Developer")
+                #expect(!text.isEmpty && text != key, "Missing \(language) translation for \(key)")
+            }
+            for scenario in ScenarioCatalog.all {
+                for suffix in ["title", "notes"] {
+                    let key = "scenario.\(scenario.id).\(suffix)"
+                    let text = localized.localizedString(forKey: key, value: nil, table: "Developer")
+                    #expect(!text.isEmpty && text != key, "Missing \(language) translation for \(key)")
+                }
+            }
+            for category in Scenario.Category.allCases {
+                let key = "scenario.category.\(category.rawValue)"
+                #expect(localized.localizedString(forKey: key, value: nil, table: "Developer") != key)
+            }
+            for entry in ScenarioEntry.allCases {
+                let key = "scenario.entry.\(entry.rawValue)"
+                #expect(localized.localizedString(forKey: key, value: nil, table: "Developer") != key)
+            }
+            let format = localized.localizedString(forKey: "developer.opensScenario", value: nil, table: "Developer")
+            #expect(format.contains("%@"))
+        }
+    }
+    #endif
+
     @Test("every key is translated in both languages")
     func completeness() throws {
         guard let en = bundle(for: "en"), let zh = bundle(for: "zh-Hans") else {

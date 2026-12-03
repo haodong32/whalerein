@@ -130,8 +130,8 @@ extension AppShellModel {
     func deviceDidReset() {
         // The device state is gone, so the persisted redacted log and any
         // staging snapshot go with it. Core owns its own diagnostic journal.
-        AppLog.shared.discardExportStaging()
-        AppLog.shared.reset()
+        appLog.discardExportStaging()
+        appLog.reset()
         Task { try? await service.clearDiagnostics() }
         conversation?.close()
         conversation = nil

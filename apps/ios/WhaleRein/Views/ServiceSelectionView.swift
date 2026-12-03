@@ -10,6 +10,7 @@ import UniformTypeIdentifiers
 
 struct ServiceSelectionView: View {
     var showsStandaloneCA = false
+    var showsDeveloperOptions = false
     let context: ServiceSelectionContext
 
     private var configuration: AppConfigurationStore? { context.configuration }
@@ -23,15 +24,33 @@ struct ServiceSelectionView: View {
     @State private var isImportingLocalCA = false
     @State private var errorKey: L10nKey?
 
+    @ViewBuilder
     var body: some View {
+        #if DEBUG
+        if context.isFixture && configuration != nil {
+            FixtureServiceNotice(context: context)
+        } else {
+            serviceContent
+        }
+        #else
+        serviceContent
+        #endif
+    }
+
+    @ViewBuilder
+    private var serviceContent: some View {
         if configuration != nil {
             VStack(alignment: .leading, spacing: 10) {
                 Text(L10n.serviceSelectionTitle.key)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("service.selection")
-                activeRow
-                ForEach(context.options) { option in
+                LabeledContent(L10n.serviceActive.key) {
+                    Text(context.activeLabel).accessibilityIdentifier("service.active")
+                }
+                ForEach(context.options.filter {
+                    showsDeveloperOptions || ($0.environment != .staging && $0.environment != .local)
+                }) { option in
                     optionRow(option)
                 }
                 if isSwitching {
@@ -56,7 +75,7 @@ struct ServiceSelectionView: View {
                 if showsStandaloneCA, let instance = context.standalone {
                     standaloneCASection(instance)
                 }
-                if AppConfigurationStore.defaultShowsLocal, let local = context.local {
+                if showsDeveloperOptions, AppConfigurationStore.defaultShowsLocal, let local = context.local {
                     localCASection(local)
                 }
             }
@@ -90,22 +109,9 @@ struct ServiceSelectionView: View {
             ) { result in
                 importLocalCA(result)
             }
+        } else {
+            ServiceConfigurationFailureView(retry: context.retryConfiguration)
         }
-    }
-
-    private var activeRow: some View {
-        LabeledContent(L10n.serviceActive.key) {
-            Text(activeLabel)
-                .accessibilityIdentifier("service.active")
-        }
-    }
-
-    private var activeLabel: String {
-        let id = activeInstance?.id ?? configuration?.configuration.activeInstanceID ?? ""
-        if let option = context.options.first(where: { $0.id == id }) {
-            return option.titleKey.string
-        }
-        return id
     }
 
     private func optionRow(_ option: AppServiceOption) -> some View {

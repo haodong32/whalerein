@@ -12,6 +12,12 @@ extension AppShellModel {
     @discardableResult
     func switchInstance(id: String, force: Bool = false) async -> AppErrorCode? {
         guard let configuration, let serviceFactory else { return .configuration }
+        #if !DEBUG
+        if let instance = configuration.instances.first(where: { $0.id == id }),
+           instance.environment == .staging || instance.environment == .local {
+            return .unsupportedCapability
+        }
+        #endif
         guard !isSwitchingInstance else { return .conflict }
         guard force || id != activeInstance?.id else { return nil }
         isSwitchingInstance = true
@@ -66,6 +72,7 @@ extension AppShellModel {
         case .existing(let instanceID):
             return await switchInstance(id: instanceID)
         case .createStaging:
+            #if DEBUG
             let input = AppInstanceInput(
                 id: "cloud-staging",
                 service: .cloud,
@@ -79,11 +86,18 @@ extension AppShellModel {
                 return reportInstanceError(error)
             }
             return await switchInstance(id: "cloud-staging")
+            #else
+            return .unsupportedCapability
+            #endif
         case .createLocal:
+            #if DEBUG
             // Local needs an imported mkcert root bundle; the selector collects
             // it before calling `enableLocal`. Creating the instance here would
             // fail Core validation with a generic configuration error.
             return reportInstanceError(SessionServiceError(.configuration))
+            #else
+            return .unsupportedCapability
+            #endif
         }
     }
 
@@ -91,6 +105,7 @@ extension AppShellModel {
     /// it. An invalid bundle leaves the previous document and trust unchanged.
     @discardableResult
     func enableLocal(pem: String) async -> AppErrorCode? {
+        #if DEBUG
         guard let configuration else { return .configuration }
         do {
             try configuration.enableLocal(pem: pem)
@@ -99,10 +114,14 @@ extension AppShellModel {
         }
         // Creating the instance is an explicit selection, not a refresh.
         return await switchInstance(id: "cloud-local", force: true)
+        #else
+        return .unsupportedCapability
+        #endif
     }
 
     @discardableResult
     func removeLocalCA() async -> AppErrorCode? {
+        #if DEBUG
         guard let configuration,
               let local = configuration.instances.first(where: { $0.isLocal }) else {
             return nil
@@ -124,6 +143,9 @@ extension AppShellModel {
             return reportInstanceError(error)
         }
         return nil
+        #else
+        return .unsupportedCapability
+        #endif
     }
 
     /// Imports a validated private CA for the Standalone instance. An invalid
@@ -204,8 +226,9 @@ extension AppShellModel {
             preferences: preferences,
             dataDirectory: dataDirectory,
             isStaging: options.staging || instance?.environment == .staging,
-            isFixtureBacked: service is FixtureSessionService,
-            onDeviceReset: {}
+            isFixtureBacked: Self.isFixtureService(service),
+            onDeviceReset: {},
+            appLog: appLog
         )
         self.sessionManagement = Self.makeManagementModel(service: service)
         let available = !(service is UnavailableSessionService)
@@ -244,12 +267,14 @@ extension AppShellModel {
     /// tests can cover the app-side sign-in flow. Live builds always use the
     /// real authentication session.
     func authenticator(options: LaunchOptions) -> any CloudWebAuthenticator {
+        #if DEBUG
         if case .fixtures = options.serviceMode {
             if options.cloudSystemSheet {
                 return WebAuthenticationSessionRunner()
             }
             return FixtureCloudAuthenticator(cancels: options.cloudCancelSheet)
         }
+        #endif
         return WebAuthenticationSessionRunner()
     }
 

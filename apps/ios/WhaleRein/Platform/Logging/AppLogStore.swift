@@ -1,6 +1,6 @@
 // Bounded, persistent, redacted app log storage.
 //
-// One store per process. Records are appended off the main thread, flushed
+// One store per live or fixture log scope. Records are appended off the main thread, flushed
 // periodically and on background, and pruned on launch. The store never
 // uploads anything: export writes an app-private snapshot and the Settings
 // screen opens the system share sheet for it.
@@ -33,6 +33,7 @@ final class AppLogStore: @unchecked Sendable {
     private let directory: URL
     private let bounds: Bounds
     private let fileManager: FileManager
+    private let exportDirectory: URL
     private let now: @Sendable () -> Date
     private let lock = NSLock()
     private let writer: DispatchQueue
@@ -43,17 +44,21 @@ final class AppLogStore: @unchecked Sendable {
     private var droppedRecords = 0
     private var writeFailures = 0
     private var lastPrune: Date
+    private var isClosed = false
 
     init(
         directory: URL,
         bounds: Bounds = .default,
         fileManager: FileManager = .default,
+        exportDirectory: URL? = nil,
         now: @escaping @Sendable () -> Date = { Date() },
         writer: DispatchQueue = DispatchQueue(label: "whalerein.applog.writer", qos: .utility)
     ) {
         self.directory = directory
         self.bounds = bounds
         self.fileManager = fileManager
+        self.exportDirectory = exportDirectory ?? fileManager.temporaryDirectory
+            .appendingPathComponent("WhaleReinLogExport", isDirectory: true)
         self.now = now
         self.writer = writer
         self.lastPrune = .distantPast
@@ -78,6 +83,10 @@ final class AppLogStore: @unchecked Sendable {
         let text = String(decoding: line, as: UTF8.self)
 
         lock.lock()
+        guard !isClosed else {
+            lock.unlock()
+            return
+        }
         buffer.append(text)
         bufferBytes += line.count
         var dropped = 0
@@ -102,6 +111,12 @@ final class AppLogStore: @unchecked Sendable {
         }
     }
 
+    /// Stop accepting records before an isolated fixture root is removed.
+    func close() {
+        lock.locked { isClosed = true }
+        flush()
+    }
+
     /// Deletes every segment and clears the in-memory buffer.
     func reset() {
         writer.sync { [weak self] in
@@ -119,9 +134,9 @@ final class AppLogStore: @unchecked Sendable {
     /// Writes the bounded, redacted snapshot to an app-private staging file and
     /// returns its URL. Replaces any previous staging file.
     func exportSnapshot() throws -> URL {
+        guard !lock.locked({ isClosed }) else { throw StoreError.ioFailure }
         flush()
-        let staging = fileManager.temporaryDirectory
-            .appendingPathComponent("WhaleReinLogExport", isDirectory: true)
+        let staging = exportDirectory
         try? fileManager.removeItem(at: staging)
         try fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
         let target = staging.appendingPathComponent("whalerein-log.jsonl")
@@ -133,8 +148,7 @@ final class AppLogStore: @unchecked Sendable {
 
     /// Removes the staging directory after sharing completes or at next launch.
     func discardExportStaging() {
-        let staging = fileManager.temporaryDirectory
-            .appendingPathComponent("WhaleReinLogExport", isDirectory: true)
+        let staging = exportDirectory
         try? fileManager.removeItem(at: staging)
     }
 

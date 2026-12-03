@@ -31,6 +31,8 @@ final class ConversationOutgoingStore {
         if let active, active.outgoingScope == scope {
             if let receipt {
                 active.settlePendingSend(localID: localID, receipt: receipt)
+            } else if submission != nil {
+                active.failPendingSend(localID: localID)
             } else {
                 active.removePendingSend(localID: localID)
             }

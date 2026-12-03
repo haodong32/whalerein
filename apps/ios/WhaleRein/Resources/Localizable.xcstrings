@@ -1,6 +1,28 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "%@": {},
+    "%@, %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "new",
+            "value": "%1$@, %2$@"
+          }
+        }
+      }
+    },
+    "%@: %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "new",
+            "value": "%1$@: %2$@"
+          }
+        }
+      }
+    },
+    "%@%%": {},
     "app.name": {
       "extractionState": "manual",
       "localizations": {
@@ -18,23 +40,6 @@
         }
       }
     },
-    "approval.allowOnce": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Allow Once"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "允许一次"
-          }
-        }
-      }
-    },
     "approval.allowed": {
       "extractionState": "manual",
       "localizations": {
@@ -48,6 +53,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "已允许一次"
+          }
+        }
+      }
+    },
+    "approval.allowOnce": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allow Once"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "允许一次"
           }
         }
       }
@@ -868,6 +890,40 @@
         }
       }
     },
+    "cloud.signedInAs": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Signed in as %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已登录为 %@"
+          }
+        }
+      }
+    },
+    "cloud.signedOut": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not signed in"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未登录"
+          }
+        }
+      }
+    },
     "cloud.signIn": {
       "extractionState": "manual",
       "localizations": {
@@ -881,6 +937,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "登录 WhaleRein 云服务"
+          }
+        }
+      }
+    },
+    "cloud.signingIn": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Signing in…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在登录…"
           }
         }
       }
@@ -932,57 +1005,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "已在本地退出登录。远程退出仍在等待，将自动重试。"
-          }
-        }
-      }
-    },
-    "cloud.signedInAs": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Signed in as %@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已登录为 %@"
-          }
-        }
-      }
-    },
-    "cloud.signedOut": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Not signed in"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "未登录"
-          }
-        }
-      }
-    },
-    "cloud.signingIn": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Signing in…"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在登录…"
           }
         }
       }
@@ -1157,6 +1179,176 @@
         }
       }
     },
+    "composer.attachments": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add attachment"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添加附件"
+          }
+        }
+      }
+    },
+    "composer.attachmentsUnavailable": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sending attachments is not available yet."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂不支持发送附件。"
+          }
+        }
+      }
+    },
+    "composer.camera": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Take photo"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拍照"
+          }
+        }
+      }
+    },
+    "composer.file": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose file"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择文件"
+          }
+        }
+      }
+    },
+    "composer.permissions": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permissions"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "权限偏好"
+          }
+        }
+      }
+    },
+    "composer.permissionsUnavailable": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permissions unavailable"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "权限不可用"
+          }
+        }
+      }
+    },
+    "composer.photo": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose photo"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择图片"
+          }
+        }
+      }
+    },
+    "composer.reasoning": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reasoning effort"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "思考强度"
+          }
+        }
+      }
+    },
+    "composer.reasoningUnavailable": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reasoning effort is unavailable."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "思考强度不可用。"
+          }
+        }
+      }
+    },
+    "composer.sessionOptions": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Session options"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话选项"
+          }
+        }
+      }
+    },
     "conversation.attachment": {
       "extractionState": "manual",
       "localizations": {
@@ -1293,23 +1485,6 @@
         }
       }
     },
-    "conversation.attachment.exportFailed": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Export failed."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "导出失败。"
-          }
-        }
-      }
-    },
     "conversation.attachment.exported": {
       "extractionState": "manual",
       "localizations": {
@@ -1323,6 +1498,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "已导出"
+          }
+        }
+      }
+    },
+    "conversation.attachment.exportFailed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Export failed."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导出失败。"
           }
         }
       }
@@ -1578,6 +1770,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "正在重新连接"
+          }
+        }
+      }
+    },
+    "conversation.continueLoading": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Continue Loading"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "继续加载"
+          }
+        }
+      }
+    },
+    "conversation.controls": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Session controls"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话控制"
           }
         }
       }
@@ -1935,23 +2161,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "跳到最新"
-          }
-        }
-      }
-    },
-    "conversation.continueLoading": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Continue Loading"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "继续加载"
           }
         }
       }
@@ -3299,23 +3508,6 @@
         }
       }
     },
-    "error.unauthorized": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "This iPhone is not authorized for this Host. Pair again to continue."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "此 iPhone 未获此 Host 授权。请重新配对以继续。"
-          }
-        }
-      }
-    },
     "error.revoked": {
       "extractionState": "manual",
       "localizations": {
@@ -3380,6 +3572,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "Host 未及时响应。"
+          }
+        }
+      }
+    },
+    "error.unauthorized": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This iPhone is not authorized for this Host. Pair again to continue."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此 iPhone 未获此 Host 授权。请重新配对以继续。"
           }
         }
       }
@@ -3877,6 +4086,7 @@
         }
       }
     },
+    "Local": {},
     "model.defaultEffectDisclosure": {
       "extractionState": "manual",
       "localizations": {
@@ -5744,6 +5954,23 @@
         }
       }
     },
+    "service.switching": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switching…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在切换…"
+          }
+        }
+      }
+    },
     "service.switchMessage": {
       "extractionState": "manual",
       "localizations": {
@@ -5778,23 +6005,6 @@
         }
       }
     },
-    "service.switching": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Switching…"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在切换…"
-          }
-        }
-      }
-    },
     "sessions.archived": {
       "extractionState": "manual",
       "localizations": {
@@ -5808,23 +6018,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "已归档"
-          }
-        }
-      }
-    },
-    "sessions.showArchived": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Show archived sessions"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "显示已归档会话"
           }
         }
       }
@@ -6488,6 +6681,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "运行中"
+          }
+        }
+      }
+    },
+    "sessions.showArchived": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show archived sessions"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示已归档会话"
           }
         }
       }
@@ -7308,23 +7518,6 @@
         }
       }
     },
-    "settings.fixtureData": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Fixture data"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "示例数据"
-          }
-        }
-      }
-    },
     "settings.forget": {
       "extractionState": "manual",
       "localizations": {
@@ -7433,13 +7626,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Retained operations"
+            "value": "Operation recovery"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "保留的操作"
+            "value": "操作恢复"
           }
         }
       }
@@ -7682,23 +7875,6 @@
         }
       }
     },
-    "settings.staging": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Staging build"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "预发布构建"
-          }
-        }
-      }
-    },
     "settings.status": {
       "extractionState": "manual",
       "localizations": {
@@ -7886,6 +8062,7 @@
         }
       }
     },
+    "Staging": {},
     "switcher.open": {
       "extractionState": "manual",
       "localizations": {
@@ -8086,6 +8263,57 @@
           "stringUnit": {
             "state": "translated",
             "value": "正在等待会话"
+          }
+        }
+      }
+    },
+    "conversation.messageFailed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed to send"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发送失败"
+          }
+        }
+      }
+    },
+    "conversation.messageSending": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sending"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发送中"
+          }
+        }
+      }
+    },
+    "conversation.messageUncertain": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delivery unconfirmed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发送状态待确认"
           }
         }
       }

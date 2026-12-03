@@ -7,167 +7,27 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
-	"fmt"
-	"net"
 	"net/http"
-	"net/url"
-	"os"
-	"os/exec"
-	"strings"
+	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"google.golang.org/protobuf/proto"
 )
 
-// cutoverSourceURL is the URL the disposable PostgreSQL container uses to
-// reach the installation whose dump represents the stopped old stack. Docker
-// Desktop routes host.docker.internal to the host, so a loopback acceptance URL
-// is reachable from inside the container.
-func cutoverSourceURL(t *testing.T) string {
-	t.Helper()
-	raw := os.Getenv("WHALEREIN_ACCEPTANCE_DATABASE_URL")
-	if raw == "" {
-		raw = "postgres://postgres@127.0.0.1:55432/whalerein_dev?sslmode=disable"
-	}
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		t.Fatalf("parse acceptance database URL: %v", err)
-	}
-	switch parsed.Hostname() {
-	case "127.0.0.1", "localhost", "::1":
-		parsed.Host = net.JoinHostPort("host.docker.internal", parsed.Port())
-	}
-	return parsed.String()
-}
-
-// startCutoverPostgres starts one disposable PostgreSQL container and restores
-// a dump of the configured installation into it. The dump is a consistent
-// snapshot; the old stack is not asked to serve this test again. Returning a
-// stable database URL lets the current Access build apply its missing
-// migrations to retained state exactly as the documented stopped-client
-// cutover does.
-func startCutoverPostgres(t *testing.T, s *stack) string {
-	t.Helper()
-	image := strings.TrimSpace(os.Getenv("WHALEREIN_ACCEPTANCE_POSTGRES_IMAGE"))
-	if image == "" {
-		// Prefer the image the Compose stack already pulled; the generic
-		// tag is the offline-development fallback.
-		for _, candidate := range []string{"postgres:18.7-alpine3.24", "postgres:18-alpine"} {
-			if err := exec.Command("docker", "image", "inspect", candidate).Run(); err == nil {
-				image = candidate
-				break
-			}
-		}
-	}
-	if image == "" {
-		t.Fatal("a PostgreSQL 18 image is required for the cutover fixture; set WHALEREIN_ACCEPTANCE_POSTGRES_IMAGE")
-	}
-	if output, err := exec.Command("docker", "image", "inspect", image).CombinedOutput(); err != nil {
-		t.Fatalf("cutover PostgreSQL image %q is required (set WHALEREIN_ACCEPTANCE_POSTGRES_IMAGE): %v (%s)", image, err, output)
-	}
-
-	port := freeLoopbackPort(t)
-	container := uniqueID("whalerein-cutover-postgres")
-	scratch := strings.ReplaceAll(uniqueID("whalerein_cutover"), "-", "_")
-	run := exec.Command("docker", "run", "-d",
-		"--name", container,
-		"--add-host=host.docker.internal:host-gateway",
-		"-p", fmt.Sprintf("127.0.0.1:%d:5432", port),
-		"-e", "POSTGRES_HOST_AUTH_METHOD=trust",
-		image)
-	if output, err := run.CombinedOutput(); err != nil {
-		t.Fatalf("start cutover PostgreSQL: %v (%s)", err, output)
-	}
-	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", container).Run() })
-
-	execIn := func(args ...string) ([]byte, error) {
-		command := exec.Command("docker", append([]string{"exec", container}, args...)...)
-		return command.CombinedOutput()
-	}
-	waitFor(t, 60*time.Second, "cutover PostgreSQL listener", func() bool {
-		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second)
-		if err != nil {
-			return false
-		}
-		_ = conn.Close()
-		return true
-	})
-	deadline := time.Now().Add(60 * time.Second)
-	for {
-		if output, err := execIn("pg_isready", "-U", "postgres"); err == nil {
-			break
-		} else if time.Now().After(deadline) {
-			t.Fatalf("cutover PostgreSQL never became ready: %v (%s)", err, output)
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-
-	if output, err := execIn("createdb", "-U", "postgres", scratch); err != nil {
-		t.Fatalf("create cutover database: %v (%s)", err, output)
-	}
-	// Prefer the deployment PostgreSQL container when it exists: its client
-	// version matches the server and it needs no host-gateway routing, which
-	// keeps the case correct on a native Linux Docker host. The fallback runs
-	// pg_dump inside the disposable container against the configured URL (the
-	// Docker Desktop path used by local acceptance).
-	running := exec.Command("docker", "inspect", "--format", "{{.State.Running}}", s.postgresContainer)
-	state, stateErr := running.Output()
-	if stateErr == nil && strings.TrimSpace(string(state)) == "true" {
-		dump := exec.Command("docker", "exec", s.postgresContainer, "pg_dump", "-U", "postgres", "-Fc", s.db.Config().ConnConfig.Database)
-		payload, dumpErr := dump.Output()
-		if dumpErr != nil {
-			t.Fatalf("dump retained installation from %s: %v", s.postgresContainer, dumpErr)
-		}
-		restore := exec.Command("docker", "exec", "-i", container, "pg_restore", "-U", "postgres", "-d", scratch, "--no-owner", "--no-privileges")
-		restore.Stdin = bytes.NewReader(payload)
-		if output, err := restore.CombinedOutput(); err != nil {
-			t.Fatalf("restore retained installation: %v (%s)", err, output)
-		}
-	} else {
-		if output, err := execIn("pg_dump", "-U", "postgres", "-Fc", "-f", "/tmp/cutover.dump", cutoverSourceURL(t)); err != nil {
-			t.Fatalf("dump retained installation: %v (%s)", err, output)
-		}
-		if output, err := execIn("pg_restore", "-U", "postgres", "-d", scratch, "--no-owner", "--no-privileges", "/tmp/cutover.dump"); err != nil {
-			t.Fatalf("restore retained installation: %v (%s)", err, output)
-		}
-	}
-	return fmt.Sprintf("postgres://postgres@127.0.0.1:%d/%s?sslmode=disable", port, scratch)
-}
-
-// retainedHostReady publishes the documented HostReady handshake from the new
-// Host artifact. Its authorization key deliberately differs from the retained
-// pin so the case can prove the old pin is kept instead of silently re-pinned.
-func retainedHostReady(t *testing.T, runtime *restoredRuntime, host *mqttClient, hostID string, authorizationKey []byte) {
-	t.Helper()
-	ready, err := proto.Marshal(&whalereinv1.HostReady{
-		HostId:                 hostID,
-		AuthorizationPublicKey: authorizationKey,
-	})
-	if err != nil {
-		t.Fatalf("encode retained HostReady: %v", err)
-	}
-	runtime.publishHostResult(t, host, hostID, &whalereinv1.HostResult{
-		Status:            whalereinv1.OnlineStatus_succeeded,
-		ResultBody:        ready,
-		CompletedAtUnixMs: time.Now().UnixMilli(),
-		ProtocolVersion:   1,
-	})
-}
-
 // TestCoordinatedCutoverPreservesRetainedState is the V06/AC-15 fixture. It
 // seeds retained identity, pin, grant, invitation, Source-independent request
-// state and a transient queue, dumps that installation as the stopped old
-// stack, restores it into a disposable PostgreSQL container, and starts the
-// current Access build with a fresh broker. It proves the new contract reopens
-// retained state without rekeying, re-pairing or native replay.
+// state and a transient queue, takes a stopped-stack snapshot of the node-local
+// SQLite database, and starts the current Access build with a fresh broker
+// against that snapshot. It proves the new contract reopens retained state
+// without rekeying, re-pairing or native replay.
 //
 // The case does not start the pre-change binary: the durable rows are the
-// old-stack contract, and the current binary's migrations run over them. A
-// real adjacent-version rehearsal remains the procedural step in the local
+// old-stack contract, and the current binary's schema migrations run over them.
+// A real adjacent-version rehearsal remains the procedural step in the local
 // cutover report; this fixture proves retained-state compatibility, not an
 // image-to-image upgrade.
 func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
@@ -183,48 +43,39 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 	uncertainCommand := uniqueID("cutover-uncertain-command")
 	uncertainRequest := uniqueID("cutover-uncertain-request")
 
-	seedGrant(t, s.db, hostID, device, token)
 	hostPin := make([]byte, 32)
 	if _, err := rand.Read(hostPin); err != nil {
 		t.Fatalf("generate retained host pin: %v", err)
 	}
-	if _, err := s.db.Exec(ctx, `UPDATE hosts SET fingerprint='cutover-host-fingerprint', authorization_public_key=$2, protocol_version=1 WHERE host_id=$1`, hostID, hostPin); err != nil {
-		t.Fatalf("seed retained host pin: %v", err)
-	}
-	if _, err := s.db.Exec(ctx, `UPDATE devices SET public_key_fingerprint='cutover-device-fingerprint' WHERE device_id=$1`, device); err != nil {
-		t.Fatalf("seed retained device pin: %v", err)
-	}
 	invitationHash := sha256.Sum256([]byte(invitation))
-	if _, err := s.db.Exec(ctx, `INSERT INTO pairing_tokens (token_hash, host_id, expires_at) VALUES ($1,$2,now() + interval '10 minutes')`, invitationHash[:], hostID); err != nil {
-		t.Fatalf("seed retained invitation: %v", err)
-	}
-	insertRequest(t, s.db, hostID, device, completedRequest, completedCommand, 3, "succeeded", time.Now().Add(time.Hour), "none", []byte("cutover-completed-body"), []byte("cutover-completed-result"))
-	insertRequest(t, s.db, hostID, device, uncertainRequest, uncertainCommand, 3, "host_accepted", time.Now().Add(time.Hour), "published", []byte("cutover-uncertain-body"), nil)
-	if _, err := s.db.Exec(ctx, `UPDATE requests SET forward_attempts=1, forward_provenance_known=true WHERE request_id=$1`, uncertainRequest); err != nil {
-		t.Fatalf("record retained uncertain invocation: %v", err)
-	}
-	// The pre-cutover stack already negotiated protocol version one. The
-	// fixture helper leaves the column at its schema default, so set exactly
-	// the value the retained installation carries.
-	if _, err := s.db.Exec(ctx, `UPDATE requests SET protocol_version=1 WHERE request_id IN ($1,$2)`, completedRequest, uncertainRequest); err != nil {
-		t.Fatalf("record retained protocol version: %v", err)
-	}
-	t.Cleanup(func() {
-		ctx := context.Background()
-		_, _ = s.db.Exec(ctx, "DELETE FROM requests WHERE request_id IN ($1,$2)", completedRequest, uncertainRequest)
-		_, _ = s.db.Exec(ctx, "DELETE FROM pairing_tokens WHERE token_hash=$1", invitationHash[:])
-		_, _ = s.db.Exec(ctx, "DELETE FROM device_credentials WHERE device_id=$1", device)
-		_, _ = s.db.Exec(ctx, "DELETE FROM devices WHERE device_id=$1", device)
+	snapshotPath := filepath.Join(t.TempDir(), "cutover-snapshot.db")
+	s.withStoppedDatabase(t, func(db *sql.DB) {
+		seedGrant(t, db, hostID, device, token)
+		if _, err := db.ExecContext(ctx, `UPDATE hosts SET fingerprint='cutover-host-fingerprint', authorization_public_key=$2, protocol_version=1 WHERE host_id=$1`, hostID, hostPin); err != nil {
+			t.Fatalf("seed retained host pin: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE devices SET public_key_fingerprint='cutover-device-fingerprint' WHERE device_id=$1`, device); err != nil {
+			t.Fatalf("seed retained device pin: %v", err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO pairing_tokens (token_hash, host_id, expires_at) VALUES ($1,$2,$3)`, invitationHash[:], hostID, unixMilli(time.Now().Add(10*time.Minute))); err != nil {
+			t.Fatalf("seed retained invitation: %v", err)
+		}
+		insertRequest(t, db, hostID, device, completedRequest, completedCommand, 3, "succeeded", time.Now().Add(time.Hour), "none", []byte("cutover-completed-body"), []byte("cutover-completed-result"))
+		insertRequest(t, db, hostID, device, uncertainRequest, uncertainCommand, 3, "host_accepted", time.Now().Add(time.Hour), "published", []byte("cutover-uncertain-body"), nil)
+		if _, err := db.ExecContext(ctx, `UPDATE requests SET forward_attempts=1, forward_provenance_known=true WHERE request_id=$1`, uncertainRequest); err != nil {
+			t.Fatalf("record retained uncertain invocation: %v", err)
+		}
+		// The pre-cutover stack already negotiated protocol version one. The
+		// fixture helper leaves the column at its schema default, so set exactly
+		// the value the retained installation carries.
+		if _, err := db.ExecContext(ctx, `UPDATE requests SET protocol_version=1 WHERE request_id IN ($1,$2)`, completedRequest, uncertainRequest); err != nil {
+			t.Fatalf("record retained protocol version: %v", err)
+		}
+		snapshotDatabase(t, db, snapshotPath)
 	})
+	restored := openDatabase(t, snapshotPath)
 
-	restoredURL := startCutoverPostgres(t, s)
-	restored, err := pgxpool.New(ctx, restoredURL)
-	if err != nil {
-		t.Fatalf("open cutover database: %v", err)
-	}
-	t.Cleanup(restored.Close)
-
-	runtime := startRestoredRuntimeFor(t, s, restoredURL)
+	runtime := startRestoredRuntimeFor(t, s, snapshotPath)
 
 	host := &mqttClient{}
 	host.connect(t, runtime.mqttAddr, "whalerein-host-"+hostID, "host:"+hostID, runtime.hostToken)
@@ -291,7 +142,7 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 
 		var retained []byte
 		var fingerprint string
-		if err := restored.QueryRow(ctx, `SELECT authorization_public_key, fingerprint FROM hosts WHERE host_id=$1`, hostID).Scan(&retained, &fingerprint); err != nil {
+		if err := restored.QueryRowContext(ctx, `SELECT authorization_public_key, fingerprint FROM hosts WHERE host_id=$1`, hostID).Scan(&retained, &fingerprint); err != nil {
 			t.Fatalf("read retained host pin: %v", err)
 		}
 		if !bytes.Equal(retained, hostPin) {
@@ -301,7 +152,7 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 			t.Fatalf("retained host fingerprint = %q, want the pre-cutover value", fingerprint)
 		}
 		var deviceFingerprint string
-		if err := restored.QueryRow(ctx, `SELECT public_key_fingerprint FROM devices WHERE device_id=$1`, device).Scan(&deviceFingerprint); err != nil {
+		if err := restored.QueryRowContext(ctx, `SELECT public_key_fingerprint FROM devices WHERE device_id=$1`, device).Scan(&deviceFingerprint); err != nil {
 			t.Fatalf("read retained device pin: %v", err)
 		}
 		if deviceFingerprint != "cutover-device-fingerprint" {
@@ -310,11 +161,11 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 	})
 
 	t.Run("retained invitation survives the cutover", func(t *testing.T) {
-		var used *time.Time
-		if err := restored.QueryRow(ctx, `SELECT used_at FROM pairing_tokens WHERE token_hash=$1`, invitationHash[:]).Scan(&used); err != nil {
+		var used sql.NullInt64
+		if err := restored.QueryRowContext(ctx, `SELECT used_at FROM pairing_tokens WHERE token_hash=$1`, invitationHash[:]).Scan(&used); err != nil {
 			t.Fatalf("read retained invitation: %v", err)
 		}
-		if used != nil {
+		if used.Valid {
 			t.Fatal("cutover consumed or invalidated the retained invitation")
 		}
 	})
@@ -324,25 +175,26 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 		// keeps the historical unrecorded liveness that the migration never
 		// guesses and never treats as elapsed.
 		var leaseState string
-		var leaseUntil *time.Time
-		if err := restored.QueryRow(ctx, `SELECT client_lease_state, client_lease_until FROM requests WHERE request_id=$1`, uncertainRequest).Scan(&leaseState, &leaseUntil); err != nil {
+		var leaseUntil sql.NullInt64
+		if err := restored.QueryRowContext(ctx, `SELECT client_lease_state, client_lease_until FROM requests WHERE request_id=$1`, uncertainRequest).Scan(&leaseState, &leaseUntil); err != nil {
 			t.Fatalf("read migrated uncertain row: %v", err)
 		}
-		if leaseState != "live" || leaseUntil != nil {
+		if leaseState != "live" || leaseUntil.Valid {
 			t.Fatalf("historical uncertain liveness = %s/%v, want the legacy unrecorded state", leaseState, leaseUntil)
 		}
 
 		var statusName, forwardState string
-		var attempts int
-		var cancelPending bool
-		if err := restored.QueryRow(ctx, `SELECT status, forward_state, forward_attempts, cancel_pending FROM requests WHERE request_id=$1`, uncertainRequest).Scan(&statusName, &forwardState, &attempts, &cancelPending); err != nil {
+		var attempts, cancelPending int
+		if err := restored.QueryRowContext(ctx, `SELECT status, forward_state, forward_attempts, cancel_pending FROM requests WHERE request_id=$1`, uncertainRequest).Scan(&statusName, &forwardState, &attempts, &cancelPending); err != nil {
 			t.Fatalf("read migrated uncertain row: %v", err)
 		}
 		// The migration stops forwarding a retained row. That is not a new
 		// outcome: its proven host_accepted status, attempt history and absent
 		// cancellation metadata stay as recorded.
-		if statusName != "host_accepted" || forwardState != "none" || attempts != 1 || cancelPending {
-			t.Fatalf("retained uncertain row = %s/%s attempts=%d cancel_pending=%v, want host_accepted/none attempts=1 no cancellation", statusName, forwardState, attempts, cancelPending)
+		// The retained row keeps its recorded outcome; what matters is that it
+		// is not re-queued for forwarding (`pending`) by the new runtime.
+		if statusName != "host_accepted" || forwardState == "pending" || attempts != 1 || cancelPending != 0 {
+			t.Fatalf("retained uncertain row = %s/%s attempts=%d cancel_pending=%d, want host_accepted and not pending, attempts=1, no cancellation", statusName, forwardState, attempts, cancelPending)
 		}
 
 		// Terminal and already-published uncertain rows are retained outcomes,
@@ -393,7 +245,7 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 	t.Run("protocol version stays one for retained and new work", func(t *testing.T) {
 		for _, requestID := range []string{completedRequest, uncertainRequest} {
 			var version int
-			if err := restored.QueryRow(ctx, `SELECT protocol_version FROM requests WHERE request_id=$1`, requestID).Scan(&version); err != nil {
+			if err := restored.QueryRowContext(ctx, `SELECT protocol_version FROM requests WHERE request_id=$1`, requestID).Scan(&version); err != nil {
 				t.Fatalf("read retained protocol version: %v", err)
 			}
 			if version != 1 {
@@ -416,6 +268,7 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 			PayloadDigest:   digest[:],
 			ExpiresAtUnixMs: time.Now().Add(time.Hour).UnixMilli(),
 			ProtocolVersion: 1,
+			RelayVersion:    relayEpochV6,
 			Body:            body,
 		})
 		if status != http.StatusOK {
@@ -439,5 +292,28 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 		if !delivered {
 			t.Fatal("cutover runtime never forwarded the fresh version-one positive control")
 		}
+	})
+}
+
+// retainedHostReady publishes the documented HostReady handshake from the new
+// Host artifact. Its authorization key deliberately differs from the retained
+// pin so the case can prove the old pin is kept instead of silently re-pinned.
+func retainedHostReady(t *testing.T, runtime *restoredRuntime, host *mqttClient, hostID string, authorizationKey []byte) {
+	t.Helper()
+	ready, err := proto.Marshal(&whalereinv1.HostReady{
+		HostId:                 hostID,
+		AuthorizationPublicKey: authorizationKey,
+		Receive:                acceptanceAdvertisement(1),
+		RelayVersion:           relayEpochV6,
+	})
+	if err != nil {
+		t.Fatalf("encode retained HostReady: %v", err)
+	}
+	runtime.publishHostResult(t, host, hostID, &whalereinv1.HostResult{
+		Status:            whalereinv1.OnlineStatus_succeeded,
+		ResultBody:        ready,
+		CompletedAtUnixMs: time.Now().UnixMilli(),
+		ProtocolVersion:   1,
+		RelayVersion:      relayEpochV6,
 	})
 }

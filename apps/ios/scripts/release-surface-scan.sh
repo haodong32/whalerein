@@ -37,7 +37,7 @@ if [[ ! -f "${BINARY}" ]]; then
 fi
 
 # Markers that only exist when the Debug surface is compiled in.
-PATTERN='gallery\.current|gallery\.scenario|conversation\.gallery|-ui-scenario|State gallery|ScenarioCatalog'
+PATTERN='gallery\.current|gallery\.scenario|conversation\.gallery|developer\.open|developer\.gallery|developer\.bootstrap|developer\.fixture\.switchEnvironment|developer\.resetFixture|developer\.tools\.switchEnvironment|settings\.developer|developer\.exitFixture|-ui-scenario|State gallery|ScenarioCatalog|DeveloperToolsView|FixtureSessionService|FixtureCatalog|FixtureCloudAuthenticator|WhaleReinFixtures'
 
 status=0
 if strings -a "${BINARY}" | grep -Eq "${PATTERN}"; then
@@ -50,6 +50,11 @@ fi
 if grep -RIlEq "${PATTERN}" "${APP}" --include='*.json' --include='*.plist' 2>/dev/null; then
   echo "Debug surface leaked into a bundled resource:" >&2
   grep -RIlE "${PATTERN}" "${APP}" --include='*.json' --include='*.plist' | head -10 >&2
+  status=1
+fi
+
+if find "${APP}" \( -name 'Developer.strings' -o -name 'Developer.loctable' \) -print -quit | grep -q .; then
+  echo "Debug localization table leaked into the Release bundle" >&2
   status=1
 fi
 

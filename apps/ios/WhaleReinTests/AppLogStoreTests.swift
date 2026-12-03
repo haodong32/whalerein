@@ -5,6 +5,10 @@ import XCTest
 @testable import WhaleRein
 
 final class AppLogStoreTests: XCTestCase {
+    func testLiveLoggerUsesOneProcessWriter() {
+        XCTAssertTrue(AppLog.live(appVersion: "test") === AppLog.live(appVersion: "test"))
+    }
+
     private var directory: URL!
 
     override func setUpWithError() throws {
@@ -53,6 +57,35 @@ final class AppLogStoreTests: XCTestCase {
         XCTAssertTrue(text.contains("first"))
         XCTAssertTrue(text.contains("second"))
         XCTAssertEqual(text.split(separator: "\n").count, 2)
+    }
+
+    func testFixtureExportUsesItsOwnStagingDirectory() throws {
+        let liveExport = directory.appendingPathComponent("live-export", isDirectory: true)
+        let fixtureExport = directory.appendingPathComponent("fixture-export", isDirectory: true)
+        try FileManager.default.createDirectory(at: liveExport, withIntermediateDirectories: true)
+        let sentinel = liveExport.appendingPathComponent("sentinel")
+        try Data("live".utf8).write(to: sentinel)
+        let store = AppLogStore(
+            directory: directory.appendingPathComponent("fixture-log", isDirectory: true),
+            exportDirectory: fixtureExport
+        )
+        store.append(makeRecord("fixture"))
+        let exported = try store.exportSnapshot()
+        XCTAssertEqual(exported.deletingLastPathComponent(), fixtureExport)
+        store.discardExportStaging()
+        XCTAssertEqual(try Data(contentsOf: sentinel), Data("live".utf8))
+    }
+
+    func testClosedFixtureLogDoesNotRecreateItsDirectory() throws {
+        let logs = directory.appendingPathComponent("fixture-log", isDirectory: true)
+        let store = AppLogStore(directory: logs, exportDirectory: directory.appendingPathComponent("export"))
+        store.append(makeRecord("before-close"))
+        store.close()
+        try FileManager.default.removeItem(at: logs)
+        store.append(makeRecord("after-close"))
+        store.flush()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: logs.path))
+        XCTAssertThrowsError(try store.exportSnapshot())
     }
 
     func testMemoryBoundDropsOldestAndCounts() throws {

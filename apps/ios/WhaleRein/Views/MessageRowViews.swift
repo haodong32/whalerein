@@ -40,8 +40,34 @@ struct MessageRowView: View {
                     .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 16))
                     .accessibilityLabel(Text(block.text))
             }
+            if let status = model.optimisticMessages[message.messageId]?.displayStatus {
+                switch status {
+                case .sending:
+                    deliveryStatus(.conversationMessageSending, color: .secondary)
+                case .failed:
+                    deliveryStatus(.conversationMessageFailed, color: .red)
+                case .uncertain:
+                    deliveryStatus(.conversationMessageUncertain, color: .secondary)
+                    if model.canRecoverSend {
+                        Button(L10n.conversationOperationRecover.key) {
+                            Task { await model.recoverSendResult() }
+                        }
+                        .font(.caption)
+                        .accessibilityIdentifier("conversation.operationRecover")
+                    }
+                case .sent:
+                    EmptyView()
+                }
+            }
         }
         .frame(maxWidth: 560, alignment: .trailing)
+    }
+
+    private func deliveryStatus(_ key: L10nKey, color: Color) -> some View {
+        Text(key.key)
+            .font(.caption)
+            .foregroundStyle(color)
+            .accessibilityIdentifier("message.delivery.\(message.messageId)")
     }
 
     private var assistantRow: some View {
