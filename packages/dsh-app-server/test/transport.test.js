@@ -136,12 +136,51 @@ test('requires the owner-only bearer token on opt-in loopback TCP', POSIX, async
   const path = join(server.directory, file)
   assert.equal((await lstat(path)).mode & 0o777, 0o600)
   const token = (await readFile(path, 'utf8')).trim()
+  const missing = await peer(t, server.endpoint)
+  assert.equal((await missing.call('initialize', INITIALIZE)).error.code, ERROR.INVALID_REQUEST)
+  assert.equal(await missing.read(), null)
+  const wrong = await peer(t, server.endpoint)
+  assert.equal((await wrong.call('initialize', { ...INITIALIZE, auth_token: 'a'.repeat(64) })).error.code, ERROR.INVALID_REQUEST)
+  assert.equal(await wrong.read(), null)
   const client = await peer(t, server.endpoint)
-  assert.equal((await client.call('initialize', INITIALIZE)).error.code, ERROR.INVALID_REQUEST)
-  assert.equal((await client.call('initialize', { ...INITIALIZE, auth_token: 'a'.repeat(64) })).error.code, ERROR.INVALID_REQUEST)
   assert.equal((await client.call('initialize', { ...INITIALIZE, auth_token: token })).result.protocol_version, 1)
   await server.close()
   assert.deepEqual(await readdir(server.directory), [])
+})
+
+test('evicts queued watch events before dropping control responses', POSIX, async t => {
+  let watchClient
+  const server = await fixture(t, {
+    watchLimit: 32,
+    methods: {
+      'session.watch': (_params, client) => {
+        watchClient = client
+        return { watch_id: 'w1' }
+      },
+      'session.state': () => ({ state: 's'.repeat(4 * 1024 * 1024) }),
+    },
+  })
+  const client = await peer(t, server.endpoint)
+  await client.call('initialize', INITIALIZE)
+  await client.call('session.watch', {})
+  client.socket.pause()
+  const payload = 'x'.repeat(4 * 1024 * 1024)
+  for (let seq = 1; seq <= 4; seq++) {
+    watchClient.notify('session.event', { watch_id: 'w1', session_id: 's1', seq, event: payload })
+  }
+  watchClient.notify('approval.changed', {
+    subscription_id: 'sub1', kind: 'asked', approval: { approval_id: 'a1' },
+  })
+  client.write('session.state', {})
+  client.socket.resume()
+  const received = []
+  while (!received.some(message => typeof message.result?.state === 'string')) {
+    const message = await client.read()
+    assert.notEqual(message, null, 'connection should stay open after watch eviction')
+    received.push(message)
+  }
+  assert.ok(received.some(message => message.method === 'session.gap' && message.params.watch_id === 'w1'))
+  assert.ok(received.some(message => message.method === 'approval.changed' && message.params.approval.approval_id === 'a1'))
 })
 
 test('isolates watch overflow and runs each client cleanup on disconnect', POSIX, async t => {

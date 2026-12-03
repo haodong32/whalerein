@@ -164,8 +164,44 @@ function serve(socket, { identity, methods, capabilities, features, token, initT
     })
   }
 
+  function collapseWatch(watch, session_id, latest_seq) {
+    const gapLine = frame({
+      method: 'session.gap',
+      params: { watch_id: watch, session_id, reason: 'overflow', latest_seq },
+    })
+    const existing = gaps.get(watch)
+    if (existing) {
+      queuedBytes += gapLine.length - existing.line.length
+      existing.line = gapLine
+      return
+    }
+    for (let index = queue.length - 1; index >= 0; index--) {
+      if (queue[index].watch === watch) queuedBytes -= queue.splice(index, 1)[0].line.length
+    }
+    watchCounts.delete(watch)
+    const entry = { line: gapLine, gap: watch }
+    gaps.set(watch, entry)
+    queuedBytes += gapLine.length
+    queue.push(entry)
+  }
+
+  function evictWatches(neededBytes) {
+    while ((queuedBytes + neededBytes > MAX_PENDING_BYTES || queue.length >= 1024) && watchCounts.size > 0) {
+      const watch = watchCounts.keys().next().value
+      let last = null
+      for (let index = queue.length - 1; index >= 0; index--) {
+        if (queue[index].watch === watch) {
+          last = queue[index]
+          break
+        }
+      }
+      collapseWatch(watch, last?.session_id ?? '', last?.seq ?? 0)
+    }
+  }
+
   function enqueue(entry) {
     if (socket.destroyed) return
+    if (!entry.watch) evictWatches(entry.line.length)
     if (queuedBytes + entry.line.length > MAX_PENDING_BYTES || queue.length >= 1024) {
       socket.destroy()
       return
@@ -188,26 +224,16 @@ function serve(socket, { identity, methods, capabilities, features, token, initT
     const gap = gaps.get(watch)
     if (gap || (watchCounts.get(watch) ?? 0) >= watchLimit || line.length > MAX_FRAME_BYTES + 1
         || queuedBytes + line.length > MAX_PENDING_BYTES) {
-      const gapLine = frame({
-        method: 'session.gap',
-        params: { watch_id: watch, session_id: params.session_id, reason: 'overflow', latest_seq: params.seq },
-      })
-      if (gap) {
-        queuedBytes += gapLine.length - gap.line.length
-        gap.line = gapLine
+      collapseWatch(watch, params.session_id, params.seq)
+      if (queuedBytes > MAX_PENDING_BYTES || queue.length > 1024) {
+        socket.destroy()
         return
       }
-      for (let index = queue.length - 1; index >= 0; index--) {
-        if (queue[index].watch === watch) queuedBytes -= queue.splice(index, 1)[0].line.length
-      }
-      watchCounts.delete(watch)
-      const entry = { line: gapLine, gap: watch }
-      gaps.set(watch, entry)
-      enqueue(entry)
+      pump()
       return
     }
     watchCounts.set(watch, (watchCounts.get(watch) ?? 0) + 1)
-    enqueue({ line, watch })
+    enqueue({ line, watch, session_id: params.session_id, seq: params.seq })
   }
 
   const client = { notify, cleanups, signal: controller.signal }
@@ -271,7 +297,9 @@ function serve(socket, { identity, methods, capabilities, features, token, initT
       try {
         respond(id, initialize(params))
       } catch (error) {
-        if (error.code === ERROR.PROTOCOL_MISMATCH) closing = true
+        if (error.code === ERROR.PROTOCOL_MISMATCH || (token && error.code === ERROR.INVALID_REQUEST)) {
+          closing = true
+        }
         respond(id, null, error)
       }
       return
