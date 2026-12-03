@@ -159,7 +159,9 @@ pub trait AgentConnection: Send + Sync {
         interests: Interests,
     ) -> Result<WatchStream, AdapterError>;
 
-    async fn models(&self, session: &NativeSessionId) -> Result<ModelCatalog, AdapterError>;
+    async fn models(&self, _session: &NativeSessionId) -> Result<ModelCatalog, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
 
     /// Create one session on this exact instance. The target is already
     /// authorized and selected by the Host.
@@ -170,17 +172,23 @@ pub trait AgentConnection: Send + Sync {
         Err(AdapterError::Unsupported)
     }
 
-    async fn queue(&self, session: &NativeSessionId) -> Result<QueueSnapshot, AdapterError>;
+    async fn queue(&self, _session: &NativeSessionId) -> Result<QueueSnapshot, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
 
     async fn approvals(
         &self,
-        session: Option<&NativeSessionId>,
-    ) -> Result<Vec<ApprovalRequest>, AdapterError>;
+        _session: Option<&NativeSessionId>,
+    ) -> Result<Vec<ApprovalRequest>, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
 
     async fn questions(
         &self,
-        session: Option<&NativeSessionId>,
-    ) -> Result<Vec<QuestionRequest>, AdapterError>;
+        _session: Option<&NativeSessionId>,
+    ) -> Result<Vec<QuestionRequest>, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
 
     /// Execute one exact, already-authorized native command. This must not
     /// retry: a transport loss after invocation is reported as `Unknown`.
@@ -192,16 +200,20 @@ pub trait AgentConnection: Send + Sync {
     /// Resolve an exact native approval after validating the native guard.
     async fn resolve_approval(
         &self,
-        request: &ApprovalRequest,
-        decision: Decision,
-    ) -> Result<crate::types::ExecutionOutcome, AdapterError>;
+        _request: &ApprovalRequest,
+        _decision: Decision,
+    ) -> Result<crate::types::ExecutionOutcome, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
 
     /// Answer an exact native question after validating the native guard.
     async fn answer_question(
         &self,
-        request: &QuestionRequest,
-        answer: QuestionAnswer,
-    ) -> Result<crate::types::ExecutionOutcome, AdapterError>;
+        _request: &QuestionRequest,
+        _answer: QuestionAnswer,
+    ) -> Result<crate::types::ExecutionOutcome, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
 
     async fn open_attachment(
         &self,
