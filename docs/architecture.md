@@ -88,12 +88,12 @@ unknown       -> succeeded | failed
 ```
 
 `received` means Access accepted forwarding responsibility; `host_accepted` means
-the plugin accepted a control. Neither implies completion. `unknown` means an
+the Host accepted a control. Neither implies completion. `unknown` means an
 unconfirmed outcome. `host_offline`, `rejected`, `succeeded`, and `failed` are final.
 
 ## Security and recovery
 
-Core and the plugin use Noise XX with X25519, ChaCha20-Poly1305, and SHA-256.
+Core and the Host use Noise XX with X25519, ChaCha20-Poly1305, and SHA-256.
 Pairing confirms the host fingerprint from the Noise key. Each reconnect creates
 a fresh channel. Access and the broker see routing metadata, not application plaintext.
 Public HTTPS and MQTT require TLS.
@@ -102,15 +102,15 @@ Access commits revocation before disconnecting the device and notifying hosts.
 A reconnecting host waits for revocation replay before accepting new channels.
 Core verifies token rejection with Access before clearing local pairing.
 
-The plugin durably deduplicates controls. Unconfirmed commands after a crash
+The Host durably deduplicates controls. Unconfirmed commands after a crash
 become `unknown` and are not automatically re-executed. Core fills event gaps or
 replaces the cache with a snapshot. Offline operation is read-only.
 
 ## Deployment
 
 The [Compose stack](../deploy/README.md) runs Access, PostgreSQL 18, and Mosquitto 2.1.4
-with loopback plaintext development ports. The plugin runs on the DSH host.
-Production TLS must be configured separately; clients use advertised endpoints.
+with loopback plaintext development ports. Hub (or the direct DSH Host) runs on
+the agent host. Production TLS must be configured separately; clients use advertised endpoints.
 
 ## Access operating modes
 
