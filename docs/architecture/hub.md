@@ -10,7 +10,7 @@ windows consume the public `packages/ui` package.
 
 | Component | Owns |
 |---|---|
-| `apps/hub` | Native tray, on-demand settings and pairing windows, browser handoff and the local owner view. |
+| `apps/hub` | Native tray, on-demand settings and pairing windows, browser handoff, local owner view, and product UI extensions (`src/products.rs`). |
 | `host/hub` | Authority-scoped checked set, instance registry, opaque session and approval identities, inventory reconciliation, durable command journal, per-instance isolation and dispatch. |
 | `host/adapters/codex` | Codex App Server transport, thread/turn/item mapping, approvals and questions. |
 | `host/adapters/dsh` | DSH App Server discovery, protocol client, Host operation mapping, and per-profile installation. |

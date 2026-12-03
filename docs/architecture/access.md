@@ -536,3 +536,12 @@ in standalone mode. Access records its own receipt time and forwards the exact
 Host signature through the authenticated route attachment channel. Retries
 preserve the receipt time and expire after the summary freshness window.
 The directory reports only the two counts and their server-observed freshness.
+
+In standalone pairing, a verified Noise `FINISH` returns `pending_approval`
+rather than committing immediately; the client polls the claim until the local
+Hub owner approves, rejects, or the claim expires. After approval, Host persists
+`approved_pending_commit` and replays `COMMIT` idempotently through Access if
+transport drops before activation. Host-origin revocations (`HostGrantRevocation`)
+bind `(grant_id, grant_generation)` in the Ed25519 signature; Access treats
+delayed retries for a superseded grant generation as idempotent no-ops so a
+newly re-paired grant stays active.

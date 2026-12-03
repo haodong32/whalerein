@@ -206,7 +206,7 @@ Real DSH, target-platform SecretStore, production TLS, and deployment behavior
 require validation in their target environments. See [testing](docs/testing.md)
 for the validation layers and commands.
 
-Shared Host modules live in [`host/runtime`](host/runtime/README.md). The current DSH connector implements the typed [Harness conversation contract](docs/architecture/harness-contract.md); no Pi connector is included.
+WhaleRein Hub ([`apps/hub`](apps/hub), [`host/hub`](host/hub), [`host/adapters/`](host/adapters)) is the native multi-agent Host tray app; see [Hub architecture](docs/architecture/hub.md). Local DSH profiles connect through the standalone [`@whalerein/dsh-app-server`](packages/dsh-app-server/README.md) plugin, and shared Svelte 5 Soft Glass components live in [`packages/ui`](packages/ui/README.md). Legacy Node.js Host modules remain in [`host/runtime`](host/runtime/README.md).
 
 ## License
 
