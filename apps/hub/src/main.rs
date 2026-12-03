@@ -8,6 +8,7 @@
 
 mod codex_setup;
 mod commands;
+mod products;
 mod runtime;
 mod service;
 mod state;

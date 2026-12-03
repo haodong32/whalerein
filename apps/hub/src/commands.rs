@@ -5,8 +5,9 @@ use std::collections::HashSet;
 use serde::Serialize;
 use tauri::{Manager, State};
 use whalerein_hub::runtime::RuntimeSnapshot;
-use whalerein_hub::{CatalogInstance, DiscoveredSource, InstallState, Rights, StoreKind};
+use whalerein_hub::{CatalogInstance, DiscoveredSource, InstallState, Rights};
 
+use crate::products::{ProductRegistry, SetupPreparation};
 use crate::service;
 use crate::state::AppState;
 
@@ -39,7 +40,7 @@ pub struct SourceView {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SourceStatus {
+pub(crate) enum SourceStatus {
     Ready,
     Off,
     NotRunning,
@@ -66,29 +67,11 @@ impl SourceStatus {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct SourceState {
-    status: SourceStatus,
-    remote_enabled: bool,
-    can_toggle: bool,
-    detail: Option<&'static str>,
-}
-
-fn not_running() -> SourceState {
-    SourceState {
-        status: SourceStatus::NotRunning,
-        remote_enabled: false,
-        can_toggle: false,
-        detail: Some("Start this agent first."),
-    }
-}
-
-fn unsupported(detail: &'static str) -> SourceState {
-    SourceState {
-        status: SourceStatus::Unsupported,
-        remote_enabled: false,
-        can_toggle: false,
-        detail: Some(detail),
-    }
+pub(crate) struct SourceState {
+    pub(crate) status: SourceStatus,
+    pub(crate) remote_enabled: bool,
+    pub(crate) can_toggle: bool,
+    pub(crate) detail: Option<&'static str>,
 }
 
 /// Status of a registered instance. The registry owns sharing state.
@@ -120,60 +103,34 @@ fn registered_state(connected: bool, remote_enabled: bool) -> SourceState {
     }
 }
 
+fn default_products() -> &'static ProductRegistry {
+    static PRODUCTS: std::sync::OnceLock<ProductRegistry> = std::sync::OnceLock::new();
+    PRODUCTS.get_or_init(ProductRegistry::new)
+}
+
 /// Status of a discovered but unregistered candidate.
+#[cfg(test)]
 fn candidate_state(product: &str, install: &InstallState, live: bool) -> SourceState {
-    let off = SourceState {
-        status: SourceStatus::Off,
-        remote_enabled: false,
-        can_toggle: true,
-        detail: None,
-    };
-    match product {
-        "dsh" => match install {
-            InstallState::Installed if live => off,
-            InstallState::Installed => SourceState {
-                status: SourceStatus::NeedsRestart,
-                remote_enabled: false,
-                can_toggle: false,
-                detail: Some("Quit and reopen this DSH profile to finish setup. Restarting WhaleRein Hub is not enough."),
-            },
-            // Profiles available to the plugin manager can be set up before
-            // a process has exposed an App Server endpoint.
-            InstallState::InstalledWithoutPlugin => SourceState {
-                status: SourceStatus::NeedsSetup,
-                remote_enabled: false,
-                can_toggle: true,
-                detail: Some("Set up @whalerein/dsh-app-server for this profile."),
-            },
-            InstallState::Unsupported => unsupported("This DSH installation is not supported."),
-            InstallState::NotInstalled => unsupported("DSH is not installed on this device."),
-        },
-        "codex" => match install {
-            InstallState::Installed if live => off,
-            InstallState::Installed => not_running(),
-            InstallState::NotInstalled | InstallState::Unsupported => SourceState {
-                status: SourceStatus::NeedsSetup,
-                remote_enabled: false,
-                can_toggle: false,
-                detail: Some("Install a compatible Codex App Server to set up this agent."),
-            },
-            _ => unsupported("This Codex installation is not supported."),
-        },
-        _ => unsupported("This agent type is not supported yet."),
-    }
+    default_products().candidate_state(product, install, live)
 }
 
 /// Bind owner actions to the durable profile identity when it is known.
 fn source_owner_id(source: &DiscoveredSource) -> String {
-    if source.product_key == "dsh" && !source.candidate.agent_key.is_empty() {
-        format!("dsh-profile:{}", source.candidate.agent_key)
-    } else {
-        source.candidate.registration_key.clone()
-    }
+    default_products().owner_row_id(source)
 }
 
 /// Show registered Agents first, then candidates for undiscovered profiles.
+#[cfg(test)]
 fn build_views(
+    discovered: &[DiscoveredSource],
+    catalog: &[CatalogInstance],
+    agent_for_source: impl Fn(&DiscoveredSource) -> Option<String>,
+) -> Vec<SourceView> {
+    build_views_with(default_products(), discovered, catalog, agent_for_source)
+}
+
+fn build_views_with(
+    products: &ProductRegistry,
     discovered: &[DiscoveredSource],
     catalog: &[CatalogInstance],
     agent_for_source: impl Fn(&DiscoveredSource) -> Option<String>,
@@ -220,8 +177,8 @@ fn build_views(
             status: state.status.as_str().to_string(),
             remote_enabled: state.remote_enabled,
             can_toggle: state.can_toggle,
-            read_only: matching.is_some_and(read_only_codex),
-            detail: source_detail(&state, matching),
+            read_only: matching.is_some_and(|source| products.is_read_only(source)),
+            detail: products.detail_for(&state, matching),
             capabilities: instance.capabilities.clone(),
             app_server: None,
         });
@@ -243,10 +200,10 @@ fn build_views(
                 ),
             }
         } else {
-            candidate_state(&source.product_key, &candidate.install, candidate.live)
+            products.candidate_state(&source.product_key, &candidate.install, candidate.live)
         };
         rows.push(SourceView {
-            id: source_owner_id(source),
+            id: products.owner_row_id(source),
             product: source.product_key.clone(),
             label: source.candidate.label.clone(),
             agent_id: None,
@@ -256,28 +213,13 @@ fn build_views(
             status: state.status.as_str().to_string(),
             remote_enabled: false,
             can_toggle: state.can_toggle,
-            read_only: read_only_codex(source),
-            detail: source_detail(&state, Some(source)),
+            read_only: products.is_read_only(source),
+            detail: products.detail_for(&state, Some(source)),
             capabilities: Vec::new(),
             app_server: None,
         });
     }
     rows
-}
-
-fn source_detail(state: &SourceState, source: Option<&DiscoveredSource>) -> Option<String> {
-    if state.status == SourceStatus::NotRunning && source.is_some_and(read_only_codex) {
-        return Some("Select Connect Codex to set up a shared App Server.".into());
-    }
-    state.detail.map(str::to_string)
-}
-
-fn read_only_codex(source: &DiscoveredSource) -> bool {
-    source.product_key == "codex"
-        && matches!(
-            source.candidate.store,
-            StoreKind::Shared { opt_in: true, .. }
-        )
 }
 
 /// Find a cached discovery candidate by the owner row ID.
@@ -324,11 +266,12 @@ fn mark_needs_restart(
     source: &DiscoveredSource,
     agent_id: Option<&str>,
 ) -> Vec<SourceView> {
-    let detail =
-        "Quit and reopen this DSH profile to finish setup. Restarting WhaleRein Hub is not enough.";
+    let products = default_products();
+    let detail = products.restart_detail(&source.product_key);
+    let owner_id = products.owner_row_id(source);
     if let Some(view) = views
         .iter_mut()
-        .find(|view| view.id == source_owner_id(source) || Some(view.id.as_str()) == agent_id)
+        .find(|view| view.id == owner_id || Some(view.id.as_str()) == agent_id)
     {
         view.status = SourceStatus::NeedsRestart.as_str().to_string();
         view.remote_enabled = false;
@@ -336,7 +279,7 @@ fn mark_needs_restart(
         view.detail = Some(detail.to_string());
     } else {
         views.push(SourceView {
-            id: source_owner_id(source),
+            id: owner_id,
             product: source.product_key.clone(),
             label: source.candidate.label.clone(),
             agent_id: None,
@@ -363,24 +306,24 @@ fn mark_needs_restart(
 /// from the snapshot command instead.
 async fn source_views(state: &AppState) -> Result<Vec<SourceView>, String> {
     let hub = state.hub()?;
+    let products = state.products();
     let discovered = hub.discover().await.map_err(|error| error.to_string())?;
     let catalog = hub.owner_catalog().map_err(|error| error.to_string())?;
     cache_sources(state, &discovered);
-    let mut rows = build_views(&discovered, &catalog, |source| hub.agent_for_source(source));
-    if let Some(dsh) = state.dsh() {
-        for row in rows.iter_mut().filter(|row| row.product == "dsh") {
-            let source = discovered.iter().find(|source| {
-                source.product_key == "dsh"
-                    && (source_owner_id(source) == row.id
-                        || hub.agent_for_source(source).as_deref() == Some(row.id.as_str()))
-            });
-            if let Some(source) = source {
-                row.app_server = dsh.app_server_health(&source.candidate).await;
-                if let Some(app_server) = &row.app_server {
-                    row.can_toggle = row.remote_enabled
-                        || app_server.state == whalerein_hub_dsh::AppServerState::Ready;
-                }
-            }
+    let mut rows = build_views_with(products, &discovered, &catalog, |source| {
+        hub.agent_for_source(source)
+    });
+    for row in &mut rows {
+        let Some(ext) = products.get(&row.product) else {
+            continue;
+        };
+        let source = discovered.iter().find(|source| {
+            source.product_key == row.product
+                && (products.owner_row_id(source) == row.id
+                    || hub.agent_for_source(source).as_deref() == Some(row.id.as_str()))
+        });
+        if let Some(source) = source {
+            ext.enrich_row(source, row).await;
         }
     }
     Ok(rows)
@@ -561,7 +504,8 @@ pub async fn connect_codex(
     let source = discovered
         .iter()
         .find(|source| {
-            read_only_codex(source)
+            source.product_key == "codex"
+                && state.products().is_read_only(source)
                 && (source_owner_id(source) == id
                     || hub.agent_for_source(source).as_deref() == Some(id.as_str()))
         })
@@ -611,7 +555,8 @@ pub async fn restart_codex_client(
     let source = discovered
         .iter()
         .find(|source| {
-            read_only_codex(source)
+            source.product_key == "codex"
+                && state.products().is_read_only(source)
                 && (source_owner_id(source) == id
                     || hub.agent_for_source(source).as_deref() == Some(id.as_str()))
         })
@@ -634,32 +579,20 @@ pub async fn restart_codex_client(
 
 async fn enable_source(state: &AppState, id: &str) -> Result<Vec<SourceView>, String> {
     let hub = state.hub()?;
+    let products = state.products();
     let mut candidate = cached_source(state, id);
     let catalog = hub.owner_catalog().map_err(|error| error.to_string())?;
-    if let Some(dsh) = state.dsh() {
-        if candidate.is_none() {
-            candidate = hub
-                .discover()
-                .await
-                .map_err(|error| error.to_string())?
-                .into_iter()
-                .find(|source| hub.agent_for_source(source).as_deref() == Some(id));
-        }
-        if let Some(source) = candidate
-            .as_ref()
-            .filter(|source| source.product_key == "dsh")
-        {
-            if dsh
-                .app_server_health(&source.candidate)
-                .await
-                .is_some_and(|app_server| {
-                    app_server.state != whalerein_hub_dsh::AppServerState::Ready
-                })
-            {
-                return Err(
-                    "Get the DSH App Server ready before turning on remote control.".into(),
-                );
-            }
+    if candidate.is_none() {
+        candidate = hub
+            .discover()
+            .await
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .find(|source| hub.agent_for_source(source).as_deref() == Some(id));
+    }
+    if let Some(source) = candidate.as_ref() {
+        if let Some(ext) = products.get(&source.product_key) {
+            ext.check_ready_to_enable(source).await?;
         }
     }
     let registered = registered_agent_id(
@@ -685,46 +618,43 @@ async fn enable_source(state: &AppState, id: &str) -> Result<Vec<SourceView>, St
                 "Open the Agent with a durable profile before enabling remote control.".into(),
             );
         }
-        if source.product_key == "dsh" && source.candidate.install != InstallState::Installed {
-            let dsh = state
-                .dsh()
-                .ok_or_else(|| "the DSH adapter is not available in this build".to_string())?;
-            let restart_required = match dsh.install_candidate_plugin(&source.candidate).await {
-                whalerein_hub_dsh::InstallOutcome::Installed { restart_required } => {
-                    restart_required
-                }
-                whalerein_hub_dsh::InstallOutcome::AlreadyInstalled => false,
-                whalerein_hub_dsh::InstallOutcome::Unsupported { detail }
-                | whalerein_hub_dsh::InstallOutcome::Failed { detail } => return Err(detail),
-            };
-            if restart_required || !source.candidate.live {
-                let views = source_views(state).await?;
-                return Ok(mark_needs_restart(
-                    views,
-                    &source,
-                    hub.agent_for_source(&source).as_deref(),
-                ));
-            }
-            // Rediscover the profile before promising that it is ready.
-            let discovered = hub.discover().await.map_err(|error| error.to_string())?;
-            cache_sources(state, &discovered);
-            match discovered
-                .iter()
-                .find(|entry| {
-                    entry.product_key == source.product_key
-                        && entry.candidate.agent_key == source.candidate.agent_key
-                })
-                .filter(|entry| entry.candidate.live)
-            {
-                Some(fresh) => candidate = Some(fresh.clone()),
-                None => {
-                    let views =
-                        build_views(&discovered, &catalog, |source| hub.agent_for_source(source));
+        if let Some(ext) = products.get(&source.product_key) {
+            match ext.prepare_for_enable(&source).await {
+                SetupPreparation::Ready => {}
+                SetupPreparation::Failed(detail) => return Err(detail),
+                SetupPreparation::NeedsRestart => {
+                    let views = source_views(state).await?;
                     return Ok(mark_needs_restart(
                         views,
                         &source,
                         hub.agent_for_source(&source).as_deref(),
                     ));
+                }
+                SetupPreparation::Rediscover => {
+                    // Rediscover the profile before promising that it is ready.
+                    let discovered = hub.discover().await.map_err(|error| error.to_string())?;
+                    cache_sources(state, &discovered);
+                    match discovered
+                        .iter()
+                        .find(|entry| {
+                            entry.product_key == source.product_key
+                                && entry.candidate.agent_key == source.candidate.agent_key
+                        })
+                        .filter(|entry| entry.candidate.live)
+                    {
+                        Some(fresh) => candidate = Some(fresh.clone()),
+                        None => {
+                            let views =
+                                build_views_with(products, &discovered, &catalog, |source| {
+                                    hub.agent_for_source(source)
+                                });
+                            return Ok(mark_needs_restart(
+                                views,
+                                &source,
+                                hub.agent_for_source(&source).as_deref(),
+                            ));
+                        }
+                    }
                 }
             }
         }

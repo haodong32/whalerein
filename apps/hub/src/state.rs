@@ -28,6 +28,7 @@ pub struct AppState {
     enrollment: Mutex<EnrollmentState>,
     enrollment_generation: AtomicU64,
     dsh: Mutex<Option<Arc<whalerein_hub_dsh::DshAdapter>>>,
+    products: crate::products::ProductRegistry,
 }
 
 impl AppState {
@@ -41,6 +42,7 @@ impl AppState {
             enrollment: Mutex::new(EnrollmentState::default()),
             enrollment_generation: AtomicU64::new(0),
             dsh: Mutex::new(None),
+            products: crate::products::ProductRegistry::new(),
         }
     }
 
@@ -91,10 +93,15 @@ impl AppState {
     }
 
     pub fn set_dsh(&self, dsh: Option<Arc<whalerein_hub_dsh::DshAdapter>>) {
+        self.products.set_dsh(dsh.clone());
         *self
             .dsh
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = dsh;
+    }
+
+    pub(crate) fn products(&self) -> &crate::products::ProductRegistry {
+        &self.products
     }
 
     pub fn dsh(&self) -> Option<Arc<whalerein_hub_dsh::DshAdapter>> {
