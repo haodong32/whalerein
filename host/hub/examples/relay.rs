@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use whalerein_hub::observe::metrics::HubMetrics;
 use whalerein_hub::transport::access::AccessClient;
 use whalerein_hub::transport::crypto::HostIdentity;
 use whalerein_hub::transport::mqtt::{self, MqttConfig};
@@ -127,10 +128,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     eprintln!("host_id={host_id}");
     eprintln!("fingerprint={}", identity.fingerprint());
-    let router = HostRouter::new(Arc::clone(&hub), &host_id, identity.clone());
+    let router = Arc::new(HostRouter::new(
+        Arc::clone(&hub),
+        &host_id,
+        identity.clone(),
+    ));
     if let Ok(url) = std::env::var("WHALEREIN_HUB_ACCESS") {
         router.set_access(AccessClient::new(url));
     }
+    // The example is the Host runtime here, so it owns the loopback listener.
+    // Unset WHALEREIN_HUB_METRICS_ADDR leaves it off; an invalid or public
+    // address fails startup instead of silently ignoring the variable.
+    let metrics = Arc::new(HubMetrics::new());
+    let _metrics_server = router.start_metrics_server(metrics).await?;
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
     let config = MqttConfig {
         host: broker_host.to_string(),
@@ -141,7 +151,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         keep_alive: Duration::from_secs(30),
         tls: None,
     };
-    tokio::spawn(mqtt::run(Arc::new(router), config, receiver));
+    tokio::spawn(mqtt::run(router, config, receiver));
     tokio::time::sleep(Duration::from_secs(1)).await;
 
     if let Ok(access) = std::env::var("WHALEREIN_HUB_ACCESS") {

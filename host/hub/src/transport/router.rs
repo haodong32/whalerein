@@ -17,8 +17,9 @@
 //!   unless set.
 
 use std::collections::HashMap;
+use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use tokio::sync::mpsc;
 
@@ -37,6 +38,7 @@ use super::crypto::{
     channel_prologue, request_aad, CryptoError, HostIdentity, NoiseSession, RequestAad,
     SecureChannel,
 };
+use crate::observe::health::{HealthProbe, HealthServer};
 use crate::observe::logging::{self, LogFields};
 use crate::observe::metrics::{HubMetrics, OperationOutcome};
 use crate::observe::Diagnostics;
@@ -46,9 +48,9 @@ use crate::runtime::{
     CloudState, CloudStatus, ErrorLayer, RecentError, RuntimeSnapshot, SourceStatus,
 };
 use crate::{
-    Availability, DeviceId, Hub, HubError, OperationKind, OperationPayload, OperationTarget,
-    PublicApprovalId, PublicQuestionId, PublicSessionId, ReceiptState, RoutedOperation,
-    ServiceMode, CURRENT_PROTOCOL_VERSION,
+    Availability, CatalogInstance, DeviceId, Hub, HubError, OperationKind, OperationPayload,
+    OperationTarget, PublicApprovalId, PublicQuestionId, PublicSessionId, ReceiptState,
+    RoutedOperation, ServiceMode, CURRENT_PROTOCOL_VERSION,
 };
 
 /// Relay epoch this Host implements.
@@ -684,6 +686,42 @@ pub struct HostRouter {
     spool_fail_next: AtomicBool,
 }
 
+/// Readiness and snapshot probe for an embedded relay's localhost listener.
+///
+/// It holds only a weak router reference so the observability task never keeps
+/// the Hub's single-writer state lock alive after the relay shuts down.
+struct RouterHealthProbe {
+    router: Weak<HostRouter>,
+}
+
+impl RouterHealthProbe {
+    fn with_router<T>(&self, project: impl FnOnce(&HostRouter) -> T) -> Option<T> {
+        self.router.upgrade().map(|router| project(&router))
+    }
+}
+
+impl HealthProbe for RouterHealthProbe {
+    fn store_writable(&self) -> bool {
+        self.with_router(|router| !router.hub.is_closed())
+            .unwrap_or(false)
+    }
+
+    fn cloud_ready(&self) -> bool {
+        self.with_router(|router| router.cloud_status().state == CloudState::Ready)
+            .unwrap_or(false)
+    }
+
+    fn standalone_ready(&self) -> bool {
+        self.with_router(|router| router.hub.service_status().mode == Some(ServiceMode::Standalone))
+            .unwrap_or(false)
+    }
+
+    fn snapshot(&self) -> RuntimeSnapshot {
+        self.with_router(HostRouter::observability_snapshot)
+            .unwrap_or_default()
+    }
+}
+
 /// Per-broker-connection revocation replay state.
 ///
 /// A broker connect starts a new epoch. Every notice registers in flight before
@@ -843,6 +881,30 @@ impl HostRouter {
     /// `/metrics` surface.
     pub fn attachment_metrics(&self) -> Arc<AttachmentMetrics> {
         Arc::clone(&self.metrics)
+    }
+
+    /// Start the loopback observability listener for an embedded relay host.
+    ///
+    /// Returns `None` when `WHALEREIN_HUB_METRICS_ADDR` is unset; an embedded
+    /// relay must not open a listener the operator did not ask for. When set,
+    /// the address is validated as loopback and the listener serves the unified
+    /// [`HubMetrics`] — including this router's attachment counters — on the
+    /// same `/metrics`, `/healthz`, `/readyz` and `/debug/state` surface as the
+    /// app runtime.
+    ///
+    /// The app runtime composes its own listener from its richer probe, so it
+    /// must not call this a second time: that would bind the configured port
+    /// twice.
+    pub async fn start_metrics_server(
+        self: &Arc<Self>,
+        metrics: Arc<HubMetrics>,
+    ) -> io::Result<Option<HealthServer>> {
+        metrics.set_attachment_metrics(self.attachment_metrics());
+        self.set_hub_metrics(Arc::clone(&metrics));
+        let probe: Arc<dyn HealthProbe> = Arc::new(RouterHealthProbe {
+            router: Arc::downgrade(self),
+        });
+        HealthServer::start_if_configured(probe, metrics).await
     }
 
     /// Test seam for metrics produced by one router.
@@ -1109,12 +1171,34 @@ impl HostRouter {
         let catalog = self.hub.catalog(device).map_err(hub_error)?;
         let now = crate::util::now_unix_ms();
         let cloud = self.cloud_status();
+        Ok(self.project_snapshot(catalog.instances, cloud, now))
+    }
+
+    /// Snapshot for the embedded relay's loopback `/metrics` listener.
+    ///
+    /// The embedded Host has no device-scoped request to authenticate, so it
+    /// projects the local owner catalog instead. Failures leave the source
+    /// gauges empty rather than failing the scrape; attachment and transport
+    /// counters stay available regardless.
+    fn observability_snapshot(&self) -> RuntimeSnapshot {
+        let now = crate::util::now_unix_ms();
+        let cloud = self.cloud_status();
+        let instances = self.hub.owner_catalog().unwrap_or_default();
+        self.project_snapshot(instances, cloud, now)
+    }
+
+    /// Project one instance catalog into the canonical snapshot shape.
+    fn project_snapshot(
+        &self,
+        instances: Vec<CatalogInstance>,
+        cloud: CloudStatus,
+        now: i64,
+    ) -> RuntimeSnapshot {
         let (channels, watches) = self.channel_summaries();
         let channel_counts = channel_counts_by_source(&channels);
         let watch_counts = watch_counts_by_source(&watches);
         let recent_errors = self.recent_errors();
-        let mut sources: Vec<SourceStatus> = catalog
-            .instances
+        let mut sources: Vec<SourceStatus> = instances
             .into_iter()
             .map(|instance| {
                 let product = instance.product_key;
@@ -1135,7 +1219,7 @@ impl HostRouter {
         if let Some(host) = host_source_status(&channels, &watches) {
             sources.push(host);
         }
-        Ok(RuntimeSnapshot::at(
+        RuntimeSnapshot::at(
             now,
             BuildInfo::current(),
             cloud,
@@ -1144,7 +1228,7 @@ impl HostRouter {
             watches,
             recent_errors,
         )
-        .with_started_at(crate::runtime::process_started_at_unix_ms()))
+        .with_started_at(crate::runtime::process_started_at_unix_ms())
     }
 
     fn runtime_snapshot_response(

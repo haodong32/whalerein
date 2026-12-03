@@ -51,6 +51,16 @@ pub fn metrics_bind_addr(raw: Option<&str>) -> Result<Option<SocketAddr>, String
     Ok(Some(addr))
 }
 
+/// Whether the operator pinned a metrics listener.
+///
+/// An unset or blank value keeps the embedded Host from opening a listener it
+/// was never asked to expose.
+fn metrics_configured() -> bool {
+    std::env::var(METRICS_ADDR_ENV)
+        .ok()
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
 /// Facts the health server may inspect.
 ///
 /// The trait intentionally has no source probe: an attached source is not a
@@ -88,6 +98,29 @@ impl HealthServer {
         let configured = metrics_bind_addr(std::env::var(METRICS_ADDR_ENV).ok().as_deref())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         let bind = configured.unwrap_or_else(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        Self::start_bound(bind, probe, metrics).await
+    }
+
+    /// Start only when `WHALEREIN_HUB_METRICS_ADDR` is set.
+    ///
+    /// An embedded relay must not open an undocumented ephemeral listener, so
+    /// an unset or blank value returns `Ok(None)`. A set value keeps the same
+    /// loopback-only validation and bind failure semantics as [`Self::start`].
+    pub(crate) async fn start_if_configured(
+        probe: Arc<dyn HealthProbe>,
+        metrics: Arc<HubMetrics>,
+    ) -> io::Result<Option<Self>> {
+        if !metrics_configured() {
+            return Ok(None);
+        }
+        Self::start(probe, metrics).await.map(Some)
+    }
+
+    async fn start_bound(
+        bind: SocketAddr,
+        probe: Arc<dyn HealthProbe>,
+        metrics: Arc<HubMetrics>,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(bind).await?;
         let addr = listener.local_addr()?;
         if !addr.ip().is_loopback() {
@@ -305,26 +338,24 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
+/// Test-only control of the process-wide bind variable.
+///
+/// The lock is shared by every unit test that starts a fixed listener so two
+/// modules cannot observe each other's configured address.
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::runtime::{
-        ChannelState, ChannelSummary, CloudState, CloudStatus, RuntimeSnapshot, SourceState,
-        SourceStatus, WatchState, WatchSummary,
-    };
+pub(crate) mod test_support {
+    use super::METRICS_ADDR_ENV;
     use std::ffi::OsString;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Serialize tests that read or write the process-wide bind variable.
-    static METRICS_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(crate) static METRICS_ADDR_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// Set or clear `WHALEREIN_HUB_METRICS_ADDR` and restore it on drop.
-    struct MetricsAddrEnv {
+    pub(crate) struct MetricsAddrEnv {
         previous: Option<OsString>,
     }
 
     impl MetricsAddrEnv {
-        fn set(value: Option<&str>) -> Self {
+        pub(crate) fn set(value: Option<&str>) -> Self {
             let previous = std::env::var_os(METRICS_ADDR_ENV);
             match value {
                 Some(value) => std::env::set_var(METRICS_ADDR_ENV, value),
@@ -342,6 +373,17 @@ mod tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{MetricsAddrEnv, METRICS_ADDR_LOCK};
+    use super::*;
+    use crate::runtime::{
+        ChannelState, ChannelSummary, CloudState, CloudStatus, RuntimeSnapshot, SourceState,
+        SourceStatus, WatchState, WatchSummary,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct FakeProbe {
         store_writable: bool,
@@ -555,7 +597,7 @@ mod tests {
 
     #[tokio::test]
     async fn server_binds_an_ephemeral_loopback_port_and_serves() {
-        let _lock = METRICS_ENV_LOCK.lock().await;
+        let _lock = METRICS_ADDR_LOCK.lock().await;
         let _env = MetricsAddrEnv::set(None);
         let probe: Arc<dyn HealthProbe> = Arc::new(FakeProbe::ready(false, true));
         let server = HealthServer::start(probe, Arc::new(HubMetrics::new()))
@@ -611,7 +653,7 @@ mod tests {
 
     #[tokio::test]
     async fn documented_metrics_addr_binds_the_configured_loopback_port() {
-        let _lock = METRICS_ENV_LOCK.lock().await;
+        let _lock = METRICS_ADDR_LOCK.lock().await;
         // Reserve a free loopback port, then release it so the server can bind
         // the exact fixed port the operator would configure.
         let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -651,7 +693,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_non_loopback_metrics_addr_fails_the_listener() {
-        let _lock = METRICS_ENV_LOCK.lock().await;
+        let _lock = METRICS_ADDR_LOCK.lock().await;
         let _env = MetricsAddrEnv::set(Some("0.0.0.0:0"));
         let probe: Arc<dyn HealthProbe> = Arc::new(FakeProbe::ready(false, true));
         let error = HealthServer::start(probe, Arc::new(HubMetrics::new()))

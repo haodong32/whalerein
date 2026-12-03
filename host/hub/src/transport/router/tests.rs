@@ -9608,3 +9608,92 @@ async fn source_catalog_generation_advances_when_a_later_instance_changes() {
         catalog.visibility_generation
     );
 }
+
+/// The relay harness has no app runtime to start `HealthServer`, so the router
+/// must own the same documented loopback `/metrics` surface itself.
+#[tokio::test]
+async fn host_router_serves_metrics_on_the_documented_addr() {
+    use crate::observe::health::test_support::{MetricsAddrEnv, METRICS_ADDR_LOCK};
+    use crate::observe::metrics::HubMetrics;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use tokio::net::TcpListener;
+
+    let _lock = METRICS_ADDR_LOCK.lock().await;
+    // Reserve a free loopback port, then release it so the router binds the
+    // exact fixed port the attachment e2e stack configures.
+    let reserved = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("reserve a loopback port");
+    let port = reserved.local_addr().unwrap().port();
+    drop(reserved);
+    let _env = MetricsAddrEnv::set(Some(&format!("127.0.0.1:{port}")));
+
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(HubConfig::new(dir.path().join("hub"))).unwrap();
+    hub.set_authority(
+        AuthorityId::standalone("metrics-test").unwrap(),
+        ServiceMode::Standalone,
+    )
+    .unwrap();
+    let router = Arc::new(HostRouter::new(hub, "host-1", HostIdentity::generate()));
+    router.attachment_metrics().cache_hit();
+
+    let server = router
+        .start_metrics_server(Arc::new(HubMetrics::new()))
+        .await
+        .expect("listener starts")
+        .expect("a configured address starts a listener");
+    assert_eq!(
+        server.local_addr(),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        "WHALEREIN_HUB_METRICS_ADDR must pin the documented loopback port"
+    );
+
+    let mut stream = tokio::net::TcpStream::connect(server.local_addr())
+        .await
+        .expect("connect to the metrics listener");
+    stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("request writes");
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .await
+        .expect("response reads");
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    let body = response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body)
+        .unwrap_or_default();
+    for expected in [
+        "whalerein_hub_attachment_cache_hits_total 1",
+        "whalerein_hub_attachment_verify_total{result=\"found\"}",
+        "whalerein_hub_uptime_seconds",
+        "whalerein_hub_cloud_state",
+    ] {
+        assert!(body.contains(expected), "missing {expected} in {body}");
+    }
+
+    server.shutdown().await;
+}
+
+/// A configured public address must fail the listener, never bind publicly.
+#[tokio::test]
+async fn host_router_rejects_a_non_loopback_metrics_addr() {
+    use crate::observe::health::test_support::{MetricsAddrEnv, METRICS_ADDR_LOCK};
+    use crate::observe::metrics::HubMetrics;
+
+    let _lock = METRICS_ADDR_LOCK.lock().await;
+    let _env = MetricsAddrEnv::set(Some("0.0.0.0:0"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::open(HubConfig::new(dir.path().join("hub"))).unwrap();
+    let router = Arc::new(HostRouter::new(hub, "host-1", HostIdentity::generate()));
+    let error = router
+        .start_metrics_server(Arc::new(HubMetrics::new()))
+        .await
+        .err()
+        .expect("a public bind is rejected");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+}
