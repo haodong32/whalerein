@@ -769,13 +769,16 @@ async function compareTheme(theme) {
 
 const visualTest = process.env.WR_UI_VISUAL ? test : test.skip;
 for (const theme of VISUAL_THEMES) {
-  visualTest(`AC-01.visual-baselines ${theme} button specimens match committed Penpot design baselines`, async () => {
-    await compareTheme(theme);
-    assert.equal(
-      visualMetrics.filter((entry) => entry.theme === theme).length,
-      30,
-      `${theme} did not compare every specimen`
-    );
-    await writeEvidence('visual-metrics.json', JSON.stringify(visualMetrics, null, 2) + '\n');
-  });
+  visualTest(
+    `AC-01.visual-baselines ${theme} button specimens match committed Penpot design baselines`,
+    async () => {
+      await compareTheme(theme);
+      assert.equal(
+        visualMetrics.filter((entry) => entry.theme === theme).length,
+        30,
+        `${theme} did not compare every specimen`
+      );
+      await writeEvidence('visual-metrics.json', JSON.stringify(visualMetrics, null, 2) + '\n');
+    }
+  );
 }
