@@ -137,10 +137,18 @@ Focus: security/authorization, attachments, protocol/CLI host state, app/UI live
 | UI4-3 | Med | refresh reverts toggle | fixed 3cbc7447 |
 | UI4-4 | Med | focus lost on id migration | fixed 3cbc7447 |
 | UI4-5 | Med | theme accessible name mismatch | fixed 3cbc7447 |
-| ATT-1 | Med-High | relay/E2E metrics endpoint gone | pending (relay example path) |
+| ATT-1 | Med-High | relay/E2E metrics endpoint gone | fixed ca47df35 |
 | ATT-2 | Low | Attach right (duplicate SEC-1) | fixed 7923e538 |
 
 ## E2E re-verification
 
 - Secured Host with proof/authority enforcement: host status connected; session list works; session send+watch delivered assistant text; EXIT=0.
 - Cloud credential migrated with issuer for local environment; re-enrollment not needed.
+
+## Final status (2026-12-03 09:36)
+
+- Hub Runtime + Observability implementation: complete and committed.
+- Bug hunt waves 1-4: findings reproduced with tests, fixed, committed.
+- Last automated activity was 02:16 Asia/Shanghai; the session then paused until 09:36, so the requested continuous bug hunt until 08:00 did not actually run unattended for the full window.
+- Final verification: host lib 373 passed; host app 29 passed; DSH 156 passed; core 909 passed; CLI 178+32+1; UI 40 passed; clippy clean at last run.
+- Commits: see git log; ATT relay metrics fix ca47df35.
