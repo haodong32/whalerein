@@ -1,22 +1,23 @@
 # Security
 
-This page describes Standalone mode. The
-[Access design](architecture/access-evolution.md) specifies later external identity
-trust, account-authorized pairing, regional service authentication and relay
-ownership; these are not implemented security guarantees.
+This page summarizes WhaleRein's security boundaries across Standalone and
+External-account modes (see [external account protocol](architecture/external-account-protocol.md)
+and [Hub architecture](architecture/hub.md)).
 
 ## Trust and storage
 
 | Boundary/material | Protection / authority |
 |---|---|
-| Core ↔ plugin | Noise XX authenticates keys and encrypts application payloads. |
+| Core ↔ Host | Noise XX authenticates keys and encrypts application payloads. |
 | Public HTTPS/MQTT | TLS; deployment configures endpoints/trust. |
 | Device ↔ Access | Transport token and live host grant. |
-| Host ↔ broker | Deployment provisioning credential. |
-| Plugin ↔ DSH | Adapter owns API/credential access; DSH executes actions. |
+| Host ↔ broker | Deployment provisioning credential (outbound-only, no inbound listener). |
+| Hub ↔ `@whalerein/dsh-app-server` | Same-user `0700` non-symlink runtime dir, `0600` UDS + `peer_cred` UID check (Windows: Owner-DACL Named Pipe); opt-in loopback TCP requires `0600` bearer token and closes on auth failure. |
+| Hub ↔ Codex App Server | Same-user `0600` UDS or parent-child `stdio://` pipe. |
+| Local client presence (`OwnerSnapshot`) | Local Hub owner view only; remote snapshots, directory summaries and diagnostics expose counts only. |
 | Client private key, token, cache key | Core SecretStore; OS keyring by default. |
-| Host private key | DSH credentials through the adapter. |
-| Access device/invitation credentials | Hashes in PostgreSQL. |
+| Host private key & SQLite store | Private Host state directory (`0600` files, `0600` pre-migration backup and logs). |
+| Access device/invitation credentials | Hashes in PostgreSQL/SQLite. |
 | Deployment secrets | Configuration outside Git. |
 
 CLI account authentication uses the provider's OAuth device authorization
@@ -101,6 +102,11 @@ and are removed when the last grant is revoked. Later re-enrollment cannot reviv
 those deleted credentials.
 Access commits first, disconnects the device and delivers applicable notices.
 Hosts wait for replay completion before new channels. Reconnect uses fresh keys.
+In Standalone mode, a verified Noise `FINISH` creates a local `pending_approval`
+request; no grant is issued until the local Hub owner approves, and local
+revocation persists the tombstone before closing channels and notifies Access
+with a `(grant_id, grant_generation)`-signed `HostGrantRevocation` so delayed
+retries never revoke a re-paired grant.
 
 Three lifetimes are deliberately distinct. Losing an observation connection or
 replacing its secure channel does not by itself revoke authorization or cancel a
