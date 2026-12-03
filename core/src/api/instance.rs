@@ -172,15 +172,30 @@ impl Instance {
     }
 
     pub fn write(path: &Path, configuration: &ClientConfig) -> CoreResult<()> {
+        Self::write_config(path, configuration, true).map(|_| ())
+    }
+
+    pub(crate) fn create(path: &Path, configuration: &ClientConfig) -> CoreResult<bool> {
+        Self::write_config(path, configuration, false)
+    }
+
+    fn write_config(path: &Path, configuration: &ClientConfig, replace: bool) -> CoreResult<bool> {
         let selected = resolve_path(path)?;
         let instance = Self::resolve(selected.clone(), configuration.clone())?;
         let lock = writer::ConfigLock::acquire(&writer::lock_path(&selected))?;
+        if !replace
+            && selected
+                .try_exists()
+                .map_err(|_| config_error(&selected, "could not inspect configuration"))?
+        {
+            return Ok(false);
+        }
         instance.manifest()?;
         let text = toml_edit::ser::to_string(configuration)
             .map_err(|_| config_error(&selected, "could not encode configuration"))?;
         writer::write_atomically(&selected, text.as_bytes())?;
         lock.commit();
-        Ok(())
+        Ok(true)
     }
 
     fn resolve(config_path: PathBuf, configuration: ClientConfig) -> CoreResult<Self> {

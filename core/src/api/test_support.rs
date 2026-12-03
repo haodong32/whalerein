@@ -497,6 +497,7 @@ pub struct FakeHost {
     pub list_sources_calls: usize,
     /// Instance filter received by the latest `ListSessions`.
     pub last_list_sessions_instance: Option<String>,
+    pub require_session_list_agent: bool,
     /// Instance selector received by the latest `ListModels`.
     pub last_list_models_instance: Option<String>,
     /// Instance selector received by the latest `SelectSessionModel`.
@@ -864,6 +865,7 @@ impl FakeHost {
             list_sources_error: None,
             list_sources_calls: 0,
             last_list_sessions_instance: None,
+            require_session_list_agent: false,
             last_list_models_instance: None,
             last_select_model_instance: None,
             last_hello_receive: None,
@@ -1651,6 +1653,9 @@ impl FakeHost {
         let response = match payload.payload {
             Some(Payload::ListSessions(list)) => {
                 self.last_list_sessions_instance = list.instance_id.clone();
+                if self.require_session_list_agent && list.instance_id.is_none() {
+                    return Err(ErrorCode::SelectionRequired);
+                }
                 ResponsePayload {
                     payload: Some(whalerein_proto::response_payload::Payload::SessionList(
                         SessionList {
@@ -2534,6 +2539,7 @@ pub struct FakeBroker {
 
 struct BrokerShared {
     host: Arc<Mutex<FakeHost>>,
+    admitting: tokio::sync::watch::Sender<bool>,
     state: Mutex<BrokerState>,
     ready: tokio::sync::Notify,
 }
@@ -2556,6 +2562,7 @@ impl FakeBroker {
         let url = format!("mqtt://{}", listener.local_addr().unwrap());
         let shared = Arc::new(BrokerShared {
             host,
+            admitting: tokio::sync::watch::channel(true).0,
             state: Mutex::new(BrokerState {
                 next_conn: 1,
                 next_pkid: 1,
@@ -2580,6 +2587,10 @@ impl FakeBroker {
 
     pub fn url(&self) -> String {
         self.url.clone()
+    }
+
+    pub fn set_admitting(&self, admitting: bool) {
+        self.shared.admitting.send_replace(admitting);
     }
 
     /// Wait until one device session has acknowledged its reply subscription.
@@ -2690,6 +2701,10 @@ async fn serve_broker_connection(shared: Arc<BrokerShared>, stream: tokio::net::
         };
         match packet {
             Packet::Connect(..) => {
+                let mut admitting = shared.admitting.subscribe();
+                if admitting.wait_for(|ready| *ready).await.is_err() {
+                    return;
+                }
                 let id = {
                     let mut state = shared.state.lock().unwrap();
                     let id = state.next_conn;

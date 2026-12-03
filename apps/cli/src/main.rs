@@ -10,6 +10,7 @@ mod bench;
 mod cli;
 mod diagnostics;
 mod output;
+mod profile;
 mod run;
 mod signal;
 mod stream;
@@ -18,7 +19,7 @@ use std::borrow::Cow;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use clap::error::ErrorKind;
+use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::Parser;
 use serde_json::json;
 use whalerein_core::api::DiagnosticContext;
@@ -181,22 +182,54 @@ fn finish_parse_error(error: clap::Error, json: bool) -> u8 {
             0
         }
         _ => {
-            let message = usage_message(&error);
+            let message = usage_message(&error, &text);
             if json {
                 return finish(
                     true,
                     &CliOutcome::cli_failure("invalid_argument", message, 2),
                 );
             }
-            let _ = stream::to_stderr(format!("error: {message}\n").as_bytes());
+            let _ = stream::to_stderr(format!("{message}\n").as_bytes());
             2
         }
     }
 }
 
-fn usage_message(error: &clap::Error) -> String {
+fn usage_message(error: &clap::Error, formatted: &str) -> String {
+    use ContextKind::{InvalidArg, SuggestedArg, SuggestedSubcommand, Usage};
+
     if error.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
-        return "Run `whalerein --help` for usage.".to_owned();
+        return formatted.trim_end().to_owned();
     }
-    "Invalid command or arguments. Run the command with `--help` for usage.".to_owned()
+    // Clap's full diagnostics can quote a prompt, invite or other private
+    // argument. Use only parser-generated grammar and suggestions.
+    let message = match error.kind() {
+        ErrorKind::MissingRequiredArgument => match error.get(InvalidArg) {
+            Some(ContextValue::Strings(arguments)) => {
+                format!("Missing required arguments: {}", arguments.join(", "))
+            }
+            _ => "Missing required arguments.".into(),
+        },
+        ErrorKind::ArgumentConflict => "Arguments cannot be used together.".into(),
+        ErrorKind::InvalidSubcommand => "Unknown command.".into(),
+        ErrorKind::UnknownArgument => "Unknown argument.".into(),
+        ErrorKind::InvalidValue | ErrorKind::ValueValidation => "Invalid argument value.".into(),
+        _ => "Invalid command arguments.".into(),
+    };
+    let suggestion = [SuggestedSubcommand, SuggestedArg]
+        .into_iter()
+        .find_map(|kind| match error.get(kind) {
+            Some(ContextValue::String(value)) => Some(format!(" Did you mean {value}?")),
+            Some(ContextValue::Strings(values)) => {
+                Some(format!(" Did you mean {}?", values.join(" ")))
+            }
+            _ => None,
+        })
+        .unwrap_or_default();
+    let usage = error
+        .get(Usage)
+        .map_or_else(String::new, |usage| format!("\n{usage}"));
+    format!(
+        "error: {message}{suggestion}{usage}\nFor more information, run the command with --help."
+    )
 }

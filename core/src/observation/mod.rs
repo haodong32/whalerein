@@ -828,15 +828,13 @@ async fn run_connection(
     // negotiate Noise on its query lane, then attach the observation's control
     // and preview receivers before WatchSession can produce events.
     let regional = core.cloud_transport().await?;
-    let connection = core
-        .host_connection_with(&key.host_id, regional.clone())
-        .await?;
-    // Register the observation's control and preview receivers before the
-    // subscription becomes ready and before WatchSession can produce events.
-    // A preview or control frame that arrives during attach is queued by this
-    // subscription instead of being dropped by the shared connection.
-    let (subscription, detach) = connection.subscribe();
-    core.wait_host_transport(&key.host_id, &connection, cancellation)
+    // Install the local receiver before waiting for admission. A new
+    // connection can receive control events as soon as its subscription is
+    // active, even while the watch handshake is still proceeding.
+    let (connection, (subscription, detach)) = core
+        .ready_host_transport(&key.host_id, regional.clone(), cancellation, |connection| {
+            connection.subscribe()
+        })
         .await?;
     let subscribed_ns = core.diagnostics.bench().now_ns();
     let connection_generation = connection.generation();

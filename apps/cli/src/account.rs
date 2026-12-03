@@ -6,7 +6,7 @@ use crate::output::{account_hosts_data, render_account_hosts, CliOutcome};
 
 pub(crate) async fn run(core: &Core, command: &Command) -> CoreResult<CliOutcome> {
     Ok(match command {
-        Command::Login => {
+        Command::Login { .. } => {
             let account = core
                 .login(|prompt| {
                     eprintln!("Open {} in your browser.", prompt.verification_uri);
@@ -70,23 +70,35 @@ pub(crate) async fn run(core: &Core, command: &Command) -> CoreResult<CliOutcome
         }
         Command::AccountSessions => {
             let sessions = core.cloud_account_sessions().await?;
+            let current = core.current_cloud_session_id()?;
             let human = if sessions.is_empty() {
                 "No Cloud sessions.".into()
             } else {
-                sessions
-                    .iter()
-                    .map(|session| {
-                        format!(
-                            "{}  {}  {}",
-                            session.session_id,
-                            session.instance_id,
-                            session.state.as_str()
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                let mut rows =
+                    vec!["SESSION ID\tSTATUS\tEXPIRES\tCURRENT\tINSTALLATION ID".to_owned()];
+                rows.extend(sessions.iter().map(|session| {
+                    let expires_ms =
+                        i64::try_from(session.expires_at.saturating_mul(1000)).unwrap_or(i64::MAX);
+                    format!(
+                        "{}\t{}\t{}\t{}\t{}",
+                        crate::output::sanitize_field(&session.session_id),
+                        session.state.as_str(),
+                        crate::output::relative_time(expires_ms),
+                        if current.as_ref() == Some(&session.session_id) {
+                            "this CLI"
+                        } else {
+                            "–"
+                        },
+                        crate::output::sanitize_field(&session.instance_id),
+                    )
+                }));
+                rows.join("\n")
             };
-            CliOutcome::success(command, json!({"sessions": sessions}), human)
+            CliOutcome::success(
+                command,
+                json!({"sessions": sessions, "current_session_id": current}),
+                human,
+            )
         }
         Command::AccountRevokeAllSessions => {
             let state = core.revoke_all_cloud_account_sessions().await?;

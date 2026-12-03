@@ -566,6 +566,35 @@ impl SourceCatalog {
             .find(|instance| instance.agent_id == instance_id)
     }
 
+    /// Resolve a stable Agent ID or an exact, unique display name.
+    pub fn resolve_agent(&self, selector: &str) -> crate::api::CoreResult<&SourceInstance> {
+        if let Some(instance) = self.instance(selector) {
+            return Ok(instance);
+        }
+        let mut matches = self.instances.iter().filter(|entry| entry.name == selector);
+        let first = matches.next().ok_or_else(|| {
+            crate::CoreError::NotFound("Agent is absent from the Host catalog".into())
+        })?;
+        let candidates: Vec<_> = std::iter::once(first).chain(matches).take(4).collect();
+        if candidates.len() > 1 {
+            return Err(crate::CoreError::SelectionRequired {
+                candidates: candidates
+                    .iter()
+                    .map(|entry| {
+                        entry
+                            .agent_id
+                            .chars()
+                            .filter(|character| !character.is_control())
+                            .take(64)
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            });
+        }
+        Ok(first)
+    }
+
     /// Instances a routed operation may use without an explicit selector.
     #[must_use]
     pub fn eligible(&self) -> Vec<&SourceInstance> {

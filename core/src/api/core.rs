@@ -302,6 +302,11 @@ impl Core {
         Instance::write(config_path, config)
     }
 
+    /// Initialize a configuration without overwriting a concurrently created file.
+    pub fn create_config(config_path: &Path, config: &ClientConfig) -> CoreResult<bool> {
+        Instance::create(config_path, config)
+    }
+
     /// Validate one configuration with the same rules as [`Core::open`].
     ///
     /// Shared by the CLI file-opening path and typed bindings that keep their
@@ -1544,6 +1549,71 @@ impl Core {
         }
     }
 
+    /// A new managed App session may reach the broker before its first
+    /// signed Host authority arrives. Retry only an explicit broker refusal
+    /// while Access still confirms the exact Host grant.
+    pub(crate) async fn ready_host_transport<T>(
+        &self,
+        host_id: &str,
+        regional: Option<crate::account::native::RegionalSession>,
+        cancellation: &Cancellation,
+        prepare: impl Fn(&Arc<crate::connection::HostConnection>) -> T,
+    ) -> CoreResult<(Arc<crate::connection::HostConnection>, T)> {
+        let expected = self.cloud_session_id()?;
+        let connection = self.host_connection_with(host_id, regional.clone()).await?;
+        let prepared = prepare(&connection);
+        let Some(regional) = regional else {
+            self.wait_host_transport(host_id, &connection, cancellation)
+                .await?;
+            return Ok((connection, prepared));
+        };
+        match connection.wait_ready(cancellation).await {
+            Ok(()) => return Ok((connection, prepared)),
+            Err(CoreError::Unauthorized) => {}
+            Err(error) => return Err(error),
+        }
+        drop(prepared);
+        let pending = async {
+            let mut delays = [250, 500, 1000, 2000, 3000].into_iter();
+            loop {
+                if self.cloud_session_id()? != expected {
+                    return Err(CoreError::AuthenticationRequired);
+                }
+                self.check_managed_host_authority(host_id, regional.clone())
+                    .await?;
+                let Some(delay) = delays.next() else {
+                    return Err(CoreError::Unavailable(
+                        "waiting for the Hub to receive this Device's broker authorization".into(),
+                    ));
+                };
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                if self.cloud_session_id()? != expected {
+                    return Err(CoreError::AuthenticationRequired);
+                }
+                let connection = self
+                    .host_connection_with(host_id, Some(regional.clone()))
+                    .await?;
+                let prepared = prepare(&connection);
+                match connection.wait_ready(cancellation).await {
+                    Ok(()) if self.cloud_session_id()? == expected => {
+                        return Ok((connection, prepared));
+                    }
+                    Ok(()) => return Err(CoreError::AuthenticationRequired),
+                    Err(CoreError::Unauthorized) => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        tokio::select! {
+            _ = cancellation.cancelled() => Err(CoreError::Cancelled),
+            result = tokio::time::timeout(Duration::from_secs(9), pending) => {
+                result.unwrap_or_else(|_| Err(CoreError::Unavailable(
+                    "waiting for the Hub to receive this Device's broker authorization".into(),
+                )))
+            }
+        }
+    }
+
     pub(crate) async fn ensure_channel(
         &self,
         host_id: &str,
@@ -1603,8 +1673,13 @@ impl Core {
             // Ordering: the authorized MQTT subscription and receive-budget
             // readiness come first; pinned Noise then travels on the same
             // connection's query/reply lane.
-            let connection = self.host_connection(host_id).await?;
-            self.wait_host_transport(host_id, &connection, &Cancellation::new())
+            let (connection, ()) = self
+                .ready_host_transport(
+                    host_id,
+                    self.cloud_transport().await?,
+                    &Cancellation::new(),
+                    |_| (),
+                )
                 .await
                 .inspect_err(|error| {
                     self.diagnostics.record_stage(
@@ -2526,6 +2601,30 @@ impl Core {
         }
     }
 
+    /// Wait for an already-paired Host to admit the Device over MQTT and
+    /// establish its authenticated Host channel. Timing out leaves the durable
+    /// pairing available for another connection attempt.
+    pub async fn await_paired_host_ready(
+        &self,
+        host_id: &str,
+        timeout: Duration,
+    ) -> CoreResult<()> {
+        self.ensure_authorized_host(host_id)?;
+        tokio::time::timeout(timeout, async {
+            self.ready_host_transport(
+                host_id,
+                self.cloud_transport().await?,
+                &Cancellation::new(),
+                |_| (),
+            )
+            .await?;
+            self.ensure_channel(host_id, false).await?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| CoreError::Timeout)?
+    }
+
     /// Refresh the authoritative connection of one Host for presentation.
     ///
     /// This is the single resolution path for `host list` and `host status`:
@@ -2636,10 +2735,96 @@ impl Core {
         instance_id: Option<&str>,
     ) -> CoreResult<SessionList> {
         self.ensure_authorized_host(host_id)?;
-        let instance_filter = match instance_id {
-            Some(_) => self.select_instance(host_id, instance_id).await?,
-            None => None,
-        };
+        if let Some(selector) = instance_id {
+            let id = match self.list_sources(host_id).await {
+                Ok(catalog) => catalog.resolve_agent(selector)?.agent_id.clone(),
+                Err(error) if session_inventory_unavailable(&error) => {
+                    let cached_id = self.cached_sources(host_id).and_then(|catalog| {
+                        catalog
+                            .resolve_agent(selector)
+                            .ok()
+                            .map(|agent| agent.agent_id.clone())
+                    });
+                    return self.cached_session_inventory(
+                        host_id,
+                        cached_id.as_deref().or(Some(selector)),
+                        error,
+                    );
+                }
+                Err(error) => return Err(error),
+            };
+            return self.query_sessions(host_id, Some(&id)).await;
+        }
+        match self.query_sessions(host_id, None).await {
+            Err(error) if matches!(error.code(), "selection_required" | "instance_unavailable") => {
+                let catalog = self.list_sources(host_id).await?;
+                let mut sessions = Vec::new();
+                let mut complete = true;
+                let mut remote = false;
+                let mut cached = false;
+                for instance in &catalog.instances {
+                    match self.query_sessions(host_id, Some(&instance.agent_id)).await {
+                        Ok(list) => {
+                            remote |= list.source == "remote";
+                            cached |= list.source == "cache";
+                            complete &= list.complete;
+                            sessions.extend(list.sessions);
+                        }
+                        Err(error)
+                            if session_inventory_unavailable(&error)
+                                || error.code() == "instance_unavailable" =>
+                        {
+                            complete = false
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                if !remote && !cached && !complete {
+                    return Err(CoreError::Unavailable(
+                        "No Agent session inventory could be read".into(),
+                    ));
+                }
+                crate::cache::sort_sessions(&mut sessions);
+                let source = match (remote, cached) {
+                    (true, true) => "mixed",
+                    (false, true) => "cache",
+                    _ => "remote",
+                };
+                Ok(SessionList {
+                    sessions,
+                    source: source.into(),
+                    complete,
+                })
+            }
+            result => result,
+        }
+    }
+
+    fn cached_session_inventory(
+        &self,
+        host_id: &str,
+        agent_id: Option<&str>,
+        error: CoreError,
+    ) -> CoreResult<SessionList> {
+        let mut sessions = self.sync_service()?.load_sessions(host_id)?;
+        if let Some(agent_id) = agent_id {
+            sessions.retain(|session| session.instance_id == agent_id);
+        }
+        if sessions.is_empty() {
+            return Err(error);
+        }
+        Ok(SessionList {
+            sessions,
+            source: "cache".into(),
+            complete: false,
+        })
+    }
+
+    async fn query_sessions(
+        &self,
+        host_id: &str,
+        instance_filter: Option<&str>,
+    ) -> CoreResult<SessionList> {
         let mut all_sessions = Vec::new();
         let mut cursor: Option<String> = None;
         let mut first_page = true;
@@ -2647,7 +2832,7 @@ impl Core {
             let payload = RequestPayload {
                 payload: Some(whalerein_proto::request_payload::Payload::ListSessions(
                     ListSessions {
-                        instance_id: instance_filter.clone(),
+                        instance_id: instance_filter.map(str::to_owned),
                         cursor: cursor.clone(),
                         limit: 200,
                     },
@@ -2659,6 +2844,15 @@ impl Core {
                         Some(whalerein_proto::response_payload::Payload::SessionList(list)) => list,
                         _ => return Err(CoreError::Internal("unexpected query response".into())),
                     };
+                    if instance_filter.is_some_and(|agent_id| {
+                        list.sessions
+                            .iter()
+                            .any(|session| session.instance_id != agent_id)
+                    }) {
+                        return Err(CoreError::Internal(
+                            "session inventory crossed Agent scope".into(),
+                        ));
+                    }
                     all_sessions.extend(list.sessions.into_iter().map(Into::into));
                     let next = list.next_cursor.filter(|next| {
                         !next.is_empty() && cursor.as_deref() != Some(next.as_str())
@@ -2673,8 +2867,19 @@ impl Core {
                             crate::cache::sort_sessions(&mut sessions);
                             // A complete remote listing replaces the cached one, so
                             // deleted/archived sessions cannot survive offline.
-                            self.cache()?
-                                .replace_sessions(host_id, &sessions, "remote", true)?;
+                            let cache = self.cache()?;
+                            match instance_filter {
+                                Some(agent_id) => cache.replace_sessions_for(
+                                    host_id,
+                                    Some(agent_id),
+                                    &sessions,
+                                    "remote",
+                                    true,
+                                )?,
+                                None => {
+                                    cache.replace_sessions(host_id, &sessions, "remote", true)?
+                                }
+                            }
                             return Ok(SessionList {
                                 sessions,
                                 source: "remote".into(),
@@ -2683,23 +2888,8 @@ impl Core {
                         }
                     }
                 }
-                Err(error)
-                    if first_page
-                        && matches!(
-                            error,
-                            CoreError::HostOffline | CoreError::Timeout | CoreError::Unavailable(_)
-                        ) =>
-                {
-                    let sync = self.sync_service()?;
-                    let sessions = sync.load_sessions(host_id)?;
-                    if sessions.is_empty() {
-                        return Err(error);
-                    }
-                    return Ok(SessionList {
-                        sessions,
-                        source: "cache".into(),
-                        complete: false,
-                    });
+                Err(error) if first_page && session_inventory_unavailable(&error) => {
+                    return self.cached_session_inventory(host_id, instance_filter, error);
                 }
                 Err(error) => return Err(error),
             }
@@ -2876,13 +3066,14 @@ impl Core {
             return Err(CoreError::ProtocolIncompatible);
         }
         let catalog = self.list_sources(host_id).await?;
-        // Refresh once when a cached view is involved only to resolve a name;
-        // an unknown name stays a typed unavailable result without dispatch.
-        let Some(instance) = catalog.instance(selector) else {
-            return Err(CoreError::InstanceUnavailable {
-                instance_id: selector.to_owned(),
-            });
-        };
+        let instance = catalog
+            .resolve_agent(selector)
+            .map_err(|error| match error {
+                CoreError::NotFound(_) => CoreError::InstanceUnavailable {
+                    instance_id: selector.to_owned(),
+                },
+                error => error,
+            })?;
         if !instance.eligible() {
             return Err(CoreError::InstanceUnavailable {
                 instance_id: selector.to_owned(),
@@ -2893,12 +3084,30 @@ impl Core {
 
     pub async fn get_session(&self, key: &SessionKey) -> CoreResult<SessionSummary> {
         self.authorized_session(key)?;
-        let host = key.host_id.as_str();
-        let session_id = key.session_id.as_str();
-        let cache = self.cache()?;
-        if let Some(session) = cache.get_session(key)? {
+        if let Some(session) = self.cache()?.get_session(key)? {
             return Ok(session);
         }
+        self.fetch_session(key).await
+    }
+
+    /// Read the live summary, falling back to an authorized cached session
+    /// only when the Host cannot answer a read.
+    pub async fn session_details(&self, key: &SessionKey) -> CoreResult<(SessionSummary, bool)> {
+        self.authorized_session(key)?;
+        match self.fetch_session(key).await {
+            Ok(summary) => Ok((summary, false)),
+            Err(error) if session_inventory_unavailable(&error) => self
+                .cache()?
+                .get_session(key)?
+                .map(|summary| (summary, true))
+                .ok_or(error),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn fetch_session(&self, key: &SessionKey) -> CoreResult<SessionSummary> {
+        let host = key.host_id.as_str();
+        let session_id = key.session_id.as_str();
         let response = self
             .query(
                 host,
@@ -5386,3 +5595,10 @@ mod pairing_recovery;
 
 #[path = "wait.rs"]
 mod wait;
+
+fn session_inventory_unavailable(error: &CoreError) -> bool {
+    matches!(
+        error,
+        CoreError::HostOffline | CoreError::Timeout | CoreError::Unavailable(_)
+    )
+}

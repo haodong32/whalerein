@@ -198,9 +198,7 @@ async fn grouped_approval_reads_scoped_list_and_terminal_states() {
         .iter()
         .map(|(id, state, _)| approval(id, *state))
         .collect();
-    let list = f
-        .run(&["session", "approval", "list", "--session", "session-1"])
-        .await;
+    let list = f.run(&["session", "approval", "list", "session-1"]).await;
     assert_eq!(list.exit, 0, "{list:?}");
     assert_eq!(list.to_json()["data"]["session_id"], "session-1");
     assert_eq!(
@@ -263,9 +261,7 @@ async fn approval_review_renders_host_facts_and_states_limitation() {
         ];
     }
     let before = f.access.host.lock().unwrap().approval_queries.len();
-    let list = f
-        .run(&["session", "approval", "list", "--session", "session-1"])
-        .await;
+    let list = f.run(&["session", "approval", "list", "session-1"]).await;
     assert_eq!(list.exit, 0, "{list:?}");
     // The review facts already arrived with the one list response; rendering
     // never issues another approval query.
@@ -303,7 +299,6 @@ async fn approval_review_renders_host_facts_and_states_limitation() {
             "session",
             "approval",
             "reject",
-            "--request",
             "absent",
             "--digest",
             &"01".repeat(32),
@@ -378,7 +373,6 @@ async fn approval_approve_submits_incomplete_and_complete_reviews_without_a_deta
                 "session",
                 "approval",
                 "approve",
-                "--request",
                 request,
                 "--digest",
                 &digest,
@@ -430,7 +424,6 @@ async fn approval_approve_ignores_detail_read_failure_and_keeps_core_error_mappi
             "session",
             "approval",
             "approve",
-            "--request",
             "request-1",
             "--digest",
             &"ab".repeat(32),
@@ -468,7 +461,6 @@ async fn approval_approve_ignores_detail_read_failure_and_keeps_core_error_mappi
             "session",
             "approval",
             "approve",
-            "--request",
             "request-1",
             "--digest",
             &"ab".repeat(32),
@@ -502,7 +494,6 @@ async fn grouped_approval_actions_reject_invalid_digest_before_submission() {
                 "session",
                 "approval",
                 action,
-                "--request",
                 "request-1",
                 "--digest",
                 "00",
@@ -519,7 +510,6 @@ async fn grouped_approval_actions_reject_invalid_digest_before_submission() {
                 "session",
                 "approval",
                 action,
-                "--request",
                 "request-1",
                 "--digest",
                 &digest,

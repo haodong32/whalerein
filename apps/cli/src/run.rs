@@ -208,22 +208,6 @@ struct Execution {
     show_reasoning: bool,
 }
 
-fn default_config_path() -> Result<std::path::PathBuf, CoreError> {
-    #[cfg(windows)]
-    let home = std::env::var_os("USERPROFILE");
-    #[cfg(not(windows))]
-    let home = std::env::var_os("HOME");
-    home.filter(|path| !path.is_empty())
-        .map(|path| {
-            std::path::PathBuf::from(path)
-                .join(".whalerein")
-                .join("config.toml")
-        })
-        .ok_or_else(|| {
-            CoreError::Config("cannot resolve the home directory; pass --config FILE".into())
-        })
-}
-
 pub async fn run(
     cli: Cli,
     diagnostics: &CliDiagnosticSink,
@@ -259,6 +243,7 @@ where
     S: std::future::Future<Output = ()>,
 {
     let config = parsed.config.take();
+    let profile = parsed.profile.take();
     // CLI facts use the same process outlet and sequence stream as Core, with
     // the CLI producer role. A disabled context stays a no-op.
     let cli_bench = context.bench_for(Producer::Cli);
@@ -292,8 +277,8 @@ where
         outcome: None,
         code: None,
     });
-    let config = match config.map_or_else(default_config_path, Ok) {
-        Ok(path) => path,
+    let config = match crate::profile::Configuration::resolve(config, profile, &command) {
+        Ok(config) => config,
         Err(error) => {
             diagnostics.cli_event(
                 context.trace_id(),
@@ -302,10 +287,45 @@ where
             return core_error_outcome(&command, error);
         }
     };
-    let core = match Core::open_with_diagnostics(&config, secrets, context) {
+    if config.managed
+        && matches!(
+            crate::profile::configuration_exists(&config.path),
+            Ok(false)
+        )
+    {
+        if matches!(command, Command::UseProfile { .. }) {
+            return CliOutcome::local_failure(
+                &command, "not_found",
+                "Profile does not exist. Create it with `whalerein login --profile NAME --environment ENV`.", 3,
+            );
+        }
+        let hint = "Run `whalerein login` to set up production, or `whalerein login --environment local` for local Cloud. Include --profile NAME to set up a named profile.";
+        if matches!(command, Command::AccountStatus) {
+            return CliOutcome::success(
+                &command,
+                json!({"account_state": "signed_out", "device_access": "sign_in_required"}),
+                format!("Account: signed out\n{hint}"),
+            );
+        }
+        return CliOutcome::local_failure(&command, "authentication_required", hint, 4);
+    }
+    let core = match Core::open_with_diagnostics(&config.path, secrets, context) {
         Ok(core) => core,
         Err(error) => return core_error_outcome(&command, error),
     };
+    if let Err(error) = config.validate_environment(&core, &command) {
+        return core_error_outcome(&command, error);
+    }
+    if let Command::UseProfile { name } = &command {
+        return match config.activate() {
+            Ok(()) => CliOutcome::success(
+                &command,
+                json!({"profile": name}),
+                format!("Using profile {name}."),
+            ),
+            Err(error) => core_error_outcome(&command, error),
+        };
+    }
     if let Command::Sessions { host, .. }
     | Command::Models { host, .. }
     | Command::SessionCreate { host, .. } = &mut command
@@ -472,12 +492,15 @@ where
         outcome: Some(cli_request_outcome(&result)),
         code: result.as_ref().err().map(|error| error.code().to_owned()),
     });
+    let result = match result {
+        Ok(outcome) if outcome.exit == 0 && matches!(command, Command::Login { .. }) => {
+            config.activate().map(|()| outcome)
+        }
+        result => result,
+    };
     let mut outcome = finish_core_result(&core, &command, result);
     if let Some(key) = key {
-        let data = outcome.data.get_or_insert_with(|| json!({}));
-        if let Some(object) = data.as_object_mut() {
-            object.entry("target").or_insert_with(|| json!(key));
-        }
+        outcome.set_session_target(&command, key);
     }
     outcome
 }
@@ -597,6 +620,36 @@ fn finish_core_result(
     }
 }
 
+async fn resolve_cloud_connect_host(
+    core: &Core,
+    selector: Option<&str>,
+) -> Result<String, CoreError> {
+    // Public Host identifiers can always go straight to the pairing and
+    // recovery path, even if this directory read would fail.
+    if let Some(id) =
+        selector.filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Ok(id.into());
+    }
+    let hosts = core.account_hosts().await?;
+    if let Some(id) = selector.filter(|id| hosts.iter().any(|host| host.host_id == *id)) {
+        return Ok(id.into());
+    }
+    let mut matches = hosts.into_iter().filter(|host| match selector {
+        Some(name) => host.display_name == name,
+        None => host.online && (host.pairing_eligible || host.device_access == "ready"),
+    });
+    let first = matches.next().ok_or_else(|| {
+        CoreError::NotFound("No matching Host is available. Run `whalerein host list`.".into())
+    })?;
+    if matches.next().is_some() {
+        return Err(CoreError::InvalidInput(
+            "Several Hosts match. Run `whalerein host list`, then `whalerein host connect HOST_ID`.".into(),
+        ));
+    }
+    Ok(first.host_id)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch(
     core: &Core,
@@ -609,11 +662,20 @@ async fn dispatch(
     cli_bench: &BenchContext,
 ) -> Result<CliOutcome, CoreError> {
     let result = match command {
-        Command::Login
+        Command::AccountRevokeAllSessions | Command::AccountRevokeSession { .. } => {
+            let prompt = if matches!(command, Command::AccountRevokeAllSessions) {
+                "Sign out every WhaleRein Cloud app session for this account, including this CLI?"
+            } else {
+                "Sign out the specified WhaleRein Cloud app session?"
+            };
+            if let Err(outcome) = require_destructive_confirmation(command, cli, prompt) {
+                return Ok(outcome);
+            }
+            crate::account::run(core, command).await
+        }
+        Command::Login { .. }
         | Command::AccountStatus
         | Command::AccountSessions
-        | Command::AccountRevokeAllSessions
-        | Command::AccountRevokeSession { .. }
         | Command::Logout => crate::account::run(core, command).await,
         Command::DefaultHost { host } => {
             core.select_default_host(host).await?;
@@ -621,16 +683,6 @@ async fn dispatch(
                 command,
                 json!({"host_id": host}),
                 format!("Default Host: {host}"),
-            ))
-        }
-        Command::Connect {
-            host: Some(host), ..
-        } => {
-            let outcome = core.connect_cloud(host).await?;
-            Ok(CliOutcome::success(
-                command,
-                json!({"host_id": host, "connection": outcome}),
-                format!("Connected Host {host}"),
             ))
         }
         Command::Connect {
@@ -654,9 +706,29 @@ async fn dispatch(
             )
             .await
         }
-        Command::Connect { .. } => Err(CoreError::InvalidInput(
-            "Specify a Host ID or --invite-stdin".into(),
-        )),
+        Command::Connect { host, .. } => {
+            if core.client_config().service == ClientService::WhaleReinCloud {
+                let selected = resolve_cloud_connect_host(core, host.as_deref()).await?;
+                let outcome = core.connect_cloud(&selected).await?;
+                let data = json!({"host_id": selected, "connection": outcome});
+                finish_host_connect(core, command, cli, &selected, data, HOST_CONNECT_TIMEOUT).await
+            } else if let Some(host) = host {
+                finish_host_connect(
+                    core,
+                    command,
+                    cli,
+                    host,
+                    json!({"host_id": host}),
+                    HOST_CONNECT_TIMEOUT,
+                )
+                .await
+            } else {
+                Err(CoreError::InvalidInput(
+                    "Pass the Standalone Host ID or an invitation with --invite-stdin.".into(),
+                ))
+            }
+        }
+        Command::UseProfile { .. } => unreachable!("profile is handled before dispatch"),
         Command::Hosts if core.client_config().service == ClientService::WhaleReinCloud => {
             crate::account::run(core, command).await
         }
@@ -724,24 +796,7 @@ async fn dispatch(
         Command::AgentShow { agent } => {
             let host_id = core.resolve_agent_host(cli.host.as_deref()).await?;
             let catalog = core.list_sources(&host_id).await?;
-            let selected = match catalog.instance(agent) {
-                Some(found) => found,
-                None => {
-                    let mut names = catalog
-                        .instances
-                        .iter()
-                        .filter(|entry| entry.name == *agent);
-                    let found = names.next().ok_or_else(|| {
-                        CoreError::NotFound("Agent is absent from the Host catalog".into())
-                    })?;
-                    if names.next().is_some() {
-                        return Err(CoreError::Conflict(
-                            "Several Agents share that name. Select by Agent ID.".into(),
-                        ));
-                    }
-                    found
-                }
-            };
+            let selected = catalog.resolve_agent(agent)?;
             Ok(CliOutcome::success(
                 command,
                 json!({"host_id": host_id, "agent": selected}),
@@ -752,17 +807,35 @@ async fn dispatch(
             host,
             instance,
             all,
-        } => match core.sessions_for(host, instance.as_deref()).await {
-            Ok(mut list) => {
-                retain_visible_sessions(&mut list, *all);
-                Ok(CliOutcome::success(
-                    command,
-                    sessions_data(host, &list),
-                    render_sessions(&list),
-                ))
+            search,
+            limit,
+        } => {
+            let mut list = core.sessions_for(host, instance.as_deref()).await?;
+            retain_visible_sessions(&mut list, *all);
+            if let Some(search) = search {
+                let search = search.to_lowercase();
+                list.sessions
+                    .retain(|session| session.title.to_lowercase().contains(&search));
             }
-            Err(error) => Err(error),
-        },
+            let total = list.sessions.len();
+            if let Some(limit) = limit.or_else(|| (!*all && !cli.json).then_some(20)) {
+                list.sessions.truncate(limit as usize);
+            }
+            let mut data = sessions_data(host, &list);
+            data["total"] = json!(total);
+            let catalog = if cli.json || list.sessions.is_empty() || list.source == "cache" {
+                None
+            } else if let Some(catalog) = core.cached_sources(host) {
+                Some(catalog)
+            } else {
+                core.list_sources(host).await.ok()
+            };
+            Ok(CliOutcome::success(
+                command,
+                data,
+                render_sessions(&list, total, catalog.as_ref()),
+            ))
+        }
         Command::Models { host, instance } => {
             match core.list_models_in(host, instance.as_deref()).await {
                 Ok(catalog) => Ok(CliOutcome::success(
@@ -1064,15 +1137,17 @@ async fn dispatch(
         }
         Command::Sync { .. } => {
             let target = resolved_key(key)?;
-            let summary = core.get_session(target).await?;
+            let (summary, cached) = core.session_details(target).await?;
+            let source = if cached { "cache" } else { "remote" };
+            let catalog = if cached || cli.json {
+                None
+            } else {
+                core.list_sources(&target.host_id).await.ok()
+            };
             Ok(CliOutcome::success(
                 command,
-                json!({ "target": target, "session": summary }),
-                format!(
-                    "{}  {}\n",
-                    target.session_id,
-                    sanitize_field(&summary.title)
-                ),
+                json!({ "target": target, "session": summary, "source": source }),
+                crate::output::render_session_details(&summary, cached, catalog.as_ref()),
             ))
         }
         Command::History {
@@ -1139,7 +1214,7 @@ async fn dispatch(
         } => {
             let target = key.ok_or_else(|| {
                 CoreError::InvalidInput(
-                    "session download requires the --session scope shown by the history save action"
+                    "session download requires the session ID shown by the history save action"
                         .into(),
                 )
             })?;
@@ -1161,6 +1236,8 @@ async fn dispatch(
         }
         Command::Send {
             text,
+            stdin,
+            file,
             image,
             delivery,
             detach,
@@ -1172,10 +1249,16 @@ async fn dispatch(
                 .as_deref()
                 .ok_or_else(|| CoreError::Internal("operation ID not prepared".into()))?;
             let images = load_images(image)?;
+            let input = read_message_input(text, *stdin, file.as_deref())?;
+            if input.trim().is_empty() && images.is_empty() {
+                return Err(CoreError::InvalidInput(
+                    "Provide a message or an image.".into(),
+                ));
+            }
             let work = core.submit_message_operation_with_images(
                 id,
                 target,
-                text,
+                &input,
                 (*delivery).into(),
                 &images,
             );
@@ -1238,7 +1321,7 @@ async fn dispatch(
                 Ok(approvals) => Ok(CliOutcome::success(
                     command,
                     json!({ "session_id": session_id, "approvals": approvals }),
-                    render_approvals(&approvals),
+                    render_approvals(&approvals, &host),
                 )),
                 Err(error) => Err(error),
             }
@@ -1251,7 +1334,7 @@ async fn dispatch(
                 Ok(page) => Ok(CliOutcome::success(
                     command,
                     json!(page),
-                    render_questions(&page),
+                    render_questions(&page, &key.host_id),
                 )),
                 Err(error) => Err(error),
             }
@@ -1266,44 +1349,67 @@ async fn dispatch(
             command_id,
             ..
         } => {
-            let digest = match parse_digest(digest) {
-                Ok(digest) => digest,
-                Err(error) => {
-                    return Ok(CliOutcome::local_failure(
-                        command,
-                        error.code.as_str(),
-                        error.message,
-                        2,
-                    ))
+            let expected = match (epoch.as_ref(), version, digest.as_deref(), phase.as_deref()) {
+                (Some(epoch), Some(version), Some(digest), Some(phase)) => {
+                    validate_requested_question_phase(phase)?;
+                    let digest = parse_digest(digest)
+                        .map_err(|error| CoreError::InvalidInput(error.message))?;
+                    Some((epoch, *version, digest, phase))
                 }
-            };
-            let answers = match read_question_answers(input) {
-                Ok(answers) => answers,
-                Err(error) => {
-                    return Ok(CliOutcome::local_failure(
-                        command,
-                        error.code.as_str(),
-                        error.message,
-                        2,
-                    ))
-                }
+                _ => None,
             };
             let key = resolved_key(key)?;
+            if input.is_none() && (cli.json || !std::io::stdin().is_terminal()) {
+                return Err(CoreError::InvalidInput(
+                    "Run in a terminal to answer interactively, or supply --input FILE.".into(),
+                ));
+            }
             match core.read_question(key, batch).await {
                 Ok(current) => {
-                    // An unknown or unanswerable phase is an input problem, not
-                    // evidence that the source data went stale.
-                    validate_requested_question_phase(phase)?;
                     validate_source_question_phase(&current.phase)?;
-                    if current.source_epoch != *epoch
-                        || current.version != *version
-                        || current.digest != digest
-                        || current.phase != *phase
+                    if expected
+                        .as_ref()
+                        .is_some_and(|(epoch, version, digest, phase)| {
+                            &current.source_epoch != *epoch
+                                || current.version != *version
+                                || &current.digest != digest
+                                || current.phase != *phase
+                        })
                     {
                         return Err(CoreError::Conflict(
                             "question changed; refresh before answering".into(),
                         ));
                     }
+                    if !current.answerable || current.content_unavailable {
+                        return Err(CoreError::Conflict("Question content is unavailable or cannot be answered. Refresh the question list.".into()));
+                    }
+                    let answers = if let Some(path) = input {
+                        let answers = read_question_answers(path)
+                            .map_err(|error| CoreError::InvalidInput(error.message))?;
+                        if expected.is_none() {
+                            if !cli.yes {
+                                for question in &current.questions {
+                                    eprint!("{}", crate::output::render_question_item(question));
+                                }
+                            }
+                            if let Err(outcome) = require_destructive_confirmation(
+                                command,
+                                cli,
+                                "Submit answers to this question batch?",
+                            ) {
+                                return Ok(outcome);
+                            }
+                        }
+                        answers
+                    } else {
+                        let answers = prompt_question_answers(&current)?;
+                        if let Err(outcome) =
+                            require_destructive_confirmation(command, cli, "Submit these answers?")
+                        {
+                            return Ok(outcome);
+                        }
+                        answers
+                    };
                     let actual_id = command_id.clone().unwrap_or_else(Core::new_command_id);
                     let answer =
                         core.answer_question_with_id(key, &current, answers, Some(&actual_id));
@@ -1368,57 +1474,53 @@ async fn dispatch(
             request,
             digest,
             version,
-        } => {
-            let digest = match parse_digest(digest) {
-                Ok(digest) => digest,
-                Err(error) => {
-                    return Ok(CliOutcome::local_failure(
-                        command,
-                        error.code.as_str(),
-                        error.message,
-                        2,
-                    ))
-                }
-            };
-            let host = core.resolve_operation_host(cli.host.as_deref()).await?;
-            // Submit the resolution directly. The pinned DSH cannot describe
-            // the native arguments, so a local completeness gate would block
-            // every real remote Allow. Review facts remain a display aid and
-            // the Host stays authoritative for digest/version/state guards.
-            match core.approve(&host, request, &digest, *version).await {
-                Ok(handle) => Ok(CliOutcome::success(
-                    command,
-                    command_data(&handle),
-                    render_command(&handle),
-                )),
-                Err(error) => Err(error),
-            }
         }
-        Command::Reject {
+        | Command::Reject {
             request,
             digest,
             version,
         } => {
-            let digest = match parse_digest(digest) {
-                Ok(digest) => digest,
-                Err(error) => {
-                    return Ok(CliOutcome::local_failure(
-                        command,
-                        error.code.as_str(),
-                        error.message,
-                        2,
-                    ))
-                }
-            };
-            let host = core.resolve_operation_host(cli.host.as_deref()).await?;
-            match core.reject(&host, request, &digest, *version).await {
-                Ok(handle) => Ok(CliOutcome::success(
-                    command,
-                    command_data(&handle),
-                    render_command(&handle),
+            let approve = matches!(command, Command::Approve { .. });
+            let explicit_guard = match (digest, version) {
+                (Some(digest), Some(version)) => Some((
+                    parse_digest(digest).map_err(|error| CoreError::InvalidInput(error.message))?,
+                    *version,
                 )),
-                Err(error) => Err(error),
+                _ => None,
+            };
+            if explicit_guard.is_none() && (cli.json || !std::io::stdin().is_terminal()) {
+                return Err(CoreError::InvalidInput(
+                    "Review and decide in a terminal, or supply the reviewed --digest and --version.".into(),
+                ));
             }
+            let host = core.resolve_operation_host(cli.host.as_deref()).await?;
+            let (digest, version) = if let Some(guard) = explicit_guard {
+                guard
+            } else {
+                let approval = core.get_approval(&host, request).await?;
+                if !cli.yes {
+                    eprint!("{}", render_approval(&approval));
+                }
+                let prompt = if approve {
+                    "Approve this tool request?"
+                } else {
+                    "Reject this tool request?"
+                };
+                if let Err(outcome) = require_destructive_confirmation(command, cli, prompt) {
+                    return Ok(outcome);
+                }
+                (approval.digest, approval.version)
+            };
+            let handle = if approve {
+                core.approve(&host, request, &digest, version).await?
+            } else {
+                core.reject(&host, request, &digest, version).await?
+            };
+            Ok(CliOutcome::success(
+                command,
+                command_data(&handle),
+                render_command(&handle),
+            ))
         }
         Command::Queue { action } => match action {
             QueueCommand::List { .. } => {
@@ -1432,14 +1534,25 @@ async fn dispatch(
                     Err(error) => Err(error),
                 }
             }
-            QueueCommand::Edit { item, text, .. } => {
+            QueueCommand::Edit {
+                item,
+                text,
+                stdin,
+                file,
+                ..
+            } => {
+                let text = read_message_input(
+                    text.as_deref().unwrap_or_default(),
+                    *stdin,
+                    file.as_deref(),
+                )?;
                 queue_change(
                     core,
                     command,
                     resolved_key(key)?,
                     item,
                     PendingQueueAction::Edit,
-                    text,
+                    &text,
                 )
                 .await
             }
@@ -1634,10 +1747,10 @@ fn send_input_commands(target: &SessionKey, kinds: &[InputKind]) -> Vec<String> 
     for kind in kinds {
         match kind {
             InputKind::Approval => commands.push(format!(
-                "whalerein session approval list --session {session} --host {host}"
+                "whalerein session approval list {session} --host {host}"
             )),
             InputKind::Question => commands.push(format!(
-                "whalerein session question list --session {session} --host {host}"
+                "whalerein session question list {session} --host {host}"
             )),
             InputKind::Other => {}
         }
@@ -1652,6 +1765,33 @@ fn send_recovery_command(target: &SessionKey, reference: &str) -> String {
         shell_quote(&target.host_id),
         shell_quote(reference)
     )
+}
+
+fn read_message_input(
+    text: &str,
+    stdin: bool,
+    file: Option<&std::path::Path>,
+) -> Result<String, CoreError> {
+    let input: Box<dyn Read> = match (stdin, file) {
+        (true, _) => Box::new(std::io::stdin().lock()),
+        (_, Some(path)) => Box::new(
+            std::fs::File::open(path)
+                .map_err(|_| CoreError::InvalidInput("Could not open the message file.".into()))?,
+        ),
+        _ => return Ok(text.to_owned()),
+    };
+    const MAX_MESSAGE_BYTES: u64 = 16 * 1024 * 1024;
+    let mut message = String::new();
+    input
+        .take(MAX_MESSAGE_BYTES + 1)
+        .read_to_string(&mut message)
+        .map_err(|_| CoreError::InvalidInput("Could not read a UTF-8 message.".into()))?;
+    if message.len() as u64 > MAX_MESSAGE_BYTES {
+        return Err(CoreError::InvalidInput(
+            "Message input exceeds 16 MiB.".into(),
+        ));
+    }
+    Ok(message)
 }
 
 fn load_images(paths: &[String]) -> Result<Vec<whalerein_proto::ImageInput>, CoreError> {
@@ -2019,11 +2159,71 @@ async fn pair(
         .connect_standalone_as(uri, decision, &display_name(name))
         .await
     {
-        Ok(outcome) => Ok(CliOutcome::success(
-            command,
-            serde_json::to_value(&outcome).unwrap_or_else(|_| json!({})),
-            render_pair(&outcome),
-        )),
+        Ok(outcome) => {
+            let data = serde_json::to_value(&outcome).unwrap_or_else(|_| json!({}));
+            finish_host_connect(
+                core,
+                command,
+                cli,
+                &outcome.host_id,
+                data,
+                HOST_CONNECT_TIMEOUT,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+const HOST_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+
+async fn finish_host_connect(
+    core: &Core,
+    command: &Command,
+    cli: &Execution,
+    host_id: &str,
+    mut data: serde_json::Value,
+    timeout: Duration,
+) -> Result<CliOutcome, CoreError> {
+    if !cli.json {
+        let _ = crate::stream::to_stderr(b"Connecting to Hub...\n");
+    }
+    match core.await_paired_host_ready(host_id, timeout).await {
+        Ok(()) => {
+            data["mqtt_ready"] = json!(true);
+            Ok(CliOutcome::success(
+                command,
+                data,
+                format!(
+                    "Connected Host {}. Run `whalerein agent list`.\n",
+                    sanitize_field(host_id)
+                ),
+            ))
+        }
+        Err(error @ (CoreError::Timeout | CoreError::Unavailable(_) | CoreError::HostOffline)) => {
+            let timeout = matches!(error, CoreError::Timeout);
+            let mut outcome = core_error_outcome(command, error);
+            if let Some(error) = outcome.error.as_mut() {
+                error.diagnostic_id = Some(core.diagnostic_id().to_owned());
+                let _ = core.save_failure(&error.code);
+            }
+            if let Some(error) = outcome.error.as_mut() {
+                let status = if timeout {
+                    "the connection timed out"
+                } else {
+                    "the connection is unavailable"
+                };
+                error.message = format!(
+                    "Host {} is paired, but {status}. Retry `whalerein host connect {}`.",
+                    sanitize_field(host_id),
+                    sanitize_field(host_id),
+                );
+            }
+            data["mqtt_ready"] = json!(false);
+            data["paired"] = json!(true);
+            outcome.data = Some(data);
+            Ok(outcome)
+        }
         Err(error) => Err(error),
     }
 }
@@ -2428,7 +2628,7 @@ fn require_destructive_confirmation(
     cli: &Execution,
     prompt: &str,
 ) -> Result<(), CliOutcome> {
-    match destructive_decision(cli.yes, std::io::stdin().is_terminal()) {
+    match destructive_decision(cli.yes, !cli.json && std::io::stdin().is_terminal()) {
         DestructiveDecision::Proceed => Ok(()),
         DestructiveDecision::RefuseNonInteractive => Err(CliOutcome::local_failure(
             command,
@@ -2482,8 +2682,13 @@ pub fn parse_fingerprint(value: &str) -> Result<String, CliError> {
     Ok(normalized)
 }
 
-#[cfg(unix)]
 fn prompt_yes_no(prompt: &str) -> bool {
+    prompt_line(&format!("{prompt} [y/N]"))
+        .is_some_and(|line| matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"))
+}
+
+#[cfg(unix)]
+fn prompt_line(prompt: &str) -> Option<String> {
     use std::io::Write;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -2497,7 +2702,7 @@ fn prompt_yes_no(prompt: &str) -> bool {
         INTERRUPTED.store(true, Ordering::SeqCst);
     }
 
-    eprint!("{prompt} [y/N] ");
+    eprint!("{prompt} ");
     let _ = std::io::stderr().flush();
 
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -2515,7 +2720,7 @@ fn prompt_yes_no(prompt: &str) -> bool {
 
     let answer = loop {
         if INTERRUPTED.swap(false, Ordering::SeqCst) {
-            break false;
+            break None;
         }
         let mut descriptor = libc::pollfd {
             fd: libc::STDIN_FILENO,
@@ -2527,16 +2732,16 @@ fn prompt_yes_no(prompt: &str) -> bool {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            break false;
+            break None;
         }
         if ready == 0 {
             continue;
         }
         let mut line = String::new();
-        if std::io::stdin().read_line(&mut line).is_err() {
-            break false;
-        }
-        break matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+        break match std::io::stdin().read_line(&mut line) {
+            Ok(count) if count > 0 => Some(line),
+            _ => None,
+        };
     };
 
     unsafe {
@@ -2547,15 +2752,15 @@ fn prompt_yes_no(prompt: &str) -> bool {
 }
 
 #[cfg(not(unix))]
-fn prompt_yes_no(prompt: &str) -> bool {
+fn prompt_line(prompt: &str) -> Option<String> {
     use std::io::Write;
-    eprint!("{prompt} [y/N] ");
+    eprint!("{prompt} ");
     let _ = std::io::stderr().flush();
     let mut line = String::new();
-    if std::io::stdin().read_line(&mut line).is_err() {
-        return false;
+    match std::io::stdin().read_line(&mut line) {
+        Ok(count) if count > 0 => Some(line),
+        _ => None,
     }
-    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 enum OpenAnswerWait {
@@ -2628,6 +2833,65 @@ fn parse_digest(value: &str) -> Result<Vec<u8>, CliError> {
         .map_err(|_| CliError::new("invalid_argument", "digest is not valid hex"))
 }
 
+fn prompt_question_answers(
+    batch: &whalerein_core::api::QuestionBatchInfo,
+) -> Result<Vec<whalerein_core::api::QuestionAnswer>, CoreError> {
+    let mut answers = Vec::new();
+    for item in &batch.questions {
+        eprint!("{}", crate::output::render_question_item(item));
+        let prompt = if item.options.is_empty() {
+            "Your answer:"
+        } else if item.multi_select {
+            "Enter option numbers separated by commas, or prefix a written answer with text:"
+        } else {
+            "Enter an option number, or prefix a written answer with text:"
+        };
+        loop {
+            let line = prompt_line(prompt).ok_or(CoreError::Cancelled)?;
+            if let Some(answer) = parse_question_choice(item, line.trim()) {
+                answers.push(answer);
+                break;
+            }
+            eprintln!("Enter a valid answer, or press Ctrl-C to cancel.");
+        }
+    }
+    Ok(answers)
+}
+
+fn parse_question_choice(
+    item: &whalerein_core::api::QuestionItemInfo,
+    line: &str,
+) -> Option<whalerein_core::api::QuestionAnswer> {
+    use whalerein_core::api::QuestionAnswer;
+
+    let custom = if item.options.is_empty() {
+        Some(line)
+    } else {
+        line.strip_prefix("text:").map(str::trim)
+    };
+    if let Some(text) = custom {
+        return (!text.is_empty()).then(|| QuestionAnswer {
+            id: item.id.clone(),
+            selected: Vec::new(),
+            custom: Some(text.into()),
+        });
+    }
+    let mut selected = Vec::new();
+    for choice in line.split(',') {
+        let index = choice.trim().parse::<usize>().ok()?.checked_sub(1)?;
+        let label = &item.options.get(index)?.label;
+        if selected.contains(label) {
+            return None;
+        }
+        selected.push(label.clone());
+    }
+    (item.multi_select || selected.len() == 1).then(|| QuestionAnswer {
+        id: item.id.clone(),
+        selected,
+        custom: None,
+    })
+}
+
 fn read_question_answers(
     path: &std::path::Path,
 ) -> Result<Vec<whalerein_core::api::QuestionAnswer>, CliError> {
@@ -2637,11 +2901,20 @@ fn read_question_answers(
     }
     let mut text = String::new();
     let result = if path == std::path::Path::new("-") {
-        std::io::stdin().read_to_string(&mut text)
+        std::io::stdin()
+            .take(1024 * 1024 + 1)
+            .read_to_string(&mut text)
     } else {
-        std::fs::File::open(path).and_then(|mut file| file.read_to_string(&mut text))
+        std::fs::File::open(path)
+            .and_then(|file| file.take(1024 * 1024 + 1).read_to_string(&mut text))
     };
     result.map_err(|_| CliError::new("invalid_argument", "could not read answer input"))?;
+    if text.len() > 1024 * 1024 {
+        return Err(CliError::new(
+            "invalid_argument",
+            "answer input exceeds 1 MiB",
+        ));
+    }
     serde_json::from_str::<Input>(&text)
         .map(|input| input.answers)
         .map_err(|_| CliError::new("invalid_argument", "invalid structured answer input"))
@@ -2877,6 +3150,63 @@ mod instance_command_tests {
     }
 
     #[tokio::test]
+    async fn host_connect_waits_for_broker_and_timeout_keeps_the_pairing() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("config.toml");
+        Core::write_config(
+            &config,
+            &ClientConfig::new(ClientService::Standalone, "instance"),
+        )
+        .unwrap();
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let core = Core::open(&config, secrets.clone()).unwrap();
+        let access = FakeAccess::start().await;
+        let paired = core
+            .connect_standalone(&access.pairing_uri(), |_| PairingDecision::approve())
+            .await
+            .unwrap();
+        let host = paired.host_id;
+        let command = Command::Connect {
+            host: Some(host.clone()),
+            invite_stdin: false,
+            fingerprint: None,
+            name: None,
+        };
+        let cli = Execution {
+            host: None,
+            json: true,
+            yes: false,
+            show_reasoning: false,
+        };
+        access.broker.set_admitting(false);
+
+        let timeout = finish_host_connect(
+            &core,
+            &command,
+            &cli,
+            &host,
+            json!({"host_id": host}),
+            Duration::from_millis(75),
+        )
+        .await
+        .unwrap();
+        assert_eq!(timeout.to_json()["error"]["code"], "timeout");
+        assert_eq!(timeout.to_json()["data"]["paired"], true);
+        assert_eq!(timeout.to_json()["data"]["mqtt_ready"], false);
+        assert!(timeout
+            .render()
+            .contains("Retry `whalerein host connect host-1`"));
+        assert_eq!(core.default_host().unwrap().as_deref(), Some(host.as_str()));
+        drop(core);
+
+        access.broker.set_admitting(true);
+        let retried = execute(&config, secrets, &["host", "connect", &host]).await;
+        assert_eq!(retried.exit, 0, "{retried:?}");
+        assert_eq!(retried.to_json()["data"]["mqtt_ready"], true);
+        assert!(retried.render().contains("Run `whalerein agent list`"));
+    }
+
+    #[tokio::test]
     async fn bounded_watch_reports_host_offline() {
         let temp = tempfile::tempdir().unwrap();
         let config = temp.path().join("client.toml");
@@ -3056,7 +3386,7 @@ mod instance_command_tests {
         let read = execute(
             &config,
             secrets.clone(),
-            &["session", "model", "get", "--session", "session-1"],
+            &["session", "model", "get", "session-1"],
         )
         .await;
         assert_eq!(read.exit, 0);
@@ -3068,7 +3398,6 @@ mod instance_command_tests {
                 "session",
                 "model",
                 "set",
-                "--session",
                 "session-1",
                 "--provider",
                 "provider",
@@ -3137,21 +3466,13 @@ mod instance_command_tests {
         let queue = execute(
             &config,
             secrets.clone(),
-            &["session", "queue", "list", "--session", "session-1"],
+            &["session", "queue", "list", "session-1"],
         )
         .await;
         assert_eq!(queue.exit, 0);
         assert_eq!(queue.to_json()["data"]["items"][0]["item_id"], "queue-1");
         for action in ["edit", "remove", "steer"] {
-            let mut args = vec![
-                "session",
-                "queue",
-                action,
-                "--session",
-                "session-1",
-                "--item",
-                "queue-1",
-            ];
+            let mut args = vec!["session", "queue", action, "session-1", "--item", "queue-1"];
             if action == "edit" {
                 args.push("new fixture");
             }
@@ -3168,7 +3489,6 @@ mod instance_command_tests {
                 "session",
                 "queue",
                 "remove",
-                "--session",
                 "session-1",
                 "--item",
                 "queue-1",
@@ -3182,7 +3502,7 @@ mod instance_command_tests {
         let current = execute(
             &config,
             secrets.clone(),
-            &["session", "queue", "list", "--session", "session-1"],
+            &["session", "queue", "list", "session-1"],
         )
         .await;
         assert_eq!(current.exit, 0);
@@ -3191,7 +3511,7 @@ mod instance_command_tests {
         let questions = execute(
             &config,
             secrets.clone(),
-            &["session", "question", "list", "--session", "session-1"],
+            &["session", "question", "list", "session-1"],
         )
         .await;
         assert_eq!(questions.exit, 0);
@@ -3212,9 +3532,7 @@ mod instance_command_tests {
                 "session",
                 "question",
                 "answer",
-                "--session",
                 "session-1",
-                "--batch",
                 "batch-1",
                 "--epoch",
                 "epoch",
@@ -3241,9 +3559,7 @@ mod instance_command_tests {
                 "session",
                 "question",
                 "answer",
-                "--session",
                 "session-1",
-                "--batch",
                 "missing",
                 "--epoch",
                 "epoch",
@@ -3267,9 +3583,7 @@ mod instance_command_tests {
                 "session",
                 "question",
                 "answer",
-                "--session",
                 "session-1",
-                "--batch",
                 "batch-1",
                 "--epoch",
                 "epoch",
@@ -3297,7 +3611,6 @@ mod instance_command_tests {
                 "session",
                 "approval",
                 "approve",
-                "--request",
                 "approval-1",
                 "--digest",
                 &"ab".repeat(32),
@@ -3316,7 +3629,6 @@ mod instance_command_tests {
                 "session",
                 "approval",
                 "reject",
-                "--request",
                 "approval-2",
                 "--digest",
                 &"cd".repeat(32),
@@ -4544,7 +4856,7 @@ mod session_observation_cli_tests {
         let fixture = Fixture::paired().await;
         let before = fixture.access.host.lock().unwrap().question_reads;
         let outcome = fixture
-            .run(&["session", "question", "list", "--session", "session-1"])
+            .run(&["session", "question", "list", "session-1"])
             .await;
         assert_eq!(outcome.exit, 0, "{outcome:?}");
         assert!(outcome.human.contains("batch batch-1"));
@@ -4578,9 +4890,7 @@ mod session_observation_cli_tests {
                 "session",
                 "question",
                 "answer",
-                "--session",
                 "session-1",
-                "--batch",
                 "batch-1",
                 "--epoch",
                 "epoch",
@@ -4955,11 +5265,11 @@ mod history_send_cli_tests {
         };
         let human = send_followup_human(&operation("host-1", "session-1"), &follow, false);
         assert!(
-            human.contains("whalerein session approval list --session session-1 --host host-1"),
+            human.contains("whalerein session approval list session-1 --host host-1"),
             "{human}"
         );
         assert!(
-            human.contains("whalerein session question list --session session-1 --host host-1"),
+            human.contains("whalerein session question list session-1 --host host-1"),
             "{human}"
         );
         assert!(human.contains("Do not resubmit"), "{human}");
@@ -5099,11 +5409,10 @@ mod download_cli_tests {
         let mut args = vec![
             "session",
             "download",
+            "session-1",
             reference,
             "--to",
             destination,
-            "--session",
-            "session-1",
             "--host",
             "host-1",
         ];
@@ -5236,11 +5545,10 @@ mod download_cli_tests {
             .run(&[
                 "session",
                 "download",
+                "session-2",
                 "attachment-1",
                 "--to",
                 directory.to_str().unwrap(),
-                "--session",
-                "session-2",
                 "--host",
                 "host-1",
             ])
@@ -5350,11 +5658,10 @@ mod download_cli_tests {
             &[
                 "session",
                 "download",
+                "session-1",
                 "attachment-1",
                 "--to",
                 directory.to_str().unwrap(),
-                "--session",
-                "session-1",
                 "--host",
                 "host-1",
             ],

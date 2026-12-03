@@ -338,7 +338,7 @@ fn removed_surfaces_are_usage_errors() {
         vec!["account-status"],
         vec!["pair", "-"],
         vec!["hosts"],
-        vec!["send", "--session", "s", "text"],
+        vec!["send", "s", "text"],
         vec!["--environment", "local", "status"],
         vec!["--data-dir", "legacy", "status"],
         vec!["--host", "h", "session", "list"],
@@ -348,6 +348,57 @@ fn removed_surfaces_are_usage_errors() {
         let value = outcome(&result, 2);
         assert_eq!(value["error"]["code"], "invalid_argument", "{args:?}");
     }
+}
+
+#[test]
+fn a_named_profile_can_be_selected_without_signing_in_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = temp.path().join(".whalerein/profiles/work");
+    std::fs::create_dir_all(&profile).unwrap();
+    let path = profile.join("config.toml");
+    std::fs::write(
+        &path,
+        "version=1\nservice='whalerein_cloud'\ndata_dir='./state'\n",
+    )
+    .unwrap();
+
+    let command = || {
+        let mut command = binary();
+        command
+            .env("HOME", temp.path())
+            .env("USERPROFILE", temp.path());
+        command.arg("--json");
+        command
+    };
+    let before = command().arg("status").output().unwrap();
+    assert_eq!(outcome(&before, 0)["data"]["account_state"], "signed_out");
+    let switched = command().args(["profile", "use", "work"]).output().unwrap();
+    assert_eq!(outcome(&switched, 0)["data"]["profile"], "work");
+    let after = command().arg("status").output().unwrap();
+    assert_eq!(
+        outcome(&after, 0)["data"]["config"],
+        path.canonicalize().unwrap().to_str().unwrap()
+    );
+    let mismatch = command()
+        .args(["login", "--profile", "work", "--environment", "staging"])
+        .output()
+        .unwrap();
+    assert_eq!(outcome(&mismatch, 2)["error"]["code"], "invalid_argument");
+}
+
+#[test]
+fn account_revocation_requires_consent_before_using_the_account() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = selected(temp.path(), "whalerein_cloud");
+    let result = invocation(&config)
+        .args(["account", "revoke-all-sessions"])
+        .output()
+        .unwrap();
+    let value = outcome(&result, 2);
+    assert!(value["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("--yes"));
 }
 
 #[test]
@@ -482,7 +533,7 @@ fn help_discovers_reasoning_history_and_download_surface() {
     let value = outcome(&download, 0);
     let text = value["data"]["help"].as_str().unwrap();
     assert!(text.contains("--to"), "{text}");
-    assert!(text.contains("--session"), "{text}");
+    assert!(text.contains("<SESSION_ID> <REFERENCE>"), "{text}");
     assert!(text.contains("--force"), "{text}");
     assert!(text.contains("--timeout"), "{text}");
 }
@@ -517,11 +568,10 @@ fn download_args(destination: &Path) -> Vec<String> {
     [
         "session",
         "download",
+        "session-1",
         "attachment-1",
         "--host",
         "host-1",
-        "--session",
-        "session-1",
         "--to",
     ]
     .into_iter()
@@ -855,10 +905,20 @@ fn agent_identity_three_agent_cli_journey() {
         .unwrap();
     assert!(listed.status.success(), "{listed:?}");
     let output = String::from_utf8(listed.stdout).unwrap();
-    assert_eq!(output.lines().count(), 4, "{output}");
+    let mut lines = output.lines();
+    assert_eq!(lines.next(), Some("Host: host-1"));
+    let columns: Vec<_> = lines.next().unwrap().split('\t').collect();
+    assert_eq!(columns[0], "NAME");
+    assert_eq!(columns.last(), Some(&"AGENT ID"));
+    let entries: Vec<Vec<_>> = lines.map(|line| line.split('\t').collect()).collect();
+    assert_eq!(entries.len(), 3, "{output}");
     for (agent_id, name, _) in rows {
-        assert!(output.contains(name), "{output}");
-        assert!(!output.contains(agent_id), "{output}");
+        assert!(
+            entries
+                .iter()
+                .any(|row| row[0] == name && row.last() == Some(&agent_id)),
+            "{output}"
+        );
         let result = invocation(&config)
             .args(["session", "create", "--host", "host-1", "--agent", agent_id])
             .output()
@@ -981,7 +1041,7 @@ fn session_list_shows_origin_instance_in_human_and_json_output() {
         .unwrap();
     assert_eq!(human.status.code(), Some(0), "{human:?}");
     let text = String::from_utf8(human.stdout).unwrap();
-    assert!(text.contains("INSTANCE"), "{text}");
+    assert!(text.contains("AGENT"), "{text}");
     assert!(text.contains("inst-a"), "{text}");
 
     let json = invocation(&config)
@@ -1179,8 +1239,11 @@ fn verbose_send_reports_confirmed_input_and_read_stages_without_changing_stdout(
 
     access.host.lock().unwrap().message_reply_state = None;
     access.host.lock().unwrap().history_messages.clear();
+    let path = config.with_file_name("message.txt");
+    std::fs::write(&path, "Hello again\nSecond line").unwrap();
     let failed = invocation(&config)
-        .args(["--verbose", "session", "send", "session-1", "Hello again"])
+        .args(["--verbose", "session", "send", "session-1", "--file"])
+        .arg(path)
         .output()
         .unwrap();
     let value = outcome(&failed, 0);

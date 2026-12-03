@@ -1,7 +1,9 @@
 # WhaleRein CLI Architecture
 
-The CLI selects a configuration path and SecretStore, then opens Core and
-formats typed outcomes. The system keyring is the default. On Unix
+The CLI selects a named profile or explicit configuration path and SecretStore,
+then opens Core and formats typed outcomes. The login command can initialize a
+named profile with the shared typed config writer. The active profile changes
+only on successful login or explicit profile selection. The system keyring is the default. On Unix
 `--secrets-dir` selects owner-only local files for that invocation. Core owns
 TOML validation, endpoint selection, authority binding, credential storage and
 the client instance lifecycle.
@@ -24,13 +26,11 @@ receipt, resolves the confirmed canonical message through Core's public history
 read, and renders its typed blocks in the original command under one remaining
 deadline.
 
-`host list` reads the selected service's directory once. The table shows
-`HOST`, `NAME`, `STATE`, `AGENTS`, `CLIENTS`, and `LAST SEEN (UNIX MS)`.
-Counts describe the Host's last signed summary. When the directory marks it
-stale, the timestamp carries a stale marker. Missing summaries show dashes for
-counts and an unknown timestamp. JSON under `host.list` includes `host_id`,
-`display_name`, `agent_count`, `connected_clients`, `summary_observed_at_unix_ms`,
-and `summary_stale` in each `hosts` row, along with service directory metadata.
+`host list` reads the selected service's directory once. In Cloud mode the
+human view shows presence and this installation's pairing independently.
+Counts describe the Host's last signed summary. The human timestamp is
+relative and records its stale status. JSON retains the Unix milliseconds and
+the service directory metadata.
 
 `host status` opens this client's Host connection, waits a bounded time, and
 reports its authoritative connection `state`, terminal `code`, and
@@ -49,11 +49,14 @@ Agent rows include `agent_id`, `name`, `product`, `profile`, `status`, `conflict
 `sessions`, `clients`, `last_seen_unix_ms`, `current_instance_id`, `availability`,
 `capabilities`, `checked`, and `store_scope`.
 
-`session create --agent AGENT_ID` and `session models --agent AGENT_ID` use
-the catalog's logical Agent ID. An omitted selector uses the sole eligible
-Agent. Multiple eligible Agents produce `selection_required` (exit 2).
-An unknown or unavailable selector produces `instance_unavailable` (exit 8)
-during client preflight. Session lists carry their originating Agent ID.
+`session create --agent AGENT` and `session models --agent AGENT` resolve a
+stable Agent ID or exact unique name. An omitted selector uses the sole
+eligible Agent. Multiple eligible Agents produce `selection_required` (exit 2).
+`session list` aggregates the authorized Host inventory by default and
+filters by Agent when requested. A complete filtered response replaces only
+that Agent's cached summaries. Fallback applies the same filter. Human output
+defaults to the 20 most recent matches and marks incomplete or cached results.
+JSON is complete by default and supports an explicit `--limit`.
 
 `doctor` captures one immutable, redacted document. When an authorized Host
 resolves, it consumes that Host's canonical `RuntimeSnapshot` through one
@@ -79,7 +82,8 @@ snapshot `schema_version` is `protocol_version_incompatible` (exit 9,
 `upgrade`), not a partially decoded report. This keeps a typo or stale explicit
 selector from silently producing a different Host's local diagnostics.
 
-`session show` stays the finite metadata summary. `session history` is the
+`session show` reads live metadata and labels the cached summary if a
+transport failure requires fallback. `session history` is the
 independent committed-history entry point. It performs one bounded Core page
 read with no watch lease, MQTT subscription or cache write, starts with the
 latest page and walks older pages only through the opaque Core continuation.

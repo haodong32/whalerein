@@ -160,6 +160,8 @@ mod tests {
             session: "session-1".to_owned(),
             image: Vec::new(),
             text: "hello".to_owned(),
+            stdin: false,
+            file: None,
             delivery: crate::cli::Delivery::EnqueueAfterRun,
             detach: false,
             timeout: None,

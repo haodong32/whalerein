@@ -202,10 +202,6 @@ async fn zero_eligible_instances_produce_an_actionable_unavailable_error() {
             .await
             .unwrap_err(),
         client.list_models_in("host-1", None).await.unwrap_err(),
-        client
-            .sessions_for("host-1", Some("inst-offline"))
-            .await
-            .unwrap_err(),
     ] {
         assert!(matches!(error, CoreError::InstanceUnavailable { .. }));
         assert_eq!(error.code(), "instance_unavailable");
@@ -213,6 +209,17 @@ async fn zero_eligible_instances_produce_an_actionable_unavailable_error() {
         assert_eq!(error.action(), "resync");
     }
     assert_eq!(access.host.lock().unwrap().create_calls, 0);
+    // Listing is read-only and can show an authorized offline Agent's last
+    // inventory even when the Agent cannot accept creation or model queries.
+    let mut session = proto_session("offline-session", "inst-offline", "Saved on Host");
+    session.agent_available = false;
+    access.host.lock().unwrap().sessions = vec![session];
+    let listing = client
+        .sessions_for("host-1", Some("inst-offline"))
+        .await
+        .unwrap();
+    assert_eq!(listing.sessions.len(), 1);
+    assert!(!listing.sessions[0].agent_available);
 }
 
 // AC-12.one
@@ -465,6 +472,7 @@ async fn session_origin_metadata_never_replaces_the_public_cache_identity() {
     let client = routed(&access, &dir, 1, vec![online("inst-a"), online("inst-b")]).await;
     {
         let mut host = access.host.lock().unwrap();
+        host.require_session_list_agent = true;
         // Two instances expose sessions with the same display label and cwd.
         // The Hub issues distinct public session ids; the client caches and
         // addresses only those public identities.
@@ -502,19 +510,37 @@ async fn session_origin_metadata_never_replaces_the_public_cache_identity() {
         "inst-a"
     );
 
-    // An instance filter narrows the listing without changing cache keys.
-    let filtered = client.sessions_for("host-1", Some("inst-b")).await.unwrap();
+    let filtered = client
+        .sessions_for("host-1", Some("inst-b label"))
+        .await
+        .unwrap();
     assert_eq!(filtered.sessions.len(), 1);
     assert_eq!(filtered.sessions[0].session_id, "public-b");
-    assert_eq!(
-        access
-            .host
-            .lock()
-            .unwrap()
-            .last_list_sessions_instance
-            .as_deref(),
-        Some("inst-b")
-    );
+    assert_eq!(client.cached_sessions("host-1").unwrap().len(), 2);
+    {
+        let mut host = access.host.lock().unwrap();
+        assert_eq!(host.last_list_sessions_instance.as_deref(), Some("inst-b"));
+        host.sessions
+            .retain(|session| session.instance_id != "inst-b");
+    }
+    assert!(client
+        .sessions_for("host-1", Some("inst-b"))
+        .await
+        .unwrap()
+        .sessions
+        .is_empty());
+    let cached = client.cached_sessions("host-1").unwrap();
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].session_id, "public-a");
+    let offline = client
+        .cached_session_inventory("host-1", Some("inst-a"), CoreError::HostOffline)
+        .unwrap();
+    assert_eq!(offline.sessions[0].instance_id, "inst-a");
+    assert_eq!(offline.source, "cache");
+    assert!(matches!(
+        client.cached_session_inventory("host-1", Some("inst-b"), CoreError::HostOffline),
+        Err(CoreError::HostOffline)
+    ));
 }
 
 // AC-12/AC-13 scoped catalog state
