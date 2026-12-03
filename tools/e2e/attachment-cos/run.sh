@@ -1229,7 +1229,7 @@ scenario_multipart() {
     reference=$(cat "$RUN_DIR/ref-a-wr-e2e-multipart.bin")
     mkdir -p "$WORK_DIR/downloads/multipart-killed"
     ( "$CLI_BIN" --config "$WORK_DIR/client-a.toml" --secrets-dir "$WORK_DIR/secrets-a" \
-        --json --yes session download "$reference" --host "$HOST_ID" --session "$SID" \
+        --json --yes session download "$SID" "$reference" --host "$HOST_ID" \
         --to "$WORK_DIR/downloads/multipart-killed" >"$RUN_DIR/multipart-killed.json" \
         2>"$RUN_DIR/multipart-killed.err" ) &
     local cli_pid=$!

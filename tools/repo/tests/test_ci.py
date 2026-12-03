@@ -24,14 +24,32 @@ ROOT = Path(__file__).resolve().parents[3]
         (["apps/mobile-bindings/src/lib.rs"], {"mobile-bindings"}),
         (["host/runtime/src/host.js"], {"host", "dsh"}),
         (["host/dsh/client.js"], {"dsh"}),
+        (["packages/dsh-app-server/src/transport.js"], {"dsh-app-server", "hub-dsh", "hub-app"}),
+        (["host/adapters/dsh/src/connection.rs"], {"hub-dsh", "hub-app"}),
         (["access/internal/config/config.go"], {"access"}),
         (["go.sum"], {"access"}),
         (
             ["contracts/client-environment/catalog.json"],
             {"core", "cli", "noise-peer", "mobile-bindings", "host", "dsh"},
         ),
-        (["Cargo.lock"], {"core", "cli", "proto", "noise-peer", "mobile-bindings"}),
-        (["pnpm-lock.yaml"], {"host", "dsh"}),
+        (
+            ["Cargo.lock"],
+            {
+                "core",
+                "cli",
+                "proto",
+                "noise-peer",
+                "mobile-bindings",
+                "hub",
+                "hub-codex",
+                "hub-dsh",
+                "hub-app",
+            },
+        ),
+        (
+            ["pnpm-lock.yaml"],
+            {"host", "dsh", "dsh-app-server", "hub-dsh", "hub-app", "hub-ui", "ui"},
+        ),
         (["apps/android/state/src/test/kotlin/SampleTest.kt"], {"android-state"}),
         (["apps/android/gradle/libs.versions.toml"], {"android-state"}),
         # Application and bridge changes belong to the explicit Android device
@@ -219,7 +237,24 @@ def test_shared_inputs_do_not_schedule_android_state():
 )
 def test_shared_and_unknown_inputs_select_every_project(path):
     matrix = ci.plan(ROOT, [path])
-    assert sum(len(job["projects"]) for job in matrix["include"]) == 9
+    assert {project for job in matrix["include"] for project in job["projects"]} == {
+        "access",
+        "cli",
+        "core",
+        "dsh",
+        "dsh-app-server",
+        "host",
+        "hub",
+        "hub-app",
+        "hub-codex",
+        "hub-dsh",
+        "hub-ui",
+        "mobile-bindings",
+        "noise-peer",
+        "proto",
+        "repo",
+        "ui",
+    }
 
 
 def test_diff_preserves_deleted_and_renamed_paths(monkeypatch):

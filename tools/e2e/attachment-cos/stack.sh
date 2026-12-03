@@ -486,6 +486,12 @@ PY
     e2e_log "DSH_CONNECTED=1"
 }
 
+access_observed_host_ready() {
+    local snapshot="$RUN_DIR/access-startup-presence.prom"
+    metrics_fetch "http://127.0.0.1:$ACCESS_PORT/metrics" "$snapshot" &&
+        [ "$(metric_sum "$snapshot" connected_hosts)" = 1 ]
+}
+
 start_host() {
     local log="$1"
     HOST_LOG="$log"
@@ -518,6 +524,8 @@ start_host() {
     HOST_FINGERPRINT=$(sed -n 's/^FINGERPRINT=//p' "$log" | head -1)
     ATTACHED_INSTANCE=$(sed -n 's/^ATTACHED_INSTANCE=//p' "$log" | head -1)
     [ -n "$ATTACHED_INSTANCE" ] || die "Host did not attach a DSH instance"
+    wait_until 60 "broker-confirmed Host presence in Access" access_observed_host_ready ||
+        die "Access did not observe a ready Host in the broker"
     for index in 0 1 2 3 4; do
         [ -s "$RUN_DIR/invitation-$index.txt" ] || die "Host invitation file is missing"
     done
@@ -762,7 +770,7 @@ download_attachment() {
     local reference
     reference=$(cat "$RUN_DIR/ref-$device-$name")
     mkdir -p "$destination"
-    if ! run_cli_as "$device" session download "$reference" --host "$HOST_ID" --session "$SID" \
+    if ! run_cli_as "$device" session download "$SID" "$reference" --host "$HOST_ID" \
         --to "$destination"; then
         cat "$RUN_DIR/cli-$device.err" >&2
         die "download failed for $name on $device"
@@ -790,7 +798,7 @@ download_attachment_maybe() {
     local reference
     reference=$(cat "$RUN_DIR/ref-$device-$name")
     mkdir -p "$destination"
-    if ! run_cli_as "$device" session download "$reference" --host "$HOST_ID" --session "$SID" \
+    if ! run_cli_as "$device" session download "$SID" "$reference" --host "$HOST_ID" \
         --to "$destination"; then
         cp "$RUN_DIR/cli-$device.err" "$RUN_DIR/failure-$log.err" 2>/dev/null || true
         cp "$RUN_DIR/cli-$device.out" "$RUN_DIR/failure-$log.json" 2>/dev/null || true
@@ -819,7 +827,7 @@ download_expect_failure() {
     local reference
     reference=$(cat "$RUN_DIR/ref-$device-$name")
     mkdir -p "$destination"
-    if run_cli_as "$device" session download "$reference" --host "$HOST_ID" --session "$SID" \
+    if run_cli_as "$device" session download "$SID" "$reference" --host "$HOST_ID" \
         --to "$destination"; then
         return 1
     fi
