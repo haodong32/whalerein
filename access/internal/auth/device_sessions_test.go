@@ -126,6 +126,11 @@ func TestManagedAuthorizationScopesHTTPAndBroker(t *testing.T) {
 // managed policy tests.
 type authorityDeliveryFixture struct {
 	publications map[string]authority.Publication
+	wakes        int
+}
+
+func (f *authorityDeliveryFixture) RequestRenewal() {
+	f.wakes++
 }
 
 func (f *authorityDeliveryFixture) Publication(hostID, deviceID, sessionID string) (authority.Publication, bool) {
@@ -185,9 +190,10 @@ func TestManagedBrokerPolicyRequiresDeliveredAuthority(t *testing.T) {
 
 	// A delivered record for a superseded grant does not authorize the current
 	// grant generation.
-	service.authority = deliveredAuthority("host", "device", "session", 2)
+	stale := deliveredAuthority("host", "device", "session", 2)
+	service.authority = stale
 	result = service.ManagedBrokerPolicy(ctx, "session", "device")
-	if result.Outcome != policy.ManagedUnavailable {
+	if result.Outcome != policy.ManagedUnavailable || stale.wakes != 1 {
 		t.Fatalf("stale delivered authority authorized a replacement grant: %+v", result)
 	}
 

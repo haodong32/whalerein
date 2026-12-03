@@ -51,11 +51,24 @@ func publicationKeyFor(scope store.AuthorityScope) publicationKey {
 type Tracker struct {
 	mu      sync.Mutex
 	records map[publicationKey]Publication
+	renewal chan struct{}
 }
 
 // NewTracker returns an empty publication tracker.
 func NewTracker() *Tracker {
-	return &Tracker{records: map[publicationKey]Publication{}}
+	return &Tracker{records: map[publicationKey]Publication{}, renewal: make(chan struct{}, 1)}
+}
+
+// RequestRenewal wakes the publisher when an admitted session needs its
+// first Host delivery. A single pending wake coalesces concurrent retries.
+func (t *Tracker) RequestRenewal() {
+	if t == nil {
+		return
+	}
+	select {
+	case t.renewal <- struct{}{}:
+	default:
+	}
 }
 
 // Publication returns the last recorded state for one scope. A missing record

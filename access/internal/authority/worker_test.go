@@ -150,6 +150,42 @@ func TestWorkerFailsClosedAndStopsWithContext(t *testing.T) {
 	worker.Run(ctx)
 }
 
+type wakeScopeSource struct{ calls chan struct{} }
+
+func (s wakeScopeSource) AuthorityScopes(context.Context, time.Time) ([]store.AuthorityScope, error) {
+	s.calls <- struct{}{}
+	return nil, nil
+}
+
+func TestWorkerRenewsOnDemandBeforeTheNextTick(t *testing.T) {
+	calls := make(chan struct{}, 2)
+	tracker := NewTracker()
+	worker := &Worker{
+		Scopes: wakeScopeSource{calls: calls}, Control: &control.Client{},
+		Publications: tracker, Interval: time.Hour,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		worker.Run(ctx)
+	}()
+	wait := func() {
+		t.Helper()
+		select {
+		case <-calls:
+		case <-time.After(time.Second):
+			t.Fatal("authority publisher did not run immediately")
+		}
+	}
+	wait()
+	tracker.RequestRenewal()
+	wait()
+	cancel()
+	<-done
+}
+
 type scopeError struct{}
 
 func (scopeError) AuthorityScopes(context.Context, time.Time) ([]store.AuthorityScope, error) {

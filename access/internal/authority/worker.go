@@ -118,6 +118,9 @@ func (w *Worker) Run(ctx context.Context) {
 	if w == nil {
 		return
 	}
+	if w.Publications == nil {
+		w.Publications = NewTracker()
+	}
 	interval := w.Interval
 	if interval <= 0 {
 		interval = 20 * time.Second
@@ -130,6 +133,7 @@ func (w *Worker) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		case <-w.Publications.renewal:
 		}
 	}
 }
