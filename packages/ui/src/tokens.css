@@ -1,7 +1,7 @@
-/* Soft Glass design tokens shared by the Console, the standalone @whalerein/ui preview,
-   and the generated Logto Sign-in Experience and Account Center themes.
-   The wr-token-block comments are the extraction contract for
-   identity/logto/generate-theme.mjs; keep the blocks self-contained. */
+/* Soft Glass design tokens shared by consuming apps, the standalone @whalerein/ui preview,
+   and external generated themes.
+   The wr-token-block comments are the extraction contract for theme generators;
+   keep the blocks self-contained. */
 
 /* wr-token-block light */
 :root {
@@ -106,7 +106,7 @@
 }
 /* /wr-token-block os-dark */
 
-/* Shared material and interaction tokens. The Logto generator copies this
+/* Shared material and interaction tokens. Theme generators copy this
    block into each scoped host, alongside the light/dark palette. */
 /* wr-token-block material */
 :where(:root) {

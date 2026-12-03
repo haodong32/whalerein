@@ -1,14 +1,14 @@
 /* Shared Soft Glass component visual recipes.
-   Authored as Tailwind CSS v4 `@utility` rules with native CSS nesting so the
-   Console (`@import` through styles.css), the standalone preview (compiled by
-   `@tailwindcss/vite`) and the generated Logto themes (compiled through the
-   `tailwindcss` `compile()` API) resolve identical declarations.
+   Authored as Tailwind CSS v4 `@utility` rules with native CSS nesting so
+   consuming apps (`@import` through styles.css), the standalone preview
+   (compiled by `@tailwindcss/vite`) and external generated themes (compiled
+   through the `tailwindcss` `compile()` API) resolve identical declarations.
 
    Recipes own appearance, borders, highlights, shadows, radii and interaction
    states; consumers own layout (width, margin, grid/flex placement). Pseudo
    elements are reserved for the recipes: the directional highlight rim is a
    `::after` on the primary/secondary buttons only, while `::before` stays free
-   for Logto's Passkey `key-round` icon. */
+   for consumer leading icons. */
 
 @utility wr-surface-glass {
   color: var(--wr-text);

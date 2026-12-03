@@ -32,12 +32,12 @@ dependency; consuming applications supply their own data and accessible copy.
   v4 `@utility` rules with native nesting for hover, active, disabled and
   pseudo-element states.
 - `styles.css`: the package entrypoint; it imports both layers, binds `.wr-*`
-  classes to the recipes with `@apply`, and keeps Console-only components.
+  classes to the recipes with `@apply`, and styles the remaining components.
 
 Import `@whalerein/ui/styles.css` for the whole design system. Consumers that
 need only the shared foundation can import the `@whalerein/ui/tokens.css` and
-`@whalerein/ui/recipes.css` entrypoints directly, as the generated Logto
-themes do. Keep layout (width, margin, grid and flex placement) in the
+`@whalerein/ui/recipes.css` entrypoints directly (for example, external theme
+generators). Keep layout (width, margin, grid and flex placement) in the
 consumer; recipes own appearance, states and pseudo-elements.
 
 The shared `@utility` recipes are `wr-surface-glass`, `wr-surface-solid`,
@@ -49,10 +49,10 @@ The shared `@utility` recipes are `wr-surface-glass`, `wr-surface-solid`,
 The standalone preview (`pnpm --filter @whalerein/ui dev`,
 `pnpm --filter @whalerein/ui build:preview`) compiles these sources through
 `@tailwindcss/vite` with Tailwind CSS v4 and without preflight, so gallery
-specimens render the same recipes as the Console and the Logto themes. The
-shared CSS requires the project's modern-browser baseline: Chrome 111+,
-Safari 16.4+ and Firefox 128+ (native nesting, `light-dark()`, `:has()` and
-Tailwind CSS v4).
+specimens render the same recipes as consuming applications and generated
+themes. The shared CSS requires the project's modern-browser baseline: Chrome
+111+, Safari 16.4+ and Firefox 128+ (native nesting, `light-dark()`, `:has()`
+and Tailwind CSS v4).
 
 ## Foundations
 

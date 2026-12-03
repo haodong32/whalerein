@@ -189,7 +189,7 @@
   @apply wr-field-shell;
   min-height: 36px;
 }
-/* The text-field hover fill is not part of the select trigger's Console
+/* The text-field hover fill is not part of the select trigger's default
    appearance; keep the flat field fill so binding the recipe stays pixel-exact. */
 .wr-select-trigger:hover:not(:disabled, [data-disabled]) {
   background: var(--wr-field);
