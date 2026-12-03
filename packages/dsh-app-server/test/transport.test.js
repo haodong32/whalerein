@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink } from 'node:fs/promises'
 import { createConnection } from 'node:net'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -50,10 +50,12 @@ async function peer(t, endpoint) {
 }
 
 test('selects the platform runtime directory and accepts an override', () => {
-  assert.equal(runtimeDirectory({ env: {}, platform: 'darwin', home: '/home/a' }), '/home/a/.dsh-as')
-  assert.equal(runtimeDirectory({ env: {}, platform: 'linux', home: '/home/a' }), '/home/a/.cache/dsh-as')
-  assert.equal(runtimeDirectory({ env: { XDG_RUNTIME_DIR: '/runtime' }, platform: 'linux' }), '/runtime/dsh-as')
-  assert.equal(runtimeDirectory({ env: { DSH_APP_SERVER_RUN_DIR: '/override' } }), '/override')
+  assert.equal(runtimeDirectory({ env: {}, platform: 'darwin', home: '/home/a' }), join('/home/a', '.dsh-as'))
+  assert.equal(runtimeDirectory({ env: {}, platform: 'linux', home: '/home/a' }), join('/home/a', '.cache', 'dsh-as'))
+  assert.equal(runtimeDirectory({ env: { XDG_RUNTIME_DIR: '/runtime' }, platform: 'linux' }), join('/runtime', 'dsh-as'))
+  assert.equal(runtimeDirectory({ env: { LOCALAPPDATA: '/runtime' }, platform: 'win32' }), join('/runtime', 'dsh-app-server', 'run'))
+  assert.equal(runtimeDirectory({ env: {}, platform: 'win32', home: '/home/a' }), join('/home/a', 'AppData', 'Local', 'dsh-app-server', 'run'))
+  assert.equal(runtimeDirectory({ env: { DSH_APP_SERVER_RUN_DIR: '/override' } }), resolve('/override'))
 })
 
 test('rejects linked, foreign-owned and overly permissive runtime directories', POSIX, async t => {

@@ -8,8 +8,8 @@
 [`@whalerein/dsh-app-server`](../../packages/dsh-app-server) runs inside a DSH
 profile as a Cordis plugin. It exposes DSH-owned sessions, watches, models,
 pending queues, approvals, interactive questions and attachment reads to local
-clients. It runs on Node.js 26 LTS and uses Node's `node:net` with zero
-third-party runtime dependencies.
+clients. It runs on Node.js 26 LTS. Its npm distribution carries the Windows
+named pipe component alongside the JavaScript plugin.
 
 Package the workspace source independently or install it from a registry
 that carries the package. Start or restart the selected profile after
@@ -24,7 +24,8 @@ dsh --profile web
 
 For a registry installation, pass `@whalerein/dsh-app-server` instead of the
 archive path. The distribution includes the Cordis bundle manifest, patch,
-entry point and runtime modules.
+entry point and runtime modules. For Windows distribution, use the
+[release archive](../../packages/dsh-app-server/README.md#package-the-windows-component).
 
 The protocol uses one duplex stream carrying newline-delimited JSON-RPC 2.0
 with an 8 MiB frame limit. Start with `initialize` and send protocol version
@@ -38,10 +39,12 @@ On macOS, discover `*.sock` directly under `~/.dsh-as/`. On Linux, use
 `~/.cache/dsh-as/`. Set `DSH_APP_SERVER_RUN_DIR` consistently for DSH and its
 clients to select another short path. The directory must be owned by the
 current user, have mode `0700`, and be a real directory. Each process binds
-a separate `0600` socket under it. Clients verify live endpoints with
-`initialize` and ignore stale sockets. Windows local startup requires a
-transport that can create an owner-only named pipe. The current Node transport
-rejects startup on Windows while that support is pending.
+a separate `0600` socket under it. On Windows, the bundled component creates
+a named pipe with an owner-only DACL and rejects remote clients. Discover its
+path in the protected `*.pipe` files under `%LOCALAPPDATA%\dsh-app-server\run`
+or `DSH_APP_SERVER_RUN_DIR`. Clients verify the directory, pointer and pipe
+ownership before calling `initialize` and ignore stale endpoints. The plugin
+provides the same protocol to Hub and independent clients.
 Optional loopback TCP on macOS and Linux requires explicit configuration
 and a local bearer credential.
 

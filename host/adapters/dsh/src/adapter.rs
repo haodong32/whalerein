@@ -18,8 +18,8 @@ use crate::installer::{
     installed_app_server, previous_plugin_installed, InstallOutcome, PluginInstaller, ProcessRunner,
 };
 use crate::paths::{
-    offline_profile_id, profile_dir, resolve_dsh_home, runtime_dir, valid_profile_name,
-    BUNDLE_VERSION,
+    canonical_profile_path, offline_profile_id, profile_dir, resolve_dsh_home, runtime_dir,
+    valid_profile_name, BUNDLE_VERSION,
 };
 
 #[derive(Clone, Debug)]
@@ -91,7 +91,7 @@ impl DshAdapter {
     ) -> Result<Self, AdapterError> {
         let home = resolve_dsh_home(config.dsh_home.as_deref())
             .ok_or_else(|| AdapterError::Internal("DSH home could not be resolved".into()))?;
-        let home = home.canonicalize().unwrap_or(home);
+        let home = canonical_profile_path(&home).unwrap_or(home);
         Ok(Self {
             config,
             home,
@@ -105,7 +105,10 @@ impl DshAdapter {
         if self.config.dsh_home.is_some() {
             active.retain(|instance| {
                 instance.hello.dsh_home == self.home
-                    || instance.hello.dsh_home.canonicalize().ok().as_ref() == Some(&self.home)
+                    || canonical_profile_path(&instance.hello.dsh_home)
+                        .ok()
+                        .as_ref()
+                        == Some(&self.home)
             });
         }
         Ok(active)
@@ -174,7 +177,7 @@ impl DshAdapter {
         };
         let profile_path = profile_dir(home, profile);
         let installer = self.installer(home);
-        if let Ok(profile_path) = profile_path.canonicalize() {
+        if let Ok(profile_path) = canonical_profile_path(&profile_path) {
             let active = match self.active().await {
                 Ok(active) => active,
                 Err(error) => {
@@ -224,8 +227,7 @@ impl DshAdapter {
             return Err("The DSH profile is unavailable.".into());
         };
         let home = &instance.hello.dsh_home;
-        if profile_dir(home, &candidate.profile)
-            .canonicalize()
+        if canonical_profile_path(&profile_dir(home, &candidate.profile))
             .ok()
             .as_deref()
             == Some(locator)
@@ -369,7 +371,7 @@ impl AgentAdapter for DshAdapter {
                 if !entry.path().is_dir() {
                     continue;
                 }
-                let path = entry.path().canonicalize().unwrap_or_else(|_| entry.path());
+                let path = canonical_profile_path(&entry.path()).unwrap_or_else(|_| entry.path());
                 if active_paths.contains(&path) {
                     continue;
                 }
@@ -400,7 +402,10 @@ impl AgentAdapter for DshAdapter {
         let runtime = self.runtime.as_ref().ok_or(AdapterError::Unsupported)?;
         let instance = connect(runtime, &candidate.endpoint.descriptor).await?;
         if self.config.dsh_home.is_some()
-            && instance.hello.dsh_home.canonicalize().ok().as_ref() != Some(&self.home)
+            && canonical_profile_path(&instance.hello.dsh_home)
+                .ok()
+                .as_ref()
+                != Some(&self.home)
         {
             return Err(AdapterError::AttachmentRejected(
                 "DSH App Server home is outside the configured scope".into(),

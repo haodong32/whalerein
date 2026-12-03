@@ -9,6 +9,7 @@ members = [
   "host/hub",
   "host/adapters/codex",
   "host/adapters/dsh",
+  "packages/dsh-app-server/native",
   "apps/hub",
 ]
 

@@ -100,11 +100,19 @@ impl CommandRunner for ProcessRunner {
                     command.env("PATH", path);
                 }
             }
-            let output = command
-                .args(&args)
-                .env("DSH_HOME", home)
-                .output()
-                .map_err(|_| "DSH could not be started for plugin setup".to_string())?;
+            let output = command.args(&args).env("DSH_HOME", &home).output();
+            #[cfg(windows)]
+            let output = output.or_else(|error| {
+                if program == "dsh" && error.kind() == std::io::ErrorKind::NotFound {
+                    return std::process::Command::new("dsh.cmd")
+                        .args(&args)
+                        .env("DSH_HOME", &home)
+                        .output();
+                }
+                Err(error)
+            });
+            let output =
+                output.map_err(|_| "DSH could not be started for plugin setup".to_string())?;
             Ok(CommandOutput {
                 success: output.status.success(),
                 stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -207,6 +215,20 @@ impl PluginInstaller {
         if !compatible_manifest(&self.bundle_dir.join("package.json")) {
             return Err("The bundled DSH App Server manifest is invalid.".into());
         }
+        #[cfg(windows)]
+        let native_binaries = ["win32-x64", "win32-arm64"]
+            .into_iter()
+            .map(|arch| {
+                PathBuf::from("bin")
+                    .join(arch)
+                    .join("dsh-app-server-pipe.exe")
+            })
+            .filter(|path| self.bundle_dir.join(path).is_file())
+            .collect::<Vec<_>>();
+        #[cfg(windows)]
+        if native_binaries.is_empty() {
+            return Err("The bundled DSH App Server is missing its Windows pipe component.".into());
+        }
         let Some(cache) = &self.cache else {
             return Ok(self.bundle_dir.clone());
         };
@@ -238,6 +260,16 @@ impl PluginInstaller {
                         .map_err(|_| "The DSH App Server package could not be copied.")?;
                 }
             }
+        }
+        #[cfg(windows)]
+        for relative in native_binaries {
+            let target = prepared.path().join(&relative);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|_| "The Windows pipe component could not be prepared.")?;
+            }
+            std::fs::copy(self.bundle_dir.join(relative), target)
+                .map_err(|_| "The Windows pipe component could not be copied.")?;
         }
         // DSH may keep a link to the package source.
         Ok(prepared.keep())

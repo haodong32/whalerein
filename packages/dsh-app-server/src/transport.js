@@ -19,6 +19,7 @@ const MAX_CONNECTIONS = 32
 
 export function runtimeDirectory({ env = process.env, platform = process.platform, home = homedir() } = {}) {
   if (env.DSH_APP_SERVER_RUN_DIR) return resolve(env.DSH_APP_SERVER_RUN_DIR)
+  if (platform === 'win32') return join(env.LOCALAPPDATA || join(home, 'AppData', 'Local'), 'dsh-app-server', 'run')
   return platform === 'darwin'
     ? join(home, '.dsh-as')
     : join(env.XDG_RUNTIME_DIR || join(home, '.cache'), 'dsh-as')
@@ -43,11 +44,18 @@ export async function startTransport({
   identity, methods, capabilities, features, listen, directory = runtimeDirectory(),
   initTimeoutMs = 5000, watchLimit = 256,
 }) {
-  // node:net cannot atomically create a Windows pipe with an explicit DACL.
-  // Keep the listener closed on platforms where the boundary cannot be set.
-  if (process.platform === 'win32') throw new Error('DSH app server requires a private Unix socket runtime')
-  await ensurePrivateDirectory(directory)
   const prefix = `${profileHash(identity.profile_dir).slice(0, 8)}-${identity.incarnation_id.slice(0, 8)}`
+  if (process.platform === 'win32') {
+    if (listen !== undefined) throw new Error('DSH App Server on Windows requires the private named pipe')
+    const { startWindowsPipe } = await import('./windows-pipe.js')
+    return startWindowsPipe({
+      directory, id: prefix, incarnation: identity.incarnation_id,
+      accept(socket) {
+        serve(socket, { identity, methods, capabilities, features, token: null, initTimeoutMs, watchLimit })
+      },
+    })
+  }
+  await ensurePrivateDirectory(directory)
   const socketPath = join(directory, `${prefix}.sock`)
   const options = listenOptions(listen, socketPath)
   const token = options.path ? null : randomBytes(32).toString('hex')

@@ -55,6 +55,7 @@ certs/
 
 # Native plugin build output.
 deploy/mosquitto/plugin/*.so
+/packages/dsh-app-server/bin/
 
 # Generated iOS project, XCFramework, and Swift bindings.
 apps/ios/WhaleRein.xcodeproj/

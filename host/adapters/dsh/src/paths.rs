@@ -43,7 +43,9 @@ fn default_runtime_dir() -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn default_runtime_dir() -> Option<PathBuf> {
-    env_path("LOCALAPPDATA").map(|home| home.join("dsh-app-server").join("run"))
+    env_path("LOCALAPPDATA")
+        .or_else(|| env_path("USERPROFILE").map(|home| home.join("AppData").join("Local")))
+        .map(|home| home.join("dsh-app-server").join("run"))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
@@ -70,11 +72,21 @@ pub(crate) fn valid_profile_id(id: &str) -> bool {
         && id.bytes().any(|byte| byte.is_ascii_hexdigit())
 }
 
+#[cfg(windows)]
+pub(crate) fn canonical_profile_path(path: &Path) -> std::io::Result<PathBuf> {
+    dunce::canonicalize(path)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn canonical_profile_path(path: &Path) -> std::io::Result<PathBuf> {
+    path.canonicalize()
+}
+
 pub(crate) fn offline_profile_id(profile: &Path) -> Option<String> {
     match std::fs::read_to_string(profile.join("run").join("profile-id")) {
         Ok(value) if valid_profile_id(value.trim()) => Some(value.trim().into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let path = profile.canonicalize().ok()?;
+            let path = canonical_profile_path(profile).ok()?;
             Some(hex::encode(Sha256::digest(
                 path.as_os_str().as_encoded_bytes(),
             )))

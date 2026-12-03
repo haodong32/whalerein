@@ -52,7 +52,7 @@ migration step fails.
 
 The DSH App Server provides a profile-shared `profile_id` for the Agent key and
 a fresh `incarnation_id` for each running process. The adapter discovers live
-sockets in the current user's DSH App Server runtime directory. The
+sockets or Windows named pipe pointers in the current user's DSH App Server runtime directory. The
 `initialize` response identifies the exact profile and its DSH home, including
 profiles running with a custom `DSH_HOME`. Codex derives its key from its
 durable profile root. An unverified profile is reported locally as

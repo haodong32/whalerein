@@ -600,6 +600,7 @@ impl CodexAdapter {
 
         let mut guard = LaunchGuard::new();
         let parts = match &kind {
+            #[cfg(unix)]
             EndpointKind::ExternalUnix(path) => {
                 if !is_user_private(path) {
                     return Err(AdapterError::AttachmentRejected(
@@ -610,6 +611,8 @@ impl CodexAdapter {
                     .await
                     .map_err(|error| AdapterError::Transport(error.to_string()))?
             }
+            #[cfg(not(unix))]
+            EndpointKind::ExternalUnix(_) => return Err(AdapterError::Unsupported),
             EndpointKind::ExternalWs(url) => crate::transport::connect_tcp(url)
                 .await
                 .map_err(|error| AdapterError::Transport(error.to_string()))?,
