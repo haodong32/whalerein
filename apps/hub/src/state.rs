@@ -27,7 +27,6 @@ pub struct AppState {
     service: Mutex<ServiceRuntime>,
     enrollment: Mutex<EnrollmentState>,
     enrollment_generation: AtomicU64,
-    dsh: Mutex<Option<Arc<whalerein_hub_dsh::DshAdapter>>>,
     products: crate::products::ProductRegistry,
 }
 
@@ -41,7 +40,6 @@ impl AppState {
             service: Mutex::new(ServiceRuntime::default()),
             enrollment: Mutex::new(EnrollmentState::default()),
             enrollment_generation: AtomicU64::new(0),
-            dsh: Mutex::new(None),
             products: crate::products::ProductRegistry::new(),
         }
     }
@@ -92,23 +90,8 @@ impl AppState {
         }
     }
 
-    pub fn set_dsh(&self, dsh: Option<Arc<whalerein_hub_dsh::DshAdapter>>) {
-        self.products.set_dsh(dsh.clone());
-        *self
-            .dsh
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = dsh;
-    }
-
     pub(crate) fn products(&self) -> &crate::products::ProductRegistry {
         &self.products
-    }
-
-    pub fn dsh(&self) -> Option<Arc<whalerein_hub_dsh::DshAdapter>> {
-        self.dsh
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
     }
 
     pub fn set_startup_error(&self, error: impl Into<String>) {
@@ -421,7 +404,9 @@ pub fn initialize(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::Erro
             return Ok(());
         }
     };
-    state.set_dsh(register_builtin_adapters(&hub, app));
+    state
+        .products()
+        .set_dsh(register_builtin_adapters(&hub, app));
     let runtime = crate::runtime::Runtime::start(hub, identity, cloud, &installation);
     if let Some(error) = runtime.startup_error() {
         state.set_startup_error(error);

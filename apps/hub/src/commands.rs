@@ -455,7 +455,10 @@ pub async fn apply_dsh_app_server(
     id: String,
 ) -> Result<DshAppServerSetupView, String> {
     let hub = state.hub()?;
-    let dsh = state.dsh().ok_or("The DSH App Server is unavailable.")?;
+    let dsh = state
+        .products()
+        .dsh()
+        .ok_or("The DSH App Server is unavailable.")?;
     let source = hub
         .discover()
         .await
@@ -616,15 +619,12 @@ async fn enable_source(state: &AppState, id: &str) -> Result<Vec<SourceView>, St
             .and_then(|source| hub.agent_for_source(source)),
     )
     .is_some();
-    if !registered && candidate.is_none() {
-        return Err("This agent is not available. Refresh and try again.".to_string());
-    }
 
     // A catalog row already passed verified registration, so its plugin is
     // installed. Only an unregistered discovery candidate can need setup.
     if !registered {
         let source = candidate
-            .clone()
+            .as_ref()
             .ok_or_else(|| "This agent is not available. Refresh and try again.".to_string())?;
         if source.candidate.agent_key.is_empty() {
             return Err(
@@ -632,15 +632,15 @@ async fn enable_source(state: &AppState, id: &str) -> Result<Vec<SourceView>, St
             );
         }
         if let Some(ext) = products.get(&source.product_key) {
-            match ext.prepare_for_enable(&source).await {
+            match ext.prepare_for_enable(source).await {
                 SetupPreparation::Ready => {}
                 SetupPreparation::Failed(detail) => return Err(detail),
                 SetupPreparation::NeedsRestart => {
                     let views = source_views(state).await?;
                     return Ok(mark_needs_restart(
                         views,
-                        &source,
-                        hub.agent_for_source(&source).as_deref(),
+                        source,
+                        hub.agent_for_source(source).as_deref(),
                     ));
                 }
                 SetupPreparation::Rediscover => {
@@ -663,8 +663,8 @@ async fn enable_source(state: &AppState, id: &str) -> Result<Vec<SourceView>, St
                                 });
                             return Ok(mark_needs_restart(
                                 views,
-                                &source,
-                                hub.agent_for_source(&source).as_deref(),
+                                source,
+                                hub.agent_for_source(source).as_deref(),
                             ));
                         }
                     }
@@ -740,6 +740,7 @@ pub async fn install_dsh_app_server(
     profile: String,
 ) -> Result<DshInstallView, String> {
     let dsh = state
+        .products()
         .dsh()
         .ok_or_else(|| "the DSH adapter is not available in this build".to_string())?;
     if profile.trim().is_empty() {

@@ -95,9 +95,10 @@ export function createArbiter({ ttlMs = 300_000 } = {}) {
     const events = session.snapshotEvents?.(Math.max(0, session.seq - 8)) ?? []
     const event = events.findLast(event => {
       const data = event.data
+      const alreadyAssigned = entry => entry.item.session_id === session.id && entry.item.audit_id === data.id
       return event.type === 'approval/asked' && data?.toolName === request.toolName
         && (data.callId ?? '') === (request.callId ?? '') && (data.reason ?? '') === (request.reason ?? '')
-        && ![...pending.values(), ...recent.values()].some(entry => entry.item.session_id === session.id && entry.item.audit_id === data.id)
+        && !pending.values().some(alreadyAssigned) && !recent.values().some(alreadyAssigned)
     })
     return event?.data?.id
   }

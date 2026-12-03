@@ -186,7 +186,6 @@ export interface SourceControl {
   canToggle: boolean;
   readOnly?: boolean;
   detail: string | null;
-  capabilities: string[];
   agentId: string | null;
   profile: string | null;
   clients: number;
@@ -688,16 +687,6 @@ function projectSourceControl(raw: unknown): SourceControl | null {
   const value = raw as Record<string, unknown>;
   const id = typeof value.id === 'string' ? value.id.trim() : '';
   if (!id || id.length > 256) return null;
-  const capabilities = Array.isArray(value.capabilities)
-    ? [
-        ...new Set(
-          value.capabilities
-            .filter((item): item is string => typeof item === 'string')
-            .map((item) => item.trim())
-            .filter((item) => /^[a-z][a-z0-9-]{0,23}$/i.test(item))
-        )
-      ].slice(0, 8)
-    : [];
   return {
     id,
     product: safeText(value.product, 40) || 'Agent',
@@ -713,8 +702,7 @@ function projectSourceControl(raw: unknown): SourceControl | null {
     profile: safeText(value.profile, 80) || null,
     clients: count(value.clients),
     conflict: value.conflict === true,
-    appServer: projectDshAppServer(value.appServer),
-    capabilities
+    appServer: projectDshAppServer(value.appServer)
   };
 }
 
@@ -1031,7 +1019,6 @@ interface MockAgent {
   canToggle: boolean;
   detail: string | null;
   readOnly?: boolean;
-  capabilities: string[];
   lastError?: RecentError | null;
   appServer?: DshAppServerHealth;
   /** Snapshot-only rows exercise the merge without a matching control. */
@@ -1062,11 +1049,7 @@ function mockError(
   };
 }
 
-function cloneAgent(agent: MockAgent): MockAgent {
-  return { ...agent, capabilities: [...agent.capabilities] };
-}
-
-function stateToRuntime(state: MockAgentState, remoteEnabled: boolean): MockAgent {
+function stateToRuntime(state: MockAgentState): MockAgent {
   switch (state) {
     case 'ready':
       return {
@@ -1077,8 +1060,7 @@ function stateToRuntime(state: MockAgentState, remoteEnabled: boolean): MockAgen
         runtime: 'attached',
         remoteEnabled: true,
         canToggle: true,
-        detail: null,
-        capabilities: ['sessions', 'steer']
+        detail: null
       };
     case 'off':
       return {
@@ -1089,8 +1071,7 @@ function stateToRuntime(state: MockAgentState, remoteEnabled: boolean): MockAgen
         runtime: 'attached',
         remoteEnabled: false,
         canToggle: true,
-        detail: null,
-        capabilities: ['sessions', 'steer']
+        detail: null
       };
     case 'notRunning':
       return {
@@ -1101,8 +1082,7 @@ function stateToRuntime(state: MockAgentState, remoteEnabled: boolean): MockAgen
         runtime: null,
         remoteEnabled: false,
         canToggle: false,
-        detail: 'Start this agent first.',
-        capabilities: []
+        detail: 'Start this agent first.'
       };
     case 'needsSetup':
       return {
@@ -1113,8 +1093,7 @@ function stateToRuntime(state: MockAgentState, remoteEnabled: boolean): MockAgen
         runtime: null,
         remoteEnabled: false,
         canToggle: true,
-        detail: 'Turn this on to install the WhaleRein plugin.',
-        capabilities: []
+        detail: 'Turn this on to install the WhaleRein plugin.'
       };
     case 'needsRestart':
       return {
@@ -1125,8 +1104,7 @@ function stateToRuntime(state: MockAgentState, remoteEnabled: boolean): MockAgen
         runtime: null,
         remoteEnabled: false,
         canToggle: false,
-        detail: RESTART_DETAIL,
-        capabilities: []
+        detail: RESTART_DETAIL
       };
     case 'unsupported':
       return {
@@ -1137,8 +1115,7 @@ function stateToRuntime(state: MockAgentState, remoteEnabled: boolean): MockAgen
         runtime: null,
         remoteEnabled: false,
         canToggle: false,
-        detail: UNSUPPORTED_DETAIL,
-        capabilities: []
+        detail: UNSUPPORTED_DETAIL
       };
     case 'error':
       // The control projection says this registration is inconsistent while
@@ -1153,7 +1130,6 @@ function stateToRuntime(state: MockAgentState, remoteEnabled: boolean): MockAgen
         remoteEnabled: false,
         canToggle: false,
         detail: 'This agent reported an inconsistent state. Restart it and retry.',
-        capabilities: [],
         lastError: mockError(
           'adapter_attach_failed',
           'adapter',
@@ -1161,7 +1137,6 @@ function stateToRuntime(state: MockAgentState, remoteEnabled: boolean): MockAgen
         )
       };
   }
-  return stateToRuntime(state === 'ready' ? 'ready' : 'off', remoteEnabled);
 }
 
 function demoStudio(): MockAgent {
@@ -1173,8 +1148,7 @@ function demoStudio(): MockAgent {
     runtime: 'attached',
     remoteEnabled: true,
     canToggle: true,
-    detail: null,
-    capabilities: ['turns', 'approvals', 'sessions']
+    detail: null
   };
 }
 
@@ -1189,8 +1163,7 @@ function baseAgents(): MockAgent[] {
       runtime: 'attached',
       remoteEnabled: false,
       canToggle: true,
-      detail: null,
-      capabilities: ['sessions', 'history']
+      detail: null
     },
     {
       id: 'dsh_3080',
@@ -1200,8 +1173,7 @@ function baseAgents(): MockAgent[] {
       runtime: null,
       remoteEnabled: false,
       canToggle: true,
-      detail: null,
-      capabilities: []
+      detail: null
     },
     {
       id: 'codex_workshop',
@@ -1211,8 +1183,7 @@ function baseAgents(): MockAgent[] {
       runtime: null,
       remoteEnabled: false,
       canToggle: false,
-      detail: RESTART_DETAIL,
-      capabilities: []
+      detail: RESTART_DETAIL
     },
     {
       id: 'codex_annex',
@@ -1223,7 +1194,6 @@ function baseAgents(): MockAgent[] {
       remoteEnabled: false,
       canToggle: false,
       detail: null,
-      capabilities: [],
       lastError: mockError(
         'adapter_attach_failed',
         'adapter',
@@ -1238,8 +1208,7 @@ function baseAgents(): MockAgent[] {
       runtime: 'offline',
       remoteEnabled: false,
       canToggle: false,
-      detail: null,
-      capabilities: []
+      detail: null
     },
     {
       id: 'dsh_legacy',
@@ -1249,8 +1218,7 @@ function baseAgents(): MockAgent[] {
       runtime: 'offline',
       remoteEnabled: true,
       canToggle: true,
-      detail: null,
-      capabilities: []
+      detail: null
     },
     {
       id: 'preview_agent',
@@ -1260,8 +1228,7 @@ function baseAgents(): MockAgent[] {
       runtime: null,
       remoteEnabled: false,
       canToggle: false,
-      detail: UNSUPPORTED_DETAIL,
-      capabilities: []
+      detail: UNSUPPORTED_DETAIL
     }
   ];
 }
@@ -1270,7 +1237,7 @@ function demoAgents(scenario: Scenario): MockAgent[] {
   if (scenario === 'dsh-app-server-conflict') {
     return [
       {
-        ...stateToRuntime('needsSetup', false),
+        ...stateToRuntime('needsSetup'),
         id: 'dsh-plugin-conflict',
         label: 'DSH · Work',
         canToggle: false,
@@ -1284,7 +1251,7 @@ function demoAgents(scenario: Scenario): MockAgent[] {
         }
       },
       {
-        ...stateToRuntime('needsSetup', false),
+        ...stateToRuntime('needsSetup'),
         id: 'dsh-process-conflict',
         label: 'DSH · Studio',
         canToggle: false,
@@ -1298,7 +1265,7 @@ function demoAgents(scenario: Scenario): MockAgent[] {
         }
       },
       {
-        ...stateToRuntime('needsSetup', false),
+        ...stateToRuntime('needsSetup'),
         id: 'dsh-plugin-missing',
         label: 'DSH · Archive',
         appServer: {
@@ -1323,8 +1290,7 @@ function demoAgents(scenario: Scenario): MockAgent[] {
         remoteEnabled: false,
         canToggle: false,
         readOnly: true,
-        detail: null,
-        capabilities: []
+        detail: null
       }
     ];
   }
@@ -1339,8 +1305,7 @@ function demoAgents(scenario: Scenario): MockAgent[] {
         runtime: null,
         remoteEnabled: false,
         canToggle: false,
-        detail: 'Open the Agent with a durable profile before enabling remote control.',
-        capabilities: []
+        detail: 'Open the Agent with a durable profile before enabling remote control.'
       }
     ];
   }
@@ -1354,13 +1319,12 @@ function demoAgents(scenario: Scenario): MockAgent[] {
       runtime: null,
       remoteEnabled: false,
       canToggle: true,
-      detail: null,
-      capabilities: []
+      detail: null
     };
-    return [cloneAgent(discovered)];
+    return [discovered];
   }
   if (scenario === 'needsSetupRestart') {
-    return [demoStudio(), stateToRuntime('needsSetup', false)].map(cloneAgent);
+    return [demoStudio(), stateToRuntime('needsSetup')];
   }
   if (scenario === 'merge') {
     // Two controls share a product/label, and two different snapshot rows share
@@ -1374,8 +1338,7 @@ function demoAgents(scenario: Scenario): MockAgent[] {
         runtime: 'attached',
         remoteEnabled: false,
         canToggle: true,
-        detail: null,
-        capabilities: ['turns']
+        detail: null
       },
       {
         id: 'codex_shared_b',
@@ -1385,8 +1348,7 @@ function demoAgents(scenario: Scenario): MockAgent[] {
         runtime: 'offline',
         remoteEnabled: false,
         canToggle: false,
-        detail: null,
-        capabilities: []
+        detail: null
       },
       {
         id: 'snapshot_mirror_a',
@@ -1397,7 +1359,6 @@ function demoAgents(scenario: Scenario): MockAgent[] {
         remoteEnabled: false,
         canToggle: false,
         detail: null,
-        capabilities: [],
         snapshotOnly: true
       },
       {
@@ -1409,30 +1370,29 @@ function demoAgents(scenario: Scenario): MockAgent[] {
         remoteEnabled: false,
         canToggle: false,
         detail: null,
-        capabilities: [],
         snapshotOnly: true
       }
     ];
-    return rows.map(cloneAgent);
+    return rows;
   }
   if (scenario === 'inactive') {
     return [
-      stateToRuntime('notRunning', false),
+      stateToRuntime('notRunning'),
       {
-        ...stateToRuntime('notRunning', false),
+        ...stateToRuntime('notRunning'),
         id: 'dsh_offline',
         product: 'DSH',
         label: 'DSH · Offline profile',
         remoteEnabled: true,
         canToggle: true
       }
-    ].map(cloneAgent);
+    ];
   }
   if (STATUS_SCENARIOS.has(scenario)) {
     const status = scenario as MockAgentState;
-    return [demoStudio(), stateToRuntime(status, false)].map(cloneAgent);
+    return [demoStudio(), stateToRuntime(status)];
   }
-  const agents = baseAgents().map(cloneAgent);
+  const agents = baseAgents();
   if (scenario === 'host-source') {
     // The Host-owned transport pseudo-source the runtime snapshot adds for
     // device channels and watches. It has no control row and must not become
@@ -1446,7 +1406,6 @@ function demoAgents(scenario: Scenario): MockAgent[] {
       remoteEnabled: false,
       canToggle: false,
       detail: null,
-      capabilities: [],
       snapshotOnly: true
     });
   }
@@ -1713,7 +1672,7 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
 
   const ownerFixtures = params.get('owner') === 'devices';
   if (ownerFixtures) {
-    agents = [{ ...stateToRuntime('ready', true), label: 'DSH · web' }, demoStudio()];
+    agents = [{ ...stateToRuntime('ready'), label: 'DSH · web' }, demoStudio()];
   }
   const ownerClients = ownerFixtures
     ? [
@@ -1798,7 +1757,6 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
         canToggle: agent.canToggle,
         readOnly: agent.readOnly,
         detail: agent.detail,
-        capabilities: [...agent.capabilities],
         agentId: agent.runtime ? agent.id : null,
         profile: agent.runtime ? 'default' : null,
         clients: ownerFixtures ? 1 : 0,
@@ -2231,7 +2189,7 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
       clients = clients.filter((entry) => entry.device_id !== 'external-device');
       if (agent) {
         agents.push({
-          ...stateToRuntime('ready', true),
+          ...stateToRuntime('ready'),
           id: 'external-agent',
           label: 'DSH · External profile'
         });
@@ -2261,5 +2219,4 @@ const tauriRuntime =
   typeof window !== 'undefined' && Boolean((window as Window).__TAURI_INTERNALS__);
 const mock = tauriRuntime ? null : createMockBridge();
 
-export const isTauriRuntime = tauriRuntime;
 export const bridge: HubBridge = mock ?? createTauriBridge();

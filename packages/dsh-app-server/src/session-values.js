@@ -38,7 +38,7 @@ export function readCursor(value) {
 }
 
 export function callSignal(client, controller) {
-  return controller ? AbortSignal.any([client.signal, controller.signal]) : client.signal
+  return AbortSignal.any([client.signal, controller.signal])
 }
 
 export function normalizeSelection(selection) {

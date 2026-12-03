@@ -134,28 +134,17 @@
   const cloudError = $derived(snapshot?.cloud.lastError ?? null);
   const recentErrors = $derived(snapshot?.recentErrors ?? []);
   const uptimeLabel = $derived(formatUptime(snapshotUptimeSeconds(snapshot)));
-  const configuredMode = $derived.by((): ServiceMode | null => {
-    const raw = settings?.configuredMode;
-    if (raw === 'cloud' || raw === 'standalone') return raw;
-    return null;
-  });
+  const configuredMode = $derived(selectedMode(settings));
   // Without a saved selection the runtime is not offering a connection yet.
   const mode = $derived(configuredMode === null ? null : (settings?.mode ?? null));
-  const savedMode = $derived((configuredMode ?? settings?.mode ?? 'standalone') as ServiceMode);
+  const savedMode = $derived(configuredMode ?? settings?.mode ?? 'standalone');
   const enrolled = $derived(settings?.enrolled ?? cloudState === 'ready');
   const dirty = $derived.by(() => {
     if (!settings) return false;
     if (draftMode !== savedMode) return true;
     return draftMode === 'cloud' && draftEnvironment !== settings.cloudEnvironment;
   });
-  const restartNeeded = $derived(
-    Boolean(settings?.restartRequired) ||
-      changeApplied ||
-      (configuredMode !== null &&
-        mode !== null &&
-        configuredMode !== mode &&
-        !(configuredMode === 'cloud' && !enrolled))
-  );
+  const restartNeeded = $derived(changeApplied || needsServiceRestart(settings));
   const connectionState = $derived(
     remoteAccessState(cloudState, configuredMode, enrolled, restartNeeded)
   );
@@ -208,11 +197,20 @@
   );
   const hiddenRemoteCount = $derived(inactiveAgents.filter((agent) => agent.remoteEnabled).length);
 
+  function selectedMode(value: ServiceSettings | null): ServiceMode | null {
+    const mode = value?.configuredMode;
+    return mode === 'cloud' || mode === 'standalone' ? mode : null;
+  }
+
+  function needsServiceRestart(value: ServiceSettings | null): boolean {
+    if (!value) return false;
+    if (value.restartRequired) return true;
+    const mode = selectedMode(value);
+    return mode !== null && mode !== value.mode && !(mode === 'cloud' && !value.enrolled);
+  }
+
   function syncDraft(next: ServiceSettings) {
-    draftMode =
-      next.configuredMode === 'cloud' || next.configuredMode === 'standalone'
-        ? next.configuredMode
-        : next.mode;
+    draftMode = selectedMode(next) ?? next.mode;
     draftEnvironment = next.cloudEnvironment;
   }
 
@@ -582,14 +580,7 @@
       const next = await bridge.serviceSettings();
       settings = next;
       settingsError = '';
-      const configured =
-        next.configuredMode === 'cloud' || next.configuredMode === 'standalone'
-          ? next.configuredMode
-          : next.mode;
-      const restartPending =
-        next.restartRequired ||
-        (configured !== next.mode && !(configured === 'cloud' && !next.enrolled));
-      if (restartPending) {
+      if (needsServiceRestart(next)) {
         toast.success('Cloud setup approved — restart to finish', {
           description: 'Remote access starts after WhaleRein Hub restarts.'
         });

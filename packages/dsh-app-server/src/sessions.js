@@ -129,9 +129,10 @@ export function createSessions(ctx) {
     return { session_id: value.sessionId, parent_session_id: sessionId }
   })
 
-  bind('session.state', ['state'], async (params, client) => ({
+  const readState = async (params, client) => ({
     state: await nativeState(sessionIdOf(params), client.signal),
-  }))
+  })
+  bind('session.state', ['state'], readState)
 
   bind('session.history', ['events'], async (params, client) => {
     const sessionId = sessionIdOf(params)
@@ -218,9 +219,7 @@ export function createSessions(ctx) {
     }
   })
 
-  bind('session.wait_state', ['state'], async (params, client) => ({
-    state: await nativeState(sessionIdOf(params), client.signal),
-  }))
+  bind('session.wait_state', ['state'], readState)
 
   bind('session.cancel_wait', ['wait'], (params, client) => {
     const stop = waits.get(client)?.get(sessionIdOf(params))
@@ -306,12 +305,13 @@ export function createSessions(ctx) {
 
   bind('model.list', ['modelCatalog'], async () => {
     const catalog = await controller.modelCatalog()
+    const failures = (catalog.failures ?? []).map(failure => ({ id: failure.id, name: failure.name, code: 'unavailable' }))
     return {
       default_selection: normalizeSelection(catalog.default),
       groups: catalog.groups,
-      failures: (catalog.failures ?? []).map(failure => ({ id: failure.id, name: failure.name, code: 'unavailable' })),
+      failures,
       effect_scope: MODEL_EFFECT,
-      complete: (catalog.failures ?? []).length === 0,
+      complete: failures.length === 0,
     }
   })
 

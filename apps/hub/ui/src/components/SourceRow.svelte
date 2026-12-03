@@ -3,11 +3,10 @@
   import {
     agentStatusLabel,
     agentStatusTone,
-    canToggleAgent,
     formatErrorTime,
-    plainDetail
+    plainDetail,
+    type Agent
   } from '../lib/format';
-  import type { Agent } from '../lib/format';
   import { bridge, safeDetail, type AgentIncarnation } from '../lib/bridge';
 
   let {
@@ -105,7 +104,7 @@
       ? 'Running'
       : (appServerState?.badge ?? agentStatusLabel(agent.status))
   );
-  const disabled = $derived(pending || busy || !canToggleAgent(agent));
+  const disabled = $derived(pending || busy || !agent.canToggle);
   const key = $derived(agent.id.replace(/[^A-Za-z0-9_-]/g, '-'));
   const helpId = $derived(`agent-help-${key}`);
   const detailId = $derived(`agent-detail-${key}`);

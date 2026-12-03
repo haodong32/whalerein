@@ -37,10 +37,8 @@ export interface Agent {
   remoteEnabled: boolean;
   canToggle: boolean;
   readOnly?: boolean;
-  capabilities: string[];
   status: AgentStatus;
   detail: string | null;
-  runtime: SnapshotSource | null;
   agentId: string | null;
   profile: string | null;
   clients: number;
@@ -133,7 +131,7 @@ function sourceKey(product: string, label: string): string {
  * watches are transport state, not an agent instance, so it is excluded from
  * every agent row and count.
  */
-export const HOST_SOURCE_PRODUCT = 'host';
+const HOST_SOURCE_PRODUCT = 'host';
 
 /**
  * Merge the canonical snapshot with the control projection. Control ids are the
@@ -187,13 +185,11 @@ export function mergeAgents(snapshot: RuntimeSnapshot | null, controls: SourceCo
       remoteEnabled: control.remoteEnabled,
       canToggle: control.canToggle,
       ...(control.readOnly ? { readOnly: true } : {}),
-      capabilities: [...control.capabilities],
       status,
       detail:
         status === 'conflict'
           ? 'More than one process is using this profile. Close one to resume remote access.'
           : statusDetail(source, control, status),
-      runtime: source,
       agentId: control.agentId,
       profile: control.profile,
       clients: control.clients,
@@ -223,10 +219,8 @@ export function mergeAgents(snapshot: RuntimeSnapshot | null, controls: SourceCo
         label: source.label,
         remoteEnabled: false,
         canToggle: false,
-        capabilities: [],
         status: runtimeStatus(source, false),
         detail: source.lastError?.message ?? null,
-        runtime: source,
         agentId: null,
         profile: null,
         clients: 0,
@@ -235,7 +229,12 @@ export function mergeAgents(snapshot: RuntimeSnapshot | null, controls: SourceCo
     }
   }
 
-  return sortAgents(agents);
+  return agents.sort(
+    (left, right) =>
+      appServerRank(left.appServer) - appServerRank(right.appServer) ||
+      agentRank(left.status) - agentRank(right.status) ||
+      left.label.localeCompare(right.label)
+  );
 }
 
 export function agentStatusLabel(status: AgentStatus): string {
@@ -314,19 +313,6 @@ function agentRank(status: AgentStatus): number {
 function appServerRank(appServer: Agent['appServer']): number {
   if (appServer?.runningVersion) return 0;
   return appServer?.state === 'missing' ? 2 : 1;
-}
-
-export function sortAgents(agents: Agent[]): Agent[] {
-  return [...agents].sort(
-    (left, right) =>
-      appServerRank(left.appServer) - appServerRank(right.appServer) ||
-      agentRank(left.status) - agentRank(right.status) ||
-      left.label.localeCompare(right.label)
-  );
-}
-
-export function canToggleAgent(agent: Agent): boolean {
-  return agent.canToggle;
 }
 
 /** Largest timestamp a JavaScript Date can represent without becoming invalid. */

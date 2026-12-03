@@ -88,18 +88,18 @@ pub(crate) trait ProductExtension: Send + Sync {
     }
 }
 
-pub(crate) struct DshProduct {
+struct DshProduct {
     adapter: RwLock<Option<Arc<whalerein_hub_dsh::DshAdapter>>>,
 }
 
 impl DshProduct {
-    pub(crate) fn new(adapter: Option<Arc<whalerein_hub_dsh::DshAdapter>>) -> Self {
+    fn new(adapter: Option<Arc<whalerein_hub_dsh::DshAdapter>>) -> Self {
         Self {
             adapter: RwLock::new(adapter),
         }
     }
 
-    pub(crate) fn set_adapter(&self, adapter: Option<Arc<whalerein_hub_dsh::DshAdapter>>) {
+    fn set_adapter(&self, adapter: Option<Arc<whalerein_hub_dsh::DshAdapter>>) {
         *self
             .adapter
             .write()
@@ -216,7 +216,7 @@ impl ProductExtension for DshProduct {
     }
 }
 
-pub(crate) struct CodexProduct;
+struct CodexProduct;
 
 #[async_trait]
 impl ProductExtension for CodexProduct {
@@ -271,7 +271,7 @@ impl ProductRegistry {
         registry
     }
 
-    pub(crate) fn register(&mut self, extension: Arc<dyn ProductExtension>) {
+    fn register(&mut self, extension: Arc<dyn ProductExtension>) {
         self.extensions.insert(extension.product_key(), extension);
     }
 
@@ -279,8 +279,12 @@ impl ProductRegistry {
         self.dsh.set_adapter(adapter);
     }
 
-    pub(crate) fn get(&self, product: &str) -> Option<Arc<dyn ProductExtension>> {
-        self.extensions.get(product).cloned()
+    pub(crate) fn dsh(&self) -> Option<Arc<whalerein_hub_dsh::DshAdapter>> {
+        self.dsh.adapter()
+    }
+
+    pub(crate) fn get(&self, product: &str) -> Option<&dyn ProductExtension> {
+        self.extensions.get(product).map(Arc::as_ref)
     }
 
     pub(crate) fn requires_live_discovery(&self, product: &str) -> bool {
