@@ -65,6 +65,10 @@ and offers repair. Repair removes the superseded approval plugin from that
 profile. The owner then restarts DSH when prompted. Two running processes using
 one profile require the owner to close one process.
 
+When an existing profile switches from the previous approval plugin, the App
+Server writes its own durable profile ID. Hub registers that ID as a new
+logical Agent. The owner enables sharing for the new Agent where needed.
+
 Hub checks the server's advertised capabilities and multiplexes RPCs,
 watches and approval notifications on one connection. If the connection
 closes or its heartbeat fails, the incarnation goes offline as a unit. The
