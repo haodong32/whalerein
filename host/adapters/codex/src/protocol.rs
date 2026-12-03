@@ -44,6 +44,7 @@ pub mod method {
     pub const INITIALIZED: &str = "initialized";
     pub const ACCOUNT_READ: &str = "account/read";
     pub const THREAD_LIST: &str = "thread/list";
+    pub const THREAD_LOADED_LIST: &str = "thread/loaded/list";
     pub const THREAD_START: &str = "thread/start";
     pub const THREAD_READ: &str = "thread/read";
     pub const THREAD_RESUME: &str = "thread/resume";
@@ -75,7 +76,8 @@ pub mod notification {
     pub const TURN_COMPLETED: &str = "turn/completed";
     pub const ITEM_STARTED: &str = "item/started";
     pub const ITEM_COMPLETED: &str = "item/completed";
-    pub const AGENT_MESSAGE_DELTA: &str = "agentMessage/delta";
+    pub const AGENT_MESSAGE_DELTA: &str = "item/agentMessage/delta";
+    pub const LEGACY_AGENT_MESSAGE_DELTA: &str = "agentMessage/delta";
     pub const SERVER_REQUEST_RESOLVED: &str = "serverRequest/resolved";
 }
 
@@ -145,6 +147,13 @@ pub(crate) struct ThreadListResult {
     #[serde(default)]
     pub data: Vec<NativeThread>,
     #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ThreadLoadedListResult {
+    pub data: Vec<String>,
     pub next_cursor: Option<String>,
 }
 

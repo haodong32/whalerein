@@ -3,8 +3,64 @@
 [Overview](../architecture.md) · [Shared Host](../../host/runtime/README.md) ·
 [Contract](harness-contract.md) · [Setup](../../host/dsh/README.md)
 
-The DSH package is the current Harness connector. It owns Cordis lifecycle,
-settings and all native DSH interpretation. `whalerein-host` owns the reusable
+## DSH App Server
+
+[`@whalerein/dsh-app-server`](../../packages/dsh-app-server) runs inside a DSH
+profile as a Cordis plugin. It exposes DSH-owned sessions, watches, models,
+pending queues, approvals, interactive questions and attachment reads to local
+clients. It runs on Node.js 26 LTS and uses Node's `node:net` with zero
+third-party runtime dependencies.
+
+Package the workspace source independently or install it from a registry
+that carries the package. Start or restart the selected profile after
+installing it with the DSH plugin manager.
+
+```sh
+cd packages/dsh-app-server
+npm pack
+dsh plugin --profile web add "$PWD/whalerein-dsh-app-server-1.0.0.tgz"
+dsh --profile web
+```
+
+For a registry installation, pass `@whalerein/dsh-app-server` instead of the
+archive path. The distribution includes the Cordis bundle manifest, patch,
+entry point and runtime modules.
+
+The protocol uses one duplex stream carrying newline-delimited JSON-RPC 2.0
+with an 8 MiB frame limit. Start with `initialize` and send protocol version
+`1` plus the client name and version. The server returns the durable profile
+identity, the process incarnation and the capability groups available in that
+process. Pass the returned `incarnation_id` as `expected_incarnation_id` on
+mutations to reject stale requests. Clients use `ping` for connection health.
+
+On macOS, discover `*.sock` directly under `~/.dsh-as/`. On Linux, use
+`${XDG_RUNTIME_DIR}/dsh-as/` when `XDG_RUNTIME_DIR` is set, otherwise
+`~/.cache/dsh-as/`. Set `DSH_APP_SERVER_RUN_DIR` consistently for DSH and its
+clients to select another short path. The directory must be owned by the
+current user, have mode `0700`, and be a real directory. Each process binds
+a separate `0600` socket under it. Clients verify live endpoints with
+`initialize` and ignore stale sockets. Windows local startup requires a
+transport that can create an owner-only named pipe. The current Node transport
+rejects startup on Windows while that support is pending.
+Optional loopback TCP on macOS and Linux requires explicit configuration
+and a local bearer credential.
+
+A watch has a per-client event buffer. If the buffer overflows, that client
+receives `session.gap` and must refresh its state and history. When an approval
+opens, subscribers receive the approval's guard and version. The first valid
+local or remote decision wins, and the resolved notification ends the pending
+approval for all subscribers. Disconnect releases only the departing client's
+watches, subscriptions and attachment handles. Attachment reads return bounded
+chunks, allow a retry of the last completed offset, and include the total size
+and SHA-256 when the transfer finishes.
+
+[WhaleRein Hub](hub.md) uses this protocol through its Rust DSH adapter. The
+direct DSH Host connector below runs as a separate product entry point.
+
+## Direct DSH Host connector
+
+The `host/dsh` package owns its Cordis lifecycle, settings and native DSH
+interpretation. `whalerein-host` owns the reusable
 protocol endpoint, networking, cryptography, watched publication and state.
 
 The package root exposes Cordis lifecycle, `createHost` and `resolveConfig`.

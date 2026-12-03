@@ -6,17 +6,20 @@
 //! Hub restart, so the runtime supervisor owns the actual connection lifecycle
 //! instead of making a UI read path mutate state.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::{watch, Notify};
+use tokio::task::{AbortHandle, JoinSet};
 use whalerein_hub::observe::metrics::HubMetrics;
 use whalerein_hub::observe::{Diagnostics, ErrorLayer};
-use whalerein_hub::{Hub, InstallState};
+use whalerein_hub::{CatalogInstance, Hub, InstallState, OperationKind};
 
 const TICK: Duration = Duration::from_secs(2);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+const INVENTORY_INTERVAL: Duration = Duration::from_secs(15);
+const MAX_INVENTORY_JOBS: usize = 4;
 
 /// Handle that keeps one reconciliation loop alive.
 pub(crate) struct SourceSupervisor {
@@ -61,6 +64,7 @@ async fn run(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut backoff: HashMap<String, Retry> = HashMap::new();
     let mut misses: HashMap<String, u8> = HashMap::new();
+    let mut inventories = InventoryPolls::default();
     loop {
         tokio::select! {
             _ = stop.changed() => break,
@@ -70,7 +74,87 @@ async fn run(
         if *stop.borrow() {
             break;
         }
-        reconcile(&hub, &diagnostics, &metrics, &mut backoff, &mut misses).await;
+        if let Some(catalog) =
+            reconcile(&hub, &diagnostics, &metrics, &mut backoff, &mut misses).await
+        {
+            inventories.schedule(&hub, &catalog, Instant::now());
+        }
+    }
+}
+
+#[derive(Default)]
+struct InventoryPolls {
+    jobs: JoinSet<()>,
+    scheduled: HashMap<String, InventoryPoll>,
+}
+
+struct InventoryPoll {
+    generation: u64,
+    incarnation: String,
+    next: Instant,
+    job: AbortHandle,
+}
+
+impl InventoryPolls {
+    fn schedule(&mut self, hub: &Arc<Hub>, catalog: &[CatalogInstance], now: Instant) {
+        while self.jobs.try_join_next().is_some() {}
+        let eligible: Vec<_> = catalog
+            .iter()
+            .filter_map(|agent| {
+                if !agent.checked
+                    || agent.conflict
+                    || !agent
+                        .capabilities
+                        .iter()
+                        .any(|capability| capability == OperationKind::ListSessions.wire_code())
+                {
+                    return None;
+                }
+                agent
+                    .current_instance_id
+                    .as_ref()
+                    .map(|incarnation| (agent, incarnation))
+            })
+            .collect();
+        let eligible_ids: HashSet<_> = eligible
+            .iter()
+            .map(|(agent, _)| agent.public_id.as_str())
+            .collect();
+        self.scheduled.retain(|id, poll| {
+            if eligible_ids.contains(id.as_str()) {
+                true
+            } else {
+                poll.job.abort();
+                false
+            }
+        });
+        for (agent, incarnation) in eligible {
+            if self.jobs.len() >= MAX_INVENTORY_JOBS {
+                break;
+            }
+            if self.scheduled.get(&agent.public_id).is_some_and(|poll| {
+                !poll.job.is_finished()
+                    || (poll.generation == agent.visibility_generation
+                        && poll.incarnation == *incarnation
+                        && now < poll.next)
+            }) {
+                continue;
+            }
+            let hub = Arc::clone(hub);
+            let id = agent.public_id.clone();
+            let job = self.jobs.spawn(async move {
+                let _ = hub.refresh_inventory(&id).await;
+            });
+            self.scheduled.insert(
+                agent.public_id.clone(),
+                InventoryPoll {
+                    generation: agent.visibility_generation,
+                    incarnation: incarnation.clone(),
+                    next: now + INVENTORY_INTERVAL,
+                    job,
+                },
+            );
+        }
     }
 }
 
@@ -96,13 +180,9 @@ async fn reconcile(
     metrics: &HubMetrics,
     backoff: &mut HashMap<String, Retry>,
     misses: &mut HashMap<String, u8>,
-) {
-    let Ok(discovered) = hub.discover().await else {
-        return;
-    };
-    let Ok(catalog) = hub.owner_catalog() else {
-        return;
-    };
+) -> Option<Vec<CatalogInstance>> {
+    let discovered = hub.discover().await.ok()?;
+    let catalog = hub.owner_catalog().ok()?;
 
     let mut candidates: HashMap<String, Vec<_>> = HashMap::new();
     for source in &discovered {
@@ -114,7 +194,7 @@ async fn reconcile(
         }
     }
 
-    for instance in catalog {
+    for instance in &catalog {
         let agent_id = &instance.public_id;
         if instance.conflict {
             let _ = hub.resolve_agent_conflict(agent_id).await;
@@ -164,11 +244,76 @@ async fn reconcile(
             }
         }
     }
+    Some(catalog)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shared_agent_inventory_populates_and_refreshes_without_a_client_query() {
+        use whalerein_hub::{
+            synthetic_session, AuthorityId, HubConfig, ServiceMode, StoreKind, SyntheticAdapter,
+            SyntheticInstanceSpec,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let hub = Hub::open(HubConfig::new(directory.path())).unwrap();
+        hub.set_authority(
+            AuthorityId::standalone("inventory-test").unwrap(),
+            ServiceMode::Standalone,
+        )
+        .unwrap();
+        let adapter = Arc::new(SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
+            "reg-a",
+            "Desktop source",
+            "fp-a",
+            StoreKind::Isolated,
+        )
+        .with_session(synthetic_session("first", "First", true, true, None))]));
+        hub.register_adapter(adapter.clone()).unwrap();
+        let source = adapter.candidate("reg-a").unwrap();
+        let instance = hub.attach_candidate("synthetic", &source).await.unwrap();
+        let mut inventories = InventoryPolls::default();
+        let now = Instant::now();
+
+        inventories.schedule(&hub, &hub.owner_catalog().unwrap(), now);
+        assert!(inventories.jobs.is_empty());
+        hub.set_checked(&instance.public_id, true).unwrap();
+        assert_eq!(hub.owner_catalog().unwrap()[0].sessions, 0);
+
+        inventories.schedule(&hub, &hub.owner_catalog().unwrap(), now);
+        inventories.jobs.join_next().await.unwrap().unwrap();
+        assert_eq!(hub.owner_catalog().unwrap()[0].sessions, 1);
+
+        adapter.set_inventory(
+            "reg-a",
+            vec![
+                synthetic_session("first", "First", true, true, None),
+                synthetic_session("second", "Second", true, true, None),
+            ],
+        );
+        inventories.schedule(&hub, &hub.owner_catalog().unwrap(), now + TICK);
+        assert!(inventories.jobs.is_empty());
+
+        inventories.schedule(
+            &hub,
+            &hub.owner_catalog().unwrap(),
+            now + INVENTORY_INTERVAL,
+        );
+        inventories.jobs.join_next().await.unwrap().unwrap();
+        assert_eq!(hub.owner_catalog().unwrap()[0].sessions, 2);
+
+        hub.set_checked(&instance.public_id, false).unwrap();
+        inventories.schedule(
+            &hub,
+            &hub.owner_catalog().unwrap(),
+            now + INVENTORY_INTERVAL,
+        );
+        assert!(inventories.scheduled.is_empty());
+        assert!(inventories.jobs.is_empty());
+    }
 
     #[test]
     fn retry_backoff_doubles_and_is_bounded() {
@@ -274,7 +419,7 @@ mod reporter_tests {
         let mut backoff = std::collections::HashMap::new();
         let mut misses = std::collections::HashMap::new();
 
-        super::reconcile(&hub, &diagnostics, &metrics, &mut backoff, &mut misses).await;
+        let _ = super::reconcile(&hub, &diagnostics, &metrics, &mut backoff, &mut misses).await;
 
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics.recent()[0].code, "adapter_attach_failed");

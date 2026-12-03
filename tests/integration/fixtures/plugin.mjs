@@ -4,8 +4,9 @@ import path from 'node:path'
 import net from 'node:net'
 import { pairingOwner } from './pairing-owner.mjs'
 import { codec } from '../../../host/runtime/src/protocol.js'
-// Start the real WhaleRein DSH plugin runtime with FakeDSH for the integration
-// harness. All settings come from WHALEREIN_* environment variables:
+// Run the direct DSH Host connector with FakeDSH for chain integration.
+// The live DSH App Server fixture is dsh_app_server.mjs. All connector settings
+// come from WHALEREIN_* environment variables:
 //
 //   WHALEREIN_MQTT_URL=mqtt://127.0.0.1:1883
 //   WHALEREIN_HOST_ID=host-integration-1

@@ -51,8 +51,13 @@ path = "host/adapters/codex"
 kind = "rust"
 
 [[projects]]
+id = "dsh-app-server"
+path = "packages/dsh-app-server"
+kind = "node"
+
+[[projects]]
 id = "hub-dsh"
-depends_on = ["hub"]
+depends_on = ["hub", "dsh-app-server"]
 path = "host/adapters/dsh"
 kind = "rust"
 

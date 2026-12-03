@@ -274,7 +274,8 @@ pub enum StoreKind {
     /// Managed instance with its own session store.
     Isolated,
     /// External endpoint that can expose a shared store. A wider read scope
-    /// requires an explicit owner opt-in for `store_id`.
+    /// requires store consent. When `opt_in` is set, checking this Agent is
+    /// the owner's per-Agent consent to read from its configured store.
     Shared { store_id: String, opt_in: bool },
 }
 

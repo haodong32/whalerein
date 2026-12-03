@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use serde::Serialize;
 use tauri::{Manager, State};
 use whalerein_hub::runtime::RuntimeSnapshot;
-use whalerein_hub::{CatalogInstance, DiscoveredSource, InstallState, Rights};
+use whalerein_hub::{CatalogInstance, DiscoveredSource, InstallState, Rights, StoreKind};
 
 use crate::service;
 use crate::state::AppState;
@@ -31,10 +31,11 @@ pub struct SourceView {
     /// Registry checked (sharing) flag.
     pub remote_enabled: bool,
     pub can_toggle: bool,
+    pub read_only: bool,
     /// Short next step or reason; never internal discovery vocabulary.
     pub detail: Option<String>,
     pub capabilities: Vec<String>,
-    pub bridge: Option<whalerein_hub_dsh::BridgeHealth>,
+    pub app_server: Option<whalerein_hub_dsh::AppServerHealth>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,15 +137,13 @@ fn candidate_state(product: &str, install: &InstallState, live: bool) -> SourceS
                 can_toggle: false,
                 detail: Some("Quit and reopen this DSH profile to finish setup. Restarting WhaleRein Hub is not enough."),
             },
-            // DSH discovery reports a running profile without the plugin as a
-            // not-yet-attachable candidate (`live: false`), because attachment
-            // requires a bridge announcement. Its presence still means the
-            // profile is running, so offer setup rather than "start it".
+            // Profiles available to the plugin manager can be set up before
+            // a process has exposed an App Server endpoint.
             InstallState::InstalledWithoutPlugin => SourceState {
                 status: SourceStatus::NeedsSetup,
                 remote_enabled: false,
                 can_toggle: true,
-                detail: Some("Turn this on to install the WhaleRein plugin."),
+                detail: Some("Set up @whalerein/dsh-app-server for this profile."),
             },
             InstallState::Unsupported => unsupported("This DSH installation is not supported."),
             InstallState::NotInstalled => unsupported("DSH is not installed on this device."),
@@ -152,15 +151,19 @@ fn candidate_state(product: &str, install: &InstallState, live: bool) -> SourceS
         "codex" => match install {
             InstallState::Installed if live => off,
             InstallState::Installed => not_running(),
-            InstallState::NotInstalled => unsupported("Codex is not installed on this device."),
+            InstallState::NotInstalled | InstallState::Unsupported => SourceState {
+                status: SourceStatus::NeedsSetup,
+                remote_enabled: false,
+                can_toggle: false,
+                detail: Some("Install a compatible Codex App Server to set up this agent."),
+            },
             _ => unsupported("This Codex installation is not supported."),
         },
         _ => unsupported("This agent type is not supported yet."),
     }
 }
 
-/// The bridge registration changes when a process first loads the plugin;
-/// owner actions stay bound to the durable profile discovery key.
+/// Bind owner actions to the durable profile identity when it is known.
 fn source_owner_id(source: &DiscoveredSource) -> String {
     if source.product_key == "dsh" && !source.candidate.agent_key.is_empty() {
         format!("dsh-profile:{}", source.candidate.agent_key)
@@ -217,9 +220,10 @@ fn build_views(
             status: state.status.as_str().to_string(),
             remote_enabled: state.remote_enabled,
             can_toggle: state.can_toggle,
-            detail: state.detail.map(str::to_string),
+            read_only: matching.is_some_and(read_only_codex),
+            detail: source_detail(&state, matching),
             capabilities: instance.capabilities.clone(),
-            bridge: None,
+            app_server: None,
         });
     }
     for (source, agent_id) in linked {
@@ -252,12 +256,28 @@ fn build_views(
             status: state.status.as_str().to_string(),
             remote_enabled: false,
             can_toggle: state.can_toggle,
-            detail: state.detail.map(str::to_string),
+            read_only: read_only_codex(source),
+            detail: source_detail(&state, Some(source)),
             capabilities: Vec::new(),
-            bridge: None,
+            app_server: None,
         });
     }
     rows
+}
+
+fn source_detail(state: &SourceState, source: Option<&DiscoveredSource>) -> Option<String> {
+    if state.status == SourceStatus::NotRunning && source.is_some_and(read_only_codex) {
+        return Some("Select Connect Codex to set up a shared App Server.".into());
+    }
+    state.detail.map(str::to_string)
+}
+
+fn read_only_codex(source: &DiscoveredSource) -> bool {
+    source.product_key == "codex"
+        && matches!(
+            source.candidate.store,
+            StoreKind::Shared { opt_in: true, .. }
+        )
 }
 
 /// Find a cached discovery candidate by the owner row ID.
@@ -327,8 +347,9 @@ fn mark_needs_restart(
             remote_enabled: false,
             can_toggle: false,
             detail: Some(detail.to_string()),
+            read_only: false,
             capabilities: Vec::new(),
-            bridge: None,
+            app_server: None,
         });
     }
     views
@@ -354,10 +375,10 @@ async fn source_views(state: &AppState) -> Result<Vec<SourceView>, String> {
                         || hub.agent_for_source(source).as_deref() == Some(row.id.as_str()))
             });
             if let Some(source) = source {
-                row.bridge = dsh.bridge_health(&source.candidate).await;
-                if let Some(bridge) = &row.bridge {
-                    row.can_toggle =
-                        row.remote_enabled || bridge.state == whalerein_hub_dsh::BridgeState::Ready;
+                row.app_server = dsh.app_server_health(&source.candidate).await;
+                if let Some(app_server) = &row.app_server {
+                    row.can_toggle = row.remote_enabled
+                        || app_server.state == whalerein_hub_dsh::AppServerState::Ready;
                 }
             }
         }
@@ -464,14 +485,21 @@ pub async fn refresh_sources(state: State<'_, AppState>) -> Result<Vec<SourceVie
     source_views(state.inner()).await
 }
 
-/// Apply the packaged bridge to the discovery row's exact DSH profile.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DshAppServerSetupView {
+    sources: Vec<SourceView>,
+    restart_required: bool,
+}
+
+/// Install or repair the App Server for the discovery row's exact DSH profile.
 #[tauri::command]
-pub async fn apply_dsh_bridge(
+pub async fn apply_dsh_app_server(
     state: State<'_, AppState>,
     id: String,
-) -> Result<Vec<SourceView>, String> {
+) -> Result<DshAppServerSetupView, String> {
     let hub = state.hub()?;
-    let dsh = state.dsh().ok_or("The DSH bridge is unavailable.")?;
+    let dsh = state.dsh().ok_or("The DSH App Server is unavailable.")?;
     let source = hub
         .discover()
         .await
@@ -482,10 +510,13 @@ pub async fn apply_dsh_bridge(
                 && (source_owner_id(source) == id
                     || hub.agent_for_source(source).as_deref() == Some(id.as_str()))
         })
-        .ok_or("This DSH profile is no longer running.")?;
-    dsh.apply_bundled_bridge(&source.candidate).await?;
+        .ok_or("This DSH profile is no longer available.")?;
+    let restart_required = dsh.apply_bundled_app_server(&source.candidate).await?;
     state.wake_supervisor();
-    source_views(state.inner()).await
+    Ok(DshAppServerSetupView {
+        sources: source_views(state.inner()).await?,
+        restart_required,
+    })
 }
 
 /// Flip one agent's remote-control switch.
@@ -506,6 +537,101 @@ pub async fn set_source_remote_enabled(
     }
 }
 
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub(crate) enum CodexConnectionView {
+    Connected {
+        sources: Vec<SourceView>,
+    },
+    Setup {
+        #[serde(flatten)]
+        instructions: crate::codex_setup::Instructions,
+    },
+}
+
+/// Owner-only setup action. Starting and restarting Codex stay with the
+/// selected client. This command connects and shares an existing socket.
+#[tauri::command]
+pub async fn connect_codex(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<CodexConnectionView, String> {
+    let hub = state.hub()?;
+    let discovered = hub.discover().await.map_err(|error| error.to_string())?;
+    let source = discovered
+        .iter()
+        .find(|source| {
+            read_only_codex(source)
+                && (source_owner_id(source) == id
+                    || hub.agent_for_source(source).as_deref() == Some(id.as_str()))
+        })
+        .ok_or_else(|| {
+            "This Codex profile is no longer available. Refresh agents and try again.".to_owned()
+        })?;
+    if source.candidate.live {
+        let source_id = source_owner_id(source);
+        cache_sources(state.inner(), &discovered);
+        return enable_source(state.inner(), &source_id)
+            .await
+            .map(|sources| CodexConnectionView::Connected { sources });
+    }
+    let profile = source
+        .candidate
+        .locator
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| "The Codex profile is unavailable.".to_owned())?;
+    let socket = source
+        .candidate
+        .endpoint
+        .descriptor
+        .strip_prefix("unix:")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| "Hub needs a local App Server socket to connect Codex.".to_owned())?;
+    let instructions =
+        tokio::task::spawn_blocking(move || crate::codex_setup::instructions(&profile, &socket))
+            .await
+            .map_err(|_| "Codex setup could not be prepared.".to_owned())?;
+    Ok(CodexConnectionView::Setup { instructions })
+}
+
+/// The settings window calls this only after the owner confirms the launch.
+#[tauri::command]
+pub async fn restart_codex_client(
+    state: State<'_, AppState>,
+    id: String,
+    client: crate::codex_setup::Client,
+) -> Result<(), String> {
+    static RESTART: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _restart = RESTART
+        .try_lock()
+        .map_err(|_| "Codex is already being opened.")?;
+    let hub = state.hub()?;
+    let discovered = hub.discover().await.map_err(|error| error.to_string())?;
+    let source = discovered
+        .iter()
+        .find(|source| {
+            read_only_codex(source)
+                && (source_owner_id(source) == id
+                    || hub.agent_for_source(source).as_deref() == Some(id.as_str()))
+        })
+        .ok_or("This Codex profile is no longer available.")?;
+    let profile = source
+        .candidate
+        .locator
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .ok_or("The Codex profile is unavailable.")?;
+    let socket = source
+        .candidate
+        .endpoint
+        .descriptor
+        .strip_prefix("unix:")
+        .map(std::path::PathBuf::from)
+        .ok_or("Hub needs a local App Server socket to connect Codex.")?;
+    crate::codex_setup::restart(profile, socket, client).await
+}
+
 async fn enable_source(state: &AppState, id: &str) -> Result<Vec<SourceView>, String> {
     let hub = state.hub()?;
     let mut candidate = cached_source(state, id);
@@ -524,11 +650,15 @@ async fn enable_source(state: &AppState, id: &str) -> Result<Vec<SourceView>, St
             .filter(|source| source.product_key == "dsh")
         {
             if dsh
-                .bridge_health(&source.candidate)
+                .app_server_health(&source.candidate)
                 .await
-                .is_some_and(|bridge| bridge.state != whalerein_hub_dsh::BridgeState::Ready)
+                .is_some_and(|app_server| {
+                    app_server.state != whalerein_hub_dsh::AppServerState::Ready
+                })
             {
-                return Err("Get the DSH bridge ready before turning on remote control.".into());
+                return Err(
+                    "Get the DSH App Server ready before turning on remote control.".into(),
+                );
             }
         }
     }
@@ -575,8 +705,7 @@ async fn enable_source(state: &AppState, id: &str) -> Result<Vec<SourceView>, St
                     hub.agent_for_source(&source).as_deref(),
                 ));
             }
-            // Installing into a live profile can expose the bridge without a
-            // process restart. Rediscover and continue with the fresh row.
+            // Rediscover the profile before promising that it is ready.
             let discovered = hub.discover().await.map_err(|error| error.to_string())?;
             cache_sources(state, &discovered);
             match discovered
@@ -601,14 +730,14 @@ async fn enable_source(state: &AppState, id: &str) -> Result<Vec<SourceView>, St
         }
     }
 
-    if !registered {
-        let source = candidate
+    if let Some(source) = candidate.as_ref() {
+        let existing = hub.agent_for_source(source);
+        let needs_attach = existing
             .as_ref()
-            .ok_or_else(|| "This agent is not available. Refresh and try again.".to_string())?;
-        let already_registered = hub.agent_for_source(source).is_some();
-        if !already_registered {
+            .is_none_or(|id| !hub.has_source_incarnation(id, source));
+        if needs_attach {
             if !source.candidate.live {
-                return Err("Start this agent first.".to_string());
+                return Err("Connect this agent before enabling sharing.".into());
             }
             hub.attach(source)
                 .await
@@ -659,11 +788,11 @@ pub struct DshInstallView {
     pub restart_required: bool,
 }
 
-/// Install the bundled DSH bridge into one profile. This mutates only the
+/// Install the bundled DSH App Server into one profile. This mutates only the
 /// user's DSH profile through its own plugin manager; it never starts or stops
 /// a DSH process. A running profile must be restarted by the owner afterward.
 #[tauri::command]
-pub async fn install_dsh_plugin(
+pub async fn install_dsh_app_server(
     state: State<'_, AppState>,
     profile: String,
 ) -> Result<DshInstallView, String> {
@@ -677,12 +806,19 @@ pub async fn install_dsh_plugin(
     match outcome {
         whalerein_hub_dsh::InstallOutcome::Installed { restart_required } => Ok(DshInstallView {
             state: "installed".to_string(),
-            detail: Some("Plugin installed. Quit and reopen this DSH profile to finish setup. Restarting WhaleRein Hub is not enough.".to_string()),
+            detail: Some(
+                if restart_required {
+                    "DSH App Server installed. Quit and reopen this DSH profile to finish setup."
+                } else {
+                    "DSH App Server installed. Open this profile to connect it."
+                }
+                .to_string(),
+            ),
             restart_required,
         }),
         whalerein_hub_dsh::InstallOutcome::AlreadyInstalled => Ok(DshInstallView {
             state: "installed".to_string(),
-            detail: Some("The plugin is already installed for this profile.".to_string()),
+            detail: Some("DSH App Server is already installed for this profile.".to_string()),
             restart_required: false,
         }),
         whalerein_hub_dsh::InstallOutcome::Unsupported { detail } => Ok(DshInstallView {
@@ -1068,6 +1204,7 @@ mod source_view_tests {
     ) -> DiscoveredSource {
         DiscoveredSource {
             product_key: product.to_string(),
+            can_start: false,
             candidate: AgentCandidate {
                 product: product.to_string(),
                 agent_key: format!("key-{label}"),
@@ -1167,7 +1304,7 @@ mod source_view_tests {
         assert!(dsh_setup.can_toggle);
         assert_eq!(
             dsh_setup.detail,
-            Some("Turn this on to install the WhaleRein plugin.")
+            Some("Set up @whalerein/dsh-app-server for this profile.")
         );
 
         let dsh_idle = candidate_state("dsh", &InstallState::InstalledWithoutPlugin, false);
@@ -1175,7 +1312,7 @@ mod source_view_tests {
         assert!(dsh_idle.can_toggle);
         assert_eq!(
             dsh_idle.detail,
-            Some("Turn this on to install the WhaleRein plugin.")
+            Some("Set up @whalerein/dsh-app-server for this profile.")
         );
 
         let dsh_unsupported = candidate_state("dsh", &InstallState::Unsupported, true);
@@ -1192,7 +1329,7 @@ mod source_view_tests {
         );
         assert_eq!(
             candidate_state("codex", &InstallState::NotInstalled, false).status,
-            SourceStatus::Unsupported
+            SourceStatus::NeedsSetup
         );
         assert_eq!(
             candidate_state("other", &InstallState::Installed, true).status,
@@ -1214,6 +1351,17 @@ mod source_view_tests {
 
     fn fixture_agent(source: &DiscoveredSource) -> Option<String> {
         (source.candidate.agent_key == "key-DSH · web · :3080").then(|| "public-dsh".into())
+    }
+
+    #[test]
+    fn a_dormant_codex_cannot_be_started_by_the_owner() {
+        let mut source = discovered("codex", "Codex", InstallState::Installed, false);
+        assert!(!build_views(&[source.clone()], &[], |_| None)[0].can_toggle);
+        source.can_start = true;
+        let views = build_views(&[source], &[], |_| None);
+        assert!(!views[0].can_toggle);
+        assert_eq!(views[0].status, "notRunning");
+        assert!(!views[0].remote_enabled);
     }
 
     #[test]
@@ -1248,9 +1396,9 @@ mod source_view_tests {
         assert!(views[1].can_toggle);
 
         assert_eq!(views[2].id, source_owner_id(&candidates[2]));
-        let mut with_live_announcement = candidates[2].clone();
-        with_live_announcement.candidate.registration_key = "bridge-registration".into();
-        assert_eq!(views[2].id, source_owner_id(&with_live_announcement));
+        let mut with_live_endpoint = candidates[2].clone();
+        with_live_endpoint.candidate.registration_key = "dsh-app-server-registration".into();
+        assert_eq!(views[2].id, source_owner_id(&with_live_endpoint));
         assert_eq!(views[2].status, "needsSetup");
         assert!(views[2].can_toggle);
     }

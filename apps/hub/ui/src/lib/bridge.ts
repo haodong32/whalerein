@@ -138,17 +138,18 @@ export interface CloudEnrollmentStatus {
  * the control-side lifecycle; the runtime snapshot carries live status when the
  * agent is part of the runtime.
  */
-export type BridgeState = 'missing' | 'update' | 'restart' | 'unhealthy' | 'conflict' | 'ready';
+export type AppServerState = 'missing' | 'update' | 'restart' | 'unhealthy' | 'conflict' | 'ready';
 
-export interface DshBridgeHealth {
-  state: BridgeState;
+export interface DshAppServerHealth {
+  state: AppServerState;
   bundledVersion: string;
   installedVersion: string | null;
   runningVersion: string | null;
   detail: string | null;
+  repairable: boolean;
 }
 
-const BRIDGE_STATES = new Set<BridgeState>([
+const APP_SERVER_STATES = new Set<AppServerState>([
   'missing',
   'update',
   'restart',
@@ -157,17 +158,23 @@ const BRIDGE_STATES = new Set<BridgeState>([
   'ready'
 ]);
 
-function projectDshBridge(raw: unknown): DshBridgeHealth | null {
+function projectDshAppServer(raw: unknown): DshAppServerHealth | null {
   if (!raw || typeof raw !== 'object') return null;
   const value = raw as Record<string, unknown>;
-  if (!BRIDGE_STATES.has(value.state as BridgeState)) return null;
+  if (!APP_SERVER_STATES.has(value.state as AppServerState)) return null;
   return {
-    state: value.state as BridgeState,
+    state: value.state as AppServerState,
     bundledVersion: safeText(value.bundledVersion, 40),
     installedVersion: safeText(value.installedVersion, 40) || null,
     runningVersion: safeText(value.runningVersion, 40) || null,
-    detail: safeText(value.detail, 180) || null
+    detail: safeText(value.detail, 180) || null,
+    repairable: value.repairable === true
   };
+}
+
+export interface DshAppServerSetup {
+  sources: SourceControl[];
+  restartRequired: boolean;
 }
 
 export interface SourceControl {
@@ -177,13 +184,14 @@ export interface SourceControl {
   status: SourceControlStatus | null;
   remoteEnabled: boolean;
   canToggle: boolean;
+  readOnly?: boolean;
   detail: string | null;
   capabilities: string[];
   agentId: string | null;
   profile: string | null;
   clients: number;
   conflict: boolean;
-  bridge: DshBridgeHealth | null;
+  appServer: DshAppServerHealth | null;
 }
 
 export interface OwnerClient {
@@ -244,6 +252,40 @@ export interface PairingStatus {
   detail: string | null;
 }
 
+export type CodexClient = 'cli' | 'desktop';
+
+export type CodexConnection =
+  | { state: 'connected'; sources: SourceControl[] }
+  | {
+      state: 'setup';
+      running: boolean;
+      automatic: boolean;
+      cliCommand: string;
+      desktopCommand: string | null;
+      serverCommand: string | null;
+    };
+
+function projectCodexConnection(raw: unknown): CodexConnection {
+  const value = (raw ?? {}) as Record<string, unknown>;
+  if (value.state === 'connected' && Array.isArray(value.sources)) {
+    return { state: 'connected', sources: projectSourceControls(value.sources) };
+  }
+  const command = (input: unknown) =>
+    typeof input === 'string' && input.length <= 10000 && !/[\r\n]/.test(input) ? input : null;
+  const cliCommand = command(value.cliCommand);
+  if (value.state !== 'setup' || !cliCommand) {
+    throw new HubBridgeError('Codex setup could not be prepared.');
+  }
+  return {
+    state: 'setup',
+    running: value.running === true,
+    automatic: value.automatic === true,
+    cliCommand,
+    desktopCommand: command(value.desktopCommand),
+    serverCommand: command(value.serverCommand)
+  };
+}
+
 export interface HubBridge {
   runtimeSnapshot(): Promise<RuntimeSnapshot>;
   ownerSnapshot(): Promise<OwnerSnapshot>;
@@ -259,7 +301,9 @@ export interface HubBridge {
   restartHub(): Promise<void>;
   openExternalUrl(url: string): Promise<void>;
   listSources(): Promise<SourceControl[]>;
-  applyDshBridge(id: string): Promise<SourceControl[]>;
+  applyDshAppServer(id: string): Promise<DshAppServerSetup>;
+  connectCodex(id: string): Promise<CodexConnection>;
+  restartCodexClient(id: string, client: CodexClient): Promise<void>;
   setSourceRemoteEnabled(id: string, enabled: boolean): Promise<SourceControl[]>;
   beginStandalonePairing(): Promise<PairingInfo>;
   cancelStandalonePairing(): Promise<void>;
@@ -293,6 +337,7 @@ export interface HubMockControl {
   setEnrollmentState(state: string, error?: string | null): void;
   setCloudState(state: CloudState, message?: string | null): void;
   setNetwork(state: 'ok' | 'error'): void;
+  setCodexSocketReady(): void;
   setDiscoveryFailure(enabled: boolean): void;
   setExternalPresence(agent: boolean, device: boolean): void;
   /**
@@ -661,12 +706,13 @@ function projectSourceControl(raw: unknown): SourceControl | null {
       : null,
     remoteEnabled: value.remoteEnabled === true,
     canToggle: value.canToggle === true,
+    ...(value.readOnly === true ? { readOnly: true } : {}),
     detail: safeText(value.detail, 220) || null,
     agentId: ownerId(value.agentId),
     profile: safeText(value.profile, 80) || null,
     clients: count(value.clients),
     conflict: value.conflict === true,
-    bridge: projectDshBridge(value.bridge),
+    appServer: projectDshAppServer(value.appServer),
     capabilities
   };
 }
@@ -835,8 +881,18 @@ function createTauriBridge(): HubBridge {
     async listSources() {
       return projectSourceControls(await invoke<unknown>('list_sources'));
     },
-    async applyDshBridge(id) {
-      return projectSourceControls(await invoke<unknown>('apply_dsh_bridge', { id }));
+    async applyDshAppServer(id) {
+      const result = await invoke<Record<string, unknown>>('apply_dsh_app_server', { id });
+      return {
+        sources: projectSourceControls(result.sources),
+        restartRequired: result.restartRequired === true
+      };
+    },
+    async connectCodex(id) {
+      return projectCodexConnection(await invoke<unknown>('connect_codex', { id }));
+    },
+    async restartCodexClient(id, client) {
+      await invoke('restart_codex_client', { id, client });
     },
     async setSourceRemoteEnabled(id, enabled) {
       return projectSourceControls(
@@ -913,7 +969,9 @@ type Scenario =
   | 'loading'
   | 'network-error'
   | 'discovered'
-  | 'identity-unstable';
+  | 'identity-unstable'
+  | 'codex-setup'
+  | 'dsh-app-server-conflict';
 
 const SCENARIOS = new Set<Scenario>([
   'default',
@@ -944,7 +1002,9 @@ const SCENARIOS = new Set<Scenario>([
   'loading',
   'network-error',
   'discovered',
-  'identity-unstable'
+  'identity-unstable',
+  'codex-setup',
+  'dsh-app-server-conflict'
 ]);
 
 type MockAgentState =
@@ -969,8 +1029,10 @@ interface MockAgent {
   remoteEnabled: boolean;
   canToggle: boolean;
   detail: string | null;
+  readOnly?: boolean;
   capabilities: string[];
   lastError?: RecentError | null;
+  appServer?: DshAppServerHealth;
   /** Snapshot-only rows exercise the merge without a matching control. */
   snapshotOnly?: boolean;
   /**
@@ -1204,6 +1266,54 @@ function baseAgents(): MockAgent[] {
 }
 
 function demoAgents(scenario: Scenario): MockAgent[] {
+  if (scenario === 'dsh-app-server-conflict') {
+    return [
+      {
+        ...stateToRuntime('needsSetup', false),
+        id: 'dsh-plugin-conflict',
+        label: 'DSH · Work',
+        canToggle: false,
+        appServer: {
+          state: 'conflict',
+          bundledVersion: '1.0.0',
+          installedVersion: '1.0.0',
+          runningVersion: null,
+          detail: null,
+          repairable: true
+        }
+      },
+      {
+        ...stateToRuntime('needsSetup', false),
+        id: 'dsh-process-conflict',
+        label: 'DSH · Personal',
+        canToggle: false,
+        appServer: {
+          state: 'conflict',
+          bundledVersion: '1.0.0',
+          installedVersion: '1.0.0',
+          runningVersion: '1.0.0',
+          detail: null,
+          repairable: false
+        }
+      }
+    ];
+  }
+  if (scenario === 'codex-setup') {
+    return [
+      {
+        id: 'codex-local',
+        product: 'codex',
+        label: 'Codex · Local',
+        status: 'notRunning',
+        runtime: null,
+        remoteEnabled: false,
+        canToggle: false,
+        readOnly: true,
+        detail: null,
+        capabilities: []
+      }
+    ];
+  }
   if (scenario === 'empty') return [];
   if (scenario === 'identity-unstable') {
     return [
@@ -1672,11 +1782,13 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
         status: agent.status,
         remoteEnabled: agent.remoteEnabled,
         canToggle: agent.canToggle,
+        readOnly: agent.readOnly,
         detail: agent.detail,
         capabilities: [...agent.capabilities],
         agentId: agent.runtime ? agent.id : null,
         profile: agent.runtime ? 'default' : null,
-        clients: ownerFixtures ? 1 : 0
+        clients: ownerFixtures ? 1 : 0,
+        appServer: agent.appServer
       }));
   }
 
@@ -1784,7 +1896,7 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
       record('owner_agent_incarnation', { agentId });
       return projectIncarnation({
         current_instance_id: 'incarnation-1',
-        endpoint: 'Local bridge',
+        endpoint: 'Local socket',
         started_at_unix_ms: startedAtUnixMs
       });
     },
@@ -1905,9 +2017,50 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
       if (discoveryFailure) throw new HubBridgeError('Agent discovery failed');
       return respondWithSource(() => cloneControls());
     },
-    async applyDshBridge(id) {
-      record('apply_dsh_bridge', { id });
-      return cloneControls();
+    async applyDshAppServer(id) {
+      record('apply_dsh_app_server', { id });
+      const agent = agents.find((entry) => entry.id === id && entry.appServer?.repairable);
+      if (!agent?.appServer) throw new HubBridgeError('This DSH profile cannot be repaired.');
+      agent.appServer = {
+        ...agent.appServer,
+        state: 'restart',
+        detail: null,
+        repairable: false
+      };
+      agent.status = 'needsRestart';
+      return { sources: cloneControls(), restartRequired: true };
+    },
+    async connectCodex(id) {
+      record('connect_codex', { id });
+      if (
+        scenario === 'codex-setup' &&
+        !agents.some((agent) => agent.id === id && agent.canToggle)
+      ) {
+        return {
+          state: 'setup',
+          running: true,
+          automatic: true,
+          cliCommand: "codex app-server daemon start && codex --remote 'unix:///test/socket'",
+          desktopCommand:
+            "open --env 'CODEX_APP_SERVER_WS_URL=ws+unix:///test/socket:/rpc' /Applications/ChatGPT.app",
+          serverCommand: null
+        };
+      }
+      const agent = agents.find((entry) => entry.id === id);
+      if (agent) {
+        agent.remoteEnabled = true;
+        agent.status = 'ready';
+        agent.runtime = 'attached';
+      }
+      return { state: 'connected', sources: cloneControls() };
+    },
+    async restartCodexClient(id, client) {
+      record('restart_codex_client', { id, client });
+      const agent = agents.find((entry) => entry.id === id);
+      if (agent) {
+        agent.status = 'off';
+        agent.canToggle = true;
+      }
     },
     async setSourceRemoteEnabled(id, enabled) {
       record('set_source_remote_enabled', { id, enabled });
@@ -2041,6 +2194,13 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
             }
           : null
       };
+    },
+    setCodexSocketReady() {
+      const agent = agents.find((entry) => entry.id === 'codex-local');
+      if (agent) {
+        agent.status = 'off';
+        agent.canToggle = true;
+      }
     },
     setNetwork(state) {
       network = state;

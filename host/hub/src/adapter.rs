@@ -114,6 +114,11 @@ pub trait AgentAdapter: Send + Sync {
     /// Read-only discovery of installed/supported products and running sources.
     async fn discover(&self) -> Result<Vec<AgentCandidate>, AdapterError>;
 
+    /// True when attachment may start this adapter's own managed runtime.
+    fn can_start(&self, _candidate: &AgentCandidate) -> bool {
+        false
+    }
+
     /// Verify a candidate and return one live incarnation. The adapter must not
     /// attach to a runtime it cannot prove.
     async fn attach(&self, candidate: &AgentCandidate) -> Result<AttachedInstance, AdapterError>;

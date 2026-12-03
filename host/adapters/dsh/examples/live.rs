@@ -1,13 +1,11 @@
-//! Manual live-instance probe for the DSH Web connector.
+//! Manual live-instance probe for the DSH App Server.
 //!
 //! ```text
 //! WHALEREIN_DSH_HOME=/tmp/dsh-home \
 //!   cargo run -p whalerein-hub-dsh --example live -- /path/to/bundle
 //! ```
 //!
-//! It discovers the profiles and live bridges under one isolated DSH home,
-//! attaches through the thin plugin, exchanges the launch token and performs
-//! real read operations. No token or cookie is printed.
+//! Discovers and attaches to the DSH App Server for an isolated DSH home.
 
 use std::env;
 
@@ -20,8 +18,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let home = env::var("WHALEREIN_DSH_HOME")?;
     let bundle = env::args()
         .nth(1)
-        .unwrap_or_else(|| "host/adapters/dsh/plugin".into());
-    let adapter = DshAdapter::new(DshConfig::new("live-probe-hub", bundle).with_dsh_home(&home))?;
+        .unwrap_or_else(|| "packages/dsh-app-server".into());
+    let adapter = DshAdapter::new(DshConfig::new(bundle).with_dsh_home(&home))?;
     let candidates = adapter.discover().await?;
     println!("discovered {} candidate(s)", candidates.len());
     for candidate in &candidates {
@@ -31,7 +29,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let Some(candidate) = candidates.iter().find(|candidate| candidate.live) else {
-        println!("no live DSH bridge found");
+        println!("no live DSH App Server found");
         return Ok(());
     };
     let attached = adapter.attach(candidate).await?;

@@ -1,0 +1,243 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { setImmediate } from 'node:timers/promises'
+
+import { ERROR } from '../src/constants.js'
+import { createSessions } from '../src/sessions.js'
+
+function client(notify = () => {}) {
+  const close = new AbortController()
+  return { signal: close.signal, close, cleanups: new Set(), notify }
+}
+
+function event(seq, type = 'user/message', data = {}) {
+  return { type: 'event', event: { type, seq, data } }
+}
+
+function makeFixture() {
+  const trace = []
+  const sessionId = 'session-test'
+  const rows = [sessionId, 'session-other'].map(sessionId => ({ sessionId }))
+  const selection = { provider: 'test-provider', model: 'test-model', reasoningEffort: 'high' }
+  const pending = { id: 'item', content: [{ type: 'text', text: 'fixture' }], placement: 'queued' }
+  const state = { cursor: 9, active: true, running: true, queue: [pending], pendingInput: [] }
+  const controller = {
+    list: async () => ({ items: rows }),
+    create: async request => {
+      trace.push(['create', request])
+      return { sessionId: request.sessionId ?? 'new-session' }
+    },
+    fork: async request => {
+      trace.push(['fork', request])
+      return { sessionId: 'forked-session' }
+    },
+    state: async () => state,
+    events: async request => {
+      trace.push(['history', request])
+      return request.beforeSeq === undefined
+        ? { cursor: 9, records: [event(8, 'turn/start', { turn: 3 }), event(9)], hasMore: true }
+        : { cursor: 9, records: [event(7)], hasMore: false }
+    },
+    prompt: async request => {
+      trace.push(['prompt', request])
+      return { accepted: true }
+    },
+    cancel: request => {
+      trace.push(['cancel', request])
+      return { accepted: true }
+    },
+    wait: async (request, signal) => {
+      trace.push(['wait', request])
+      if (request.timeoutMs !== undefined) return { reason: 'timeout', state, output: { records: [] } }
+      return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }))
+    },
+    follow: async function* (request, signal) {
+      trace.push(['watch', request])
+      yield { type: 'snapshot', cursor: 9, records: [event(8), event(9)], hasMore: true }
+      yield event(10)
+      if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
+    },
+    selectModel: async request => {
+      trace.push(['model', request])
+      return { selected: selection }
+    },
+    modelCatalog: async () => ({ default: selection, groups: [], failures: [] }),
+    projections: async () => ({ kind: 'sequenced', values: { modelSelection: { lastUsed: selection, next: selection } } }),
+    updateQueue: async request => {
+      trace.push(['queue', request])
+      if (request.action.kind === 'remove') state.queue = []
+      if (request.action.kind === 'steer') state.queue = [{ ...pending, placement: 'steering' }]
+      if (request.action.kind === 'edit') state.queue = [{ ...pending, content: request.action.content }]
+      return { accepted: true }
+    },
+  }
+  const api = createSessions({ get: key => key === 'sessionController' ? controller : undefined })
+  const session = { session_id: sessionId }
+  return {
+    ...api, controller, rows, selection, session, state, trace,
+    call: (name, params = {}, peer = client()) => api.methods[name](params, peer),
+  }
+}
+
+test('advertises capabilities from callable native services', async () => {
+  const api = createSessions({
+    sessionController: { state: async () => null },
+  })
+  assert.deepEqual(Object.keys(api.methods).sort(), ['session.state', 'session.wait_state'])
+  assert.deepEqual(api.capabilities, ['session'])
+  assert.equal(api.features.live_text, false)
+  api.close()
+})
+
+test('inventories sessions with a change-checked cursor and a bounded page', async () => {
+  const { call, rows } = makeFixture()
+  const first = await call('session.list', { limit: 1 })
+  assert.deepEqual(first.items, rows.slice(0, 1))
+  assert.equal(first.complete, true)
+  const second = await call('session.list', { limit: 1, cursor: first.next_cursor })
+  assert.deepEqual(second.items, rows.slice(1))
+  assert.equal(second.next_cursor, undefined)
+  await assert.rejects(call('session.list', { limit: 0 }), { code: ERROR.INVALID_PARAMS })
+  await assert.rejects(call('session.list', { cursor: 'invalid' }), { code: ERROR.INVALID_PARAMS })
+  rows.reverse()
+  await assert.rejects(call('session.list', { cursor: first.next_cursor }), { code: ERROR.GUARD_MISMATCH })
+  rows[0].title = 'a'.repeat(8 * 1024 * 1024)
+  await assert.rejects(call('session.list', { limit: 1 }), { code: ERROR.LIMIT_EXCEEDED })
+})
+
+test('binds native create, fork, state, and fixed-cut chronological history', async () => {
+  const { call, session, state, trace } = makeFixture()
+  assert.deepEqual(await call('session.create', { cwd: '/fixture', preset: 'preset' }), {
+    session_id: 'new-session', disposition: 'created',
+  })
+  assert.deepEqual(trace.at(-1)[1], { cwd: '/fixture', agentPreset: 'preset' })
+  const reused = await call('session.create', { preferred_session_id: session.session_id, workspace_id: 'workspace' })
+  assert.equal(reused.disposition, 'reused')
+  await assert.rejects(call('session.create', { cwd: '/fixture', workspace_id: 'workspace' }), { code: ERROR.INVALID_PARAMS })
+  assert.deepEqual(await call('session.fork', { ...session, at_seq: 9 }), {
+    session_id: 'forked-session', parent_session_id: session.session_id,
+  })
+  assert.deepEqual(await call('session.state', session), { state })
+  const first = await call('session.history', session)
+  assert.deepEqual(first.events.map(event => event.seq), [8, 9])
+  assert.equal(first.has_more, true)
+  assert.deepEqual(await call('session.history', { ...session, cursor: first.next_cursor }), {
+    events: [event(7).event], has_more: false,
+  })
+  assert.equal(trace.at(-1)[1].throughSeq, 9)
+  assert.equal(trace.at(-1)[1].beforeSeq, 8)
+  await assert.rejects(call('session.history', { session_id: 'other', cursor: first.next_cursor }), {
+    code: ERROR.INVALID_PARAMS,
+  })
+})
+
+test('binds prompt admission, target turn checks, interrupt, and independent waits', async () => {
+  const { call, controller, session, trace, state } = makeFixture()
+  assert.deepEqual(await call('session.send', {
+    ...session, content: 'fixture', request_id: 'request', mode: 'steer', expected_turn: '3',
+  }), { outcome: 'accepted', message_id: 'request' })
+  assert.deepEqual(trace.at(-1)[1].content, [{ type: 'text', text: 'fixture' }])
+  assert.equal(trace.at(-1)[1].mode, 'steer')
+  await assert.rejects(call('session.send', { ...session, mode: 'replace', content: 'fixture' }), { code: ERROR.INVALID_PARAMS })
+  await assert.rejects(call('session.send', { ...session, content: ' ' }), { code: ERROR.INVALID_PARAMS })
+  await assert.rejects(call('session.send', { ...session, content: false }), { code: ERROR.INVALID_PARAMS })
+  await assert.rejects(call('session.send', { ...session, content: [null] }), { code: ERROR.INVALID_PARAMS })
+  await call('session.send', { ...session, attachments: [{ type: 'image', mediaType: 'image/png', data: 'AA==' }] })
+  await assert.rejects(call('session.cancel', { ...session, expected_turn: 2 }), { code: ERROR.GUARD_MISMATCH })
+  assert.deepEqual(await call('session.cancel', { ...session, expected_turn: 3 }), { outcome: 'accepted' })
+  const stopped = await call('session.wait', { ...session, timeout_ms: 5, after_seq: 9, limit: 1 })
+  assert.deepEqual(stopped.state, state)
+  assert.deepEqual(trace.at(-1)[1], { sessionId: session.session_id, timeoutMs: 5, afterSeq: 9, maxMessages: 1 })
+  assert.deepEqual(await call('session.wait_state', session), { state })
+  const peer = client()
+  const waiting = call('session.wait', session, peer)
+  const rejected = assert.rejects(waiting, { code: ERROR.UNAVAILABLE })
+  await assert.rejects(call('session.wait', session, peer), { code: ERROR.LIMIT_EXCEEDED })
+  assert.deepEqual(await call('session.cancel_wait', session), { outcome: 'not_pending' })
+  assert.deepEqual(await call('session.cancel_wait', session, peer), { outcome: 'cancelled' })
+  await rejected
+  controller.prompt = async () => { throw Object.assign(new Error('native payload'), { code: 'session/attachment-invalid' }) }
+  await assert.rejects(call('session.send', { ...session, content: 'fixture' }), {
+    code: ERROR.INVALID_PARAMS, message: 'invalid native request',
+  })
+})
+
+test('watches provide baselines and isolates resume gaps and disposal to the owning client', async () => {
+  const { call, session } = makeFixture()
+  const first = []
+  const second = []
+  const peerA = client((...notice) => first.push(notice))
+  const peerB = client((...notice) => second.push(notice))
+  const watchA = await call('session.watch', { ...session, from_seq: 0 }, peerA)
+  const watchB = await call('session.watch', { ...session, from_seq: 9 }, peerB)
+  assert.equal(watchA.baseline_seq, 9)
+  assert.notEqual(watchA.watch_id, watchB.watch_id)
+  assert.deepEqual(first, [])
+  await setImmediate()
+  assert.equal(first[0][0], 'session.gap')
+  assert.equal(first[0][1].reason, 'resume_unavailable')
+  assert.deepEqual(second.map(([method]) => method), ['session.event', 'session.event'])
+  assert.equal(second[1][1].seq, 10)
+  assert.equal(first[1][1].watch_id, watchA.watch_id)
+  assert.deepEqual(await call('session.unwatch', watchB, peerA), { ok: true })
+  assert.equal(peerB.cleanups.size, 1)
+  assert.deepEqual(await call('session.unwatch', watchA, peerA), { ok: true })
+  assert.equal(peerA.cleanups.size, 0)
+  peerB.close.abort()
+  await setImmediate()
+  assert.equal(peerB.cleanups.size, 0)
+})
+
+test('watch failures create an isolated gap and release their iterator', async () => {
+  const { call, controller, session } = makeFixture()
+  const frames = []
+  const peer = client((...notice) => frames.push(notice))
+  controller.follow = async function* () {
+    yield { type: 'snapshot', cursor: 9, records: [], hasMore: false }
+    throw new Error('native stream ended')
+  }
+  await call('session.watch', session, peer)
+  await setImmediate()
+  assert.equal(frames[1][1].reason, 'native_watch_unavailable')
+  assert.equal(peer.cleanups.size, 0)
+  controller.follow = async function* () {}
+  await assert.rejects(call('session.watch', session, peer), { code: ERROR.UNAVAILABLE })
+})
+
+test('models publish route data and accurately report pending and default resolution', async () => {
+  const { call, controller, session, trace, selection } = makeFixture()
+  const normalized = { provider: selection.provider, model: selection.model, effort: selection.reasoningEffort }
+  assert.deepEqual((await call('model.list')).default_selection, normalized)
+  assert.deepEqual(await call('model.read', session), {
+    pending: null, last_used: normalized, default_selection: normalized, default_is_fallback: false, next: normalized, pending_known: false,
+  })
+  assert.deepEqual(await call('model.select', { ...session, ...normalized }), {
+    selected: normalized, effect_scope: 'session_and_source_default_attempt', default_persistence: 'unconfirmed',
+  })
+  assert.equal(trace.at(-1)[1].reasoningEffort, 'high')
+  controller.projections = async () => ({ kind: 'sequenced', values: { modelSelection: { next: null, lastUsed: null } } })
+  assert.equal((await call('model.read', session)).default_is_fallback, true)
+  controller.projections = async () => null
+  await assert.rejects(call('model.read', session), { code: ERROR.NOT_FOUND })
+  controller.projections = async () => ({ kind: 'cached' })
+  await assert.rejects(call('model.read', session), { code: ERROR.UNAVAILABLE })
+  controller.modelCatalog = async () => ({ failures: [{ id: 'provider', name: 'Provider' }], groups: [] })
+  assert.deepEqual((await call('model.list')).failures, [{ id: 'provider', name: 'Provider', code: 'unavailable' }])
+})
+
+test('queue operations serialize by session and enforce a version before native mutation', async () => {
+  const { call, session, state, trace } = makeFixture()
+  const { version } = await call('queue.read', session)
+  const update = { ...session, expected_version: version, item_id: 'item' }
+  const edited = call('queue.update', { ...update, op: 'edit', content: 'replacement' })
+  const stale = call('queue.update', { ...update, op: 'remove' })
+  await assert.rejects(stale, { code: ERROR.VERSION_MISMATCH })
+  assert.notEqual((await edited).version, version)
+  await call('queue.update', { ...update, expected_version: undefined, op: 'promote' })
+  assert.equal(trace.at(-1)[1].action.kind, 'steer')
+  assert.deepEqual((await call('queue.update', { ...update, expected_version: undefined, op: 'remove' })).items, [])
+  await assert.rejects(call('queue.update', { ...update, expected_version: undefined, op: 'remove' }), { code: ERROR.NOT_FOUND })
+  await assert.rejects(call('queue.update', { ...update, op: 'move' }), { code: ERROR.INVALID_PARAMS })
+  state.queue = null
+  await assert.rejects(call('queue.read', session), { code: ERROR.UNAVAILABLE })
+})

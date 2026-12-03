@@ -1,0 +1,78 @@
+import { createHash } from 'node:crypto'
+
+import { ERROR, RpcError, rpcError } from './constants.js'
+
+export const addressOf = sessionId => ({ kind: 'session', sessionId })
+export const fingerprint = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+
+export function requiredString(value, name) {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw rpcError(ERROR.INVALID_PARAMS, `invalid ${name}`)
+  }
+  return value
+}
+
+export function optionalNumber(value, name, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) {
+  if (value !== undefined && (!Number.isSafeInteger(value) || value < min || value > max)) {
+    throw rpcError(ERROR.INVALID_PARAMS, `invalid ${name}`)
+  }
+  return value
+}
+
+export function sessionIdOf(params) {
+  return requiredString(params.session_id, 'session_id')
+}
+
+export function cursorFor(value) {
+  return Buffer.from(JSON.stringify(value)).toString('base64url')
+}
+
+export function readCursor(value) {
+  try {
+    const decoded = JSON.parse(Buffer.from(value, 'base64url').toString())
+    if (value.length <= 1024 && Array.isArray(decoded) && cursorFor(decoded) === value) return decoded
+  } catch {
+    // Malformed cursor.
+  }
+  throw rpcError(ERROR.INVALID_PARAMS, 'invalid cursor')
+}
+
+export function callSignal(client, controller) {
+  return controller ? AbortSignal.any([client.signal, controller.signal]) : client.signal
+}
+
+export function normalizeSelection(selection) {
+  if (!selection?.provider || !selection?.model) return null
+  return {
+    provider: selection.provider,
+    model: selection.model,
+    ...(selection.reasoningEffort === undefined ? {} : { effort: selection.reasoningEffort }),
+  }
+}
+
+const nativeErrors = new Map([
+  ['gateway/bad-request', ERROR.INVALID_PARAMS],
+  ['session/attachment-invalid', ERROR.INVALID_PARAMS],
+  ['session/invalid-time-zone', ERROR.INVALID_PARAMS],
+  ['session/fork-unavailable', ERROR.GUARD_MISMATCH],
+  ['session/not-found', ERROR.NOT_FOUND],
+  ['session/queue-item-not-found', ERROR.NOT_FOUND],
+  ['session/steer-unavailable', ERROR.GUARD_MISMATCH],
+  ['BAD_ANSWER', ERROR.INVALID_PARAMS],
+  ['REPLY_QUEUED', ERROR.ALREADY_RESOLVED],
+  ['CALLER_NOT_LIVE', ERROR.NOT_FOUND],
+  ['DELEGATED_CALLER', ERROR.NOT_FOUND],
+])
+
+export function nativeError(error) {
+  if (error instanceof RpcError) return error
+  const code = nativeErrors.get(error?.code) ?? ERROR.UNAVAILABLE
+  const messages = {
+    [ERROR.INVALID_PARAMS]: 'invalid native request',
+    [ERROR.NOT_FOUND]: 'native target not found',
+    [ERROR.GUARD_MISMATCH]: 'native target changed',
+    [ERROR.ALREADY_RESOLVED]: 'native request already resolved',
+    [ERROR.UNAVAILABLE]: 'native service unavailable',
+  }
+  return rpcError(code, messages[code])
+}

@@ -240,6 +240,8 @@ importers:
         specifier: ^10.1.3
         version: 10.1.3
 
+  packages/dsh-app-server: {}
+
   packages/ui:
     dependencies:
       '@fontsource-variable/noto-sans-sc':

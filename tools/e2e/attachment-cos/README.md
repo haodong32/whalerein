@@ -14,8 +14,8 @@ native DSH upload (no live model turn)
 
 The harness is intentionally conservative about evidence:
 
-- No live model turn and no fixed sleep used to guess an asynchronous result.
-  Every wait polls a concrete condition under a run-wide deadline.
+- No external model calls. Every wait polls a concrete condition under a
+  run-wide deadline.
 - Counters are asserted as **relative deltas**, never absolute totals.
 - The run records git revision, dirty state, binary SHA-256, start time, total
   timeout and the free-disk threshold before it starts a service.
@@ -67,8 +67,15 @@ Run the dedicated identity scenario with the files backend.
 tools/e2e/attachment-cos/run.sh --backend files --scenario agent-identity --strict
 ```
 
-The harness launches the pinned DSH Web runtime for the `web` and `studio`
-profiles. It uses the production Codex adapter with a local stdio App Server
+The harness installs and probes `@whalerein/dsh-app-server` for the `web`
+and `studio` profiles. A duplicate `web` launch must report the same profile
+ID on two healthy sockets with distinct incarnations. After killing the
+duplicate, its stale socket must not prevent discovery of the live process.
+Restarting `web` preserves the profile ID and creates a new incarnation.
+A local model fixture exercises session creation, prompt send and watch, queue
+removal, a two-client approval race, and an exact 10 MiB attachment read with a
+retried chunk and final digest.
+The harness uses the production Codex adapter with a local stdio App Server
 fixture for `Codex · Studio Mac`. A paired CLI reads one Host row with a fresh
 Agent count of three and checks the exact Agent names. It creates a session
 against each stable Agent ID through Access and MQTT, then verifies each
@@ -161,8 +168,10 @@ asserted.
   and escalates to SIGKILL, then proves no member is alive.
 - The Mosquitto plugin is compiled/copied into the run directory, so concurrent
   runs never share one mutable `.so`.
-- The DSH bridge bundle is copied into the run directory and installed into a
-  disposable `DSH_HOME`.
+- The DSH App Server package is installed into a disposable `DSH_HOME` and
+  listens in a short, private runtime directory shared with the Host fixture.
+- The fixture uses DSH Web's native upload API to seed attachment contents.
+  The Host reads the committed attachments through DSH App Server.
 - A single run-wide watchdog enforces `WHALEREIN_E2E_TOTAL_TIMEOUT` and marks a
   timeout as a failure even if a wait is stuck.
 - A fresh `WORK_DIR` is required (the harness refuses an existing Access DB).

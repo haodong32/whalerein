@@ -411,23 +411,39 @@ start_mosquitto() {
     die "Mosquitto could not bind a free port after three attempts"
 }
 
+probe_dsh_profile() {
+    env DSH_HOME="$WORK_DIR/dsh-home" DSH_APP_SERVER_RUN_DIR="$DSH_APP_SERVER_RUN_DIR" \
+        node "$REPO_ROOT/tests/integration/fixtures/dsh_app_server.mjs" "$@"
+}
+
 start_dsh() {
-    local bundle="$WORK_DIR/dsh-bundle"
-    cp -R "$REPO_ROOT/host/adapters/dsh/plugin" "$bundle"
-    chmod -R 700 "$bundle"
-    DSH_BUNDLE="$bundle"
-    if ! env DSH_HOME="$WORK_DIR/dsh-home" dsh plugin --profile web add "$bundle" \
+    DSH_APP_SERVER_RUN_DIR=$(mktemp -d "/tmp/wr-as.XXXXXX")
+    DSH_BUNDLE="$REPO_ROOT/packages/dsh-app-server"
+    if ! env DSH_HOME="$WORK_DIR/dsh-home" dsh plugin --profile web add "$DSH_BUNDLE" \
         >"$LOG_DIR/dsh-install.log" 2>&1; then
         cat "$LOG_DIR/dsh-install.log" >&2
-        die "could not install the DSH bridge plugin"
+        die "could not install DSH App Server"
     fi
+    boot_dsh_web
+}
+
+boot_dsh_web() {
     local attempt
+    local -a options=(--profile web)
+    if [ -n "${DSH_NATIVE_PATCH:-}" ]; then
+        options+=(--patch "$DSH_NATIVE_PATCH")
+    fi
     for attempt in 1 2 3; do
         start_group "$LOG_DIR/dsh.log" env DSH_HOME="$WORK_DIR/dsh-home" \
-            dsh --profile web --no-open --port "$DSH_PORT"
+            DSH_APP_SERVER_RUN_DIR="$DSH_APP_SERVER_RUN_DIR" DSH_E2E_MODEL_KEY=fixture \
+            dsh "${options[@]}" --no-open --port "$DSH_PORT"
         DSH_PID=$STARTED_PID
         if wait_file_pattern "$LOG_DIR/dsh.log" '^dsh web: ' 120 "DSH Web URL"; then
             DSH_URL=$(sed -n 's/^dsh web: //p' "$LOG_DIR/dsh.log" | head -1)
+            wait_until 30 "DSH App Server initialize and session.list" \
+                probe_dsh_profile web 1 >"$RUN_DIR/dsh-web-identity.json" \
+                2>"$LOG_DIR/dsh-app-server-probe.log" ||
+                die "DSH App Server did not accept session queries"
             e2e_log "DSH_READY pid=$DSH_PID"
             return 0
         fi
@@ -449,7 +465,9 @@ start_dsh() {
     die "DSH could not bind a free port after three attempts"
 }
 
-connect_dsh() {
+# DSH Web supplies uploads for the fixture. The relay reads committed
+# attachments over the App Server socket.
+connect_dsh_uploads() {
     DSH_TOKEN=$(python3 - "$DSH_URL" <<'PY'
 import sys
 import urllib.parse
@@ -481,7 +499,7 @@ start_host() {
         "WHALEREIN_HUB_ACCESS=http://127.0.0.1:$ACCESS_PORT"
         "WHALEREIN_DSH_HOME=$WORK_DIR/dsh-home"
         "WHALEREIN_DSH_BUNDLE=$DSH_BUNDLE"
-        "WHALEREIN_DSH_HUB_ID=$HOST_ID"
+        "DSH_APP_SERVER_RUN_DIR=$DSH_APP_SERVER_RUN_DIR"
         "TMPDIR=$WORK_DIR/host-tmp"
         "WHALEREIN_HUB_METRICS_ADDR=${WHALEREIN_HUB_METRICS_ADDR:-127.0.0.1:$HOST_METRICS_PORT}"
     )

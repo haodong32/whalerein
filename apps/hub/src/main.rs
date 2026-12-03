@@ -6,6 +6,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod codex_setup;
 mod commands;
 mod runtime;
 mod service;
@@ -32,8 +33,10 @@ fn main() {
             commands::set_source_remote_enabled,
             commands::set_checked,
             commands::attach_source,
-            commands::install_dsh_plugin,
-            commands::apply_dsh_bridge,
+            commands::install_dsh_app_server,
+            commands::apply_dsh_app_server,
+            commands::connect_codex,
+            commands::restart_codex_client,
             commands::begin_standalone_pairing,
             commands::cancel_standalone_pairing,
             commands::pairing_status,

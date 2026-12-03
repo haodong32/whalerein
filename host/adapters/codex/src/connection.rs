@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::{stream, StreamExt, TryStreamExt};
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, Mutex};
 
@@ -20,9 +21,9 @@ use crate::protocol::{
     method, notification, AgentMessageDeltaParams, CommandApprovalParams, ErrorNotificationParams,
     FileChangeApprovalParams, InitializeResult, ItemNotificationParams, JsonId, ModelListResult,
     NativeItem, NativeQuestion, NativeThread, ServerRequestResolvedParams, ThreadForkResult,
-    ThreadListResult, ThreadNameUpdatedParams, ThreadReadResult, ThreadResumeResult,
-    ThreadStartedParams, ThreadStatusChangedParams, ToolUserInputParams, TurnNotificationParams,
-    TurnStartResult, TurnSteerResult, TurnsListResult, UserInput,
+    ThreadListResult, ThreadLoadedListResult, ThreadNameUpdatedParams, ThreadReadResult,
+    ThreadResumeResult, ThreadStartedParams, ThreadStatusChangedParams, ToolUserInputParams,
+    TurnNotificationParams, TurnStartResult, TurnSteerResult, TurnsListResult, UserInput,
 };
 use crate::rpc::{RpcClient, RpcFailure, ServerRequest};
 use crate::types::{
@@ -43,6 +44,7 @@ const DEFAULT_HISTORY_LIMIT: usize = 50;
 
 pub(crate) struct ConnectionConfig {
     pub approval_ttl: Duration,
+    pub read_only: bool,
 }
 
 pub(crate) struct ScopeEvidence {
@@ -53,6 +55,7 @@ pub(crate) struct ScopeEvidence {
 
 struct ThreadMeta {
     summary: SessionSummary,
+    indexed: bool,
     status: String,
     active_turn: Option<String>,
     model: Option<String>,
@@ -141,6 +144,9 @@ impl CodexConnection {
 
     async fn run_requests(self: Arc<Self>, mut requests: mpsc::Receiver<ServerRequest>) {
         while let Some(request) = requests.recv().await {
+            if self.config.read_only {
+                continue;
+            }
             match request.method.as_str() {
                 crate::protocol::server_request::COMMAND_EXECUTION_APPROVAL => {
                     match serde_json::from_value::<CommandApprovalParams>(request.params) {
@@ -444,7 +450,7 @@ impl CodexConnection {
                     self.emit_item(&params.thread_id, &params.item).await;
                 }
             }
-            notification::AGENT_MESSAGE_DELTA => {
+            notification::AGENT_MESSAGE_DELTA | notification::LEGACY_AGENT_MESSAGE_DELTA => {
                 if let Ok(params) =
                     serde_json::from_value::<AgentMessageDeltaParams>(notification.params)
                 {
@@ -668,6 +674,7 @@ impl CodexConnection {
             .entry(thread.id.clone())
             .or_insert_with(|| ThreadMeta {
                 summary: summary.clone(),
+                indexed: false,
                 status: thread.status.wire_name().to_string(),
                 active_turn: None,
                 model: None,
@@ -675,6 +682,99 @@ impl CodexConnection {
             });
         entry.summary = summary;
         entry.status = thread.status.wire_name().to_string();
+    }
+
+    async fn loaded_unindexed_sessions(&self) -> Result<Vec<SessionSummary>, AdapterError> {
+        // A new thread is live before it appears in thread/list. Recover these
+        // threads on a new Hub connection too, but never pull in other clients'
+        // loaded threads from a shared Codex home.
+        let owned = match &self.scope.store {
+            StoreKind::Isolated => None,
+            StoreKind::Shared { .. } => {
+                let created = self
+                    .state
+                    .created
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if created.is_empty() {
+                    return Ok(Vec::new());
+                }
+                Some(created.clone())
+            }
+        };
+        let mut candidates = HashSet::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..20 {
+            let mut params = json!({"limit": 100});
+            if let Some(value) = &cursor {
+                params["cursor"] = json!(value);
+            }
+            let value = self
+                .rpc
+                .request(method::THREAD_LOADED_LIST, params)
+                .await
+                .map_err(failure_to_error)?
+                .map_err(rpc_reject_to_error)?;
+            let page: ThreadLoadedListResult = serde_json::from_value(value)
+                .map_err(|error| AdapterError::Protocol(error.to_string()))?;
+            candidates.extend(
+                page.data
+                    .into_iter()
+                    .filter(|id| owned.as_ref().is_none_or(|owned| owned.contains(id))),
+            );
+            let Some(next) = page.next_cursor else {
+                let threads = self.state.threads.lock().await;
+                candidates.retain(|id| !threads.get(id).is_some_and(|entry| entry.indexed));
+                drop(threads);
+                let results: Vec<_> = stream::iter(candidates)
+                    .map(|id| self.read_loaded_summary(id))
+                    .buffer_unordered(8)
+                    .try_collect()
+                    .await?;
+                return Ok(results.into_iter().flatten().collect());
+            };
+            if cursor.as_ref() == Some(&next) {
+                break;
+            }
+            cursor = Some(next);
+        }
+        Err(AdapterError::Protocol(
+            "loaded thread inventory did not converge".into(),
+        ))
+    }
+
+    async fn read_loaded_summary(
+        &self,
+        id: String,
+    ) -> Result<Option<SessionSummary>, AdapterError> {
+        let reply = self
+            .rpc
+            .request(
+                method::THREAD_READ,
+                json!({"threadId": id, "includeTurns": false}),
+            )
+            .await
+            .map_err(failure_to_error)?;
+        let value = match reply {
+            Ok(value) => value,
+            Err(error)
+                if crate::protocol::reject_code_for(&error.message) == RejectCode::NotFound =>
+            {
+                // The thread may close between discovery and the read.
+                return Ok(None);
+            }
+            Err(error) => return Err(rpc_reject_to_error(error)),
+        };
+        let read: ThreadReadResult = serde_json::from_value(value)
+            .map_err(|error| AdapterError::Protocol(error.to_string()))?;
+        if read.thread.id != id {
+            return Err(AdapterError::Protocol(
+                "loaded thread read returned another thread".into(),
+            ));
+        }
+        let summary = self.summarize(&read.thread);
+        self.cache_thread(&read.thread, summary.clone()).await;
+        Ok(Some(summary))
     }
 
     async fn cache_selection(&self, thread: &str, model: Option<String>, effort: Option<String>) {
@@ -809,9 +909,18 @@ impl crate::AgentConnection for CodexConnection {
             self.cache_thread(thread, summary.clone()).await;
             sessions.push(summary);
         }
+        {
+            let mut threads = self.state.threads.lock().await;
+            for thread in &page.data {
+                if let Some(meta) = threads.get_mut(&thread.id) {
+                    meta.indexed = true;
+                }
+            }
+        }
         let completeness = if page.next_cursor.is_some() {
             Completeness::Partial
         } else {
+            sessions.extend(self.loaded_unindexed_sessions().await?);
             Completeness::Complete
         };
         Ok(SessionPage {
@@ -827,7 +936,9 @@ impl crate::AgentConnection for CodexConnection {
         cursor: Option<HistoryCursor>,
         limit: usize,
     ) -> Result<HistoryPage, AdapterError> {
-        self.ensure_thread(&session.0).await?;
+        if !self.config.read_only {
+            self.ensure_thread(&session.0).await?;
+        }
         let limit = if limit == 0 {
             DEFAULT_HISTORY_LIMIT
         } else {
@@ -871,6 +982,9 @@ impl crate::AgentConnection for CodexConnection {
     }
 
     async fn read_state(&self, session: &NativeSessionId) -> Result<RuntimeState, AdapterError> {
+        if self.config.read_only {
+            return Err(AdapterError::Unsupported);
+        }
         self.ensure_thread(&session.0).await?;
         let threads = self.state.threads.lock().await;
         let meta = threads.get(&session.0);
@@ -892,21 +1006,46 @@ impl crate::AgentConnection for CodexConnection {
         session: &NativeSessionId,
         _interests: Interests,
     ) -> Result<WatchStream, AdapterError> {
-        // Restore the subscription for a persisted thread. A thread with no
-        // rollout is still accepted: it can become active on this connection.
-        let _ = self
+        if !self
+            .capabilities
+            .contains(&crate::types::OperationKind::Watch)
+        {
+            return Err(AdapterError::Unsupported);
+        }
+        let mut receiver = self.state.events.subscribe();
+        let resume = self
             .rpc
             .request(
                 method::THREAD_RESUME,
                 json!({"threadId": session.0, "excludeTurns": true}),
             )
             .await;
-        let mut receiver = self.state.events.subscribe();
+        if self.config.read_only {
+            // This connection observes a thread owned by the same server.
+            // Report a failed subscription instead of acknowledging a watch
+            // that cannot receive any events.
+            let value = resume
+                .map_err(failure_to_error)?
+                .map_err(rpc_reject_to_error)?;
+            let response: ThreadResumeResult = serde_json::from_value(value)
+                .map_err(|error| AdapterError::Protocol(error.to_string()))?;
+            if response.thread.id != session.0 {
+                return Err(AdapterError::Protocol(
+                    "resume returned another thread".into(),
+                ));
+            }
+            let summary = self.summarize(&response.thread);
+            self.cache_thread(&response.thread, summary).await;
+        }
         let (sender, events) = mpsc::channel(256);
         let session = session.clone();
         tokio::spawn(async move {
             loop {
-                match receiver.recv().await {
+                let event = tokio::select! {
+                    event = receiver.recv() => event,
+                    _ = sender.closed() => break,
+                };
+                match event {
                     Ok(event) => {
                         if !event_matches(&event, &session) {
                             continue;
@@ -935,6 +1074,9 @@ impl crate::AgentConnection for CodexConnection {
         &self,
         request: whalerein_hub::CreateRequest,
     ) -> Result<whalerein_hub::CreatedSession, AdapterError> {
+        if self.config.read_only {
+            return Err(AdapterError::Unsupported);
+        }
         let mut params = json!({});
         if let Some(cwd) = request.cwd {
             params["cwd"] = json!(cwd);
@@ -956,13 +1098,13 @@ impl crate::AgentConnection for CodexConnection {
                         "thread/start returned no thread id".into(),
                     ));
                 }
-                let summary = self.summarize(&start.thread);
-                let title = summary.title.clone();
                 self.state
                     .created
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .insert(start.thread.id.clone());
+                let summary = self.summarize(&start.thread);
+                let title = summary.title.clone();
                 self.cache_thread(&start.thread, summary).await;
                 self.cache_selection(&start.thread.id, Some(start.model), start.reasoning_effort)
                     .await;
@@ -1003,6 +1145,9 @@ impl crate::AgentConnection for CodexConnection {
     }
 
     async fn execute(&self, command: NativeCommand) -> Result<ExecutionOutcome, AdapterError> {
+        if self.config.read_only {
+            return Err(AdapterError::Unsupported);
+        }
         match command {
             NativeCommand::Send {
                 request_id,
@@ -1882,6 +2027,7 @@ mod tests {
             },
             ConnectionConfig {
                 approval_ttl: Duration::from_secs(60),
+                read_only: false,
             },
             InitializeResult {
                 codex_home: "/tmp".into(),

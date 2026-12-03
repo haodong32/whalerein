@@ -5,6 +5,7 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde_json::json;
 use support::*;
 use whalerein_hub::types::{
     Completeness, ExecutionOutcome, Interests, NativeCommand, NativeSessionId, NativeTurnId,
@@ -495,7 +496,7 @@ async fn identity_mismatch_is_refused_not_adopted() {
 }
 
 #[tokio::test]
-async fn create_session_starts_a_thread_and_lists_it() {
+async fn created_thread_is_listed_before_its_first_turn_without_disclosing_other_loaded_threads() {
     let directory = tempfile::tempdir().unwrap();
     let store = FakeStore::new(directory.path().join("codex-home"));
     let server = FakeServer::start(Arc::clone(&store)).await;
@@ -514,12 +515,30 @@ async fn create_session_starts_a_thread_and_lists_it() {
         .unwrap();
     assert!(created.native_id.0.starts_with("thr-"));
 
+    // Codex does not index the new thread until it persists its first turn.
+    store
+        .override_method(
+            "thread/list",
+            support::Override::Result(json!({"data": []})),
+        )
+        .await;
+    store
+        .override_method(
+            "thread/loaded/list",
+            support::Override::Result(json!({
+                "data": [created.native_id.0, "other-client-thread"]
+            })),
+        )
+        .await;
     let page = connection.list_sessions(None).await.unwrap();
     assert_eq!(page.completeness, Completeness::Complete);
-    assert!(page
-        .sessions
-        .iter()
-        .any(|summary| summary.native_id == created.native_id));
+    assert_eq!(page.sessions.len(), 1);
+    assert_eq!(page.sessions[0].native_id, created.native_id);
+    assert!(page.sessions[0].verified_target);
+
+    let page = connection.list_sessions(None).await.unwrap();
+    assert_eq!(page.sessions.len(), 1);
+    assert_eq!(page.sessions[0].native_id, created.native_id);
 }
 
 #[tokio::test]

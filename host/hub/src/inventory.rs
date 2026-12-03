@@ -123,10 +123,10 @@ impl Inventory {
             }
             let authorized = match &instance.store {
                 StoreKind::Isolated => true,
-                StoreKind::Shared { store_id, .. } => {
+                StoreKind::Shared { store_id, opt_in } => {
                     row.scope_proved
                         || (row.scope_store_id.as_deref() == Some(store_id.as_str())
-                            && self.store.store_consent(authority, store_id)?)
+                            && (*opt_in || self.store.store_consent(authority, store_id)?))
                 }
             };
             if authorized {
@@ -152,14 +152,14 @@ impl Inventory {
         }
         match &instance.store {
             StoreKind::Isolated => Ok(true),
-            StoreKind::Shared { store_id, .. } => {
+            StoreKind::Shared { store_id, opt_in } => {
                 if session.scope_proved {
                     return Ok(true);
                 }
                 if session.scope_store_id.as_deref() != Some(store_id.as_str()) {
                     return Ok(false);
                 }
-                Ok(self.store.store_consent(authority, store_id)?)
+                Ok(*opt_in || self.store.store_consent(authority, store_id)?)
             }
         }
     }
@@ -315,6 +315,46 @@ mod tests {
             .expect("rows");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].native_id, "proved");
+    }
+
+    #[test]
+    fn checking_a_profile_opt_in_exposes_only_sessions_in_its_store() {
+        let (_dir, inventory, store, instance) = fixture(StoreKind::Shared {
+            store_id: "desktop-store".into(),
+            opt_in: true,
+        });
+        let page = SessionPage {
+            sessions: vec![
+                summary("saved", false, Some("desktop-store")),
+                summary("other", false, Some("another-store")),
+            ],
+            next_cursor: None,
+            completeness: Completeness::Complete,
+        };
+        inventory
+            .apply_page(AUTHORITY, &instance, instance.visibility_generation, &page)
+            .unwrap();
+        let sessions = inventory.visible_sessions(AUTHORITY, &instance).unwrap();
+        assert_eq!(sessions.len(), 1);
+        let session = &sessions[0];
+        assert_eq!(session.native_id, "saved");
+        assert!(!session.verified_target);
+        assert!(inventory.is_visible(AUTHORITY, &instance, session).unwrap());
+
+        store
+            .set_instance_checked(AUTHORITY, &instance.public_id, false, 0)
+            .unwrap();
+        let unchecked = store
+            .instance_by_public(AUTHORITY, &instance.public_id)
+            .unwrap()
+            .unwrap();
+        assert!(inventory
+            .visible_sessions(AUTHORITY, &unchecked)
+            .unwrap()
+            .is_empty());
+        assert!(!inventory
+            .is_visible(AUTHORITY, &unchecked, session)
+            .unwrap());
     }
 
     #[test]

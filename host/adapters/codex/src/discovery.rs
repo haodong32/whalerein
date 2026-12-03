@@ -54,48 +54,51 @@ pub(crate) fn parse_descriptor(descriptor: &str) -> Option<EndpointKind> {
     None
 }
 
-/// Resolve the Codex binary without executing anything that mutates state.
-pub(crate) fn find_binary(config: &CodexAdapterConfig) -> Option<PathBuf> {
-    if let Some(path) = config.binary.clone() {
-        return path.is_file().then_some(path);
+/// Candidate executables in priority order. A deliberately configured path is
+/// authoritative; other locations must not hide a compatible installation.
+pub(crate) fn binary_candidates(config: &CodexAdapterConfig) -> Vec<PathBuf> {
+    if let Some(path) = &config.binary {
+        return path.is_file().then(|| path.clone()).into_iter().collect();
     }
-    if let Ok(path) = std::env::var("WHALEREIN_CODEX_BINARY") {
-        let path = PathBuf::from(path);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    if let Some(path) = search_path() {
-        return Some(path);
-    }
-    let mut common: Vec<PathBuf> = Vec::new();
-    if let Ok(home) = std::env::var("HOME") {
-        common.push(PathBuf::from(&home).join(".local/bin/codex"));
-        common.push(PathBuf::from(&home).join(".npm-global/bin/codex"));
-        common.push(PathBuf::from(&home).join(".cargo/bin/codex"));
-    }
-    common.push(PathBuf::from("/opt/homebrew/bin/codex"));
-    common.push(PathBuf::from("/usr/local/bin/codex"));
-    common.push(PathBuf::from("/usr/bin/codex"));
-    common.into_iter().find(|path| path.is_file())
-}
-
-fn search_path() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
     let names: &[&str] = if cfg!(windows) {
-        &["codex.exe", "codex.cmd", "codex.bat", "codex"]
+        &["codex.exe", "codex.cmd", "codex"]
     } else {
         &["codex"]
     };
-    for directory in std::env::split_paths(&path) {
-        for name in names {
-            let candidate = directory.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+    let mut paths = Vec::new();
+    if let Some(binary) = std::env::var_os("WHALEREIN_CODEX_BINARY") {
+        paths.push(binary.into());
+    }
+    if let Some(root) = &config.data_root {
+        paths.extend(names.iter().map(|name| root.join("bin").join(name)));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for directory in std::env::split_paths(&path) {
+            paths.extend(names.iter().map(|name| directory.join(name)));
         }
     }
-    None
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        for folder in [".local/bin", ".npm-global/bin", ".cargo/bin"] {
+            paths.extend(names.iter().map(|name| home.join(folder).join(name)));
+        }
+    }
+    paths.extend(
+        [
+            "/opt/homebrew/bin/codex",
+            "/usr/local/bin/codex",
+            "/usr/bin/codex",
+        ]
+        .into_iter()
+        .map(PathBuf::from),
+    );
+    #[cfg(target_os = "macos")]
+    paths.push(PathBuf::from(
+        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+    ));
+    let mut seen = std::collections::HashSet::new();
+    paths.retain(|path| path.is_file() && seen.insert(path.clone()));
+    paths
 }
 
 /// Run `<binary> --version` with a bounded deadline. Returns the parsed release
@@ -126,6 +129,51 @@ pub(crate) fn parse_version(output: &str) -> Option<String> {
         .find_map(|line| line.split_whitespace().last())
         .filter(|token| token.chars().any(|character| character.is_ascii_digit()))
         .map(|token| token.trim().to_string())
+}
+
+/// Locate the local Codex profile and its existing App Server endpoint.
+/// This only describes the endpoint, even when the server is offline.
+pub(crate) fn local_endpoint() -> Option<crate::ExternalEndpoint> {
+    #[cfg(unix)]
+    {
+        let root = match std::env::var_os("CODEX_HOME") {
+            Some(path) => PathBuf::from(path),
+            None => PathBuf::from(std::env::var_os("HOME")?).join(".codex"),
+        };
+        if !root.is_absolute() || !root.is_dir() {
+            return None;
+        }
+        let socket = std::env::var_os("WHALEREIN_CODEX_SOCKET")
+            .or_else(|| std::env::var_os("WHALEREIN_CODEX_DESKTOP_SOCKET"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| root.join("app-server-control/app-server-control.sock"));
+        if !socket.is_absolute() || socket.to_str().is_none() {
+            return None;
+        }
+        Some(crate::ExternalEndpoint {
+            label: "Local".into(),
+            descriptor: EndpointKind::ExternalUnix(socket).descriptor(),
+            data_root: root,
+            store_id: None,
+            opt_in: true,
+            expected_account: None,
+        })
+    }
+    #[cfg(not(unix))]
+    None
+}
+
+/// Require a native socket restricted to the current user.
+#[cfg(unix)]
+pub(crate) fn private_unix_socket(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
+        && crate::identity::is_user_private(path)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn private_unix_socket(_path: &Path) -> bool {
+    false
 }
 
 pub(crate) fn default_data_root() -> PathBuf {
@@ -239,7 +287,7 @@ mod tests {
             binary: Some(PathBuf::from("/nonexistent/codex")),
             ..CodexAdapterConfig::default()
         };
-        assert!(find_binary(&config).is_none());
+        assert!(binary_candidates(&config).into_iter().next().is_none());
     }
 
     #[tokio::test]
@@ -324,6 +372,40 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn detects_a_cli_profile_socket_without_desktop_configuration() {
+        let _serial = ENV_LOCK.lock().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let _codex_home = EnvGuard::set("CODEX_HOME", profile.path());
+        let _socket = EnvGuard::unset("WHALEREIN_CODEX_SOCKET");
+        let _former_socket = EnvGuard::unset("WHALEREIN_CODEX_DESKTOP_SOCKET");
+
+        let endpoint = local_endpoint().unwrap();
+        assert_eq!(endpoint.label, "Local");
+        assert_eq!(endpoint.data_root, profile.path());
+        let default = profile
+            .path()
+            .join("app-server-control/app-server-control.sock");
+        assert_eq!(
+            parse_descriptor(&endpoint.descriptor),
+            Some(EndpointKind::ExternalUnix(default))
+        );
+
+        let legacy = profile.path().join("legacy.sock");
+        let shared = profile.path().join("shared.sock");
+        let _former_socket = EnvGuard::set("WHALEREIN_CODEX_DESKTOP_SOCKET", &legacy);
+        assert_eq!(
+            parse_descriptor(&local_endpoint().unwrap().descriptor),
+            Some(EndpointKind::ExternalUnix(legacy))
+        );
+        let _socket = EnvGuard::set("WHALEREIN_CODEX_SOCKET", &shared);
+        assert_eq!(
+            parse_descriptor(&local_endpoint().unwrap().descriptor),
+            Some(EndpointKind::ExternalUnix(shared))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn default_root_honors_platform_and_xdg_roots() {
         let _serial = ENV_LOCK.lock().unwrap();
         let directory = tempfile::tempdir().unwrap();
@@ -388,7 +470,10 @@ mod tests {
             binary: Some(configured.clone()),
             ..CodexAdapterConfig::default()
         };
-        assert_eq!(find_binary(&config), Some(configured.clone()));
+        assert_eq!(
+            binary_candidates(&config).into_iter().next(),
+            Some(configured.clone())
+        );
 
         let missing = directory.path().join("missing-codex");
         let empty = directory.path().join("empty");
@@ -401,7 +486,7 @@ mod tests {
             let _binary = EnvGuard::unset("WHALEREIN_CODEX_BINARY");
             let _path = EnvGuard::set("PATH", &empty);
             let _home = EnvGuard::set("HOME", &empty);
-            assert!(find_binary(&config).is_none());
+            assert!(binary_candidates(&config).into_iter().next().is_none());
         }
 
         let from_env = directory.path().join("env-codex");
@@ -411,7 +496,10 @@ mod tests {
             let _path = EnvGuard::set("PATH", &empty);
             let _home = EnvGuard::set("HOME", &empty);
             let config = CodexAdapterConfig::default();
-            assert_eq!(find_binary(&config), Some(from_env.clone()));
+            assert_eq!(
+                binary_candidates(&config).into_iter().next(),
+                Some(from_env.clone())
+            );
         }
 
         // A missing override falls through to PATH discovery.
@@ -424,7 +512,7 @@ mod tests {
             let _path = EnvGuard::set("PATH", &path_dir);
             let _home = EnvGuard::set("HOME", &empty);
             let config = CodexAdapterConfig::default();
-            assert_eq!(find_binary(&config), Some(on_path));
+            assert_eq!(binary_candidates(&config).into_iter().next(), Some(on_path));
         }
 
         // With no PATH match the well-known install locations are probed.
@@ -438,7 +526,7 @@ mod tests {
             let _path = EnvGuard::set("PATH", &empty);
             let _home = EnvGuard::set("HOME", &home);
             let config = CodexAdapterConfig::default();
-            assert_eq!(find_binary(&config), Some(common));
+            assert_eq!(binary_candidates(&config).into_iter().next(), Some(common));
         }
     }
 

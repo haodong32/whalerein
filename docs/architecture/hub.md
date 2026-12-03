@@ -13,7 +13,8 @@ windows consume the public `packages/ui` package.
 | `apps/hub` | Native tray, on-demand settings and pairing windows, browser handoff and the local owner view. |
 | `host/hub` | Authority-scoped checked set, instance registry, opaque session and approval identities, inventory reconciliation, durable command journal, per-instance isolation and dispatch. |
 | `host/adapters/codex` | Codex App Server transport, thread/turn/item mapping, approvals and questions. |
-| `host/adapters/dsh` | DSH Web HTTP/WebSocket mapping and the thin per-profile bridge bundle. |
+| `host/adapters/dsh` | DSH App Server discovery, protocol client, Host operation mapping, and per-profile installation. |
+| `packages/dsh-app-server` | Cordis bindings and the local DSH App Server protocol. |
 | `host/hub/src/adapter.rs` | The only contract between the Host and a product. |
 
 The Host never dispatches on a product key. Adapters receive one exact native
@@ -49,27 +50,27 @@ database. A failed backup, unsupported schema version, or failed backfill
 aborts startup. The transaction leaves the prior schema intact if any
 migration step fails.
 
-DSH discovers a profile-shared `agent_key` from the profile directory's
-identity file, with its canonical path as the fallback. Codex derives
-the key from its durable configured profile root, independently of the App
-Server endpoint. An unverified profile is reported locally as
-`identity_unstable` and is ineligible for remote sharing.
+The DSH App Server provides a profile-shared `profile_id` for the Agent key and
+a fresh `incarnation_id` for each running process. The adapter discovers live
+sockets in the current user's DSH App Server runtime directory. The
+`initialize` response identifies the exact profile and its DSH home, including
+profiles running with a custom `DSH_HOME`. Codex derives its key from its
+durable profile root. An unverified profile is reported locally as
+`identity_unstable` and is ineligible for remote control.
 
-On macOS and Linux, Hub also discovers DSH profiles from the current user's
-running local Web processes. A process can use a different `DSH_HOME` from
-Hub. The adapter checks the corresponding bridge in that home and still
-requires the authenticated bridge handshake before attaching. The settings
-window refreshes Agent inventory and owner device presence independently
-while it is open, and rechecks both when it regains focus.
+Hub can install `@whalerein/dsh-app-server` into a profile through the DSH plugin
+manager. An independent installation works when it offers protocol version 1.
+When a profile has conflicting approval plugins, Hub withholds remote control
+and offers repair. Repair removes the superseded approval plugin from that
+profile. The owner then restarts DSH when prompted. Two running processes using
+one profile require the owner to close one process.
 
-Hub packages one DSH bridge build. The package manifest supplies the version
-and local protocol number to both Hub and the plugin. The installer puts the
-bundled files in Hub's private state and passes that package to the DSH plugin
-manager for the discovered profile. Hub hashes the installed runtime files
-and checks the live build through an authenticated, non-enrolling health
-exchange. The bridge checks its local read-only session listing before
-reporting ready. An update or repair preserves the profile registration and
-requires the owner to restart DSH. Hub automatically rechecks the new process.
+Hub checks the server's advertised capabilities and multiplexes RPCs,
+watches and approval notifications on one connection. If the connection
+closes or its heartbeat fails, the incarnation goes offline as a unit. The
+settings window refreshes Agent inventory and owner device presence while open
+and when it regains focus. See [DSH App Server](dsh-plugin.md#dsh-app-server)
+for the local transport and installation contract.
 
 Agent names are `DSH · <profile>` or `Codex · <display label>`. The Host
 removes control characters, collapses whitespace, limits each display segment
@@ -89,7 +90,10 @@ The remote catalog projects `agent_id`, `name`, `product`, `profile`,
 `status`, `conflict`, `sessions`, `clients`, `last_seen_unix_ms`, and the
 optional `current_instance_id`. The conflict flag is derived from the Agent
 state. The local owner can see the current incarnation's endpoint kind and
-observation start time.
+observation start time. The application supervisor refreshes session inventory
+for checked, connected Agents after attachment and every 15 seconds. Each
+refresh is scoped to an Agent and its visibility generation, with bounded
+concurrency and retention of the last complete inventory on read failure.
 
 Clients send `agent_id` on `CreateSession`, `ListModels`, and
 `GetHostCapabilities`. An empty Agent ID returns `invalid_argument`, an
@@ -122,6 +126,51 @@ reviewed facts; the adapter keeps and rechecks its private native guard.
 Closing a window destroys its WebView. Quitting Hub stops remote admission,
 detaches watches and releases the Host state lock. Independently owned agent
 processes keep running; Hub never stops or restarts them on exit.
+
+Hub discovers and connects to existing Agent endpoints. Enabling sharing
+does not launch Agent instances. The selected DSH profile owns its lifecycle,
+including loading the App Server at startup.
+
+### Shared local Codex App Server
+
+Hub discovers the current Codex profile's private Unix socket without checking
+which client is installed or running. By default it checks
+`~/.codex/app-server-control/app-server-control.sock` (or the equivalent
+under `CODEX_HOME`). `WHALEREIN_CODEX_SOCKET` selects an absolute custom
+socket for Hub. The previous `WHALEREIN_CODEX_DESKTOP_SOCKET` setting remains
+a fallback. App Server must report the same local Codex profile on
+initialization. Existing Agent IDs and display names remain durable.
+
+In Hub Settings, **Connect Codex** checks the socket and shares the source
+if it is already available. For the standard socket on macOS, the confirmation
+dialog offers an owner-triggered Desktop restart or a new Codex CLI terminal.
+The confirmed action prepares the daemon with Codex's idempotent native
+command. Desktop receives a normal quit request before reopening with the
+shared endpoint. An existing terminal CLI must be closed by the owner.
+Hub connects and shares only after the requested socket is available.
+For custom sockets, the dialog provides manual commands.
+
+Start App Server independently of Hub, then open whichever Codex client you
+normally use. Both clients can use the same private socket:
+
+- **Codex CLI:** point the terminal client at the profile's socket.
+
+  ```sh
+  socket="${CODEX_HOME:-$HOME/.codex}/app-server-control/app-server-control.sock"
+  codex --remote "unix://$socket"
+  ```
+- **Codex Desktop on macOS:** after quitting all existing Desktop processes,
+  use the experimental socket override:
+
+  ```sh
+  socket="$HOME/.codex/app-server-control/app-server-control.sock"
+  open --env "CODEX_APP_SERVER_WS_URL=ws+unix://${socket}:/rpc" '/Applications/ChatGPT.app'
+  ```
+
+Background discovery never launches the server or either client. A missing
+or unreachable socket leaves the source offline. Owner sharing grants paired devices access to
+history and live observation. Turn submission, control, and approvals remain
+with the native clients.
 
 ## Relay transport
 

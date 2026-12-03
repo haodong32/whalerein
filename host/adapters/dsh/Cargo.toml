@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "WhaleRein Hub connector for DSH Web"
+description = "WhaleRein Hub adapter for DSH App Server"
 publish = false
 
 [dependencies]
@@ -13,17 +13,15 @@ whalerein-hub = { path = "../../hub" }
 async-trait = "0.1"
 futures-util = "0.3"
 hex = { workspace = true }
-hmac = "0.12"
-rand = { workspace = true }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = { workspace = true }
 tokio = { workspace = true }
-tokio-tungstenite = "0.28"
 tempfile = { workspace = true }
-url = "2"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
 
 [build-dependencies]
 serde_json = "1"

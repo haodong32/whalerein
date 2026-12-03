@@ -1648,7 +1648,10 @@ async fn managed_attach_requires_an_installed_pinned_release() {
         whalerein_hub_codex::InstallState::Unsupported
     );
     let error = attach_error(&adapter, &candidate).await;
-    assert!(format!("{error}").contains("not installed"), "{error}");
+    assert!(
+        format!("{error}").contains("Codex App Server 0.130.0 is required"),
+        "{error}"
+    );
 
     let missing = directory.path().join("missing-codex");
     let adapter = CodexAdapter::new(CodexAdapterConfig {
@@ -1929,7 +1932,10 @@ async fn managed_launch_failures_are_reported() {
         .next()
         .unwrap();
     let error = attach_error(&adapter, &candidate).await;
-    assert!(format!("{error}").contains("binary disappeared"), "{error}");
+    assert!(
+        format!("{error}").contains("could not launch Codex"),
+        "{error}"
+    );
 }
 
 #[tokio::test]

@@ -243,7 +243,7 @@ test('agent remote control toggles on and off and reverts when the service fails
       await page.evaluate(
         () =>
           window.__whaleReinHubMock.calls.filter((call) =>
-            ['set_checked', 'attach_source', 'install_dsh_plugin'].includes(call.command)
+            ['set_checked', 'attach_source', 'install_dsh_app_server'].includes(call.command)
           ).length
       ),
       0,
@@ -500,6 +500,71 @@ test('unsaved connection changes are marked and confirmed before closing', async
     await dialog.getByRole('button', { name: 'Discard changes' }).click();
     await callFor(page, 'close_window');
     await page.getByText('This window is closed').waitFor();
+  } finally {
+    await context.close();
+  }
+});
+
+test('Codex setup confirms Desktop restart before executing or sharing', async () => {
+  const { page, context } = await open('/settings', { scenario: 'codex-setup' });
+  try {
+    await phase(page, 'ready');
+    await page.getByRole('button', { name: 'Connect Codex' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Restart Codex?' });
+    await dialog.waitFor();
+    assert.equal(await callCount(page, 'restart_codex_client'), 0);
+    await dialog.getByRole('button', { name: 'Open CLI & connect' }).waitFor();
+    await dialog.getByRole('button', { name: 'Restart Desktop & connect' }).click();
+    const restart = await waitForCall(page, 'restart_codex_client', { client: 'desktop' });
+    assert.equal(restart.args.client, 'desktop');
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[aria-label="Share sessions for Codex · Local"]')
+          ?.getAttribute('aria-checked') === 'true'
+    );
+    assert.equal(await dialog.count(), 0);
+  } finally {
+    await context.close();
+  }
+});
+
+test('Codex setup can explicitly launch CLI without selecting Desktop', async () => {
+  const { page, context } = await open('/settings', { scenario: 'codex-setup' });
+  try {
+    await phase(page, 'ready');
+    await page.getByRole('button', { name: 'Connect Codex' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Restart Codex?' });
+    await dialog.getByRole('button', { name: 'Open CLI & connect' }).click();
+    const restart = await waitForCall(page, 'restart_codex_client', { client: 'cli' });
+    assert.equal(restart.args.id, 'codex-local');
+    assert.equal(await callCount(page, 'restart_codex_client'), 1);
+  } finally {
+    await context.close();
+  }
+});
+
+test('canceling Codex setup does not restart or share when the socket later appears', async () => {
+  const { page, context } = await open('/settings', { scenario: 'codex-setup' });
+  try {
+    await phase(page, 'ready');
+    await page.getByRole('button', { name: 'Connect Codex' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Restart Codex?' });
+    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await page.evaluate(() => window.__whaleReinHubMock.setCodexSocketReady());
+    await page.getByText('Available', { exact: true }).waitFor();
+    assert.equal(await callCount(page, 'restart_codex_client'), 0);
+    assert.equal(
+      await page.getByRole('switch', { name: 'Share sessions for Codex · Local' }).count(),
+      0
+    );
+    await page.getByRole('button', { name: 'Connect Codex' }).click();
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector('[aria-label="Share sessions for Codex · Local"]')
+          ?.getAttribute('aria-checked') === 'true'
+    );
   } finally {
     await context.close();
   }
@@ -1231,6 +1296,34 @@ test('theme_button_visible_label_is_part_of_its_accessible_name', async () => {
       `accessible name ${JSON.stringify(accessibleName)} must include ${JSON.stringify(visible)}`
     );
     assert.match(accessibleName, /Activate to change appearance/);
+  } finally {
+    await context.close();
+  }
+});
+
+test('DSH App Server repair is offered only for conflicting plugins', async () => {
+  const { context, page } = await open('/settings', { scenario: 'dsh-app-server-conflict' });
+  try {
+    await phase(page, 'ready');
+    const pluginConflict = agentRow(page, 'DSH · Work');
+    const processConflict = agentRow(page, 'DSH · Personal');
+    const repair = pluginConflict.getByRole('button', { name: 'Repair DSH App Server' });
+    await repair.waitFor();
+    assert.equal(await agentSwitch(page, 'DSH · Work').isDisabled(), true);
+    assert.equal(await agentSwitch(page, 'DSH · Personal').isDisabled(), true);
+    await processConflict
+      .getByText('Two DSH processes use this profile. Close one to continue.')
+      .waitFor();
+    assert.equal(
+      await processConflict.getByRole('button', { name: 'Repair DSH App Server' }).count(),
+      0
+    );
+
+    await repair.click();
+    await waitForCall(page, 'apply_dsh_app_server', { id: 'dsh-plugin-conflict' });
+    await pluginConflict.getByText('Restart this DSH profile to load the App Server').waitFor();
+    assert.equal(await agentSwitch(page, 'DSH · Work').isDisabled(), true);
+    assert.equal(await callCount(page, 'set_source_remote_enabled'), 0);
   } finally {
     await context.close();
   }

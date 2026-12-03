@@ -3,8 +3,97 @@
 # App Server fixture to the same native Access, MQTT and Rust Hub stack.
 
 AGENT_IDENTITY_DSH_PID=""
+AGENT_IDENTITY_DUPLICATE_PID=""
+AGENT_IDENTITY_MODEL_PID=""
+
+prepare_dsh_model_fixture() {
+    local driver="$REPO_ROOT/tests/integration/fixtures/dsh_app_server_driver.mjs"
+    start_group "$LOG_DIR/dsh-model-fixture.log" node "$driver" "$RUN_DIR/dsh-model-port"
+    AGENT_IDENTITY_MODEL_PID=$STARTED_PID
+    wait_until 10 "DSH model fixture" grep -qsE '^[0-9]+$' "$RUN_DIR/dsh-model-port" ||
+        die "local DSH model fixture did not start"
+    local model_port
+    model_port=$(cat "$RUN_DIR/dsh-model-port")
+    DSH_NATIVE_PATCH="$WORK_DIR/dsh-app-server-test.yml"
+    cat >"$DSH_NATIVE_PATCH" <<YAML
+- id: hmr
+  disabled: true
+- id: session-title-llm
+  disabled: true
+- id: session-telemetry-otel
+  disabled: true
+- id: otel
+  disabled: true
+- id: llm-deepseek-account
+  disabled: true
+- id: llm-pi-ai
+  disabled: true
+- id: llm-deepseek
+  config:
+    baseURL: http://127.0.0.1:$model_port
+    apiKeyEnv: DSH_E2E_MODEL_KEY
+    thinking: disabled
+    reasoningEffort: off
+    maxTokens: 1024
+- insert:
+    - id: dsh-app-server-fixture
+      name: $(node -p 'require("node:url").pathToFileURL(process.argv[1]).href' "$driver")
+YAML
+}
+
+verify_dsh_socket_identities() {
+    local duplicate_port initial dual restarted
+    initial="$RUN_DIR/dsh-web-initial.json"
+    dual="$RUN_DIR/dsh-web-dual.json"
+    restarted="$RUN_DIR/dsh-web-identity.json"
+    cp "$restarted" "$initial"
+
+    duplicate_port=$(pick_port)
+    assert_ports_free "$duplicate_port"
+    start_group "$LOG_DIR/dsh-duplicate.log" env DSH_HOME="$WORK_DIR/dsh-home" \
+        DSH_APP_SERVER_RUN_DIR="$DSH_APP_SERVER_RUN_DIR" \
+        dsh --profile web --no-open --port "$duplicate_port"
+    AGENT_IDENTITY_DUPLICATE_PID=$STARTED_PID
+    wait_until 30 "two live App Servers for one DSH profile" probe_dsh_profile web 2 \
+        >"$dual" 2>"$LOG_DIR/dsh-duplicate-probe.log" ||
+        die "duplicate launch did not expose two App Servers"
+
+    kill -KILL -- "-$AGENT_IDENTITY_DUPLICATE_PID" 2>/dev/null ||
+        die "could not crash the owned duplicate DSH profile"
+    stop_group "$AGENT_IDENTITY_DUPLICATE_PID" "duplicate DSH profile" ||
+        die "duplicate DSH profile did not stop"
+    AGENT_IDENTITY_DUPLICATE_PID=""
+    local -a sockets=("$DSH_APP_SERVER_RUN_DIR"/*.sock)
+    [ "${#sockets[@]}" -eq 2 ] || die "crashed process did not leave its socket"
+    wait_until 10 "one live App Server alongside the dead socket" probe_dsh_profile web 1 \
+        >"$RUN_DIR/dsh-web-after-crash.json" 2>"$LOG_DIR/dsh-after-crash-probe.log" ||
+        die "stale App Server socket prevented discovery"
+    stop_group "$DSH_PID" "initial DSH profile" || die "initial DSH profile did not stop"
+    DSH_PID=""
+    mv "$LOG_DIR/dsh.log" "$LOG_DIR/dsh-initial.log"
+    boot_dsh_web
+
+    python3 - "$initial" "$dual" "$restarted" <<'PYTHON' ||
+import json
+import sys
+from pathlib import Path
+
+(initial,), dual, (restarted,) = [json.loads(Path(path).read_text()) for path in sys.argv[1:]]
+assert {row["profile_id"] for row in [initial, *dual, restarted]} == {initial["profile_id"]}
+assert len({row["incarnation_id"] for row in dual}) == 2
+assert initial["incarnation_id"] in {row["incarnation_id"] for row in dual}
+assert restarted["incarnation_id"] not in {row["incarnation_id"] for row in dual}
+PYTHON
+        die "DSH profile identity changed or a process reused an incarnation"
+    record_result dsh-socket-identity PASS "duplicate launch, stale socket and restart preserve the profile id"
+}
 
 prepare_agent_identity() {
+    verify_dsh_socket_identities
+    probe_dsh_profile web exercise "$WORK_DIR/workspace" ||
+        die "DSH App Server fixture failed"
+    record_result dsh-app-server PASS "native session, watch, queue, approval race and chunked attachment"
+
     local studio_port
     studio_port=$(pick_port)
     assert_ports_free "$studio_port"
@@ -13,13 +102,16 @@ prepare_agent_identity() {
         die "could not prepare the second DSH profile"
     env DSH_HOME="$WORK_DIR/dsh-home" dsh plugin --profile studio add "$DSH_BUNDLE" \
         >>"$LOG_DIR/dsh-studio-install.log" 2>&1 ||
-        die "could not install the second DSH bridge"
-    start_group "$LOG_DIR/dsh-studio.log" env DSH_HOME="$WORK_DIR/dsh-home" DSH_PROFILE=studio \
-        dsh --profile studio --no-open --port "$studio_port"
+        die "could not install DSH App Server for the second profile"
+    start_group "$LOG_DIR/dsh-studio.log" env DSH_HOME="$WORK_DIR/dsh-home" \
+        DSH_APP_SERVER_RUN_DIR="$DSH_APP_SERVER_RUN_DIR" dsh --profile studio --no-open --port "$studio_port"
     # shellcheck disable=SC2034 # cleanup uses this shared process ID.
     AGENT_IDENTITY_DSH_PID=$STARTED_PID
     wait_file_pattern "$LOG_DIR/dsh-studio.log" '^dsh web: ' 120 "second DSH Web URL" ||
         die "second DSH profile did not start"
+    wait_until 30 "second DSH App Server" probe_dsh_profile studio 1 \
+        >"$RUN_DIR/dsh-studio-identity.json" 2>"$LOG_DIR/dsh-studio-probe.log" ||
+        die "second DSH App Server did not accept session queries"
 
     local codex_path="$WORK_DIR/bin/codex-agent-fixture"
     install -m 700 "$SCRIPT_DIR/codex-agent-fixture.py" "$codex_path"

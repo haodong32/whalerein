@@ -16,7 +16,12 @@
     "active": true,
     "targets": ["app"],
     "resources": {
-      "../../host/adapters/dsh/plugin": "dsh-plugin"
+      "../../packages/dsh-app-server/package.json": "dsh-app-server/package.json",
+      "../../packages/dsh-app-server/index.js": "dsh-app-server/index.js",
+      "../../packages/dsh-app-server/cordis.patch.yml": "dsh-app-server/cordis.patch.yml",
+      "../../packages/dsh-app-server/icon.svg": "dsh-app-server/icon.svg",
+      "../../packages/dsh-app-server/locale": "dsh-app-server/locale",
+      "../../packages/dsh-app-server/src": "dsh-app-server/src"
     },
     "category": "Utility",
     "shortDescription": "WhaleRein Hub",

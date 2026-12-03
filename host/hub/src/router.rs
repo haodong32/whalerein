@@ -293,6 +293,7 @@ impl fmt::Debug for WatchHandle {
 #[derive(Clone)]
 pub struct DiscoveredSource {
     pub product_key: String,
+    pub can_start: bool,
     pub candidate: AgentCandidate,
 }
 
@@ -601,6 +602,7 @@ impl Hub {
                         }
                         let source = DiscoveredSource {
                             product_key: adapter.product_key().to_string(),
+                            can_start: adapter.can_start(&candidate),
                             candidate,
                         };
                         if let Some(existing) = found.iter_mut().find(|existing| {
@@ -772,6 +774,7 @@ impl Hub {
     ) -> HubResult<RegisteredInstance> {
         self.attach(&DiscoveredSource {
             product_key: product_key.to_string(),
+            can_start: false,
             candidate: candidate.clone(),
         })
         .await
@@ -4056,6 +4059,7 @@ mod tests {
         let agent = hub.attach_candidate("synthetic", &candidate).await.unwrap();
         let source = DiscoveredSource {
             product_key: "synthetic".into(),
+            can_start: false,
             candidate,
         };
         assert!(hub.has_source_incarnation(&agent.public_id, &source));

@@ -36,6 +36,7 @@ export interface Agent {
   label: string;
   remoteEnabled: boolean;
   canToggle: boolean;
+  readOnly?: boolean;
   capabilities: string[];
   status: AgentStatus;
   detail: string | null;
@@ -43,7 +44,7 @@ export interface Agent {
   agentId: string | null;
   profile: string | null;
   clients: number;
-  bridge: SourceControl['bridge'];
+  appServer: SourceControl['appServer'];
 }
 
 export function serviceModeLabel(mode: ServiceMode | null): string {
@@ -165,15 +166,20 @@ export function mergeAgents(snapshot: RuntimeSnapshot | null, controls: SourceCo
       ? 'conflict'
       : control.status === 'error'
         ? 'error'
-        : source
-          ? runtimeStatus(source, control.remoteEnabled)
-          : (declared ?? (control.canToggle ? 'notConnected' : 'notAvailable'));
+        : control.product === 'codex' &&
+            control.status === 'off' &&
+            ((control.readOnly && control.canToggle) || source?.state === 'offline')
+          ? 'available'
+          : source
+            ? runtimeStatus(source, control.remoteEnabled)
+            : (declared ?? (control.canToggle ? 'notConnected' : 'notAvailable'));
     agents.push({
       id: control.id,
       product: control.product,
       label: control.label,
       remoteEnabled: control.remoteEnabled,
       canToggle: control.canToggle,
+      ...(control.readOnly ? { readOnly: true } : {}),
       capabilities: [...control.capabilities],
       status,
       detail:
@@ -184,7 +190,7 @@ export function mergeAgents(snapshot: RuntimeSnapshot | null, controls: SourceCo
       agentId: control.agentId,
       profile: control.profile,
       clients: control.clients,
-      bridge: control.bridge
+      appServer: control.appServer
     });
   }
 
@@ -217,7 +223,7 @@ export function mergeAgents(snapshot: RuntimeSnapshot | null, controls: SourceCo
         agentId: null,
         profile: null,
         clients: 0,
-        bridge: null
+        appServer: null
       });
     }
   }
@@ -272,7 +278,7 @@ export function agentStatusTone(status: AgentStatus): Tone {
 /** Offline and unavailable agents stay behind the inactive toggle. */
 export function isAgentActive(agent: Agent): boolean {
   return (
-    agent.bridge !== null || (agent.status !== 'notRunning' && agent.status !== 'notAvailable')
+    agent.appServer !== null || (agent.status !== 'notRunning' && agent.status !== 'notAvailable')
   );
 }
 

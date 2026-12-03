@@ -1,0 +1,260 @@
+import { randomUUID } from 'node:crypto'
+import { setTimeout as sleep } from 'node:timers/promises'
+
+import { ERROR, rpcError } from './constants.js'
+import {
+  callSignal, cursorFor, fingerprint, readCursor, requiredString, sessionIdOf,
+} from './session-values.js'
+
+function validateAnswer(questions, value) {
+  const answers = value?.answers
+  if (!Array.isArray(answers) || answers.length !== questions.length) {
+    throw rpcError(ERROR.INVALID_PARAMS, 'answer must cover every question')
+  }
+  const decoded = new Map()
+  for (const answer of answers) {
+    if (!answer || typeof answer.id !== 'string' || decoded.has(answer.id) ||
+        !Array.isArray(answer.selected) || !answer.selected.every(label => typeof label === 'string') ||
+        (answer.custom !== undefined && typeof answer.custom !== 'string')) {
+      throw rpcError(ERROR.INVALID_PARAMS, 'invalid question answer')
+    }
+    decoded.set(answer.id, answer)
+  }
+  return {
+    answers: questions.map(question => {
+      const answer = decoded.get(question.id)
+      const offered = new Set((question.options ?? []).map(option => option.label))
+      if (!answer || new Set(answer.selected).size !== answer.selected.length ||
+          (question.multiSelect !== true && answer.selected.length > 1) ||
+          answer.selected.some(label => !offered.has(label)) ||
+          (question.intent?.kind === 'approval' &&
+            (answer.selected.length !== 1 || answer.custom !== undefined))) {
+        throw rpcError(ERROR.INVALID_PARAMS, 'invalid question selection')
+      }
+      return { id: answer.id, selected: answer.selected, ...(answer.custom === undefined ? {} : { custom: answer.custom }) }
+    }),
+  }
+}
+
+function nativeCancellation() {
+  const error = new Error('The user dismissed the question')
+  error.name = 'UserQuestionError'
+  error.code = 'ASK_CANCELLED'
+  return error
+}
+
+export function createQuestions(ctx, controller) {
+  const service = ctx.get?.('userQuestions') ?? ctx.userQuestions
+  const agents = ctx.get?.('agents') ?? ctx.agents
+  if (typeof service?.answer !== 'function' || typeof service.attachWait !== 'function' ||
+      typeof agents?.get !== 'function' || typeof agents.roots !== 'function' ||
+      typeof controller?.projections !== 'function' || typeof ctx.on !== 'function') {
+    return { methods: {}, close() {} }
+  }
+
+  const open = new Map()
+  const owners = new WeakMap()
+  const epoch = randomUUID()
+  let closed = false
+
+  function isRoot(agent) {
+    return Boolean(agent && agents.get(agent.id) === agent && agents.roots().includes(agent))
+  }
+
+  function ownerId(agent) {
+    if (!isRoot(agent)) return null
+    if (!owners.has(agent)) owners.set(agent, randomUUID())
+    return owners.get(agent)
+  }
+
+  function owns(record) {
+    return isRoot(record.agent) && record.agent.session === record.session && !record.signal?.aborted
+  }
+
+  function item(sessionId, callId, state, questions, owner, id) {
+    const questionId = id ?? cursorFor(['continued', sessionId, callId])
+    return {
+      question_id: questionId,
+      session_id: sessionId,
+      call_id: callId,
+      guard: fingerprint([epoch, questionId, state, questions, owner]),
+      version: 1,
+      state,
+      questions,
+    }
+  }
+
+  const dispose = ctx.on('user-questions/request', async (request, next) => {
+    if (closed || !isRoot(request?.agent) || request.signal?.aborted || !Array.isArray(request.questions)) return next()
+    const agent = request.agent
+    const session = agent.session
+    const sessionId = String(session.id)
+    const id = randomUUID()
+    const callId = request.wait?.callId ?? id
+    const signal = request.signal
+    const local = new AbortController()
+    const remote = Promise.withResolvers()
+    const stop = Promise.withResolvers()
+    const completion = Promise.withResolvers()
+    request.signal = signal ? AbortSignal.any([signal, local.signal]) : local.signal
+    const record = {
+      agent, session, signal, timed: request.wait?.timed === true,
+      item: item(sessionId, callId, 'open', request.questions, id, id),
+      remote, stop, completion, busy: false,
+    }
+    open.set(id, record)
+    const abort = () => stop.resolve({ kind: 'abort', error: signal.reason })
+    signal?.addEventListener('abort', abort, { once: true })
+    const runLocal = Promise.resolve().then(next)
+    const localResult = runLocal.then(
+      answer => ({ kind: 'local', answer }),
+      error => error?.code === 'NO_PROVIDER' ? stop.promise : { kind: 'error', error },
+    )
+    try {
+      const result = await Promise.race([localResult, remote.promise, stop.promise])
+      completion.resolve(result.kind)
+      if (result.kind === 'detach') return await runLocal
+      if (result.error) throw result.error
+      return result.answer
+    } finally {
+      open.delete(id)
+      signal?.removeEventListener('abort', abort)
+      local.abort()
+    }
+  }, { global: true, prepend: true })
+
+  async function projected(sessionId, signal) {
+    const value = await controller.projections({ sessionId }, signal)
+    if (value === null) throw rpcError(ERROR.NOT_FOUND, 'session not found')
+    if (value?.kind !== 'sequenced' || !value.values?.userQuestions) {
+      throw rpcError(ERROR.UNAVAILABLE, 'question projection unavailable')
+    }
+    return value.values.userQuestions
+  }
+
+  async function listSession(sessionId, signal) {
+    const view = await projected(sessionId, signal)
+    const captures = [...open.values()].filter(record => record.item.session_id === sessionId && owns(record))
+    const owner = ownerId(agents.get(sessionId))
+    const items = captures.map(record => record.item)
+    const calls = new Set(items.map(item => item.call_id))
+    for (const question of view.active) {
+      if (calls.has(question.callId)) continue
+      if (question.state === 'continued') {
+        items.push(item(sessionId, question.callId, question.state, question.questions, owner))
+      }
+    }
+    return items
+  }
+
+  async function list(params, client) {
+    let sessionIds
+    if (params.session_id !== undefined) {
+      sessionIds = [sessionIdOf(params)]
+    } else if (typeof controller.list === 'function') {
+      sessionIds = (await controller.list({}, client.signal)).items.map(row => row.sessionId)
+    } else {
+      sessionIds = agents.roots().map(agent => String(agent.session.id))
+    }
+    const items = []
+    for (const sessionId of new Set(sessionIds)) {
+      try {
+        items.push(...await listSession(sessionId, client.signal))
+      } catch (error) {
+        if (error?.code === ERROR.NOT_FOUND && params.session_id !== undefined) throw error
+        return { availability: 'unavailable', items }
+      }
+    }
+    return { availability: 'available', items }
+  }
+
+  async function resolve(params, client, cancel) {
+    const id = requiredString(params.question_id, 'question_id')
+    const guard = requiredString(params.guard, 'guard')
+    const record = open.get(id)
+    if (record) {
+      if (!owns(record) || record.busy) return { outcome: 'already_resolved' }
+      if (guard !== record.item.guard) throw rpcError(ERROR.GUARD_MISMATCH, 'question guard changed')
+      const answer = cancel ? null : validateAnswer(record.item.questions, params.answer)
+      const claim = new AbortController()
+      const signal = callSignal(client, claim)
+      let iterator
+      record.busy = true
+      try {
+        if (record.timed) {
+          iterator = service.attachWait(record.agent, record.item.call_id, signal)
+          if ((await iterator.next()).done) return { outcome: 'already_resolved' }
+        }
+        signal.throwIfAborted()
+        if (open.get(id) !== record || !owns(record)) return { outcome: 'already_resolved' }
+        record.remote.resolve(cancel
+          ? { kind: 'remote', error: nativeCancellation() }
+          : { kind: 'remote', answer })
+        if (await record.completion.promise !== 'remote') return { outcome: 'already_resolved' }
+      } finally {
+        claim.abort()
+        await iterator?.return?.()
+        record.busy = false
+      }
+      if (cancel) return { outcome: 'cancelled' }
+      if (!record.timed) return { outcome: 'confirmed' }
+      return verifyAnswer(record.item.session_id, record.item.call_id, answer, client.signal)
+    }
+
+    let key
+    try {
+      key = readCursor(id)
+    } catch {
+      return { outcome: 'already_resolved' }
+    }
+    const [kind, sessionId, callId] = key
+    if (kind !== 'continued' || typeof sessionId !== 'string' || typeof callId !== 'string') {
+      throw rpcError(ERROR.INVALID_PARAMS, 'invalid question id')
+    }
+    const current = (await listSession(sessionId, client.signal)).find(item => item.question_id === id)
+    if (!current) return { outcome: 'already_resolved' }
+    if (guard !== current.guard) throw rpcError(ERROR.GUARD_MISMATCH, 'question guard changed')
+    if (cancel) throw rpcError(ERROR.UNSUPPORTED_CAPABILITY, 'continued questions cannot be cancelled')
+    const agent = agents.get(sessionId)
+    const owner = ownerId(agent)
+    if (owner === null) throw rpcError(ERROR.UNAVAILABLE, 'continued question has no live agent')
+    const owned = item(sessionId, callId, current.state, current.questions, owner)
+    if (owned.guard !== guard) throw rpcError(ERROR.GUARD_MISMATCH, 'question agent changed')
+    const answer = validateAnswer(current.questions, params.answer)
+    client.signal.throwIfAborted()
+    if (!await service.answer(agent, callId, answer)) return { outcome: 'already_resolved' }
+    return verifyAnswer(sessionId, callId, answer, client.signal)
+  }
+
+  async function verifyAnswer(sessionId, callId, answer, signal) {
+    const deadline = Date.now() + 5_000
+    do {
+      const view = await projected(sessionId, signal)
+      const recorded = view.settled.find(item => item.callId === callId)
+      if (recorded) {
+        const normalize = answers => answers.map(item => [item.id, item.selected, item.custom ?? null])
+        return {
+          outcome: fingerprint(normalize(recorded.answers)) === fingerprint(normalize(answer.answers))
+            ? 'confirmed' : 'unknown',
+        }
+      }
+      await sleep(100, undefined, { signal })
+    } while (Date.now() < deadline)
+    return { outcome: 'unknown' }
+  }
+
+  return {
+    methods: {
+      'question.list': list,
+      'question.answer': (params, client) => resolve(params, client, false),
+      'question.cancel': (params, client) => resolve(params, client, true),
+    },
+    close() {
+      closed = true
+      dispose()
+      for (const record of open.values()) {
+        record.stop.resolve({ kind: 'detach' })
+      }
+    },
+  }
+}

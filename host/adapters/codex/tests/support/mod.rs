@@ -862,6 +862,11 @@ impl FakeHandler {
                 let next = (end < total).then(|| end.to_string());
                 Ok(json!({"data": data, "nextCursor": next, "backwardsCursor": null}))
             }
+            "thread/loaded/list" => {
+                let threads = self.store.threads.lock().await;
+                let data: Vec<_> = threads.iter().map(|thread| thread.id.as_str()).collect();
+                Ok(json!({"data": data, "nextCursor": null}))
+            }
             "thread/start" => {
                 let cwd = params
                     .get("cwd")
@@ -1287,7 +1292,7 @@ async fn complete_turn_inner(
         }
     };
     send(json!({
-        "method": "agentMessage/delta",
+        "method": "item/agentMessage/delta",
         "params": {"threadId": thread, "turnId": turn_id, "itemId": agent_item["id"], "delta": "streaming "},
     }));
     send(json!({

@@ -24,7 +24,8 @@ flowchart LR
 | Core | `core/` | [Client protocol, cache, synchronization](architecture/core.md) |
 | CLI | `apps/cli/` | [Arguments, dispatch, output](architecture/cli.md) |
 | Access | `access/` | [Authorization, persistence, relay](architecture/access.md) |
-| DSH plugin | `host/dsh/` | [Execution, adapter, events](architecture/dsh-plugin.md) |
+| DSH App Server | `packages/dsh-app-server/` | [Local Cordis protocol](architecture/dsh-plugin.md#dsh-app-server) |
+| Direct DSH Host | `host/dsh/` | [Execution, adapter, events](architecture/dsh-plugin.md#direct-dsh-host-connector) |
 | Hub | `apps/hub/`, `host/hub/`, `host/adapters/` | [Tray, Host, adapters](architecture/hub.md) |
 | Benchmark observation | `contracts/latency/` | [Boundaries, outlets, joins](architecture/latency-observation.md) |
 

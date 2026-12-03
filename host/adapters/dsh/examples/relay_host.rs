@@ -16,7 +16,7 @@
 //! WHALEREIN_HUB_ACCESS=http://127.0.0.1:8080 \
 //! WHALEREIN_HUB_INVITATION_DIR=/tmp/wr-invitations \
 //! WHALEREIN_DSH_HOME=/tmp/wr-dsh-home \
-//! WHALEREIN_DSH_BUNDLE=/path/to/repo/host/adapters/dsh/plugin \
+//! WHALEREIN_DSH_BUNDLE=/path/to/repo/packages/dsh-app-server \
 //! cargo run -p whalerein-hub-dsh --example relay_host -- --invitations 2
 //! ```
 //!
@@ -28,8 +28,8 @@
 //! | `WHALEREIN_HUB_HOST_ID` | Host identity used by MQTT topics and pairing. |
 //! | `WHALEREIN_HUB_MQTT` | Broker `host:port` (TLS is not used by this harness). |
 //! | `WHALEREIN_HUB_MQTT_PASSWORD` | Broker credential; empty is allowed by a test broker. |
-//! | `WHALEREIN_DSH_HOME` | Isolated DSH home containing the installed bridge plugin. |
-//! | `WHALEREIN_DSH_BUNDLE` | Path to `host/adapters/dsh/plugin`. |
+//! | `WHALEREIN_DSH_HOME` | Isolated DSH home containing the installed App Server package. |
+//! | `WHALEREIN_DSH_BUNDLE` | Path to `packages/dsh-app-server`. |
 //! | `WHALEREIN_HUB_ACCESS` | Access public base URL, for example `http://127.0.0.1:8080`. |
 //! | `WHALEREIN_HUB_INVITATION_DIR` | Existing private output directory for one-time invitation files. |
 //!
@@ -38,7 +38,6 @@
 //! | Variable | Meaning |
 //! | --- | --- |
 //! | `WHALEREIN_HUB_HOST_KEY_HEX` | 32-byte Host private key as hex; generated when absent. |
-//! | `WHALEREIN_DSH_HUB_ID` | Hub id pinned into the DSH bridge; defaults to the Host id. |
 //!
 //! Output is deliberately line-oriented for scripts:
 //!
@@ -270,7 +269,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bundle = required("WHALEREIN_DSH_BUNDLE")?;
     let access_url = required("WHALEREIN_HUB_ACCESS")?;
     let invitation_dir = required("WHALEREIN_HUB_INVITATION_DIR")?;
-    let dsh_hub_id = std::env::var("WHALEREIN_DSH_HUB_ID").unwrap_or_else(|_| host_id.clone());
 
     // One Hub owns one authority. A disposable stack is Standalone.
     let hub = Hub::open(HubConfig::new(Path::new(&state).join("host")))?;
@@ -282,7 +280,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let adapter = Arc::new(DshAdapter::new(
-        DshConfig::new(&dsh_hub_id, &bundle).with_dsh_home(&dsh_home),
+        DshConfig::new(&bundle).with_dsh_home(&dsh_home),
     )?);
     let codex_fixture = optional("WHALEREIN_E2E_CODEX_FIXTURE");
     let profiles: &[&str] = if codex_fixture.is_some() {
@@ -306,7 +304,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             break candidates;
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err("the required live DSH bridge announcements did not appear".into());
+            return Err("the required live DSH App Server endpoints did not appear".into());
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     };

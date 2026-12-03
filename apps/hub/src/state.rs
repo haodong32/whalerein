@@ -446,17 +446,14 @@ fn register_builtin_adapters(
         data_root: Some(state_dir.join("codex")),
         label: "Codex".to_string(),
         ..Default::default()
-    });
+    })
+    .with_local_profile();
     let _ = hub.register_adapter(Arc::new(codex));
 
-    let hub_id = hub
-        .service_status()
-        .authority
-        .unwrap_or_else(|| "local".to_string());
-    let bundle_dir = dsh_bundle_dir(app).unwrap_or_else(|| state_dir.join("dsh-plugin"));
+    let bundle_dir = dsh_bundle_dir(app).unwrap_or_else(|| state_dir.join("dsh-app-server"));
     if bundle_dir.exists() {
-        let mut config = whalerein_hub_dsh::DshConfig::new(hub_id, bundle_dir);
-        config.bundle_cache = Some(state_dir.join("dsh-bridge-bundles"));
+        let mut config = whalerein_hub_dsh::DshConfig::new(bundle_dir);
+        config.bundle_cache = Some(state_dir.join("dsh-app-server-bundles"));
         if let Ok(dsh) = whalerein_hub_dsh::DshAdapter::new(config) {
             let dsh = Arc::new(dsh);
             let _ = hub.register_adapter(dsh.clone());
@@ -481,13 +478,13 @@ fn installation_id(dir: &std::path::Path) -> Result<String, Box<dyn std::error::
     std::fs::write(&path, format!("{value}\n"))?;
     Ok(value)
 }
-/// Locate the bundled thin DSH plugin: packaged resource first, then the
-/// development checkout, then an explicit override.
+/// Resolve the packaged DSH App Server, an explicit override, or the
+/// development checkout.
 fn dsh_bundle_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
     use tauri::Manager;
     if let Ok(path) = app
         .path()
-        .resolve("dsh-plugin", tauri::path::BaseDirectory::Resource)
+        .resolve("dsh-app-server", tauri::path::BaseDirectory::Resource)
     {
         if path.join("package.json").exists() {
             return Some(path);
@@ -499,7 +496,7 @@ fn dsh_bundle_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
         }
     }
     let development =
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../host/adapters/dsh/plugin");
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packages/dsh-app-server");
     if development.join("package.json").exists() {
         return Some(development);
     }

@@ -6,9 +6,10 @@
 # Deterministic fixture path:
 #   DSH upload route -> Rust Host -> Access (files or S3/COS) -> CLI
 #
-# The harness never performs a live model turn. It uploads fixtures through
-# DSH's own upload route, commits them with one session/prompt, and then reads
-# the committed attachment references. Every asynchronous wait polls a concrete
+# The attachment journey seeds data through DSH's upload route, commits it
+# with a session prompt, and reads the committed references through Hub.
+# The Agent identity journey uses a local deterministic model fixture.
+# Every asynchronous wait polls a concrete
 # condition (or a clock-defined deadline for a presign TTL) under the run-wide
 # timeout; no fixed sleep is used as a synchronisation primitive.
 #
@@ -401,7 +402,7 @@ fi
 # ---------------------------------------------------------------------------
 # Tool and version checks.
 # ---------------------------------------------------------------------------
-for tool in git python3 curl mosquitto dsh make cc file sed grep awk mktemp perl; do
+for tool in git python3 curl mosquitto dsh node make cc file sed grep awk mktemp perl; do
     command -v "$tool" >/dev/null 2>&1 || die "required tool not found: $tool"
 done
 command -v shasum >/dev/null 2>&1 || command -v sha256sum >/dev/null 2>&1 ||
@@ -419,7 +420,9 @@ DSH_EXPECTED_VERSION="$E2E_EXPECTED_DSH_VERSION"
 if [ "$DSH_VERSION" != "$E2E_EXPECTED_DSH_VERSION" ] && [ "${WHALEREIN_E2E_ALLOW_DSH_VERSION:-0}" != 1 ]; then
     die "DSH version is $DSH_VERSION, expected $E2E_EXPECTED_DSH_VERSION (set WHALEREIN_E2E_ALLOW_DSH_VERSION=1 to override)"
 fi
-NODE_VERSION=$(node --version 2>/dev/null || true)
+NODE_VERSION=$(node --version)
+[ "$(node -p "process.versions.node.split('.')[0]")" -ge 26 ] ||
+    die "Node.js 26 or newer is required by DSH App Server"
 e2e_log "TOOLS mosquitto=$(command -v mosquitto) dsh=$DSH_VERSION node=${NODE_VERSION:-unknown} go=$(go version 2>/dev/null | awk '{print $3}')"
 
 # ---------------------------------------------------------------------------
@@ -472,6 +475,7 @@ write_provenance
 # only for diagnosis.
 # ---------------------------------------------------------------------------
 ENOSPC_MNT=""
+DSH_APP_SERVER_RUN_DIR=""
 cleanup() {
     local status=$?
     trap - EXIT INT TERM
@@ -479,6 +483,11 @@ cleanup() {
     stop_group "$PAIR_PID" "pairing client" || status=1
     stop_stack || status=1
     stop_group "$AGENT_IDENTITY_DSH_PID" "second DSH profile" || status=1
+    stop_group "$AGENT_IDENTITY_DUPLICATE_PID" "duplicate DSH profile" || status=1
+    stop_group "$AGENT_IDENTITY_MODEL_PID" "DSH model fixture" || status=1
+    if [ -n "$DSH_APP_SERVER_RUN_DIR" ]; then
+        rm -rf -- "$DSH_APP_SERVER_RUN_DIR" || status=1
+    fi
     if [ -n "$ENOSPC_MNT" ] && [ -d "$ENOSPC_MNT" ]; then
         hdiutil detach "$ENOSPC_MNT" >/dev/null 2>&1 || true
         ENOSPC_MNT=""
@@ -522,10 +531,14 @@ trap 'exit 143' TERM
 # ---------------------------------------------------------------------------
 start_mosquitto
 start_access_checked
+if [ "$E2E_SCENARIOS" = agent-identity ]; then
+    prepare_dsh_model_fixture
+fi
 start_dsh
-connect_dsh
 if [ "$E2E_SCENARIOS" = agent-identity ]; then
     prepare_agent_identity
+elif [ "$E2E_SCENARIOS" != pairing ]; then
+    connect_dsh_uploads
 fi
 start_host "$LOG_DIR/host-0.log"
 

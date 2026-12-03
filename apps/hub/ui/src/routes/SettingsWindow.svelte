@@ -5,6 +5,7 @@
     Badge,
     Button,
     Card,
+    Dialog,
     Notice,
     RadioGroup,
     Select,
@@ -16,6 +17,8 @@
     safeDetail,
     type CloudEnvironment,
     type CloudRecovery,
+    type CodexClient,
+    type CodexConnection,
     type DiagnosticsEndpoint,
     type OwnerSnapshot,
     type RuntimeSnapshot,
@@ -71,6 +74,13 @@
   let errorText = $state('');
   let refreshing = $state(false);
   let pendingSourceId = $state<string | null>(null);
+  let codexSetup = $state<{
+    id: string;
+    plan: Extract<CodexConnection, { state: 'setup' }>;
+  } | null>(null);
+  let codexSetupOpen = $state(false);
+  let codexWaiting = $state(false);
+  let codexRestartError = $state('');
   let sourceErrors = $state<Record<string, string>>({});
   let showInactive = $state(false);
   let quitOpen = $state(false);
@@ -179,8 +189,10 @@
     return 'This Mac is ready. Pair a device to connect.';
   });
 
-  const activeAgents = $derived(agents.filter(isAgentActive));
-  const inactiveAgents = $derived(agents.filter((agent) => !isAgentActive(agent)));
+  const activeAgents = $derived(agents.filter((agent) => isAgentActive(agent) || agent.readOnly));
+  const inactiveAgents = $derived(
+    agents.filter((agent) => !isAgentActive(agent) && !agent.readOnly)
+  );
   const visibleAgents = $derived(
     showInactive ? [...activeAgents, ...inactiveAgents] : activeAgents
   );
@@ -278,25 +290,95 @@
     }
   }
 
-  async function applyBridge(agent: Agent) {
+  async function applyAppServer(agent: Agent) {
     if (pendingSourceId !== null) return;
     runtimeRevision += 1;
     pendingSourceId = agent.id;
     try {
-      controls = await bridge.applyDshBridge(agent.id);
-      toast.success('Bridge installed', {
-        description: 'Restart this DSH profile to load the new bridge.'
+      const result = await bridge.applyDshAppServer(agent.id);
+      controls = result.sources;
+      toast.success('DSH App Server set up', {
+        description: result.restartRequired
+          ? 'Quit and reopen this DSH profile to finish setup.'
+          : 'Open this DSH profile to connect it.'
       });
     } catch (error) {
-      toast.error('Bridge installation failed', { description: friendlyError(error) });
+      toast.error('Could not set up DSH App Server', { description: friendlyError(error) });
     } finally {
       pendingSourceId = null;
       refreshLiveViews();
     }
   }
 
+  async function connectCodex(id: string) {
+    if (pendingSourceId !== null) return;
+    runtimeRevision += 1;
+    sourcePollGeneration += 1;
+    pendingSourceId = id;
+    try {
+      const result = await bridge.connectCodex(id);
+      if (result.state === 'connected') {
+        controls = result.sources;
+        codexSetup = null;
+        codexSetupOpen = false;
+        codexWaiting = false;
+        toast.success('Codex connected and sharing');
+      } else {
+        codexSetup = { id, plan: result };
+        if (!codexWaiting) {
+          codexRestartError = '';
+          codexSetupOpen = true;
+        }
+      }
+    } catch (error) {
+      codexSetup = null;
+      codexSetupOpen = false;
+      codexWaiting = false;
+      toast.error('Codex could not connect', { description: friendlyError(error) });
+    } finally {
+      pendingSourceId = null;
+    }
+  }
+
+  function cancelCodexSetup() {
+    codexSetup = null;
+    codexSetupOpen = false;
+    codexWaiting = false;
+  }
+
+  async function confirmCodexRestart(client: CodexClient) {
+    const setup = codexSetup;
+    if (!setup || pendingSourceId !== null) return;
+    runtimeRevision += 1;
+    sourcePollGeneration += 1;
+    pendingSourceId = setup.id;
+    codexRestartError = '';
+    try {
+      await bridge.restartCodexClient(setup.id, client);
+      if (codexSetup?.id === setup.id) {
+        codexWaiting = true;
+        codexSetupOpen = false;
+      }
+    } catch (error) {
+      codexRestartError = safeDetail(error);
+    } finally {
+      pendingSourceId = null;
+      refreshLiveViews();
+    }
+  }
+
+  async function copyCodexCommand(command: string) {
+    try {
+      await navigator.clipboard.writeText(command);
+      toast.success('Command copied');
+    } catch {
+      toast.error('Could not copy the command');
+    }
+  }
+
   async function toggleSource(target: Agent, enabled: boolean) {
     if (pendingSourceId) return;
+    if (!enabled && codexSetup?.id === target.id) cancelCodexSetup();
     // Resolve the current row: a queued switch event can carry a stale prop.
     const agent = agents.find((item) => item.id === target.id) ?? target;
     const hadFocus =
@@ -332,9 +414,18 @@
       if (enabled && updated && !updated.remoteEnabled) {
         toast.success('Set up. Restart DSH to finish.', { description: agent.label });
       } else {
-        toast.success(enabled ? 'Remote control on' : 'Remote control off', {
-          description: agent.label
-        });
+        toast.success(
+          agent.readOnly
+            ? enabled
+              ? 'Session sharing on'
+              : 'Session sharing off'
+            : enabled
+              ? 'Remote control on'
+              : 'Remote control off',
+          {
+            description: agent.label
+          }
+        );
       }
     } catch (error) {
       controls = controls.map((control) =>
@@ -367,6 +458,7 @@
         );
         changeApplied = true;
       }
+      cancelCodexSetup();
       await bridge.restartHub();
       changeApplied = false;
       stopEnrollmentPolling();
@@ -388,6 +480,7 @@
     applying = true;
     applyError = '';
     try {
+      cancelCodexSetup();
       await bridge.restartHub();
       changeApplied = false;
       await load(true, true);
@@ -702,7 +795,14 @@
   }
 
   function onKeydown(event: KeyboardEvent) {
-    if (event.key !== 'Escape' || event.defaultPrevented || quitOpen || discardOpen) return;
+    if (
+      event.key !== 'Escape' ||
+      event.defaultPrevented ||
+      quitOpen ||
+      discardOpen ||
+      codexSetupOpen
+    )
+      return;
     event.preventDefault();
     requestClose();
   }
@@ -740,6 +840,17 @@
         snapshot = nextSnapshot;
         controls = nextControls;
         sourceErrors = {};
+        const setup = codexSetup;
+        if (
+          setup &&
+          codexWaiting &&
+          nextControls.some(
+            (source) =>
+              source.id === setup.id && (source.status === 'off' || source.status === 'ready')
+          )
+        ) {
+          void connectCodex(setup.id);
+        }
       })
       .catch(() => {});
   }
@@ -938,10 +1049,18 @@
               busy={pendingSourceId !== null}
               error={sourceErrors[agent.id] ?? ''}
               onToggle={toggleSource}
-              onBridgeAction={applyBridge}
+              onAppServerAction={applyAppServer}
+              onConnectCodex={(agent) => void connectCodex(agent.id)}
             />
           {/each}
         </ul>
+      {/if}
+
+      {#if codexWaiting && codexSetup}
+        <div class="codex-setup" role="status">
+          <p>Waiting for the shared Codex App Server.</p>
+          <Button size="sm" variant="ghost" onclick={cancelCodexSetup}>Cancel setup</Button>
+        </div>
       {/if}
 
       {#if !showInactive && visibleAgents.length > 0 && hiddenRemoteCount > 0}
@@ -1280,3 +1399,100 @@
     if (!open) pendingAction = null;
   }}
 />
+
+<Dialog
+  bind:open={codexSetupOpen}
+  title={codexSetup?.plan.running ? 'Restart Codex?' : 'Open Codex?'}
+  description="Choose the client you use. Hub shares saved sessions and live output with paired devices once it connects."
+  closeLabel="Cancel Codex setup"
+  onOpenChange={(open) => {
+    if (!open && !codexWaiting && pendingSourceId === null) cancelCodexSetup();
+  }}
+>
+  {#if codexSetup}
+    <div class="codex-setup">
+      {#if codexSetup.plan.automatic}
+        <p>
+          Finish any active tasks before confirming. Restarting Desktop closes the current app. For
+          CLI, quit Codex in its terminal first. Hub then opens a new terminal for the shared
+          connection.
+        </p>
+      {:else}
+        <p>
+          Use these commands to set up the custom socket. Finish any active tasks before quitting
+          Codex.
+        </p>
+        {#if codexSetup.plan.serverCommand}
+          <Button
+            size="sm"
+            variant="secondary"
+            onclick={() =>
+              codexSetup?.plan.serverCommand && copyCodexCommand(codexSetup.plan.serverCommand)}
+          >
+            Copy server command
+          </Button>
+        {/if}
+        <Button
+          size="sm"
+          variant="secondary"
+          onclick={() => codexSetup && copyCodexCommand(codexSetup.plan.cliCommand)}
+        >
+          Copy CLI command
+        </Button>
+        {#if codexSetup.plan.desktopCommand}
+          <Button
+            size="sm"
+            variant="secondary"
+            onclick={() =>
+              codexSetup?.plan.desktopCommand && copyCodexCommand(codexSetup.plan.desktopCommand)}
+          >
+            Copy Desktop command
+          </Button>
+        {/if}
+      {/if}
+      {#if codexRestartError}<p role="alert">{codexRestartError}</p>{/if}
+    </div>
+  {/if}
+  {#snippet actions()}
+    <Button variant="secondary" disabled={pendingSourceId !== null} onclick={cancelCodexSetup}>
+      Cancel
+    </Button>
+    {#if codexSetup?.plan.automatic}
+      <Button
+        variant="secondary"
+        disabled={pendingSourceId !== null}
+        onclick={() => confirmCodexRestart('cli')}
+      >
+        Open CLI &amp; connect
+      </Button>
+      {#if codexSetup.plan.desktopCommand}
+        <Button
+          variant="primary"
+          disabled={pendingSourceId !== null}
+          onclick={() => confirmCodexRestart('desktop')}
+        >
+          Restart Desktop &amp; connect
+        </Button>
+      {/if}
+    {:else}
+      <Button
+        variant="primary"
+        onclick={() => {
+          codexWaiting = true;
+          codexSetupOpen = false;
+        }}
+      >
+        Wait for the socket
+      </Button>
+    {/if}
+  {/snippet}
+</Dialog>
+
+<style>
+  .codex-setup {
+    display: grid;
+    justify-items: start;
+    gap: 0.5rem;
+    margin-top: 1rem;
+  }
+</style>

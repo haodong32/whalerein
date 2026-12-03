@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "DSH app server",
+    "description": "Lets local apps use this DSH profile over a private connection."
+  }
+}

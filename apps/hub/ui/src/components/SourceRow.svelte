@@ -16,14 +16,16 @@
     busy = false,
     error = '',
     onToggle,
-    onBridgeAction
+    onAppServerAction,
+    onConnectCodex
   }: {
     agent: Agent;
     pending?: boolean;
     busy?: boolean;
     error?: string;
     onToggle: (agent: Agent, enabled: boolean) => void;
-    onBridgeAction: (agent: Agent) => void;
+    onAppServerAction: (agent: Agent) => void;
+    onConnectCodex: (agent: Agent) => void;
   } = $props();
 
   let incarnation = $state<AgentIncarnation | null>(null);
@@ -52,35 +54,40 @@
     }
   }
 
-  const bridgePresentation = {
-    missing: { status: 'Bridge required', action: 'Install bridge' },
-    update: { status: 'Bridge update available', action: 'Update bridge' },
-    restart: { status: 'Restart DSH to load the bundled bridge', action: null },
+  const appServerPresentation = {
+    missing: { status: 'DSH App Server required', action: 'Install DSH App Server' },
+    update: { status: 'DSH App Server update required', action: 'Update DSH App Server' },
+    restart: { status: 'Restart this DSH profile to load the App Server', action: null },
     unhealthy: {
-      status: 'Bridge is not responding or its files are damaged',
-      action: 'Reinstall bridge'
+      status: 'DSH App Server is unavailable',
+      action: 'Repair DSH App Server'
     },
-    conflict: { status: 'Two instances use this profile. Close one to continue.', action: null },
-    ready: { status: 'Bridge healthy', action: null }
+    conflict: {
+      status: 'Two DSH processes use this profile. Close one to continue.',
+      action: null
+    },
+    ready: { status: 'DSH App Server connected', action: null }
   };
-  const bridgeState = $derived(agent.bridge ? bridgePresentation[agent.bridge.state] : null);
+  const appServerState = $derived(
+    agent.appServer?.state === 'conflict' && agent.appServer.repairable
+      ? { status: 'Conflicting plugins in this DSH profile', action: 'Repair DSH App Server' }
+      : agent.appServer
+        ? appServerPresentation[agent.appServer.state]
+        : null
+  );
 
   const tone = $derived(agentStatusTone(agent.status));
   const statusLabel = $derived(agentStatusLabel(agent.status));
-  const disabled = $derived(
-    pending ||
-      busy ||
-      (agent.bridge
-        ? !agent.remoteEnabled && agent.bridge.state !== 'ready'
-        : !canToggleAgent(agent))
-  );
+  const disabled = $derived(pending || busy || !canToggleAgent(agent));
   const key = $derived(agent.id.replace(/[^A-Za-z0-9_-]/g, '-'));
   const helpId = $derived(`agent-help-${key}`);
   const detailId = $derived(`agent-detail-${key}`);
   const help = $derived(
-    agent.status === 'notConnected' && !pending
-      ? 'Turning this on sets up remote control for this agent.'
-      : ''
+    agent.readOnly
+      ? 'Share Codex history and live output with paired devices.'
+      : agent.status === 'notConnected' && !pending
+        ? 'Turning this on sets up remote control for this agent.'
+        : ''
   );
   const detail = $derived.by(() => {
     if (error) return error;
@@ -110,30 +117,30 @@
           <span class="agent-status">{statusLabel}</span>
         </Badge>
         {#if agent.profile}<span>Profile {agent.profile}</span>{/if}
-        {#if bridgeState && agent.bridge}
+        {#if appServerState && agent.appServer}
           <div class="agent-meta" aria-live="polite">
-            <span>{bridgeState.status}</span>
-            {#if agent.bridge.detail}<span>{agent.bridge.detail}</span>{/if}
-            {#if bridgeState.action}
+            <span>{appServerState.status}</span>
+            {#if agent.appServer.detail}<span>{agent.appServer.detail}</span>{/if}
+            {#if appServerState.action}
               <Button
                 size="sm"
                 variant="secondary"
                 disabled={busy}
-                onclick={() => onBridgeAction(agent)}
+                onclick={() => onAppServerAction(agent)}
               >
-                {bridgeState.action}
+                {appServerState.action}
               </Button>
             {/if}
           </div>
           <details>
-            <summary>Bridge versions</summary>
+            <summary>DSH App Server versions</summary>
             <dl class="identity-details">
               <dt>Bundled</dt>
-              <dd>{agent.bridge.bundledVersion}</dd>
+              <dd>{agent.appServer.bundledVersion}</dd>
               <dt>Installed</dt>
-              <dd>{agent.bridge.installedVersion ?? 'Unavailable'}</dd>
+              <dd>{agent.appServer.installedVersion ?? 'Unavailable'}</dd>
               <dt>Running</dt>
-              <dd>{agent.bridge.runningVersion ?? 'Unavailable'}</dd>
+              <dd>{agent.appServer.runningVersion ?? 'Unavailable'}</dd>
             </dl>
           </details>
         {/if}
@@ -145,13 +152,22 @@
       </div>
     </div>
     <div class="agent-control">
-      <Switch
-        checked={agent.remoteEnabled}
-        {disabled}
-        onCheckedChange={(enabled) => onToggle(agent, enabled)}
-        aria-label={`Remote control for ${agent.label}`}
-        aria-describedby={describedBy}
-      />
+      {#if agent.readOnly && (!agent.remoteEnabled || agent.status !== 'ready')}
+        <Button variant="secondary" size="sm" disabled={busy} onclick={() => onConnectCodex(agent)}>
+          Connect Codex
+        </Button>
+      {/if}
+      {#if !agent.readOnly || agent.remoteEnabled}
+        <Switch
+          checked={agent.remoteEnabled}
+          {disabled}
+          onCheckedChange={(enabled) => onToggle(agent, enabled)}
+          aria-label={agent.readOnly
+            ? `Share sessions for ${agent.label}`
+            : `Remote control for ${agent.label}`}
+          aria-describedby={describedBy}
+        />
+      {/if}
     </div>
   </div>
 
