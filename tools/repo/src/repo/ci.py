@@ -83,7 +83,7 @@ def plan(root: Path, paths: list[str]) -> dict:
             # through the explicit heavy Android workflow.
             pass
         elif path.startswith("contracts/client-environment/"):
-            owners |= {"core", "host"}
+            owners.add("core")
         elif path.startswith(("proto/", "tests/fixtures/")):
             owners |= shared
         elif path in ("Cargo.toml", "Cargo.lock"):

@@ -226,7 +226,11 @@ impl AuthenticatedResponder {
         identity: &HybridIdentity,
         payload: &[u8],
     ) -> Result<(EstablishedHandshake, Vec<u8>), CryptoError> {
-        if !self.peer.fingerprint().eq_ignore_ascii_case(pinned_fingerprint) {
+        if !self
+            .peer
+            .fingerprint()
+            .eq_ignore_ascii_case(pinned_fingerprint)
+        {
             return Err(CryptoError::FingerprintMismatch);
         }
         check_payload(payload, IDENTITY_HEADER_LEN + TAG_LEN)?;

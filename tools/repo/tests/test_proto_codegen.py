@@ -190,5 +190,5 @@ def test_check_detects_stale_transport_profile_artifact(tmp_path):
     run(runner, out, root)
     generated = root / "proto/v1/bindings/js/transport-profiles.mjs"
     generated.write_text(generated.read_text() + "// drift\n")
-    with pytest.raises(RepoError, match="transport-profiles.js is stale"):
+    with pytest.raises(RepoError, match=r"transport-profiles\.mjs is stale"):
         run(runner, out, root, check=True)
