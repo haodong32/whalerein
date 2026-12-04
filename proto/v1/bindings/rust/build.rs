@@ -1,8 +1,14 @@
 fn main() {
     let proto = "../../whalerein.proto";
-    for entry in std::path::Path::new("../..").read_dir().expect("read protobuf directory") {
+    for entry in std::path::Path::new("../..")
+        .read_dir()
+        .expect("read protobuf directory")
+    {
         let path = entry.expect("read protobuf entry").path();
-        if path.extension().is_some_and(|extension| extension == "proto") {
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "proto")
+        {
             println!("cargo:rerun-if-changed={}", path.display());
         }
     }
