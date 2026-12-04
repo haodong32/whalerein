@@ -338,6 +338,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     struct EnvGuard {
         key: &'static str,
         previous: Option<std::ffi::OsString>,
@@ -345,8 +346,10 @@ mod tests {
 
     /// Environment-mutating tests must not interleave when libtest runs with
     /// more than one thread.
+    #[cfg(unix)]
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    #[cfg(unix)]
     impl EnvGuard {
         fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
             let previous = std::env::var_os(key);
@@ -361,6 +364,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for EnvGuard {
         fn drop(&mut self) {
             match self.previous.take() {
