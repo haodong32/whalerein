@@ -1,7 +1,7 @@
 # WhaleRein for DSH Architecture
 
-[Overview](../architecture.md) · [Shared Host](../../host/runtime/README.md) ·
-[Contract](harness-contract.md) · [Setup](../../host/dsh/README.md)
+[Overview](../architecture.md) · [Host](../../host/README.md) ·
+[Contract](harness-contract.md) · [DSH App Server](../../packages/dsh-app-server/README.md)
 
 ## DSH App Server
 
@@ -212,8 +212,8 @@ The DSH profile user layer is the only source of connection selection and
 parameters. `service` selects `whalerein_cloud`, `custom`, or `standalone`.
 `cloud_environment` is an internal deployment selector defaulting to production;
 ordinary settings expose no staging/local picker. `custom` contains a strict
-account-service definition and scoped system/file TLS settings. Standalone keeps
-its manual connection fields. See the [configuration contract](../../host/dsh/README.md#configuration).
+account-service definition and scoped system/file TLS settings. Standalone keeps its manual connection fields; see [Host](../../host/README.md)
+and [DSH App Server](../../packages/dsh-app-server/README.md).
 
 `src/service-config.js` validates these values and constructs an immutable
 in-memory snapshot for the shared Host resolver and packaged official catalog.

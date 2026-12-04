@@ -95,15 +95,19 @@ sidebar, and narrower Catalyst windows fall back to the sheet.
 
 The sheet and sidebar share `SessionSwitcherContent`, so both list authorized
 Hosts and the selected Host's sessions with the same states, selection
-checkmarks and actions. During the current app run, the switcher retains the
-last Host list and each visited Host's sessions, so reopening it or returning to
-a Host displays those lists immediately. Pull to refresh requests current data;
-when refresh fails, the previous list remains visible with an error and retry.
-Tapping a session replaces the root conversation (and dismisses the sheet when open).
-The sheet toolbar and sidebar header offer a new-session button when the
-selected Host supports creation. Adding a Host remains available in Settings.
-The sidebar uses a native sidebar list over `.regularMaterial` and has no Close
-control; the sheet keeps its Close control. Settings
+checkmarks and actions. The switcher is sessions-first: the current Host is a
+compact `Menu` picker row above the list; sessions are grouped by workspace
+(`cwd` basename, skipped when a Host has only one workspace) with one-line rows
+showing running state, title and relative/short last-active time. During the
+current app run, the switcher retains the last Host list and each visited Host's
+sessions, so reopening it or returning to a Host displays those lists
+immediately. Pull to refresh requests current data; when refresh fails, the
+previous list remains visible with an error and retry. Tapping a session
+replaces the root conversation (and dismisses the sheet when open). The sheet
+toolbar and sidebar header offer a new-session button when the selected Host
+supports creation. Adding a Host remains available in Settings. The compact
+switcher uses a plain list with a Close control; the wide sidebar uses a native
+sidebar list over `.regularMaterial` without Close. Settings
 (`conversation.settings`) is available from the toolbar, and diagnostics is
 available in Settings.
 Forget and revoke return to the invitation flow and clear the conversation and
@@ -180,34 +184,11 @@ deployment baseline.
 (invitation URI, Host, session) for the `Integration` plan. It exposes a
 token-protected loopback control API for fresh invitations, fixture events,
 Access restarts, and separate broker stop/start so transport loss can be tested
-while HTTPS stays reachable. See its README for the exact environment variables,
-lifecycle and limitations. It is intentionally local-only: hosted GitHub macOS
-runners cannot run the Docker service stack.
-
-The `iOS` workflow schedules this plan nightly and exposes it as the
-`integration` manual-dispatch suite; `./repo test ios-integration` starts and
-tears down the fixture stack itself. The job uses
-`vars.WHALEREIN_IOS_STACK_RUNNER` and defaults to `macos-15`, which has no Docker
-daemon. Until a self-hosted macOS runner with Docker and Xcode is registered in
-that repository variable, the scheduled integration job is expected to fail its
-Docker preflight; that is a repository-runner setting, not a workflow secret.
-
-`ContractParityTests/testLocalStackParity` remains a skip in the Unit plan even
-when `WHALEREIN_LOCAL_STACK=1`, because it throws before doing any comparison.
-The live contract comparison is instead owned by the `WhaleReinIntegrationTests`
-cases in the `Integration` plan against the stack that `ios-integration`
-provisions. Converting the placeholder into an executable comparison needs a
-client-test change with injected stack state; it is not reachable from CI
-configuration alone and is not counted as coverage here.
-
-The session switcher is sessions-first. The current Host is a single compact
-picker row (a native `Menu`) above the list; sessions are grouped by workspace
-(`cwd`'s last path component) with folder section headers, and each row is one
-line: running state, title, and a last-active time rendered by the system
-(`Text(date, style: .relative)`, or a short absolute date after seven days).
-Grouping is skipped when a Host has only one workspace. The compact switcher
-uses a plain list for density; the wide sidebar keeps the native sidebar list
-style.
+while HTTPS stays reachable. See [tools/ios-stack/README.md](../tools/ios-stack/README.md)
+for variables and lifecycle, and [CI test tiers](testing.md#ci-test-tiers) for
+self-hosted runner configuration (`WHALEREIN_IOS_STACK_RUNNER`). Live contract
+comparison lives in `WhaleReinIntegrationTests` (`ContractParityTests/testLocalStackParity`
+stays skipped in the Unit plan).
 
 ## Client configuration
 
@@ -266,13 +247,6 @@ verified in this environment.
 ids against live updates, maps Source `deliveryModes`
 (`start_if_idle`/`steer`/`enqueue_after_run`) and `interrupt` without inventing
 support, and treats Core's authoritative `state` event as the online signal.
-The requested commands are:
-
-```bash
-./repo test ios-unit
-./repo test ios-integration
-./repo test ios-ui
-```
 
 ## Composer submissions
 
@@ -313,16 +287,10 @@ depend on a debug-only shortcut.
 
 ## CI
 
-`.github/workflows/ios.yml` reports a lightweight `iOS gate` on every ordinary
-PR revision. Add `run-full-ci` to build and test affected iOS inputs for that
-revision; only the label event requests this work, so remove and re-add it after
-a new push. The build inputs include `apps/ios/`, the binding crate, Core,
-protocol definitions and Rust manifests. Requested verification builds the
-XCFramework and test products once, then runs the `Unit` and complete `UI` plans
-on macOS and uploads result bundles. A lightweight gate success is not iOS test
-evidence. Main pushes, merge queue and nightly runs also run full verification;
-manual dispatch accepts `unit`, `smoke` or `full`.
-See [CI test tiers](testing.md#ci-test-tiers) for timing and revision rules.
+`.github/workflows/ios.yml` reports a lightweight `iOS gate` on ordinary PRs
+(not iOS test evidence). Full `Unit` + `UI` verification runs on `run-full-ci`,
+`main` pushes, nightly and manual dispatch (`unit`, `smoke`, `full`,
+`integration`). See [CI test tiers](testing.md#ci-test-tiers).
 
 ## Security and accessibility
 
@@ -357,23 +325,9 @@ system light and dark appearance. Status is never conveyed by color alone.
 ### Color conventions
 
 Follow Apple's [Color guidelines](https://developer.apple.com/design/human-interface-guidelines/color)
-when choosing colors and materials:
-
-- Choose dynamic system colors by their semantic roles for primary content,
-  secondary explanations, and placeholder text. Check readability in light,
-  dark, and increased-contrast appearances.
-- Use the app accent color selectively for interactions or states that benefit
-  from emphasis, and keep its meaning consistent across similar contexts.
-- Convey selections, errors, warnings, and success with text or symbols as well
-  as color. Use status colors consistently and preserve sufficient contrast.
-- Prefer neutral labels and symbols on Liquid Glass. When a primary action
-  needs emphasis, color its glass background and keep the label legible.
-
-WhaleRein uses the primary label color for selection-list option text and a
-checkmark for the current selection. Standalone actions such as Reload use the
-app accent color. In the composer, ordinary controls use system semantic colors
-and Send uses the accent color as the primary action. These are project
-conventions that apply Apple's general guidance to these interfaces.
+with semantic dynamic colors, neutral labels on Liquid Glass, primary label +
+checkmark for selection-list options, and the app accent color reserved for
+primary/standalone actions (Send, Reload).
 
 ## Session questions
 
@@ -403,10 +357,8 @@ Swift. The question fixture appears only when the app is launched with
 - The local development host may not have an iOS 18 Simulator runtime; the
   deployment target is still 18.0 while Simulator evidence records the installed
   runtime. There is no physical iPad or iPhone evidence.
-- Mac Catalyst has compile/link, launch, screenshot and resize evidence with
-  signing disabled. A 1000 pt wide window showed the sidebar and a 550 pt window
-  fell back to the compact switcher. The Unit and UI plans run on the iOS
-  Simulator, not Catalyst, and no signed Mac distribution exists.
+- Mac Catalyst builds and runs with signing disabled, but `Unit`/`UI` CI plans
+  run on the iOS Simulator and no signed Mac distribution exists.
 - The loopback stack is plaintext HTTP/MQTT with a FakeDSH fixture and one
   session. It does not establish TLS, multi-Host or real source persistence.
 - Textual is not adopted in the first baseline. Committed assistant text uses

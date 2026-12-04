@@ -10,7 +10,7 @@
 | Troubleshooting | [Failure diagnosis](troubleshooting.md) |
 | Security | [Trust, credentials, revocation](security.md) |
 | Protocol | [Binding layout](../proto/README.md), [wire contract](../proto/v1/WIRE.md), [protocol integration cases](../tests/integration/README.md#protocol) |
-| Deployment | [Server](../deploy/README.md), [plugin](../host/dsh/README.md), [attachment objects](operations/attachments.md), [attachment drills](operations/attachment-drills.md) |
+| Deployment | [Server](../deploy/README.md), [Host](../host/README.md), [attachment objects](operations/attachments.md), [attachment drills](operations/attachment-drills.md) |
 | Brand assets | [Logo, icons, and geometry spec](../assets/brand/README.md) |
 
 - [Live conversation streaming](streaming.md): preview ownership, history budgets and recovery.

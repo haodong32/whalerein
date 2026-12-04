@@ -1652,8 +1652,8 @@ drift:
 | Runtime | Committed artifact | Loaded through |
 |---|---|---|
 | Access (Go) | `proto/v1/bindings/go/transport_profiles_gen.go` | `whalereinv1.TransportProfileValuesFor` and `ValidateTransportProfiles` |
-| Host (Node) | `host/runtime/src/generated/transport-profiles.js` | `host/runtime/src/contracts/transport.js`, which re-exports the generated values |
-| Core (Rust) | `proto/v1/bindings/rust/src/transport_profiles.rs` | `transport_profile_values` and `validate_transport_profiles` |
+| JS / integration (Node) | `proto/v1/bindings/js/transport-profiles.mjs` | Imported directly by JS/integration drivers |
+| Core & Hub (Rust) | `proto/v1/bindings/rust/src/transport_profiles.rs` | `transport_profile_values` and `validate_transport_profiles` |
 
 Edit the JSON, then run `./repo proto`; never hand-edit a generated profile
 artifact.
@@ -1772,7 +1772,7 @@ The cutover is one coordinated hard cut to epoch 6:
   retired Host `.../live` topic fails explicitly with
   `protocol_version_incompatible` before business delivery. A mixed artifact
   set is not a supported release.
-- **Separate application version.** The application protocol is version 2 and the relay epoch remains 6.
+- **Separate application version.** The application protocol is version 1 and the relay epoch remains 6.
   The epoch is the transport cut: it changes the query ingress, removes the
   preview relay and watch renewal, and does not change the semantics of grants,
   keys, sessions, history, approvals or command identity. Existing pairing
