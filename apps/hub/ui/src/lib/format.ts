@@ -11,9 +11,6 @@ import {
 } from './bridge';
 
 export type Tone = 'neutral' | 'info' | 'success' | 'warning' | 'danger';
-export type RemoteAccessState =
-  'on' | 'off' | 'setup' | 'restart' | 'connecting' | 'degraded' | 'error';
-
 /**
  * One agent row: identity and switch state come from the control projection,
  * while every status and reason comes from the canonical runtime snapshot.
@@ -384,50 +381,6 @@ export function cloudStatusTone(state: CloudState): Tone {
     default:
       return 'neutral';
   }
-}
-
-/**
- * Cloud state comes from the runtime snapshot; mode, enrollment and restart are
- * configuration from the service settings projection.
- */
-export function remoteAccessState(
-  cloud: CloudState,
-  mode: ServiceMode | null,
-  enrolled: boolean,
-  restartRequired: boolean
-): RemoteAccessState {
-  if (mode === null) return 'off';
-  if (mode === 'cloud' && !enrolled) return 'setup';
-  // Configuration that needs a restart outranks both a stale ready runtime and
-  // a link the old process already stopped: the saved choice is not live yet.
-  if (restartRequired) return 'restart';
-  if (cloud === 'stopped') return 'error';
-  if (cloud === 'ready') return 'on';
-  if (cloud === 'connecting') return 'connecting';
-  if (cloud === 'degraded') return 'degraded';
-  // A Cloud selection that reports disabled is a mismatch, not a working
-  // connection: the saved choice says Cloud but the runtime never started the
-  // relay. Never fall through to On.
-  if (mode === 'cloud') return 'error';
-  return 'on';
-}
-
-export function remoteAccessLabel(state: RemoteAccessState): string {
-  if (state === 'on') return 'On';
-  if (state === 'off') return 'Off';
-  if (state === 'setup') return 'Setup needed';
-  if (state === 'restart') return 'Restart needed';
-  if (state === 'connecting') return 'Connecting';
-  if (state === 'degraded') return 'Degraded';
-  return 'Error';
-}
-
-export function remoteAccessTone(state: RemoteAccessState): Tone {
-  if (state === 'on') return 'success';
-  if (state === 'setup' || state === 'restart' || state === 'degraded') return 'warning';
-  if (state === 'connecting') return 'info';
-  if (state === 'error') return 'danger';
-  return 'neutral';
 }
 
 /** Short, user-facing description of one diagnostic record's layer. */

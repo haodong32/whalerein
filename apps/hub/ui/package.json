@@ -19,6 +19,7 @@
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",
     "@whalerein/ui": "file:../../../packages/ui",
+    "bits-ui": "^2.21.0",
     "uqr": "^0.1.3"
   },
   "devDependencies": {

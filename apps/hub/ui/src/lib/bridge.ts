@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 
 /**
  * The only window-facing service contract. No credentials, paths or endpoints
@@ -115,29 +116,21 @@ export interface DiagnosticsEndpoint {
 export interface ServiceSettings {
   mode: ServiceMode;
   cloudEnvironment: CloudEnvironment;
-  configuredMode: string;
-  enrolled: boolean;
-  restartRequired: boolean;
+  allowEnvironmentSelection: boolean;
+  accountEmail: string | null;
+  standaloneRelay: string | null;
+  hostName: string | null;
+  hostId: string | null;
+  fingerprint: string | null;
   error?: string;
 }
 
-export interface CloudEnrollmentStart {
-  approvalUrl: string;
-  state: string;
-  error?: string;
+export interface SignInView {
+  state: 'idle' | 'waiting' | 'signedIn' | 'expired' | 'error';
+  url: string | null;
+  error: string | null;
 }
 
-export interface CloudEnrollmentStatus {
-  state: string;
-  approvalUrl?: string;
-  error?: string;
-}
-
-/**
- * Control projection for one agent. `list_sources` carries the switch state and
- * the control-side lifecycle; the runtime snapshot carries live status when the
- * agent is part of the runtime.
- */
 export type AppServerState = 'missing' | 'update' | 'restart' | 'unhealthy' | 'conflict' | 'ready';
 
 export interface DshAppServerHealth {
@@ -240,12 +233,6 @@ export interface PairingInfo {
   expiresAtUnixMs: number | null;
 }
 
-export interface CloudRecovery {
-  approvalUrl: string;
-  status: 'idle' | 'waiting' | 'recovered' | 'failed';
-  error: string | null;
-}
-
 export interface PairingStatus {
   state: PairingState;
   detail: string | null;
@@ -294,10 +281,18 @@ export interface HubBridge {
   decidePairing(claimId: string, approve: boolean): Promise<void>;
   diagnosticsEndpoint(): Promise<DiagnosticsEndpoint>;
   serviceSettings(): Promise<ServiceSettings>;
-  setServiceMode(mode: ServiceMode, cloudEnvironment: CloudEnvironment): Promise<ServiceSettings>;
-  beginCloudEnrollment(cloudEnvironment: CloudEnvironment): Promise<CloudEnrollmentStart>;
-  cloudEnrollmentStatus(): Promise<CloudEnrollmentStatus>;
-  restartHub(): Promise<void>;
+  switchServiceMode(mode: ServiceMode, cloudEnvironment: CloudEnvironment): Promise<void>;
+  setStandaloneRelay(address: string): Promise<void>;
+  beginCloudSignIn(): Promise<void>;
+  cancelCloudSignIn(): Promise<void>;
+  signInStatus(): Promise<SignInView>;
+  signOutCloud(): Promise<void>;
+  confirmNative(title: string, message: string): Promise<boolean>;
+  onConnectCodex(connect: (id: string) => void): Promise<() => void>;
+  onStateChanged(refresh: () => void): Promise<() => void>;
+  openAdvancedWindow(): Promise<void>;
+  exportDiagnostics(): Promise<boolean>;
+  openLogsFolder(): Promise<void>;
   openExternalUrl(url: string): Promise<void>;
   listSources(): Promise<SourceControl[]>;
   applyDshAppServer(id: string): Promise<DshAppServerSetup>;
@@ -307,17 +302,8 @@ export interface HubBridge {
   beginStandalonePairing(): Promise<PairingInfo>;
   cancelStandalonePairing(): Promise<void>;
   pairingStatus(): Promise<PairingStatus>;
-  beginCloudRecovery(): Promise<CloudRecovery>;
-  cloudRecoveryStatus(): Promise<CloudRecovery>;
   openPairingWindow(): Promise<void>;
-  closeWindow(label?: 'settings' | 'pairing'): Promise<void>;
-  quitHub(): Promise<void>;
-  /**
-   * Optional UI extension: the reviewed command list has no command for a manually
-   * entered device invitation. The Rust side may implement this name; when it does
-   * not, the form reports a safe remediation instead of breaking the window.
-   */
-  submitDeviceInvitation(invitation: string): Promise<void>;
+  closeWindow(label?: 'settings' | 'pairing' | 'advanced'): Promise<void>;
 }
 
 export const HUB_WINDOW_CLOSED_EVENT = 'whalerein:hub-window-closed';
@@ -333,7 +319,9 @@ export interface HubMockControl {
   readonly calls: BridgeCall[];
   setPairingState(state: PairingState, detail?: string | null): void;
   finishPairingClaim(): void;
-  setEnrollmentState(state: string, error?: string | null): void;
+  setSignInState(state: SignInView['state'], error?: string | null): void;
+  setNativeConfirmation(accepted: boolean): void;
+  setRemoteDisableUnavailable(): void;
   setCloudState(state: CloudState, message?: string | null): void;
   setNetwork(state: 'ok' | 'error'): void;
   setCodexSocketReady(): void;
@@ -405,7 +393,6 @@ export function safeDetail(error: unknown): string {
   return safeText(raw, 180) || 'The WhaleRein Hub service did not complete the request.';
 }
 
-const SERVICE_MODES = new Set<ServiceMode>(['cloud', 'standalone']);
 const CLOUD_ENVIRONMENTS = new Set<CloudEnvironment>(['local', 'staging', 'production']);
 const CLOUD_STATES = new Set<CloudState>([
   'disabled',
@@ -445,12 +432,14 @@ const ERROR_LAYERS = new Set<ErrorLayer>([
   'other'
 ]);
 const PAIRING_STATES = new Set<PairingState>(['idle', 'waiting', 'paired', 'expired', 'error']);
-const RECOVERY_STATES = new Set<CloudRecovery['status']>([
+const SIGN_IN_STATES = new Set<SignInView['state']>([
   'idle',
   'waiting',
-  'recovered',
-  'failed'
+  'signedIn',
+  'expired',
+  'error'
 ]);
+const HUB_STATE_CHANGED = 'hub-state-changed';
 
 function pick(value: Record<string, unknown>, ...names: string[]): unknown {
   for (const name of names) if (name in value) return value[name];
@@ -478,46 +467,49 @@ function safeHttpUrl(raw: unknown): string {
   if (!value) return '';
   try {
     const url = new URL(value);
-    if ((url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password)
+    if (
+      (url.protocol === 'https:' || (url.protocol === 'http:' && url.hostname === '127.0.0.1')) &&
+      !url.username &&
+      !url.password
+    )
       return url.toString();
   } catch {
-    // An unusable approval URL is dropped instead of rendered.
+    // An unusable sign-in URL is dropped instead of rendered.
   }
   return '';
 }
 
+const RELAY_ADDRESS = /^[a-z0-9.:[\]_-]+:\d{1,5}$/i;
+
 function projectServiceSettings(raw: unknown): ServiceSettings {
   const value = (raw ?? {}) as Record<string, unknown>;
-  const mode = SERVICE_MODES.has(value.mode as ServiceMode)
-    ? (value.mode as ServiceMode)
-    : 'standalone';
+  const allowEnvironmentSelection = value.allowEnvironmentSelection === true;
+  const relay = value.standaloneRelay;
   return {
-    mode,
-    cloudEnvironment: CLOUD_ENVIRONMENTS.has(value.cloudEnvironment as CloudEnvironment)
-      ? (value.cloudEnvironment as CloudEnvironment)
-      : 'local',
-    configuredMode: safeText(value.configuredMode, 48) || mode,
-    enrolled: value.enrolled === true,
-    restartRequired: value.restartRequired === true,
+    mode: value.mode === 'standalone' ? 'standalone' : 'cloud',
+    cloudEnvironment:
+      allowEnvironmentSelection &&
+      CLOUD_ENVIRONMENTS.has(value.cloudEnvironment as CloudEnvironment)
+        ? (value.cloudEnvironment as CloudEnvironment)
+        : 'production',
+    allowEnvironmentSelection,
+    accountEmail: safeText(value.accountEmail, 254) || null,
+    standaloneRelay: typeof relay === 'string' && RELAY_ADDRESS.test(relay) ? relay : null,
+    hostName: safeText(value.hostName, 255) || null,
+    hostId: ownerId(value.hostId),
+    fingerprint: safeText(value.fingerprint, 128) || null,
     error: safeText(value.error, 200) || undefined
   };
 }
 
-function projectEnrollmentStart(raw: unknown): CloudEnrollmentStart {
+function projectSignInView(raw: unknown): SignInView {
   const value = (raw ?? {}) as Record<string, unknown>;
   return {
-    approvalUrl: safeHttpUrl(value.approvalUrl),
-    state: safeText(value.state, 32).toLowerCase() || 'waiting',
-    error: safeText(value.error, 200) || undefined
-  };
-}
-
-function projectEnrollmentStatus(raw: unknown): CloudEnrollmentStatus {
-  const value = (raw ?? {}) as Record<string, unknown>;
-  return {
-    state: safeText(value.state, 32).toLowerCase() || 'waiting',
-    approvalUrl: safeHttpUrl(value.approvalUrl) || undefined,
-    error: safeText(value.error, 200) || undefined
+    state: SIGN_IN_STATES.has(value.state as SignInView['state'])
+      ? (value.state as SignInView['state'])
+      : 'idle',
+    url: safeHttpUrl(value.url) || null,
+    error: safeText(value.error, 200) || null
   };
 }
 
@@ -734,17 +726,6 @@ function projectPairingStatus(raw: unknown): PairingStatus {
   };
 }
 
-function projectRecovery(raw: unknown): CloudRecovery {
-  const value = (raw ?? {}) as Record<string, unknown>;
-  return {
-    approvalUrl: safeHttpUrl(value.approvalUrl),
-    status: RECOVERY_STATES.has(value.status as CloudRecovery['status'])
-      ? (value.status as CloudRecovery['status'])
-      : 'idle',
-    error: safeText(value.error, 200) || null
-  };
-}
-
 function ownerId(value: unknown): string | null {
   return typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value) ? value : null;
 }
@@ -848,21 +829,44 @@ function createTauriBridge(): HubBridge {
     async serviceSettings() {
       return projectServiceSettings(await invoke<unknown>('service_settings'));
     },
-    async setServiceMode(mode, cloudEnvironment) {
-      return projectServiceSettings(
-        await invoke<unknown>('set_service_mode', { mode, cloudEnvironment })
-      );
+    async switchServiceMode(mode, cloudEnvironment) {
+      await invoke('switch_service_mode', { mode, cloudEnvironment });
     },
-    async beginCloudEnrollment(cloudEnvironment) {
-      return projectEnrollmentStart(
-        await invoke<unknown>('begin_cloud_enrollment', { cloudEnvironment })
-      );
+    async setStandaloneRelay(address) {
+      await invoke('set_standalone_relay', { address });
     },
-    async cloudEnrollmentStatus() {
-      return projectEnrollmentStatus(await invoke<unknown>('cloud_enrollment_status'));
+    async beginCloudSignIn() {
+      await invoke('begin_cloud_sign_in');
     },
-    async restartHub() {
-      await invoke('restart_hub_app');
+    async cancelCloudSignIn() {
+      await invoke('cancel_cloud_sign_in');
+    },
+    async signInStatus() {
+      return projectSignInView(await invoke('sign_in_status'));
+    },
+    async signOutCloud() {
+      await invoke('sign_out_cloud');
+    },
+    async confirmNative(title, message) {
+      return invoke<boolean>('confirm_native', { title, message });
+    },
+    async onConnectCodex(connect) {
+      return listen<string>('hub-connect-codex', ({ payload }) => {
+        if (typeof payload === 'string' && payload.length > 0 && payload.length <= 256)
+          connect(payload);
+      });
+    },
+    async onStateChanged(refresh) {
+      return listen(HUB_STATE_CHANGED, refresh);
+    },
+    async openAdvancedWindow() {
+      await invoke('open_advanced_window');
+    },
+    async exportDiagnostics() {
+      return invoke<boolean>('export_diagnostics');
+    },
+    async openLogsFolder() {
+      await invoke('open_logs_folder');
     },
     async openExternalUrl(url) {
       await invoke('open_external_url', { url });
@@ -897,34 +901,12 @@ function createTauriBridge(): HubBridge {
     async pairingStatus() {
       return projectPairingStatus(await invoke<unknown>('pairing_status'));
     },
-    async beginCloudRecovery() {
-      return projectRecovery(await invoke<unknown>('begin_cloud_recovery'));
-    },
-    async cloudRecoveryStatus() {
-      return projectRecovery(await invoke<unknown>('cloud_recovery_status'));
-    },
     async openPairingWindow() {
       await invoke('open_pairing_window');
     },
     async closeWindow(label) {
-      const target = label ?? (window.location.hash.includes('pairing') ? 'pairing' : 'settings');
+      const target = label ?? 'settings';
       await invoke('close_window', { label: target });
-    },
-    async quitHub() {
-      await invoke('quit_hub');
-    },
-    async submitDeviceInvitation(invitation) {
-      try {
-        await invoke('submit_device_invitation', { invitation });
-      } catch (error) {
-        const message = String((error as { message?: unknown } | null)?.message ?? error ?? '');
-        if (/not found|unknown command|not allowed/i.test(message)) {
-          throw new HubBridgeError(
-            'This Hub build does not accept a typed device invitation yet. Use the invitation shown above.'
-          );
-        }
-        throw error;
-      }
     }
   };
 }
@@ -950,10 +932,11 @@ type Scenario =
   | 'cloud'
   | 'cloud-disabled'
   | 'host-source'
-  | 'cloud-unenrolled'
-  | 'cloud-restart'
-  | 'enrollment-error'
-  | 'unconfigured'
+  | 'signed-out'
+  | 'session-expired'
+  | 'sign-in-error'
+  | 'standalone-unset'
+  | 'standalone'
   | 'empty'
   | 'loading'
   | 'network-error'
@@ -983,10 +966,11 @@ const SCENARIOS = new Set<Scenario>([
   'cloud',
   'cloud-disabled',
   'host-source',
-  'cloud-unenrolled',
-  'cloud-restart',
-  'enrollment-error',
-  'unconfigured',
+  'signed-out',
+  'session-expired',
+  'sign-in-error',
+  'standalone-unset',
+  'standalone',
   'empty',
   'loading',
   'network-error',
@@ -1427,9 +1411,9 @@ function demoAgents(scenario: Scenario): MockAgent[] {
   }
   if (
     scenario === 'cloud' ||
-    scenario === 'cloud-unenrolled' ||
-    scenario === 'cloud-restart' ||
-    scenario === 'enrollment-error'
+    scenario === 'signed-out' ||
+    scenario === 'session-expired' ||
+    scenario === 'sign-in-error'
   ) {
     for (const agent of agents) {
       if (agent.id === 'codex_studio') agent.label = 'Codex · Design workstation';
@@ -1440,59 +1424,19 @@ function demoAgents(scenario: Scenario): MockAgent[] {
   return agents;
 }
 
-function initialServiceSettings(scenario: Scenario): ServiceSettings {
-  if (scenario === 'cloud' || scenario === 'cloud-disabled') {
-    return {
-      mode: 'cloud',
-      cloudEnvironment: 'production',
-      configuredMode: 'cloud',
-      enrolled: true,
-      restartRequired: false
-    };
-  }
-  if (scenario === 'degraded' || scenario === 'connecting') {
-    return {
-      mode: 'cloud',
-      cloudEnvironment: 'production',
-      configuredMode: 'cloud',
-      enrolled: true,
-      restartRequired: false
-    };
-  }
-  if (scenario === 'cloud-unenrolled' || scenario === 'enrollment-error') {
-    return {
-      mode: 'standalone',
-      cloudEnvironment: 'staging',
-      configuredMode: 'cloud',
-      enrolled: false,
-      restartRequired: false
-    };
-  }
-  if (scenario === 'cloud-restart') {
-    return {
-      mode: 'standalone',
-      cloudEnvironment: 'staging',
-      configuredMode: 'cloud',
-      enrolled: true,
-      restartRequired: true
-    };
-  }
-  if (scenario === 'unconfigured') {
-    return {
-      mode: 'standalone',
-      cloudEnvironment: 'local',
-      configuredMode: 'unconfigured',
-      enrolled: false,
-      restartRequired: false
-    };
-  }
-  return {
-    mode: 'standalone',
-    cloudEnvironment: 'local',
-    configuredMode: 'standalone',
-    enrolled: true,
-    restartRequired: false
-  };
+function initialServiceSettings(scenario: Scenario, debug: boolean): ServiceSettings {
+  const signedIn = ['cloud', 'cloud-disabled', 'degraded', 'connecting'].includes(scenario);
+  const standalone = scenario === 'standalone' || scenario === 'standalone-unset';
+  return projectServiceSettings({
+    mode: standalone ? 'standalone' : 'cloud',
+    cloudEnvironment: debug ? 'staging' : 'production',
+    allowEnvironmentSelection: debug,
+    accountEmail: signedIn ? 'operator@example.test' : null,
+    standaloneRelay: scenario === 'standalone' ? 'relay.example.test:1883' : null,
+    hostName: 'Studio Mac',
+    hostId: 'host-test-1',
+    fingerprint: 'A4F29C0188E37B1D'
+  });
 }
 
 interface MockCloud {
@@ -1503,7 +1447,7 @@ interface MockCloud {
 }
 
 function initialCloud(scenario: Scenario): MockCloud {
-  if (scenario === 'cloud' || scenario === 'cloud-restart') {
+  if (scenario === 'cloud' || scenario === 'standalone') {
     return {
       state: 'ready',
       authority: 'cloud:northwind:design',
@@ -1549,15 +1493,11 @@ function initialCloud(scenario: Scenario): MockCloud {
     return {
       state: 'stopped',
       authority: 'Studio Mac',
-      lastError: mockError(
-        'runtime_stopped',
-        'runtime',
-        'The local service stopped. Restart WhaleRein Hub from the footer, then try again.'
-      ),
+      lastError: mockError('runtime_stopped', 'runtime', 'The local service stopped.'),
       reconnects: 0
     };
   }
-  if (scenario === 'unconfigured') {
+  if (scenario === 'standalone-unset') {
     return { state: 'disabled', authority: null, lastError: null, reconnects: 0 };
   }
   return {
@@ -1600,35 +1540,7 @@ function initialRecentErrors(scenario: Scenario): RecentError[] {
   ];
 }
 
-const MOCK_SERVICE_KEY = 'whalerein-hub.mock-service';
 const MOCK_DIAGNOSTICS_ENDPOINT = '127.0.0.1:39471';
-
-function readMockService(): { settings: ServiceSettings; configured: boolean } | null {
-  try {
-    const raw = window.sessionStorage.getItem(MOCK_SERVICE_KEY);
-    if (!raw) return null;
-    const value = JSON.parse(raw) as Record<string, unknown>;
-    const stored = (value.settings ?? {}) as Record<string, unknown>;
-    if (!SERVICE_MODES.has(stored.mode as ServiceMode)) return null;
-    if (!CLOUD_ENVIRONMENTS.has(stored.cloudEnvironment as CloudEnvironment)) return null;
-    return {
-      settings: {
-        mode: stored.mode as ServiceMode,
-        cloudEnvironment: stored.cloudEnvironment as CloudEnvironment,
-        configuredMode:
-          typeof stored.configuredMode === 'string'
-            ? stored.configuredMode
-            : (stored.mode as string),
-        enrolled: stored.enrolled === true,
-        restartRequired: stored.restartRequired === true,
-        error: typeof stored.error === 'string' ? stored.error : undefined
-      },
-      configured: value.configured === true
-    };
-  } catch {
-    return null;
-  }
-}
 
 function createMockBridge(): HubBridge & { control: HubMockControl } {
   const params = new URLSearchParams(window.location.search);
@@ -1660,12 +1572,14 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
                   : null
         }
       : null;
-  const persisted = params.has('scenario') ? null : readMockService();
-  let service = persisted?.settings ?? initialServiceSettings(scenario);
-  let configured = persisted?.configured ?? scenario !== 'unconfigured';
-  let enrollmentState = 'idle';
-  let enrollmentError: string | null = null;
-  let enrollmentApprovalUrl = '';
+  const service = initialServiceSettings(scenario, params.get('debug') === '1');
+  let signIn = projectSignInView({ state: scenario === 'session-expired' ? 'expired' : 'idle' });
+  let nativeConfirmation = true;
+  let remoteDisableUnavailable = false;
+
+  function notify() {
+    window.dispatchEvent(new Event(HUB_STATE_CHANGED));
+  }
   let sourceHoldRemaining = 0;
   let sourceHoldDelayMs = 0;
   let discoveryFailure = false;
@@ -1828,21 +1742,6 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
     return { ...service };
   }
 
-  function persistService() {
-    try {
-      window.sessionStorage.setItem(
-        MOCK_SERVICE_KEY,
-        JSON.stringify({ settings: service, configured })
-      );
-    } catch {
-      // Persistence is optional in the test harness.
-    }
-  }
-
-  function activeModeFromConfigured(): ServiceMode {
-    return service.configuredMode === 'cloud' ? 'cloud' : 'standalone';
-  }
-
   const bridge: HubBridge = {
     async runtimeSnapshot() {
       record('runtime_snapshot');
@@ -1903,82 +1802,86 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
       ensureNetwork();
       return cloneService();
     },
-    async setServiceMode(mode, cloudEnvironment) {
-      record('set_service_mode', { mode, cloudEnvironment });
-      await wait();
+    async switchServiceMode(mode, cloudEnvironment) {
+      record('switch_service_mode', { mode, cloudEnvironment });
       ensureNetwork();
-      const modeChanged = mode !== service.mode;
-      const environmentChanged = mode === 'cloud' && cloudEnvironment !== service.cloudEnvironment;
+      if (!service.allowEnvironmentSelection && cloudEnvironment !== 'production')
+        throw new HubBridgeError('Cloud is locked to Production.');
+      if (cloudEnvironment !== service.cloudEnvironment) {
+        service.accountEmail = null;
+        signIn = projectSignInView({ state: 'idle' });
+      }
+      service.mode = mode;
       service.cloudEnvironment = cloudEnvironment;
-      service.configuredMode = mode;
-      configured = true;
-      if (modeChanged || environmentChanged) service.restartRequired = true;
-      if (modeChanged) service.enrolled = false;
-      persistService();
-      return cloneService();
+      cloud = initialCloud(
+        mode === 'standalone' && service.standaloneRelay
+          ? 'standalone'
+          : mode === 'cloud' && service.accountEmail
+            ? 'cloud'
+            : 'signed-out'
+      );
+      notify();
     },
-    async beginCloudEnrollment(cloudEnvironment) {
-      record('begin_cloud_enrollment', { cloudEnvironment });
-      await wait();
+    async setStandaloneRelay(address) {
+      record('set_standalone_relay', { address });
       ensureNetwork();
-      if (scenario === 'enrollment-error') {
-        enrollmentState = 'error';
-        enrollmentError = 'Cloud enrollment is not available for this Hub build.';
-        return {
-          approvalUrl: '',
-          state: enrollmentState,
-          error: enrollmentError
-        };
-      }
-      enrollmentState = 'waiting';
-      enrollmentError = null;
-      enrollmentApprovalUrl = `https://console.test/enroll?environment=${cloudEnvironment}&state=test-state`;
-      return {
-        approvalUrl: enrollmentApprovalUrl,
-        state: enrollmentState
-      };
+      if (address && !RELAY_ADDRESS.test(address))
+        throw new HubBridgeError('Enter a valid relay address.');
+      service.standaloneRelay = address || null;
+      cloud = initialCloud(address ? 'standalone' : 'standalone-unset');
+      notify();
     },
-    async cloudEnrollmentStatus() {
-      record('cloud_enrollment_status');
-      await wait();
+    async beginCloudSignIn() {
+      record('begin_cloud_sign_in');
       ensureNetwork();
-      if (enrollmentState === 'approved') {
-        service.enrolled = true;
-        // The real Host persists the credential and requires a restart before
-        // the Cloud connection becomes active.
-        service.restartRequired = true;
-        persistService();
-      }
-      return {
-        state: enrollmentState,
-        approvalUrl: enrollmentApprovalUrl || undefined,
-        error: enrollmentError ?? undefined
-      };
+      signIn =
+        scenario === 'sign-in-error'
+          ? projectSignInView({ state: 'error', error: 'Sign-in timed out. Try again.' })
+          : projectSignInView({
+              state: 'waiting',
+              url: 'https://identity.example.test/activate'
+            });
+      if (signIn.url) record('open_browser', { url: signIn.url });
+      notify();
     },
-    async restartHub() {
-      record('restart_hub_app');
-      await wait();
-      ensureNetwork();
-      service.mode = activeModeFromConfigured();
-      service.configuredMode = service.mode;
-      service.restartRequired = false;
-      configured = true;
-      if (service.mode === 'cloud' && service.enrolled) {
-        cloud = {
-          state: 'ready',
-          authority: 'cloud:northwind:design',
-          lastError: null,
-          reconnects: cloud.reconnects
-        };
-      } else {
-        cloud = {
-          state: 'disabled',
-          authority: 'Studio Mac',
-          lastError: null,
-          reconnects: 0
-        };
-      }
-      persistService();
+    async cancelCloudSignIn() {
+      record('cancel_cloud_sign_in');
+      signIn = projectSignInView({ state: 'idle', error: 'Sign-in cancelled.' });
+      notify();
+    },
+    async signInStatus() {
+      record('sign_in_status');
+      return { ...signIn };
+    },
+    async signOutCloud() {
+      record('sign_out_cloud');
+      service.accountEmail = null;
+      cloud = initialCloud('signed-out');
+      signIn = projectSignInView({ state: 'idle' });
+      notify();
+      if (remoteDisableUnavailable) record('alert_native', { title: 'Host disable unavailable' });
+    },
+    async confirmNative(title, message) {
+      record('confirm_native', { title, message });
+      return nativeConfirmation;
+    },
+    async onConnectCodex() {
+      return () => {};
+    },
+    async onStateChanged(refresh) {
+      window.addEventListener(HUB_STATE_CHANGED, refresh);
+      return () => window.removeEventListener(HUB_STATE_CHANGED, refresh);
+    },
+    async openAdvancedWindow() {
+      record('open_advanced_window');
+      window.location.hash = '#/advanced';
+    },
+    async exportDiagnostics() {
+      record('export_diagnostics');
+      return true;
+    },
+    async openLogsFolder() {
+      record('open_logs_folder');
     },
     async openExternalUrl(url) {
       record('open_external_url', { url });
@@ -2103,38 +2006,14 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
       if (!activePairing) return { state: 'idle', detail: null };
       return { state: pairingState, detail: safeText(pairingDetail, 200) || null };
     },
-    async beginCloudRecovery() {
-      return { approvalUrl: 'https://console.test/recover', status: 'waiting', error: null };
-    },
-    async cloudRecoveryStatus() {
-      return { approvalUrl: '', status: 'idle', error: null };
-    },
     async openPairingWindow() {
       record('open_pairing_window');
       window.location.hash = '#/pairing';
     },
     async closeWindow(label) {
-      const target = label ?? (window.location.hash.includes('pairing') ? 'pairing' : 'settings');
+      const target = label ?? 'settings';
       record('close_window', { label: target });
       window.dispatchEvent(new CustomEvent(HUB_WINDOW_CLOSED_EVENT));
-    },
-    async quitHub() {
-      record('quit_hub');
-      window.dispatchEvent(new CustomEvent(HUB_WINDOW_CLOSED_EVENT));
-    },
-    async submitDeviceInvitation(invitation) {
-      record('submit_device_invitation', { invitation });
-      ensureNetwork();
-      const code = invitation.trim();
-      if (!/^[A-Za-z0-9-]{4,64}$/.test(code)) {
-        throw new HubBridgeError('That invitation does not match the expected format.');
-      }
-      if (!activePairing) {
-        activePairing = true;
-        pairingState = 'waiting';
-      }
-      pairingState = 'paired';
-      pairingDetail = 'Device approved.';
     }
   };
 
@@ -2142,15 +2021,24 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
     calls,
     finishPairingClaim() {
       ownerClaims = [claimFixture];
+      notify();
     },
     setPairingState(state, detail = null) {
       activePairing = true;
       pairingState = state;
       pairingDetail = detail;
     },
-    setEnrollmentState(state, error = null) {
-      enrollmentState = state;
-      enrollmentError = error;
+    setSignInState(state, error = null) {
+      signIn = projectSignInView({ state, error });
+      service.accountEmail = state === 'signedIn' ? 'operator@example.test' : null;
+      cloud = initialCloud(state === 'signedIn' ? 'cloud' : 'signed-out');
+      notify();
+    },
+    setNativeConfirmation(accepted) {
+      nativeConfirmation = accepted;
+    },
+    setRemoteDisableUnavailable() {
+      remoteDisableUnavailable = true;
     },
     setCloudState(state, message = null) {
       cloud = {

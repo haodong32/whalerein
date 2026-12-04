@@ -328,6 +328,7 @@ func TestCredentialReplacementReturnsTheCredentialOnlyOnce(t *testing.T) {
 		Credential: external.IssuedCredential{
 			HostID: "host-1", MQTTURL: "mqtts://broker.test:8883",
 			Username: "host:host-1", Password: "new-secret",
+			NodeID: "node-1", Incarnation: "incarnation-1", AuthorityPublicKey: []byte{1, 2, 3},
 		},
 		State: "enrollment_ready", Revision: "2",
 	}}
@@ -357,10 +358,13 @@ func TestCredentialReplacementReturnsTheCredentialOnlyOnce(t *testing.T) {
 	}
 	var response struct {
 		Credential struct {
-			HostID   string `json:"hostId"`
-			MQTTURL  string `json:"mqttUrl"`
-			Username string `json:"username"`
-			Password string `json:"password"`
+			HostID             string `json:"hostId"`
+			MQTTURL            string `json:"mqttUrl"`
+			Username           string `json:"username"`
+			Password           string `json:"password"`
+			NodeID             string `json:"nodeId"`
+			Incarnation        string `json:"incarnation"`
+			AuthorityPublicKey string `json:"authorityPublicKey"`
 		} `json:"credential"`
 		State    string `json:"state"`
 		Revision string `json:"revision"`
@@ -370,6 +374,11 @@ func TestCredentialReplacementReturnsTheCredentialOnlyOnce(t *testing.T) {
 	}
 	if response.Credential.Password != "new-secret" || response.Credential.Username != "host:host-1" {
 		t.Fatalf("unexpected credential %+v", response.Credential)
+	}
+	if response.Credential.NodeID != "node-1" ||
+		response.Credential.Incarnation != "incarnation-1" ||
+		response.Credential.AuthorityPublicKey != "AQID" {
+		t.Fatal("replacement response omitted the node and authority metadata")
 	}
 	if response.State != "enrollment_ready" || response.Revision != "2" {
 		t.Fatalf("unexpected replacement metadata %+v", response)

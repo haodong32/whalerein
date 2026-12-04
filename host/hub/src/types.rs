@@ -177,6 +177,7 @@ pub enum OperationKind {
     ListSessions,
     CreateSession,
     ReadHistory,
+    ReadMessageReply,
     ReadState,
     Watch,
     Send,
@@ -199,9 +200,11 @@ pub enum OperationKind {
 impl OperationKind {
     pub fn required_right(&self) -> Option<Right> {
         match self {
-            Self::ListInstances | Self::ListSessions | Self::ReadHistory | Self::ReadState => {
-                Some(Right::Read)
-            }
+            Self::ListInstances
+            | Self::ListSessions
+            | Self::ReadHistory
+            | Self::ReadMessageReply
+            | Self::ReadState => Some(Right::Read),
             Self::CreateSession => Some(Right::Command),
             Self::Watch => Some(Right::Watch),
             Self::Send
@@ -226,6 +229,7 @@ impl OperationKind {
             Self::ListSessions => "list_sessions",
             Self::CreateSession => "create_session",
             Self::ReadHistory => "read_history",
+            Self::ReadMessageReply => "read_message_reply",
             Self::ReadState => "read_state",
             Self::Watch => "watch",
             Self::Send => "send",
@@ -630,6 +634,64 @@ pub enum NativeCommand {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     pub native_receipt: String,
+    /// Native identity of the message this command produced, when the source
+    /// can prove it. Omitted for commands that do not create a message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// Source locator for the same message. The exact-history read uses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_locator: Option<String>,
+    /// Content projection that owns the message identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection_id: Option<String>,
+}
+
+impl Receipt {
+    pub fn new(native_receipt: impl Into<String>) -> Self {
+        Self {
+            native_receipt: native_receipt.into(),
+            message_id: None,
+            source_locator: None,
+            projection_id: None,
+        }
+    }
+
+    pub fn with_message(
+        mut self,
+        message_id: impl Into<String>,
+        source_locator: impl Into<String>,
+        projection_id: impl Into<String>,
+    ) -> Self {
+        self.message_id = Some(message_id.into());
+        self.source_locator = Some(source_locator.into());
+        self.projection_id = Some(projection_id.into());
+        self
+    }
+}
+
+/// Evidence a source can return for one submitted message. The Hub never
+/// fabricates a committed identity: a missing or ambiguous answer is Uncertain.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum MessageReplyEvidence {
+    Pending,
+    Committed {
+        message_id: String,
+        source_locator: String,
+        projection_id: String,
+    },
+    InputRequired {
+        kinds: Vec<MessageInputKind>,
+    },
+    Uncertain,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageInputKind {
+    Approval,
+    Question,
+    Other,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -947,6 +1009,7 @@ mod tests {
             (OperationKind::ListInstances, "list_instances"),
             (OperationKind::ListSessions, "list_sessions"),
             (OperationKind::ReadHistory, "read_history"),
+            (OperationKind::ReadMessageReply, "read_message_reply"),
             (OperationKind::ReadState, "read_state"),
             (OperationKind::Watch, "watch"),
             (OperationKind::Send, "send"),
@@ -989,9 +1052,7 @@ mod tests {
             store: StoreKind::Isolated,
         };
         assert!(identity.same_incarnation(&identity.clone()));
-        let confirmed = ExecutionOutcome::Confirmed(Receipt {
-            native_receipt: "ok".into(),
-        });
+        let confirmed = ExecutionOutcome::Confirmed(Receipt::new("ok"));
         assert!(confirmed.is_confirmed());
         assert!(!confirmed.is_unknown());
         let unknown = ExecutionOutcome::Unknown { detail: "?".into() };

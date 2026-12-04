@@ -15,6 +15,7 @@ mod transport;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use tokio::sync::watch;
@@ -31,7 +32,7 @@ use whalerein_hub::runtime::{
 use whalerein_hub::transport::crypto::HostIdentity;
 use whalerein_hub::transport::mqtt;
 use whalerein_hub::transport::router::HostRouter;
-use whalerein_hub::{CatalogInstance, Hub, ServiceMode};
+use whalerein_hub::{AuthorityId, CatalogInstance, Hub, ServiceMode};
 
 use self::supervisor::SourceSupervisor;
 
@@ -59,18 +60,36 @@ fn install_logging(hub: &Hub) {
 /// Process-wide runtime. Construct it once during app setup.
 pub(crate) struct Runtime {
     hub: Arc<Hub>,
-    router: Option<Arc<HostRouter>>,
+    relay: Mutex<Relay>,
+    transition: tokio::sync::Mutex<()>,
+    stopped: AtomicBool,
     identity: Arc<HostIdentity>,
     diagnostics: Arc<Diagnostics>,
     metrics: Arc<HubMetrics>,
     supervisor: SourceSupervisor,
-    transport_shutdown: Option<watch::Sender<bool>>,
     started_at_unix_ms: i64,
-    /// True when a Cloud credential selected this Hub, even if the relay
-    /// transport could not be configured and no router exists.
-    cloud_selected: bool,
     startup_error: Mutex<Option<String>>,
     health: Mutex<Option<HealthServer>>,
+}
+
+#[derive(Default)]
+struct Relay {
+    router: Option<Arc<HostRouter>>,
+    shutdown: Option<watch::Sender<bool>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    rejected: Arc<AtomicBool>,
+    cloud_selected: bool,
+}
+
+impl Relay {
+    fn stop(&self) {
+        if let Some(sender) = &self.shutdown {
+            let _ = sender.send(true);
+        }
+        if let Some(router) = &self.router {
+            router.note_transport_stopped();
+        }
+    }
 }
 
 impl Runtime {
@@ -84,6 +103,7 @@ impl Runtime {
         identity: Arc<HostIdentity>,
         cloud: Option<BrokerCredential>,
         installation_id: &str,
+        standalone_relay: Option<&str>,
     ) -> Arc<Self> {
         // One subscriber owns stderr and the daily file for the process
         // lifetime. It must be installed before the runtime emits anything.
@@ -93,6 +113,7 @@ impl Runtime {
             identity,
             cloud,
             installation_id,
+            standalone_relay,
         ));
         logging::info(LogFields::new("runtime", "started"), "Hub runtime started");
         runtime
@@ -104,31 +125,10 @@ impl Runtime {
         identity: Arc<HostIdentity>,
         cloud: Option<BrokerCredential>,
         installation_id: &str,
+        standalone_relay: Option<&str>,
     ) -> Arc<Self> {
         let diagnostics = Arc::new(Diagnostics::new());
         let metrics = Arc::new(HubMetrics::new());
-        let transport = transport::start(
-            &hub,
-            &identity,
-            cloud.as_ref(),
-            installation_id,
-            &diagnostics,
-            &metrics,
-        );
-        let cloud_selected = cloud.is_some();
-        if let Some(router) = transport.router.as_ref() {
-            metrics.set_attachment_metrics(router.attachment_metrics());
-        }
-        if let Some(error) = &transport.error {
-            diagnostics.record_error(
-                "transport_configuration_failed",
-                ErrorLayer::Transport,
-                None::<String>,
-                error.clone(),
-            );
-            metrics.record_error();
-            metrics.set_recent_errors(diagnostics.len() as u64);
-        }
         let supervisor = SourceSupervisor::start(
             Arc::clone(&hub),
             Arc::clone(&diagnostics),
@@ -136,38 +136,18 @@ impl Runtime {
         );
         let runtime = Arc::new(Self {
             hub,
-            router: transport.router,
+            relay: Mutex::new(Relay::default()),
+            transition: tokio::sync::Mutex::new(()),
+            stopped: AtomicBool::new(false),
             identity,
             diagnostics,
             metrics,
             supervisor,
-            transport_shutdown: transport.shutdown,
             started_at_unix_ms: process_started_at_unix_ms(),
-            cloud_selected,
-            startup_error: Mutex::new(transport.error),
+            startup_error: Mutex::new(None),
             health: Mutex::new(None),
         });
-
-        if let (Some(router), Some(receiver), Some(config)) =
-            (runtime.router.clone(), transport.receiver, transport.config)
-        {
-            let weak = Arc::downgrade(&runtime);
-            let stopped = Arc::clone(&router);
-            tokio::spawn(async move {
-                if mqtt::run(router, config, receiver).await.is_err() {
-                    if let Some(runtime) = weak.upgrade() {
-                        // The transport error can name a broker endpoint, so
-                        // only its stable code reaches the snapshot.
-                        runtime.record_error(
-                            "transport_stopped",
-                            ErrorLayer::Transport,
-                            "the relay transport stopped; check the broker settings and credentials",
-                        );
-                    }
-                }
-                stopped.note_transport_stopped();
-            });
-        }
+        let _ = runtime.start_relay(cloud.as_ref(), standalone_relay, installation_id);
 
         // The diagnostic listener is started exactly once, before any window
         // can ask for its address. A failure is reported through the snapshot
@@ -189,6 +169,138 @@ impl Runtime {
             ),
         }
         runtime
+    }
+
+    fn start_relay(
+        self: &Arc<Self>,
+        cloud: Option<&BrokerCredential>,
+        standalone_relay: Option<&str>,
+        installation_id: &str,
+    ) -> Result<(), String> {
+        let transport = transport::start(
+            &self.hub,
+            &self.identity,
+            cloud,
+            standalone_relay,
+            installation_id,
+            &self.diagnostics,
+            &self.metrics,
+        );
+        let mut relay = self
+            .relay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.stopped.load(Ordering::Acquire) {
+            return Err("The Hub is shutting down.".to_string());
+        }
+        *self
+            .startup_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = transport.error.clone();
+        if let Some(router) = &transport.router {
+            self.metrics
+                .set_attachment_metrics(router.attachment_metrics());
+        }
+        let rejected = Arc::new(AtomicBool::new(false));
+        let task = match (
+            transport.router.clone(),
+            transport.config,
+            transport.receiver,
+        ) {
+            (Some(router), Some(config), Some(receiver)) => {
+                let weak = Arc::downgrade(self);
+                let rejected = Arc::clone(&rejected);
+                Some(tokio::spawn(async move {
+                    let result = mqtt::run(router.clone(), config, receiver).await;
+                    router.note_transport_stopped();
+                    if let Some(runtime) = weak.upgrade() {
+                        match result {
+                            Err(mqtt::MqttError::CredentialRejected) => {
+                                rejected.store(true, Ordering::Release);
+                            }
+                            Err(_) => runtime.record_error(
+                                "transport_stopped",
+                                ErrorLayer::Transport,
+                                "the relay transport stopped; check the broker settings and credentials",
+                            ),
+                            Ok(()) => (),
+                        }
+                    }
+                }))
+            }
+            _ => None,
+        };
+        *relay = Relay {
+            router: transport.router,
+            shutdown: transport.shutdown,
+            task,
+            rejected,
+            cloud_selected: cloud.is_some(),
+        };
+        if let Some(error) = transport.error {
+            self.record_error(
+                "transport_configuration_failed",
+                ErrorLayer::Transport,
+                error.clone(),
+            );
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Fence the previous broker connection before exposing a replacement.
+    /// The Hub, source supervisor and diagnostics keep their process lifetime.
+    pub(crate) async fn reconfigure(
+        self: &Arc<Self>,
+        installation_id: &str,
+        cloud: Option<&BrokerCredential>,
+        standalone_relay: Option<&str>,
+    ) -> Result<(), String> {
+        let (authority, mode) = match cloud {
+            Some(credential) => (
+                AuthorityId::parse(credential.authority()),
+                ServiceMode::Cloud,
+            ),
+            None => (
+                AuthorityId::standalone(installation_id),
+                ServiceMode::Standalone,
+            ),
+        };
+        let authority = authority.map_err(|error| error.to_string())?;
+        let _transition = self.transition.lock().await;
+        let mut old = {
+            let mut relay = self
+                .relay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *relay)
+        };
+        old.stop();
+        if let Some(mut task) = old.task.take() {
+            if tokio::time::timeout(std::time::Duration::from_secs(2), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+        if self.stopped.load(Ordering::Acquire) {
+            return Err("The Hub is shutting down.".to_string());
+        }
+        self.hub
+            .set_authority(authority, mode)
+            .map_err(|error| error.to_string())?;
+        self.wake_supervisor();
+        self.start_relay(cloud, standalone_relay, installation_id)
+    }
+
+    pub(crate) fn credential_rejected(&self) -> bool {
+        self.relay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .rejected
+            .load(Ordering::Acquire)
     }
 
     pub(crate) fn hub(&self) -> Arc<Hub> {
@@ -251,23 +363,32 @@ impl Runtime {
     }
 
     /// Build the canonical status surface from the handles owned here.
-    pub(crate) fn router(&self) -> Result<&HostRouter, String> {
-        self.router
-            .as_deref()
+    pub(crate) fn router(&self) -> Result<Arc<HostRouter>, String> {
+        self.relay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .router
+            .clone()
             .ok_or_else(|| "The Host relay is unavailable.".to_string())
     }
 
     pub(crate) fn snapshot(&self) -> RuntimeSnapshot {
         let service = self.hub.service_status();
-        let cloud = match self.router.as_ref() {
+        let (router, selected) = {
+            let relay = self
+                .relay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (relay.router.clone(), relay.cloud_selected)
+        };
+        let cloud = match router.as_ref() {
             Some(router) => router.cloud_status(),
             None => {
                 // No relay router means the transport could not be composed. A
                 // Hub that selected Cloud must report Stopped (the UI maps that
                 // to Error), never Disabled: Disabled is reserved for a Hub
                 // that never selected Cloud at all.
-                let cloud_selected =
-                    self.cloud_selected || service.mode == Some(ServiceMode::Cloud);
+                let cloud_selected = selected || service.mode == Some(ServiceMode::Cloud);
                 CloudStatus {
                     state: if cloud_selected {
                         CloudState::Stopped
@@ -287,8 +408,7 @@ impl Runtime {
                 }
             }
         };
-        let (channels, watches) = self
-            .router
+        let (channels, watches) = router
             .as_ref()
             .map(|router| router.channel_summaries())
             .unwrap_or_default();
@@ -325,9 +445,11 @@ impl Runtime {
     /// Stop transport, supervisor and diagnostics, then close the Hub.
     pub(crate) fn shutdown(&self) {
         self.supervisor.stop();
-        if let Some(sender) = &self.transport_shutdown {
-            let _ = sender.send(true);
-        }
+        self.stopped.store(true, Ordering::Release);
+        self.relay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .stop();
         if let Some(server) = self
             .health
             .lock()
@@ -389,9 +511,8 @@ impl HealthProbe for RuntimeProbe {
     fn cloud_ready(&self) -> bool {
         self.runtime.upgrade().is_some_and(|runtime| {
             runtime
-                .router
-                .as_ref()
-                .is_some_and(|router| router.cloud_status().state == CloudState::Ready)
+                .router()
+                .is_ok_and(|router| router.cloud_status().state == CloudState::Ready)
         })
     }
 
@@ -458,6 +579,7 @@ mod tests {
             Arc::new(HostIdentity::generate()),
             None,
             "runtime-test",
+            None,
         )
         .await
     }
@@ -474,6 +596,7 @@ mod tests {
             Arc::new(HostIdentity::generate()),
             Some(test_credential(broker)),
             "runtime-test",
+            None,
         )
         .await
     }
@@ -515,13 +638,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconfigure_replaces_transport_without_restarting_runtime() {
+        let directory = TempState::new();
+        let runtime = test_runtime(&directory).await;
+        let hub = runtime.hub();
+        let diagnostics = runtime.diagnostics_addr();
+        let (broker, server) = stalled_broker().await;
+        let credential = test_credential(broker);
+        let expected = AuthorityId::parse(credential.authority()).unwrap();
+
+        runtime
+            .reconfigure("runtime-test", Some(&credential), None)
+            .await
+            .unwrap();
+        let cloud = runtime.router().unwrap();
+        assert_eq!(hub.authority().unwrap().authority, expected);
+        assert_eq!(hub.authority().unwrap().mode, ServiceMode::Cloud);
+
+        runtime
+            .reconfigure("runtime-test", None, Some(&broker.to_string()))
+            .await
+            .unwrap();
+        let standalone = runtime.router().unwrap();
+        assert!(!Arc::ptr_eq(&cloud, &standalone));
+        assert_eq!(cloud.cloud_status().state, CloudState::Disabled);
+        assert_eq!(hub.authority().unwrap().mode, ServiceMode::Standalone);
+        assert!(Arc::ptr_eq(&hub, &runtime.hub()));
+        assert_eq!(runtime.diagnostics_addr(), diagnostics);
+
+        runtime
+            .reconfigure("runtime-test", None, None)
+            .await
+            .unwrap();
+        assert!(runtime.router().is_err());
+        assert_eq!(runtime.snapshot().cloud.state, CloudState::Disabled);
+        runtime.shutdown();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rejected_cloud_broker_credential_requests_recovery() {
+        let directory = TempState::new();
+        let broker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = broker.local_addr().unwrap();
+        let fixture = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = broker.accept().await {
+                tokio::spawn(async move {
+                    let mut connect = [0; 512];
+                    if stream
+                        .read(&mut connect)
+                        .await
+                        .is_ok_and(|received| received > 0)
+                    {
+                        // MQTT 5 CONNACK with Not Authorized, empty properties.
+                        let _ = stream.write_all(&[0x20, 0x03, 0x00, 0x87, 0x00]).await;
+                    }
+                });
+            }
+        });
+        let runtime = test_cloud_runtime(&directory, address).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !runtime.credential_rejected() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("Cloud runtime must surface the broker credential rejection");
+        fixture.abort();
+        assert_eq!(runtime.snapshot().cloud.state, CloudState::Stopped);
+        runtime.shutdown();
+    }
+
+    #[tokio::test]
     async fn runtime_installs_observability_handles_into_the_router() {
         let state = TempState::new();
         let (broker, broker_task) = stalled_broker().await;
         let runtime = test_cloud_runtime(&state, broker).await;
         let router = runtime
-            .router
-            .as_ref()
+            .router()
             .expect("a Cloud runtime owns a relay router");
 
         // Credentials and a route alone do not prove a broker connection.
@@ -588,8 +782,7 @@ mod tests {
         let (broker, broker_task) = stalled_broker().await;
         let runtime = test_cloud_runtime(&state, broker).await;
         let router = runtime
-            .router
-            .as_ref()
+            .router()
             .expect("a Cloud runtime owns a relay router");
         let address = runtime.diagnostics_addr().expect("diagnostics listener");
 
@@ -643,6 +836,7 @@ mod tests {
             Arc::new(HostIdentity::generate()),
             Some(credential),
             "runtime-test",
+            None,
         )
         .await;
 

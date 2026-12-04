@@ -179,10 +179,13 @@ func (s *Server) handleCredentialReplacement(w http.ResponseWriter, r *http.Requ
 	}
 	s.writeJSON(w, http.StatusOK, credentialReplacementResponse{
 		Credential: issuedCredentialResponse{
-			HostID:   replacement.Credential.HostID,
-			MQTTURL:  replacement.Credential.MQTTURL,
-			Username: replacement.Credential.Username,
-			Password: replacement.Credential.Password,
+			HostID:             replacement.Credential.HostID,
+			MQTTURL:            replacement.Credential.MQTTURL,
+			Username:           replacement.Credential.Username,
+			Password:           replacement.Credential.Password,
+			NodeID:             replacement.Credential.NodeID,
+			Incarnation:        replacement.Credential.Incarnation,
+			AuthorityPublicKey: replacement.Credential.AuthorityPublicKey,
 		},
 		State:    replacement.State,
 		Revision: replacement.Revision,
@@ -371,10 +374,13 @@ func enforcedAtMillis(at *time.Time) int64 {
 }
 
 type issuedCredentialResponse struct {
-	HostID   string `json:"hostId"`
-	MQTTURL  string `json:"mqttUrl"`
-	Username string `json:"username"`
-	Password string `json:"password"`
+	HostID             string `json:"hostId"`
+	MQTTURL            string `json:"mqttUrl"`
+	Username           string `json:"username"`
+	Password           string `json:"password"`
+	NodeID             string `json:"nodeId,omitempty"`
+	Incarnation        string `json:"incarnation,omitempty"`
+	AuthorityPublicKey []byte `json:"authorityPublicKey,omitempty"`
 }
 
 type credentialReplacementResponse struct {

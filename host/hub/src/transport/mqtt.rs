@@ -123,6 +123,8 @@ pub(super) fn hybrid_tls(roots: rustls::RootCertStore, alpn: Vec<Vec<u8>>) -> ru
 
 #[derive(Debug, thiserror::Error)]
 pub enum MqttError {
+    #[error("mqtt broker rejected the Host credential")]
+    CredentialRejected,
     #[error("mqtt client failed: {0}")]
     Client(String),
 }
@@ -215,6 +217,7 @@ pub async fn run(
         }
     });
     let permits = Arc::new(Semaphore::new(request_concurrency()));
+    let mut requests = tokio::task::JoinSet::new();
     let topics = Topics::new(router.host_id());
     let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::unbounded_channel();
     router.set_outbox(outbound_tx);
@@ -254,6 +257,7 @@ pub async fn run(
         presence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
+                _ = requests.join_next(), if !requests.is_empty() => {}
                 Some(outbound) = outbound_rx.recv() => {
                     if ready {
                         let (topic, qos, body) = outbound_message(outbound, router.host_id(), &topics.event);
@@ -398,7 +402,7 @@ pub async fn run(
                                 } else {
                                     topics.result.clone()
                                 };
-                                tokio::spawn(async move {
+                                requests.spawn(async move {
                                     let Some(result) =
                                         run_with_permit(permits, router.handle(request)).await
                                     else {
@@ -417,6 +421,22 @@ pub async fn run(
                         }
                         Ok(_) => {}
                         Err(error) => {
+                            use rumqttc::v5::mqttbytes::v5::{ConnectReturnCode, DisconnectReasonCode};
+                            if router.requires_cloud_credentials()
+                                && matches!(
+                                    error,
+                                    rumqttc::v5::ConnectionError::ConnectionRefused(
+                                        ConnectReturnCode::BadUserNamePassword | ConnectReturnCode::NotAuthorized
+                                    ) | rumqttc::v5::ConnectionError::MqttState(
+                                        rumqttc::v5::StateError::ServerDisconnect {
+                                            reason_code: DisconnectReasonCode::NotAuthorized,
+                                            ..
+                                        }
+                                    )
+                                )
+                            {
+                                return Err(MqttError::CredentialRejected);
+                            }
                             logging::warn(
                                 LogFields::new("transport", "connection_failed")
                                     .with_error_code("transport_connection_failed"),

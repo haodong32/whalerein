@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte';
-  import { AlertDialog, Badge, Button, Card, Field, Input, Notice, toast } from '@whalerein/ui';
+  import { Badge, Button, Card, Notice, toast } from '@whalerein/ui';
   import {
     bridge,
     safeDetail,
@@ -11,7 +11,6 @@
   import { formatExpiry, formatFingerprint, invitationDisplay, pairingLabel } from '../lib/format';
   import PairingRequests from '../components/PairingRequests.svelte';
   import PairingQr from '../components/PairingQr.svelte';
-  import WindowHeader from '../components/WindowHeader.svelte';
 
   type Phase = 'loading' | 'idle' | 'waiting' | 'paired' | 'expired' | 'error';
 
@@ -20,13 +19,7 @@
   let statusDetail = $state<string | null>(null);
   let errorText = $state('');
   let now = $state(Date.now());
-  let formOpen = $state(false);
-  let inviteCode = $state('');
-  let inviteError = $state<string | undefined>(undefined);
-  let inviteSubmitting = $state(false);
-  let cancelOpen = $state(false);
   let cancelBusy = $state(false);
-  let cancelError = $state<string | undefined>(undefined);
   let timer: ReturnType<typeof setInterval> | null = null;
   let polling = false;
   let requests = $state<OwnerPairingRequest[]>([]);
@@ -140,9 +133,6 @@
     requests = [];
     approvedDevice = null;
     errorText = '';
-    formOpen = false;
-    inviteCode = '';
-    inviteError = undefined;
     try {
       const info = await bridge.beginStandalonePairing();
       pairing = info;
@@ -158,41 +148,22 @@
     }
   }
 
-  async function submitInvitation(event: SubmitEvent) {
-    event.preventDefault();
-    const code = inviteCode.trim();
-    if (!code) {
-      inviteError = 'Enter the invitation shown on the device.';
-      return;
-    }
-    inviteSubmitting = true;
-    inviteError = undefined;
-    try {
-      await bridge.submitDeviceInvitation(code);
-      inviteCode = '';
-      formOpen = false;
-      toast.success('Invitation submitted', {
-        description: 'Waiting for the device to approve this invitation.'
-      });
-      const next = await bridge.pairingStatus();
-      if (applyStatus(next)) startPolling();
-    } catch (error) {
-      inviteError = safeDetail(error);
-    } finally {
-      inviteSubmitting = false;
-    }
-  }
-
   async function confirmCancel() {
+    if (cancelBusy) return;
     cancelBusy = true;
-    cancelError = undefined;
     try {
+      if (
+        !(await bridge.confirmNative(
+          'Cancel this pairing?',
+          'The invitation stops working. You can create a new one at any time.'
+        ))
+      )
+        return;
       await bridge.cancelStandalonePairing();
       stopPolling();
-      cancelOpen = false;
       await bridge.closeWindow('pairing');
     } catch (error) {
-      cancelError = safeDetail(error);
+      toast.error(safeDetail(error));
     } finally {
       cancelBusy = false;
     }
@@ -207,14 +178,30 @@
   }
 
   function onKeydown(event: KeyboardEvent) {
-    if (event.key !== 'Escape' || event.defaultPrevented || cancelOpen) return;
+    if (event.key !== 'Escape' || event.defaultPrevented || cancelBusy) return;
     event.preventDefault();
-    void closeWindow();
+    if (phase === 'waiting') void confirmCancel();
+    else void closeWindow();
   }
 
   onMount(() => {
     void tick().then(() => document.getElementById('window-title')?.focus());
     void begin();
+    let unsubscribe: (() => void) | undefined;
+    let destroyed = false;
+    void bridge
+      .onStateChanged(() => {
+        if (phase === 'waiting') void pollStatus();
+      })
+      .then((stop) => {
+        if (destroyed) stop();
+        else unsubscribe = stop;
+      })
+      .catch(() => {});
+    return () => {
+      destroyed = true;
+      unsubscribe?.();
+    };
   });
 
   onDestroy(stopPolling);
@@ -223,170 +210,109 @@
 <svelte:window onkeydown={onKeydown} />
 
 <main class="hub-window hub-window--pairing" aria-labelledby="window-title" data-phase={phase}>
-  <WindowHeader
-    eyebrow="WhaleRein Hub · Standalone"
-    title="Pair a device"
-    subtitle="Approve one device with an invitation or QR code."
-  />
+  <div class="hub-content">
+    <h1 id="window-title" class="sr-only" tabindex="-1">Pair a device</h1>
 
-  {#if phase === 'loading'}
-    <Notice loading title="Preparing a Standalone invitation" live>
-      Asking the local Hub service for a fresh invitation…
-    </Notice>
-  {:else if phase === 'error' && !pairing}
-    <Notice tone="danger" title="Standalone pairing couldn't start" live>
-      <p>{errorText}</p>
-      <p class="remediation">
-        Check that Standalone is selected in the WhaleRein Hub tray, then try again.
-      </p>
-    </Notice>
-    <div class="state-actions">
-      <Button onclick={begin}>Try again</Button>
-      <Button variant="secondary" onclick={closeWindow}>Close window</Button>
-    </div>
-  {:else}
-    {#if pairing}
-      <Card
-        title="Hub identity"
-        description="Compare this fingerprint on the device before approving."
-      >
-        <p class="fact-label">Fingerprint</p>
-        <code class="fingerprint">{formatFingerprint(pairing.fingerprint) || 'Not reported'}</code>
-        <p class="identity-meta">Standalone mode · no account required</p>
-      </Card>
-    {/if}
-
-    {#if phase === 'waiting' && pairing}
-      <Card
-        title="Standalone invitation"
-        description="Scan or enter this code on the device you want to pair."
-      >
-        <div class="pairing-grid">
-          <PairingQr value={pairing.invitation} />
-          <div class="invitation-copy">
-            <div class="invitation-status">
-              <Badge tone={stateLabel.tone}>{stateLabel.label}</Badge>
-              <span class="expiry">{expiresText}</span>
-            </div>
-            <p class="fact-label">{invitation.isLink ? 'Invitation' : 'Invitation code'}</p>
-            <code class="invitation" class:link={invitation.isLink}>{invitation.text}</code>
-            {#if invitation.isLink}
-              <p class="pairing-hint muted">
-                The QR code carries this one-time invitation. It is shown only in this window.
-              </p>
-            {/if}
-            <p class="pairing-hint">
-              Waiting for a device to approve this invitation. Keep this window open.
-            </p>
-            <p class="pairing-hint muted">{expiryLine}</p>
-          </div>
-        </div>
-      </Card>
-
-      <PairingRequests {requests} {onDecision} />
-
-      <Card
-        title="Enter a device invitation"
-        description="Use this when the device shows a code instead of scanning a QR code."
-      >
-        {#if !formOpen}
-          <Button variant="secondary" size="sm" onclick={() => (formOpen = true)}>
-            Enter invitation instead
-          </Button>
-        {:else}
-          <form class="invite-form" onsubmit={submitInvitation}>
-            <Field
-              id="device-invitation"
-              label="Device invitation"
-              description="Paste the invitation shown on the device."
-              error={inviteError}
-            >
-              {#snippet children(attributes)}
-                <Input
-                  {...attributes}
-                  bind:value={inviteCode}
-                  autocomplete="off"
-                  spellcheck={false}
-                  placeholder="WRH-XXXX-XXXX"
-                />
-              {/snippet}
-            </Field>
-            <div class="form-actions">
-              <Button
-                type="submit"
-                loading={inviteSubmitting}
-                loadingLabel="Submitting…"
-                disabled={!inviteCode.trim()}
-              >
-                Submit invitation
-              </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                onclick={() => {
-                  formOpen = false;
-                  inviteError = undefined;
-                }}
-              >
-                Cancel
-              </Button>
-            </div>
-          </form>
-        {/if}
-      </Card>
-
-      <div class="state-actions">
-        <Button variant="danger-ghost" onclick={() => (cancelOpen = true)}>Cancel pairing</Button>
-        <Button variant="ghost" size="sm" onclick={closeWindow}>Close window</Button>
-      </div>
-    {:else if phase === 'paired'}
-      <Notice tone="success" title="Device approved" live>
-        {statusDetail ?? 'The device can now discover the sources shared from this Hub.'}
+    {#if phase === 'loading'}
+      <Notice loading title="Preparing a Standalone invitation" live>
+        Asking the local Hub service for a fresh invitation…
       </Notice>
-      <div class="state-actions">
-        <Button onclick={closeWindow}>Done</Button>
-        <Button variant="secondary" onclick={begin}>Pair another device</Button>
-      </div>
-    {:else if phase === 'expired'}
-      <Notice tone="warning" title="Invitation expired" live>
-        {statusDetail ?? 'Create a new invitation to pair a device.'}
-      </Notice>
-      <div class="state-actions">
-        <Button onclick={begin}>Create a new invitation</Button>
-        <Button variant="secondary" onclick={closeWindow}>Close window</Button>
-      </div>
-    {:else if phase === 'error' && pairing}
-      <Notice tone="danger" title="Pairing stopped" live>
+    {:else if phase === 'error' && !pairing}
+      <Notice tone="danger" title="Standalone pairing couldn't start" live>
         <p>{errorText}</p>
         <p class="remediation">
-          Close this window and reopen Standalone pairing from the tray, then try again.
+          Check that Standalone is selected in the WhaleRein Hub tray, then try again.
         </p>
       </Notice>
       <div class="state-actions">
         <Button onclick={begin}>Try again</Button>
         <Button variant="secondary" onclick={closeWindow}>Close window</Button>
       </div>
-    {:else if phase === 'idle'}
-      <Notice tone="info" title="No active invitation">
-        Start a new invitation to pair a standalone device.
-      </Notice>
-      <div class="state-actions">
-        <Button onclick={begin}>Create an invitation</Button>
-        <Button variant="secondary" onclick={closeWindow}>Close window</Button>
-      </div>
-    {/if}
-  {/if}
-</main>
+    {:else}
+      {#if pairing}
+        <Card
+          title="Hub identity"
+          description="Compare this fingerprint on the device before approving."
+        >
+          <p class="fact-label">Fingerprint</p>
+          <code class="fingerprint">
+            {formatFingerprint(pairing.fingerprint) || 'Not reported'}
+          </code>
+          <p class="identity-meta">Standalone mode · no account required</p>
+        </Card>
+      {/if}
 
-<AlertDialog
-  bind:open={cancelOpen}
-  title="Cancel this pairing?"
-  description="The invitation stops working. You can create a new one at any time."
-  confirmLabel="Cancel pairing"
-  loadingLabel="Cancelling…"
-  cancelLabel="Keep pairing"
-  busy={cancelBusy}
-  error={cancelError}
-  onConfirm={confirmCancel}
-/>
+      {#if phase === 'waiting' && pairing}
+        <Card
+          title="Standalone invitation"
+          description="Scan or enter this code on the device you want to pair."
+        >
+          <div class="pairing-grid">
+            <PairingQr value={pairing.invitation} />
+            <div class="invitation-copy">
+              <div class="invitation-status">
+                <Badge tone={stateLabel.tone}>{stateLabel.label}</Badge>
+                <span class="expiry">{expiresText}</span>
+              </div>
+              <p class="fact-label">{invitation.isLink ? 'Invitation' : 'Invitation code'}</p>
+              <code class="invitation" class:link={invitation.isLink}>{invitation.text}</code>
+              {#if invitation.isLink}
+                <p class="pairing-hint muted">
+                  The QR code carries this one-time invitation. It is shown only in this window.
+                </p>
+              {/if}
+              <p class="pairing-hint">
+                Waiting for a device to approve this invitation. Keep this window open.
+              </p>
+              <p class="pairing-hint muted">{expiryLine}</p>
+            </div>
+          </div>
+        </Card>
+
+        <PairingRequests {requests} {onDecision} />
+
+        <div class="state-actions">
+          <Button variant="danger-ghost" disabled={cancelBusy} onclick={confirmCancel}>
+            Cancel pairing
+          </Button>
+          <Button variant="ghost" size="sm" onclick={closeWindow}>Close window</Button>
+        </div>
+      {:else if phase === 'paired'}
+        <Notice tone="success" title="Device approved" live>
+          {statusDetail ?? 'The device can now discover the sources shared from this Hub.'}
+        </Notice>
+        <div class="state-actions">
+          <Button onclick={closeWindow}>Done</Button>
+          <Button variant="secondary" onclick={begin}>Pair another device</Button>
+        </div>
+      {:else if phase === 'expired'}
+        <Notice tone="warning" title="Invitation expired" live>
+          {statusDetail ?? 'Create a new invitation to pair a device.'}
+        </Notice>
+        <div class="state-actions">
+          <Button onclick={begin}>Create a new invitation</Button>
+          <Button variant="secondary" onclick={closeWindow}>Close window</Button>
+        </div>
+      {:else if phase === 'error' && pairing}
+        <Notice tone="danger" title="Pairing stopped" live>
+          <p>{errorText}</p>
+          <p class="remediation">
+            Close this window and reopen Standalone pairing from the tray, then try again.
+          </p>
+        </Notice>
+        <div class="state-actions">
+          <Button onclick={begin}>Try again</Button>
+          <Button variant="secondary" onclick={closeWindow}>Close window</Button>
+        </div>
+      {:else if phase === 'idle'}
+        <Notice tone="info" title="No active invitation">
+          Start a new invitation to pair a standalone device.
+        </Notice>
+        <div class="state-actions">
+          <Button onclick={begin}>Create an invitation</Button>
+          <Button variant="secondary" onclick={closeWindow}>Close window</Button>
+        </div>
+      {/if}
+    {/if}
+  </div>
+</main>

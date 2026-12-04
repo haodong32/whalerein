@@ -24,10 +24,10 @@ use crate::adapter::{
     AttachedInstance, EndpointRef, InstallState, ModelCatalog, ModelOption, WatchStream,
 };
 use crate::types::{
-    ApprovalRequest, CapabilitySet, Completeness, Decision, ExecutionOutcome, HistoryCursor,
-    HistoryMessage, HistoryPage, InstanceIdentity, Interests, NativeCommand, NativeSessionId,
-    OperationKind, QuestionAnswer, QuestionRequest, Receipt, RuntimeState, ScopeProof, SessionPage,
-    SessionSummary, SourceEvent, StoreKind,
+    ApprovalRequest, CapabilitySet, Completeness, Decision, ExecutionOutcome, HistoryBlock,
+    HistoryCursor, HistoryMessage, HistoryPage, InstanceIdentity, Interests, MessageReplyEvidence,
+    NativeCommand, NativeSessionId, OperationKind, QuestionAnswer, QuestionRequest, Receipt,
+    RuntimeState, ScopeProof, SessionPage, SessionSummary, SourceEvent, StoreKind, TurnInput,
 };
 
 /// One-shot barrier used to make delayed or stalled adapter behavior
@@ -171,6 +171,7 @@ impl SyntheticInstanceSpec {
             OperationKind::AttachmentOpen,
             OperationKind::AttachmentPull,
             OperationKind::AttachmentClose,
+            OperationKind::ReadMessageReply,
         ] {
             self.capabilities.insert(kind);
         }
@@ -523,9 +524,11 @@ impl AgentAdapter for SyntheticAdapter {
             label: runtime.spec.label.clone(),
             store: runtime.spec.store.clone(),
         };
+        let history = runtime.spec.history.clone();
         let connection = Arc::new(SyntheticConnection {
             identity: identity.clone(),
             capabilities: runtime.spec.capabilities.clone(),
+            history: Mutex::new(history),
             runtime,
         });
         Ok(AttachedInstance {
@@ -540,6 +543,8 @@ impl AgentAdapter for SyntheticAdapter {
 struct SyntheticConnection {
     identity: InstanceIdentity,
     capabilities: CapabilitySet,
+    /// Sent and pre-seeded messages, shared with exact reads and replies.
+    history: Mutex<Vec<HistoryMessage>>,
     runtime: Arc<Runtime>,
 }
 
@@ -641,9 +646,49 @@ impl AgentConnection for SyntheticConnection {
             gate.wait_release().await;
         }
         Ok(HistoryPage {
-            messages: self.runtime.spec.history.clone(),
+            messages: self
+                .history
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
             next_cursor: None,
             complete: true,
+        })
+    }
+
+    async fn read_history_exact(
+        &self,
+        _session: &NativeSessionId,
+        message_id: &str,
+    ) -> Result<Option<HistoryMessage>, AdapterError> {
+        Ok(self
+            .history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .find(|message| message.message_id == message_id)
+            .cloned())
+    }
+
+    async fn read_message_reply(
+        &self,
+        _session: &NativeSessionId,
+        submitted_message_id: &str,
+    ) -> Result<MessageReplyEvidence, AdapterError> {
+        let history = self
+            .history
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(message) = history
+            .iter()
+            .find(|message| message.message_id == submitted_message_id)
+        else {
+            return Ok(MessageReplyEvidence::Uncertain);
+        };
+        Ok(MessageReplyEvidence::Committed {
+            message_id: message.message_id.clone(),
+            source_locator: format!("synthetic:{}", message.message_id),
+            projection_id: "whalerein/synthetic/v1".into(),
         })
     }
 
@@ -703,7 +748,7 @@ impl AgentConnection for SyntheticConnection {
         Ok(self.runtime.spec.questions.clone())
     }
 
-    async fn execute(&self, _command: NativeCommand) -> Result<ExecutionOutcome, AdapterError> {
+    async fn execute(&self, command: NativeCommand) -> Result<ExecutionOutcome, AdapterError> {
         if let Some(gate) = &self.runtime.spec.execute_gate {
             gate.signal_entered();
             gate.wait_release().await;
@@ -714,9 +759,41 @@ impl AgentConnection for SyntheticConnection {
                 "synthetic transport loss after admission".to_string(),
             ));
         }
-        Ok(ExecutionOutcome::Confirmed(Receipt {
-            native_receipt: "synthetic-receipt".to_string(),
-        }))
+        if let NativeCommand::Send {
+            request_id, input, ..
+        } = command
+        {
+            let text = match input {
+                TurnInput::Text(text) => text,
+                TurnInput::WithImages { text, .. } => text,
+                // Steering updates an existing turn; it is not a new user
+                // message and must not change history identity.
+                TurnInput::Steer { .. } => {
+                    return Ok(ExecutionOutcome::Confirmed(Receipt::new(
+                        "synthetic-receipt",
+                    )))
+                }
+            };
+            self.history
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(HistoryMessage {
+                    message_id: request_id.clone(),
+                    role: "user".into(),
+                    blocks: vec![HistoryBlock::Text { text: text.clone() }],
+                    text,
+                });
+            return Ok(ExecutionOutcome::Confirmed(
+                Receipt::new("synthetic-receipt").with_message(
+                    request_id.clone(),
+                    format!("synthetic:{request_id}"),
+                    "whalerein/synthetic/v1",
+                ),
+            ));
+        }
+        Ok(ExecutionOutcome::Confirmed(Receipt::new(
+            "synthetic-receipt",
+        )))
     }
 
     async fn resolve_approval(
@@ -750,9 +827,9 @@ impl AgentConnection for SyntheticConnection {
         }
         drop(resolved);
         self.runtime.resolve_count.fetch_add(1, Ordering::SeqCst);
-        Ok(ExecutionOutcome::Confirmed(Receipt {
-            native_receipt: "approval-resolved".to_string(),
-        }))
+        Ok(ExecutionOutcome::Confirmed(Receipt::new(
+            "approval-resolved".to_string(),
+        )))
     }
 
     async fn open_attachment(
@@ -861,9 +938,9 @@ impl AgentConnection for SyntheticConnection {
         }
         drop(answered);
         self.runtime.answer_count.fetch_add(1, Ordering::SeqCst);
-        Ok(ExecutionOutcome::Confirmed(Receipt {
-            native_receipt: "question-answered".to_string(),
-        }))
+        Ok(ExecutionOutcome::Confirmed(Receipt::new(
+            "question-answered".to_string(),
+        )))
     }
 }
 

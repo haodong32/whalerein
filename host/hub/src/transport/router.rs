@@ -348,6 +348,45 @@ fn claim_public_key(claim: &whalerein_proto::PairingClaim) -> Vec<u8> {
     }
 }
 
+/// Rebuild the terminal lifecycle receipt retained in a confirmed create or
+/// fork journal row. The stored result already carries the public session and
+/// parent identity, so recovery does not need another native call.
+fn lifecycle_result_payload(row: &crate::store::JournalRow) -> Option<Vec<u8>> {
+    let operation = match row.kind.as_str() {
+        "create_session" => "create",
+        "fork" => "fork",
+        _ => return None,
+    };
+    let result: serde_json::Value = serde_json::from_str(row.result.as_deref()?).ok()?;
+    let session_id = result
+        .get("session_id")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty())?
+        .to_string();
+    let parent_session_id = result
+        .get("parent_session_id")
+        .and_then(|value| value.as_str())
+        .unwrap_or_default()
+        .to_string();
+    Some(
+        ResponsePayload {
+            payload: Some(response_payload::Payload::LifecycleReceipt(
+                whalerein_proto::LifecycleReceipt {
+                    session_id,
+                    operation: operation.into(),
+                    disposition: whalerein_proto::LifecycleDisposition::Ready as i32,
+                    phase: "COMPLETE".into(),
+                    parent_session_id,
+                    operation_id: row.operation_id.clone(),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    )
+}
+
 fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     let mut hasher = sha2::Sha256::new();
     hasher.update(bytes);
@@ -1018,9 +1057,17 @@ impl HostRouter {
         }
     }
 
+    pub(super) fn requires_cloud_credentials(&self) -> bool {
+        self.cloud_route
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+
     /// The MQTT transport loop ended. Readiness reports `stopped` instead of a
     /// stale `ready` or an invented `connecting`.
     pub fn note_transport_stopped(&self) {
+        self.fence_connection();
         self.relay_link.store(LINK_STOPPED, Ordering::SeqCst);
         if let Some(metrics) = self.hub_metrics() {
             metrics.set_cloud_state(CloudState::Stopped);
@@ -3145,16 +3192,21 @@ impl HostRouter {
             ),
         };
         let result_payload = if status == whalerein_proto::OnlineStatus::Succeeded {
-            ResponsePayload {
-                payload: Some(response_payload::Payload::CommandAccepted(
-                    whalerein_proto::CommandAccepted {
-                        message_id: row.operation_id.clone(),
-                        delivery_id: row.operation_id,
-                    },
-                )),
-                ..Default::default()
-            }
-            .encode_to_vec()
+            // A confirmed lifecycle command recovers the same receipt the
+            // original reply carried; a generic CommandAccepted would make a
+            // successful create/fork look unconfirmed to the caller.
+            lifecycle_result_payload(&row).unwrap_or_else(|| {
+                ResponsePayload {
+                    payload: Some(response_payload::Payload::CommandAccepted(
+                        whalerein_proto::CommandAccepted {
+                            message_id: row.operation_id.clone(),
+                            delivery_id: row.operation_id.clone(),
+                        },
+                    )),
+                    ..Default::default()
+                }
+                .encode_to_vec()
+            })
         } else {
             Vec::new()
         };
@@ -3325,17 +3377,15 @@ impl HostRouter {
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let session = PublicSessionId::from_hex(&request.session_id)
             .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))?;
-        // Authorization and session scope are enforced by the same dispatch
-        // path as history. The reply itself is correlated by delivery id.
+        // The read is a routed operation so authorization, session visibility
+        // and capability negotiation stay identical to every other query.
         let operation = RoutedOperation {
             operation_id: hex::encode(crate::util::random_bytes(16)),
             protocol_version: CURRENT_PROTOCOL_VERSION,
             target: OperationTarget::Session(session.clone()),
-            kind: OperationKind::ReadHistory,
-            payload: OperationPayload::ReadHistory {
-                cursor: None,
-                limit: 100,
-                exact: Some(request.submitted_message_id.clone()),
+            kind: OperationKind::ReadMessageReply,
+            payload: OperationPayload::MessageReply {
+                submitted: request.submitted_message_id.clone(),
             },
             deadline_ms: 30_000,
         };
@@ -3349,25 +3399,68 @@ impl HostRouter {
                 error_code_for(receipt.detail.as_deref()),
                 receipt
                     .detail
-                    .unwrap_or_else(|| "session is not readable".into()),
+                    .unwrap_or_else(|| "message reply is unavailable".into()),
             ));
         }
+        let value = receipt
+            .result
+            .ok_or((ErrorCode::Internal, "message reply result missing".into()))?;
+        let evidence: crate::types::MessageReplyEvidence = serde_json::from_value(value)
+            .map_err(|_| (ErrorCode::Internal, "message reply result invalid".into()))?;
+        let mut committed = None;
+        let mut pending_input = Vec::new();
+        let state = match evidence {
+            crate::types::MessageReplyEvidence::Pending => {
+                whalerein_proto::MessageReplyState::MessageReplyPending
+            }
+            crate::types::MessageReplyEvidence::Committed {
+                message_id,
+                source_locator,
+                projection_id,
+            } => {
+                committed = Some(whalerein_proto::CommittedMessageRef {
+                    session: Some(whalerein_proto::SessionKey {
+                        host_id: self.host_id.clone(),
+                        session_id: session.as_str().to_string(),
+                    }),
+                    message_id,
+                    source_locator,
+                    projection_id,
+                });
+                whalerein_proto::MessageReplyState::MessageReplyCommitted
+            }
+            crate::types::MessageReplyEvidence::InputRequired { kinds } => {
+                pending_input = kinds
+                    .into_iter()
+                    .map(|kind| {
+                        let kind = match kind {
+                            crate::types::MessageInputKind::Approval => {
+                                whalerein_proto::InputKind::InputApproval
+                            }
+                            crate::types::MessageInputKind::Question => {
+                                whalerein_proto::InputKind::InputQuestion
+                            }
+                            crate::types::MessageInputKind::Other => {
+                                whalerein_proto::InputKind::InputOther
+                            }
+                        };
+                        kind as i32
+                    })
+                    .collect();
+                whalerein_proto::MessageReplyState::MessageReplyInputRequired
+            }
+            crate::types::MessageReplyEvidence::Uncertain => {
+                whalerein_proto::MessageReplyState::MessageReplyUncertain
+            }
+        };
         Ok(ResponsePayload {
             payload: Some(response_payload::Payload::MessageReply(
                 whalerein_proto::MessageReply {
                     session_id: request.session_id,
-                    submitted_message_id: request.submitted_message_id.clone(),
-                    state: whalerein_proto::MessageReplyState::MessageReplyCommitted as i32,
-                    committed: Some(whalerein_proto::CommittedMessageRef {
-                        session: Some(whalerein_proto::SessionKey {
-                            host_id: self.host_id.clone(),
-                            session_id: session.as_str().to_string(),
-                        }),
-                        message_id: request.submitted_message_id,
-                        source_locator: format!("synthetic:{session}"),
-                        projection_id: "whalerein/hub/v1".into(),
-                    }),
-                    pending_input: Vec::new(),
+                    submitted_message_id: request.submitted_message_id,
+                    state: state as i32,
+                    committed,
+                    pending_input,
                 },
             )),
             ..Default::default()
@@ -5321,6 +5414,23 @@ impl HostRouter {
     /// broker connection that carried its handshake, so a replacement
     /// connection must never revive an old observation.
     pub(crate) fn reset_connection(&self) {
+        self.fence_connection();
+        // The first connection owns no earlier route; a later one is a
+        // reconnect for the same Cloud route, so count it once here. `run`
+        // calls this exactly once per reconnect, not per failed attempt.
+        let route_ready = self
+            .cloud_route
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        if route_ready {
+            if let Some(metrics) = self.hub_metrics() {
+                metrics.record_cloud_reconnect();
+            }
+        }
+    }
+
+    fn fence_connection(&self) {
         // A replacement broker connection must not accept a handshake until
         // Access replays the authoritative revocations for the new connection.
         self.revocation_gate.reset();
@@ -5336,19 +5446,6 @@ impl HostRouter {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
         self.channel_registry.reset();
-        // The first connection owns no earlier route; a later one is a
-        // reconnect for the same Cloud route, so count it once here. `run`
-        // calls this exactly once per reconnect, not per failed attempt.
-        let route_ready = self
-            .cloud_route
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_some();
-        if route_ready {
-            if let Some(metrics) = self.hub_metrics() {
-                metrics.record_cloud_reconnect();
-            }
-        }
     }
 
     /// Reap expired handshakes and channels (and their watches). The MQTT
@@ -6336,7 +6433,7 @@ fn direct_operation_kind(payload: &RequestPayload) -> Option<OperationKind> {
             Some(OperationKind::ReadState)
         }
         P::GetCommandResult(_) | P::ReadSessionModel(_) => Some(OperationKind::ReadState),
-        P::ReadMessageReply(_) => Some(OperationKind::ReadHistory),
+        P::ReadMessageReply(_) => Some(OperationKind::ReadMessageReply),
         P::WatchSession(_) | P::UnwatchSession(_) => Some(OperationKind::Watch),
         P::ListApprovals(_) | P::GetApproval(_) => Some(OperationKind::Approve),
         P::ListQuestions(_) | P::GetQuestion(_) => Some(OperationKind::AnswerQuestion),

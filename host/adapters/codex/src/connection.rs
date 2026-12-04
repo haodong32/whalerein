@@ -870,9 +870,7 @@ impl CodexConnection {
             receipt,
         } = action;
         match self.rpc.respond(&json_id, result).await {
-            Ok(()) => ExecutionOutcome::Confirmed(Receipt {
-                native_receipt: receipt,
-            }),
+            Ok(()) => ExecutionOutcome::Confirmed(Receipt::new(receipt)),
             Err(failure) => ExecutionOutcome::Unknown {
                 detail: format!("native response was not written: {}", failure.detail),
             },
@@ -1210,16 +1208,12 @@ impl crate::AgentConnection for CodexConnection {
                             let response: TurnStartResult = serde_json::from_value(value)
                                 .map_err(|error| AdapterError::Protocol(error.to_string()))?;
                             self.cache_active_turn(&session.0, &response.turn.id).await;
-                            Ok(ExecutionOutcome::Confirmed(Receipt {
-                                native_receipt: response.turn.id,
-                            }))
+                            Ok(ExecutionOutcome::Confirmed(Receipt::new(response.turn.id)))
                         } else {
                             let response: TurnSteerResult = serde_json::from_value(value)
                                 .map_err(|error| AdapterError::Protocol(error.to_string()))?;
                             self.cache_active_turn(&session.0, &response.turn_id).await;
-                            Ok(ExecutionOutcome::Confirmed(Receipt {
-                                native_receipt: response.turn_id,
-                            }))
+                            Ok(ExecutionOutcome::Confirmed(Receipt::new(response.turn_id)))
                         }
                     }
                     Err(error) => Ok(rejected(
@@ -1263,9 +1257,7 @@ impl crate::AgentConnection for CodexConnection {
                     }
                 };
                 match result {
-                    Ok(_) => Ok(ExecutionOutcome::Confirmed(Receipt {
-                        native_receipt: turn.0,
-                    })),
+                    Ok(_) => Ok(ExecutionOutcome::Confirmed(Receipt::new(turn.0))),
                     Err(error) => Ok(rejected(
                         crate::protocol::reject_code_for(&error.message),
                         error.message,
@@ -1317,9 +1309,9 @@ impl crate::AgentConnection for CodexConnection {
                         )
                         .await;
                         self.publish(SourceEvent::SessionUpserted(summary));
-                        Ok(ExecutionOutcome::Confirmed(Receipt {
-                            native_receipt: response.thread.id,
-                        }))
+                        Ok(ExecutionOutcome::Confirmed(Receipt::new(
+                            response.thread.id,
+                        )))
                     }
                     Err(error) => Ok(rejected(
                         crate::protocol::reject_code_for(&error.message),
@@ -1368,9 +1360,7 @@ impl crate::AgentConnection for CodexConnection {
                         if response.model == model {
                             self.cache_selection(&session.0, Some(model.clone()), None)
                                 .await;
-                            Ok(ExecutionOutcome::Confirmed(Receipt {
-                                native_receipt: response.model,
-                            }))
+                            Ok(ExecutionOutcome::Confirmed(Receipt::new(response.model)))
                         } else {
                             Ok(rejected(
                                 RejectCode::Conflict,
