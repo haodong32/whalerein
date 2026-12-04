@@ -1092,15 +1092,17 @@ func TestPairingReplayAndCommitRecoveryPreserveIdentity(t *testing.T) {
 	if reply, err := f.service.Claim(ctx, finish); err != nil || reply.GetStatus() != statusApproved {
 		t.Fatalf("commit failure status = %v err = %v", reply.GetStatus(), err)
 	}
-	response, err := f.service.Claim(ctx, finish)
-	if err != nil || response.DeviceId != "d1" {
-		t.Fatal("commit retry failed")
-	}
+	// Model an acknowledgement saved by the Access relay after the original
+	// caller disconnected. Recovery must use the stored grant without publishing.
 	before = len(f.transport.requests)
 	for id, r := range f.store.notices {
 		r.Status = whalereinv1.OnlineStatus_succeeded
 		r.ResultBody, _ = proto.Marshal(&whalereinv1.PairingClaimResult{Authorized: true, DeviceId: "d1", GrantId: "grant_fixture"})
 		f.store.notices[id] = r
+	}
+	response, err := f.service.Claim(ctx, finish)
+	if err != nil || response.GetDeviceId() != "d1" || response.GetGrantId() != "grant_fixture" || len(f.transport.requests) != before {
+		t.Fatalf("stored acknowledgement recovery failed: %v", err)
 	}
 	replay, err := f.service.Claim(ctx, finish)
 	if err != nil || !bytes.Equal(sha256Sum([]byte(replay.DeviceToken)), sha256Sum([]byte(response.DeviceToken))) || len(f.transport.requests) != before {
@@ -1631,5 +1633,44 @@ func TestPairingPolicyFailureRemainsPendingAfterDurableCommit(t *testing.T) {
 	}
 	if _, ok := f.store.operations["policy-fail"]; !ok {
 		t.Fatal("durable operation missing after policy failure")
+	}
+}
+
+func TestStandaloneFinishRejectsInvalidApprovalBeforeAuthorization(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*whalereinv1.PairingClaimResult)
+	}{
+		{"unknown approval status", func(r *whalereinv1.PairingClaimResult) { r.Status = 0 }},
+		{"empty approved grant", func(r *whalereinv1.PairingClaimResult) { r.GrantId = "" }},
+		{"missing PQ device key", func(r *whalereinv1.PairingClaimResult) { r.DevicePqPublicKey = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			ctx := context.Background()
+			_, token := f.invite(t)
+			if _, err := f.service.Claim(ctx, helloRequest(token, "claim", "device")); err != nil {
+				t.Fatal(err)
+			}
+			f.transport.awaitFn = func(req *whalereinv1.HostRequest) (*whalereinv1.HostResult, error) {
+				result, err := defaultPairingAnswers(req)
+				if err != nil {
+					return nil, err
+				}
+				reply := &whalereinv1.PairingClaimResult{}
+				if err := proto.Unmarshal(result.ResultBody, reply); err != nil {
+					return nil, err
+				}
+				tc.change(reply)
+				result.ResultBody, err = proto.Marshal(reply)
+				return result, err
+			}
+			if _, err := f.service.Claim(ctx, finishRequest(token, "claim", "device")); !errors.Is(err, ErrHostRejected) {
+				t.Fatalf("FINISH error = %v, want host rejection", err)
+			}
+			if len(f.transport.requests) != 2 || len(f.store.grants) != 0 {
+				t.Fatal("invalid approval reached authorization")
+			}
+		})
 	}
 }

@@ -734,3 +734,52 @@ func TestQueueCoalescesLatestSummaryAndKeepsItsGenerationFence(t *testing.T) {
 		t.Fatal("an attach was queued against a terminal generation")
 	}
 }
+
+func TestVerifyReadyAuthenticatesTheAnnouncedIdentity(t *testing.T) {
+	_, private, pq, enrollment := fixture(t)
+	now := time.Now().UTC()
+	client, _ := controlFixture(t)
+	for _, tc := range []struct {
+		name   string
+		change func(*Service, *whalereinv1.HostReady)
+		want   string
+	}{
+		{"managed", func(*Service, *whalereinv1.HostReady) {}, ""},
+		{"closing", func(_ *Service, r *whalereinv1.HostReady) { markClosing(r, private) }, ""},
+		{"foreign host", func(_ *Service, r *whalereinv1.HostReady) { r.HostId = "other" }, "host identity changed"},
+		{"publication time", func(_ *Service, r *whalereinv1.HostReady) { r.ConnectedAtUnixMs++ }, "publication time differs"},
+		{"expired proof", func(s *Service, _ *whalereinv1.HostReady) {
+			s.Now = func() time.Time { return now.Add(3 * time.Minute) }
+		}, "clock window"},
+		{"standalone scope", func(s *Service, _ *whalereinv1.HostReady) { s.Control = nil }, "invalid standalone readiness scope"},
+		{"missing enrollment store", func(s *Service, _ *whalereinv1.HostReady) { s.Enrollments = nil }, "incomplete managed readiness"},
+		{"enrollment lookup failed", func(s *Service, _ *whalereinv1.HostReady) {
+			s.Enrollments = enrollmentFake{err: errors.New("lookup failed")}
+		}, "lookup failed"},
+		{"enrollment key differs", func(s *Service, _ *whalereinv1.HostReady) {
+			other := enrollment
+			other.HostPqPublicKey = testfixture.PQKey([]byte("other enrollment"))
+			s.Enrollments = enrollmentFake{enrollment: other}
+		}, "do not match an active enrollment"},
+		{"invalid PQ signature", func(_ *Service, r *whalereinv1.HostReady) { r.RoutePqSignature[0] ^= 1 }, "proof is invalid"},
+		{"standalone", func(s *Service, r *whalereinv1.HostReady) {
+			s.Control = nil
+			r.RouteGeneration, r.RouteChallenge, r.RouteService, r.RouteEnvironment = 0, "", "", ""
+			message := routeproof.Canonical("", "", "host", "", "", "", 0, pq, now, readySummary(r))
+			signature := testfixture.Sign(private, []byte(message))
+			r.RouteSignature, r.RoutePqSignature = signature[:ed25519.SignatureSize], signature[ed25519.SignatureSize:]
+		}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := &Service{Enrollments: enrollmentFake{enrollment: enrollment}, Control: client,
+				NodeID: "node-a", Incarnation: "inc-1", Now: func() time.Time { return now }}
+			ready := readyProof(private, pq, now)
+			ready.ConnectedAtUnixMs = ready.RouteSignedAtUnixMs
+			tc.change(service, ready)
+			err := service.VerifyReady(context.Background(), "host", ready)
+			if tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Fatalf("VerifyReady error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
