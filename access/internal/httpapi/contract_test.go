@@ -21,7 +21,7 @@ import (
 func TestJSONBodyContractDistinguishesMediaTypeSyntaxAndUnknownFields(t *testing.T) {
 	f := newAPIFixture(t)
 	handler := f.server.PublicHandler()
-	hostProof := []byte(`{"hostId":"h1","signedAtUnixMs":"1700000000000","signature":"AQ=="}`)
+	hostProof := []byte(`{"hostId":"h1","signedAtUnixMs":"1700000000000","signature":"` + testEdSignature + `","pqSignature":"` + testPqSignature + `"}`)
 
 	for name, contentType := range map[string]string{
 		"reports an unsupported media type when the header is absent": "",
@@ -62,7 +62,7 @@ func TestJSONBodyContractDistinguishesMediaTypeSyntaxAndUnknownFields(t *testing
 	// 400 that looks like a syntax error.
 	f.pairing.invited = ""
 	recorder = doRequest(t, handler, http.MethodPost, "/v1/pairing/invitations",
-		[]byte(`{"hostId":"h1","signedAtUnixMs":"1700000000000","signature":"AQ==","futureField":{"secretValue":"private-peer-data"}}`), nil)
+		[]byte(`{"hostId":"h1","signedAtUnixMs":"1700000000000","signature":"`+testEdSignature+`","pqSignature":"`+testPqSignature+`","futureField":{"secretValue":"private-peer-data"}}`), nil)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("additive field status = %d body=%s", recorder.Code, recorder.Body.String())
 	}
@@ -435,7 +435,7 @@ func TestBoundedResourceIdentifiersRejectUnsafePathAndBodyValues(t *testing.T) {
 		{"overlong device id", http.MethodDelete, "/v1/devices/" + overlong, nil, admin},
 		{"unsafe device id", http.MethodDelete, "/v1/devices/bad%20id", nil, admin},
 		{"overlong submit host id", http.MethodPost, "/v1/hosts/" + overlong + "/requests", submitBody(), device},
-		{"overlong revocation host id", http.MethodPost, "/v1/hosts/" + overlong + "/devices/d1/revocation", []byte(`{"signedAtUnixMs":"1","signature":"AQ=="}`), nil},
+		{"overlong revocation host id", http.MethodPost, "/v1/hosts/" + overlong + "/devices/d1/revocation", []byte(`{"signedAtUnixMs":"1","signature":"` + testEdSignature + `","pqSignature":"` + testPqSignature + `"}`), nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -564,7 +564,7 @@ func TestHostSignedRevocationAcceptsFencedRetriesAndRejectsUnauthenticatedProof(
 	f := newAPIFixture(t)
 	handler := f.server.PublicHandler()
 	body := func(signedAt string) []byte {
-		return []byte(`{"signedAtUnixMs":"` + signedAt + `","signature":"AQ==","grantId":"grant-a","grantGeneration":"1"}`)
+		return []byte(`{"signedAtUnixMs":"` + signedAt + `","signature":"` + testEdSignature + `","pqSignature":"` + testPqSignature + `","grantId":"grant-a","grantGeneration":"1"}`)
 	}
 	// A fresh signed revocation of an already-revoked grant reaches the same
 	// end state instead of failing.

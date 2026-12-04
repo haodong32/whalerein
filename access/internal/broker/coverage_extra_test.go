@@ -269,7 +269,7 @@ func TestConnectorDeliverNeedsCurrentApplicationAndRelayVersions(t *testing.T) {
 	if _, ok := connector.peers.Load(RequestTopic("h3")); ok {
 		t.Fatal("HostReady alone established pairing capability")
 	}
-	oldApplication, _ := proto.Marshal(&whalereinv1.HostResult{RequestId: "r3", HostId: "h4", ProtocolVersion: 1, RelayVersion: RelayEpoch})
+	oldApplication, _ := proto.Marshal(&whalereinv1.HostResult{RequestId: "r3", HostId: "h4", ProtocolVersion: 2, RelayVersion: RelayEpoch})
 	connector.deliver(Message{Topic: ResultTopic("h4"), Payload: oldApplication})
 	if _, ok := connector.peers.Load(RequestTopic("h4")); ok {
 		t.Fatal("obsolete application version established capability")

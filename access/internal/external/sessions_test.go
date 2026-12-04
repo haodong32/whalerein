@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"github.com/whalerein/whalerein/crypto/identity"
 	"testing"
 	"time"
 
@@ -76,7 +77,7 @@ func TestDeviceSessionPermitVerifiesEveryScopeBeforeInstall(t *testing.T) {
 		a.Purpose, a.OperationId = PurposeDeviceSession, sessionID
 		a.HostId, a.Precondition = "", env
 		a.EnrollmentRevision, a.ExpectedRevision = authority, "2"
-		a.DeviceId, a.DevicePublicKeys = "device-a", [][]byte{make([]byte, 32)}
+		a.DeviceId, a.DevicePublicKeys = "device-a", [][]byte{make([]byte, identity.PublicKeySize)}
 		a.Nonce = digest[:]
 		return a
 	}

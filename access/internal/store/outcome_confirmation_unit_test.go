@@ -2,10 +2,9 @@ package store
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/whalerein/whalerein/crypto/identity"
 	"strings"
 	"testing"
 	"time"
@@ -91,7 +90,7 @@ func (tx *confirmTestTx) QueryRow(_ context.Context, sql string, args ...any) pg
 		values = []any{key, protocol, active, true}
 	case strings.Contains(sql, "SELECT p.finish_response"):
 		step = "legacy"
-		response := &whalereinv1.PairingClaimResponse{ClaimId: "claim", HostId: "host", DeviceId: "device", Phase: whalereinv1.PairingPhase_PAIRING_PHASE_FINISH, DevicePublicKey: tx.key, ProtocolVersion: 1}
+		response := &whalereinv1.PairingClaimResponse{ClaimId: "claim", HostId: "host", DeviceId: "device", Phase: whalereinv1.PairingPhase_PAIRING_PHASE_FINISH, DevicePublicKey: tx.key[:32], DevicePqPublicKey: tx.key[32:], ProtocolVersion: 1}
 		if tx.mode == "legacy-mismatch" {
 			response.DeviceId = "other"
 		}
@@ -99,15 +98,13 @@ func (tx *confirmTestTx) QueryRow(_ context.Context, sql string, args ...any) pg
 		values = []any{encoded}
 	case strings.Contains(sql, "SELECT r.request_body,o.grant_generation"):
 		step = "binding"
-		body, _ := proto.Marshal(&whalereinv1.PairingClaim{ClaimId: "claim", DeviceId: "device", Phase: whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT, DevicePublicKey: tx.key, GrantGeneration: 1, ExpiresAtUnixMs: tx.at.Add(time.Minute).UnixMilli()})
-		hash := sha256.Sum256(tx.key)
-		values = []any{body, uint64(1), hex.EncodeToString(hash[:]), uint32(1), tx.at, tx.at.Add(time.Minute)}
+		body, _ := proto.Marshal(&whalereinv1.PairingClaim{ClaimId: "claim", DeviceId: "device", Phase: whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT, DevicePublicKey: tx.key[:32], DevicePqPublicKey: tx.key[32:], GrantGeneration: 1, ExpiresAtUnixMs: tx.at.Add(time.Minute).UnixMilli()})
+		values = []any{body, uint64(1), identity.Fingerprint(tx.key), uint32(1), tx.at, tx.at.Add(time.Minute)}
 	default:
 		if len(args) != 1 || args[0] != "device" {
 			tx.t.Fatal("fingerprint scope changed")
 		}
-		hash := sha256.Sum256(tx.key)
-		fingerprint := hex.EncodeToString(hash[:])
+		fingerprint := identity.Fingerprint(tx.key)
 		if tx.mode == "fingerprint-mismatch" {
 			fingerprint = "other"
 		}
@@ -147,13 +144,13 @@ func (tx *confirmTestTx) Exec(_ context.Context, sql string, args ...any) (pgcon
 }
 func TestConfirmPairingHostRejectsExpiredInactiveAndMismatchedEvidence(t *testing.T) {
 	at := time.Unix(100, 0)
-	key := make([]byte, 32)
+	key := make([]byte, identity.PublicKeySize)
 	for _, tc := range []struct {
 		name    string
 		want    bool
 		wantErr error
 	}{
-		{"valid", true, nil}, {"legacy-valid", true, nil}, {"request-missing", false, ErrConflict}, {"request-error", false, errStoreUnit}, {"outcome-missing", false, ErrNotFound}, {"outcome-error", false, errStoreUnit}, {"inactive", false, nil}, {"short-key", false, ErrConflict}, {"zero-protocol", false, ErrConflict}, {"legacy-mismatch", false, ErrConflict}, {"legacy-missing", false, ErrNotFound}, {"fingerprint-mismatch", false, ErrConflict}, {"fingerprint-missing", false, ErrNotFound}, {"update-error", false, errStoreUnit}, {"update-missing", false, ErrConflict},
+		{"valid", true, nil}, {"legacy-valid", false, ErrConflict}, {"request-missing", false, ErrConflict}, {"request-error", false, errStoreUnit}, {"outcome-missing", false, ErrNotFound}, {"outcome-error", false, errStoreUnit}, {"inactive", false, nil}, {"short-key", false, ErrConflict}, {"zero-protocol", false, ErrConflict}, {"legacy-mismatch", false, ErrConflict}, {"legacy-missing", false, ErrConflict}, {"fingerprint-mismatch", false, ErrConflict}, {"fingerprint-missing", false, ErrNotFound}, {"update-error", false, errStoreUnit}, {"update-missing", false, ErrConflict},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tx := &confirmTestTx{t: t, mode: tc.name, at: at, key: key}
@@ -209,14 +206,12 @@ func (r outcomeObservationRow) Scan(d ...any) error {
 		*d[2].(*bool) = tx.active
 		*d[3].(*bool) = !tx.unverified
 	case "fingerprint":
-		hash := sha256.Sum256(tx.key)
-		*d[0].(*string) = hex.EncodeToString(hash[:])
+		*d[0].(*string) = identity.Fingerprint(tx.key)
 	case "binding":
-		body, _ := proto.Marshal(&whalereinv1.PairingClaim{ClaimId: "claim", DeviceId: "device", Phase: whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT, DevicePublicKey: tx.key, GrantGeneration: 1, ExpiresAtUnixMs: tx.at.Add(time.Minute).UnixMilli()})
-		hash := sha256.Sum256(tx.key)
+		body, _ := proto.Marshal(&whalereinv1.PairingClaim{ClaimId: "claim", DeviceId: "device", Phase: whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT, DevicePublicKey: tx.key[:32], DevicePqPublicKey: tx.key[32:], GrantGeneration: 1, ExpiresAtUnixMs: tx.at.Add(time.Minute).UnixMilli()})
 		*d[0].(*[]byte) = body
 		*d[1].(*uint64) = 1
-		*d[2].(*string) = hex.EncodeToString(hash[:])
+		*d[2].(*string) = identity.Fingerprint(tx.key)
 		*d[3].(*uint32) = 1
 		*d[4].(*time.Time) = tx.at
 		*d[5].(*time.Time) = tx.at.Add(time.Minute)
@@ -264,9 +259,10 @@ func (tx *outcomeObservationTx) Exec(_ context.Context, sql string, args ...any)
 		tx.confirmationUnverified = false
 	} else if strings.Contains(sql, "UPDATE pairing_outcomes") {
 		step = "confirm"
-		if len(args) != 8 || args[0] != "claim" || args[1] != "host" || args[2] != "device" || args[3] != "request" || args[7] != tx.grantID {
+		if len(args) != 8 || args[0] != "claim" || args[1] != "host" || args[2] != "device" || args[3] != "request" || args[7] != "grant_fixture" {
 			tx.t.Fatal("wrong confirmation scope")
 		}
+		tx.grantID, _ = args[7].(string)
 		tx.confirmed = true
 		tx.unverified = false
 		tx.confirmationUnverified = false
@@ -292,8 +288,8 @@ func TestLegacyProofPersistenceFailsClosed(t *testing.T) {
 		{"ack proof row disappeared", "ack-proof-missing", ErrConflict},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ack, _ := proto.Marshal(&whalereinv1.PairingClaimResult{Authorized: true, DeviceId: "device"})
-			tx := &outcomeObservationTx{t: t, active: true, confirmed: true, unverified: true, confirmationUnverified: true, key: make([]byte, 32), ack: ack, at: time.Unix(100, 0), fail: tc.fail}
+			ack, _ := proto.Marshal(&whalereinv1.PairingClaimResult{Authorized: true, DeviceId: "device", GrantId: "grant_fixture"})
+			tx := &outcomeObservationTx{t: t, active: true, confirmed: true, unverified: true, confirmationUnverified: true, key: make([]byte, identity.PublicKeySize), ack: ack, at: time.Unix(100, 0), fail: tc.fail}
 			out, err := pairingOutcome(context.Background(), func(context.Context) (pgx.Tx, error) { return tx, nil }, "claim", "device")
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("unexpected proof error: %v", err)
@@ -363,9 +359,9 @@ func TestPairingOutcomeRecoversOnlyValidScopedLegacyAcknowledgement(t *testing.T
 		t.Run(tc.name, func(t *testing.T) {
 			ack := []byte{0xff}
 			if tc.validAck {
-				ack, _ = proto.Marshal(&whalereinv1.PairingClaimResult{Authorized: true, DeviceId: "device"})
+				ack, _ = proto.Marshal(&whalereinv1.PairingClaimResult{Authorized: true, DeviceId: "device", GrantId: "grant_fixture"})
 			}
-			tx := &outcomeObservationTx{t: t, active: tc.active, confirmed: tc.confirmed, key: make([]byte, 32), ack: ack, at: time.Unix(100, 0), fail: tc.fail}
+			tx := &outcomeObservationTx{t: t, active: tc.active, confirmed: tc.confirmed, key: make([]byte, identity.PublicKeySize), ack: ack, at: time.Unix(100, 0), fail: tc.fail}
 			value, err := pairingOutcome(context.Background(), func(context.Context) (pgx.Tx, error) { return tx, nil }, "claim", "device")
 			if !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && value.HostConfirmed != tc.wantConfirmed) {
 				t.Fatalf("err=%v confirmed=%v steps=%v", err, value.HostConfirmed, tx.steps)
@@ -398,7 +394,7 @@ func TestConfirmPairingHostClosesTransactionAndCommitsOnlyValidEvidence(t *testi
 		{"valid", true, nil}, {"inactive", false, nil}, {"lock-error", false, errStoreUnit}, {"outcome-missing", false, ErrNotFound}, {"commit-error", false, errStoreUnit},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tx := &confirmTestTx{t: t, mode: tc.name, at: at, key: make([]byte, 32)}
+			tx := &confirmTestTx{t: t, mode: tc.name, at: at, key: make([]byte, identity.PublicKeySize)}
 			got, err := confirmPairingHost(context.Background(), func(context.Context) (pgx.Tx, error) { return tx, nil }, "claim", "host", "device", "request", "", at)
 			if got != tc.want || !errors.Is(err, tc.wantErr) {
 				t.Fatalf("confirmed=%v err=%v steps=%v", got, err, tx.steps)
@@ -482,7 +478,7 @@ func TestHostResultConfirmsOnlyAValidScopedAcknowledgementInSameTransaction(t *t
 				}
 				body, _ = proto.Marshal(&whalereinv1.PairingClaimResult{Authorized: tc.authorized, DeviceId: device})
 			}
-			tx := &hostResultTx{confirmTestTx: confirmTestTx{t: t, mode: tc.name, at: at, key: make([]byte, 32)}, hostMode: tc.name, affected: tc.affected}
+			tx := &hostResultTx{confirmTestTx: confirmTestTx{t: t, mode: tc.name, at: at, key: make([]byte, identity.PublicKeySize)}, hostMode: tc.name, affected: tc.affected}
 			update := HostResultUpdate{RequestID: "request", HostID: "host", DeviceID: "device", ChannelID: "channel", Status: whalereinv1.OnlineStatus_succeeded, ResultBody: body, At: at}
 			applied, err := applyHostResult(context.Background(), func(context.Context) (pgx.Tx, error) { return tx, nil }, update)
 			if applied != tc.want || !errors.Is(err, tc.wantErr) {
@@ -635,7 +631,7 @@ func TestLegacyReconciliationBindsBeforeObservationAndPreservesFailures(t *testi
 		t.Run(tc.name, func(t *testing.T) {
 			rows := &reconciliationRows{items: []reconciliationEntry{{claim: "claim", host: "host", device: "device", request: "request", created: at, binding: true}}}
 			query := func(context.Context, string, ...any) (pgx.Rows, error) { return rows, nil }
-			tx := &confirmTestTx{t: t, mode: tc.fail, at: at, key: make([]byte, 32)}
+			tx := &confirmTestTx{t: t, mode: tc.fail, at: at, key: make([]byte, identity.PublicKeySize)}
 			begin := func(context.Context) (pgx.Tx, error) {
 				if tc.fail == "begin" {
 					return nil, errStoreUnit

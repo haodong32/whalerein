@@ -32,11 +32,11 @@ func (f *fakeSelfStatusService) Submit(_ context.Context, input selfstatus.Input
 
 func selfStatusEnvelope(t *testing.T, hostID string, kind whalereinv1.RequestKind, grantID string, challenge []byte) []byte {
 	t.Helper()
-	frame, err := proto.Marshal(&whalereinv1.SelfStatusRequest{GrantId: grantID, Challenge: challenge})
+	frame, err := proto.Marshal(&whalereinv1.SelfStatusRequest{GrantId: grantID, Challenge: challenge, DeviceId: "d1", HandshakeFrame: make([]byte, 1216)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	envelope, err := protojson.Marshal(&whalereinv1.HostRequest{HostId: hostID, Kind: kind, Body: frame})
+	envelope, err := protojson.Marshal(&whalereinv1.HostRequest{HostId: hostID, ProtocolVersion: 1, Kind: kind, Body: frame})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func installSelfStatus(f *apiFixture, service SelfStatusService) {
 func TestSelfStatusRouteRelaysOnlyTheExactBoundedPurpose(t *testing.T) {
 	f := newAPIFixture(t)
 	fake := &fakeSelfStatusService{status: &whalereinv1.SelfStatus{
-		GrantId: "g1", Challenge: testChallenge(1), Active: false, RevokedAtUnixMs: 1_700_000_000_000,
+		GrantId: "g1", Challenge: testChallenge(1), HandshakeFrame: []byte{1},
 	}}
 	installSelfStatus(f, fake)
 	body := selfStatusEnvelope(t, "h1", whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS, "g1", testChallenge(1))
@@ -71,7 +71,7 @@ func TestSelfStatusRouteRelaysOnlyTheExactBoundedPurpose(t *testing.T) {
 	if err := protojson.Unmarshal(recorder.Body.Bytes(), &status); err != nil {
 		t.Fatal(err)
 	}
-	if status.GetGrantId() != "g1" || status.GetActive() || status.GetRevokedAtUnixMs() != 1_700_000_000_000 {
+	if status.GetGrantId() != "g1" || status.GetActive() || status.GetRevokedAtUnixMs() != 0 || !bytes.Equal(status.GetHandshakeFrame(), []byte{1}) {
 		t.Fatalf("status = %+v", &status)
 	}
 	if fake.calls != 1 || fake.input.HostID != "h1" || fake.input.GrantID != "g1" ||
@@ -106,7 +106,7 @@ func TestSelfStatusRouteAdmitsNoOrdinaryRequestKind(t *testing.T) {
 }
 
 func TestSelfStatusRouteRejectsOrdinaryEnvelopeFieldsAndWrongClaims(t *testing.T) {
-	frame, _ := proto.Marshal(&whalereinv1.SelfStatusRequest{GrantId: "g1", Challenge: testChallenge(2)})
+	frame, _ := proto.Marshal(&whalereinv1.SelfStatusRequest{GrantId: "g1", Challenge: testChallenge(2), DeviceId: "d1", HandshakeFrame: make([]byte, 1216)})
 	cases := map[string]*whalereinv1.HostRequest{
 		"rejects a caller-supplied request id": {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS, Body: frame, RequestId: "r1"},
 		"rejects a caller-supplied device id":  {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS, Body: frame, DeviceId: "d1"},
@@ -114,7 +114,7 @@ func TestSelfStatusRouteRejectsOrdinaryEnvelopeFieldsAndWrongClaims(t *testing.T
 		"rejects a channel id":                 {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS, Body: frame, ChannelId: "ch1"},
 		"rejects a body reference":             {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS, Body: frame, BodyReference: &whalereinv1.PayloadReference{ObjectId: "o1"}},
 		"rejects a foreign host claim":         {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS, Body: frame, HostId: "h2"},
-		"rejects an unsupported protocol":      {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS, Body: frame, ProtocolVersion: 1},
+		"rejects an unsupported protocol":      {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS, Body: frame, ProtocolVersion: 2},
 		"rejects a foreign relay epoch":        {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS, Body: frame, RelayVersion: 4},
 		"rejects a missing frame body":         {Kind: whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS},
 	}
@@ -265,7 +265,7 @@ func TestSelfStatusRouteCompletesThroughTheRealRelay(t *testing.T) {
 			return
 		}
 		body, _ := proto.Marshal(&whalereinv1.SelfStatus{
-			GrantId: "g1", Challenge: value, Active: false, RevokedAtUnixMs: 99,
+			GrantId: "g1", Challenge: value, HandshakeFrame: []byte{1},
 		})
 		service.Complete(context.Background(), "h1", &whalereinv1.HostResult{
 			RequestId: request.GetRequestId(), HostId: "h1",
@@ -282,7 +282,7 @@ func TestSelfStatusRouteCompletesThroughTheRealRelay(t *testing.T) {
 	if err := protojson.Unmarshal(recorder.Body.Bytes(), &status); err != nil {
 		t.Fatal(err)
 	}
-	if status.GetGrantId() != "g1" || status.GetActive() || status.GetRevokedAtUnixMs() != 99 {
+	if status.GetGrantId() != "g1" || status.GetActive() || status.GetRevokedAtUnixMs() != 0 || !bytes.Equal(status.GetHandshakeFrame(), []byte{1}) {
 		t.Fatalf("status = %+v", &status)
 	}
 }
@@ -339,7 +339,7 @@ func TestSelfStatusRouteDoesNotRequireAManagedAppSession(t *testing.T) {
 	f := newAPIFixture(t)
 	f.server.deps.RequireDeviceSession = true
 	service := &fakeSelfStatusService{status: &whalereinv1.SelfStatus{
-		GrantId: "g1", Challenge: testChallenge(21), Active: true,
+		GrantId: "g1", Challenge: testChallenge(21), HandshakeFrame: []byte{1},
 	}}
 	installSelfStatus(f, service)
 	body := selfStatusEnvelope(t, "h1", whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS, "g1", testChallenge(21))

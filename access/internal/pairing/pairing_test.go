@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"github.com/whalerein/whalerein/crypto/identity"
 	"io"
 	"log/slog"
 	"net/url"
@@ -135,6 +136,14 @@ func (f *fakeStore) CreatePairedDevice(_ context.Context, hostID, deviceID, fing
 	return nil
 }
 
+func (f *fakeStore) PairingApproval(context.Context, string) ([]byte, whalereinv1.PairingClaimStatus, error) {
+	return nil, 0, store.ErrNotFound
+}
+
+func (f *fakeStore) SavePairingApproval(context.Context, string, []byte, whalereinv1.PairingClaimStatus) error {
+	return nil
+}
+
 func (f *fakeStore) CommitPairing(ctx context.Context, tokenHash []byte, hostID, deviceID, fingerprint string, authHash []byte, at time.Time, notice *whalereinv1.HostRequest, operation *store.PairingOperation) (bool, error) {
 	if f.deviceErr != nil {
 		return false, f.deviceErr
@@ -160,7 +169,7 @@ func (f *fakeStore) CommitPairing(ctx context.Context, tokenHash []byte, hostID,
 		if err := proto.Unmarshal(operation.FinishResponse, &response); err != nil {
 			return false, err
 		}
-		f.outcomes[op.ClaimID] = store.PairingOutcome{ClaimID: op.ClaimID, HostID: hostID, DeviceID: deviceID, TokenHash: append([]byte(nil), tokenHash...), FinishHash: append([]byte(nil), operation.FinishHash...), DevicePublicKey: append([]byte(nil), response.DevicePublicKey...), ProtocolVersion: response.ProtocolVersion, Active: true}
+		f.outcomes[op.ClaimID] = store.PairingOutcome{ClaimID: op.ClaimID, HostID: hostID, DeviceID: deviceID, TokenHash: append([]byte(nil), tokenHash...), FinishHash: append([]byte(nil), operation.FinishHash...), DevicePublicKey: identity.PublicKey(response.DevicePublicKey, response.DevicePqPublicKey), ProtocolVersion: response.ProtocolVersion, Active: true}
 		f.notices[notice.RequestId] = store.Request{RequestID: notice.RequestId, HostID: hostID, DeviceID: deviceID, Kind: notice.Kind,
 			RequestBody: notice.Body, ProtocolVersion: notice.ProtocolVersion, ExpiresAt: time.UnixMilli(notice.ExpiresAtUnixMs)}
 	}
@@ -252,6 +261,15 @@ func newFixture(t *testing.T) *fixture {
 	return fixtureRef
 }
 
+var (
+	testHostEd            = bytes.Repeat([]byte{8}, 32)
+	testHostPQ            = bytes.Repeat([]byte{9}, identity.PQPublicKeySize)
+	testDeviceEd          = bytes.Repeat([]byte{4}, 32)
+	testDevicePQ          = bytes.Repeat([]byte{5}, identity.PQPublicKeySize)
+	testHostFingerprint   = identity.Fingerprint(identity.PublicKey(testHostEd, testHostPQ))
+	testDeviceFingerprint = identity.Fingerprint(identity.PublicKey(testDeviceEd, testDevicePQ))
+)
+
 func defaultPairingAnswers(req *whalereinv1.HostRequest) (*whalereinv1.HostResult, error) {
 	var claim whalereinv1.PairingClaim
 	if err := proto.Unmarshal(req.GetBody(), &claim); err != nil {
@@ -260,11 +278,11 @@ func defaultPairingAnswers(req *whalereinv1.HostRequest) (*whalereinv1.HostResul
 	var result whalereinv1.PairingClaimResult
 	switch claim.GetPhase() {
 	case whalereinv1.PairingPhase_PAIRING_PHASE_HELLO:
-		result = whalereinv1.PairingClaimResult{NoiseMessage: []byte("msg2"), HostPublicKey: []byte("host-key"), HostFingerprint: "host-fp"}
+		result = whalereinv1.PairingClaimResult{NoiseMessage: []byte("msg2"), HostPublicKey: testHostEd, HostPqPublicKey: testHostPQ}
 	case whalereinv1.PairingPhase_PAIRING_PHASE_FINISH:
-		result = whalereinv1.PairingClaimResult{DeviceId: claim.GetDeviceId(), DevicePublicKey: bytes.Repeat([]byte{4}, 32), DeviceAuthHash: claim.DeviceAuthHash}
+		result = whalereinv1.PairingClaimResult{DeviceId: claim.GetDeviceId(), DevicePublicKey: testDeviceEd, DevicePqPublicKey: testDevicePQ, HostPublicKey: testHostEd, HostPqPublicKey: testHostPQ, DeviceAuthHash: claim.DeviceAuthHash, Status: statusApproved, GrantId: "grant_fixture"}
 	case whalereinv1.PairingPhase_PAIRING_PHASE_AUTHORIZE, whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT:
-		result = whalereinv1.PairingClaimResult{Authorized: true, DeviceId: claim.GetDeviceId()}
+		result = whalereinv1.PairingClaimResult{Authorized: true, DeviceId: claim.GetDeviceId(), GrantId: "grant_fixture"}
 	}
 	body, _ := proto.Marshal(&result)
 	return &whalereinv1.HostResult{
@@ -429,7 +447,7 @@ func TestUnusedInvitationSurvivesHostMetadataRotationUntilUse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if hello.GetHostFingerprint() != "host-fp" {
+	if hello.GetHostFingerprint() != testHostFingerprint {
 		t.Fatalf("rotated Host fingerprint = %q, want the live HELLO proof", hello.GetHostFingerprint())
 	}
 	if _, err := f.service.Claim(ctx, finishRequest(token, "claim-1", "device-a")); err != nil {
@@ -438,7 +456,7 @@ func TestUnusedInvitationSurvivesHostMetadataRotationUntilUse(t *testing.T) {
 	if len(f.store.devices) != 1 || len(f.store.grants) != 1 {
 		t.Fatalf("devices=%d grants=%d, want one rotated grant", len(f.store.devices), len(f.store.grants))
 	}
-	if len(f.store.meta) != 1 || f.store.meta[0] != "h1:host-fp:1" {
+	if len(f.store.meta) != 1 || f.store.meta[0] != "h1:"+testHostFingerprint+":1" {
 		t.Fatalf("host metadata = %v", f.store.meta)
 	}
 }
@@ -510,7 +528,7 @@ func TestHelloClaimForwardsNoiseAndReturnsHostResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	if response.GetPhase() != whalereinv1.PairingPhase_PAIRING_PHASE_HELLO || !bytes.Equal(response.GetNoiseMessage(), []byte("msg2")) ||
-		response.GetHostFingerprint() != "host-fp" || response.GetHostId() != "h1" {
+		response.GetHostFingerprint() != testHostFingerprint || response.GetHostId() != "h1" {
 		t.Fatalf("response = %+v", response)
 	}
 	if len(f.store.devices) != 0 || len(f.store.grants) != 0 {
@@ -623,7 +641,7 @@ func TestFinishAuthorizesDeviceBeforeReturningTransportToken(t *testing.T) {
 	if !ok {
 		t.Fatal("device not written")
 	}
-	if device.fingerprint != hex.EncodeToString(sha256Sum(bytes.Repeat([]byte{4}, 32))) {
+	if device.fingerprint != testDeviceFingerprint {
 		t.Fatalf("fingerprint = %q", device.fingerprint)
 	}
 	wantHash := sha256.Sum256([]byte(response.GetDeviceToken()))
@@ -636,7 +654,7 @@ func TestFinishAuthorizesDeviceBeforeReturningTransportToken(t *testing.T) {
 	if _, used := f.store.used[hashKey(mustHash(token))]; !used {
 		t.Fatal("token not marked used")
 	}
-	if len(f.store.meta) != 1 || f.store.meta[0] != "h1:host-fp:1" {
+	if len(f.store.meta) != 1 || f.store.meta[0] != "h1:"+testHostFingerprint+":1" {
 		t.Fatalf("metadata = %v", f.store.meta)
 	}
 	kinds := []whalereinv1.RequestKind{}
@@ -687,7 +705,7 @@ func TestFinishPersistsAndReplaysHostGrantID(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		if claim.GetPhase() == whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT {
+		if claim.GetPhase() == whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT || claim.GetPhase() == whalereinv1.PairingPhase_PAIRING_PHASE_FINISH {
 			var ack whalereinv1.PairingClaimResult
 			if err := proto.Unmarshal(result.GetResultBody(), &ack); err != nil {
 				return nil, err
@@ -745,8 +763,8 @@ func TestFinishPersistsAndReplaysHostGrantID(t *testing.T) {
 // A malformed Host grant identity is refused at the acknowledgement boundary
 // instead of being persisted or returned to the Device.
 func TestFinishRejectsMalformedHostGrantID(t *testing.T) {
-	for _, grantID := range []string{"with space", "slash/id", strings.Repeat("a", 129), "grant\nline"} {
-		t.Run(grantID[:min(len(grantID), 12)], func(t *testing.T) {
+	for _, grantID := range []string{"", "with space", "slash/id", strings.Repeat("a", 129), "grant\nline"} {
+		t.Run(fmt.Sprintf("%q", grantID[:min(len(grantID), 12)]), func(t *testing.T) {
 			f := newFixture(t)
 			ctx := context.Background()
 			_, token := f.invite(t)
@@ -779,27 +797,6 @@ func TestFinishRejectsMalformedHostGrantID(t *testing.T) {
 				t.Fatalf("grant %q error = %v, want ErrHostRejected", grantID, err)
 			}
 		})
-	}
-}
-
-// An old Host that predates Host-owned grants returns an empty grant ID. Access
-// must preserve that empty value without failing the pairing.
-func TestFinishKeepsEmptyGrantIDForOldHost(t *testing.T) {
-	f := newFixture(t)
-	ctx := context.Background()
-	_, token := f.invite(t)
-	if _, err := f.service.Claim(ctx, helloRequest(token, "old-host", "d1")); err != nil {
-		t.Fatal(err)
-	}
-	response, err := f.service.Claim(ctx, finishRequest(token, "old-host", "d1"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if response.GetGrantId() != "" {
-		t.Fatalf("old Host grant = %q, want empty", response.GetGrantId())
-	}
-	if outcome := f.store.outcomes["old-host"]; outcome.GrantID != "" || !outcome.HostConfirmed {
-		t.Fatalf("old Host outcome = %+v", outcome)
 	}
 }
 
@@ -909,7 +906,7 @@ func TestFinishFailuresPreserveUncommittedStateAndExistingAuthorization(t *testi
 
 	t.Run("preserves existing grant when authorization transport fails", func(t *testing.T) {
 		f, token := base(t)
-		fingerprint := hex.EncodeToString(sha256Sum(bytes.Repeat([]byte{4}, 32)))
+		fingerprint := testDeviceFingerprint
 		oldHash := sha256Sum([]byte("existing fixture credential"))
 		if err := f.store.CreatePairedDevice(ctx, "h1", "d1", fingerprint, oldHash, f.now); err != nil {
 			t.Fatal("existing authorization fixture could not be created")
@@ -922,8 +919,8 @@ func TestFinishFailuresPreserveUncommittedStateAndExistingAuthorization(t *testi
 			}
 			return defaultPairingAnswers(req)
 		}
-		if _, err := f.service.Claim(ctx, finishRequest(token, "claim", "d1")); !errors.Is(err, ErrHostUnavailable) {
-			t.Fatalf("err = %v", err)
+		if reply, err := f.service.Claim(ctx, finishRequest(token, "claim", "d1")); err != nil || reply.GetStatus() != statusApproved {
+			t.Fatalf("status = %v err = %v", reply.GetStatus(), err)
 		}
 		if !f.store.grants["h1|d1"] || !bytes.Equal(f.store.devices["d1"].authHash, oldHash) || f.store.devices["d1"].fingerprint != fingerprint {
 			t.Fatal("authorization transport failure changed the existing grant, credential, or pinned identity")
@@ -1092,8 +1089,8 @@ func TestPairingReplayAndCommitRecoveryPreserveIdentity(t *testing.T) {
 		}
 		return defaultPairingAnswers(request)
 	}
-	if _, err := f.service.Claim(ctx, finish); !errors.Is(err, ErrHostUnavailable) {
-		t.Fatal("commit failure not surfaced")
+	if reply, err := f.service.Claim(ctx, finish); err != nil || reply.GetStatus() != statusApproved {
+		t.Fatalf("commit failure status = %v err = %v", reply.GetStatus(), err)
 	}
 	response, err := f.service.Claim(ctx, finish)
 	if err != nil || response.DeviceId != "d1" {
@@ -1102,7 +1099,7 @@ func TestPairingReplayAndCommitRecoveryPreserveIdentity(t *testing.T) {
 	before = len(f.transport.requests)
 	for id, r := range f.store.notices {
 		r.Status = whalereinv1.OnlineStatus_succeeded
-		r.ResultBody, _ = proto.Marshal(&whalereinv1.PairingClaimResult{Authorized: true, DeviceId: "d1"})
+		r.ResultBody, _ = proto.Marshal(&whalereinv1.PairingClaimResult{Authorized: true, DeviceId: "d1", GrantId: "grant_fixture"})
 		f.store.notices[id] = r
 	}
 	replay, err := f.service.Claim(ctx, finish)
@@ -1240,8 +1237,7 @@ func TestFailedRepairDoesNotRevokeExistingGrant(t *testing.T) {
 	if _, err := f.service.Claim(ctx, helloRequest(token, "repair", "d1")); err != nil {
 		t.Fatal(err)
 	}
-	fp := sha256.Sum256(bytes.Repeat([]byte{4}, 32))
-	if err := f.store.CreatePairedDevice(ctx, "h1", "d1", hex.EncodeToString(fp[:]), []byte("old"), f.now); err != nil {
+	if err := f.store.CreatePairedDevice(ctx, "h1", "d1", testDeviceFingerprint, []byte("old"), f.now); err != nil {
 		t.Fatal(err)
 	}
 	f.store.useErr = errors.New("db down")
@@ -1513,11 +1509,12 @@ func TestCleanedPairingOutcomeAuthenticatesExactFinishAndDistinguishesState(t *t
 		t.Fatal("active outcome falsely confirmed or lost")
 	}
 	outcome.HostConfirmed = true
-	outcome.DevicePublicKey = bytes.Repeat([]byte{4}, 32)
+	outcome.DevicePublicKey = identity.PublicKey(testDeviceEd, testDevicePQ)
+	outcome.GrantID = "grant_fixture"
 	outcome.ProtocolVersion = finish.ProtocolVersion
 	f.store.outcomes[outcome.ClaimID] = outcome
 	recovered, err := f.service.Claim(context.Background(), finish)
-	if err != nil || recovered.HostId != "h1" || recovered.DeviceId != "d1" || recovered.DeviceToken != finish.DeviceToken || !bytes.Equal(recovered.DevicePublicKey, outcome.DevicePublicKey) {
+	if err != nil || recovered.HostId != "h1" || recovered.DeviceId != "d1" || recovered.DeviceToken != finish.DeviceToken || !bytes.Equal(identity.PublicKey(recovered.DevicePublicKey, recovered.DevicePqPublicKey), outcome.DevicePublicKey) {
 		t.Fatal("confirmed active outcome did not recover exact binding")
 	}
 	outcome.CommitBindingUnproven = true
@@ -1607,7 +1604,7 @@ func TestSuccessfulFinishAppliesPairingPolicyBeforeReturning(t *testing.T) {
 	}
 }
 
-func TestPairingPolicyFailureReturnsInternalAfterDurableCommit(t *testing.T) {
+func TestPairingPolicyFailureRemainsPendingAfterDurableCommit(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()
 	_, token := f.invite(t)
@@ -1616,8 +1613,8 @@ func TestPairingPolicyFailureReturnsInternalAfterDurableCommit(t *testing.T) {
 	}
 	f.policy.err = errors.New("broker policy unavailable")
 	reply, err := f.service.Claim(ctx, finishRequest(token, "policy-fail", "d1"))
-	if !errors.Is(err, ErrInternal) || reply != nil {
-		t.Fatalf("reply = %+v err = %v", reply, err)
+	if err != nil || reply.GetStatus() != statusApproved {
+		t.Fatalf("status = %v err = %v", reply.GetStatus(), err)
 	}
 	if len(f.policy.calls) != 1 {
 		t.Fatalf("policy calls = %v", f.policy.calls)

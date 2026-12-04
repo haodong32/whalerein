@@ -727,7 +727,7 @@ func TestHandleHostResultAppliesOnlyValidStatusTransitions(t *testing.T) {
 		PayloadDigest: []byte("digest"), ChannelID: "channel-1", Status: whalereinv1.OnlineStatus_received,
 	}
 	f.store.rows["r1"] = row
-	result := &whalereinv1.HostResult{
+	result := &whalereinv1.HostResult{ProtocolVersion: 1,
 		RequestId: "r1", HostId: "h1", DeviceId: "d1", Status: whalereinv1.OnlineStatus_succeeded,
 		CommandId: "c1", PayloadDigest: []byte("digest"), ResultBody: []byte("result"),
 		ChannelId: "channel-1", ErrorCode: whalereinv1.ErrorCode_internal, ErrorMessage: "diag",
@@ -745,7 +745,7 @@ func TestHandleHostResultAppliesOnlyValidStatusTransitions(t *testing.T) {
 	}
 
 	// Empty optional fields are accepted and filled from the row.
-	result = &whalereinv1.HostResult{RequestId: "r1", Status: whalereinv1.OnlineStatus_host_accepted, RelayVersion: RelayEpoch}
+	result = &whalereinv1.HostResult{ProtocolVersion: 1, RequestId: "r1", Status: whalereinv1.OnlineStatus_host_accepted, RelayVersion: RelayEpoch}
 	if err := f.service.HandleHostResult(context.Background(), "h1", result); err != nil {
 		t.Fatal(err)
 	}
@@ -759,14 +759,14 @@ func TestHandleHostResultAppliesOnlyValidStatusTransitions(t *testing.T) {
 		{"rejects nil host result", "h1", nil, ErrInvalidResult},
 		{"rejects host result without request ID", "h1", &whalereinv1.HostResult{}, ErrInvalidResult},
 		{"rejects host result without topic host", "", result, ErrInvalidResult},
-		{"rejects host result for a different host", "h2", &whalereinv1.HostResult{RequestId: "r1", HostId: "h2", Status: whalereinv1.OnlineStatus_succeeded}, ErrResultMismatch},
-		{"rejects host result when stored host differs", "h2", &whalereinv1.HostResult{RequestId: "r1", Status: whalereinv1.OnlineStatus_succeeded}, ErrResultMismatch},
-		{"rejects host result for a different device", "h1", &whalereinv1.HostResult{RequestId: "r1", DeviceId: "d2", Status: whalereinv1.OnlineStatus_succeeded}, ErrResultMismatch},
-		{"rejects host result with a different command ID", "h1", &whalereinv1.HostResult{RequestId: "r1", CommandId: "c2", Status: whalereinv1.OnlineStatus_succeeded}, ErrResultMismatch},
-		{"rejects host result with a different payload digest", "h1", &whalereinv1.HostResult{RequestId: "r1", PayloadDigest: []byte("other"), Status: whalereinv1.OnlineStatus_succeeded}, ErrResultMismatch},
-		{"rejects host result from a different secure channel", "h1", &whalereinv1.HostResult{RequestId: "r1", ChannelId: "channel-2", Status: whalereinv1.OnlineStatus_succeeded}, ErrResultMismatch},
-		{"rejects unspecified host result status", "h1", &whalereinv1.HostResult{RequestId: "r1", Status: whalereinv1.OnlineStatus_online_status_unspecified}, ErrInvalidResult},
-		{"rejects received as a host result status", "h1", &whalereinv1.HostResult{RequestId: "r1", Status: whalereinv1.OnlineStatus_received}, ErrInvalidResult},
+		{"rejects host result for a different host", "h2", &whalereinv1.HostResult{ProtocolVersion: 1, RelayVersion: RelayEpoch, RequestId: "r1", HostId: "h2", Status: whalereinv1.OnlineStatus_succeeded}, ErrResultMismatch},
+		{"rejects host result when stored host differs", "h2", &whalereinv1.HostResult{ProtocolVersion: 1, RelayVersion: RelayEpoch, RequestId: "r1", Status: whalereinv1.OnlineStatus_succeeded}, ErrResultMismatch},
+		{"rejects host result for a different device", "h1", &whalereinv1.HostResult{ProtocolVersion: 1, RelayVersion: RelayEpoch, RequestId: "r1", DeviceId: "d2", Status: whalereinv1.OnlineStatus_succeeded}, ErrResultMismatch},
+		{"rejects host result with a different command ID", "h1", &whalereinv1.HostResult{ProtocolVersion: 1, RelayVersion: RelayEpoch, RequestId: "r1", CommandId: "c2", Status: whalereinv1.OnlineStatus_succeeded}, ErrResultMismatch},
+		{"rejects host result with a different payload digest", "h1", &whalereinv1.HostResult{ProtocolVersion: 1, RelayVersion: RelayEpoch, RequestId: "r1", PayloadDigest: []byte("other"), Status: whalereinv1.OnlineStatus_succeeded}, ErrResultMismatch},
+		{"rejects host result from a different secure channel", "h1", &whalereinv1.HostResult{ProtocolVersion: 1, RelayVersion: RelayEpoch, RequestId: "r1", ChannelId: "channel-2", Status: whalereinv1.OnlineStatus_succeeded}, ErrResultMismatch},
+		{"rejects unspecified host result status", "h1", &whalereinv1.HostResult{ProtocolVersion: 1, RelayVersion: RelayEpoch, RequestId: "r1", Status: whalereinv1.OnlineStatus_online_status_unspecified}, ErrInvalidResult},
+		{"rejects received as a host result status", "h1", &whalereinv1.HostResult{ProtocolVersion: 1, RelayVersion: RelayEpoch, RequestId: "r1", Status: whalereinv1.OnlineStatus_received}, ErrInvalidResult},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -776,7 +776,7 @@ func TestHandleHostResultAppliesOnlyValidStatusTransitions(t *testing.T) {
 			}
 		})
 	}
-	if err := f.service.HandleHostResult(context.Background(), "h1", &whalereinv1.HostResult{RequestId: "missing", Status: whalereinv1.OnlineStatus_succeeded}); !errors.Is(err, ErrNotFound) {
+	if err := f.service.HandleHostResult(context.Background(), "h1", &whalereinv1.HostResult{ProtocolVersion: 1, RelayVersion: RelayEpoch, RequestId: "missing", Status: whalereinv1.OnlineStatus_succeeded}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing = %v", err)
 	}
 	f.store.getErr = errors.New("db down")
@@ -839,7 +839,7 @@ func TestHostFailureLogUsesRequestTraceAndWireErrorCode(t *testing.T) {
 	var output bytes.Buffer
 	f.service.logger = slog.New(slog.NewJSONHandler(&output, nil))
 	f.store.rows["r1"] = store.Request{RequestID: "r1", HostID: "h1", DeviceID: "d1", TraceID: "operation-1", CreatedAt: f.now}
-	result := &whalereinv1.HostResult{RequestId: "r1", Status: whalereinv1.OnlineStatus_rejected, ErrorCode: whalereinv1.ErrorCode_unauthorized, TraceId: "different-trace", RelayVersion: RelayEpoch}
+	result := &whalereinv1.HostResult{ProtocolVersion: 1, RequestId: "r1", Status: whalereinv1.OnlineStatus_rejected, ErrorCode: whalereinv1.ErrorCode_unauthorized, TraceId: "different-trace", RelayVersion: RelayEpoch}
 	if err := f.service.HandleHostResult(context.Background(), "h1", result); err != nil {
 		t.Fatal(err)
 	}
@@ -1506,7 +1506,7 @@ func TestHandleHostResultCommitsOutcomeWhenBodyRefused(t *testing.T) {
 		Status: whalereinv1.OnlineStatus_received,
 		Stamp:  &store.GrantStamp{GrantGeneration: 1, RevocationGeneration: 1, DeviceRevocationGeneration: 1, ResultLimitBytes: 4},
 	}
-	result := &whalereinv1.HostResult{RequestId: "r1", Status: whalereinv1.OnlineStatus_succeeded, ResultBody: []byte("12345"), ErrorCode: whalereinv1.ErrorCode_internal, RelayVersion: RelayEpoch}
+	result := &whalereinv1.HostResult{ProtocolVersion: 1, RequestId: "r1", Status: whalereinv1.OnlineStatus_succeeded, ResultBody: []byte("12345"), ErrorCode: whalereinv1.ErrorCode_internal, RelayVersion: RelayEpoch}
 	if err := f.service.HandleHostResult(context.Background(), "h1", result); err != nil {
 		t.Fatalf("refused body discarded the outcome: %v", err)
 	}

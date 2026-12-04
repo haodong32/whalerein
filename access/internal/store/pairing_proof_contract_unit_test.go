@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"github.com/whalerein/whalerein/crypto/identity"
 	"testing"
 	"time"
 
@@ -23,9 +24,8 @@ func (tx proofContractTx) QueryRow(context.Context, string, ...any) pgx.Row { re
 // protocol, or a COMMIT whose lifetime is shorter than its outbox lifetime.
 func TestPersistedCommitProofRejectsContradictoryEvidence(t *testing.T) {
 	at := time.Unix(1700000000, 0).UTC()
-	key := make([]byte, 32)
+	key := make([]byte, identity.PublicKeySize)
 	key[0] = 1
-	pin := sha256.Sum256(key)
 	for _, tc := range []struct {
 		name   string
 		mutate func(*whalereinv1.PairingClaim, *string, *uint32, *time.Time)
@@ -52,9 +52,9 @@ func TestPersistedCommitProofRejectsContradictoryEvidence(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			expiry := at.Add(time.Minute)
-			fingerprint := hex.EncodeToString(pin[:])
+			fingerprint := identity.Fingerprint(key)
 			protocol := uint32(1)
-			claim := &whalereinv1.PairingClaim{Phase: whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT, ClaimId: "claim", DeviceId: "device", GrantGeneration: 3, DevicePublicKey: append([]byte(nil), key...), ExpiresAtUnixMs: expiry.UnixMilli()}
+			claim := &whalereinv1.PairingClaim{Phase: whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT, ClaimId: "claim", DeviceId: "device", GrantGeneration: 3, DevicePublicKey: append([]byte(nil), key[:32]...), DevicePqPublicKey: append([]byte(nil), key[32:]...), ExpiresAtUnixMs: expiry.UnixMilli()}
 			tc.mutate(claim, &fingerprint, &protocol, &expiry)
 			body, err := proto.Marshal(claim)
 			if err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/whalerein/whalerein/crypto/identity"
 	"strings"
 	"testing"
 	"time"
@@ -190,7 +191,7 @@ func TestHostStoreOperationsModelDatabaseOutcomes(t *testing.T) {
 	})
 
 	t.Run("host authorization key keeps the first registration", func(t *testing.T) {
-		key := make([]byte, 32)
+		key := make([]byte, identity.PublicKeySize)
 		key[0] = 7
 		for _, tc := range []struct {
 			name      string
@@ -229,7 +230,7 @@ func TestHostStoreOperationsModelDatabaseOutcomes(t *testing.T) {
 	})
 
 	t.Run("host authorization key requires a registered key", func(t *testing.T) {
-		key := make([]byte, 32)
+		key := make([]byte, identity.PublicKeySize)
 		for _, tc := range []struct {
 			name    string
 			key     []byte
@@ -247,8 +248,8 @@ func TestHostStoreOperationsModelDatabaseOutcomes(t *testing.T) {
 					}
 				}}
 				got, err := newStore(db).HostAuthorizationKey(context.Background(), "host")
-				if tc.wantErr == nil && (err != nil || len(got) != 32) {
-					t.Fatalf("registered key = %x err=%v", got, err)
+				if tc.wantErr == nil && (err != nil || len(got) != identity.PublicKeySize) {
+					t.Fatalf("registered key length = %d err=%v", len(got), err)
 				}
 				if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
 					t.Fatalf("error = %v", err)

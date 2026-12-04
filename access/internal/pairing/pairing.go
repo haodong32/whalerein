@@ -650,7 +650,6 @@ func (s *Service) finish(ctx context.Context, request *whalereinv1.PairingClaimR
 		return nil, ErrInternal
 	}
 	hashHex := pairingPrologueHash(token.TokenHash)
-	// Version 2 is the only application protocol supported by Access.
 	approvalRequired := scope == nil
 	phase := whalereinv1.PairingPhase_PAIRING_PHASE_FINISH
 	expiresAt := token.ExpiresAt
@@ -865,7 +864,7 @@ func (s *Service) finish(ctx context.Context, request *whalereinv1.PairingClaimR
 		DevicePublicKey:   claimResult.GetDevicePublicKey(),
 		DevicePqPublicKey: claimResult.GetDevicePqPublicKey(),
 		DeviceToken:       deviceToken,
-		ExpiresAtUnixMs:   token.ExpiresAt.UnixMilli(),
+		ExpiresAtUnixMs:   durableResponse.ExpiresAtUnixMs,
 		ProtocolVersion:   request.GetProtocolVersion(),
 	}
 	response.GrantId = durableResponse.GrantId

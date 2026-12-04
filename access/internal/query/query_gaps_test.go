@@ -52,7 +52,7 @@ func TestQueryAdmissionRejectsMalformedEnvelopes(t *testing.T) {
 		{
 			name: "wrong protocol version",
 			mutate: func(request *whalereinv1.HostRequest, _ *broker.Message) {
-				request.ProtocolVersion = 1
+				request.ProtocolVersion = 2
 			},
 			want: ErrProtocol,
 		},

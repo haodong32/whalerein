@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"github.com/whalerein/whalerein/crypto/identity"
 	"strings"
 	"testing"
 	"time"
@@ -167,7 +168,7 @@ func enrollmentFixtureWithKey(t *testing.T) (issuer, *whalereinv1.ExternalAuthor
 	if err != nil {
 		t.Fatal(err)
 	}
-	noisePublic := make([]byte, 32)
+	noisePublic := make([]byte, identity.PQPublicKeySize)
 	if _, err := rand.Read(noisePublic); err != nil {
 		t.Fatal(err)
 	}
@@ -325,7 +326,7 @@ func TestProofInputIsStableAndBase64URL(t *testing.T) {
 // enrollmentKeyPair returns one X25519-sized Noise key for a replacement case.
 func enrollmentKeyPair(t *testing.T) ([]byte, ed25519.PrivateKey, error) {
 	t.Helper()
-	noise := make([]byte, 32)
+	noise := make([]byte, identity.PQPublicKeySize)
 	if _, err := rand.Read(noise); err != nil {
 		t.Fatal(err)
 	}

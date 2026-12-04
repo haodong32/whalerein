@@ -134,7 +134,7 @@ func TestHandleHostResultPersistsReferenceWhenObjectUnreadable(t *testing.T) {
 	ciphertext := []byte("complete sealed result")
 	reference := testReference(whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT, ciphertext)
 	f.payloads.err = errors.New("object missing")
-	result := &whalereinv1.HostResult{
+	result := &whalereinv1.HostResult{ProtocolVersion: 1,
 		RequestId: "r1", HostId: "h1", DeviceId: "d1", CommandId: "c1",
 		Status: whalereinv1.OnlineStatus_failed, ErrorCode: whalereinv1.ErrorCode_internal,
 		ChannelId: "channel-1", ResultReference: reference, RelayVersion: RelayEpoch,
@@ -157,7 +157,7 @@ func TestHandleHostResultPersistsReferenceWhenObjectUnreadable(t *testing.T) {
 func TestHandleHostResultRejectsBothRepresentations(t *testing.T) {
 	f := newFixture(t)
 	f.store.rows["r1"] = store.Request{RequestID: "r1", HostID: "h1", DeviceID: "d1", Status: whalereinv1.OnlineStatus_received}
-	result := &whalereinv1.HostResult{
+	result := &whalereinv1.HostResult{ProtocolVersion: 1,
 		RequestId: "r1", Status: whalereinv1.OnlineStatus_succeeded,
 		ResultBody:      []byte("inline"),
 		ResultReference: testReference(whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT, []byte("referenced")),
