@@ -400,8 +400,13 @@ export class ConnectionManager {
       this.#operation = null
       // Persist the explicit pause before teardown so a crash mid-stop cannot
       // reconnect on the next start, then stop transport before acknowledging.
+      // An uncertain enrollment or credential write stays fenced: the remote
+      // operation may have committed, and dropping the marker would leave the
+      // profile looking idle while its recovery identity is still required.
+      const uncertainPhase = record.pending?.uncertain === true ||
+        record.pending?.phase === 'enrollment' || record.pending?.phase === 'credential'
       await this.#registry.setPending(record.id, { paused: true })
-      await this.#registry.clearPendingPhase(record.id)
+      if (!uncertainPhase) await this.#registry.clearPendingPhase(record.id)
       const intent = this.#readIntent(record)
       if (intent && record.pending?.phase === 'approval') {
         await this.#clearPollCredential(record)

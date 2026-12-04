@@ -349,6 +349,33 @@ test('when the host router receives an encrypted query, it maps adapter errors a
   }
 })
 
+test('a revocation notice for another Host is refused without touching local peers', async () => {
+  const ctx = setup()
+  try {
+    await ctx.host.start()
+    ctx.store.upsertPeerKey({ deviceId: 'd1', publicKey: generateKeypair().publicKey, fingerprint: 'f' })
+    const foreign = baseRequest({
+      request_id: 'rev-foreign',
+      host_id: 'other-host',
+      kind: 'REQUEST_KIND_REVOCATION',
+      body: proto.encode('whalerein.v1.RevocationNotice', {
+        replay_id: 'replay-foreign',
+        device_ids: ['d1'],
+        final: true,
+        revoked_at_unix_ms: 5,
+      }),
+    })
+    await ctx.access.handlers.onRequest(foreign)
+    assert.equal(ctx.access.lastResult().status, 'rejected')
+    assert.equal(ctx.access.lastResult().error_code, 'forbidden')
+    assert.notEqual(ctx.store.getPeerKey('d1'), null)
+  } finally {
+    await ctx.host.stop()
+    ctx.store.close()
+    rmSync(ctx.dir, { recursive: true, force: true })
+  }
+})
+
 test('when the host router receives a revocation notice, it applies and acknowledges it', async () => {
   const ctx = setup()
   try {

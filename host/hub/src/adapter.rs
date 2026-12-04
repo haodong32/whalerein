@@ -11,9 +11,10 @@ use async_trait::async_trait;
 use tokio::sync::mpsc;
 
 use crate::types::{
-    ApprovalRequest, CapabilitySet, Completeness, Decision, HistoryCursor, HistoryPage,
-    InstanceIdentity, Interests, NativeCommand, NativeSessionId, QuestionAnswer, QuestionRequest,
-    QueueSnapshot, RuntimeState, SessionPage, SessionSummary, SourceEvent, StoreKind,
+    ApprovalRequest, CapabilitySet, Completeness, Decision, HistoryCursor, HistoryMessage,
+    HistoryPage, InstanceIdentity, Interests, MessageReplyEvidence, NativeCommand, NativeSessionId,
+    QuestionAnswer, QuestionRequest, QueueSnapshot, RuntimeState, SessionPage, SessionSummary,
+    SourceEvent, StoreKind,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -150,6 +151,43 @@ pub trait AgentConnection: Send + Sync {
         cursor: Option<HistoryCursor>,
         limit: usize,
     ) -> Result<HistoryPage, AdapterError>;
+
+    /// Resolve one exact message by its canonical id. The default walks the
+    /// paged history with a bounded page budget so every adapter with history
+    /// support can answer exact reads without a new protocol surface.
+    async fn read_history_exact(
+        &self,
+        session: &NativeSessionId,
+        message_id: &str,
+    ) -> Result<Option<HistoryMessage>, AdapterError> {
+        let mut cursor = None;
+        for _ in 0..8 {
+            let page = self.read_history(session, cursor.clone(), 200).await?;
+            if let Some(message) = page
+                .messages
+                .into_iter()
+                .find(|message| message.message_id == message_id)
+            {
+                return Ok(Some(message));
+            }
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Prove which native message one submitted command produced. A source
+    /// that cannot correlate the submission returns `Unsupported`; a source
+    /// that looked but cannot bind it returns `Uncertain`.
+    async fn read_message_reply(
+        &self,
+        _session: &NativeSessionId,
+        _submitted_message_id: &str,
+    ) -> Result<MessageReplyEvidence, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
 
     async fn read_state(&self, session: &NativeSessionId) -> Result<RuntimeState, AdapterError>;
 

@@ -2356,6 +2356,79 @@ async fn interrupt_fork_model_and_create_map_into_operations() {
 }
 
 #[tokio::test]
+async fn a_confirmed_create_recovers_its_lifecycle_receipt() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let catalog = query(
+        &router,
+        &mut device,
+        "q-cat-recover",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSources(
+                whalerein_proto::ListSources {},
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::SourceCatalog(catalog) = catalog.payload.unwrap() else {
+        panic!("catalog");
+    };
+    let instance = catalog.instances[0].agent_id.clone();
+    let created = query(
+        &router,
+        &mut device,
+        "q-create-recover",
+        RequestPayload {
+            payload: Some(request_payload::Payload::CreateSession(
+                whalerein_proto::CreateSession {
+                    cwd: Some("/tmp".into()),
+                    agent_id: instance,
+                    ..Default::default()
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::LifecycleReceipt(receipt) = created.payload.unwrap() else {
+        panic!("create receipt");
+    };
+    assert_eq!(receipt.operation, "create");
+    assert!(!receipt.session_id.is_empty());
+
+    // The original reply was lost; recovery must return the same lifecycle
+    // receipt instead of a generic accepted command.
+    let recovered = query(
+        &router,
+        &mut device,
+        "q-recover-create",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetCommandResult(
+                whalerein_proto::GetCommandResult {
+                    command_id: receipt.operation_id.clone(),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::CommandResult(result) = recovered.payload.unwrap() else {
+        panic!("command result");
+    };
+    assert!(result.found);
+    assert_eq!(
+        result.status,
+        whalerein_proto::OnlineStatus::Succeeded as i32
+    );
+    let payload = ResponsePayload::decode(result.result_payload.as_slice()).unwrap();
+    let response_payload::Payload::LifecycleReceipt(recovered) = payload.payload.unwrap() else {
+        panic!("recovered create result is not a lifecycle receipt");
+    };
+    assert_eq!(recovered.session_id, receipt.session_id);
+    assert_eq!(recovered.operation, "create");
+    assert_eq!(recovered.operation_id, receipt.operation_id);
+}
+
+#[tokio::test]
 async fn a_managed_pairing_claim_creates_the_host_grant() {
     use sha2::{Digest, Sha256};
     use whalerein_proto::{
@@ -3110,7 +3183,7 @@ async fn malformed_envelopes_and_authorize_requests_are_handled() {
 }
 
 #[tokio::test]
-async fn message_replies_carry_a_committed_reference() {
+async fn message_reply_for_an_unknown_submission_is_uncertain() {
     let (hub, router, mut device) = fixture().await;
     attach_shared(&hub, "reg-a").await;
     establish(&router, &mut device).await;
@@ -3161,15 +3234,122 @@ async fn message_replies_carry_a_committed_reference() {
     let response_payload::Payload::MessageReply(reply) = reply.payload.unwrap() else {
         panic!("reply");
     };
+    // No history evidence: the Hub must not fabricate a committed identity.
+    assert_eq!(
+        reply.state,
+        whalerein_proto::MessageReplyState::MessageReplyUncertain as i32
+    );
+    assert!(reply.committed.is_none());
+    assert_eq!(reply.submitted_message_id, "submitted-1");
+}
+
+#[tokio::test]
+async fn a_sent_message_is_committed_and_readable_exactly() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let catalog = query(
+        &router,
+        &mut device,
+        "q-cat-send",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSources(
+                whalerein_proto::ListSources {},
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::SourceCatalog(catalog) = catalog.payload.unwrap() else {
+        panic!("catalog");
+    };
+    let sessions = query(
+        &router,
+        &mut device,
+        "q-list-send",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: Some(catalog.instances[0].agent_id.clone()),
+                ..Default::default()
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(sessions) = sessions.payload.unwrap() else {
+        panic!("sessions");
+    };
+    let session = sessions.sessions[0].session_id.clone();
+
+    let sent = query(
+        &router,
+        &mut device,
+        "q-send-reply",
+        RequestPayload {
+            payload: Some(request_payload::Payload::SendMessage(
+                whalerein_proto::SendMessage {
+                    session_id: session.clone(),
+                    text: "hello".into(),
+                    delivery_mode: whalerein_proto::DeliveryMode::StartIfIdle as i32,
+                    images: Vec::new(),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::CommandAccepted(sent) = sent.payload.unwrap() else {
+        panic!("send accepted");
+    };
+    let submitted = sent.message_id;
+
+    let reply = query(
+        &router,
+        &mut device,
+        "q-reply-sent",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ReadMessageReply(
+                whalerein_proto::ReadMessageReply {
+                    session_id: session.clone(),
+                    submitted_message_id: submitted.clone(),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::MessageReply(reply) = reply.payload.unwrap() else {
+        panic!("reply");
+    };
     assert_eq!(
         reply.state,
         whalerein_proto::MessageReplyState::MessageReplyCommitted as i32
     );
-    let committed = reply.committed.unwrap();
-    assert_eq!(committed.message_id, "submitted-1");
-    assert_eq!(committed.session.unwrap().session_id, session);
+    let committed = reply.committed.expect("committed reference");
+    assert_eq!(committed.message_id, submitted);
+    assert_eq!(committed.session.as_ref().unwrap().session_id, session);
     assert!(!committed.source_locator.is_empty());
-    assert!(!committed.projection_id.is_empty());
+    assert_eq!(committed.projection_id, "whalerein/synthetic/v1");
+
+    let exact = query(
+        &router,
+        &mut device,
+        "q-exact-reply",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ReadHistory(
+                whalerein_proto::HistoryRead {
+                    session_id: session.clone(),
+                    exact: Some(committed.clone()),
+                    ..Default::default()
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::HistoryPage(page) = exact.payload.unwrap() else {
+        panic!("history page");
+    };
+    let batch = page.batch.expect("batch");
+    assert_eq!(batch.changes.len(), 1);
+    let message = batch.changes[0].message.as_ref().expect("message");
+    assert_eq!(message.message_id, committed.message_id);
+    assert_eq!(message.role, whalerein_proto::MessageRole::User as i32);
 }
 
 #[tokio::test]

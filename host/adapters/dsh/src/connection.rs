@@ -231,9 +231,7 @@ fn required_str<'a>(value: &'a Value, field: &str) -> Result<&'a str, AdapterErr
 }
 
 fn confirm(receipt: impl Into<String>) -> ExecutionOutcome {
-    ExecutionOutcome::Confirmed(Receipt {
-        native_receipt: receipt.into(),
-    })
+    ExecutionOutcome::Confirmed(Receipt::new(receipt.into()))
 }
 
 fn reject(code: RejectCode, detail: &str) -> ExecutionOutcome {

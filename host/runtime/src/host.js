@@ -766,7 +766,14 @@ export class HostRuntime {
           errorDetail: `unsupported request kind ${String(kind).slice(0, 32)}; this Host implements the v${PROTOCOL_VERSION} request kinds and the sender must upgrade`,
         })
       }
-      if (kind === 'REQUEST_KIND_REVOCATION') return await this.#handleRevocation(request)
+      if (kind === 'REQUEST_KIND_REVOCATION') {
+        // The notice is authoritative only for this Host. A frame naming
+        // another Host must not revoke local peers or grants.
+        if (request.host_id && request.host_id !== this.#config.hostId) {
+          return await this.#reply(request, { status: 'rejected', errorCode: 'forbidden' })
+        }
+        return await this.#handleRevocation(request)
+      }
       if (kind === 'REQUEST_KIND_AUTHORITY') return await this.#handleAuthority(request)
       if (kind === 'REQUEST_KIND_SESSION_PROOF') return await this.#handleSessionProof(request)
       if (!request.request_id) throw new PluginError('invalid_argument', 'request_id missing')

@@ -6,7 +6,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use whalerein_hub::{
     AdapterError, AgentAdapter, AgentCandidate, AttachedInstance, Availability, Decision, DeviceId,
-    Hub, HubConfig, HubError, OperationKind, OperationPayload, OperationTarget, ReceiptState,
+    Gate, Hub, HubConfig, HubError, OperationKind, OperationPayload, OperationTarget, ReceiptState,
     Rights, RoutedEvent, RoutedOperation, ServiceMode, SourceEvent, SyntheticAdapter,
     SyntheticInstanceSpec,
 };
@@ -209,7 +209,7 @@ async fn every_routed_operation_reaches_the_adapter_and_returns_typed_results() 
             .and_then(|value| value.get("messages"))
             .and_then(|value| value.as_array())
             .map(Vec::len),
-        Some(2)
+        Some(3)
     );
     let models = fixture
         .hub
@@ -734,4 +734,78 @@ async fn live_preview_events_route_to_the_session_watcher() {
                         text: "think".into(),
                     }
     ));
+}
+
+#[tokio::test]
+async fn a_pending_send_reply_is_pending_then_committed_after_the_source_settles() {
+    let gate = Gate::new();
+    let fixture = fixture(vec![SyntheticInstanceSpec::new(
+        "reg-a",
+        "Instance A",
+        "fp-a",
+        isolated_store(),
+    )
+    .with_send()
+    .with_session(session("native-a", "A", true, true, None))
+    .with_execute_gate(gate.clone())])
+    .await;
+    let instance = attach_shared(&fixture, "reg-a").await;
+    let phone = device(PHONE);
+    let session = session_id(
+        &fixture
+            .hub
+            .sessions(&phone, &instance.public_id)
+            .expect("sessions"),
+    );
+    let hub = fixture.hub.clone();
+    let sender = {
+        let hub = hub.clone();
+        let phone = phone.clone();
+        let session = session.clone();
+        tokio::spawn(async move {
+            hub.dispatch(&phone, send_op(&session, "hello", "op-send-pending"))
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), gate.wait_entered())
+        .await
+        .expect("send reached the source");
+
+    let reply_op = |id: &str| {
+        op(
+            id,
+            OperationTarget::Session(session.clone()),
+            OperationKind::ReadMessageReply,
+            OperationPayload::MessageReply {
+                submitted: "op-send-pending".into(),
+            },
+        )
+    };
+    let pending = hub
+        .dispatch(&phone, reply_op("op-reply-pending"))
+        .await
+        .expect("pending reply");
+    assert_eq!(
+        pending
+            .result
+            .as_ref()
+            .and_then(|value| value.get("state"))
+            .and_then(|value| value.as_str()),
+        Some("pending")
+    );
+
+    gate.release();
+    sender.await.expect("send task").expect("send");
+    let committed = hub
+        .dispatch(&phone, reply_op("op-reply-committed"))
+        .await
+        .expect("committed reply");
+    assert_eq!(
+        committed
+            .result
+            .as_ref()
+            .and_then(|value| value.get("state"))
+            .and_then(|value| value.as_str()),
+        Some("committed")
+    );
 }

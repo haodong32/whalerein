@@ -2606,6 +2606,28 @@ impl Store {
         journal_entry_conn(&conn, authority, grant_id, operation_id)
     }
 
+    /// Resolve one journal row by its submitted operation id inside a public
+    /// session. Message replies use this index; the grant is not known to the
+    /// caller, so the public session is the scope check.
+    pub fn journal_for_session(
+        &self,
+        authority: &str,
+        operation_id: &str,
+        public_session: &str,
+    ) -> StoreResult<Option<JournalRow>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                &format!(
+                    "{JOURNAL_SELECT} FROM journal j WHERE j.authority = ?1 \
+                     AND j.operation_id = ?2 AND j.public_session = ?3"
+                ),
+                params![authority, operation_id, public_session],
+                journal_from_row,
+            )
+            .optional()?)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn finish_journal(
         &self,
