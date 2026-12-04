@@ -55,13 +55,16 @@ pub(super) fn start(
     hub: &Arc<Hub>,
     identity: &HostIdentity,
     cloud: Option<&BrokerCredential>,
+    standalone_relay: Option<&str>,
     installation_id: &str,
     diagnostics: &Arc<Diagnostics>,
     metrics: &Arc<HubMetrics>,
 ) -> TransportStart {
-    let Some(host_id) =
-        resolve_host_id(std::env::var("WHALEREIN_HUB_HOST_ID").ok(), installation_id)
-    else {
+    let host_override = cloud
+        .is_none()
+        .then(|| std::env::var("WHALEREIN_HUB_HOST_ID").ok())
+        .flatten();
+    let Some(host_id) = resolve_host_id(host_override, installation_id) else {
         return TransportStart::idle();
     };
     let (host, port, username, password, access, secure) = match cloud {
@@ -91,14 +94,12 @@ pub(super) fn start(
             )
         }
         None => {
-            let Ok(broker) = std::env::var("WHALEREIN_HUB_MQTT") else {
+            let Some(broker) = standalone_relay else {
                 return TransportStart::idle();
             };
-            let Some((host, port)) = broker.rsplit_once(':') else {
-                return TransportStart::failed("WHALEREIN_HUB_MQTT must be host:port");
-            };
-            let Ok(port) = port.parse::<u16>() else {
-                return TransportStart::failed("WHALEREIN_HUB_MQTT port is invalid");
+            let (host, port) = match crate::service::split_relay(broker) {
+                Ok(endpoint) => endpoint,
+                Err(error) => return TransportStart::failed(error),
             };
             (
                 host.to_string(),

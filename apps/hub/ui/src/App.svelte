@@ -2,13 +2,15 @@
   import { onMount } from 'svelte';
   import { Card, Toaster } from '@whalerein/ui';
   import { HUB_WINDOW_CLOSED_EVENT } from './lib/bridge';
+  import AdvancedWindow from './routes/AdvancedWindow.svelte';
   import PairingWindow from './routes/PairingWindow.svelte';
   import SettingsWindow from './routes/SettingsWindow.svelte';
 
-  type Route = 'settings' | 'pairing';
+  type Route = 'settings' | 'pairing' | 'advanced';
 
   function routeFromHash(): Route {
-    return window.location.hash.replace(/^#\/?/, '') === 'pairing' ? 'pairing' : 'settings';
+    const hash = window.location.hash.replace(/^#\/?/, '').split('?')[0];
+    return hash === 'pairing' || hash === 'advanced' ? hash : 'settings';
   }
 
   let route = $state<Route>(routeFromHash());
@@ -33,19 +35,21 @@
 </script>
 
 {#if closed}
-  <main class="hub-window closed-window" aria-labelledby="window-title">
+  <main class="hub-content closed-window" aria-labelledby="window-title">
     <Card
       title="This window is closed"
       description="WhaleRein Hub keeps running in the system tray."
     >
       <h1 class="window-title" id="window-title" tabindex="-1">WhaleRein Hub</h1>
-      <p class="closed-copy">Reopen settings or Standalone pairing from the WhaleRein Hub tray.</p>
+      <p class="closed-copy">Reopen Hub or Standalone pairing from the WhaleRein Hub tray.</p>
     </Card>
   </main>
 {:else}
   {#key route}
     {#if route === 'pairing'}
       <PairingWindow />
+    {:else if route === 'advanced'}
+      <AdvancedWindow />
     {:else}
       <SettingsWindow />
     {/if}

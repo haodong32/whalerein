@@ -100,12 +100,52 @@ A regional service therefore exposes:
 | Credential replacement | `POST /v1/enrollments/hosts/{host_id}/credential` | Host ownership proof + `host_credential_recovery` authorization |
 | Disable | `POST /v1/enrollments/hosts/{host_id}/disable` | regional management identity (Cloud only) |
 
-The account service separately publishes its own versioned metadata document
-(service identity, environment, protocol capabilities, approval origin, create
-path and bounded display/locale limits). The Host validates that document,
-the signed authorization and the assigned route before it sends any secret.
+### Direct Hub enrollment
 
-Treat the operations table below as the target contract, not current behavior.
+Hub requires an Account Service that exposes the following routes and uses
+the authenticated account's default workspace. The account service accepts the Cloud App session
+bearer on both routes. It checks the proof timestamp, verifies the v1 Host
+ownership signature, and consumes the Host's proof nonce once before issuing
+an authorization or accepting disable.
+
+| Operation | Account service endpoint | Proof purpose | Proof subject |
+| --- | --- | --- | --- |
+| Issue an enrollment authorization | `POST /api/hosts/enroll-authorization` | `enroll_authorization` | `<hostId>:<hostNoisePublicKey base64url without padding>` |
+| Disable a Host | `POST /api/hosts/{hostId}/disable` | `disable` | `<hostId>` |
+
+Enrollment takes a JSON body with `hostId`, `displayName`,
+`hostSigningPublicKey` and `hostNoisePublicKey`. Both request keys use standard
+base64. The enrollment proof binds the signing key by signature verification
+and the Noise key through the proof subject. The account service responds with
+a portable `host_enrollment` authorization in `authorization` and its assigned
+`route`, which includes `accessOrigin` and `region`.
+
+The Hub checks that the authorization's workspace matches its authenticated
+app session before sending the authorization to Access. It exchanges the
+authorization and the Access enrollment proof at
+`POST /v1/enrollments/hosts`. The Cloud bearer stays on the account-service
+requests. Access delivers the broker credential only when the operation commits.
+When a signed-in Hub has lost its credential and the same Host keys and
+workspace are already enrolled, the same account-service route returns a
+`host_credential_recovery` authorization for the current revision. The Hub
+then uses `POST /v1/enrollments/hosts/{hostId}/credential` with the
+`credential_replacement` proof and the authorization ID as the proof subject.
+Access returns the replacement credential with the serving node ID,
+incarnation and authority public key. The Hub uses those fields to rebuild its
+local routing context even if no previous credential remains.
+
+A disabled enrollment can receive a higher revision only if sign-in occurred
+after disable and the workspace and both keys match its existing binding.
+Automatic repair from an App session that was already active at disable
+cannot turn the Host back on.
+
+Disable takes an empty body and requires the signing key of the enrolled Host.
+HTTP 204 confirms disable. HTTP 202 means the request was accepted and regional
+enforcement remains unconfirmed.
+Hub stops its relay and clears local credentials even if it cannot confirm
+remote disable. Unconfirmed disable is reported in a native warning.
+
+The following operations describe the broader target contract.
 
 ## Scope
 

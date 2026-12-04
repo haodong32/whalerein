@@ -16,6 +16,13 @@ tempfile = { workspace = true }
 [dependencies]
 async-trait = "0.1"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
+base64 = { workspace = true }
+reqwest = { workspace = true, features = ["rustls-tls-native-roots"] }
+sha2 = "0.10"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+hostname = "0.4"
 whalerein-hub = { path = "../../host/hub" }
 whalerein-hub-codex = { path = "../../host/adapters/codex" }
 whalerein-hub-dsh = { path = "../../host/adapters/dsh" }
@@ -24,6 +31,9 @@ rand = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
 tokio = { workspace = true }
 
 
@@ -32,3 +42,14 @@ objc2 = { version = "0.6", default-features = false, features = ["std"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSRunningApplication"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSURL"] }
 tempfile = { workspace = true }
+
+
+[target.'cfg(target_os = "macos")'.dependencies.keyring]
+version = "3.6"
+features = ["apple-native"]
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6", features = ["windows-native"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust"] }

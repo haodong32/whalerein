@@ -19,6 +19,8 @@
   --wr-line: #dddddf;
   --wr-field: #eef0f4;
   --wr-glass: rgb(255 255 255 / 78%);
+  --wr-inset-stage: #eaedf1;
+  --wr-inset-group: linear-gradient(rgb(255 255 255 / 88%), rgb(255 255 255 / 70%));
   --wr-rim: rgb(255 255 255 / 90%);
   --wr-rim-low: rgb(255 255 255 / 28%);
   --wr-shadow:
@@ -55,6 +57,8 @@
   --wr-line: #484848;
   --wr-field: #3a3a3a;
   --wr-glass: rgb(56 56 56 / 88%);
+  --wr-inset-stage: #202020;
+  --wr-inset-group: #2b2b2b;
   --wr-rim: rgb(255 255 255 / 44%);
   --wr-rim-low: rgb(255 255 255 / 10%);
   --wr-shadow:
@@ -89,6 +93,8 @@
     --wr-line: #484848;
     --wr-field: #3a3a3a;
     --wr-glass: rgb(56 56 56 / 88%);
+    --wr-inset-stage: #202020;
+    --wr-inset-group: #2b2b2b;
     --wr-rim: rgb(255 255 255 / 44%);
     --wr-rim-low: rgb(255 255 255 / 10%);
     --wr-shadow:

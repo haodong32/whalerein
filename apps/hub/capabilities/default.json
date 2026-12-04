@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "hub-windows",
+  "description": "Permissions for WhaleRein Hub utility windows",
+  "windows": ["settings", "advanced", "pairing"],
+  "permissions": ["core:default", "core:event:default"]
+}

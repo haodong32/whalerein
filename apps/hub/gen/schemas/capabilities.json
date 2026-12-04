@@ -1,1 +1,1 @@
-{}
+{"hub-windows":{"identifier":"hub-windows","description":"Permissions for WhaleRein Hub utility windows","local":true,"windows":["settings","advanced","pairing"],"permissions":["core:default","core:event:default"]}}
