@@ -235,6 +235,13 @@ func TestS3BackendUploadPart(t *testing.T) {
 		t.Fatalf("bad url = %v", err)
 	}
 
+	unconfigured := &S3Backend{}
+	if _, err := unconfigured.UploadPart(context.Background(), PartGrant{
+		Number: 1, Bytes: 4, URL: server.URL,
+	}, strings.NewReader("body")); !errors.Is(err, ErrProviderUnavailable) {
+		t.Fatalf("unconfigured provider client = %v", err)
+	}
+
 	noETag := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -364,6 +371,18 @@ func TestAccessHTTPBackendUnsupportedOperations(t *testing.T) {
 	}
 	if err := backend.Cleanup(context.Background()); err != nil {
 		t.Fatalf("cleanup = %v", err)
+	}
+}
+
+func TestS3BackendRecoverRecordsProviderFailure(t *testing.T) {
+	metrics := diagnostics.NewMetrics()
+	fake := &fakeS3Service{recoverErr: s3payload.ErrUnavailable}
+	backend := &S3Backend{service: fake, metrics: metrics}
+	if err := backend.Recover(context.Background()); !errors.Is(err, ErrProviderUnavailable) {
+		t.Fatalf("recover = %v", err)
+	}
+	if got := testutil.ToFloat64(metrics.PayloadReconcileActions.WithLabelValues("failures")); got != 1 {
+		t.Fatalf("reconciliation failures = %v, want 1", got)
 	}
 }
 

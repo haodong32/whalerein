@@ -188,6 +188,8 @@ pub struct WireModelCatalog {
 pub struct WireModelGroup {
     pub id: String,
     #[serde(default)]
+    pub name: String,
+    #[serde(default)]
     pub models: Vec<WireModel>,
 }
 

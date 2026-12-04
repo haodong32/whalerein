@@ -136,6 +136,17 @@ func TestVerifyRejectsAKeyOutsideItsWindow(t *testing.T) {
 	}
 }
 
+func TestVerifyAcceptsKeyAtTheNotBeforeSkewBoundary(t *testing.T) {
+	const skew = 5 * time.Second
+	signer := newIssuer(t, "issuer-1", issued.Add(skew), issued.Add(time.Hour))
+	auth := signer.authorize(t, baseAuth("fixture://issuer/a"))
+	trust := trustFor(signer)
+	trust.ClockSkew = skew
+	if err := trust.Verify(auth, PurposeHostEnrollment, issued); err != nil {
+		t.Fatalf("authorization at the key window boundary: %v", err)
+	}
+}
+
 func TestVerifyRejectsAnUnknownKeyId(t *testing.T) {
 	signer := newIssuer(t, "issuer-1", issued.Add(-time.Hour), issued.Add(time.Hour))
 	auth := baseAuth("fixture://issuer/a")

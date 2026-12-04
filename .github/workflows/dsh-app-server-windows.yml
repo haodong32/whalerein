@@ -5,6 +5,7 @@ on:
     paths:
       - 'packages/dsh-app-server/**'
       - 'host/adapters/dsh/**'
+      - 'host/adapters/jsonrpc/**'
       - 'apps/hub/tauri.windows.conf.json'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -15,12 +16,17 @@ on:
     paths:
       - 'packages/dsh-app-server/**'
       - 'host/adapters/dsh/**'
+      - 'host/adapters/jsonrpc/**'
       - 'apps/hub/tauri.windows.conf.json'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
       - '.github/workflows/dsh-app-server-windows.yml'
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read

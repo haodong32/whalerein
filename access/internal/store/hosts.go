@@ -233,23 +233,35 @@ func (s *Store) ListAuthorizedHosts(ctx context.Context, deviceID string) ([]Hos
 	return hosts, nil
 }
 
+const hostPageFields = `SELECT h.host_id, h.fingerprint, h.protocol_version, h.created_at, h.updated_at,
+	h.summary_display_name, h.agent_count, h.connected_clients, h.summary_received_at_unix_ms`
+
 // ListAuthorizedHostsPage returns one bounded page of the hosts a device may
 // access. Ordering by host_id makes limit/offset paging stable.
 func (s *Store) ListAuthorizedHostsPage(ctx context.Context, deviceID string, limit, offset int) ([]Host, error) {
+	return s.listHostsPage(ctx, limit, offset, hostPageFields+`
+		FROM hosts h
+		JOIN grant_authority g ON g.host_id = h.host_id
+		WHERE g.device_id = $1 AND g.active
+		ORDER BY h.host_id
+		LIMIT $2 OFFSET $3`, deviceID, limit, offset)
+}
+
+// ListDeviceSessionHostsPage applies the managed session scope before paging.
+func (s *Store) ListDeviceSessionHostsPage(ctx context.Context, permission DeviceSession, limit, offset int) ([]Host, error) {
+	return s.listHostsPage(ctx, limit, offset, hostPageFields+deviceSessionHostScope+`
+		ORDER BY g.host_id LIMIT $4 OFFSET $5`,
+		permission.DeviceID, permission.KeyFingerprint, permission.WorkspaceID, limit, offset)
+}
+
+func (s *Store) listHostsPage(ctx context.Context, limit, offset int, query string, args ...any) ([]Host, error) {
 	if limit <= 0 {
 		return nil, errors.New("list authorized hosts: limit must be positive")
 	}
 	if offset < 0 {
 		return nil, errors.New("list authorized hosts: offset must not be negative")
 	}
-	rows, err := s.db.Query(ctx, `
-		SELECT h.host_id, h.fingerprint, h.protocol_version, h.created_at, h.updated_at, h.summary_display_name,
-			   h.agent_count, h.connected_clients, h.summary_received_at_unix_ms
-		FROM hosts h
-		JOIN grant_authority g ON g.host_id = h.host_id
-		WHERE g.device_id = $1 AND g.active
-		ORDER BY h.host_id
-		LIMIT $2 OFFSET $3`, deviceID, limit, offset)
+	rows, err := s.db.Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list authorized hosts: %w", err)
 	}

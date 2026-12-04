@@ -4,7 +4,7 @@ import { chmod, lstat, mkdir, unlink, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { ERROR, FENCED_METHODS, MAX_FRAME_BYTES, PROTOCOL_VERSION, RpcError, SERVER_VERSION, rpcError } from './constants.js'
+import { ERROR, FENCED_METHODS, MAX_CONNECTIONS, MAX_FRAME_BYTES, PROTOCOL_VERSION, RpcError, SERVER_VERSION, rpcError } from './constants.js'
 import { profileHash } from './identity.js'
 
 const KNOWN_METHODS = new Set([
@@ -15,7 +15,7 @@ const KNOWN_METHODS = new Set([
 ])
 const MAX_PENDING_BYTES = 2 * MAX_FRAME_BYTES
 const MAX_PENDING_REQUESTS = 64
-const MAX_CONNECTIONS = 32
+const MAX_REQUEST_ID_BYTES = 256
 
 export function runtimeDirectory({ env = process.env, platform = process.platform, home = homedir() } = {}) {
   if (env.DSH_APP_SERVER_RUN_DIR) return resolve(env.DSH_APP_SERVER_RUN_DIR)
@@ -243,11 +243,11 @@ function serve(socket, { identity, methods, capabilities, features, token, initT
       ? { error: { code: error.code, message: error.message, data: error.data } }
       : { result: result ?? null }
     const line = frame({ id, ...field })
-    if (line.length > MAX_FRAME_BYTES + 1) {
-      respond(id, null, rpcError(ERROR.LIMIT_EXCEEDED, 'limit_exceeded'))
-      return
-    }
-    enqueue({ line })
+    // The ID is already bounded, so this fixed error fits and keeps correlation.
+    enqueue({ line: line.length <= MAX_FRAME_BYTES + 1
+      ? line
+      : frame({ id, error: { code: ERROR.LIMIT_EXCEEDED, message: 'limit_exceeded' } }),
+    })
   }
 
   function initialize(params) {
@@ -280,7 +280,8 @@ function serve(socket, { identity, methods, capabilities, features, token, initT
     const id = request?.id
     const hasId = id !== undefined
     if (!object(request) || request.jsonrpc !== '2.0' || typeof request.method !== 'string'
-        || (hasId && id !== null && typeof id !== 'string' && typeof id !== 'number')) {
+        || (hasId && id !== null && !Number.isFinite(id)
+          && (typeof id !== 'string' || Buffer.byteLength(id) > MAX_REQUEST_ID_BYTES))) {
       respond(null, null, rpcError(ERROR.INVALID_REQUEST, 'invalid_request'))
       return
     }

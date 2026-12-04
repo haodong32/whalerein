@@ -13,10 +13,11 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::time::{sleep, timeout_at, Instant};
 use url::Url;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::api::instance::{AccountScope, Instance};
 use crate::api::{CoreError, CoreResult, SecretStore};
-use crate::security::device::DeviceIdentity;
+use crate::security::device::{retryable_admission_error, DeviceIdentity, ProfileLock};
 
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_LOGIN: u64 = 20 * 60;
@@ -244,12 +245,13 @@ struct IOSSessionResponse {
     workspace: AccountWorkspace,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
 struct Session {
     id: String,
     credential: String,
     revocation: String,
     expires: u64,
+    #[zeroize(skip)]
     verified: SignedInAccount,
     regional: Option<RegionalSession>,
     /// PKCS#8 Ed25519 key bound to this App session. Never leaves SecretStore.
@@ -257,11 +259,12 @@ struct Session {
     proof_key: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
 pub(crate) struct RegionalSession {
     pub id: String,
     pub token: String,
     device_id: String,
+    #[zeroize(skip)]
     pub permission: Option<RegionalPermission>,
 }
 
@@ -280,17 +283,18 @@ struct RevocationStatus {
     state: AccountSessionState,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
 struct Logout {
     id: String,
     revocation: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
 struct LoginAttempt {
     credential: String,
     revocation: String,
     token: String,
+    #[zeroize(skip)]
     prompt: Option<LoginPrompt>,
     #[serde(default)]
     proof_key: String,
@@ -300,7 +304,7 @@ struct LoginAttempt {
 /// Cloud embedded in the authorization URL; a callback carrying any other
 /// value belongs to a cancelled, expired or different attempt and is rejected.
 /// `platform` binds the Cloud route, redirect and callback shape.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
 struct IOSAttempt {
     attempt_id: String,
     credential: String,
@@ -310,7 +314,10 @@ struct IOSAttempt {
     state: String,
     expires: u64,
     #[serde(default)]
+    #[zeroize(skip)]
     platform: CloudAuthPlatform,
+    #[serde(default)]
+    exchange_started: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -320,6 +327,10 @@ struct AccountState {
     /// Added after the device flow shipped; older stored states remain readable.
     #[serde(default)]
     ios: Option<IOSAttempt>,
+    /// Last start eligible to install its result. Cancellation and later
+    /// starts clear or replace it before an earlier HTTP response arrives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_start: Option<String>,
     logouts: Vec<Logout>,
 }
 
@@ -379,20 +390,13 @@ impl AccountClient {
             .map_or("local", |cloud| cloud.environment.as_str())
     }
 
-    async fn lock(&self, name: &str) -> CoreResult<std::fs::File> {
-        let instance = &self.instance;
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(instance.runtime_dir().join(name))
-            .map_err(|_| CoreError::Config("account session lock is unavailable".into()))?;
+    async fn lock(&self, name: &str) -> CoreResult<ProfileLock> {
+        let directory = self.instance.runtime_dir();
         let deadline = Instant::now() + Duration::from_secs(MAX_LOGIN);
         loop {
-            match fs4::FileExt::try_lock(&lock) {
-                Ok(()) => break,
-                Err(fs4::TryLockError::WouldBlock) => {
+            match ProfileLock::try_acquire(&directory, name) {
+                Ok(lock) => return Ok(lock),
+                Err(error) if retryable_admission_error(&error) => {
                     if Instant::now() >= deadline {
                         return Err(CoreError::Conflict(
                             "another account operation is still running".into(),
@@ -400,14 +404,13 @@ impl AccountClient {
                     }
                     sleep(Duration::from_millis(20)).await;
                 }
-                Err(fs4::TryLockError::Error(_)) => {
+                Err(_) => {
                     return Err(CoreError::Config(
                         "account session lock is unavailable".into(),
                     ));
                 }
             }
         }
-        Ok(lock)
     }
 
     pub(crate) fn local_status(
@@ -423,7 +426,7 @@ impl AccountClient {
         if session.expires <= unix_now() {
             return Ok(None);
         }
-        let account = session.verified;
+        let account = session.verified.clone();
         if manifest.account.as_ref() != Some(&account.scope()) {
             return Err(CoreError::Unauthorized);
         }
@@ -440,7 +443,7 @@ impl AccountClient {
         Ok(load_state(secrets)?
             .active
             .filter(|session| session.expires > unix_now())
-            .map(|session| session.id))
+            .map(|mut session| std::mem::take(&mut session.id)))
     }
 
     pub(crate) fn local_logout_pending(secrets: &Arc<dyn SecretStore>) -> CoreResult<bool> {
@@ -454,7 +457,7 @@ impl AccountClient {
         Ok(load_state(secrets)?
             .active
             .filter(|session| session.expires > unix_now())
-            .and_then(|session| session.regional)
+            .and_then(|mut session| session.regional.take())
             .filter(|regional| device_id.is_none_or(|device| regional.device_id == device)))
     }
 
@@ -819,7 +822,7 @@ impl AccountClient {
         if !current {
             state.logouts.push(Logout {
                 id: active.session_id,
-                revocation: attempt.revocation,
+                revocation: std::mem::take(&mut attempt.revocation),
             });
             self.save(&state)?;
             return Err(CoreError::Unauthorized);
@@ -829,317 +832,15 @@ impl AccountClient {
         let verified = active.account;
         state.active = Some(Session {
             id: active.session_id,
-            credential: attempt.credential,
-            revocation: attempt.revocation,
+            credential: std::mem::take(&mut attempt.credential),
+            revocation: std::mem::take(&mut attempt.revocation),
             expires: active.expires_at,
             verified: verified.clone(),
             regional: None,
-            proof_key: attempt.proof_key,
+            proof_key: std::mem::take(&mut attempt.proof_key),
         });
         self.save(&state)?;
         Ok(verified)
-    }
-
-    /// Begin one native iOS authorization-code attempt.
-    ///
-    /// Core generates the attempt ID, PKCE verifier/challenge and the local
-    /// credential/revocation pair, asks Cloud for the hosted URL, then retains
-    /// the URL's state and deadline with the attempt in the SecretStore. Any
-    /// previous pending attempt is replaced, so its late callback cannot win.
-    pub async fn auth_start(&self) -> CoreResult<CloudAuthAttempt> {
-        self.auth_start_platform(CloudAuthPlatform::Ios).await
-    }
-
-    /// Begin one native authorization-code attempt for `platform`.
-    pub async fn auth_start_platform(
-        &self,
-        platform: CloudAuthPlatform,
-    ) -> CoreResult<CloudAuthAttempt> {
-        let _lock = self.lock("account.lock").await?;
-        let mut state = load_state(&self.secrets)?;
-        if state
-            .ios
-            .as_ref()
-            .is_some_and(|attempt| attempt.expires <= unix_now())
-        {
-            state.ios = None;
-        }
-        let attempt_id = hex::encode(crate::util::random_bytes(16));
-        let credential = new_token();
-        let revocation = new_token();
-        let verifier = new_token();
-        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Begin<'a> {
-            attempt_id: &'a str,
-            credential_digest: String,
-            revocation_digest: String,
-            code_challenge: &'a str,
-            code_challenge_method: &'a str,
-            redirect_uri: &'a str,
-            /// Android Cloud routes bind the attempt to the app instance.
-            /// iOS keeps its existing body.
-            #[serde(skip_serializing_if = "Option::is_none")]
-            instance_id: Option<&'a str>,
-        }
-        let manifest = self.instance.manifest()?;
-        let android_instance = match platform {
-            CloudAuthPlatform::Android => Some(
-                manifest
-                    .as_ref()
-                    .map(|manifest| manifest.id.as_str())
-                    .ok_or(CoreError::Unauthorized)?,
-            ),
-            CloudAuthPlatform::Ios => None,
-        };
-        let response = self
-            .http
-            .post(self.endpoint(platform.attempts_path())?)
-            .json(&Begin {
-                attempt_id: &attempt_id,
-                credential_digest: token_digest(&credential),
-                revocation_digest: token_digest(&revocation),
-                code_challenge: &challenge,
-                code_challenge_method: "S256",
-                redirect_uri: platform.redirect_uri(self.cloud_environment()),
-                instance_id: android_instance,
-            })
-            .send()
-            .await
-            .map_err(request_error)?;
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct BeginResponse {
-            authorization_url: String,
-            expires_at: u64,
-        }
-        let begin: BeginResponse = decode_created(response).await?;
-        let url =
-            Url::parse(&begin.authorization_url).map_err(|_| CoreError::ProtocolIncompatible)?;
-        if !matches!(url.scheme(), "https" | "http")
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.fragment().is_some()
-            || !platform.validate_authorization_url(&url, &self.issuer)
-        {
-            return Err(CoreError::ProtocolIncompatible);
-        }
-        let cloud_state = single_query_value(&url, "state")
-            .filter(|value| !value.is_empty() && value.len() <= 512)
-            .ok_or(CoreError::ProtocolIncompatible)?;
-        let now = unix_now();
-        if begin.expires_at <= now || begin.expires_at > now.saturating_add(MAX_LOGIN) {
-            return Err(CoreError::ProtocolIncompatible);
-        }
-        state.ios = Some(IOSAttempt {
-            attempt_id: attempt_id.clone(),
-            credential,
-            revocation,
-            verifier,
-            challenge,
-            state: cloud_state,
-            expires: begin.expires_at,
-            platform,
-        });
-        self.save(&state)?;
-        Ok(CloudAuthAttempt {
-            url: url.into(),
-            attempt_id,
-        })
-    }
-
-    /// Complete the exact pending iOS attempt from one callback URL.
-    ///
-    /// The attempt leaves the pending slot only after Cloud returns a valid
-    /// session, so an expired, cancelled, replayed or mismatched callback leaves
-    /// the instance signed out (or in its prior verified state) and can never
-    /// establish a session. The URL's raw code is never persisted or logged.
-    pub async fn auth_complete(&self, callback_url: &str) -> CoreResult<SignedInAccount> {
-        let _lock = self.lock("account.lock").await?;
-        let mut state = load_state(&self.secrets)?;
-        let Some(attempt) = state.ios.clone() else {
-            return Err(CoreError::Unauthorized);
-        };
-        let platform = attempt.platform;
-        let parsed = Url::parse(callback_url)
-            .map_err(|_| CoreError::InvalidInput("invalid Cloud sign-in callback".into()))?;
-        if !platform.accepts_callback(&parsed, self.cloud_environment()) {
-            return Err(CoreError::Unauthorized);
-        }
-        if parsed
-            .query_pairs()
-            .any(|(key, _)| key == "error" || key == "error_description")
-        {
-            return Err(CoreError::Unauthorized);
-        }
-        let code = single_query_value(&parsed, "code")
-            .filter(|value| !value.is_empty() && value.len() <= 4096)
-            .ok_or(CoreError::Unauthorized)?;
-        let cloud_state = single_query_value(&parsed, "state")
-            .filter(|value| !value.is_empty() && value.len() <= 512)
-            .ok_or(CoreError::Unauthorized)?;
-        if attempt.expires <= unix_now() {
-            state.ios = None;
-            self.save(&state)?;
-            return Err(CoreError::Unauthorized);
-        }
-        if !same_secret(&attempt.state, &cloud_state)
-            || URL_SAFE_NO_PAD.encode(Sha256::digest(attempt.verifier.as_bytes()))
-                != attempt.challenge
-        {
-            return Err(CoreError::Unauthorized);
-        }
-
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Exchange<'a> {
-            attempt_id: &'a str,
-            code: &'a str,
-            state: &'a str,
-            code_verifier: &'a str,
-        }
-        let response = self
-            .http
-            .post(self.endpoint(platform.exchange_path())?)
-            .json(&Exchange {
-                attempt_id: &attempt.attempt_id,
-                code: &code,
-                state: &cloud_state,
-                code_verifier: &attempt.verifier,
-            })
-            .send()
-            .await
-            .map_err(request_error)?;
-        let status = response.status();
-        let active: IOSSessionResponse = match decode_scoped(response).await {
-            Ok(session) => session,
-            Err(error @ (CoreError::Timeout | CoreError::Unavailable(_))) => {
-                // The exchange may have committed the App Session while its
-                // response was lost. Keep the pending material so recovery can
-                // use the original credential and never replay the code.
-                return Err(error);
-            }
-            Err(error) if status.is_success() => {
-                // A successful status with a body this client cannot decode is
-                // not an authoritative rejection; the region may already have
-                // committed the session. Keep the attempt for auth_recover.
-                return Err(error);
-            }
-            Err(error) => {
-                // Cloud consumed the attempt even for a rejected exchange. Drop
-                // it so the same attempt can never be retried.
-                state.ios = None;
-                self.save(&state)?;
-                return Err(error);
-            }
-        };
-        if active.state != "active"
-            || active.expires_at <= unix_now()
-            || !valid_session_id(&active.session_id)
-            || active.account.id.is_empty()
-            || active.account.issuer.is_empty()
-            || active.account.subject.is_empty()
-            || active.workspace.id.is_empty()
-            || Url::parse(&active.account.issuer).is_err()
-        {
-            state.ios = None;
-            self.save(&state)?;
-            return Err(CoreError::ProtocolIncompatible);
-        }
-        let verified = SignedInAccount {
-            account: active.account,
-            workspace: active.workspace,
-        };
-        // The instance manifest is the local scope authority. A response for a
-        // different account or workspace cannot replace an existing binding.
-        if let Err(error) = self.instance.bind_account(&verified.scope()) {
-            state.ios = None;
-            self.save(&state)?;
-            return Err(error);
-        }
-        state.ios = None;
-        state.active = Some(Session {
-            id: active.session_id,
-            credential: attempt.credential,
-            revocation: attempt.revocation,
-            expires: active.expires_at,
-            verified: verified.clone(),
-            regional: None,
-            proof_key: String::new(),
-        });
-        self.save(&state)?;
-        Ok(verified)
-    }
-
-    /// Recover an exchange whose response was lost after Cloud may have
-    /// committed the App Session. Uses only the attempt's original credential
-    /// with the scoped `/me`, clears the attempt on success and never replays
-    /// the authorization code. An inconclusive lookup keeps the attempt.
-    pub async fn auth_recover(&self) -> CoreResult<SignedInAccount> {
-        let _lock = self.lock("account.lock").await?;
-        let mut state = load_state(&self.secrets)?;
-        let Some(attempt) = state.ios.clone() else {
-            return Err(CoreError::Unauthorized);
-        };
-        if attempt.expires <= unix_now() {
-            state.ios = None;
-            self.save(&state)?;
-            return Err(CoreError::Unauthorized);
-        }
-        let response = self
-            .http
-            .get(self.endpoint("me")?)
-            .bearer_auth(&attempt.credential)
-            .send()
-            .await;
-        let active: ActiveSession = match response {
-            Ok(response) => match decode_success(response).await {
-                Ok(active) => active,
-                Err(error @ (CoreError::Timeout | CoreError::Unavailable(_))) => {
-                    return Err(error);
-                }
-                // A definitive rejection means no session was committed under
-                // the original attempt credential yet. Keep the attempt so the
-                // callback path can still complete or cancel it.
-                Err(error) => return Err(error),
-            },
-            Err(error) => return Err(request_error(error)),
-        };
-        if active.expires_at <= unix_now()
-            || !valid_session_id(&active.session_id)
-            || active.account.account.id.is_empty()
-            || active.account.account.issuer.is_empty()
-            || active.account.account.subject.is_empty()
-            || active.account.workspace.id.is_empty()
-            || Url::parse(&active.account.account.issuer).is_err()
-        {
-            return Err(CoreError::ProtocolIncompatible);
-        }
-        let verified = active.account;
-        self.instance.bind_account(&verified.scope())?;
-        state.ios = None;
-        state.active = Some(Session {
-            id: active.session_id,
-            credential: attempt.credential,
-            revocation: attempt.revocation,
-            expires: active.expires_at,
-            verified: verified.clone(),
-            regional: None,
-            proof_key: String::new(),
-        });
-        self.save(&state)?;
-        Ok(verified)
-    }
-
-    /// Cancel the pending iOS attempt. A callback that arrives afterwards can
-    /// no longer complete the exchange locally.
-    pub async fn auth_cancel(&self) -> CoreResult<()> {
-        let _lock = self.lock("account.lock").await?;
-        let mut state = load_state(&self.secrets)?;
-        state.ios = None;
-        self.save(&state)
     }
 
     pub async fn status(&self) -> CoreResult<SignedInAccount> {
@@ -1281,14 +982,14 @@ impl AccountClient {
         // exact ID with the separate revocation credential.
         let _lock = self.lock("account.lock").await?;
         let mut state = load_state(&self.secrets)?;
-        if let Some(active) = state
+        if let Some(mut active) = state
             .active
             .take_if(|active| active.credential == credential)
         {
             if !matches!(result, Ok(AccountSessionState::Revoked)) {
                 state.logouts.push(Logout {
-                    id: active.id,
-                    revocation: active.revocation,
+                    id: std::mem::take(&mut active.id),
+                    revocation: std::mem::take(&mut active.revocation),
                 });
             }
             self.save(&state)?;
@@ -1310,13 +1011,17 @@ impl AccountClient {
         if expected.is_some_and(|id| state.active.as_ref().is_none_or(|active| active.id != id)) {
             return Ok(false);
         }
-        if let Some(session) = state.active.take() {
+        if let Some(mut session) = state.active.take() {
             state.logouts.push(Logout {
-                id: session.id,
-                revocation: session.revocation,
+                id: std::mem::take(&mut session.id),
+                revocation: std::mem::take(&mut session.revocation),
             });
         }
         state.attempt = None;
+        if expected.is_none() {
+            state.ios = None;
+            state.native_start = None;
+        }
         self.save(&state)?;
         Ok(true)
     }
@@ -1337,6 +1042,14 @@ impl AccountClient {
                     decode::<RevocationStatus>(response)
                         .await
                         .is_ok_and(|status| status.state == AccountSessionState::Revoked)
+                }
+                Ok(response)
+                    if matches!(
+                        response.status(),
+                        StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND | StatusCode::GONE
+                    ) =>
+                {
+                    true
                 }
                 _ => false,
             };
@@ -1388,19 +1101,21 @@ impl AccountClient {
 
     async fn active_credential(&self, expected: Option<&str>) -> CoreResult<String> {
         self.retry_remote_signout().await?;
-        let session = load_state(&self.secrets)?
+        let mut session = load_state(&self.secrets)?
             .active
             .ok_or(CoreError::AuthenticationRequired)?;
         verify_bound_scope(&self.instance, &session.verified)?;
         if session.expires <= unix_now() || expected.is_some_and(|id| id != session.id) {
             return Err(CoreError::AuthenticationRequired);
         }
-        Ok(session.credential)
+        Ok(std::mem::take(&mut session.credential))
     }
 
     fn save(&self, state: &AccountState) -> CoreResult<()> {
-        let bytes = serde_json::to_vec(state)
-            .map_err(|_| CoreError::Internal("could not encode account state".into()))?;
+        let bytes = Zeroizing::new(
+            serde_json::to_vec(state)
+                .map_err(|_| CoreError::Internal("could not encode account state".into()))?,
+        );
         self.secrets.save(ACCOUNT_SESSION, &bytes)?;
         Ok(())
     }
@@ -1419,13 +1134,13 @@ impl AccountClient {
         }
         let _lock = self.lock("account.lock").await?;
         let mut state = load_state(&self.secrets)?;
-        if let Some(session) = state
+        if let Some(mut session) = state
             .active
             .take_if(|active| active.credential == credential)
         {
             state.logouts.push(Logout {
-                id: session.id,
-                revocation: session.revocation,
+                id: std::mem::take(&mut session.id),
+                revocation: std::mem::take(&mut session.revocation),
             });
             self.save(&state)?;
         }
@@ -1531,19 +1246,23 @@ pub(crate) fn local_session_proof(
     secrets: &Arc<dyn SecretStore>,
 ) -> CoreResult<Option<(String, String)>> {
     let state = load_state(secrets)?;
-    let Some(active) = state.active else {
+    let Some(mut active) = state.active else {
         return Ok(None);
     };
     if active.id.is_empty() || active.proof_key.is_empty() {
         return Ok(None);
     }
-    Ok(Some((active.id, active.proof_key)))
+    Ok(Some((
+        active.id.clone(),
+        std::mem::take(&mut active.proof_key),
+    )))
 }
 
 fn load_state(secrets: &Arc<dyn SecretStore>) -> CoreResult<AccountState> {
     secrets
         .load(ACCOUNT_SESSION)?
         .map(|bytes| {
+            let bytes = Zeroizing::new(bytes);
             serde_json::from_slice(&bytes)
                 .map_err(|_| CoreError::Security("stored account state is invalid".into()))
         })
@@ -1659,7 +1378,7 @@ async fn decode_success<T: DeserializeOwned>(response: Response) -> CoreResult<T
 }
 
 async fn decode<T: DeserializeOwned>(mut response: Response) -> CoreResult<T> {
-    let mut body = Vec::new();
+    let mut body = Zeroizing::new(Vec::new());
     while let Some(chunk) = response.chunk().await.map_err(request_error)? {
         if body.len().saturating_add(chunk.len()) > MAX_BODY {
             return Err(CoreError::ProtocolIncompatible);
@@ -1681,1546 +1400,7 @@ fn unavailable() -> CoreError {
     CoreError::Unavailable("account service request failed".into())
 }
 
+mod platform;
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::api::test_support::{MockResponse, MockServer};
-    use crate::api::{ClientConfig, ClientService, MemorySecretStore};
-    use serde_json::json;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[tokio::test]
-    async fn scoped_device_rejections_keep_stable_client_outcomes() {
-        let server = MockServer::start(Arc::new(|request| {
-            let status = match request.path.as_str() {
-                "/device_revoked" | "/step_up_required" | "/forbidden" => 403,
-                "/authorization_expired"
-                | "/intent_conflict"
-                | "/host_ineligible"
-                | "/device_quota_exceeded" => 409,
-                "/missing" => 404,
-                "/invalid" => 400,
-                _ => 503,
-            };
-            MockResponse::json(
-                status,
-                &json!({"code": request.path.trim_start_matches('/')}),
-            )
-        }))
-        .await;
-        let client = Client::new();
-        for (path, expected) in [
-            ("device_revoked", "revoked"),
-            ("step_up_required", "authentication_required"),
-            ("authorization_expired", "authorization_expired"),
-            ("intent_conflict", "conflict"),
-            ("host_ineligible", "conflict"),
-            ("device_quota_exceeded", "conflict"),
-            ("missing", "not_found"),
-            ("invalid", "invalid_argument"),
-            ("forbidden", "unauthorized"),
-            ("outage", "unavailable"),
-        ] {
-            let response = client
-                .get(server.url().join(path).unwrap())
-                .send()
-                .await
-                .unwrap();
-            let error = decode_scoped::<serde_json::Value>(response)
-                .await
-                .unwrap_err();
-            assert_eq!(error.code(), expected, "{path}");
-            if matches!(path, "step_up_required" | "authorization_expired") {
-                assert_eq!(error.action(), "reauth");
-                assert_eq!(error.exit_code(), 4);
-                assert_eq!(error.source_layer(), "cloud");
-            }
-        }
-    }
-
-    fn native_test_instance(
-        root: &std::path::Path,
-    ) -> (Arc<Instance>, Arc<dyn SecretStore>, Arc<MemorySecretStore>) {
-        let path = root.join("cloud.toml");
-        Instance::write(
-            &path,
-            &ClientConfig::new(ClientService::WhaleReinCloud, "app"),
-        )
-        .unwrap();
-        let instance = Arc::new(Instance::open(&path).unwrap());
-        let backend = Arc::new(MemorySecretStore::new());
-        let secrets = Arc::new(crate::api::instance::InstanceSecrets {
-            instance: instance.clone(),
-            backend: backend.clone(),
-        });
-        (instance, secrets, backend)
-    }
-
-    async fn native_test_client(
-        instance: &Arc<Instance>,
-        secrets: &Arc<dyn SecretStore>,
-        server: &MockServer,
-        create: bool,
-    ) -> AccountClient {
-        // Keep the production instance, storage, and file lock. Redirect this
-        // test's HTTP requests to the existing loopback provider fixture.
-        let mut client =
-            AccountClient::for_instance(instance.clone(), secrets.clone(), create, None)
-                .await
-                .unwrap();
-        client.api = server.url();
-        client.issuer = server.url().join("oidc").unwrap();
-        client
-    }
-
-    #[tokio::test]
-    async fn account_device_flow_denial_expiry_and_cancellation_leave_no_active_session() {
-        for outcome in ["denied", "expired", "cancelled"] {
-            let cancel = outcome == "cancelled";
-            let status = if outcome == "expired" { 410 } else { 401 };
-            let server = MockServer::start(Arc::new(move |request| {
-                let origin = format!("http://{}", request.headers["host"]);
-                match (request.method.as_str(), request.path.as_str()) {
-                    ("POST", "/api/v1/client/login") => MockResponse::json(
-                        200,
-                        &json!({
-                            "verificationUri": format!("{origin}/device"), "userCode": "ABCD",
-                            "expiresAt": unix_now() + 60, "intervalSeconds": 1,
-                        }),
-                    ),
-                    ("POST", "/api/v1/client/login/poll") => MockResponse::empty(status),
-                    _ => MockResponse::empty(404),
-                }
-            }))
-            .await;
-            let directory = tempfile::tempdir().unwrap();
-            let (instance, secrets, _) = native_test_instance(directory.path());
-            let client = native_test_client(&instance, &secrets, &server, true).await;
-            let (presented, prompt) = tokio::sync::oneshot::channel();
-            let login =
-                tokio::spawn(
-                    async move { client.login(|_| assert!(presented.send(()).is_ok())).await },
-                );
-            prompt.await.unwrap();
-            if cancel {
-                login.abort();
-                assert!(matches!(login.await, Err(error) if error.is_cancelled()));
-            } else if outcome == "expired" {
-                assert!(matches!(login.await.unwrap(), Err(CoreError::Timeout)));
-            } else {
-                assert!(matches!(login.await.unwrap(), Err(CoreError::Unauthorized)));
-            }
-            assert!(
-                AccountClient::local_status(&instance, &secrets)
-                    .unwrap()
-                    .is_none(),
-                "{outcome} issues no usable App session"
-            );
-            assert!(instance.manifest().unwrap().unwrap().account.is_none());
-            assert_eq!(load_state(&secrets).unwrap().attempt.is_some(), cancel);
-            assert!(!AccountClient::local_logout_pending(&secrets).unwrap());
-        }
-    }
-
-    #[tokio::test]
-    async fn a_fresh_approved_device_flow_succeeds_after_a_denied_attempt() {
-        let polls = Arc::new(AtomicUsize::new(0));
-        let counted = polls.clone();
-        let server = MockServer::start(Arc::new(move |request| {
-            let origin = format!("http://{}", request.headers["host"]);
-            match (request.method.as_str(), request.path.as_str()) {
-                ("POST", "/api/v1/client/login") => MockResponse::json(
-                    200,
-                    &json!({
-                        "verificationUri": format!("{origin}/device"), "userCode": "ABCD",
-                        "expiresAt": unix_now() + 60, "intervalSeconds": 1,
-                    }),
-                ),
-                ("POST", "/api/v1/client/login/poll") => {
-                    if counted.fetch_add(1, Ordering::SeqCst) == 0 {
-                        MockResponse::empty(401)
-                    } else {
-                        MockResponse::json(200, &json!({
-                            "state": "active", "sessionId": "fresh-session", "expiresAt": unix_now() + 600,
-                            "account": {"id":"acct","email":"","issuer":"https://login.whalerein.com/oidc","subject":"subject"},
-                            "workspace": {"id":"ws"},
-                        }))
-                    }
-                }
-                _ => MockResponse::empty(404),
-            }
-        }))
-        .await;
-        let directory = tempfile::tempdir().unwrap();
-        let (instance, secrets, _) = native_test_instance(directory.path());
-        let client = native_test_client(&instance, &secrets, &server, true).await;
-        assert!(matches!(
-            client.login(|_| {}).await,
-            Err(CoreError::Unauthorized)
-        ));
-        assert!(AccountClient::local_status(&instance, &secrets)
-            .unwrap()
-            .is_none());
-        // The same local instance and its device material survive and a fresh
-        // authorized attempt succeeds.
-        client.login(|_| {}).await.unwrap();
-        assert_eq!(
-            AccountClient::local_session_id(&instance, &secrets)
-                .unwrap()
-                .as_deref(),
-            Some("fresh-session")
-        );
-        assert!(instance.manifest().unwrap().unwrap().account.is_some());
-        assert!(!AccountClient::local_logout_pending(&secrets).unwrap());
-    }
-
-    #[tokio::test]
-    async fn account_device_flow_keeps_separate_credentials_and_retries_signout() {
-        let starts = Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
-        let revocations = Arc::new(AtomicUsize::new(0));
-        let recorded = starts.clone();
-        let counted = revocations.clone();
-        let server = MockServer::start(Arc::new(move |request| {
-            let origin = format!("http://{}", request.headers["host"]);
-            let active = || json!({
-                "state": "active", "sessionId": "fixture-session", "expiresAt": unix_now() + 600,
-                "account": {"id":"acct","email":"","issuer":"https://login.whalerein.com/oidc","subject":"subject"},
-                "workspace": {"id":"ws"},
-            });
-            let bearer_digest = || token_digest(request.headers["authorization"].strip_prefix("Bearer ").unwrap());
-            match (request.method.as_str(), request.path.as_str()) {
-                ("POST", "/api/v1/client/login") => {
-                    let body = serde_json::from_slice(&request.body).unwrap();
-                    *recorded.lock().unwrap() = Some(body);
-                    MockResponse::json(200, &json!({
-                        "verificationUri": format!("{origin}/device"), "userCode": "ABCD",
-                        "expiresAt": unix_now() + 60, "intervalSeconds": 1,
-                    }))
-                }
-                ("POST", "/api/v1/client/login/poll") => {
-                    assert_eq!(recorded.lock().unwrap().as_ref().unwrap()["attemptDigest"], bearer_digest());
-                    let key = recorded.lock().unwrap().as_ref().unwrap()["proofPublicKey"]
-                        .as_str()
-                        .expect("proof public key")
-                        .to_owned();
-                    assert_eq!(URL_SAFE_NO_PAD.decode(key).unwrap().len(), 32);
-                    MockResponse::json(200, &active())
-                }
-                ("GET", "/api/v1/client/me") => {
-                    assert_eq!(recorded.lock().unwrap().as_ref().unwrap()["credentialDigest"], bearer_digest());
-                    MockResponse::json(200, &active())
-                }
-                ("GET", "/api/v1/client/hosts") => {
-                    assert_eq!(recorded.lock().unwrap().as_ref().unwrap()["credentialDigest"], bearer_digest());
-                    MockResponse::json(200, &json!({
-                        "workspace": {"id": "ws"},
-                        "hosts": [{"hostId":"host-a","displayName":"Computer","enrolled":true,"online":false,
-                            "route":{"nodeId":"node-b","routeGeneration":9,"state":"open",
-                                     "directory":"fresh","httpsUrl":"https://b","mqttUrl":"mqtts://b"}}],
-                    }))
-                }
-                ("POST", "/api/v1/client/sessions/fixture-session/revoke") => {
-                    assert_eq!(recorded.lock().unwrap().as_ref().unwrap()["revocationDigest"], bearer_digest());
-                    match counted.fetch_add(1, Ordering::SeqCst) {
-                        0 => MockResponse::empty(503),
-                        1 => MockResponse::json(202, &json!({"state":"pending"})),
-                        _ => MockResponse::json(200, &json!({"state":"revoked"})),
-                    }
-                }
-                _ => MockResponse::empty(404),
-            }
-        })).await;
-
-        let root = tempfile::tempdir().unwrap();
-        let (instance, secrets, _) = native_test_instance(root.path());
-        let client = native_test_client(&instance, &secrets, &server, true).await;
-        let account = client
-            .login(|prompt| {
-                assert_eq!(prompt.verification_uri.path(), "/device");
-                assert_eq!(prompt.user_code, "ABCD");
-            })
-            .await
-            .unwrap();
-        assert_eq!(account.workspace.id, "ws");
-        client
-            .login(|_| panic!("existing session should not prompt"))
-            .await
-            .unwrap();
-        let hosts = client.hosts_for_device(None).await.unwrap();
-        assert_eq!(hosts[0].host_id, "host-a");
-        let route = hosts[0].route.as_ref().expect("route");
-        assert_eq!(route.node_id, "node-b");
-        assert_eq!(route.route_generation, 9);
-        assert!(route.usable());
-        let state = load_state(&secrets).unwrap();
-        let session = state.active.unwrap();
-        assert!(session.credential != session.revocation);
-        assert!(!client.logout().await.unwrap());
-        assert!(AccountClient::local_status(&instance, &secrets)
-            .unwrap()
-            .is_none());
-        assert!(AccountClient::local_logout_pending(&secrets).unwrap());
-        assert!(
-            !String::from_utf8(secrets.load(ACCOUNT_SESSION).unwrap().unwrap())
-                .unwrap()
-                .contains(&session.credential)
-        );
-        drop(client);
-
-        let reopened = native_test_client(&instance, &secrets, &server, false).await;
-        assert!(!reopened.logout().await.unwrap());
-        assert!(reopened.logout().await.unwrap());
-        assert!(!AccountClient::local_logout_pending(&secrets).unwrap());
-        assert_eq!(revocations.load(Ordering::SeqCst), 3);
-    }
-
-    fn seed_session(client: &AccountClient, id: &str) -> Session {
-        let account = SignedInAccount {
-            account: AccountIdentity {
-                id: "account".into(),
-                email: String::new(),
-                subject: "subject".into(),
-                issuer: client
-                    .instance
-                    .cloud
-                    .as_ref()
-                    .unwrap()
-                    .definition
-                    .issuer
-                    .clone()
-                    .unwrap(),
-            },
-            workspace: AccountWorkspace {
-                id: "workspace".into(),
-            },
-        };
-        client.instance.bind_account(&account.scope()).unwrap();
-        Session {
-            id: id.into(),
-            credential: new_token(),
-            revocation: new_token(),
-            expires: unix_now() + 600,
-            verified: account,
-            regional: None,
-            proof_key: String::new(),
-        }
-    }
-
-    #[tokio::test]
-    async fn account_regional_permission_proves_device_key_and_keeps_one_token() {
-        let device = DeviceIdentity {
-            device_id: "fixture-device".into(),
-            key: crate::security::StaticIdentity::generate(),
-        };
-        let device_key = *device.key.public_key();
-        let nonce = [41u8; 32];
-        let verification_key =
-            whalerein_crypto::HybridPublicKey::try_from(device_key.as_slice()).unwrap();
-        let digests = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sent = digests.clone();
-        let server = MockServer::start(Arc::new(move |request| {
-            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap_or_default();
-            match request.path.as_str() {
-                "/api/v1/client/session/permission/challenge" => {
-                    assert_eq!(body["deviceId"], "fixture-device");
-                    assert_eq!(
-                        body["deviceIdentityKey"],
-                        URL_SAFE_NO_PAD.encode(device_key)
-                    );
-                    sent.lock().unwrap().push(body["credentialDigest"].clone());
-                    MockResponse::json(
-                        200,
-                        &json!({
-                            "challengeId":"fixture-challenge",
-                            "nonce":URL_SAFE_NO_PAD.encode(nonce),
-                            "expiresAt":unix_now() + 60,
-                        }),
-                    )
-                }
-                "/api/v1/client/session/permission" => {
-                    assert_eq!(body["challengeId"], "fixture-challenge");
-                    let digest = URL_SAFE_NO_PAD
-                        .decode(sent.lock().unwrap().last().unwrap().as_str().unwrap())
-                        .unwrap();
-                    let message = format!(
-                        "whalerein/v1/device-session|fixture-challenge|fixture-device|{}|{}",
-                        hex::encode(nonce),
-                        hex::encode(digest)
-                    );
-                    let proof = URL_SAFE_NO_PAD
-                        .decode(body["proof"].as_str().unwrap())
-                        .unwrap();
-                    let proof =
-                        whalerein_crypto::HybridSignature::try_from(proof.as_slice()).unwrap();
-                    verification_key.verify(message.as_bytes(), &proof).unwrap();
-                    MockResponse::json(
-                        200,
-                        &json!({
-                            "region":"fixture-region",
-                            "accessOrigin":"https://access.fixture.test",
-                            "expiresAt":unix_now() + 45,
-                        }),
-                    )
-                }
-                _ => MockResponse::empty(404),
-            }
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (instance, secrets, _) = native_test_instance(root.path());
-        let client = native_test_client(&instance, &secrets, &server, true).await;
-        client
-            .save(&AccountState {
-                active: Some(seed_session(&client, "fixture-session")),
-                ..AccountState::default()
-            })
-            .unwrap();
-
-        let first = client.regional_session(&device).await.unwrap();
-        let renewed = client.regional_session(&device).await.unwrap();
-        assert_eq!(first.id, renewed.id);
-        assert!(first.token == renewed.token);
-        {
-            let seen = digests.lock().unwrap();
-            assert_eq!(seen.len(), 2);
-            assert!(seen
-                .iter()
-                .all(|digest| *digest == token_digest(&first.token)));
-        }
-        assert!(!client.logout().await.unwrap());
-        assert!(
-            AccountClient::local_regional_session(&secrets, Some("fixture-device"))
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn account_regional_permission_uses_cache_during_outage_and_rejects_stale_authority() {
-        let response_kind = Arc::new(AtomicUsize::new(0));
-        let server_kind = response_kind.clone();
-        let server = MockServer::start(Arc::new(move |request| {
-            let kind = server_kind.load(Ordering::SeqCst);
-            match request.path.as_str() {
-                "/api/v1/client/session/permission/challenge" if kind == 0 => MockResponse::empty(503),
-                "/api/v1/client/session/permission/challenge" => {
-                    let nonce = if kind == 3 { vec![0; 31] } else { vec![62; 32] };
-                    MockResponse::json(200, &json!({
-                        "challengeId":"fixture-challenge",
-                        "nonce": URL_SAFE_NO_PAD.encode(nonce),
-                        "expiresAt": unix_now() + 60,
-                    }))
-                }
-                "/api/v1/client/session/permission" => MockResponse::json(200, &json!({
-                    "region":"another-region",
-                    "accessOrigin": if kind == 2 { "http://access.fixture.test" } else { "https://standby.fixture.test" },
-                    "expiresAt":unix_now()+45,
-                    "revision":9,
-                })),
-                _ => MockResponse::empty(404),
-            }
-        })).await;
-        let directory = tempfile::tempdir().unwrap();
-        let (instance, secrets, _) = native_test_instance(directory.path());
-        let client = native_test_client(&instance, &secrets, &server, true).await;
-        let identity = DeviceIdentity {
-            device_id: "fixture-device".into(),
-            key: crate::security::StaticIdentity::generate(),
-        };
-        let mut active = seed_session(&client, "fixture-session");
-        let mut regional = RegionalSession {
-            id: active.id.clone(),
-            token: new_token(),
-            device_id: identity.device_id.clone(),
-            permission: Some(RegionalPermission {
-                region: "current-region".into(),
-                revision: 10,
-                access_origin: Url::parse("https://access.fixture.test").unwrap(),
-                expires_at: unix_now() + 30,
-            }),
-        };
-        active.regional = Some(regional.clone());
-        client
-            .save(&AccountState {
-                active: Some(active.clone()),
-                ..AccountState::default()
-            })
-            .unwrap();
-        let cached = client.regional_session(&identity).await.unwrap();
-        assert_eq!(cached.permission.unwrap().region, "current-region");
-
-        response_kind.store(1, Ordering::SeqCst);
-        let renewed = client.regional_session(&identity).await.unwrap();
-        assert_eq!(renewed.permission.unwrap().revision, 10);
-
-        for kind in [2, 3] {
-            response_kind.store(kind, Ordering::SeqCst);
-            assert!(matches!(
-                client.regional_session(&identity).await,
-                Err(CoreError::ProtocolIncompatible)
-            ));
-        }
-        let other = DeviceIdentity {
-            device_id: "other-device".into(),
-            key: crate::security::StaticIdentity::generate(),
-        };
-        assert!(matches!(
-            client.regional_session(&other).await,
-            Err(CoreError::Conflict(_))
-        ));
-
-        response_kind.store(0, Ordering::SeqCst);
-        regional.permission.as_mut().unwrap().expires_at = unix_now().saturating_sub(1);
-        active.regional = Some(regional);
-        client
-            .save(&AccountState {
-                active: Some(active.clone()),
-                ..AccountState::default()
-            })
-            .unwrap();
-        assert!(matches!(
-            client.regional_session(&identity).await,
-            Err(CoreError::Unavailable(_))
-        ));
-        active.expires = unix_now().saturating_sub(1);
-        client
-            .save(&AccountState {
-                active: Some(active),
-                ..AccountState::default()
-            })
-            .unwrap();
-        assert!(matches!(
-            client.regional_session(&identity).await,
-            Err(CoreError::AuthenticationRequired)
-        ));
-        assert!(AccountClient::local_status(&instance, &secrets)
-            .unwrap()
-            .is_none());
-    }
-
-    #[tokio::test]
-    async fn account_signout_status_does_not_clear_a_new_session() {
-        let server = MockServer::start(Arc::new(|request| match request.path.as_str() {
-            "/api/v1/client/me" => MockResponse::empty(401),
-            "/api/v1/client/sessions/previous-session/revoke" => {
-                MockResponse::json(200, &json!({"state":"revoked"}))
-            }
-            _ => MockResponse::empty(404),
-        }))
-        .await;
-        let directory = tempfile::tempdir().unwrap();
-        let (instance, secrets, _) = native_test_instance(directory.path());
-        let client = native_test_client(&instance, &secrets, &server, true).await;
-        let old = seed_session(&client, "previous-session");
-        client
-            .save(&AccountState {
-                active: Some(old.clone()),
-                ..AccountState::default()
-            })
-            .unwrap();
-        assert!(matches!(
-            client.status().await,
-            Err(CoreError::AuthenticationRequired)
-        ));
-        assert!(AccountClient::local_status(&instance, &secrets)
-            .unwrap()
-            .is_none());
-        assert!(AccountClient::local_logout_pending(&secrets).unwrap());
-
-        let active = seed_session(&client, "new-session");
-        let mut state = load_state(&secrets).unwrap();
-        state.active = Some(active);
-        client.save(&state).unwrap();
-        let response = client
-            .http
-            .get(server.url().join("api/v1/client/me").unwrap())
-            .send()
-            .await
-            .unwrap();
-        assert!(matches!(
-            client.check_active(response, &old.credential).await,
-            Err(CoreError::AuthenticationRequired)
-        ));
-        assert!(!client
-            .begin_local_logout(Some("previous-session"))
-            .await
-            .unwrap());
-        client.retry_remote_signout().await.unwrap();
-        assert!(!AccountClient::local_logout_pending(&secrets).unwrap());
-        assert_eq!(
-            AccountClient::local_session_id(&instance, &secrets)
-                .unwrap()
-                .as_deref(),
-            Some("new-session")
-        );
-    }
-
-    #[tokio::test]
-    async fn account_bulk_signout_ambiguous_response_reconciles_local_session() {
-        let server = MockServer::start(Arc::new(|request| match request.path.as_str() {
-            "/api/v1/client/session-revocations" => MockResponse::empty(503),
-            "/api/v1/client/sessions/current-session/revoke" => {
-                MockResponse::json(200, &json!({"state":"revoked"}))
-            }
-            _ => MockResponse::empty(404),
-        }))
-        .await;
-        let directory = tempfile::tempdir().unwrap();
-        let (instance, secrets, _) = native_test_instance(directory.path());
-        let client = native_test_client(&instance, &secrets, &server, true).await;
-        client
-            .save(&AccountState {
-                active: Some(seed_session(&client, "current-session")),
-                ..AccountState::default()
-            })
-            .unwrap();
-
-        assert!(matches!(
-            client.revoke_all_sessions().await,
-            Err(CoreError::Unavailable(_))
-        ));
-        assert!(AccountClient::local_session_id(&instance, &secrets)
-            .unwrap()
-            .is_none());
-        assert!(AccountClient::local_logout_pending(&secrets).unwrap());
-        client.retry_remote_signout().await.unwrap();
-        assert!(!AccountClient::local_logout_pending(&secrets).unwrap());
-    }
-
-    #[tokio::test]
-    async fn account_sessions_list_and_revoke_exactly_the_intended_app_session() {
-        let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-        let recorded = calls.clone();
-        let revocations = Arc::new(AtomicUsize::new(0));
-        let counted = revocations.clone();
-        let server = MockServer::start(Arc::new(move |request| {
-            recorded
-                .lock()
-                .unwrap()
-                .push(format!("{} {}", request.method, request.path));
-            match (request.method.as_str(), request.path.as_str()) {
-                ("GET", "/api/v1/client/sessions") => MockResponse::json(
-                    200,
-                    &json!({"sessions": [
-                        {"sessionId":"target-session","instanceId":"other-instance","expiresAt":unix_now() + 600,"state":"active"},
-                        {"sessionId":"other-session","instanceId":"third-instance","expiresAt":unix_now() + 600,"state":"active"}
-                    ]}),
-                ),
-                ("POST", "/api/v1/client/sessions/target-session/revoke") => {
-                    match counted.fetch_add(1, Ordering::SeqCst) {
-                        0 => MockResponse::json(202, &json!({"state":"pending"})),
-                        _ => MockResponse::json(200, &json!({"state":"revoked"})),
-                    }
-                }
-                ("POST", "/api/v1/client/sessions/current-session/revoke") => {
-                    MockResponse::json(200, &json!({"state":"revoked"}))
-                }
-                _ => MockResponse::empty(404),
-            }
-        }))
-        .await;
-        let directory = tempfile::tempdir().unwrap();
-        let (instance, secrets, _) = native_test_instance(directory.path());
-        let client = native_test_client(&instance, &secrets, &server, true).await;
-        client
-            .save(&AccountState {
-                active: Some(seed_session(&client, "current-session")),
-                ..AccountState::default()
-            })
-            .unwrap();
-
-        let sessions = client.sessions().await.unwrap();
-        let ids: Vec<&str> = sessions
-            .iter()
-            .map(|session| session.session_id.as_str())
-            .collect();
-        assert_eq!(ids, vec!["target-session", "other-session"]);
-        assert_eq!(sessions[0].state, AccountSessionState::Active);
-        assert_eq!(sessions[0].instance_id, "other-instance");
-
-        assert_eq!(
-            client.revoke_session("target-session").await.unwrap(),
-            AccountSessionState::Pending,
-            "a pending regional revocation is reported as pending"
-        );
-        // The caller's own session is untouched and remains usable.
-        assert_eq!(
-            AccountClient::local_session_id(&instance, &secrets)
-                .unwrap()
-                .as_deref(),
-            Some("current-session")
-        );
-        assert_eq!(
-            client.revoke_session("target-session").await.unwrap(),
-            AccountSessionState::Revoked,
-            "the enforced acknowledgement is distinguishable from pending"
-        );
-        assert_eq!(
-            client.revoke_session("current-session").await.unwrap(),
-            AccountSessionState::Revoked
-        );
-        assert!(AccountClient::local_session_id(&instance, &secrets)
-            .unwrap()
-            .is_none());
-        let calls = calls.lock().unwrap().clone();
-        assert_eq!(
-            calls
-                .iter()
-                .filter(|call| call.contains("target-session"))
-                .count(),
-            2,
-            "{calls:?}"
-        );
-        assert!(
-            calls.iter().all(|call| !call.contains("other-session")),
-            "an unrelated App session is never revoked: {calls:?}"
-        );
-        assert!(matches!(
-            client.revoke_session("bad/id").await,
-            Err(CoreError::InvalidInput(_))
-        ));
-    }
-
-    #[test]
-    fn account_endpoints_reject_untrusted_browser_origins_and_credentials() {
-        let issuer = Url::parse("https://issuer.example/oidc").unwrap();
-        assert!(same_authority(
-            &Url::parse("https://issuer.example/device").unwrap(),
-            &issuer
-        ));
-        for invalid in [
-            "https://another.example/device",
-            "http://issuer.example/device",
-            "https://user@issuer.example/device",
-            "https://issuer.example/device#fragment",
-        ] {
-            assert!(!same_authority(&Url::parse(invalid).unwrap(), &issuer));
-        }
-    }
-
-    // MARK: - Native iOS authorization-code flow
-
-    const IOS_TEST_ISSUER: &str = "https://login.whalerein.com/oidc";
-
-    fn ios_active_body() -> serde_json::Value {
-        json!({
-            "state": "active",
-            "sessionId": "ios-session",
-            "expiresAt": unix_now() + 600,
-            "account": {
-                "id": "acct-ios",
-                "email": "user@example.test",
-                "issuer": IOS_TEST_ISSUER,
-                "subject": "subject-ios",
-            },
-            "workspace": {"id": "ws-ios"},
-        })
-    }
-
-    #[derive(Default)]
-    struct IOSFixture {
-        produced_state: Option<String>,
-        challenge: Option<String>,
-        begin: Option<serde_json::Value>,
-    }
-
-    #[tokio::test]
-    async fn native_ios_begin_and_exchange_create_a_session_and_clear_the_attempt() {
-        let fixture = Arc::new(std::sync::Mutex::new(IOSFixture::default()));
-        let recorded = fixture.clone();
-        let exchanges = Arc::new(AtomicUsize::new(0));
-        let counted = exchanges.clone();
-        let server = MockServer::start(Arc::new(move |request| {
-            match (request.method.as_str(), request.path.as_str()) {
-                ("POST", "/api/v1/client/ios/attempts") => {
-                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-                    let attempt_id = body["attemptId"].as_str().unwrap().to_owned();
-                    assert_eq!(attempt_id.len(), 32);
-                    assert!(attempt_id.bytes().all(|byte| byte.is_ascii_hexdigit()));
-                    assert_eq!(body["codeChallengeMethod"], "S256");
-                    assert_eq!(body["redirectUri"], "whalerein://auth/callback");
-                    assert_ne!(body["credentialDigest"], body["revocationDigest"]);
-                    let state = format!("state-{attempt_id}");
-                    let mut fixture = recorded.lock().unwrap();
-                    fixture.challenge = body["codeChallenge"].as_str().map(str::to_owned);
-                    fixture.begin = Some(body);
-                    fixture.produced_state = Some(state.clone());
-                    MockResponse::json(
-                        201,
-                        &json!({
-                            "authorizationUrl": format!(
-                                "{IOS_TEST_ISSUER}/auth?client_id=ios&state={state}&code_challenge=x"
-                            ),
-                            "expiresAt": unix_now() + 600,
-                        }),
-                    )
-                }
-                ("POST", "/api/v1/client/ios/exchange") => {
-                    counted.fetch_add(1, Ordering::SeqCst);
-                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-                    let fixture_state = recorded.lock().unwrap();
-                    assert_eq!(body["attemptId"], fixture_state.begin.as_ref().unwrap()["attemptId"]);
-                    assert_eq!(body["state"], fixture_state.produced_state.clone().unwrap());
-                    assert_eq!(body["code"], "code-ios");
-                    assert_eq!(
-                        token_digest(body["codeVerifier"].as_str().unwrap()),
-                        fixture_state.challenge.clone().unwrap()
-                    );
-                    drop(fixture_state);
-                    MockResponse::json(200, &ios_active_body())
-                }
-                _ => MockResponse::empty(404),
-            }
-        }))
-        .await;
-
-        let root = tempfile::tempdir().unwrap();
-        let (instance, secrets, _) = native_test_instance(root.path());
-        let client = native_test_client(&instance, &secrets, &server, true).await;
-        let attempt = client.auth_start().await.unwrap();
-        assert_eq!(attempt.attempt_id.len(), 32);
-        assert!(attempt.url.contains("state="));
-        let state = {
-            let stored = load_state(&secrets).unwrap();
-            let pending = stored.ios.expect("attempt retained");
-            assert_eq!(pending.attempt_id, attempt.attempt_id);
-            assert!(!pending.verifier.is_empty());
-            pending.state
-        };
-        assert!(secrets.load(ACCOUNT_SESSION).unwrap().is_some());
-
-        let callback = format!("whalerein://auth/callback?code=code-ios&state={state}");
-        let account = client.auth_complete(&callback).await.unwrap();
-        assert_eq!(account.account.id, "acct-ios");
-        assert_eq!(account.workspace.id, "ws-ios");
-        assert_eq!(exchanges.load(Ordering::SeqCst), 1);
-        assert!(load_state(&secrets).unwrap().ios.is_none());
-        assert_eq!(
-            AccountClient::local_session_id(&instance, &secrets)
-                .unwrap()
-                .as_deref(),
-            Some("ios-session")
-        );
-        let manifest = instance.manifest().unwrap().unwrap();
-        assert_eq!(manifest.account.unwrap().workspace, "ws-ios");
-        // The callback carried no token and the returned value has none.
-        assert!(!serde_json::to_string(&account)
-            .unwrap()
-            .contains("credential"));
-    }
-
-    #[tokio::test]
-    async fn native_ios_state_mismatch_never_exchanges_and_keeps_the_real_attempt() {
-        let fixture = Arc::new(std::sync::Mutex::new(IOSFixture::default()));
-        let recorded = fixture.clone();
-        let exchanges = Arc::new(AtomicUsize::new(0));
-        let counted = exchanges.clone();
-        let server = MockServer::start(Arc::new(move |request| {
-            match (request.method.as_str(), request.path.as_str()) {
-                ("POST", "/api/v1/client/ios/attempts") => {
-                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-                    let state = "expected-state".to_owned();
-                    recorded.lock().unwrap().begin = Some(body);
-                    recorded.lock().unwrap().produced_state = Some(state.clone());
-                    MockResponse::json(
-                        201,
-                        &json!({
-                            "authorizationUrl": format!("{IOS_TEST_ISSUER}/auth?state={state}"),
-                            "expiresAt": unix_now() + 600,
-                        }),
-                    )
-                }
-                ("POST", "/api/v1/client/ios/exchange") => {
-                    counted.fetch_add(1, Ordering::SeqCst);
-                    MockResponse::json(200, &ios_active_body())
-                }
-                _ => MockResponse::empty(404),
-            }
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (instance, secrets, _) = native_test_instance(root.path());
-        let client = native_test_client(&instance, &secrets, &server, true).await;
-        client.auth_start().await.unwrap();
-
-        for callback in [
-            "whalerein://auth/callback?code=code-ios&state=other-state",
-            "whalerein://auth/callback?code=code-ios&state=expected-state&state=other",
-            "whalerein://auth/callback?state=expected-state",
-            "whalerein://other/callback?code=code-ios&state=expected-state",
-            "https://auth/callback?code=code-ios&state=expected-state",
-        ] {
-            assert!(
-                matches!(
-                    client.auth_complete(callback).await,
-                    Err(CoreError::Unauthorized)
-                ),
-                "{callback}"
-            );
-        }
-        assert_eq!(exchanges.load(Ordering::SeqCst), 0);
-        assert!(load_state(&secrets).unwrap().ios.is_some());
-        assert!(AccountClient::local_status(&instance, &secrets)
-            .unwrap()
-            .is_none());
-
-        let account = client
-            .auth_complete("whalerein://auth/callback?code=code-ios&state=expected-state")
-            .await
-            .unwrap();
-        assert_eq!(account.account.id, "acct-ios");
-        assert_eq!(exchanges.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn native_ios_expired_replayed_and_cancelled_callbacks_establish_nothing() {
-        let fixture = Arc::new(std::sync::Mutex::new(IOSFixture::default()));
-        let recorded = fixture.clone();
-        let exchanges = Arc::new(AtomicUsize::new(0));
-        let counted = exchanges.clone();
-        let server = MockServer::start(Arc::new(move |request| {
-            match (request.method.as_str(), request.path.as_str()) {
-                ("POST", "/api/v1/client/ios/attempts") => {
-                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-                    let attempt_id = body["attemptId"].as_str().unwrap().to_owned();
-                    let state = format!("state-{attempt_id}");
-                    let mut fixture = recorded.lock().unwrap();
-                    fixture.begin = Some(body);
-                    fixture.produced_state = Some(state.clone());
-                    MockResponse::json(
-                        201,
-                        &json!({
-                            "authorizationUrl": format!("{IOS_TEST_ISSUER}/auth?state={state}"),
-                            "expiresAt": unix_now() + 600,
-                        }),
-                    )
-                }
-                ("POST", "/api/v1/client/ios/exchange") => {
-                    counted.fetch_add(1, Ordering::SeqCst);
-                    MockResponse::json(200, &ios_active_body())
-                }
-                _ => MockResponse::empty(404),
-            }
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (instance, secrets, _) = native_test_instance(root.path());
-        let client = native_test_client(&instance, &secrets, &server, true).await;
-
-        // Expired attempt: mutate the stored deadline and then present its exact callback.
-        let attempt = client.auth_start().await.unwrap();
-        let state = load_state(&secrets).unwrap().ios.unwrap().state;
-        let mut expired = load_state(&secrets).unwrap();
-        let pending = expired.ios.as_mut().unwrap();
-        assert_eq!(pending.attempt_id, attempt.attempt_id);
-        pending.expires = unix_now() - 1;
-        client.save(&expired).unwrap();
-        let callback = format!("whalerein://auth/callback?code=code-ios&state={state}");
-        assert!(matches!(
-            client.auth_complete(&callback).await,
-            Err(CoreError::Unauthorized)
-        ));
-        assert!(load_state(&secrets).unwrap().ios.is_none());
-
-        // Replay: the first exchange succeeds, the second cannot create a session.
-        let second = client.auth_start().await.unwrap();
-        let state = format!("state-{}", second.attempt_id);
-        client
-            .auth_complete(&callback_with_state(&state))
-            .await
-            .unwrap();
-        assert!(matches!(
-            client.auth_complete(&callback_with_state(&state)).await,
-            Err(CoreError::Unauthorized)
-        ));
-        assert_eq!(exchanges.load(Ordering::SeqCst), 1);
-
-        // Cancellation: a callback that arrives afterwards is rejected.
-        let third = client.auth_start().await.unwrap();
-        client.auth_cancel().await.unwrap();
-        assert!(load_state(&secrets).unwrap().ios.is_none());
-        assert!(matches!(
-            client
-                .auth_complete(&callback_with_state(&format!("state-{}", third.attempt_id)))
-                .await,
-            Err(CoreError::Unauthorized)
-        ));
-        assert_eq!(exchanges.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn android_redirect_follows_the_cloud_environment() {
-        assert_eq!(android_redirect_uri("local"), ANDROID_REDIRECT_URI);
-        assert_eq!(
-            android_redirect_uri("staging"),
-            "https://app.staging.whalerein.com/client/android/callback"
-        );
-        assert_eq!(
-            android_redirect_uri("production"),
-            "https://app.whalerein.com/client/android/callback"
-        );
-        assert_eq!(
-            CloudAuthPlatform::Ios.redirect_uri("staging"),
-            IOS_REDIRECT_URI
-        );
-
-        let staging = Url::parse(android_redirect_uri("staging")).unwrap();
-        assert!(CloudAuthPlatform::Android.accepts_callback(&staging, "staging"));
-        assert!(!CloudAuthPlatform::Android.accepts_callback(&staging, "production"));
-        assert!(!CloudAuthPlatform::Android.accepts_callback(&staging, "local"));
-        let insecure =
-            Url::parse("http://app.staging.whalerein.com/client/android/callback").unwrap();
-        assert!(!CloudAuthPlatform::Android.accepts_callback(&insecure, "staging"));
-        let wrong_path = Url::parse("https://app.staging.whalerein.com/other").unwrap();
-        assert!(!CloudAuthPlatform::Android.accepts_callback(&wrong_path, "staging"));
-    }
-
-    fn callback_with_state(state: &str) -> String {
-        format!("whalerein://auth/callback?code=code-ios&state={state}")
-    }
-
-    fn android_callback_with_state(state: &str) -> String {
-        // The shared test instance resolves to the production environment.
-        format!(
-            "{}?code=code-android&state={state}",
-            android_redirect_uri("production")
-        )
-    }
-
-    #[tokio::test]
-    async fn native_android_uses_android_routes_app_link_and_rejects_other_callbacks() {
-        let recorded = Arc::new(std::sync::Mutex::new(IOSFixture::default()));
-        let fixture = recorded.clone();
-        let exchanges = Arc::new(AtomicUsize::new(0));
-        let counted = exchanges.clone();
-        let origin = Arc::new(std::sync::Mutex::new(String::new()));
-        let server = MockServer::start(Arc::new(move |request| {
-            let authority = format!("http://{}", request.headers["host"]);
-            *origin.lock().unwrap() = authority.clone();
-            match (request.method.as_str(), request.path.as_str()) {
-                ("POST", "/api/v1/client/android/attempts") => {
-                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-                    let attempt_id = body["attemptId"].as_str().unwrap().to_owned();
-                    assert_eq!(body["redirectUri"], android_redirect_uri("production"));
-                    assert_eq!(body["codeChallengeMethod"], "S256");
-                    assert!(body["instanceId"]
-                        .as_str()
-                        .is_some_and(|instance| !instance.is_empty()));
-                    let state = format!("state-{attempt_id}");
-                    let mut fixture = fixture.lock().unwrap();
-                    fixture.begin = Some(body);
-                    fixture.produced_state = Some(state.clone());
-                    fixture.challenge = None;
-                    MockResponse::json(
-                        201,
-                        &json!({
-                            "authorizationUrl": format!(
-                                "{authority}/oidc/auth?client_id=android&state={state}"
-                            ),
-                            "expiresAt": unix_now() + 600,
-                        }),
-                    )
-                }
-                ("POST", "/api/v1/client/android/exchange") => {
-                    counted.fetch_add(1, Ordering::SeqCst);
-                    MockResponse::json(200, &ios_active_body())
-                }
-                _ => MockResponse::empty(404),
-            }
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (instance, secrets, _) = native_test_instance(root.path());
-        let client = native_test_client(&instance, &secrets, &server, true).await;
-        let attempt = client
-            .auth_start_platform(CloudAuthPlatform::Android)
-            .await
-            .unwrap();
-        assert_eq!(attempt.attempt_id.len(), 32);
-        let stored = load_state(&secrets).unwrap();
-        let pending = stored.ios.expect("android attempt retained");
-        assert_eq!(pending.platform, CloudAuthPlatform::Android);
-        let state = pending.state;
-
-        // iOS, cross-host and fragment callbacks never reach the exchange.
-        for callback in [
-            format!("whalerein://auth/callback?code=code-android&state={state}"),
-            format!("https://evil.example/client/android/callback?code=code-android&state={state}"),
-            format!("{ANDROID_REDIRECT_URI}?code=code-android&state={state}&state=other"),
-            format!("{ANDROID_REDIRECT_URI}?code=code-android&state=other"),
-            format!("{ANDROID_REDIRECT_URI}?code=code-android&state={state}#fragment"),
-        ] {
-            assert!(
-                matches!(
-                    client.auth_complete(&callback).await,
-                    Err(CoreError::Unauthorized)
-                ),
-                "{callback}"
-            );
-        }
-        assert_eq!(exchanges.load(Ordering::SeqCst), 0);
-        assert!(load_state(&secrets).unwrap().ios.is_some());
-
-        let account = client
-            .auth_complete(&android_callback_with_state(&state))
-            .await
-            .unwrap();
-        assert_eq!(account.account.id, "acct-ios");
-        assert_eq!(exchanges.load(Ordering::SeqCst), 1);
-        assert!(load_state(&secrets).unwrap().ios.is_none());
-        assert_eq!(
-            AccountClient::local_session_id(&instance, &secrets)
-                .unwrap()
-                .as_deref(),
-            Some("ios-session")
-        );
-        // A replayed code cannot establish a second session.
-        assert!(matches!(
-            client
-                .auth_complete(&android_callback_with_state(&state))
-                .await,
-            Err(CoreError::Unauthorized)
-        ));
-        assert_eq!(exchanges.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn native_android_rejects_authorization_url_outside_the_issuer_authority() {
-        let server = MockServer::start(Arc::new(|request| match request.path.as_str() {
-            "/api/v1/client/android/attempts" => {
-                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-                let attempt_id = body["attemptId"].as_str().unwrap();
-                MockResponse::json(
-                    201,
-                    &json!({
-                        "authorizationUrl": format!(
-                            "https://untrusted.example/auth?state=state-{attempt_id}"
-                        ),
-                        "expiresAt": unix_now() + 600,
-                    }),
-                )
-            }
-            _ => MockResponse::empty(404),
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (instance, secrets, _) = native_test_instance(root.path());
-        let client = native_test_client(&instance, &secrets, &server, true).await;
-        assert!(matches!(
-            client.auth_start_platform(CloudAuthPlatform::Android).await,
-            Err(CoreError::ProtocolIncompatible)
-        ));
-        assert!(load_state(&secrets).unwrap().ios.is_none());
-    }
-
-    #[tokio::test]
-    async fn native_android_lost_exchange_response_recovers_with_the_original_credential() {
-        let recorded = Arc::new(std::sync::Mutex::new(IOSFixture::default()));
-        let fixture = recorded.clone();
-        let exchanges = Arc::new(AtomicUsize::new(0));
-        let counted = exchanges.clone();
-        let me_calls = Arc::new(AtomicUsize::new(0));
-        let counted_me = me_calls.clone();
-        let server = MockServer::start(Arc::new(move |request| {
-            let authority = format!("http://{}", request.headers["host"]);
-            match (request.method.as_str(), request.path.as_str()) {
-                ("POST", "/api/v1/client/android/attempts") => {
-                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-                    let attempt_id = body["attemptId"].as_str().unwrap().to_owned();
-                    let state = format!("state-{attempt_id}");
-                    fixture.lock().unwrap().produced_state = Some(state.clone());
-                    fixture.lock().unwrap().begin = Some(body);
-                    MockResponse::json(
-                        201,
-                        &json!({
-                            "authorizationUrl": format!("{authority}/oidc/auth?state={state}"),
-                            "expiresAt": unix_now() + 600,
-                        }),
-                    )
-                }
-                // Cloud committed the App Session but the response is lost.
-                ("POST", "/api/v1/client/android/exchange") => {
-                    counted.fetch_add(1, Ordering::SeqCst);
-                    MockResponse::empty(503)
-                }
-                ("GET", "/api/v1/client/me") => {
-                    counted_me.fetch_add(1, Ordering::SeqCst);
-                    assert!(request.headers.contains_key("authorization"));
-                    MockResponse::json(
-                        200,
-                        &json!({
-                            "sessionId": "android-session",
-                            "expiresAt": unix_now() + 600,
-                            "account": {
-                                "id": "acct-android",
-                                "email": "user@example.test",
-                                "issuer": "https://login.whalerein.com/oidc",
-                                "subject": "subject-android",
-                            },
-                            "workspace": {"id": "ws-android"},
-                        }),
-                    )
-                }
-                _ => MockResponse::empty(404),
-            }
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (instance, secrets, _) = native_test_instance(root.path());
-        let client = native_test_client(&instance, &secrets, &server, true).await;
-        let attempt = client
-            .auth_start_platform(CloudAuthPlatform::Android)
-            .await
-            .unwrap();
-        let state = load_state(&secrets).unwrap().ios.unwrap().state;
-        let error = match client
-            .auth_complete(&android_callback_with_state(&state))
-            .await
-        {
-            Ok(_) => panic!("lost exchange response must not report success"),
-            Err(error) => error,
-        };
-        assert!(matches!(error, CoreError::Unavailable(_)));
-        // The pending attempt and its original credential survive.
-        let pending = load_state(&secrets).unwrap().ios.expect("attempt retained");
-        assert_eq!(pending.attempt_id, attempt.attempt_id);
-        assert_eq!(exchanges.load(Ordering::SeqCst), 1);
-
-        let account = client.auth_recover().await.unwrap();
-        assert_eq!(account.account.id, "acct-android");
-        assert_eq!(account.workspace.id, "ws-android");
-        assert_eq!(me_calls.load(Ordering::SeqCst), 1);
-        assert!(load_state(&secrets).unwrap().ios.is_none());
-        // Recovery never replays the code.
-        assert_eq!(exchanges.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            AccountClient::local_session_id(&instance, &secrets)
-                .unwrap()
-                .as_deref(),
-            Some("android-session")
-        );
-    }
-
-    #[tokio::test]
-    async fn native_undecodable_exchange_response_preserves_the_pending_attempt() {
-        let recorded = Arc::new(std::sync::Mutex::new(IOSFixture::default()));
-        let fixture = recorded.clone();
-        let exchanges = Arc::new(AtomicUsize::new(0));
-        let counted = exchanges.clone();
-        let server = MockServer::start(Arc::new(move |request| {
-            let authority = format!("http://{}", request.headers["host"]);
-            match (request.method.as_str(), request.path.as_str()) {
-                ("POST", "/api/v1/client/android/attempts") => {
-                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-                    let attempt_id = body["attemptId"].as_str().unwrap().to_owned();
-                    let state = format!("state-{attempt_id}");
-                    fixture.lock().unwrap().produced_state = Some(state.clone());
-                    fixture.lock().unwrap().begin = Some(body);
-                    MockResponse::json(
-                        201,
-                        &json!({
-                            "authorizationUrl": format!("{authority}/oidc/auth?state={state}"),
-                            "expiresAt": unix_now() + 600,
-                        }),
-                    )
-                }
-                // A successful status whose body this client cannot decode: the
-                // region may have committed the session, so the attempt must
-                // survive for auth_recover.
-                ("POST", "/api/v1/client/android/exchange") => {
-                    counted.fetch_add(1, Ordering::SeqCst);
-                    MockResponse::json(200, &json!({"unexpected": true}))
-                }
-                ("GET", "/api/v1/client/me") => MockResponse::json(
-                    200,
-                    &json!({
-                        "sessionId": "android-session",
-                        "expiresAt": unix_now() + 600,
-                        "account": {
-                            "id": "acct-android",
-                            "email": "user@example.test",
-                            "issuer": "https://login.whalerein.com/oidc",
-                            "subject": "subject-android",
-                        },
-                        "workspace": {"id": "ws-android"},
-                    }),
-                ),
-                _ => MockResponse::empty(404),
-            }
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (instance, secrets, _) = native_test_instance(root.path());
-        let client = native_test_client(&instance, &secrets, &server, true).await;
-        let attempt = client
-            .auth_start_platform(CloudAuthPlatform::Android)
-            .await
-            .unwrap();
-        let state = load_state(&secrets).unwrap().ios.unwrap().state;
-        let error = match client
-            .auth_complete(&android_callback_with_state(&state))
-            .await
-        {
-            Ok(_) => panic!("an undecodable exchange must not report success"),
-            Err(error) => error,
-        };
-        assert!(matches!(error, CoreError::ProtocolIncompatible));
-        let pending = load_state(&secrets).unwrap().ios.expect("attempt retained");
-        assert_eq!(pending.attempt_id, attempt.attempt_id);
-        assert_eq!(exchanges.load(Ordering::SeqCst), 1);
-
-        let account = client.auth_recover().await.unwrap();
-        assert_eq!(account.account.id, "acct-android");
-        assert!(load_state(&secrets).unwrap().ios.is_none());
-        assert_eq!(exchanges.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn native_cross_platform_callback_cannot_consume_the_other_platforms_attempt() {
-        let server = MockServer::start(Arc::new(|request| {
-            let authority = format!("http://{}", request.headers["host"]);
-            match (request.method.as_str(), request.path.as_str()) {
-                ("POST", "/api/v1/client/android/attempts") => {
-                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-                    let attempt_id = body["attemptId"].as_str().unwrap();
-                    MockResponse::json(
-                        201,
-                        &json!({
-                            "authorizationUrl": format!(
-                                "{authority}/oidc/auth?state=state-{attempt_id}"
-                            ),
-                            "expiresAt": unix_now() + 600,
-                        }),
-                    )
-                }
-                ("POST", "/api/v1/client/ios/attempts") => {
-                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-                    let attempt_id = body["attemptId"].as_str().unwrap();
-                    MockResponse::json(
-                        201,
-                        &json!({
-                            "authorizationUrl": format!(
-                                "{authority}/oidc/auth?state=state-{attempt_id}"
-                            ),
-                            "expiresAt": unix_now() + 600,
-                        }),
-                    )
-                }
-                _ => MockResponse::empty(404),
-            }
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (instance, secrets, _) = native_test_instance(root.path());
-        let client = native_test_client(&instance, &secrets, &server, true).await;
-        let android = client
-            .auth_start_platform(CloudAuthPlatform::Android)
-            .await
-            .unwrap();
-        let state = load_state(&secrets).unwrap().ios.unwrap().state;
-        // An iOS-shaped callback cannot complete the Android attempt even with
-        // the exact Android state value.
-        assert!(matches!(
-            client.auth_complete(&callback_with_state(&state)).await,
-            Err(CoreError::Unauthorized)
-        ));
-        assert!(load_state(&secrets).unwrap().ios.is_some());
-        let _ = android;
-
-        let ios = client.auth_start().await.unwrap();
-        let state = load_state(&secrets).unwrap().ios.unwrap().state;
-        assert_eq!(
-            load_state(&secrets).unwrap().ios.unwrap().platform,
-            CloudAuthPlatform::Ios
-        );
-        assert!(matches!(
-            client
-                .auth_complete(&android_callback_with_state(&state))
-                .await,
-            Err(CoreError::Unauthorized)
-        ));
-        assert!(load_state(&secrets).unwrap().ios.is_some());
-        let _ = ios;
-    }
-
-    #[tokio::test]
-    async fn native_ios_wrong_scope_keeps_the_previous_binding_and_never_stores_a_session() {
-        let server = MockServer::start(Arc::new(|request| {
-            match (request.method.as_str(), request.path.as_str()) {
-                ("POST", "/api/v1/client/ios/attempts") => {
-                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-                    let attempt_id = body["attemptId"].as_str().unwrap().to_owned();
-                    MockResponse::json(
-                        201,
-                        &json!({
-                            "authorizationUrl": format!(
-                                "{IOS_TEST_ISSUER}/auth?state=state-{attempt_id}"
-                            ),
-                            "expiresAt": unix_now() + 600,
-                        }),
-                    )
-                }
-                ("POST", "/api/v1/client/ios/exchange") => {
-                    let mut body = ios_active_body();
-                    body["workspace"]["id"] = json!("another-workspace");
-                    MockResponse::json(200, &body)
-                }
-                _ => MockResponse::empty(404),
-            }
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (instance, secrets, _) = native_test_instance(root.path());
-        instance.prepare_runtime().unwrap();
-        instance
-            .bind_account(&crate::api::instance::AccountScope {
-                issuer: IOS_TEST_ISSUER.into(),
-                subject: "subject-ios".into(),
-                workspace: "ws-ios".into(),
-            })
-            .unwrap();
-        let client = native_test_client(&instance, &secrets, &server, true).await;
-        let attempt = client.auth_start().await.unwrap();
-        assert!(matches!(
-            client
-                .auth_complete(&callback_with_state(&format!(
-                    "state-{}",
-                    attempt.attempt_id
-                )))
-                .await,
-            Err(CoreError::Conflict(_))
-        ));
-        assert!(load_state(&secrets).unwrap().ios.is_none());
-        assert!(AccountClient::local_status(&instance, &secrets)
-            .unwrap()
-            .is_none());
-        assert_eq!(
-            instance
-                .manifest()
-                .unwrap()
-                .unwrap()
-                .account
-                .unwrap()
-                .workspace,
-            "ws-ios"
-        );
-    }
-
-    #[tokio::test]
-    async fn native_ios_callback_for_another_instance_cannot_complete_this_attempt() {
-        let fixture = Arc::new(std::sync::Mutex::new(IOSFixture::default()));
-        let recorded = fixture.clone();
-        let server = MockServer::start(Arc::new(move |request| {
-            match (request.method.as_str(), request.path.as_str()) {
-                ("POST", "/api/v1/client/ios/attempts") => {
-                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-                    let attempt_id = body["attemptId"].as_str().unwrap().to_owned();
-                    recorded.lock().unwrap().begin = Some(body);
-                    MockResponse::json(
-                        201,
-                        &json!({
-                            "authorizationUrl": format!(
-                                "{IOS_TEST_ISSUER}/auth?state=state-{attempt_id}"
-                            ),
-                            "expiresAt": unix_now() + 600,
-                        }),
-                    )
-                }
-                ("POST", "/api/v1/client/ios/exchange") => {
-                    MockResponse::json(200, &ios_active_body())
-                }
-                _ => MockResponse::empty(404),
-            }
-        }))
-        .await;
-        let first_root = tempfile::tempdir().unwrap();
-        let second_root = tempfile::tempdir().unwrap();
-        let (first_instance, first_secrets, _) = native_test_instance(first_root.path());
-        let (second_instance, second_secrets, _) = native_test_instance(second_root.path());
-        let first = native_test_client(&first_instance, &first_secrets, &server, true).await;
-        let second = native_test_client(&second_instance, &second_secrets, &server, true).await;
-        let first_attempt = first.auth_start().await.unwrap();
-        let second_attempt = second.auth_start().await.unwrap();
-        assert_ne!(first_attempt.attempt_id, second_attempt.attempt_id);
-
-        // The first instance's callback (state and attempt id) is presented to
-        // the second instance while its own attempt is pending.
-        assert!(matches!(
-            second
-                .auth_complete(&callback_with_state(&format!(
-                    "state-{}",
-                    first_attempt.attempt_id
-                )))
-                .await,
-            Err(CoreError::Unauthorized)
-        ));
-        assert!(load_state(&second_secrets).unwrap().ios.is_some());
-        assert!(
-            AccountClient::local_status(&second_instance, &second_secrets)
-                .unwrap()
-                .is_none()
-        );
-
-        // The originating instance still completes its own callback.
-        first
-            .auth_complete(&callback_with_state(&format!(
-                "state-{}",
-                first_attempt.attempt_id
-            )))
-            .await
-            .unwrap();
-        second
-            .auth_complete(&callback_with_state(&format!(
-                "state-{}",
-                second_attempt.attempt_id
-            )))
-            .await
-            .unwrap();
-        assert!(load_state(&first_secrets).unwrap().ios.is_none());
-        assert!(load_state(&second_secrets).unwrap().ios.is_none());
-    }
-
-    #[tokio::test]
-    async fn native_ios_begin_rejects_a_provider_url_without_state_or_a_bad_deadline() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counted = calls.clone();
-        let server = MockServer::start(Arc::new(move |request| {
-            match (request.method.as_str(), request.path.as_str()) {
-                ("POST", "/api/v1/client/ios/attempts") => {
-                    let expires = if counted.fetch_add(1, Ordering::SeqCst) == 0 {
-                        unix_now() + 600
-                    } else {
-                        // A URL without state or a past deadline is refused
-                        // instead of being retained as a usable attempt.
-                        unix_now() - 1
-                    };
-                    MockResponse::json(
-                        201,
-                        &json!({
-                            "authorizationUrl": format!("{IOS_TEST_ISSUER}/auth?client_id=ios"),
-                            "expiresAt": expires,
-                        }),
-                    )
-                }
-                _ => MockResponse::empty(404),
-            }
-        }))
-        .await;
-        let root = tempfile::tempdir().unwrap();
-        let (instance, secrets, _) = native_test_instance(root.path());
-        let client = native_test_client(&instance, &secrets, &server, true).await;
-        assert!(matches!(
-            client.auth_start().await,
-            Err(CoreError::ProtocolIncompatible)
-        ));
-        assert!(matches!(
-            client.auth_start().await,
-            Err(CoreError::ProtocolIncompatible)
-        ));
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert!(load_state(&secrets).unwrap().ios.is_none());
-        assert!(AccountClient::local_status(&instance, &secrets)
-            .unwrap()
-            .is_none());
-    }
-}
+mod tests;

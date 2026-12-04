@@ -704,6 +704,24 @@ func TestAuthenticateBrokerAllowsProvisionedHostsAndGrantedDevices(t *testing.T)
 	}
 }
 
+func TestBrokerCredentialsFailClosedWithoutConfigurationOrEnrollment(t *testing.T) {
+	service, _, _, _ := newService(t)
+	ctx := context.Background()
+	const probeID = "whalerein-probe-0123456789abcdef0123456789abcdef"
+	service.cfg.AccessPassword = ""
+	service.cfg.HostProvisioningToken = ""
+	for _, principal := range [][2]string{{"access", service.cfg.AccessUsername}, {probeID, "probe:host"}} {
+		if _, err := service.AuthenticateBroker(ctx, principal[0], principal[1], ""); !errors.Is(err, ErrUnauthorized) {
+			t.Fatalf("unconfigured broker credential result = %v", err)
+		}
+	}
+	service.cfg.RequireHostEnrollment = true
+	service.cfg.HostProvisioningToken = "fixture-provisioning"
+	if _, err := service.AuthenticateBroker(ctx, probeID, "probe:host", "fixture-provisioning"); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("managed provisioning probe result = %v", err)
+	}
+}
+
 func TestProbeRequiresProvisioningCredentialWithoutRegisteringHostOrGrantingTopics(t *testing.T) {
 	service, fs, _, _ := newService(t)
 	ctx := context.Background()
@@ -719,9 +737,9 @@ func TestProbeRequiresProvisioningCredentialWithoutRegisteringHostOrGrantingTopi
 	if _, err := service.AuthenticateBroker(ctx, clientID, "probe:new-host", "wrong"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("wrong probe credential = %v", err)
 	}
-	for _, action := range []ACLAction{ActionPublish, ActionSubscribe} {
+	for _, action := range []string{ActionPublish, ActionSubscribe} {
 		for _, topic := range []string{"whalerein/v1/h/new-host/request", "whalerein/v1/h/new-host/result", "whalerein/v1/h/new-host/event", "$SYS/#", "#"} {
-			if allowed, err := service.AuthorizeACL(ctx, identity, action, topic); err != nil || allowed {
+			if allowed, err := projectedTopicPermission(ctx, service, identity, action, topic); err != nil || allowed {
 				t.Fatalf("probe allowed %s on %s", action, topic)
 			}
 		}
@@ -742,37 +760,16 @@ func TestAuthorizeACLAllowsOnlyPrincipalOwnedTopics(t *testing.T) {
 	service, fs, _, _ := newService(t)
 	ctx := context.Background()
 	fs.grants[grantKey("h1", "d1")] = true
-	access := BrokerIdentity{Kind: KindAccess}
 	host := BrokerIdentity{Kind: KindHost, HostID: "h1"}
 	device := BrokerIdentity{Kind: KindDevice, DeviceID: "d1"}
 
 	cases := []struct {
 		name     string
 		identity BrokerIdentity
-		action   ACLAction
+		action   string
 		topic    string
 		allow    bool
 	}{
-		{"allows Access to subscribe to host results", access, ActionSubscribe, "whalerein/v1/h/+/result", true},
-		{"allows Access to subscribe to host events", access, ActionSubscribe, "whalerein/v1/h/+/event", true},
-		{"denies Access to subscribe to retired host live previews", access, ActionSubscribe, "whalerein/v1/h/+/live", false},
-		{"allows Access to subscribe to device queries", access, ActionSubscribe, "whalerein/v1/h/+/d/+/query", true},
-		{"allows Access to subscribe to broker connect events", access, ActionSubscribe, "$SYS/brokers/+/clients/+/connected", true},
-		{"allows Access to subscribe to broker disconnect events", access, ActionSubscribe, "$SYS/brokers/+/clients/+/disconnected", true},
-		{"denies retired device will subscriptions", access, ActionSubscribe, "whalerein/v1/presence/device/+", false},
-		{"denies Access subscription to host requests", access, ActionSubscribe, "whalerein/v1/h/h1/request", false},
-		{"allows Access to publish host requests", access, ActionPublish, "whalerein/v1/h/h1/request", true},
-		{"allows Access to publish device events", access, ActionPublish, "whalerein/v1/h/h1/d/d1/event", true},
-		{"allows Access to publish device notices", access, ActionPublish, "whalerein/v1/h/h1/d/d1/notice", true},
-		{"denies Access to publish device live previews", access, ActionPublish, "whalerein/v1/h/h1/d/d1/live", false},
-		{"allows Access to publish device query replies", access, ActionPublish, "whalerein/v1/h/h1/d/d1/reply", true},
-		{"denies Access publication to host live previews", access, ActionPublish, "whalerein/v1/h/h1/live", false},
-		{"allows Access to subscribe to device advertisements", access, ActionSubscribe, "whalerein/v1/h/+/d/+/ready", true},
-		{"denies Access device acknowledgement publishes", access, ActionPublish, "whalerein/v1/h/h1/d/d1/ack", false},
-		{"allows Access to publish host-scoped presence", access, ActionPublish, "whalerein/v1/h/h1/presence", true},
-		{"denies Access publication to host results", access, ActionPublish, "whalerein/v1/h/h1/result", false},
-		{"denies Access publication to device will topics", access, ActionPublish, "whalerein/v1/presence/device/d1", false},
-		{"denies Access publication to invalid topics", access, ActionPublish, "bad/topic", false},
 		{"allows host subscription to its own requests", host, ActionSubscribe, "whalerein/v1/h/h1/request", true},
 		{"denies host subscription to another host requests", host, ActionSubscribe, "whalerein/v1/h/h2/request", false},
 		{"denies host wildcard subscriptions", host, ActionSubscribe, "whalerein/v1/h/+/request", false},
@@ -805,11 +802,11 @@ func TestAuthorizeACLAllowsOnlyPrincipalOwnedTopics(t *testing.T) {
 		{"denies device publication to a will wildcard", device, ActionPublish, "whalerein/v1/presence/device/+", false},
 		{"denies device publication to request topic", device, ActionPublish, "whalerein/v1/h/h1/request", false},
 		{"denies unknown broker principal", BrokerIdentity{Kind: "other"}, ActionSubscribe, "whalerein/v1/h/h1/request", false},
-		{"denies unsupported ACL action", host, ACLAction("admin"), "whalerein/v1/h/h1/request", false},
+		{"denies unsupported ACL action", host, "admin", "whalerein/v1/h/h1/request", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			allowed, err := service.AuthorizeACL(ctx, tc.identity, tc.action, tc.topic)
+			allowed, err := projectedTopicPermission(ctx, service, tc.identity, tc.action, tc.topic)
 			if err != nil {
 				t.Fatalf("err = %v", err)
 			}
@@ -819,12 +816,12 @@ func TestAuthorizeACLAllowsOnlyPrincipalOwnedTopics(t *testing.T) {
 		})
 	}
 	fs.grants[grantKey("h1", "d1")] = false
-	if allowed, _ := service.AuthorizeACL(ctx, device, ActionSubscribe, "whalerein/v1/h/h1/d/d1/event"); allowed {
+	if allowed, _ := projectedTopicPermission(ctx, service, device, ActionSubscribe, "whalerein/v1/h/h1/d/d1/event"); allowed {
 		t.Fatal("revoked grant allowed")
 	}
 	fs.grants[grantKey("h1", "d1")] = true
-	fs.grantErr = errors.New("db down")
-	if _, err := service.AuthorizeACL(ctx, device, ActionSubscribe, "whalerein/v1/h/h1/d/d1/event"); err == nil {
+	fs.listGrantErr = errors.New("db down")
+	if _, err := projectedTopicPermission(ctx, service, device, ActionSubscribe, "whalerein/v1/h/h1/d/d1/event"); err == nil {
 		t.Fatal("expected store error")
 	}
 }
@@ -1074,7 +1071,7 @@ func TestDeviceCanOnlyPublishItsOwnReadyAdvertisement(t *testing.T) {
 	fs.grants[grantKey("h1", "d1")] = true
 	identity := BrokerIdentity{Kind: KindDevice, DeviceID: "d1"}
 	for _, item := range []struct {
-		action  ACLAction
+		action  string
 		topic   string
 		allowed bool
 	}{
@@ -1086,13 +1083,13 @@ func TestDeviceCanOnlyPublishItsOwnReadyAdvertisement(t *testing.T) {
 		// The retired device acknowledgement topic is denied.
 		{ActionPublish, "whalerein/v1/h/h1/d/d1/ack", false},
 	} {
-		allowed, err := service.AuthorizeACL(ctx, identity, item.action, item.topic)
+		allowed, err := projectedTopicPermission(ctx, service, identity, item.action, item.topic)
 		if err != nil || allowed != item.allowed {
 			t.Fatalf("invalid ready authorization for %s %s: allowed=%v err=%v", item.action, item.topic, allowed, err)
 		}
 	}
-	fs.grantErr = errors.New("offline")
-	if _, err := service.AuthorizeACL(ctx, identity, ActionPublish, "whalerein/v1/h/h1/d/d1/ready"); err == nil {
+	fs.listGrantErr = errors.New("offline")
+	if _, err := projectedTopicPermission(ctx, service, identity, ActionPublish, "whalerein/v1/h/h1/d/d1/ready"); err == nil {
 		t.Fatal("authorization lookup failure ignored")
 	}
 }

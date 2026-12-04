@@ -9,19 +9,17 @@ import WhaleReinMobile
 
 extension LiveSessionService: OperationRecoveryService {
     func listRetainedOperations() async throws -> [OperationReceipt] {
-        let core = self.core
-        let sends = try await call { try core.listSendOperations() }
-        let pending = try await call { try core.listPendingCommands() }
+        let sends = try await call { core in try core.listSendOperations() }
+        let pending = try await call { core in try core.listPendingCommands() }
         return (sends + pending).map { Self.operationReceipt(from: $0, instanceId: instanceId) }
     }
 
     func recoverSend(operationId: String, follow: Bool) async throws -> OperationReceipt {
-        let core = self.core
         // A retained control or pairing operation is recovered through Core's
         // pending-command path under the same original identity.
-        let retained = try await call { try core.listPendingCommands() }
+        let retained = try await call { core in try core.listPendingCommands() }
         if retained.contains(where: { $0.operationId == operationId }) {
-            let view = try await call {
+            let view = try await call { core in
                 try core.recoverPendingCommand(operationId: operationId)
             }
             return Self.operationReceipt(from: view, instanceId: instanceId)
@@ -29,7 +27,7 @@ extension LiveSessionService: OperationRecoveryService {
         // A status-only lookup is bounded tightly; a follow-up includes the
         // reply query and exact content read.
         let timeoutMs: UInt64 = follow ? 30_000 : 10_000
-        let view = try await call {
+        let view = try await call { core in
             try core.recoverSendWithContent(
                 operationId: operationId,
                 follow: follow,
@@ -40,9 +38,8 @@ extension LiveSessionService: OperationRecoveryService {
     }
 
     func readMessage(_ reference: MessageReference) async throws -> ConversationMessage {
-        let core = self.core
         let binding = Self.bindingReference(reference)
-        let view = try await call {
+        let view = try await call { core in
             try core.readHistoryMessage(reference: binding)
         }
         return Self.map(message: view)

@@ -47,6 +47,7 @@ var (
 	ErrPairingCommittedUnconfirmed = errors.New("pairing committed but Host confirmation is unknown")
 	ErrProtocolVersion             = errors.New("protocol version incompatible")
 	ErrHostNotFound                = errors.New("host not found")
+	ErrConflict                    = errors.New("pairing conflict")
 	// ErrClaimBusy reports that another claim on the same invitation still holds
 	// its in-process serialization past this caller's deadline. The caller may
 	// retry; no Host transport failed and no durable state changed.
@@ -64,6 +65,7 @@ type Store interface {
 	ConfirmPairingHost(ctx context.Context, claimID, hostID, deviceID, requestID, grantID string, at time.Time) (bool, error)
 	GetRequest(ctx context.Context, requestID string) (store.Request, error)
 	GetHost(ctx context.Context, hostID string) (store.Host, error)
+	HostDirectory(ctx context.Context, hostID string, tokenHash []byte, now time.Time) (store.HostDirectory, error)
 	CreatePairingToken(ctx context.Context, tokenHash []byte, hostID string, expiresAt time.Time, at time.Time) error
 	PairingTokenByHash(ctx context.Context, tokenHash []byte) (store.PairingToken, error)
 	IncrementPairingFailure(ctx context.Context, tokenHash []byte, at time.Time) (int, error)
@@ -253,7 +255,7 @@ func (s *Service) CreateInvitation(ctx context.Context, hostID string) (*whalere
 		if errors.Is(err, store.ErrNotFound) {
 			return nil, ErrHostNotFound
 		}
-		return nil, fmt.Errorf("lookup host: %w", err)
+		return nil, fmt.Errorf("lookup host: %w", mapStoreError(err))
 	}
 	raw := make([]byte, 32)
 	if _, err := io.ReadFull(s.random, raw); err != nil {
@@ -264,7 +266,7 @@ func (s *Service) CreateInvitation(ctx context.Context, hostID string) (*whalere
 	now := s.now()
 	expires := now.Add(s.cfg.InvitationTTL)
 	if err := s.store.CreatePairingToken(ctx, hash, hostID, expires, now); err != nil {
-		return nil, fmt.Errorf("create pairing token: %w", err)
+		return nil, fmt.Errorf("create pairing token: %w", mapStoreError(err))
 	}
 	uri := fmt.Sprintf("whalerein://pair?v=1&access=%s",
 		url.QueryEscape(strings.TrimRight(advertisedURL(s.cfg.PublicURL), "/")))
@@ -290,9 +292,22 @@ func (s *Service) CreateInvitation(ctx context.Context, hostID string) (*whalere
 // step and any failure consumes one unit of the token's failure budget.
 func (s *Service) Claim(ctx context.Context, request *whalereinv1.PairingClaimRequest) (*whalereinv1.PairingClaimResponse, error) {
 	if request.GetPhase() == whalereinv1.PairingPhase_PAIRING_PHASE_STATUS {
-		return s.poll(ctx, request)
+		reply, err := s.poll(ctx, request)
+		return reply, mapStoreError(err)
 	}
-	return s.claim(ctx, request, nil, false)
+	reply, err := s.claim(ctx, request, nil, false)
+	return reply, mapStoreError(err)
+}
+
+func mapStoreError(err error) error {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return errors.Join(ErrHostNotFound, err)
+	case errors.Is(err, store.ErrConflict):
+		return errors.Join(ErrConflict, err)
+	default:
+		return err
+	}
 }
 
 func (s *Service) claim(ctx context.Context, request *whalereinv1.PairingClaimRequest, scope *CloudScope, polling bool) (*whalereinv1.PairingClaimResponse, error) {
@@ -838,15 +853,6 @@ func (s *Service) finish(ctx context.Context, request *whalereinv1.PairingClaimR
 			return reply, err
 		}
 		return nil, ErrTokenUsed
-	}
-	// The pairing is usable only after Access admission and broker policy are
-	// ready for this exact grant.
-	if scope == nil && !approvalRequired {
-		if err := s.policy.ApplyPairing(ctx, token.HostID, request.GetDeviceId()); err != nil {
-			s.logger.Warn("pairing policy application failed",
-				"host", s.masker.Host(token.HostID), "device", s.masker.Device(request.GetDeviceId()), "error", err.Error())
-			return nil, ErrInternal
-		}
 	}
 
 	if helloReply.HostFingerprint != "" {

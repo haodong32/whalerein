@@ -210,11 +210,7 @@ fn agent_entries(sources: &[SourceView]) -> Vec<AgentEntry> {
                     enabled: false,
                 }
             } else if source.status == "needsSetup" {
-                let (action, label) = if source.product == "codex" {
-                    ("connect", "Connect…")
-                } else {
-                    ("share", "Install plugin…")
-                };
+                let (action, label) = commands::source_setup_menu(&source.product);
                 AgentEntry::Item {
                     id: format!("{action}:{}", source.id),
                     label: format!("{name} · {label}"),

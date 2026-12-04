@@ -42,10 +42,10 @@ Core enums; the versioned wire enums are converted at the protocol boundary.
 | `account` | Cloud App sessions, verified account scope, regional permission renewal, and durable sign-out retries. |
 | `api/instance.rs` | Explicit client TOML, instance manifests, scoped trust, and SecretStore namespaces. |
 
-`api/core.rs` owns the client facade. Its unit tests live in `api/core/`,
-while `observation/` owns session observation and `api/watch.rs` keeps only the
-shared key/history helpers and the thin CLI-facing adapter used by existing
-callers. Observation tests live with the module and in `api/tail_tests.rs`. Facade tests are grouped by cache, command recovery, pairing,
+`api/core.rs` owns the client facade. Native account orchestration and facade
+tests live in `api/core/`. The `observation/` module owns session observation,
+including transport envelope validation. `api/watch.rs` provides shared key
+and history helpers and the CLI-facing adapter. Observation tests live with the module and in `api/tail_tests.rs`. Facade tests are grouped by cache, command recovery, pairing,
 diagnostics and approval/revocation behavior, with shared setup in `test_support.rs`.
 
 ### Client instance

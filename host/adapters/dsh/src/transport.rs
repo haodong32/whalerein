@@ -1,14 +1,15 @@
 //! One bounded NDJSON transport for requests and notifications.
 
-use std::collections::HashMap;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{broadcast, mpsc, watch};
+use whalerein_adapter_jsonrpc::{
+    read_line, FrameError, PendingRequests, RegisterError, RequestIds,
+};
 use whalerein_hub::AdapterError;
 
 use crate::protocol::{Initialize, Notification, RpcError, MAX_FRAME_BYTES, PROTOCOL_VERSION};
@@ -50,15 +51,15 @@ impl From<RpcFailure> for AdapterError {
 type Response = Result<Value, RpcError>;
 
 struct Shared {
-    pending: Mutex<HashMap<u64, oneshot::Sender<Response>>>,
+    pending: PendingRequests<u64, Response>,
     notifications: broadcast::Sender<Notification>,
     closed: watch::Sender<bool>,
 }
 
 impl Shared {
     fn close(&self) {
+        self.pending.close();
         self.closed.send_replace(true);
-        self.pending.lock().expect("pending RPC lock").clear();
     }
 
     fn dispatch(&self, value: Value) -> Option<()> {
@@ -84,30 +85,13 @@ impl Shared {
             (None, Some(error)) => Err(serde_json::from_value(error.clone()).ok()?),
             _ => return None,
         };
-        if let Some(sender) = self.pending.lock().expect("pending RPC lock").remove(&id) {
-            let _ = sender.send(response);
-        }
+        self.pending.complete(&id, response);
         Some(())
     }
 }
 
-struct Pending<'a> {
-    shared: &'a Shared,
-    id: u64,
-}
-
-impl Drop for Pending<'_> {
-    fn drop(&mut self) {
-        self.shared
-            .pending
-            .lock()
-            .expect("pending RPC lock")
-            .remove(&self.id);
-    }
-}
-
 pub(crate) struct Transport {
-    next_id: AtomicU64,
+    ids: RequestIds,
     outbound: mpsc::Sender<Vec<u8>>,
     shared: Arc<Shared>,
     permitted: OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
@@ -150,14 +134,14 @@ impl Transport {
         let (notifications, _) = broadcast::channel(256);
         let (closed, _) = watch::channel(false);
         let shared = Arc::new(Shared {
-            pending: Mutex::new(HashMap::new()),
+            pending: PendingRequests::new(MAX_REQUESTS),
             notifications,
             closed,
         });
         tokio::spawn(read_loop(BufReader::new(reader), Arc::clone(&shared)));
         tokio::spawn(write_loop(writer, receiver, Arc::clone(&shared)));
         Self {
-            next_id: AtomicU64::new(1),
+            ids: RequestIds::default(),
             outbound,
             shared,
             permitted: OnceLock::new(),
@@ -222,7 +206,7 @@ impl Transport {
             self.close();
             return Err(RpcFailure::Blocked);
         }
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.ids.next();
         let mut frame = serde_json::to_vec(&json!({
             "jsonrpc": "2.0", "id": id, "method": method, "params": params,
         }))
@@ -232,21 +216,14 @@ impl Transport {
         }
         frame.push(b'\n');
 
-        let (sender, receiver) = oneshot::channel();
-        {
-            let mut pending = self.shared.pending.lock().expect("pending RPC lock");
-            if *self.shared.closed.borrow() {
-                return Err(RpcFailure::Closed);
-            }
-            if pending.len() >= MAX_REQUESTS {
-                return Err(RpcFailure::Busy);
-            }
-            pending.insert(id, sender);
-        }
-        let _pending = Pending {
-            shared: &self.shared,
-            id,
-        };
+        let (_pending, receiver) =
+            self.shared
+                .pending
+                .register(id)
+                .map_err(|error| match error {
+                    RegisterError::Closed => RpcFailure::Closed,
+                    RegisterError::Busy => RpcFailure::Busy,
+                })?;
         tokio::time::timeout(timeout, async {
             self.outbound
                 .send(frame)
@@ -262,20 +239,20 @@ impl Transport {
     }
 }
 
-async fn read_frame(reader: &mut (impl AsyncBufReadExt + Unpin)) -> io::Result<Option<Value>> {
-    let mut bytes = Vec::new();
-    let read = reader
-        .take((MAX_FRAME_BYTES + 2) as u64)
-        .read_until(b'\n', &mut bytes)
-        .await?;
-    if read == 0 {
+async fn read_frame(reader: &mut (impl AsyncBufRead + Unpin)) -> io::Result<Option<Value>> {
+    let invalid_length = || io::Error::new(io::ErrorKind::InvalidData, "invalid DSH frame length");
+    let Some(mut bytes) =
+        read_line(reader, MAX_FRAME_BYTES + 1)
+            .await
+            .map_err(|error| match error {
+                FrameError::Io(error) => error,
+                FrameError::TooLarge => invalid_length(),
+            })?
+    else {
         return Ok(None);
-    }
-    if read > MAX_FRAME_BYTES + 1 || bytes.pop() != Some(b'\n') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid DSH frame length",
-        ));
+    };
+    if bytes.pop() != Some(b'\n') {
+        return Err(invalid_length());
     }
     serde_json::from_slice(&bytes)
         .map(Some)
@@ -371,7 +348,7 @@ mod tests {
         }
         assert_eq!(one.await.unwrap().unwrap(), "one");
         assert_eq!(last.await.unwrap().unwrap(), "last");
-        assert!(rpc.shared.pending.lock().unwrap().is_empty());
+        assert!(rpc.shared.pending.is_empty());
     }
 
     #[tokio::test]
@@ -386,7 +363,7 @@ mod tests {
             .request_with_timeout("unanswered", json!({}), Duration::from_millis(1))
             .await;
         assert!(matches!(result, Err(RpcFailure::Timeout)));
-        assert!(rpc.shared.pending.lock().unwrap().is_empty());
+        assert!(rpc.shared.pending.is_empty());
         rpc.close();
         assert!(matches!(
             rpc.request("closed", json!({})).await,

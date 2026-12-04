@@ -1,7 +1,10 @@
 # DSH app server
 
 A DSH plugin exposing one local NDJSON JSON-RPC 2.0 connection per client.
-It requires DSH 0.2.2-rc.1 or later and Node.js 26 LTS.
+It requires DSH 0.2.2-rc.1 or later and Node.js 26 LTS. A plugin instance
+supports up to 32 simultaneous connections. Frames are limited to 8 MiB
+before the trailing newline, and string request IDs are limited to 256 UTF-8
+bytes.
 
 Install the package in a DSH profile using the profile's plugin manager and
 start that profile. On macOS, discover sockets in `~/.dsh-as/`. On Linux,

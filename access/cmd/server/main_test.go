@@ -404,15 +404,15 @@ func TestRunServerReportsCentralControlConfiguration(t *testing.T) {
 	}
 }
 
-func TestStartControlReporterStartsAndStopsWithContext(t *testing.T) {
+func TestRunControlReporterStopsWithContext(t *testing.T) {
 	client, err := control.New(control.Config{BaseURL: "http://127.0.0.1:1", Token: "t", NodeID: "n", Incarnation: "i"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	startControlReporter(ctx, client)
-	startControlReporter(ctx, nil)
 	cancel()
+	runControlReporter(ctx, client)
+	runControlReporter(ctx, nil)
 }
 
 func TestProcessHostReadyClosingDoesNotAdvanceEnrollment(t *testing.T) {
@@ -544,14 +544,14 @@ func TestPendingRouteMetricHandlesNilAndQueue(t *testing.T) {
 	}
 }
 
-func TestStartAuthorityWorkerRequiresCompleteConfiguration(t *testing.T) {
+func TestRunAuthorityWorkerRequiresCompleteConfiguration(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	startAuthorityWorker(ctx, nil, nil, nil, nil, nil, config.Config{}, nil)
-	startAuthorityWorker(ctx, &control.Client{}, nil, nil, nil, nil, config.Config{}, nil)
+	runAuthorityWorker(ctx, nil, nil, nil, nil, nil, config.Config{}, nil)
+	runAuthorityWorker(ctx, &control.Client{}, nil, nil, nil, nil, config.Config{}, nil)
 	cfg := config.Config{}
 	cfg.External.SessionEnvironment = "production"
-	startAuthorityWorker(ctx, &control.Client{}, nil, nil, nil, nil, cfg, nil)
+	runAuthorityWorker(ctx, &control.Client{}, nil, nil, nil, nil, cfg, nil)
 }
 
 func TestAuthorityPublicKeyAcceptsEmptyAndConfiguredTrust(t *testing.T) {

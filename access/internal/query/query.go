@@ -438,9 +438,9 @@ func (s *Service) Complete(ctx context.Context, hostID string, message broker.Me
 	if result.GetRequestId() == "" {
 		return false
 	}
-	scope := s.takeResultWaiter(hostID, &result)
+	scope, matched := s.takeResultWaiter(hostID, &result, message.Properties)
 	if scope == nil {
-		return false
+		return matched
 	}
 	now := s.config.Now()
 	if !now.Before(scope.Deadline) {
@@ -470,7 +470,7 @@ func (s *Service) Complete(ctx context.Context, hostID string, message broker.Me
 
 // Match and consume one waiter under the same lock. A mismatched result
 // leaves the waiter available for its own reply.
-func (s *Service) takeResultWaiter(hostID string, result *whalereinv1.HostResult) *waiter {
+func (s *Service) takeResultWaiter(hostID string, result *whalereinv1.HostResult, properties broker.MessageProperties) (*waiter, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	key := waiterKey{hostID, result.GetDeviceId(), result.GetRequestId()}
@@ -478,7 +478,7 @@ func (s *Service) takeResultWaiter(hostID string, result *whalereinv1.HostResult
 		for candidate := range s.waiters {
 			if candidate.HostID == hostID && candidate.RequestID == key.RequestID {
 				if key.DeviceID != "" {
-					return nil // Ambiguous across devices.
+					return nil, false // Ambiguous across devices.
 				}
 				key = candidate
 			}
@@ -486,10 +486,18 @@ func (s *Service) takeResultWaiter(hostID string, result *whalereinv1.HostResult
 	}
 	w := s.waiters[key]
 	if w == nil || (result.GetChannelId() != "" && w.ChannelID != "" && result.GetChannelId() != w.ChannelID) {
-		return nil
+		return nil, false
+	}
+	// Existing Hosts omit both properties. Their reply remains bound by
+	// the admitted scope and its deadline. New replies must carry both.
+	if properties.ResponseTopic != "" ||
+		((len(properties.CorrelationData) != 0 || properties.MessageExpiry != nil) &&
+			(string(properties.CorrelationData) != w.RequestID ||
+				properties.MessageExpiry == nil || *properties.MessageExpiry == 0)) {
+		return nil, true
 	}
 	delete(s.waiters, key)
-	return w
+	return w, true
 }
 
 // publishReply sends a terminal result only to the admitted connection.

@@ -112,13 +112,15 @@ final class AppLog: @unchecked Sendable {
 
     func flush() { store.flush() }
 
+    func flushPending() async { await store.flushPending() }
+
     func close() { store.close() }
+
+    func finish() async { await store.finish() }
 
     func reset() { store.reset() }
 
-    func exportSnapshot() throws -> URL { try store.exportSnapshot() }
-
-    func discardExportStaging() { store.discardExportStaging() }
+    func exportSnapshot() async throws -> URL { try await store.exportSnapshot() }
 
     /// Default store under Library/Logs/WhaleRein.
     static func makeDefaultStore(

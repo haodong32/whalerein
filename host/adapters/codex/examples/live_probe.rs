@@ -55,11 +55,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         match attached.connection.models(&created.native_id).await {
                             Ok(catalog) => {
-                                println!("models={}", catalog.models.len());
-                                for model in &catalog.models {
+                                println!("models={}", catalog.groups[0].models.len());
+                                for model in &catalog.groups[0].models {
                                     println!("model id={} label={}", model.id, model.label);
                                 }
-                                if let Some(model) = catalog.models.get(1) {
+                                if let Some(model) = catalog.groups[0].models.get(1) {
                                     let outcome = attached
                                         .connection
                                         .execute(whalerein_hub_codex::NativeCommand::SetModel {

@@ -7,18 +7,16 @@ import WhaleReinMobile
 
 extension LiveSessionService: SessionManagementService {
     func sessionCreateSupported(hostId: String) async throws -> Bool {
-        let core = bindingCore
         do {
-            return try await bindingCall { try core.sessionCreateSupported(hostId: hostId) }
+            return try await call { core in try core.sessionCreateSupported(hostId: hostId) }
         } catch {
             throw Self.sessionError(error)
         }
     }
 
     func sessionCreateAgents(hostId: String) async throws -> [SessionAgentChoice]? {
-        let core = bindingCore
         do {
-            let agents = try await bindingCall { try core.sessionCreateAgents(hostId: hostId) }
+            let agents = try await call { core in try core.sessionCreateAgents(hostId: hostId) }
             return agents.map { SessionAgentChoice(id: $0.agentId, name: $0.name) }
         } catch {
             throw Self.sessionError(error)
@@ -26,10 +24,9 @@ extension LiveSessionService: SessionManagementService {
     }
 
     func createSession(hostId: String, input: SessionCreateInput) async throws -> SessionCreateOutcome {
-        let core = bindingCore
         let view: SessionCreateResultView
         do {
-            view = try await bindingCall {
+            view = try await call { core in
                 try core.createSession(
                     hostId: hostId,
                     input: SessionCreateInputView(
@@ -84,9 +81,8 @@ extension LiveSessionService: SessionManagementService {
     }
 
     func sessionDetails(hostId: String, sessionId: String) async throws -> SessionDetail {
-        let core = bindingCore
         do {
-            let view = try await bindingCall {
+            let view = try await call { core in
                 try core.sessionDetails(hostId: hostId, sessionId: sessionId)
             }
             return Self.detail(view)
@@ -96,10 +92,9 @@ extension LiveSessionService: SessionManagementService {
     }
 
     func forkSession(hostId: String, sessionId: String) async throws -> SessionForkOutcome {
-        let core = bindingCore
         let view: ForkResultView
         do {
-            view = try await bindingCall {
+            view = try await call { core in
                 try core.forkSessionOutcome(hostId: hostId, sessionId: sessionId)
             }
         } catch {
@@ -146,9 +141,8 @@ extension LiveSessionService: SessionManagementService {
     }
 
     func modelCatalog(hostId: String) async throws -> ModelCatalog {
-        let core = bindingCore
         do {
-            let view = try await bindingCall { try core.modelCatalog(hostId: hostId) }
+            let view = try await call { core in try core.modelCatalog(hostId: hostId) }
             return Self.catalog(view)
         } catch {
             throw Self.sessionError(error)
@@ -156,9 +150,8 @@ extension LiveSessionService: SessionManagementService {
     }
 
     func sessionModelCatalog(hostId: String, sessionId: String) async throws -> ModelCatalog {
-        let core = bindingCore
         do {
-            let view = try await bindingCall { try core.sessionModelCatalog(hostId: hostId, sessionId: sessionId) }
+            let view = try await call { core in try core.sessionModelCatalog(hostId: hostId, sessionId: sessionId) }
             return Self.catalog(view)
         } catch {
             throw Self.sessionError(error)
@@ -166,9 +159,8 @@ extension LiveSessionService: SessionManagementService {
     }
 
     func readSessionModel(hostId: String, sessionId: String) async throws -> SessionModelState {
-        let core = bindingCore
         do {
-            let view = try await bindingCall {
+            let view = try await call { core in
                 try core.readSessionModel(hostId: hostId, sessionId: sessionId)
             }
             return Self.sessionModel(view)
@@ -182,10 +174,9 @@ extension LiveSessionService: SessionManagementService {
         sessionId: String,
         choice: ModelChoice
     ) async throws -> ModelSelectionOutcome {
-        let core = bindingCore
         let view: ModelSelectionResultView
         do {
-            view = try await bindingCall {
+            view = try await call { core in
                 try core.selectSessionModel(
                     hostId: hostId,
                     sessionId: sessionId,

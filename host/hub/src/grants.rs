@@ -17,12 +17,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 use crate::authority::AuthorityBinding;
 use crate::error::{HubError, HubResult};
 use crate::store::{GrantRow, InvitationRow, Store};
 use crate::types::{DeviceId, Rights, ServiceMode};
-use crate::util::{constant_time_eq, now_unix_ms, random_hex};
+use crate::util::{now_unix_ms, random_hex};
 
 const KEY_DOMAIN: &str = "whalerein/fingerprint/v1";
 const PAIRING_DOMAIN: &str = "whalerein/hub/pairing/v1";
@@ -277,9 +278,11 @@ impl Grants {
         if invitation.mode != ServiceMode::Standalone
             || invitation.redeemed_at.is_some()
             || invitation.expires_at <= now_unix_ms()
-            || !constant_time_eq(
-                invitation.secret_hash.as_bytes(),
-                hash_secret(secret).as_bytes(),
+            || !bool::from(
+                invitation
+                    .secret_hash
+                    .as_bytes()
+                    .ct_eq(hash_secret(secret).as_bytes()),
             )
         {
             return Err(HubError::InvitationInvalid);

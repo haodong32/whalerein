@@ -30,11 +30,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::sync::mpsc;
 
-use crate::adapter::{
-    AdapterError, AgentAdapter, AgentCandidate, AttachedInstance, ModelCatalog, WatchStream,
-};
+use crate::adapter::{AdapterError, AgentAdapter, AgentCandidate, AttachedInstance, WatchStream};
 
 use crate::authority::{AuthorityBinding, AuthorityManager};
 use crate::error::{HubError, HubResult};
@@ -54,7 +53,7 @@ use crate::types::{
     QueueEntry, RejectCode, Rights, ScopeProof, ServiceMode, SessionPage, SessionSummary,
     SourceEvent, StoreKind, TurnInput, VisibilityGeneration, CURRENT_PROTOCOL_VERSION,
 };
-use crate::util::{constant_time_eq, now_unix_ms, random_hex};
+use crate::util::{now_unix_ms, random_hex};
 
 /// Hub configuration.
 #[derive(Clone, PartialEq, Eq)]
@@ -586,11 +585,7 @@ impl Hub {
         let mut found: Vec<DiscoveredSource> = Vec::new();
         let mut failure: Option<String> = None;
         for adapter in adapters {
-            // Codex is a managed product: its candidate explains an absent,
-            // unsupported or not-yet-attachable managed endpoint. Keep it so
-            // the UI can show why Codex is unavailable. Every other product
-            // still hides candidates it cannot attach to.
-            let keep_unavailable = adapter.product_key() == "codex";
+            let keep_unavailable = adapter.keep_unavailable_candidates();
             match adapter.discover().await {
                 Ok(candidates) => {
                     for candidate in candidates {
@@ -671,6 +666,7 @@ impl Hub {
             .register(
                 &binding.authority,
                 &source.product_key,
+                adapter.display_name(),
                 &source.candidate,
                 attached,
             )
@@ -900,15 +896,21 @@ impl Hub {
             .current_endpoint
             .zip(row.started_at_unix_ms)
             .map(|(descriptor, started_at)| {
-                let endpoint = if row.product_key == "dsh" {
-                    "DSH bridge"
-                } else if descriptor.starts_with("unix:") {
-                    "Unix socket"
-                } else if descriptor.starts_with("tcp:") {
-                    "TCP endpoint"
-                } else {
-                    "Local connector"
-                };
+                let endpoint = self
+                    .adapters
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(&row.product_key)
+                    .and_then(|adapter| adapter.endpoint_label())
+                    .unwrap_or_else(|| {
+                        if descriptor.starts_with("unix:") {
+                            "Unix socket"
+                        } else if descriptor.starts_with("tcp:") {
+                            "TCP endpoint"
+                        } else {
+                            "Local connector"
+                        }
+                    });
                 OwnerAgentIncarnation {
                     current_instance_id: row.incarnation,
                     endpoint: endpoint.into(),
@@ -1397,8 +1399,7 @@ impl Hub {
             session.map(PublicSessionId::as_str),
         )?;
         let instances = self.store.instances(binding.authority.as_str())?;
-        Ok(rows
-            .into_iter()
+        rows.into_iter()
             .map(|row| {
                 let instance = instances
                     .iter()
@@ -1407,7 +1408,7 @@ impl Hub {
                     .unwrap_or_default();
                 routed_approval(row, instance)
             })
-            .collect())
+            .collect()
     }
 
     /// One pending approval by public id.
@@ -1436,7 +1437,7 @@ impl Hub {
             .find(|instance| instance.registration == row.registration)
             .map(|instance| instance.public_id)
             .unwrap_or_default();
-        Ok(routed_approval(row, instance))
+        routed_approval(row, instance)
     }
 
     /// Durable journal row for one command issued by this device grant.
@@ -1475,8 +1476,7 @@ impl Hub {
             binding.authority.as_str(),
             session.map(PublicSessionId::as_str),
         )?;
-        Ok(rows
-            .into_iter()
+        rows.into_iter()
             .map(|row| {
                 let instance = instances
                     .iter()
@@ -1485,7 +1485,7 @@ impl Hub {
                     .unwrap_or_default();
                 routed_question(row, instance)
             })
-            .collect())
+            .collect()
     }
 
     /// One pending question by public id.
@@ -1514,7 +1514,7 @@ impl Hub {
             .find(|instance| instance.registration == row.registration)
             .map(|instance| instance.public_id)
             .unwrap_or_default();
-        Ok(routed_question(row, instance))
+        routed_question(row, instance)
     }
 
     /// Create a Standalone invitation for one explicit pairing.
@@ -2407,7 +2407,7 @@ impl Hub {
             alias.expires_at_unix_ms,
         ));
         if supplied_version != alias.version
-            || !constant_time_eq(expected.as_bytes(), supplied_digest.as_bytes())
+            || !bool::from(expected.as_bytes().ct_eq(supplied_digest.as_bytes()))
         {
             return self.deny_error(
                 authority,
@@ -3097,18 +3097,6 @@ impl Hub {
                     Ok(Err(error)) => NativeCallOutcome::from_error(error),
                 }
             }
-            OperationKind::ListModels => {
-                let native = NativeSessionId(session.native_id.clone());
-                let call = attached.connection.models(&native);
-                match tokio::time::timeout(deadline, call).await {
-                    Err(_) => NativeCallOutcome::Unknown("deadline exceeded".into()),
-                    Ok(Ok(catalog)) => NativeCallOutcome::Value(
-                        ReceiptState::Confirmed,
-                        model_catalog_json(&catalog),
-                    ),
-                    Ok(Err(error)) => NativeCallOutcome::from_error(error),
-                }
-            }
             OperationKind::QueueList => {
                 let native = NativeSessionId(session.native_id.clone());
                 let call = attached.connection.queue(&native);
@@ -3511,22 +3499,6 @@ fn registration_of(context: &WatchContext) -> Option<String> {
             .ok()??
             .registration,
     )
-}
-
-fn model_catalog_json(catalog: &ModelCatalog) -> serde_json::Value {
-    let models: Vec<serde_json::Value> = catalog
-        .models
-        .iter()
-        .map(|model| {
-            serde_json::json!({
-                "id": model.id,
-                "label": model.label,
-                "efforts": model.efforts,
-                "default_effort": model.default_effort,
-            })
-        })
-        .collect();
-    serde_json::json!({ "models": models })
 }
 
 /// Native call outcome normalized for journaling.
@@ -3974,12 +3946,12 @@ fn question_digest(public_id: &str, version: i64) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn routed_question(row: crate::store::QuestionRow, instance: String) -> RoutedQuestion {
-    RoutedQuestion {
+fn routed_question(row: crate::store::QuestionRow, instance: String) -> HubResult<RoutedQuestion> {
+    Ok(RoutedQuestion {
         question_id: PublicQuestionId::from_hex(&row.public_id)
-            .unwrap_or_else(|_| PublicQuestionId::from_hex("0".repeat(32)).expect("zero")),
+            .map_err(|_| crate::StoreError::Corrupt("invalid stored question ID".into()))?,
         session: PublicSessionId::from_hex(&row.public_session)
-            .unwrap_or_else(|_| PublicSessionId::from_hex("0".repeat(32)).expect("zero")),
+            .map_err(|_| crate::StoreError::Corrupt("invalid stored session ID".into()))?,
         prompt: row.prompt,
         options: row.options,
         allows_free_text: row.allows_free_text,
@@ -3989,10 +3961,10 @@ fn routed_question(row: crate::store::QuestionRow, instance: String) -> RoutedQu
         digest_hex: question_digest(&row.public_id, row.version),
         instance,
         answered: row.answered,
-    }
+    })
 }
 
-fn routed_approval(row: crate::store::ApprovalRow, instance: String) -> RoutedApproval {
+fn routed_approval(row: crate::store::ApprovalRow, instance: String) -> HubResult<RoutedApproval> {
     let digest = crate::types::approval_digest_v2(
         &row.public_id,
         &row.public_session,
@@ -4006,11 +3978,11 @@ fn routed_approval(row: crate::store::ApprovalRow, instance: String) -> RoutedAp
         row.version,
         row.expires_at_unix_ms,
     );
-    RoutedApproval {
+    Ok(RoutedApproval {
         approval_id: PublicApprovalId::from_hex(&row.public_id)
-            .unwrap_or_else(|_| PublicApprovalId::from_hex("0".repeat(32)).expect("zero")),
+            .map_err(|_| crate::StoreError::Corrupt("invalid stored approval ID".into()))?,
         session: PublicSessionId::from_hex(&row.public_session)
-            .unwrap_or_else(|_| PublicSessionId::from_hex("0".repeat(32)).expect("zero")),
+            .map_err(|_| crate::StoreError::Corrupt("invalid stored session ID".into()))?,
         tool_name: row.tool_name,
         call_id: row.call_id,
         reason: row.reason,
@@ -4019,7 +3991,7 @@ fn routed_approval(row: crate::store::ApprovalRow, instance: String) -> RoutedAp
         digest_hex: hex::encode(digest),
         instance,
         decision: row.decision,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -4032,6 +4004,7 @@ mod tests {
 
     struct StaticCandidateAdapter {
         product: &'static str,
+        show_unavailable: bool,
         candidates: Vec<AgentCandidate>,
     }
 
@@ -4039,6 +4012,10 @@ mod tests {
     impl AgentAdapter for StaticCandidateAdapter {
         fn product_key(&self) -> &'static str {
             self.product
+        }
+
+        fn keep_unavailable_candidates(&self) -> bool {
+            self.show_unavailable
         }
 
         async fn discover(&self) -> Result<Vec<AgentCandidate>, AdapterError> {
@@ -4132,6 +4109,7 @@ mod tests {
         unstable.agent_key.clear();
         hub.register_adapter(Arc::new(StaticCandidateAdapter {
             product: "codex",
+            show_unavailable: true,
             candidates: vec![unstable],
         }))
         .unwrap();
@@ -4217,6 +4195,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn owner_catalog_and_incarnation_use_adapter_presentation() {
+        struct BrandedAdapter(SyntheticAdapter);
+
+        #[async_trait]
+        impl AgentAdapter for BrandedAdapter {
+            fn product_key(&self) -> &'static str {
+                self.0.product_key()
+            }
+
+            fn display_name(&self) -> &'static str {
+                "Studio Agent"
+            }
+
+            fn endpoint_label(&self) -> Option<&'static str> {
+                Some("Local Studio bridge")
+            }
+
+            async fn discover(&self) -> Result<Vec<AgentCandidate>, AdapterError> {
+                self.0.discover().await
+            }
+
+            async fn attach(
+                &self,
+                candidate: &AgentCandidate,
+            ) -> Result<AttachedInstance, AdapterError> {
+                self.0.attach(candidate).await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(HubConfig::new(dir.path())).unwrap();
+        hub.set_authority(
+            crate::AuthorityId::standalone("fixture").unwrap(),
+            ServiceMode::Standalone,
+        )
+        .unwrap();
+        let adapter = BrandedAdapter(SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
+            "fixture-registration",
+            "Desk",
+            "fixture-endpoint",
+            StoreKind::Isolated,
+        )]));
+        hub.register_adapter(Arc::new(adapter)).unwrap();
+        let discovered = hub.discover().await.unwrap();
+        let attached = hub.attach(&discovered[0]).await.unwrap();
+        let catalog = hub.owner_catalog().unwrap();
+        assert_eq!(catalog[0].public_id, attached.public_id);
+        assert_eq!(catalog[0].label, "Studio Agent · Desk");
+        let incarnation = hub
+            .owner_agent_incarnation(&attached.public_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(incarnation.endpoint, "Local Studio bridge");
+    }
+
+    #[tokio::test]
     async fn discovery_keeps_codex_candidates_that_cannot_attach_yet() {
         let dir = tempfile::tempdir().expect("temp dir");
         let hub = Hub::open(HubConfig::new(dir.path())).expect("open hub");
@@ -4227,6 +4261,7 @@ mod tests {
         .expect("authority");
         hub.register_adapter(Arc::new(StaticCandidateAdapter {
             product: "codex",
+            show_unavailable: true,
             candidates: vec![
                 unavailable_candidate("codex-missing", "Codex", InstallState::NotInstalled, false),
                 unavailable_candidate(
@@ -4241,6 +4276,7 @@ mod tests {
         // DSH behavior is unchanged: a product it cannot attach to is hidden.
         hub.register_adapter(Arc::new(StaticCandidateAdapter {
             product: "dsh",
+            show_unavailable: false,
             candidates: vec![unavailable_candidate(
                 "dsh-missing",
                 "DSH · web · :3080",
@@ -4307,7 +4343,7 @@ mod tests {
             decision: None,
             outcome: None,
         };
-        let approval = routed_approval(row, "instance-1".into());
+        let approval = routed_approval(row.clone(), "instance-1".into()).unwrap();
         assert_eq!(
             approval.approval_id.as_str(),
             "0123456789abcdef0123456789abcdef"
@@ -4319,6 +4355,60 @@ mod tests {
         assert_eq!(approval.version, 3);
         assert_eq!(approval.expires_at_unix_ms, 42);
         assert_eq!(approval.digest_hex.len(), 64);
+
+        let mut invalid_approval = row.clone();
+        invalid_approval.public_id = "invalid".into();
+        assert!(matches!(
+            routed_approval(invalid_approval, "instance-1".into()),
+            Err(HubError::Store(crate::StoreError::Corrupt(_)))
+        ));
+        let mut invalid_session = row;
+        invalid_session.public_session = "invalid".into();
+        assert!(matches!(
+            routed_approval(invalid_session, "instance-1".into()),
+            Err(HubError::Store(crate::StoreError::Corrupt(_)))
+        ));
+    }
+
+    #[test]
+    fn routed_questions_reject_corrupt_aliases() {
+        let row = crate::store::QuestionRow {
+            public_id: "0123456789abcdef0123456789abcdef".into(),
+            registration: "reg".into(),
+            incarnation: "inc".into(),
+            public_session: "fedcba9876543210fedcba9876543210".into(),
+            native_session: "native".into(),
+            native_turn: None,
+            native_id: "native-question".into(),
+            native_guard: "guard".into(),
+            prompt: "Continue?".into(),
+            options: Vec::new(),
+            allows_free_text: true,
+            answers: None,
+            version: 2,
+            expires_at_unix_ms: 42,
+            retired: false,
+            active: true,
+            answered: false,
+            outcome: None,
+        };
+        let question = routed_question(row.clone(), "fixture".into()).unwrap();
+        assert_eq!(question.question_id.as_str(), row.public_id);
+        assert_eq!(question.session.as_str(), row.public_session);
+        for (question_id, session_id) in [
+            ("invalid", row.public_session.as_str()),
+            (row.public_id.as_str(), "invalid"),
+        ] {
+            let corrupt = crate::store::QuestionRow {
+                public_id: question_id.into(),
+                public_session: session_id.into(),
+                ..row.clone()
+            };
+            assert!(matches!(
+                routed_question(corrupt, "fixture".into()),
+                Err(HubError::Store(crate::StoreError::Corrupt(_)))
+            ));
+        }
     }
 }
 

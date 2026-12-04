@@ -1,0 +1,461 @@
+syntax = "proto3";
+
+package whalerein.v1;
+
+option go_package = "github.com/whalerein/whalerein/proto/v1/bindings/go;whalereinv1";
+
+import "common.proto";
+
+// ---------------------------------------------------------------------------
+// Relay epoch, transport configuration and receive advertisements
+// ---------------------------------------------------------------------------
+
+// One coordinated relay contract. This value is carried as `relay_version` on
+// every relay envelope and advertisement and is independent of application
+// protocol version 1. A peer that does not advertise RELAY_EPOCH_V6 is
+// rejected with protocol_version_incompatible; there is no unframed or
+// fragment-based fallback.
+//
+// Epoch 5 hard-cuts epoch 4: post-pairing Noise establishment, session queries
+// and observation checks use MQTT 5 request/reply on the query lane with
+// Broker-stamped connection identity and Message Expiry Interval. Device
+// previews travel directly from the Host as QoS 0; Access no longer republishes
+// them. The command lane keeps its durable HTTPS admission, heartbeat and
+// result read. Epoch 6 keeps that transport and replaces the single HTTP-only
+// object directory with one deployment-selected backend (`access-http` or
+// `s3`). Epoch 5 and earlier are retired and never accepted; there is no dual
+// epoch, per-transfer backend selector and no fallback.
+enum RelayEpoch {
+  RELAY_EPOCH_UNSPECIFIED = 0;
+  reserved 3, 4;
+  reserved "RELAY_EPOCH_V3", "RELAY_EPOCH_V4";
+  // Retired. Epoch 5 stays named so historical rows and bindings remain
+  // readable, but no epoch-6 peer accepts an epoch-5 envelope or object
+  // request.
+  RELAY_EPOCH_V5 = 5;
+  // Current coordinated contract. The deployment selects one object backend at
+  // startup. `access-http` authorizes and streams ciphertext in the owning
+  // Access node's object-read request. `s3` returns a short-lived direct
+  // download plan and accepts direct signed multipart part uploads, while
+  // Access alone validates the manifest and completes or aborts the upload.
+  RELAY_EPOCH_V6 = 6;
+}
+
+// Shared packaged transport profile vocabulary. The executable defaults and
+// valid alternate profiles live in proto/v1/transport_profiles.json so Access,
+// Host and Core validate the same names and relations. A profile never changes
+// application protocol version 1 or the relay epoch.
+enum TransportProfile {
+  TRANSPORT_PROFILE_UNSPECIFIED = 0;
+  // 64 KiB packet and 16 MiB logical envelope.
+  TRANSPORT_PROFILE_DEFAULT = 1;
+  // Smaller deployment profile; see transport_profiles.json.
+  TRANSPORT_PROFILE_COMPACT = 2;
+  // Larger deployment profile; see transport_profiles.json.
+  TRANSPORT_PROFILE_ROOMY = 3;
+}
+
+// One validated set of encoded receive limits. All byte counts are encoded
+// bytes, never canonical content bytes. A complete message is one MQTT
+// envelope; it is never a fragment. `packet_bytes` is the largest complete
+// encoded MQTT PUBLISH this receiver accepts, including the fixed header,
+// topic name, MQTT 5 properties, outer envelope and ciphertext framing.
+message TransportBudget {
+  uint32 packet_bytes = 1;
+  // Retired fragment geometry. Tags and names stay reserved so an old writer
+  // cannot silently repurpose them.
+  reserved 2, 3, 7;
+  reserved "fragment_payload_bytes", "fragment_count", "fragment_idle_timeout_ms";
+  // Largest complete encoded message accepted through any representation.
+  uint64 envelope_bytes = 4;
+  // Concurrent HTTPS ciphertext transfers admitted for this receiver.
+  uint32 bulk_concurrency = 5;
+  // Ciphertext bytes this receiver may hold reserved or in flight.
+  uint64 reserved_bytes = 6;
+  // One bound for a complete HTTPS upload or fetch.
+  uint32 transfer_timeout_ms = 8;
+}
+
+// A relay receive advertisement. It applies only to the authenticated
+// transport connection generation that carried it; a reconnect starts a new
+// generation, and a delayed or replayed advertisement can never update a newer
+// connection. Access registers an advertisement against the broker-derived
+// connection identity, and only receive information crosses this seam. A peer
+// cannot raise another peer's limit; every sender takes the minimum of its own
+// limit, the broker limit and every advertised limit on the route.
+message ReceiveAdvertisement {
+  TransportProfile profile = 1;
+  TransportBudget budget = 2;
+  uint64 connection_generation = 3;
+  // Required relay epoch; must equal RELAY_EPOCH_V6 (6).
+  uint32 relay_version = 4;
+}
+
+// The checked purpose of one temporary ciphertext object. The purpose is part
+// of the reservation scope; a fetch for a different purpose is denied.
+enum PayloadPurpose {
+  PAYLOAD_PURPOSE_UNSPECIFIED = 0;
+  // Complete HostRequest body for a QUERY or COMMAND.
+  PAYLOAD_PURPOSE_REQUEST = 1;
+  // Complete HostResult result body for a request.
+  PAYLOAD_PURPOSE_RESULT = 2;
+  // Complete EventEnvelope payload for a live observation event.
+  PAYLOAD_PURPOSE_EVENT = 3;
+  // One complete attachment object ciphertext.
+  PAYLOAD_PURPOSE_ATTACHMENT_PART = 4;
+  // One complete history page body.
+  PAYLOAD_PURPOSE_HISTORY_PAGE = 5;
+}
+
+// Opaque locator for one complete ciphertext object on its owning Access node.
+// A reference confers no authority: the reader must still authenticate and
+// match host, device, session, channel, purpose, part and the original grant
+// and revocation revisions. `object_id` is 32 lowercase hexadecimal
+// characters; `owner_node_id` is an opaque Access node identity. The digest is
+// SHA-256 over the exact ciphertext bytes, not over plaintext content.
+message PayloadReference {
+  string object_id = 1;
+  string owner_node_id = 2;
+  uint64 ciphertext_bytes = 3;
+  bytes sha256 = 4;
+  int64 expires_at_unix_ms = 5;
+  PayloadPurpose purpose = 6;
+}
+
+// Access-owned ciphertext directory. HTTPS bodies use the proto3 JSON encoding
+// except for the exact-length PUT upload and the GET ciphertext stream, which
+// carry raw ciphertext bytes with length and digest headers.
+message RelayObjectReserveRequest {
+  uint32 relay_version = 1;
+  string host_id = 2;
+  string device_id = 3;
+  string session_id = 4;
+  string channel_id = 5;
+  PayloadPurpose purpose = 6;
+  // Attachment occurrence or part identity; empty for non-part purposes.
+  string part_id = 7;
+  uint64 ciphertext_bytes = 8;
+  bytes sha256 = 9;
+  int64 expires_at_unix_ms = 10;
+  // Host authority only; Device callers authenticate with a bearer token.
+  int64 signed_at_unix_ms = 11;
+  bytes signature = 12;
+  // Parent request for a result. Transient query results also carry their
+  // Broker connection scope. Pre-admission request bodies have no parent.
+  string request_id = 13;
+  uint64 enrollment_generation = 14;
+  string connection_ref = 15;
+  // Direct part intents for an `s3` deployment, in strictly increasing
+  // part-number order starting at one. Their part lengths must sum exactly to
+  // `ciphertext_bytes`. Empty for `access-http`; non-empty parts in HTTP mode
+  // or a manifest mismatch fail with `contract_mismatch`. The manifest is not
+  // part of the Host signature: Access binds it to the signed whole-object
+  // length and digest, and each part is separately pinned by the provider's
+  // signed length and Content-MD5.
+  repeated RelayObjectPartIntent part_intents = 16;
+}
+
+// One direct-upload part declaration. `part_bytes` is the exact ciphertext
+// length of the part and `md5` is its 16-byte Content-MD5. The checksum binds
+// the bytes the provider accepts to the manifest Access completes.
+message RelayObjectPartIntent {
+  uint32 part_number = 1;
+  uint64 part_bytes = 2;
+  bytes md5 = 3;
+}
+
+message RelayObjectPartGrant {
+  uint32 part_number = 1;
+  uint64 part_bytes = 2;
+  bytes md5 = 3;
+  // Short-lived provider URL. It carries only ciphertext; no WhaleRein
+  // credential is ever sent to the provider.
+  string url = 4;
+  // Headers that must accompany the request verbatim, including Content-MD5.
+  repeated RelayObjectHeader headers = 5;
+  int64 expires_at_unix_ms = 6;
+}
+
+message RelayObjectHeader {
+  string name = 1;
+  string value = 2;
+}
+
+message RelayObjectReservation {
+  string object_id = 1;
+  string owner_node_id = 2;
+  // Node-scoped upload path under the configured Access origin. Empty for an
+  // `s3` deployment, which uploads directly to signed part URLs.
+  string upload_path = 3;
+  uint64 max_bytes = 4;
+  int64 expires_at_unix_ms = 5;
+  uint32 upload_timeout_ms = 6;
+  // Direct part grants for an `s3` deployment; empty for `access-http`.
+  repeated RelayObjectPartGrant upload_parts = 7;
+  // Opaque provider upload identity for reconciliation. Empty for
+  // `access-http`.
+  string upload_id = 8;
+  // Earliest part-grant expiry, so the caller can bound its upload loop.
+  int64 part_expires_at_unix_ms = 9;
+}
+
+message RelayObjectPartResult {
+  uint32 part_number = 1;
+  // Provider ETag returned by the direct part upload. Access validates it
+  // against the frozen manifest and never accepts a part the caller did not
+  // declare.
+  string etag = 2;
+  uint64 part_bytes = 3;
+}
+
+message RelayObjectFinishRequest {
+  uint32 relay_version = 1;
+  uint64 ciphertext_bytes = 2;
+  bytes sha256 = 3;
+  int64 signed_at_unix_ms = 4;
+  bytes signature = 5;
+  // Completed direct parts in ascending part-number order for an `s3`
+  // deployment. Empty for `access-http`, which validates the staged file.
+  repeated RelayObjectPartResult completed_parts = 6;
+}
+
+// Short-lived direct download plan returned by the owning Access node's
+// single authorized object-read request in an `s3` deployment. The response
+// Content-Type is `application/json` (proto3 JSON); `access-http` returns
+// `application/octet-stream` ciphertext instead. The transport sends the
+// listed headers verbatim to the provider and never forwards its bearer
+// credential there.
+message RelayObjectDownloadPlan {
+  string url = 1;
+  repeated RelayObjectHeader headers = 2;
+  int64 expires_at_unix_ms = 3;
+  uint64 ciphertext_bytes = 4;
+  bytes sha256 = 5;
+  // A stable opaque destination tag, so a caller can detect a plan issued by
+  // a different deployment than the reference's owner.
+  string owner_node_id = 6;
+}
+
+// Metadata returned after finish or by a HEAD-style lookup. The ciphertext
+// itself is streamed only by GET; filenames, MIME metadata and content stay
+// inside the seal.
+message RelayObject {
+  string object_id = 1;
+  string owner_node_id = 2;
+  PayloadPurpose purpose = 3;
+  uint64 ciphertext_bytes = 4;
+  bytes sha256 = 5;
+  int64 expires_at_unix_ms = 6;
+}
+
+message RelayObjectDeleteResult {
+  // True when this call released a reserved or ready object; false when the
+  // exact object was already terminal for the same authorized scope.
+  bool cancelled = 1;
+}
+
+// Device request metadata bound at submission. Access stores every value with
+// the admitted request; replay replaces none. Access validates the result bound
+// before forwarding, then requires exact equality of both durable revisions at
+// ciphertext release. Access never inspects the encrypted body.
+message RequestTransportMetadata {
+  // Validated maximum encoded HTTPS result bytes this request accepts.
+  uint64 result_max_bytes = 1;
+  // Access Host/device grant generation captured at submission.
+  uint64 grant_generation = 2;
+  // Access Host/device revocation generation captured at submission. A plain
+  // Host-scoped revoke bumps only this revision, so it must be fenced too.
+  uint64 revocation_generation = 3;
+  // Access managed enrollment generation captured at submission. The query
+  // lane matches it separately from the grant revision.
+  uint64 enrollment_generation = 4;
+}
+
+// ---------------------------------------------------------------------------
+// Host request / result envelopes
+// ---------------------------------------------------------------------------
+
+message CapabilitySet {
+  repeated Capability capabilities = 1;
+  uint32 protocol_version = 2;
+}
+
+message HostRequest {
+  string request_id = 1;
+  string host_id = 2;
+  string device_id = 3;
+  RequestKind kind = 4;
+  // Empty for handshakes and queries. Control commands carry an opaque random
+  // id plus the SHA-256 of the complete body. For a referenced body,
+  // payload_digest equals body_reference.sha256.
+  string command_id = 5;
+  bytes payload_digest = 6;
+  int64 expires_at_unix_ms = 7;
+  // Diagnostic correlation only. Never an idempotency key.
+  string trace_id = 8;
+  uint32 protocol_version = 9;
+  // Selected secure channel. Empty while a channel is being established.
+  string channel_id = 10;
+  // Opaque to Access: raw Noise handshake bytes, an EncryptedFrame, a
+  // PairingClaim, or a RevocationNotice depending on `kind`. The representation
+  // is per hop: Access may rewrite this inline body into body_reference for the
+  // next hop using the same message identity and exact ciphertext.
+  bytes body = 11;
+  // Retired per-direction capability flags. The relay epoch replaces them.
+  reserved 12, 13;
+  reserved "client_transport_version", "relay_transport_version";
+  // Device result bound and grant generation bound by Access at admission.
+  RequestTransportMetadata transport = 14;
+  // Required relay epoch; must equal RELAY_EPOCH_V6 (6). Access rejects a
+  // Device request and Host rejects an Access-forwarded request otherwise with
+  // protocol_version_incompatible.
+  uint32 relay_version = 15;
+  // Complete-body locator for a durable QUERY or COMMAND. Exactly one of
+  // `body` and `body_reference` is set for those kinds. HANDSHAKE,
+  // PAIRING_CLAIM and internal Access notices are small bootstrap bodies and
+  // must stay inline, so they never carry body_reference.
+  PayloadReference body_reference = 16;
+  // Broker-issued `<broker-epoch>:<connection-instance>` for the authenticated
+  // Device connection that submitted a query-lane request. Access fills this
+  // from the Broker ingress stamp after admission; a Device cannot set it
+  // because it never publishes on the Access -> Host lane. Host binds
+  // observation ownership and reply affinity to it.
+  string connection_ref = 17;
+  // Current Host/device grant generation captured by Access at query
+  // admission. Host applies its execution fence to this exact scope.
+  uint64 grant_generation = 18;
+  // Current managed enrollment generation captured by Access at query
+  // admission. It is matched separately from the grant revision so a re-added
+  // Host or a re-paired client cannot attach to an older query.
+  uint64 enrollment_generation = 19;
+  // Managed App session that admitted the request. Access fills it from the
+  // durable request row; Host uses it to look up the installed authority.
+  string device_session_id = 20;
+  // The session has an App-session proof key, so Host must require an installed
+  // authority before dispatch. Access derives it from device_sessions.
+  bool proof_expected = 21;
+}
+
+message HostResult {
+  string request_id = 1;
+  string host_id = 2;
+  string device_id = 3;
+  OnlineStatus status = 4;
+  string command_id = 5;
+  bytes payload_digest = 6;
+  // Opaque to Access: raw Noise handshake bytes, an EncryptedFrame, or a
+  // PairingClaimResult. Access stores it verbatim. As with HostRequest, the
+  // representation is per hop and Access may rewrite the same ciphertext into
+  // result_reference for the next hop.
+  bytes result_body = 7;
+  ErrorCode error_code = 8;
+  string trace_id = 9;
+  // Sanitized diagnostic text. Never contains content, payloads or keys.
+  string error_message = 10;
+  int64 completed_at_unix_ms = 11;
+  uint32 protocol_version = 12;
+  string channel_id = 13;
+  // Required relay epoch; must equal RELAY_EPOCH_V6 (6).
+  uint32 relay_version = 14;
+  // Exactly one of `result_body` and `result_reference` is set when a result
+  // body exists. HostReady, pairing results and internal control results are
+  // small bootstrap bodies and stay inline. A packet-sized terminal status may
+  // carry neither when the complete body could not be admitted; the recorded
+  // outcome is unchanged.
+  PayloadReference result_reference = 15;
+}
+
+message ErrorResponse {
+  ErrorCode code = 1;
+  string message = 2;
+  string trace_id = 3;
+  string request_id = 4;
+  // Stable authority reason for a denied long-lived observation. A client
+  // treats these as terminal and does not reconnect; an empty reason keeps the
+  // generic ErrorCode behavior. Values are the documented authority reasons,
+  // not free text.
+  string reason = 5;
+}
+
+message RequestReceipt {
+  string request_id = 1;
+  OnlineStatus status = 2;
+  string command_id = 3;
+  int64 expires_at_unix_ms = 4;
+}
+
+message RequestState {
+  string request_id = 1;
+  string host_id = 2;
+  string device_id = 3;
+  OnlineStatus status = 4;
+  string command_id = 5;
+  bytes payload_digest = 6;
+  bytes result_body = 7;
+  ErrorCode error_code = 8;
+  string error_message = 9;
+  int64 expires_at_unix_ms = 10;
+  int64 updated_at_unix_ms = 11;
+  string channel_id = 12;
+  // Complete result locator when the body was stored as a reference. Exactly
+  // one of result_body and result_reference is present when content exists.
+  PayloadReference result_reference = 13;
+}
+
+// Scoped, packet-sized result notice published by Access on the Device notice
+// topic after the authoritative outcome and durable notice intent commit. It
+// carries no plaintext content: only status metadata and, once the ciphertext
+// is readable, an opaque reference. Duplicate notices are harmless; Core reads
+// the complete result over HTTPS and reconciles by the original request or
+// command identity.
+message RequestStateNotice {
+  string request_id = 1;
+  string host_id = 2;
+  string device_id = 3;
+  OnlineStatus status = 4;
+  string command_id = 5;
+  int64 updated_at_unix_ms = 6;
+  PayloadReference result_reference = 7;
+  // Required relay epoch; must equal RELAY_EPOCH_V6 (6).
+  uint32 relay_version = 8;
+}
+
+message HostInfo {
+  string host_id = 1;
+  bool online = 2;
+  uint32 protocol_version = 3;
+  string fingerprint = 4;
+  string display_name = 5;
+  uint32 agent_count = 6;
+  uint32 connected_clients = 7;
+  int64 summary_observed_at_unix_ms = 8;
+  bool summary_stale = 9;
+}
+
+message HostList {
+  repeated HostInfo hosts = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Event envelope (MQTT)
+// ---------------------------------------------------------------------------
+
+message EventEnvelope {
+  string host_id = 1;
+  string device_id = 2;
+  string channel_id = 3;
+  // `nonce` is always present; it is framing metadata, not stored content.
+  // Exactly one of `ciphertext` and `payload_reference` is then set. Access may
+  // rewrite the same exact ciphertext into payload_reference for the Device
+  // hop while preserving the nonce and event identity.
+  bytes nonce = 4;
+  bytes ciphertext = 5;
+  int64 created_at_unix_ms = 6;
+  string trace_id = 7;
+  // Required relay epoch; must equal RELAY_EPOCH_V6 (6).
+  uint32 relay_version = 8;
+  // Complete ciphertext locator. Exactly one of `ciphertext` and
+  // `payload_reference` is set; the reference resolves to the same ciphertext
+  // under the same event identity and `nonce`.
+  PayloadReference payload_reference = 9;
+}

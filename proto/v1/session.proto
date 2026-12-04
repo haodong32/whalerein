@@ -1,0 +1,837 @@
+syntax = "proto3";
+
+package whalerein.v1;
+
+option go_package = "github.com/whalerein/whalerein/proto/v1/bindings/go;whalereinv1";
+
+import "common.proto";
+import "envelope.proto";
+
+// ---------------------------------------------------------------------------
+// Encrypted query and command payloads
+// ---------------------------------------------------------------------------
+
+message RequestPayload {
+  oneof payload {
+    ListSessions list_sessions = 1;
+    GetSession get_session = 2;
+
+    GetApproval get_approval = 4;
+    GetCommandResult get_command_result = 5;
+    SendMessage send_message = 6;
+    Interrupt interrupt = 7;
+    ResolveApproval resolve_approval = 8;
+    Ping ping = 9;
+    ListApprovals list_approvals = 10;
+    HistoryRead read_history = 11;
+    WatchSession watch_session = 12;
+    CheckVersions check_versions = 13;
+    UnwatchSession unwatch_session = 14;
+    ReadMessageReply read_message_reply = 15;
+    GetHostCapabilities get_host_capabilities = 190;
+    ListModels list_models = 200;
+    ReadSessionModel read_session_model = 201;
+    SelectSessionModel select_session_model = 202;
+    WaitSession wait_session = 220;
+    CancelSessionWait cancel_session_wait = 221;
+    ReadWaitState read_wait_state = 222;
+    CreateSession create_session = 240;
+    ReadPendingQueue read_pending_queue = 280;
+    UpdatePendingQueue update_pending_queue = 281;
+    ListQuestions list_questions = 260;
+    GetQuestion get_question = 261;
+    AnswerQuestion answer_question = 262;
+    CancelQuestionAnswer cancel_question_answer = 263;
+    ForkSession fork_session = 300;
+    // Authorized attachment reads over the existing encrypted query path.
+    OpenAttachment open_attachment = 320;
+    // Routed-source catalog. Requires read rights; disclosure is limited to
+    // the checked set for the caller's authority.
+    ListSources list_sources = 340;
+    // Canonical Host runtime diagnostics. The response carries the exact
+    // display-safe RuntimeSnapshot document that `/debug/state` serves.
+    GetRuntimeSnapshot get_runtime_snapshot = 360;
+  }
+}
+
+message ResponsePayload {
+  oneof payload {
+    SessionList session_list = 1;
+
+
+    Approval approval = 4;
+    CommandAccepted command_accepted = 5;
+    CommandResult command_result = 6;
+    Pong pong = 7;
+    ApprovalList approval_list = 10;
+    HistoryPage history_page = 11;
+    WatchReady watch_ready = 12;
+    VersionChecks version_checks = 13;
+    SessionSummary session_info = 14;
+    MessageReply message_reply = 15;
+    HostCapabilities host_capabilities = 190;
+    ModelCatalog model_catalog = 200;
+    SessionModel session_model = 201;
+    ModelSelectionReceipt model_selection_receipt = 202;
+    SessionWaitResult session_wait_result = 220;
+    SessionWaitStateResult session_wait_state_result = 221;
+    LifecycleReceipt lifecycle_receipt = 240;
+    PendingQueue pending_queue = 280;
+    QuestionPage question_page = 260;
+    QuestionBatch question_batch = 261;
+    QuestionReceipt question_receipt = 262;
+    QuestionCancelReceipt question_cancel_receipt = 263;
+    // Attachment read results; bytes never travel in conversation events or
+    // history.
+    OpenAttachmentResult open_attachment_result = 320;
+    SourceCatalog source_catalog = 340;
+    RuntimeSnapshotView runtime_snapshot = 360;
+  }
+  // Domain failure. HostResult.status carries the online status copy.
+  ErrorCode error_code = 8;
+  string error_detail = 9;
+}
+
+// Model selection values are owned by the source, never cached as authority.
+message GetHostCapabilities { string agent_id = 1; }
+message HostCapabilities { bool model_catalog = 200; bool model_read = 201; bool session_create = 240; bool session_fork = 300; }
+message ListModels {
+  // The stable Agent id from the Host catalog is required.
+  string agent_id = 1;
+}
+message ReadSessionModel { string session_id = 1; }
+message ModelChoice { string provider = 1; string model = 2; optional string effort = 3; }
+message ModelEffort { string id = 1; string name = 2; }
+message ModelEntry { string id = 1; string name = 2; repeated ModelEffort efforts = 3; string default_effort = 4; }
+message ModelProvider { string id = 1; string name = 2; repeated ModelEntry models = 3; }
+message ModelProviderFailure { string id = 1; string name = 2; ErrorCode code = 3; }
+message ModelCatalog { ModelChoice default_selection = 1; repeated ModelProvider groups = 2; repeated ModelProviderFailure failures = 3; string effect_scope = 4; bool complete = 5; }
+message SessionModel { ModelChoice pending = 1; ModelChoice last_used = 2; ModelChoice default_selection = 3; bool default_is_fallback = 4; ModelChoice next = 5; bool pending_known = 6; }
+message SelectSessionModel { string session_id = 1; string provider = 2; string model = 3; optional string effort = 4; optional string instance_id = 5; }
+message ModelSelectionReceipt { ModelChoice selected = 1; string effect_scope = 2; string default_persistence = 3; }
+
+message ForkSession { string session_id = 1; }
+message CreateSession {
+  optional string cwd = 1;
+  optional string workspace_id = 2;
+  optional string agent_preset = 3;
+  optional string preferred_session_id = 4;
+  // The stable Agent id from the Host catalog is required.
+  string agent_id = 5;
+}
+enum LifecycleDisposition {
+  LIFECYCLE_DISPOSITION_UNSPECIFIED = 0;
+  READY = 1;
+  READY_WITH_WARNING = 2;
+  // Proven failure before any native effect.
+  FAILED = 3;
+  // A native effect may have happened; the outcome needs reconciliation.
+  UNKNOWN = 4;
+}
+message LifecycleReceipt {
+  string session_id = 1;
+  string operation = 2;
+  LifecycleDisposition disposition = 3;
+  string warning_code = 4;
+  string parent_session_id = 5;
+  // Stable operation identity, independent of the command journal row.
+  string operation_id = 6;
+  // Coarse phase: PREFLIGHT, NATIVE, ATTACH, PERSIST, or COMPLETE.
+  string phase = 7;
+  // Stable reason code for FAILED and UNKNOWN outcomes.
+  string reason_code = 8;
+  bool retryable = 9;
+  // OPERATION_ID, PREFERRED_SESSION_ID, PARENT_SESSION_ID, or MANUAL.
+  string reconcile_mode = 10;
+  string reconcile_key = 11;
+  // Bounded, redacted warning text; never contains native error details.
+  optional string warning_detail = 12;
+}
+
+message ListSessions {
+  // Optional instance filter. Empty lists every checked instance the caller
+  // may read.
+  optional string instance_id = 1;
+  // Opaque page cursor returned as SessionList.next_cursor. Absent starts at
+  // the newest session.
+  optional string cursor = 2;
+  // Maximum summaries in this page. Zero lets the Host choose a safe default.
+  uint32 limit = 3;
+}
+
+// Question contents are source-owned and transmitted only within the encrypted
+// session. A projection may be discoverable without an answerable live handle.
+enum QuestionPhase {
+  QUESTION_PHASE_UNSPECIFIED = 0;
+  QUESTION_OPEN = 1;
+  QUESTION_CONTINUED = 2;
+  QUESTION_REPLY_QUEUED = 3;
+  QUESTION_SETTLED = 4;
+}
+message QuestionOption { string label = 1; optional string description = 2; }
+message QuestionLocalizedText { map<string, string> translations = 1; }
+message QuestionSubject { string name = 1; optional string icon = 2; }
+message QuestionDisplay {
+  QuestionLocalizedText question = 1;
+  QuestionLocalizedText detail = 2;
+  QuestionLocalizedText approve = 3;
+}
+message QuestionIntent {
+  string kind = 1;
+  string approve = 2;
+  optional string reject = 3;
+  optional string always = 4;
+  optional string call_id = 5;
+  QuestionSubject subject = 6;
+  QuestionDisplay display = 7;
+}
+message QuestionItem {
+  string id = 1;
+  string question = 2;
+  optional string detail = 3;
+  optional string header = 4;
+  repeated QuestionOption options = 5;
+  bool multi_select = 6;
+  QuestionIntent intent = 7;
+}
+message QuestionAnswerItem {
+  string id = 1;
+  repeated string selected = 2;
+  optional string custom = 3;
+}
+// A source observation epoch plus a monotonic revision of the normalized
+// pending-question inventory. Reading or refreshing unchanged inventory does
+// not advance it. The stamp certifies a collection; it is not answer authority.
+message QuestionStamp {
+  string observation_epoch = 1;
+  uint64 revision = 2;
+}
+message QuestionDescriptor {
+  QuestionAvailability availability = 1;
+  // Stable failure code for unavailable/unsupported questions, empty when
+  // available.
+  string unavailable_code = 2;
+  // Present exactly when availability is available.
+  QuestionStamp stamp = 3;
+}
+message QuestionBatch {
+  string session_id = 1;
+  string batch_id = 2;
+  string source_epoch = 3;
+  uint64 version = 4;
+  bytes digest = 5;
+  QuestionPhase phase = 6;
+  repeated QuestionItem questions = 7;
+  bool answerable = 8;
+  bool content_unavailable = 9;
+}
+message ListQuestions { string session_id = 1; string cursor = 2; }
+message GetQuestion { string session_id = 1; string batch_id = 2; }
+message QuestionPage {
+  repeated QuestionBatch batches = 1;
+  string next_cursor = 2;
+  // Stamp of the complete inventory from which this page was derived. Every
+  // page of one observation must carry the identical stamp.
+  QuestionStamp stamp = 3;
+  // True only on the final page of that same stamped inventory.
+  bool complete = 4;
+}
+message AnswerQuestion {
+  string session_id = 1;
+  string batch_id = 2;
+  string source_epoch = 3;
+  uint64 expected_version = 4;
+  bytes expected_digest = 5;
+  QuestionPhase expected_phase = 6;
+  repeated QuestionAnswerItem answers = 7;
+}
+message QuestionReceipt { string batch_id = 1; QuestionPhase phase = 2; }
+
+// Cancels only an in-flight open answer belonging to this authenticated device.
+// False means there was no matching active operation; it proves no outcome.
+message CancelQuestionAnswer { string session_id = 1; string command_id = 2; }
+message QuestionCancelReceipt { bool cancellation_requested = 1; }
+
+message GetSession {
+  string session_id = 1;
+}
+
+
+
+message GetApproval {
+  string approval_id = 1;
+}
+
+message ListApprovals {
+  // Optional session filter. Empty lists every pending approval known to the
+  // host.
+  string session_id = 1;
+}
+
+message ApprovalList {
+  repeated Approval approvals = 1;
+}
+
+message GetCommandResult {
+  string command_id = 1;
+}
+
+message SendMessage {
+  string session_id = 1;
+  string text = 2;
+  DeliveryMode delivery_mode = 3;
+  // Bounded inline images for one prompt. Bytes never enter history.
+  repeated ImageInput images = 4;
+}
+
+message ImageInput {
+  string media_type = 1;
+  string name = 2;
+  bytes data = 3;
+}
+
+message Interrupt {
+  string session_id = 1;
+}
+
+message ResolveApproval {
+  string approval_id = 1;
+  ApprovalDecision decision = 2;
+  bytes expected_digest = 3;
+  int64 expected_version = 4;
+}
+
+message Ping {
+  int64 client_time_unix_ms = 1;
+}
+
+message Pong {
+  int64 host_time_unix_ms = 1;
+}
+
+message SessionSummary {
+  string session_id = 1;
+  string title = 2;
+  string cwd = 3;
+  int64 created_at_unix_ms = 4;
+  int64 updated_at_unix_ms = 5;
+  bool running = 6;
+  bool agent_available = 7;
+  bool blank = 8;
+  string parent_session_id = 9;
+  string origin = 10;
+  uint32 queued_prompts = 12;
+  string history_cursor = 13;
+  SourceCapabilities source_capabilities = 14;
+  bool archived = 11;
+  // Opaque public instance id that owns this session.
+  string instance_id = 15;
+}
+
+message SessionList {
+  repeated SessionSummary sessions = 1;
+  // Present when more sessions are available; pass it back as
+  // ListSessions.cursor. Absent means this page is complete.
+  optional string next_cursor = 2;
+}
+
+
+
+
+
+
+
+message CommandAccepted {
+  string message_id = 1;
+  // Opaque identity of the accepted delivery; not a committed message ID.
+  string delivery_id = 180;
+}
+
+message CommandResult {
+  bool found = 1;
+  OnlineStatus status = 2;
+  // Serialized ResponsePayload of the original terminal command result.
+  bytes result_payload = 3;
+  ErrorCode error_code = 4;
+}
+
+message Approval {
+  string approval_id = 1;
+  string session_id = 2;
+  string tool_name = 3;
+  string call_id = 4;
+  string reason = 5;
+  // SHA-256 over the canonical approval fields, including version and expiry.
+  bytes digest = 6;
+  int64 version = 7;
+  int64 expires_at_unix_ms = 8;
+  ApprovalState state = 9;
+  // Opaque public instance id that owns this native approval.
+  string instance_id = 20;
+  ApprovalDecision decision = 10;
+  // Bounded, credential-masked review facts projected by the Host from the
+  // live native request. Only a device with current approval rights receives
+  // them, and they are bound by the canonical approval digest. Raw tool
+  // arguments never travel and must never be reconstructed from these values.
+  string review_action = 11;
+  string review_target = 12;
+  string review_impact = 13;
+  ApprovalReviewAvailability review_availability = 14;
+}
+
+
+// Encrypted event plaintext.
+message EventPayload {
+  SessionUpdate update = 1;
+  // A Host-authored terminal end of one observation. Access cannot author this
+  // frame because the stream is end-to-end encrypted; the Host sends it when
+  // the source no longer has the session.
+  WatchClosed watch_closed = 2;
+}
+
+// Host-side terminal close. reason is a stable string; a client treats every
+// non-empty reason as terminal and never reconnects.
+message WatchClosed {
+  string watch_id = 1;
+  SessionKey session = 2;
+  string reason = 3;
+}
+
+// Normalized conversation domain. Sources interpret native identifiers; clients
+// never decode their payload shapes or compare history cursors numerically.
+message SessionKey { string host_id = 1; string session_id = 2; }
+message SourceCapabilities {
+  bool history = 1; bool resumable_history = 2; bool live_text = 3;
+  bool interrupt = 4; bool approvals = 5;
+  repeated DeliveryMode delivery_modes = 6;
+  // Optional expanded conversation capabilities. Absent means unsupported and
+  // must be reported explicitly rather than simulated.
+  bool live_reasoning = 7;
+  bool tool_activity = 8;
+  bool conversation_notices = 9;
+  bool attachments = 10;
+  bool history_page = 11;
+  bool history_exact = 12;
+  bool send_followup = 13;
+  bool model_selection = 200;
+  bool pending_queue_read = 280; bool pending_queue_edit = 281;
+  bool pending_queue_remove = 282; bool pending_queue_steer = 283;
+  bool questions_read = 260;
+  bool questions_answer_open = 261;
+  bool questions_answer_continued = 262;
+  bool session_fork = 300;
+}
+// Per-instance presence advertised to one authorized device. A source
+// instance is one durable Hub registration; its runtime incarnation stays
+// internal.
+enum SourceAvailability {
+  SOURCE_AVAILABILITY_UNSPECIFIED = 0;
+  SOURCE_ONLINE = 1;
+  SOURCE_OFFLINE = 2;
+  // Reachable but the last inventory was incomplete or a fence advanced.
+  SOURCE_STALE = 3;
+}
+
+message SourceInstance {
+  // Stable Host-owned logical Agent id scoped to the current authority.
+  string agent_id = 1;
+  // Product presentation key (for example `codex` or `dsh`). Routing and
+  // authorization never dispatch on it.
+  string product = 2;
+  string name = 3;
+  SourceAvailability availability = 4;
+  SourceCapabilities capabilities = 5;
+  bool checked = 6;
+  // Presentation-only store scope: `isolated` or `shared`. An explicit wider
+  // read scope is a separate owner consent, not a catalog flag.
+  string store_scope = 7;
+  string profile = 8;
+  string status = 9;
+  bool conflict = 10;
+  uint64 sessions = 11;
+  uint64 clients = 12;
+  int64 last_seen_unix_ms = 13;
+  optional string current_instance_id = 14;
+}
+
+message SourceCatalog {
+  // Advances whenever the checked set or an instance incarnation changes.
+  uint64 visibility_generation = 1;
+  repeated SourceInstance instances = 2;
+  // Routed-source contract version. The Hub refuses a mismatch before
+  // disclosure.
+  uint32 routing_version = 3;
+}
+
+message ListSources {}
+
+// Empty request for the canonical Host runtime diagnostics document.
+message GetRuntimeSnapshot {}
+
+// One exact, display-safe RuntimeSnapshot document. The string is UTF-8 JSON
+// with schema_version, build, cloud, sources, channels, watches, recent errors
+// and uptime. It never contains a path, endpoint, device id or message body.
+message RuntimeSnapshotView {
+  string snapshot = 1;
+}
+
+enum DeliveryMode { DELIVERY_MODE_UNSPECIFIED = 0; START_IF_IDLE = 1; ENQUEUE_AFTER_RUN = 2; STEER = 3; }
+// Committed authorship. UNSPECIFIED is invalid for a committed Message: a
+// missing or unknown native classification must be normalized to UNKNOWN so a
+// context body is never projected into the user lane.
+enum MessageRole {
+  MESSAGE_ROLE_UNSPECIFIED = 0;
+  USER = 1;
+  ASSISTANT = 2;
+  TOOL = 3;
+  NOTICE = 4;
+  // Recognized Source-generated context. It projects only a safe notice or
+  // omission and never a user body.
+  MESSAGE_ROLE_CONTEXT = 5;
+  // Missing, unrecognized or unmapped authorship. It projects only a safe
+  // omission and never a user body.
+  MESSAGE_ROLE_UNKNOWN = 6;
+}
+enum RunPhase { RUN_PHASE_UNSPECIFIED = 0; IDLE = 1; RUNNING = 2; STOPPING = 3; SOURCE_UNAVAILABLE = 4; }
+enum AttemptOutcome { ATTEMPT_OUTCOME_UNSPECIFIED = 0; COMMITTED = 1; ABANDONED = 2; INTERRUPTED = 3; ATTEMPT_FAILED = 4; }
+message AttemptRef { string live_epoch = 1; string attempt_id = 2; }
+message TextContent { string text = 1; }
+// Displayable reasoning content. It is ordered alongside text blocks and keeps
+// the same committed block identity; a reasoning-disabled model emits none.
+message ReasoningContent { string text = 1; }
+// The checked kind of a live block. Delta append and full replacement carry
+// this kind so a reader never merges reasoning into an answer block or the
+// reverse.
+enum BlockKind {
+  BLOCK_KIND_UNSPECIFIED = 0;
+  BLOCK_KIND_TEXT = 1;
+  BLOCK_KIND_REASONING = 2;
+}
+message LiveBlockDelta { BlockKind kind = 1; string text = 2; }
+message LiveBlockReset { BlockKind kind = 1; string text = 2; }
+// Evidenced stages of one Source tool call, in ascending order. A stage is
+// present only when the adapter can prove it happened.
+enum ToolStage {
+  TOOL_STAGE_UNSPECIFIED = 0;
+  TOOL_STAGE_PREPARATION = 1;
+  TOOL_STAGE_EXECUTION = 2;
+  TOOL_STAGE_PROGRESS = 3;
+  TOOL_STAGE_SETTLEMENT = 4;
+}
+enum ToolOutcome {
+  TOOL_OUTCOME_UNSPECIFIED = 0;
+  TOOL_OUTCOME_SUCCEEDED = 1;
+  TOOL_OUTCOME_FAILED = 2;
+  TOOL_OUTCOME_INTERRUPTED = 3;
+  TOOL_OUTCOME_UNKNOWN = 4;
+}
+// Ordered displayable result content for a tool activity. Attachments carry
+// only an opaque occurrence reference, never bytes.
+message ToolResultPart {
+  oneof content { TextContent text = 1; AttachmentContent attachment = 2; }
+}
+// One Source tool call activity. call_id is stable and session-scoped across
+// live updates, committed history and combined history pages; Core merges
+// repeated occurrences by that identity without native correlation.
+message ToolActivity {
+  string call_id = 1;
+  repeated ToolStage stages = 2;
+  // Display-safe tool name.
+  string name = 3;
+  // Optional display-safe label or summary. Never raw arguments.
+  optional string summary = 4;
+  repeated ToolResultPart result = 5;
+  ToolOutcome outcome = 6;
+  // Optional display-safe progress summary; never raw arguments or output.
+  optional string progress = 7;
+  // Stable display-safe failure code when outcome is FAILED.
+  optional string failure_code = 8;
+}
+// Stable Source notice categories. The notice occupies its ordered block
+// position in the committed Message or live block sequence.
+enum NoticeCategory {
+  NOTICE_CATEGORY_UNSPECIFIED = 0;
+  NOTICE_CATEGORY_RETRY = 1;
+  NOTICE_CATEGORY_MAX_OUTPUT = 2;
+  NOTICE_CATEGORY_COMPACTION = 3;
+  NOTICE_CATEGORY_COMMAND = 4;
+  NOTICE_CATEGORY_CONTEXT = 5;
+  NOTICE_CATEGORY_OMISSION = 6;
+  NOTICE_CATEGORY_UNSUPPORTED_CONTENT = 7;
+}
+// Known Source state. A state is present only when the Source established it.
+enum NoticeState {
+  NOTICE_STATE_UNSPECIFIED = 0;
+  NOTICE_STATE_SCHEDULED = 1;
+  NOTICE_STATE_STARTED = 2;
+  NOTICE_STATE_CANCELLED = 3;
+  NOTICE_STATE_COMPLETED = 4;
+  NOTICE_STATE_FAILED = 5;
+  NOTICE_STATE_REACHED = 6;
+}
+message NoticeContent {
+  NoticeCategory category = 1;
+  NoticeState state = 2;
+  // Optional Source-approved display summary. Never raw command arguments or
+  // compaction input.
+  optional string summary = 3;
+}
+message AttachmentContent {
+  string media_type = 1;
+  string name = 2;
+  uint64 size = 3;
+  bool available = 4;
+  // Opaque Source occurrence reference scoped to the committed session. It
+  // never carries bytes; a read requires the attachment query family.
+  string attachment_ref = 5;
+}
+message ContentBlock {
+  string block_id = 1;
+  // Tags 3 and 4 are the retired tool_call/tool_result shapes. They stay
+  // reserved so an old peer skips an unknown field instead of silently
+  // decoding the old message type; tool_activity uses a fresh tag.
+  reserved 3, 4;
+  reserved "tool_call", "tool_result";
+  oneof content {
+    TextContent text = 2;
+    ToolActivity tool_activity = 8;
+    NoticeContent notice = 5;
+    AttachmentContent attachment = 6;
+    ReasoningContent reasoning = 7;
+  }
+}
+message ConversationMessage {
+  string message_id = 1;
+  MessageRole role = 2;
+  repeated ContentBlock blocks = 3;
+  int64 authored_at_unix_ms = 4;
+  // Source-assigned delivery correlation for a committed user message.
+  string delivery_id = 5;
+}
+message MessageUpsert { ConversationMessage message = 1; AttemptRef origin = 2; }
+message HistoryBatch {
+  string from_cursor = 1; string to_cursor = 2; string batch_id = 3;
+  repeated MessageUpsert changes = 4;
+  // Content projection identity; cursor and batch namespaces are bound to it.
+  string projection_id = 5;
+}
+// Latest-first bounded page selection. Mutually exclusive with after_cursor,
+// exact and continuation.
+message HistoryPageSelection {
+  // Opaque position to start before. Empty starts at the most recent committed
+  // message at the fixed cut. Pages step toward older history.
+  string before_cursor = 1;
+}
+enum HistorySource {
+  HISTORY_SOURCE_UNSPECIFIED = 0;
+  HISTORY_SOURCE_ONLINE = 1;
+  HISTORY_SOURCE_CACHE = 2;
+}
+// Scoped canonical committed-message reference. The locator is opaque Source
+// evidence; the projection identity fences stale reads.
+message CommittedMessageRef {
+  SessionKey session = 1;
+  string message_id = 2;
+  string source_locator = 3;
+  string projection_id = 4;
+}
+message HistoryRead {
+  string session_id = 1;
+  bool snapshot = 2;
+  // Forward traversal for synchronization. Mutually exclusive with page, exact
+  // and continuation. Empty means the origin for a forward read.
+  string after_cursor = 3;
+  string cut_cursor = 4;
+  uint32 max_bytes = 5;
+  uint32 max_messages = 6;
+  HistoryPageSelection page = 7;
+  CommittedMessageRef exact = 8;
+  // Core-owned opaque continuation returned by a previous page. It binds the
+  // validated scope, projection, fixed cut, next position and read source.
+  // Mutually exclusive with after_cursor, page and exact.
+  string continuation = 9;
+  // Requested source. UNSPECIFIED means online; CACHE is served locally by
+  // Core with the same selection semantics and never sent to a Host.
+  HistorySource source = 10;
+}
+message HistoryPage {
+  SessionKey session = 1; HistoryBatch batch = 2;
+  string cut_cursor = 3; bool complete = 4; bool snapshot = 5;
+  // Core-owned opaque continuation for the next page in the same direction.
+  // Empty means no further page exists at this fixed cut.
+  string continuation = 6;
+  // Active content projection identity for this page.
+  string projection_id = 7;
+  HistorySource source = 8;
+}
+// ---------------------------------------------------------------------------
+// Authorized attachment reads
+//
+// These payloads travel inside the existing encrypted query/result path. Bytes
+// never appear in conversation events, history pages or the transcript cache.
+// Every request is scoped to the authenticated device, Host, session, channel
+// and occurrence; a transfer handle is also bound to those values.
+// ---------------------------------------------------------------------------
+
+message AttachmentPolicy {
+  // Effective total bytes allowed for one attachment read.
+  uint64 max_total_bytes = 1;
+  // Effective bound for one part payload.
+  uint32 max_chunk_bytes = 2;
+  // Active transfer slots allowed for one device/channel.
+  uint32 max_concurrent = 3;
+  uint32 idle_timeout_ms = 4;
+  uint32 overall_timeout_ms = 5;
+}
+
+message AttachmentObject {
+  // Complete encrypted attachment object stored by Access.
+  PayloadReference object = 1;
+  // Symmetric key/nonce returned over the encrypted control channel.
+  bytes key = 2;
+  bytes nonce = 3;
+  bytes plaintext_sha256 = 4;
+  uint64 plaintext_bytes = 5;
+}
+
+message AttachmentMetadata {
+  SessionKey session = 1;
+  string attachment_ref = 2;
+  string media_type = 3;
+  // Display suggestion only; the client validates a safe local filename.
+  string name = 4;
+  // Authoritative declared size before any byte is read.
+  uint64 size = 5;
+  AttachmentPolicy policy = 6;
+  // Short-lived opaque transfer handle.
+  string transfer_id = 7;
+  int64 expires_at_unix_ms = 8;
+  // When present, the client reads this single object instead of pulling parts.
+  AttachmentObject object = 9;
+}
+
+message OpenAttachment {
+  SessionKey session = 1;
+  string attachment_ref = 2;
+}
+message OpenAttachmentResult { AttachmentMetadata attachment = 1; }
+
+// Resolve committed Source evidence for a single submitted message.
+message ReadMessageReply { string session_id = 1; string submitted_message_id = 2; }
+enum MessageReplyState {
+  MESSAGE_REPLY_STATE_UNSPECIFIED = 0;
+  MESSAGE_REPLY_PENDING = 1;
+  MESSAGE_REPLY_COMMITTED = 2;
+  MESSAGE_REPLY_INPUT_REQUIRED = 3;
+  MESSAGE_REPLY_UNCERTAIN = 4;
+}
+message MessageReply {
+  string session_id = 1;
+  string submitted_message_id = 2;
+  MessageReplyState state = 3;
+  reserved 4, 5;
+  reserved "attempt_id", "text";
+  // Present exactly for COMMITTED. Bodies stay in history.
+  CommittedMessageRef committed = 6;
+  // Present exactly for INPUT_REQUIRED; the same vocabulary as WaitSession.
+  repeated InputKind pending_input = 7;
+}
+message AttemptStarted {}
+message AttemptEnded { AttemptOutcome outcome = 1; }
+message LiveFrame {
+  AttemptRef attempt = 1; string block_id = 2; uint64 first_seq = 3; uint64 last_seq = 4;
+  oneof payload { AttemptStarted started = 5; LiveBlockDelta delta = 6;
+    LiveBlockReset reset = 7; AttemptEnded ended = 8; }
+}
+message SessionState {
+  SessionKey session = 1; string live_epoch = 2; uint64 revision = 3;
+  string history_head = 4; RunPhase run_phase = 5;
+  // Pending approvals are content: they travel only through the bounded
+  // ApprovalList query, never inside a session state. Their former field
+  // number is reserved so a stale writer cannot reappear as a compatible
+  // baseline.
+  reserved 6;
+  reserved "approvals";
+  // Questions readiness is independent of history readiness. A questions-only
+  // observation may omit history_head and run_phase.
+  QuestionDescriptor questions = 7;
+  // Content projection identity; state and live positions are bound to it.
+  string projection_id = 8;
+}
+message HistoryReset { string reason = 1; }
+message SessionUpdate {
+  string watch_id = 1; SessionKey session = 2;
+  oneof payload { HistoryBatch history = 3; LiveFrame live = 4;
+    SessionState state = 5; HistoryReset reset = 6;
+    // Independent question invalidations, delivered without waiting for or
+    // replacing conversation state.
+    QuestionDescriptor questions = 7; }
+}
+message ObservationInterests { bool conversation = 1; bool questions = 2; }
+message WatchSession { string session_id = 1; ObservationInterests interests = 2; }
+message WatchReady {
+  string watch_id = 1;
+  // Conversation baseline; absent for a questions-only observation.
+  SessionState state = 2;
+  uint32 lease_ms = 3;
+  // Question readiness for this observation. Required for questions interest.
+  QuestionDescriptor questions = 4;
+}
+// Bounded, read-only reconciliation of authoritative DSH state for one active
+// observation. It never renews or extends a watch lease; authorization and the
+// observation generation travel in the enclosing query and authenticated
+// connection.
+message CheckVersions { string session_id = 1; }
+// Authoritative version markers for one observation. Content stays on the
+// event stream and the paged history read; a changed marker means the observer
+// missed something, and the affected facet is rebuilt through the existing
+// authoritative reads.
+message VersionCheck {
+  string watch_id = 1;
+  uint64 revision = 2;
+  RunPhase run_phase = 3;
+  string live_epoch = 4;
+  string history_head = 5;
+  string projection_id = 6;
+  QuestionDescriptor questions = 7;
+}
+message VersionChecks { repeated VersionCheck checks = 1; }
+message UnwatchSession { string watch_id = 1; }
+
+// Ephemeral, read-only observations. The enclosing request owns authorization
+// and expiry; wait_id is scoped to its device, channel, and session.
+message WaitSession { string session_id = 1; string wait_id = 2; uint32 timeout_ms = 3; }
+message CancelSessionWait { string session_id = 1; string wait_id = 2; }
+message ReadWaitState { string session_id = 1; }
+enum WaitReason { WAIT_REASON_UNSPECIFIED = 0; WAIT_IDLE = 1; WAIT_INPUT_REQUIRED = 2; WAIT_TIMEOUT = 3; }
+enum InputKind { INPUT_KIND_UNSPECIFIED = 0; INPUT_APPROVAL = 1; INPUT_QUESTION = 2; INPUT_OTHER = 3; }
+message SessionWaitState {
+  bool active = 1;
+  bool running = 2;
+  bool queue_available = 3;
+  repeated InputKind pending_input = 4;
+}
+message SessionWaitResult {
+  string session_id = 1;
+  string wait_id = 2;
+  WaitReason reason = 3;
+  SessionWaitState state = 4;
+}
+message SessionWaitStateResult { string session_id = 1; SessionWaitState state = 2; }
+// Pending work remains owned by the source and is never persisted as history.
+message ReadPendingQueue { string session_id = 1; }
+enum QueuePlacement { QUEUE_PLACEMENT_UNSPECIFIED = 0; QUEUED = 1; STEERING = 2; CONTEXT = 3; }
+enum QueueAction { QUEUE_ACTION_UNSPECIFIED = 0; EDIT = 1; REMOVE = 2; PROMOTE = 3; }
+message PendingQueueItem {
+  string item_id = 1; QueuePlacement placement = 2; string delivery_id = 3;
+  repeated ContentBlock blocks = 4; repeated QueueAction actions = 5;
+}
+message PendingQueue {
+  string session_id = 1; bool available = 2; bool running = 3;
+  repeated PendingQueueItem items = 4;
+}
+message UpdatePendingQueue {
+  string session_id = 1; string item_id = 2; QueueAction action = 3;
+  // Text replaces the complete prior item content, including attachments.
+  string text = 4;
+}

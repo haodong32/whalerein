@@ -31,6 +31,7 @@ async function windowTest(
   if (pairing) params.set('pairing', pairing);
   if (debug) params.set('debug', '1');
   await page.goto(`${harness.baseURL}/?${params}#${route}`);
+  await page.waitForFunction(() => Boolean(window.__whaleReinHubMock));
   return page;
 }
 

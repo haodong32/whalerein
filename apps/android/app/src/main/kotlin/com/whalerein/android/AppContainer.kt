@@ -1,6 +1,7 @@
 package com.whalerein.android
 
 import android.content.Context
+import com.whalerein.android.corebridge.AndroidCore
 import com.whalerein.android.platform.AndroidClock
 import com.whalerein.android.platform.PlatformServices
 import com.whalerein.android.platform.UuidIdGenerator
@@ -13,6 +14,7 @@ import com.whalerein.android.state.core.Outcome
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -44,65 +46,80 @@ class AppContainer(
     private val mutableState = MutableStateFlow<AppGraphState>(AppGraphState.Opening)
     val state: StateFlow<AppGraphState> = mutableState.asStateFlow()
 
+    private var started = false
+    private var closed = false
+
     val appLinks: AppLinkRouter = AppLinkRouter(diagnostics.sink)
 
+    @Synchronized
     fun start() {
-        if (mutableState.value !is AppGraphState.Opening) return
+        if (started || closed) return
+        started = true
         open()
     }
 
+    @Synchronized
     fun retry() {
-        if (mutableState.value is AppGraphState.Opening) return
-        mutableState.value = AppGraphState.Opening
+        if (closed || mutableState.value !is AppGraphState.Failed) return
         open()
     }
 
     /** Rebuild the graph after a debug environment switch. */
+    @Synchronized
     fun restart() {
-        if (mutableState.value is AppGraphState.Opening) return
+        if (closed || mutableState.value is AppGraphState.Opening) return
         (mutableState.value as? AppGraphState.Ready)?.dependencies?.close()
-        mutableState.value = AppGraphState.Opening
         open()
     }
 
     private fun open() {
+        mutableState.value = AppGraphState.Opening
         scope.launch {
             val opened = openBridgeFacade(
                 context = appContext,
                 coreSink = diagnostics.coreSink,
                 appVersion = BuildConfig.APP_VERSION,
             )
-            when (opened) {
-                is Outcome.Success -> {
-                    val facade = opened.value
-                    mutableState.value = AppGraphState.Ready(
-                        BridgeAppDependencies(
-                            core = facade,
-                            journal = diagnostics.journal,
-                            journalExporter = platform.journalExporter,
-                            destinationWriter = platform.destinationWriter,
-                            clock = AndroidClock,
-                            ids = UuidIdGenerator,
-                            diagnosticSink = diagnostics.sink,
-                            platform = platform,
-                        ),
-                    )
-                    diagnostics.sink.emit(
-                        DiagnosticEvent(
-                            level = DiagnosticLevel.Info,
-                            event = "startup_core_ready",
-                            stage = "startup",
-                            fields = mapOf("core_version" to facade.provenance.coreVersion),
-                        ),
-                    )
-                }
+            publish(opened)
+        }
+    }
 
-                is Outcome.Failure -> fail(opened.failure)
-                is Outcome.Unconfirmed -> fail(opened.failure)
-                Outcome.Cancelled -> fail(
-                    CoreFailure(code = "core_open_cancelled", message = "core_open_cancelled", retryable = true),
+    @Synchronized
+    private fun publish(opened: Outcome<AndroidCore>) {
+        if (closed) {
+            (opened as? Outcome.Success)?.value?.close()
+            return
+        }
+        when (opened) {
+            is Outcome.Success -> {
+                val facade = opened.value
+                mutableState.value = AppGraphState.Ready(
+                    BridgeAppDependencies(
+                        core = facade,
+                        journal = diagnostics.journal,
+                        journalExporter = platform.journalExporter,
+                        destinationWriter = platform.destinationWriter,
+                        clock = AndroidClock,
+                        ids = UuidIdGenerator,
+                        diagnosticSink = diagnostics.sink,
+                        platform = platform,
+                    ),
+                )
+                diagnostics.sink.emit(
+                    DiagnosticEvent(
+                        level = DiagnosticLevel.Info,
+                        event = "startup_core_ready",
+                        stage = "startup",
+                        fields = mapOf("core_version" to facade.provenance.coreVersion),
+                    ),
                 )
             }
+
+            is Outcome.Failure -> fail(opened.failure)
+            is Outcome.Unconfirmed -> fail(opened.failure)
+            Outcome.Cancelled -> fail(
+                CoreFailure(code = "core_open_cancelled", message = "core_open_cancelled", retryable = true),
+            )
         }
     }
 
@@ -119,7 +136,11 @@ class AppContainer(
         diagnostics.requestFlush()
     }
 
+    @Synchronized
     fun close() {
+        if (closed) return
+        closed = true
+        scope.cancel()
         (mutableState.value as? AppGraphState.Ready)?.dependencies?.close()
         diagnostics.close()
     }

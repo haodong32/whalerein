@@ -43,6 +43,9 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "acl_store.h"
+#include "control.h"
+#include "http_client.h"
 #include "mosquitto.h"
 #include "mosquitto/broker.h"
 #include "mosquitto/broker_plugin.h"
@@ -61,12 +64,7 @@
 #define EPOCH_LEN 16
 #define CONN_REF_LEN (EPOCH_LEN + 1 + 20)
 
-#define MAX_LINE 4096
-#define MAX_ACL 1024
-#define MAX_CLIENTS 20000
 #define MAX_INFLIGHT 256
-#define AUTH_BODY_MAX 65536
-#define AUTH_RESPONSE_MAX 262144
 #define EVENT_BUFFER 4096
 #define WILL_GRACE_MS 30000
 #define DEFAULT_TIMEOUT_MS 500
@@ -74,7 +72,6 @@
 #define DEFAULT_TTL_MS 15000
 #define MAX_TTL_MS 120000
 #define MAX_SESSION_MS 300000
-#define SESSION_ID_SIZE 97
 #define SESSION_SCAN_INTERVAL_MS 100
 
 #ifndef UNUSED
@@ -82,48 +79,6 @@
 #endif
 
 MOSQUITTO_PLUGIN_DECLARE_VERSION(5);
-
-enum principal_kind {
-	KIND_NONE = 0,
-	KIND_ACCESS,
-	KIND_HOST,
-	KIND_DEVICE,
-	KIND_PROBE,
-};
-
-enum acl_access {
-	ACL_WRITE = 1,
-	ACL_READ = 2,
-	ACL_SUBSCRIBE = 4,
-};
-
-struct acl_entry {
-	int access;
-	uint64_t generation;
-	char *host_id; /* NULL means the grant is not host-scoped. */
-	char *filter;
-};
-
-struct wclient {
-	struct wclient *next;
-	struct mosquitto *handle; /* Current broker connection identity. */
-	char *client_id;
-	char *username;
-	enum principal_kind kind;
-	char *host_id;
-	char *device_id;
-	char session_id[SESSION_ID_SIZE];
-	uint64_t session_revision;
-	int64_t session_deadline_ms;
-	uint64_t conn_id;
-	uint64_t seq;
-	uint64_t revision;
-	bool connected;
-	time_t valid_until_ms;
-	uint64_t connected_at_ms;
-	struct acl_entry acls[MAX_ACL];
-	size_t acl_count;
-};
 
 struct fence {
 	struct fence *next;
@@ -185,7 +140,6 @@ static struct config cfg;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Guarded by `lock`. */
-static struct wclient *clients = NULL;
 static struct fence *fences = NULL;
 static struct session_fence *session_fences = NULL;
 static struct auth_result *completed = NULL;
@@ -207,7 +161,7 @@ static uint64_t applied_revision = 0;
 
 static pthread_t worker_ids[DEFAULT_WORKERS];
 static pthread_cond_t jobs_cond = PTHREAD_COND_INITIALIZER;
-static bool workers_started = false;
+static int workers_started;
 static bool stopping = false;
 
 static int sock_timeout_ms = DEFAULT_TIMEOUT_MS;
@@ -222,14 +176,6 @@ static int64_t now_ms(void)
 
 	clock_gettime(CLOCK_REALTIME, &ts);
 	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
-static void safe_free(char **value)
-{
-	if (*value) {
-		free(*value);
-		*value = NULL;
-	}
 }
 
 static char *dup_string(const char *value)
@@ -426,74 +372,6 @@ static bool filter_covers(const char *allowed, const char *requested)
 	return false;
 }
 
-static bool filter_has_control_chars(const char *value)
-{
-	const unsigned char *p = (const unsigned char *)value;
-
-	if (!value || value[0] == '\0') {
-		return true;
-	}
-	for (; *p; p++) {
-		if (*p < 0x20 || *p == 0x7f) {
-			return true;
-		}
-	}
-	return false;
-}
-
-/* ------------------------------------------------------------------ */
-/* client and fence state                                             */
-/* ------------------------------------------------------------------ */
-
-static struct wclient *client_find_locked(const char *client_id)
-{
-	struct wclient *client;
-
-	for (client = clients; client; client = client->next) {
-		if (strcmp(client->client_id, client_id) == 0) {
-			return client;
-		}
-	}
-	return NULL;
-}
-
-static void client_clear_acls(struct wclient *client)
-{
-	size_t i;
-
-	for (i = 0; i < client->acl_count; i++) {
-		safe_free(&client->acls[i].filter);
-	}
-	client->acl_count = 0;
-}
-
-static void client_free_locked(struct wclient *target)
-{
-	struct wclient **link = &clients;
-	struct wclient *client;
-
-	while ((client = *link) != NULL) {
-		if (client == target) {
-			*link = client->next;
-			client_clear_acls(client);
-			safe_free(&client->client_id);
-			safe_free(&client->username);
-			safe_free(&client->host_id);
-			safe_free(&client->device_id);
-			free(client);
-			return;
-		}
-		link = &client->next;
-	}
-}
-
-static void clients_free_all_locked(void)
-{
-	while (clients) {
-		client_free_locked(clients);
-	}
-}
-
 static struct fence *fence_find_locked(const char *device_id, const char *host_id)
 {
 	struct fence *fence;
@@ -674,206 +552,8 @@ static void publish_reply(const char *request_id, const char *body)
 }
 
 /* ------------------------------------------------------------------ */
-/* control request parsing                                            */
+/* control operations                                                 */
 /* ------------------------------------------------------------------ */
-
-#define MAX_REQUEST_LINES 4096
-
-struct request {
-	char *lines[MAX_REQUEST_LINES];
-	size_t line_count;
-};
-
-static void request_free(struct request *request)
-{
-	size_t i;
-
-	for (i = 0; i < request->line_count; i++) {
-		free(request->lines[i]);
-	}
-	request->line_count = 0;
-}
-
-/*
- * Parses one control payload into owned, newline-free lines. The payload must
- * start with the protocol banner. No line may exceed MAX_LINE.
- */
-static bool request_init(struct request *request, const void *payload, size_t payloadlen)
-{
-	const char *data = payload;
-	size_t offset = 0;
-	bool banner = true;
-
-	memset(request, 0, sizeof(*request));
-	if (!payload || payloadlen == 0 || payloadlen > AUTH_RESPONSE_MAX) {
-		return false;
-	}
-	while (offset < payloadlen) {
-		const char *start = data + offset;
-		const char *newline = memchr(start, '\n', payloadlen - offset);
-		size_t len = newline ? (size_t)(newline - start) : payloadlen - offset;
-		char *line;
-
-		if (len > 0 && start[len - 1] == '\r') {
-			len--;
-		}
-		if (len > MAX_LINE) {
-			request_free(request);
-			return false;
-		}
-		if (banner) {
-			banner = false;
-			if (len != strlen("whalerein/1") || memcmp(start, "whalerein/1", len) != 0) {
-				request_free(request);
-				return false;
-			}
-		} else if (len > 0) {
-			if (request->line_count >= MAX_REQUEST_LINES) {
-				request_free(request);
-				return false;
-			}
-			line = malloc(len + 1);
-			if (!line) {
-				request_free(request);
-				return false;
-			}
-			memcpy(line, start, len);
-			line[len] = '\0';
-			request->lines[request->line_count++] = line;
-		}
-		offset += newline ? (size_t)(newline - start) + 1 : payloadlen - offset;
-	}
-	return true;
-}
-
-/* Copies the value of a "<key> <value>" line into out. */
-static bool line_value(const struct request *request, const char *key, char *out, size_t out_len)
-{
-	size_t i;
-	size_t key_len = strlen(key);
-
-	for (i = 0; i < request->line_count; i++) {
-		const char *line = request->lines[i];
-
-		if (strncmp(line, key, key_len) == 0 && line[key_len] == ' ') {
-			const char *value = line + key_len + 1;
-			size_t len = strcspn(value, "\n");
-
-			if (len >= out_len) {
-				return false;
-			}
-			memcpy(out, value, len);
-			out[len] = '\0';
-			return true;
-		}
-	}
-	return false;
-}
-
-static bool line_uint(const struct request *request, const char *key, uint64_t *out, bool required)
-{
-	char value[64];
-	char *end = NULL;
-	unsigned long long parsed;
-
-	if (!line_value(request, key, value, sizeof(value))) {
-		return !required;
-	}
-	errno = 0;
-	parsed = strtoull(value, &end, 10);
-	if (errno || !end || *end != '\0') {
-		return false;
-	}
-	*out = (uint64_t)parsed;
-	return true;
-}
-
-static bool parse_acl_lines(const struct request *request, struct acl_entry *entries, size_t *count, uint64_t revision)
-{
-	size_t i;
-
-	*count = 0;
-	for (i = 0; i < request->line_count; i++) {
-		const char *line = request->lines[i];
-		const char *rest;
-		const char *space;
-		int access = 0;
-		size_t len;
-
-		if (strncmp(line, "acl ", 4) != 0) {
-			continue;
-		}
-		rest = line + 4;
-		space = strchr(rest, ' ');
-		if (!space) {
-			return false;
-		}
-		len = (size_t)(space - rest);
-		if (len == 5 && strncmp(rest, "write", 5) == 0) {
-			access = ACL_WRITE;
-		} else if (len == 4 && strncmp(rest, "read", 4) == 0) {
-			access = ACL_READ;
-		} else if (len == 9 && strncmp(rest, "subscribe", 9) == 0) {
-			access = ACL_SUBSCRIBE;
-		} else {
-			return false;
-		}
-		if (*count >= MAX_ACL) {
-			return false;
-		}
-		{
-			const char *generation_text = space + 1;
-			const char *scope = strchr(generation_text, ' ');
-			const char *filter;
-			char *end = NULL;
-			unsigned long long generation;
-
-			if (!scope) {
-				return false;
-			}
-			errno = 0;
-			generation = strtoull(generation_text, &end, 10);
-			if (errno || end != scope) {
-				return false;
-			}
-			scope++;
-			filter = strchr(scope, ' ');
-			if (!filter) {
-				return false;
-			}
-			if (filter_has_control_chars(filter + 1)) {
-				return false;
-			}
-			entries[*count].access = access;
-			entries[*count].generation = generation ? (uint64_t)generation : revision;
-			entries[*count].host_id = (strncmp(scope, "- ", 2) == 0) ? NULL : dup_string(scope);
-			if (entries[*count].host_id) {
-				char *space_in_host = strchr(entries[*count].host_id, ' ');
-
-				if (space_in_host) {
-					*space_in_host = '\0';
-				}
-			}
-			entries[*count].filter = dup_string(filter + 1);
-			if (!entries[*count].filter) {
-				safe_free(&entries[*count].host_id);
-				return false;
-			}
-			(*count)++;
-		}
-	}
-	return true;
-}
-
-static void clear_parsed_acls(struct acl_entry *entries, size_t count)
-{
-	size_t i;
-
-	for (i = 0; i < count; i++) {
-		safe_free(&entries[i].filter);
-		safe_free(&entries[i].host_id);
-	}
-}
 
 static void set_reply_error(char *body, size_t body_len, const char *code, const char *detail)
 {
@@ -890,6 +570,7 @@ static void handle_set(struct request *request, char *body, size_t body_len)
 	uint64_t revision = 0;
 	uint64_t ttl = 0;
 	struct acl_entry acls[MAX_ACL];
+	struct acl_entry *installed = NULL;
 	size_t acl_count = 0;
 	bool have_client;
 	bool have_kind;
@@ -954,18 +635,24 @@ static void handle_set(struct request *request, char *body, size_t body_len)
 			 (unsigned long long)next_seq);
 		return;
 	}
+	if (acl_count > 0) {
+		installed = malloc(acl_count * sizeof(*installed));
+		if (!installed) {
+			pthread_mutex_unlock(&lock);
+			clear_parsed_acls(acls, acl_count);
+			set_reply_error(body, body_len, "unavailable", "cannot allocate policy");
+			return;
+		}
+	}
 	client_clear_acls(client);
+	client->acls = installed;
 	for (i = 0; i < acl_count; i++) {
 		if ((client->session_id[0] && !acls[i].host_id) ||
 		    !acl_still_valid_locked(client, &acls[i])) {
 			clear_parsed_acls(&acls[i], 1);
 			continue;
 		}
-		if (client->acl_count < MAX_ACL) {
-			client->acls[client->acl_count++] = acls[i];
-		} else {
-			clear_parsed_acls(&acls[i], 1);
-		}
+		client->acls[client->acl_count++] = acls[i];
 	}
 	client->kind = parsed_kind;
 	safe_free(&client->host_id);
@@ -1411,170 +1098,6 @@ static void handle_control(const struct mosquitto_evt_control *ed)
 /* deferred authentication                                            */
 /* ------------------------------------------------------------------ */
 
-static int http_post(const char *url, const char *token, const char *body,
-		     char *response, size_t response_len)
-{
-	char scheme[16] = {0};
-	char host[256] = {0};
-	char path[512] = {0};
-	int port = 80;
-	const char *rest;
-	const char *slash;
-	const char *colon;
-	struct addrinfo hints;
-	struct addrinfo *result = NULL;
-	struct addrinfo *candidate;
-	int fd = -1;
-	int rc;
-	char request[AUTH_BODY_MAX + 1024];
-	int request_len;
-	size_t used = 0;
-	bool header_done = false;
-	int content_length = -1;
-	size_t body_start = 0;
-
-	if (!url || strncmp(url, "http://", 7) != 0) {
-		return -1;
-	}
-	rest = url + 7;
-	slash = strchr(rest, '/');
-	if (!slash) {
-		return -1;
-	}
-	snprintf(host, sizeof(host), "%.*s", (int)(slash - rest), rest);
-	snprintf(path, sizeof(path), "%s", slash);
-	colon = strchr(host, ':');
-	if (colon) {
-		port = atoi(colon + 1);
-		host[colon - host] = '\0';
-	}
-	UNUSED(scheme);
-
-	if (!token) {
-		token = "";
-	}
-	request_len = snprintf(request, sizeof(request),
-			       "POST %s HTTP/1.1\r\n"
-			       "Host: %s\r\n"
-			       "Content-Type: application/x-www-form-urlencoded\r\n"
-			       "X-WhaleRein-Internal-Token: %s\r\n"
-			       "Content-Length: %zu\r\n"
-			       "Connection: close\r\n"
-			       "\r\n"
-			       "%s",
-			       path, host, token, strlen(body), body);
-	if (request_len <= 0 || (size_t)request_len >= sizeof(request)) {
-		return -1;
-	}
-
-	memset(&hints, 0, sizeof(hints));
-	hints.ai_family = AF_UNSPEC;
-	hints.ai_socktype = SOCK_STREAM;
-	{
-		char port_text[16];
-
-		snprintf(port_text, sizeof(port_text), "%d", port);
-		if (getaddrinfo(host, port_text, &hints, &result) != 0) {
-			return -1;
-		}
-	}
-	for (candidate = result; candidate; candidate = candidate->ai_next) {
-		fd = socket(candidate->ai_family, candidate->ai_socktype, candidate->ai_protocol);
-		if (fd < 0) {
-			continue;
-		}
-		{
-			struct timeval tv;
-
-			tv.tv_sec = sock_timeout_ms / 1000;
-			tv.tv_usec = (sock_timeout_ms % 1000) * 1000;
-			setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-			setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-		}
-		if (connect(fd, candidate->ai_addr, candidate->ai_addrlen) == 0) {
-			break;
-		}
-		close(fd);
-		fd = -1;
-	}
-	freeaddrinfo(result);
-	if (fd < 0) {
-		return -1;
-	}
-
-	{
-		size_t sent = 0;
-
-		while (sent < (size_t)request_len) {
-			ssize_t n = send(fd, request + sent, (size_t)request_len - sent, 0);
-
-			if (n <= 0) {
-				close(fd);
-				return -1;
-			}
-			sent += (size_t)n;
-		}
-	}
-
-	while (used < response_len - 1) {
-		ssize_t n = recv(fd, response + used, response_len - 1 - used, 0);
-
-		if (n <= 0) {
-			break;
-		}
-		used += (size_t)n;
-		response[used] = '\0';
-		if (!header_done) {
-			char *sep = strstr(response, "\r\n\r\n");
-
-			if (sep) {
-				const char *cursor = response;
-				const char *headers_end = sep;
-
-				header_done = true;
-				body_start = (size_t)(sep - response) + 4;
-				/* Status line. */
-				{
-					const char *line_end = strstr(cursor, "\r\n");
-
-					if (!line_end || strncmp(cursor, "HTTP/1.", 7) != 0) {
-						close(fd);
-						return -1;
-					}
-					rc = atoi(cursor + 9);
-					if (rc != 200) {
-						close(fd);
-						return -1;
-					}
-					cursor = line_end + 2;
-				}
-				while (cursor < headers_end) {
-					const char *line_end = strstr(cursor, "\r\n");
-					size_t line_len;
-
-					if (!line_end || line_end > headers_end) {
-						break;
-					}
-					line_len = (size_t)(line_end - cursor);
-					if (line_len >= 15 && strncasecmp(cursor, "Content-Length:", 15) == 0) {
-						content_length = atoi(cursor + 15);
-					}
-					cursor = line_end + 2;
-				}
-			}
-		}
-		if (header_done && content_length >= 0 && used - body_start >= (size_t)content_length) {
-			break;
-		}
-	}
-	close(fd);
-	if (!header_done) {
-		return -1;
-	}
-	memmove(response, response + body_start, used - body_start + 1);
-	return 0;
-}
-
 static void result_free(struct auth_result *result)
 {
 	safe_free(&result->client_id);
@@ -1746,57 +1269,40 @@ static struct auth_result *result_parse(const char *client_id, const char *body,
 	return result;
 }
 
-static char *form_encode(const char *label, const char *value, char *out, size_t out_len)
+static struct auth_result *auth_worker(struct auth_job *job, struct auth_buffers *buffers)
 {
 	size_t used = 0;
-	const unsigned char *p = (const unsigned char *)(value ? value : "");
-
-	used += (size_t)snprintf(out + used, out_len - used, "%s=", label);
-	for (; *p && used + 4 < out_len; p++) {
-		if (isalnum(*p) || *p == '-' || *p == '_' || *p == '.' || *p == '~') {
-			out[used++] = (char)*p;
-		} else {
-			used += (size_t)snprintf(out + used, out_len - used, "%%%02X", *p);
-		}
-	}
-	out[used] = '\0';
-	return out;
-}
-
-static void auth_worker(struct auth_job *job, struct auth_result **result_out)
-{
-	char body[AUTH_BODY_MAX];
-	char part[4096];
-	char response[AUTH_RESPONSE_MAX];
-	size_t used = 0;
+	char *body = buffers->body;
+	const size_t capacity = sizeof(buffers->body);
 	int rc;
 
-	body[0] = '\0';
-	form_encode("clientid", job->client_id, part, sizeof(part));
-	used += (size_t)snprintf(body + used, sizeof(body) - used, "%s", part);
-	form_encode("username", job->username, part, sizeof(part));
-	used += (size_t)snprintf(body + used, sizeof(body) - used, "&%s", part);
-	form_encode("password", job->password, part, sizeof(part));
-	used += (size_t)snprintf(body + used, sizeof(body) - used, "&%s", part);
-	if (job->will_topic) {
-		form_encode("will", job->will_topic, part, sizeof(part));
-		used += (size_t)snprintf(body + used, sizeof(body) - used, "&%s", part);
+	if (!form_append(body, capacity, &used, "clientid", job->client_id) ||
+	    !form_append(body, capacity, &used, "username", job->username) ||
+	    !form_append(body, capacity, &used, "password", job->password) ||
+	    (job->will_topic && !form_append(body, capacity, &used, "will", job->will_topic))) {
+		struct auth_result *result = result_parse(job->client_id, NULL, -1);
+
+		if (result) {
+			result->rc = MOSQ_ERR_AUTH;
+			strcpy(result->error, "authentication request exceeds limit");
+		}
+		return result;
 	}
-	memset(response, 0, sizeof(response));
-	rc = http_post(cfg.auth_url, cfg.auth_token, body, response, sizeof(response));
+	rc = http_post(cfg.auth_url, cfg.auth_token, body, buffers, sock_timeout_ms);
 	if (rc != 0) {
 		mosquitto_log_printf(MOSQ_LOG_WARNING, "whalerein: authentication request failed for %s/%s",
 				     job->client_id, job->username);
 	}
-	*result_out = result_parse(job->client_id, rc == 0 ? response : NULL, rc);
+	return result_parse(job->client_id, rc == 0 ? buffers->response : NULL, rc);
 }
 
 static void *worker_main(void *arg)
 {
-	UNUSED(arg);
+	struct auth_buffers *buffers = arg;
+
 	for (;;) {
 		struct auth_job *job;
-		struct auth_result *result = NULL;
+		struct auth_result *result;
 
 		pthread_mutex_lock(&lock);
 		while (!jobs_head && !stopping) {
@@ -1813,7 +1319,7 @@ static void *worker_main(void *arg)
 		}
 		pthread_mutex_unlock(&lock);
 
-		auth_worker(job, &result);
+		result = auth_worker(job, buffers);
 		pthread_mutex_lock(&lock);
 		if (result) {
 			result->username = job->username;
@@ -1830,7 +1336,24 @@ static void *worker_main(void *arg)
 		safe_free(&job->will_topic);
 		free(job);
 	}
+	free(buffers);
 	return NULL;
+}
+
+static void stop_workers(void)
+{
+	if (workers_started) {
+		int i;
+
+		pthread_mutex_lock(&lock);
+		stopping = true;
+		pthread_cond_broadcast(&jobs_cond);
+		pthread_mutex_unlock(&lock);
+		for (i = 0; i < workers_started; i++) {
+			pthread_join(worker_ids[i], NULL);
+		}
+		workers_started = 0;
+	}
 }
 
 /* ------------------------------------------------------------------ */
@@ -1900,9 +1423,6 @@ static int basic_auth_callback(int event, void *event_data, void *userdata)
 	 * recovery never depend on the Access HTTP listener. */
 	if (cfg.access_username && strcmp(username, cfg.access_username) == 0) {
 		struct auth_result *result;
-		struct acl_entry acls[16];
-		size_t acl_count = 0;
-
 		size_t i;
 
 		if (!cfg.access_password || !password || strcmp(password, cfg.access_password) != 0) {
@@ -1924,19 +1444,14 @@ static int basic_auth_callback(int event, void *event_data, void *userdata)
 			return MOSQ_ERR_NOMEM;
 		}
 		for (i = 0; i < sizeof(access_acls) / sizeof(access_acls[0]); i++) {
-			acls[acl_count].access = access_acls[i].access;
-			acls[acl_count].generation = 0;
-			acls[acl_count].host_id = NULL;
-			acls[acl_count].filter = dup_string(access_acls[i].filter);
-			if (!acls[acl_count].filter) {
-				clear_parsed_acls(acls, acl_count);
+			result->acls[i].access = access_acls[i].access;
+			result->acls[i].filter = dup_string(access_acls[i].filter);
+			if (!result->acls[i].filter) {
 				result_free(result);
 				return MOSQ_ERR_NOMEM;
 			}
-			result->acls[i] = acls[acl_count];
-			acl_count++;
+			result->acl_count++;
 		}
-		result->acl_count = acl_count;
 		pthread_mutex_lock(&lock);
 		result->next = completed;
 		completed = result;
@@ -2014,13 +1529,19 @@ static void install_policy_locked(struct wclient *client, struct auth_result *re
 	client->host_id = dup_string(result->host_id);
 	client->device_id = dup_string(result->device_id);
 	client_clear_acls(client);
-	for (i = 0; i < result->acl_count && i < MAX_ACL; i++) {
+	for (i = 0; i < result->acl_count; i++) {
 		if (!acl_still_valid_locked(client, &result->acls[i])) {
+			clear_parsed_acls(&result->acls[i], 1);
 			continue;
 		}
-		client->acls[client->acl_count++] = result->acls[i];
-		result->acls[i].filter = NULL;
-		result->acls[i].host_id = NULL;
+		result->acls[client->acl_count++] = result->acls[i];
+	}
+	if (client->acl_count > 0) {
+		client->acls = realloc(result->acls, client->acl_count * sizeof(*result->acls));
+		if (!client->acls) {
+			client->acls = result->acls;
+		}
+		result->acls = NULL;
 	}
 	result->acl_count = 0;
 	client->revision = result->revision;
@@ -2077,8 +1598,7 @@ static int connect_callback(int event, void *event_data, void *userdata)
 			result_free(result);
 			return MOSQ_ERR_NOMEM;
 		}
-		client->next = clients;
-		clients = client;
+		client_add_locked(client);
 	}
 	safe_free(&client->username);
 	client->username = dup_string(result->username ? result->username : mosquitto_client_username(ed->client));
@@ -2220,7 +1740,6 @@ static int acl_check_callback(int event, void *event_data, void *userdata)
  * the reserved connection reference or delivery target themselves. */
 static int message_in_callback(int event, void *event_data, void *userdata)
 {
-	mosquitto_log_printf(MOSQ_LOG_ERR, "whalerein: message-in invoked");
 	struct mosquitto_evt_message *ed = event_data;
 	struct wclient *client;
 	const char *client_id;
@@ -2417,13 +1936,7 @@ static int tick_callback(int event, void *event_data, void *userdata)
 	while ((client = *link) != NULL) {
 		if (!client->connected && client->kind != KIND_ACCESS &&
 		    now - client->connected_at_ms > WILL_GRACE_MS) {
-			*link = client->next;
-			client_clear_acls(client);
-			safe_free(&client->client_id);
-			safe_free(&client->username);
-			safe_free(&client->host_id);
-			safe_free(&client->device_id);
-			free(client);
+			client_remove_locked(link);
 			continue;
 		}
 		link = &client->next;
@@ -2547,27 +2060,6 @@ int mosquitto_plugin_init(mosquitto_plugin_id_t *identifier, void **user_data,
 	policy_fresh_until_ms = now_ms() + cfg.ttl_ms;
 	generate_broker_epoch();
 
-	{
-		pthread_attr_t attr;
-
-		/* Authentication workers build bounded request/response buffers on
-		 * their stack; musl's default thread stack is smaller than glibc's. */
-		if (pthread_attr_init(&attr) != 0 ||
-		    pthread_attr_setstacksize(&attr, 1024 * 1024) != 0) {
-			mosquitto_log_printf(MOSQ_LOG_ERR, "whalerein: cannot size auth worker stack");
-			return MOSQ_ERR_UNKNOWN;
-		}
-		for (i = 0; i < cfg.workers; i++) {
-			if (pthread_create(&worker_ids[i], &attr, worker_main, NULL) != 0) {
-				pthread_attr_destroy(&attr);
-				mosquitto_log_printf(MOSQ_LOG_ERR, "whalerein: cannot start auth worker");
-				return MOSQ_ERR_UNKNOWN;
-			}
-		}
-		pthread_attr_destroy(&attr);
-	}
-	workers_started = true;
-
 	rc = mosquitto_callback_register(mosq_pid, MOSQ_EVT_BASIC_AUTH, basic_auth_callback, NULL, NULL);
 	if (rc) {
 		return rc;
@@ -2600,7 +2092,23 @@ int mosquitto_plugin_init(mosquitto_plugin_id_t *identifier, void **user_data,
 	}
 	rc = mosquitto_callback_register(mosq_pid, MOSQ_EVT_CONTROL, control_callback,
 					 CONTROL_SUBSCRIBE_TOPIC, NULL);
-	return rc;
+	if (rc) {
+		return rc;
+	}
+
+	stopping = false;
+	for (i = 0; i < cfg.workers; i++) {
+		struct auth_buffers *buffers = malloc(sizeof(*buffers));
+
+		if (!buffers || pthread_create(&worker_ids[i], NULL, worker_main, buffers) != 0) {
+			free(buffers);
+			stop_workers();
+			mosquitto_log_printf(MOSQ_LOG_ERR, "whalerein: cannot start auth worker");
+			return MOSQ_ERR_UNKNOWN;
+		}
+		workers_started++;
+	}
+	return MOSQ_ERR_SUCCESS;
 }
 
 int mosquitto_plugin_cleanup(void *user_data, struct mosquitto_opt *opts, int opt_count)
@@ -2609,18 +2117,7 @@ int mosquitto_plugin_cleanup(void *user_data, struct mosquitto_opt *opts, int op
 	UNUSED(opts);
 	UNUSED(opt_count);
 
-	if (workers_started) {
-		int i;
-
-		pthread_mutex_lock(&lock);
-		stopping = true;
-		pthread_cond_broadcast(&jobs_cond);
-		pthread_mutex_unlock(&lock);
-		for (i = 0; i < cfg.workers; i++) {
-			pthread_join(worker_ids[i], NULL);
-		}
-		workers_started = false;
-	}
+	stop_workers();
 	pthread_mutex_lock(&lock);
 	while (jobs_head) {
 		struct auth_job *job = jobs_head;

@@ -57,6 +57,8 @@ targets:
         SWIFT_EMIT_LOC_STRINGS: NO
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
       configs:
+        Debug:
+          INFOPLIST_FILE: Config/WhaleRein-Debug-Info.plist
         Release:
           EXCLUDED_SOURCE_FILE_NAMES: "Developer.xcstrings Fixture*.swift ScenarioBuilder.swift"
     dependencies:

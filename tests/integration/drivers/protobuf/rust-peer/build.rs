@@ -12,7 +12,12 @@ fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let descriptor = out.join("whalerein_descriptor.bin");
 
-    println!("cargo:rerun-if-changed={}", proto.display());
+    for entry in proto_dir.read_dir().expect("read protobuf directory") {
+        let path = entry.expect("read protobuf entry").path();
+        if path.extension().is_some_and(|extension| extension == "proto") {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
     let mut config = prost_build::Config::new();
     config.enable_type_names();
     // Golden vectors use deterministic map order; protobuf map semantics are unordered.

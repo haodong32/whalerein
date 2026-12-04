@@ -57,12 +57,6 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	return data, nil
 }
 
-// OpenPostgres is retained only for explicit PostgreSQL migration fixtures.
-// Runtime configuration never selects it: an Access node always opens SQLite.
-func OpenPostgres(ctx context.Context, databaseURL string) (*Store, error) {
-	return openPostgres(ctx, databaseURL)
-}
-
 type sqliteDatabase struct {
 	db     *sql.DB
 	onBusy func()
@@ -526,6 +520,14 @@ var castPattern = regexp.MustCompile(`::(?:timestamptz|timestamp(?: with(?:out)?
 var intervalPattern = regexp.MustCompile(`(?i)interval\s+'([0-9]+)\s+(second|seconds|minute|minutes|hour|hours|day|days)'`)
 var anyPattern = regexp.MustCompile(`(?i)ANY\(\s*\$(\d+)\s*\)`)
 
+var rowLockPattern = regexp.MustCompile(`(?is)\s+FOR\s+(UPDATE|SHARE|NO\s+KEY\s+UPDATE)(\s+SKIP\s+LOCKED)?`)
+var skipLockedPattern = regexp.MustCompile(`(?i)\s+SKIP\s+LOCKED`)
+var updateAliasPattern = regexp.MustCompile(`(?i)\bUPDATE\s+([a-z_][a-z0-9_]*)\s+([a-z_][a-z0-9_]*)\s+SET\b`)
+var deleteAliasPattern = regexp.MustCompile(`(?i)\bDELETE\s+FROM\s+([a-z_][a-z0-9_]*)\s+([a-z_][a-z0-9_]*)\s+WHERE\b`)
+var greatestPattern = regexp.MustCompile(`(?i)GREATEST\(`)
+var leastPattern = regexp.MustCompile(`(?i)LEAST\(`)
+var wallClockPattern = regexp.MustCompile(`(?i)(now|clock_timestamp)\(\)`)
+
 // translateSQL maps the store's PostgreSQL-shaped SQL onto SQLite. It handles
 // the placeholder form, bool/time argument conversion and the small set of
 // PostgreSQL expressions used by the store.
@@ -593,20 +595,20 @@ func translateSQL(query string, args []any) (string, []any, error) {
 
 	// SQLite has no row locks; one serialized writer provides the same
 	// transaction boundary.
-	translated = regexp.MustCompile(`(?is)\s+FOR\s+(UPDATE|SHARE|NO\s+KEY\s+UPDATE)(\s+SKIP\s+LOCKED)?`).ReplaceAllString(translated, "")
-	translated = regexp.MustCompile(`(?i)\s+SKIP\s+LOCKED`).ReplaceAllString(translated, "")
+	translated = rowLockPattern.ReplaceAllString(translated, "")
+	translated = skipLockedPattern.ReplaceAllString(translated, "")
 	translated = castPattern.ReplaceAllString(translated, "")
-	translated = regexp.MustCompile(`(?i)\bUPDATE\s+([a-z_][a-z0-9_]*)\s+([a-z_][a-z0-9_]*)\s+SET\b`).ReplaceAllString(translated, "UPDATE $1 AS $2 SET")
+	translated = updateAliasPattern.ReplaceAllString(translated, "UPDATE $1 AS $2 SET")
 	// SQLite requires AS before a DELETE table alias.
-	translated = regexp.MustCompile(`(?i)\bDELETE\s+FROM\s+([a-z_][a-z0-9_]*)\s+([a-z_][a-z0-9_]*)\s+WHERE\b`).ReplaceAllString(translated, "DELETE FROM $1 AS $2 WHERE")
+	translated = deleteAliasPattern.ReplaceAllString(translated, "DELETE FROM $1 AS $2 WHERE")
 	// SQLite's UPDATE ... FROM does not resolve the target alias inside
 	// RETURNING, so strip only that qualified prefix.
 	if index := strings.LastIndex(strings.ToUpper(translated), "RETURNING"); index >= 0 {
 		translated = translated[:index] + strings.ReplaceAll(translated[index:], "r.", "")
 	}
-	translated = regexp.MustCompile(`(?i)GREATEST\(`).ReplaceAllString(translated, "max(")
-	translated = regexp.MustCompile(`(?i)LEAST\(`).ReplaceAllString(translated, "min(")
-	translated = regexp.MustCompile(`(?i)(now|clock_timestamp)\(\)`).ReplaceAllString(translated, "(unixepoch()*1000)")
+	translated = greatestPattern.ReplaceAllString(translated, "max(")
+	translated = leastPattern.ReplaceAllString(translated, "min(")
+	translated = wallClockPattern.ReplaceAllString(translated, "(unixepoch()*1000)")
 	translated = intervalPattern.ReplaceAllStringFunc(translated, func(match string) string {
 		parts := intervalPattern.FindStringSubmatch(match)
 		amount, _ := strconv.ParseInt(parts[1], 10, 64)
@@ -713,10 +715,11 @@ func normalizeArg(value any) any {
 //go:embed migrations_sqlite/*.sql
 var sqliteMigrationFS embed.FS
 
-// migrateSQLite applies the node-local schema once. A checksum change means an
-// older binary is starting against a newer local schema; it refuses instead of
-// running partial DDL.
-func (s *Store) migrateSQLite(ctx context.Context) error {
+// MigrateSQLite applies the node-local schema and its checksummed ledger.
+func (s *Store) MigrateSQLite(ctx context.Context) error {
+	if s == nil || !s.sqlite {
+		return errors.New("store: SQLite migration requires node-local storage")
+	}
 	if s == nil || s.db == nil {
 		return errors.New("store: no database")
 	}

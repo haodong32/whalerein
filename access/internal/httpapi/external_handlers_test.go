@@ -14,7 +14,6 @@ import (
 	"github.com/whalerein/whalerein/access/internal/broker"
 	"github.com/whalerein/whalerein/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/access/internal/external"
-	"github.com/whalerein/whalerein/access/internal/store"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"google.golang.org/protobuf/encoding/protojson"
 )
@@ -132,9 +131,9 @@ func TestEnrollHostEndpointMapsRefusals(t *testing.T) {
 		"proof":     {external.ErrProofInvalid, http.StatusForbidden},
 		"key":       {external.ErrKeyNotValid, http.StatusForbidden},
 		"disabled":  {external.ErrEnrollmentDisabled, http.StatusForbidden},
-		"conflict":  {store.ErrOperationConflict, http.StatusConflict},
+		"conflict":  {external.ErrOperationConflict, http.StatusConflict},
 		"stale":     {external.ErrStaleRevision, http.StatusConflict},
-		"missing":   {store.ErrNotFound, http.StatusNotFound},
+		"missing":   {external.ErrNotFound, http.StatusNotFound},
 		"internal":  {errors.New("boom"), http.StatusInternalServerError},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -212,7 +211,7 @@ func TestEnrollmentStatusKeepsReadyEnrollmentAcrossBrokerReconnect(t *testing.T)
 }
 
 func TestOperationStatusEndpointReportsRefusals(t *testing.T) {
-	fake := &fakeExternal{operationErr: store.ErrNotFound}
+	fake := &fakeExternal{operationErr: external.ErrNotFound}
 	server := newExternalFixture(t, fake)
 	recorder := doRequest(t, server.PublicHandler(), http.MethodGet, "/v1/operations/op-1", nil,
 		map[string]string{adminHeaderName: "Bearer admin-token"})

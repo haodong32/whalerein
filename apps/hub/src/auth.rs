@@ -117,11 +117,12 @@ impl AccountClient {
     }
 
     fn http_client(environment: CloudEnvironment) -> Result<Client, Error> {
+        // The Hub enables reqwest's native-root support. A local CA override
+        // below replaces those roots with the configured bundle.
         let mut builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(REQUEST_TIMEOUT)
-            .use_rustls_tls()
-            .tls_built_in_webpki_certs(false);
+            .use_rustls_tls();
         if environment == CloudEnvironment::Local {
             if let Some(path) = std::env::var_os(CA_ENV) {
                 let pem = std::fs::read(path).map_err(|_| Error::Protocol)?;
@@ -511,7 +512,7 @@ mod tests {
 
     #[tokio::test]
     async fn native_session_opens_browser_prompt_and_revalidates_bound_account() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut client = AccountClient::new(CloudEnvironment::Production, "host-test");
         client.api_origin = format!("http://{}", server.local_addr().unwrap()).into();
@@ -595,7 +596,7 @@ mod tests {
 
     #[tokio::test]
     async fn declines_untrusted_browser_url_before_presenting_prompt() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut client = AccountClient::new(CloudEnvironment::Production, "host-test");
         client.api_origin = format!("http://{}", server.local_addr().unwrap()).into();

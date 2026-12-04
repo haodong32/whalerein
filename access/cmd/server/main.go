@@ -30,7 +30,6 @@ import (
 	"github.com/whalerein/whalerein/access/internal/config"
 	"github.com/whalerein/whalerein/access/internal/control"
 	"github.com/whalerein/whalerein/access/internal/diagnostics"
-	"github.com/whalerein/whalerein/access/internal/events"
 	"github.com/whalerein/whalerein/access/internal/external"
 	"github.com/whalerein/whalerein/access/internal/httpapi"
 	"github.com/whalerein/whalerein/access/internal/line"
@@ -43,7 +42,6 @@ import (
 	"github.com/whalerein/whalerein/access/internal/route"
 	"github.com/whalerein/whalerein/access/internal/s3payload"
 	"github.com/whalerein/whalerein/access/internal/selfstatus"
-	"github.com/whalerein/whalerein/access/internal/serverready"
 	"github.com/whalerein/whalerein/access/internal/store"
 	"github.com/whalerein/whalerein/crypto/identity"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
@@ -171,7 +169,7 @@ type startupStoreOps struct {
 func defaultStartupStoreOps() startupStoreOps {
 	return startupStoreOps{
 		open:    store.Open,
-		migrate: func(ctx context.Context, db *store.Store) error { return db.Migrate(ctx) },
+		migrate: func(ctx context.Context, db *store.Store) error { return db.MigrateSQLite(ctx) },
 		close:   func(db *store.Store) { db.Close() },
 		cleanup: runCleanup,
 	}
@@ -303,7 +301,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	var (
 		storageService *payload.Service
 		objectBackend  relay.Backend
-		storageChecks  serverready.Storage
+		storageChecks  readinessStorage
 		storageEnabled bool
 	)
 	switch cfg.Storage.Backend {
@@ -508,7 +506,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	if err != nil {
 		return fmt.Errorf("query lane: %w", err)
 	}
-	service.SetQueryHandler(queryService)
 	relayService.SetQueryScopes(queryService)
 
 	selfStatusService, err := selfstatus.New(selfstatus.Dependencies{
@@ -520,7 +517,6 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	if err != nil {
 		return fmt.Errorf("self-status relay: %w", err)
 	}
-	service.SetSelfStatusHandler(selfStatusService)
 
 	requestDeps := requests.Dependencies{
 		Store:    db,
@@ -557,7 +553,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		return err
 	}
 
-	eventService, err := events.New(events.Dependencies{
+	eventService, err := broker.NewEventRouter(broker.EventRouterDependencies{
 		Admission: admissionService, Broker: service, Metrics: metrics, Masker: masker, Logger: logger,
 	})
 	if err != nil {
@@ -586,15 +582,11 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		return err
 	}
 
-	service.SetResultHandler(requestService.HandleHostResult)
-	service.SetEventHandler(eventService.Handle)
-	service.SetHostKeyHandler(authService.RememberHostAuthorizationKey)
-
 	readiness := diagnostics.NewReadiness()
 	// A ping-only check would keep a read-only replica or an exhausted pool in
 	// rotation. The write probe is a no-op transaction that proves writability.
 	readiness.Add("database", diagnostics.DatabaseReadiness(db))
-	serverready.AddChecks(readiness, service, presence, storageChecks)
+	addReadinessChecks(readiness, service, presence, storageChecks)
 
 	if cfg.Mode == "external" {
 		// Cloud mode has managed sessions and one explicit broker policy
@@ -650,14 +642,14 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	if err := routeService.Restore(ctx); err != nil {
 		logger.Warn("restore pending route operations failed", "error", err.Error())
 	}
-	service.SetReadyVerifier(func(ctx context.Context, hostID string, ready *whalereinv1.HostReady) error {
+	verifyReady := func(ctx context.Context, hostID string, ready *whalereinv1.HostReady) error {
 		if err := routeService.VerifyReady(ctx, hostID, ready); err != nil {
 			return err
 		}
 		return authService.RememberVerifiedReadiness(ctx, hostID, ready.GetRouteSignedAtUnixMs(),
 			identity.Signature(ready.GetRouteSignature(), ready.GetRoutePqSignature()))
-	})
-	service.SetReadyHandler(func(ctx context.Context, hostID string, ready *whalereinv1.HostReady) error {
+	}
+	handleReady := func(ctx context.Context, hostID string, ready *whalereinv1.HostReady) error {
 		return processHostReady(ctx, hostID, ready, routeService, db.SetHostDirectory,
 			authService.ReplayPendingRevocations,
 			func(ctx context.Context, hostID string) error {
@@ -666,7 +658,15 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 				}
 				return externalService.HandleHostReady(ctx, hostID)
 			}, logger)
-	})
+	}
+	if err := service.BindHandlers(broker.Handlers{
+		Result: requestService.HandleHostResult, Event: eventService.Handle,
+		Query: queryService, SelfStatus: selfStatusService,
+		VerifyReady: verifyReady, Ready: handleReady,
+		RememberKey: authService.RememberHostAuthorizationKey, Connected: lineManager.Reconcile,
+	}); err != nil {
+		return err
+	}
 
 	dependencies := httpapi.Dependencies{
 		SessionAuthorityRevision: cfg.External.SessionAuthorityRevision,
@@ -675,7 +675,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		Auth:                     authService,
 		Pairing:                  pairingService,
 		Requests:                 requestService,
-		Directory:                db,
+		Directory:                pairingService,
 		SelfStatus:               selfStatusService,
 		SelfStatusMaxBytes:       selfstatus.MaxRequestBytes,
 		Readiness:                readiness,
@@ -715,7 +715,7 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	// read/write bounds. Keep the bounds at least as large as the configured
 	// payload transfer timeout plus a small grace, without changing the
 	// behavior of any other route.
-	readTimeout, writeTimeout := serverready.HTTPTimeouts(
+	readTimeout, writeTimeout := httpTimeouts(
 		cfg.HTTP.ReadTimeout.D(), cfg.HTTP.WriteTimeout.D(), storageEnabled,
 		cfg.Storage.UploadTimeout.D(), cfg.Storage.ReadTimeout.D())
 
@@ -736,39 +736,55 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 		IdleTimeout:       cfg.HTTP.IdleTimeout.D(),
 	}
 
-	service.SetReadyHook(lineManager.Reconcile)
 	return runServices(ctx, publicServer, internalServer, publicListener, internalListener,
 		service.Run, requestService.Run, requestService.RunNotices,
 		func(runCtx context.Context) error {
 			return runLine(runCtx, lineManager, cfg, logger)
 		},
 		func(runCtx context.Context) {
-			startControlReporter(runCtx, controlClient)
-			go routeService.ReconcileLoop(runCtx, 10*time.Second)
+			var background sync.WaitGroup
+			background.Go(func() { runControlReporter(runCtx, controlClient) })
+			background.Go(func() { routeService.ReconcileLoop(runCtx, 10*time.Second) })
 			var publisher authority.Publisher
 			if externalService != nil {
 				publisher = externalService
 			}
-			startAuthorityWorker(runCtx, controlClient, db, routeService, publisher, authorityPublications, cfg, logger)
+			background.Go(func() {
+				runAuthorityWorker(runCtx, controlClient, db, routeService, publisher, authorityPublications, cfg, logger)
+			})
 			if storageEnabled {
-				go relay.RunObjectStorage(runCtx, storageWorker(storageService, relayService), stager, cfg.Storage.CleanupInterval.D(), logger)
+				background.Go(func() {
+					relay.RunObjectStorage(runCtx, storageWorker(storageService, relayService), stager, cfg.Storage.CleanupInterval.D(), logger)
+				})
 			}
 			// Transient query waiters are bounded by their own deadline even
 			// when no result and no disconnect ever arrives.
-			go func() {
-				ticker := time.NewTicker(time.Second)
-				defer ticker.Stop()
-				for {
-					select {
-					case <-runCtx.Done():
-						return
-					case <-ticker.C:
-						queryService.Sweep()
-					}
-				}
-			}()
-			ops.cleanup(runCtx, db, cfg.Cleanup.Interval.D(), cfg.Cleanup.PairingTokenRetention.D(), cfg.Storage.FenceRetention.D(), logger, metrics)
+			sweeps := []func(){func() { queryService.Sweep() }}
+			if externalService != nil {
+				sweeps = append(sweeps, externalService.SweepSessionProofs)
+			}
+			background.Go(func() { runExpirySweep(runCtx, time.Second, sweeps...) })
+			background.Go(func() {
+				ops.cleanup(runCtx, db, cfg.Cleanup.Interval.D(), cfg.Cleanup.PairingTokenRetention.D(), cfg.Storage.FenceRetention.D(), logger, metrics)
+			})
+			background.Go(func() { lineManager.RunPairingPolicy(runCtx) })
+			background.Wait()
 		}, logger, 10*time.Second)
+}
+
+func runExpirySweep(ctx context.Context, interval time.Duration, sweeps ...func()) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			for _, sweep := range sweeps {
+				sweep()
+			}
+		}
+	}
 }
 
 func authorityPublicKey(trust external.Trust) []byte {
@@ -778,7 +794,7 @@ func authorityPublicKey(trust external.Trust) []byte {
 	return trust.Keys[0].PublicKey
 }
 
-func startAuthorityWorker(ctx context.Context, client *control.Client, db *store.Store,
+func runAuthorityWorker(ctx context.Context, client *control.Client, db *store.Store,
 	routes *route.Service, publisher authority.Publisher, publications *authority.Tracker,
 	cfg config.Config, logger *slog.Logger) {
 	if client == nil || cfg.External.SessionEnvironment == "" {
@@ -793,7 +809,7 @@ func startAuthorityWorker(ctx context.Context, client *control.Client, db *store
 		NodeID:       cfg.External.NodeID, Incarnation: cfg.External.Incarnation,
 		Environment: cfg.External.SessionEnvironment, Logger: logger,
 	}
-	go worker.Run(ctx)
+	worker.Run(ctx)
 }
 
 func pendingRoutes(service *route.Service) float64 {
@@ -848,12 +864,12 @@ func processHostReady(ctx context.Context, hostID string, ready *whalereinv1.Hos
 	return errors.Join(revocationErr, enrollmentErr, routeErr)
 }
 
-// startControlReporter starts the node heartbeat when Central is configured.
-func startControlReporter(ctx context.Context, client *control.Client) {
+// runControlReporter reports the node heartbeat until cancellation.
+func runControlReporter(ctx context.Context, client *control.Client) {
 	if client == nil {
 		return
 	}
-	go client.Run(ctx, control.DefaultInterval)
+	client.Run(ctx, control.DefaultInterval)
 }
 
 // runServices owns server and worker shutdown after resources are initialized.
@@ -898,7 +914,7 @@ func runServices(ctx context.Context, publicServer, internalServer *http.Server,
 			logger.Warn("line loop stopped", "error", err.Error())
 		}
 	}()
-	go cleanup(runCtx)
+	workers.Go(func() { cleanup(runCtx) })
 
 	var runErr error
 	select {
@@ -914,7 +930,7 @@ func runServices(ctx context.Context, publicServer, internalServer *http.Server,
 		internalServer.Shutdown(shutdownCtx),
 	)
 	cancel()
-	waitWithTimeout(&workers, 10*time.Second)
+	workers.Wait()
 	if runErr != nil {
 		return runErr
 	}

@@ -32,8 +32,14 @@ func (s *Server) handleSessionProof(w http.ResponseWriter, r *http.Request, para
 		s.writeError(w, r, err)
 		return
 	}
+	data, err := readBoundedJSONBody(w, r, 16*1024)
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	var body sessionProofBody
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&body); err != nil {
+	if err := json.Unmarshal(data, &body); err != nil || !validResourceID(params["session_id"]) ||
+		!validResourceID(body.HostID) || !validResourceID(body.DeviceID) || !validResourceID(body.ChannelID) {
 		s.writeError(w, r, errInvalidBody)
 		return
 	}
@@ -51,7 +57,7 @@ func (s *Server) handleSessionProof(w http.ResponseWriter, r *http.Request, para
 	}
 	err = service.RegisterSessionProof(r.Context(), params["session_id"], credential, proof)
 	if err != nil {
-		s.writeError(w, r, err)
+		s.writeError(w, r, classifyExternal(err))
 		return
 	}
 	s.writeJSON(w, http.StatusOK, map[string]string{"state": "accepted"})

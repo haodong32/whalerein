@@ -7,7 +7,7 @@
 // protobufjs is resolved from the repository root so
 // regeneration works offline without a global install.
 
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
+import { writeFileSync, mkdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, resolve } from 'node:path'
 
@@ -26,9 +26,8 @@ try {
   process.exit(3)
 }
 
-const source = readFileSync(protoPath, 'utf8')
-const parsed = protobuf.parse(source, { keepCase: true })
-const json = parsed.root.toJSON({ keepComments: false })
+const root = new protobuf.Root().loadSync(protoPath, { keepCase: true })
+const json = root.toJSON({ keepComments: false })
 
 mkdirSync(dirname(outPath), { recursive: true })
 writeFileSync(outPath, JSON.stringify(json, null, 2) + '\n')

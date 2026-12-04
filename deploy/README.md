@@ -52,21 +52,23 @@ and installs the returned policy for that connection. Access manages policy,
 presence snapshots and targeted disconnects over the private
 `$CONTROL/whalerein/v1` topic and receives ordered connection notifications on
 `whalerein/v1/control/events`. The internal Access MQTT identity authenticates
-locally against `WHALEREIN_BROKER_PASSWORD`, so startup and recovery never depend
+locally against `WHALEREIN_BROKER_PASSWORD`. Set a private
+`WHALEREIN_INTERNAL_TOKEN` shared by Access and the broker for HTTP policy
+validation. Startup and recovery of the internal MQTT identity never depend
 on Access's own HTTP listener. Policy validity is 15 s and Access refreshes it
 every 5 s; a lost control path therefore fails closed instead of serving stale
 authority.
 
 ```bash
 cp deploy/.env.example deploy/.env   # edit the placeholders first; .env is untracked
-docker compose -f deploy/compose/stack.yaml up -d --build
-docker compose -f deploy/compose/stack.yaml ps
+docker compose --env-file deploy/.env -f deploy/compose/stack.yaml up -d --build
+docker compose --env-file deploy/.env -f deploy/compose/stack.yaml ps
 curl -sS http://127.0.0.1:8080/readyz
 ```
 
 Compose owns server-stack lifecycle. Run `up -d --build` to check current image
 inputs through Docker's build cache. For native Access debugging, start only
-Mosquitto with `docker compose -f deploy/compose/stack.yaml up -d mosquitto` and
+Mosquitto with `docker compose --env-file deploy/.env -f deploy/compose/stack.yaml up -d mosquitto` and
 follow [Access development](../access/README.md). Project processes are not
 started by the repository task tool.
 
@@ -81,7 +83,7 @@ Mosquitto MQTT   127.0.0.1:1883
 Stop the stack while preserving the SQLite data volume (broker state is disposable):
 
 ```bash
-docker compose -f deploy/compose/stack.yaml down
+docker compose --env-file deploy/.env -f deploy/compose/stack.yaml down
 ```
 
 `down` keeps the named data and payload volumes. The payload volume is
@@ -100,8 +102,8 @@ sessions and temporary ciphertext metadata. Access opens the file named by
 checksum before `/readyz` turns green.
 
 ```bash
-docker compose -f deploy/compose/stack.yaml up -d
-docker compose -f deploy/compose/stack.yaml stop access
+docker compose --env-file deploy/.env -f deploy/compose/stack.yaml up -d
+docker compose --env-file deploy/.env -f deploy/compose/stack.yaml stop access
 ```
 
 ## Mosquitto
@@ -158,7 +160,6 @@ sharing the stack. Development defaults remain in
 ```bash
 curl --fail --silent --show-error http://127.0.0.1:8080/healthz
 curl --fail --silent --show-error http://127.0.0.1:8080/readyz
-pg_isready -h 127.0.0.1 -p 55432
 ```
 
 `/healthz` reports process liveness. `/readyz` additionally requires the SQLite

@@ -62,7 +62,7 @@ struct ProtocolCompatibilityTests {
 
         await app.bootstrapConversation()
 
-        #expect(app.rootState == .incompatible(hostId: "studio-mac", version: "2"))
+        #expect(app.rootState == .incompatible(hostId: "studio-mac", version: newer.protocolVersion))
         #expect(app.conversation == nil)
         #expect(app.selectedHostId == "studio-mac")
     }
@@ -129,7 +129,7 @@ struct ProtocolCompatibilityTests {
         app.showSwitcher = true
         await app.selectHostInSwitcher("travel-laptop")
 
-        #expect(app.rootState == .incompatible(hostId: "travel-laptop", version: "2"))
+        #expect(app.rootState == .incompatible(hostId: "travel-laptop", version: newer.protocolVersion))
         #expect(app.conversation == nil)
         #expect(!app.isOfflineCached)
     }

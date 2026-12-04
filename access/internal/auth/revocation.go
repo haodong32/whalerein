@@ -27,7 +27,7 @@ func (s *Service) RevokeDevice(ctx context.Context, deviceID string) error {
 	at := s.now()
 	grants, err := s.store.ListDeviceGrants(ctx, deviceID)
 	if err != nil {
-		return fmt.Errorf("revoke device: %w", err)
+		return fmt.Errorf("revoke device: %w", mapStoreError(err))
 	}
 	scope := store.RevocationScope{DeviceID: deviceID, DeviceWide: true}
 	current := true
@@ -37,7 +37,7 @@ func (s *Service) RevokeDevice(ctx context.Context, deviceID string) error {
 		}
 		enrollmentGeneration, err := s.currentEnrollmentGeneration(ctx, grant.HostID)
 		if err != nil {
-			return fmt.Errorf("revoke device: %w", err)
+			return fmt.Errorf("revoke device: %w", mapStoreError(err))
 		}
 		if enrollmentGeneration > grant.EnrollmentGeneration {
 			// This grant belongs to a superseded enrollment. It is not part of
@@ -56,9 +56,10 @@ func (s *Service) RevokeDevice(ctx context.Context, deviceID string) error {
 	}
 	// Fence every realtime admission before the durable write.
 	s.admission.DenyDevice(deviceID)
+	defer s.admission.CompleteDeviceRevoke(deviceID)
 	hostIDs, exists, err := s.store.RevokeDeviceGrants(ctx, deviceID, at)
 	if err != nil {
-		return fmt.Errorf("revoke device: %w", err)
+		return fmt.Errorf("revoke device: %w", mapStoreError(err))
 	}
 	if !exists {
 		return ErrNotFound
@@ -79,11 +80,11 @@ func (s *Service) RevokeDevice(ctx context.Context, deviceID string) error {
 			if errors.Is(err, store.ErrNotFound) {
 				continue
 			}
-			return fmt.Errorf("revoke device: %w", err)
+			return fmt.Errorf("revoke device: %w", mapStoreError(err))
 		}
 		enrollmentGeneration, err := s.currentEnrollmentGeneration(ctx, hostID)
 		if err != nil {
-			return fmt.Errorf("revoke device: %w", err)
+			return fmt.Errorf("revoke device: %w", mapStoreError(err))
 		}
 		if enrollmentGeneration > grant.EnrollmentGeneration {
 			continue
@@ -101,13 +102,12 @@ func (s *Service) RevokeDevice(ctx context.Context, deviceID string) error {
 	for hostID := range scopedHosts {
 		s.admission.Deny(hostID, deviceID)
 	}
-	s.admission.CompleteDeviceRevoke(deviceID)
 	sort.Slice(scope.Grants, func(i, j int) bool { return scope.Grants[i].HostID < scope.Grants[j].HostID })
 	if current {
 		scope = s.freezeGrantConnections(scope, deviceID)
 	}
 	if _, err := s.enforcer.RevokeDevice(ctx, scope); err != nil {
-		return fmt.Errorf("revoke device policy: %w", err)
+		return fmt.Errorf("revoke device policy: %w", mapStoreError(err))
 	}
 
 	s.logger.Info("revocation committed", "source", "device_request", "trace_id", diagnostics.TraceID(ctx), "device", s.masker.Device(deviceID), "count", len(hostIDs), "revoked_at_unix_ms", at.UnixMilli())
@@ -116,7 +116,7 @@ func (s *Service) RevokeDevice(ctx context.Context, deviceID string) error {
 			continue
 		}
 		if err := s.notifyRevokedGrant(ctx, hostID, deviceID); err != nil {
-			return err
+			return mapStoreError(err)
 		}
 	}
 	return nil

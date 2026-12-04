@@ -3,9 +3,12 @@ package com.whalerein.android.corebridge.secret
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
+import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.security.ProviderException
 import java.security.SecureRandom
 import java.security.UnrecoverableKeyException
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -26,22 +29,15 @@ class AndroidKeystoreCrypto(
     @Volatile
     private var cached: SecretKey? = null
 
-    override fun encrypt(plaintext: ByteArray): ByteArray {
-        val key = key()
+    override fun encrypt(plaintext: ByteArray): ByteArray = withKey { key ->
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, key)
-        val iv = cipher.iv
-        val ciphertext = cipher.doFinal(plaintext)
-        return ByteArray(iv.size + ciphertext.size).also { output ->
-            System.arraycopy(iv, 0, output, 0, iv.size)
-            System.arraycopy(ciphertext, 0, output, iv.size, ciphertext.size)
-        }
+        cipher.iv + cipher.doFinal(plaintext)
     }
 
     override fun decrypt(ciphertext: ByteArray): ByteArray {
         if (ciphertext.size <= IV_BYTES) throw IllegalArgumentException("truncated ciphertext")
-        val key = key()
-        return try {
+        return withKey { key ->
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(
                 Cipher.DECRYPT_MODE,
@@ -49,12 +45,25 @@ class AndroidKeystoreCrypto(
                 GCMParameterSpec(TAG_BITS, ciphertext, 0, IV_BYTES),
             )
             cipher.doFinal(ciphertext, IV_BYTES, ciphertext.size - IV_BYTES)
-        } catch (_: KeyPermanentlyInvalidatedException) {
-            cached = null
-            throw KeyInvalidatedException()
-        } catch (error: UnrecoverableKeyException) {
-            cached = null
-            throw KeyInvalidatedException()
+        }
+    }
+
+    private inline fun <T> withKey(operation: (SecretKey) -> T): T {
+        val key = key()
+        return try {
+            operation(key)
+        } catch (error: AEADBadTagException) {
+            // Authentication failure belongs to the ciphertext, not the key.
+            throw error
+        } catch (error: Exception) {
+            if (error !is GeneralSecurityException && error !is ProviderException) throw error
+            synchronized(lock) {
+                if (cached === key) cached = null
+            }
+            if (error is KeyPermanentlyInvalidatedException || error is UnrecoverableKeyException) {
+                throw KeyInvalidatedException()
+            }
+            throw CryptoUnavailableException()
         }
     }
 

@@ -3,6 +3,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { createConnection } from 'node:net'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
+import { MAX_CONNECTIONS } from './constants.js'
 
 const PIPE_BASE = '\\\\.\\pipe\\dsh-app-server-'
 const START_TIMEOUT = 5000
@@ -38,6 +39,7 @@ export async function startWindowsPipe({ directory, id, incarnation, accept }) {
   }
 
   function connect(slot) {
+    if (sockets.size >= MAX_CONNECTIONS) return
     const socket = createConnection(PIPE_BASE + `internal-${incarnation}-${slot}`)
     const proof = Buffer.alloc(key.length)
     let offset = 0

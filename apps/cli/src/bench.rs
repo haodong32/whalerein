@@ -57,7 +57,7 @@ pub(crate) struct FileOutlet {
     writer: Mutex<Option<JoinHandle<()>>>,
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(feature = "bench"), allow(dead_code))]
 impl FileOutlet {
     fn start(path: &Path, capacity: usize, byte_cap: u64) -> std::io::Result<Arc<Self>> {
         let mut options = OpenOptions::new();
@@ -247,7 +247,7 @@ pub(crate) struct BenchSetup {
     reason: Option<String>,
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(feature = "bench"), allow(dead_code))]
 impl BenchSetup {
     /// Production composition: never fails the CLI. Malformed capture settings
     /// leave the disabled path and record a local reason.
@@ -386,7 +386,7 @@ pub(crate) struct WriteStamps {
     bench: Arc<BenchContext>,
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(feature = "bench"), allow(dead_code))]
 impl WriteStamps {
     pub(crate) fn new(bench: Arc<BenchContext>) -> Self {
         Self { bench }

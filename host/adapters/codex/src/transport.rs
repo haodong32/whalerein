@@ -15,12 +15,13 @@ use async_trait::async_trait;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{ChildStderr, ChildStdin};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{client_async, WebSocketStream};
+use whalerein_adapter_jsonrpc::{read_line, FrameError};
 
 /// Refuse frames larger than this instead of growing without bound.
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -108,14 +109,17 @@ impl<R: AsyncRead + Unpin + Send> LineReader<R> {
 #[async_trait]
 impl<R: AsyncRead + Unpin + Send> JsonReader for LineReader<R> {
     async fn read(&mut self) -> Result<Option<Value>, TransportError> {
-        let mut line = String::new();
-        let read = self.lines.read_line(&mut line).await?;
-        if read == 0 {
+        let Some(bytes) = read_line(&mut self.lines, MAX_FRAME_BYTES)
+            .await
+            .map_err(|error| match error {
+                FrameError::Io(error) => TransportError::from(error),
+                FrameError::TooLarge => TransportError::Protocol("frame exceeds limit".into()),
+            })?
+        else {
             return Ok(None);
-        }
-        if line.len() > MAX_FRAME_BYTES {
-            return Err(TransportError::Protocol("frame exceeds limit".into()));
-        }
+        };
+        let line = String::from_utf8(bytes)
+            .map_err(|_| TransportError::Io("stream did not contain valid UTF-8".into()))?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             return Ok(None);

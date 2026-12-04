@@ -216,15 +216,11 @@ async fn every_routed_operation_reaches_the_adapter_and_returns_typed_results() 
         .dispatch(&device(PHONE), models_op(&session, "op-models-again"))
         .await
         .expect("models");
-    assert_eq!(
-        models
-            .result
-            .as_ref()
-            .and_then(|value| value.get("models"))
-            .and_then(|value| value.as_array())
-            .map(Vec::len),
-        Some(1)
-    );
+    let catalog: whalerein_hub::ModelCatalog =
+        serde_json::from_value(models.result.expect("model catalog")).unwrap();
+    assert_eq!(catalog.groups.len(), 1);
+    assert_eq!(catalog.groups[0].id, "synthetic");
+    assert_eq!(catalog.groups[0].models[0].id, "synthetic-model");
     let sessions = fixture
         .hub
         .dispatch(
@@ -588,7 +584,7 @@ async fn discovery_and_attachment_failures_are_typed_and_do_not_leak_paths() {
     assert!(matches!(
         Hub::open(HubConfig {
             state_dir: dir.path().to_path_buf(),
-            protocol_version: 1,
+            protocol_version: whalerein_hub::CURRENT_PROTOCOL_VERSION + 1,
         }),
         Err(HubError::ProtocolMismatch { .. })
     ));

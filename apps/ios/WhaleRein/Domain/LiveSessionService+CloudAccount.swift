@@ -10,8 +10,7 @@ import WhaleReinMobile
 
 extension LiveSessionService: CloudAccountService {
     func cloudAuthStart() async throws -> CloudAuthAttempt {
-        let core = self.core
-        let view = try await call { try core.cloudAuthStart() }
+        let view = try await call { core in try core.cloudAuthStart() }
         guard let url = URL(string: view.url), !view.attemptId.isEmpty else {
             throw SessionServiceError(.unavailable)
         }
@@ -19,21 +18,18 @@ extension LiveSessionService: CloudAccountService {
     }
 
     func cloudAuthComplete(callbackURL: URL) async throws -> CloudAccount {
-        let core = self.core
-        let view = try await call {
+        let view = try await call { core in
             try core.cloudAuthComplete(callbackUrl: callbackURL.absoluteString)
         }
         return Self.map(account: view)
     }
 
     func cloudAuthCancel() async {
-        let core = self.core
-        _ = try? await call { try core.cloudAuthCancel() }
+        _ = try? await call { core in try core.cloudAuthCancel() }
     }
 
     func cloudStatus() async throws -> CloudAccountStatus {
-        let core = self.core
-        let view = try await call { try core.cloudStatus() }
+        let view = try await call { core in try core.cloudStatus() }
         return CloudAccountStatus(
             account: view.account.map(Self.map(account:)),
             logoutPending: view.logoutPending
@@ -41,18 +37,15 @@ extension LiveSessionService: CloudAccountService {
     }
 
     func cloudRefreshStatus() async throws -> CloudAccount {
-        let core = self.core
-        return Self.map(account: try await call { try core.cloudRefreshStatus() })
+        return Self.map(account: try await call { core in try core.cloudRefreshStatus() })
     }
 
     func cloudSignOut() async throws -> Bool {
-        let core = self.core
-        return try await call { try core.cloudSignOut() }
+        return try await call { core in try core.cloudSignOut() }
     }
 
     func cloudAccountSessions() async throws -> [CloudAccountSession] {
-        let core = self.core
-        let views = try await call { try core.cloudAccountSessions() }
+        let views = try await call { core in try core.cloudAccountSessions() }
         return views.map { view in
             CloudAccountSession(
                 sessionId: view.sessionId,
@@ -64,20 +57,17 @@ extension LiveSessionService: CloudAccountService {
     }
 
     func cloudRevokeSession(id: String) async throws -> CloudAccountSessionState {
-        let core = self.core
-        let state = try await call { try core.cloudRevokeSession(sessionId: id) }
+        let state = try await call { core in try core.cloudRevokeSession(sessionId: id) }
         return CloudAccountSessionState(rawValue: state) ?? .pending
     }
 
     func cloudRevokeAllSessions() async throws -> CloudAccountSessionState {
-        let core = self.core
-        let state = try await call { try core.cloudRevokeAllSessions() }
+        let state = try await call { core in try core.cloudRevokeAllSessions() }
         return CloudAccountSessionState(rawValue: state) ?? .pending
     }
 
     func cloudHosts() async throws -> [CloudDirectoryHost] {
-        let core = self.core
-        let views = try await call { try core.cloudHosts() }
+        let views = try await call { core in try core.cloudHosts() }
         return views.map { view in
             CloudDirectoryHost(
                 hostId: view.hostId,
@@ -98,8 +88,7 @@ extension LiveSessionService: CloudAccountService {
     }
 
     func connectCloud(hostId: String) async throws -> CloudConnectResult {
-        let core = self.core
-        let view = try await call { try core.connectCloud(hostId: hostId) }
+        let view = try await call { core in try core.connectCloud(hostId: hostId) }
         // Core returned only after the grant was confirmed and recovery state
         // was persisted. The access URL is deliberately not mapped.
         return CloudConnectResult(

@@ -9,24 +9,20 @@ import WhaleReinMobile
 
 extension LiveSessionService: InstanceStatusService {
     func instanceStatus() async throws -> InstanceStatus {
-        let core = self.core
-        let view = try await call { try core.status() }
+        let view = try await call { core in try core.status() }
         return Self.map(status: view)
     }
 
     func defaultHost() async throws -> String? {
-        let core = self.core
-        return try await call { try core.defaultHost() }
+        return try await call { core in try core.defaultHost() }
     }
 
     func selectDefaultHost(hostId: String) async throws {
-        let core = self.core
-        try await call { try core.selectDefaultHost(hostId: hostId) }
+        try await call { core in try core.selectDefaultHost(hostId: hostId) }
     }
 
     func currentCloudSessionId() async throws -> String? {
-        let core = self.core
-        return try await call { try core.currentCloudSessionId() }
+        return try await call { core in try core.currentCloudSessionId() }
     }
 
     private static func map(status view: ClientStatusView) -> InstanceStatus {

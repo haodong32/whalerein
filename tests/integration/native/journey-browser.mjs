@@ -15,7 +15,7 @@ let stage = 'launch'
 let browser
 let page
 try {
-  browser = await chromium.launch({ headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] })
+  browser = await chromium.launch({ headless: true, executablePath: process.env.WHALEREIN_CHROMIUM_PATH || undefined, args: ['--no-sandbox', '--disable-dev-shm-usage'] })
   const context = await browser.newContext({ locale: 'en-US', viewport: { width: 1280, height: 900 } })
   page = await context.newPage()
   page.setDefaultTimeout(15000)

@@ -1,4 +1,4 @@
-use super::test_support::{core, key};
+use super::test_support::{authorize_extra_host, core, key};
 use super::*;
 use crate::api::test_support::FakeAccess;
 use crate::api::OnlineStatus;
@@ -310,12 +310,7 @@ async fn routing_requires_live_unique_match_across_authorized_hosts() {
         .await
         .unwrap();
     access.host.lock().unwrap().extra_host = true;
-    let mut config = core.current_config().unwrap();
-    config
-        .host_fingerprints
-        .insert("host-2".into(), config.host_fingerprint.clone().unwrap());
-    core.config_store().save(&config).unwrap();
-    *core.config.write().unwrap() = Some(config);
+    authorize_extra_host(&core);
     assert!(matches!(
         core.session_key("session-1").await,
         Err(CoreError::Conflict(_))

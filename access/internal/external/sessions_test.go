@@ -19,6 +19,10 @@ type sessionFixture struct {
 	refusal     error
 }
 
+func (*sessionFixture) DeviceSessionHosts(context.Context, store.DeviceSession) (map[string]bool, error) {
+	return nil, nil
+}
+
 func (f *sessionFixture) InstallDeviceSession(_ context.Context, permission store.DeviceSession) error {
 	f.current = permission
 	return f.refusal

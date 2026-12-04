@@ -2,6 +2,7 @@ package com.whalerein.android.platform.applinks
 
 import android.content.Intent
 import android.net.Uri
+import com.whalerein.android.BuildConfig
 import com.whalerein.android.state.access.ExternalTarget
 import com.whalerein.android.state.core.DiagnosticEvent
 import com.whalerein.android.state.core.DiagnosticLevel
@@ -98,10 +99,10 @@ class AppLinkRouter(private val diagnostics: DiagnosticSink) {
         const val EXTRA_SESSION_ID = "com.whalerein.android.extra.SESSION_ID"
         const val EXTRA_ITEM_ID = "com.whalerein.android.extra.ITEM_ID"
         private const val CALLBACK_PATH = "/client/android/callback"
-        private val allowedHosts = setOf(
-            "app.whalerein.test",
-            "app.staging.whalerein.com",
-            "app.whalerein.com",
-        )
+        private val allowedHosts = buildSet {
+            add("app.staging.whalerein.com")
+            add("app.whalerein.com")
+            if (BuildConfig.DEBUG) add("app.whalerein.test")
+        }
     }
 }

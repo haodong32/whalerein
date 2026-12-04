@@ -57,6 +57,11 @@ storage:
     session_token: "${WHALEREIN_S3_SESSION_TOKEN:-}"
 ```
 
+Hub defaults to a 16,776,896-byte plaintext cap so the encrypted attachment,
+including its STREAM frames, fits that Access object limit. Set
+`WHALEREIN_ATTACHMENT_MAX_BYTES` for deployments with a different limit and
+allow 20 bytes per frame, including the final frame.
+
 `storage.retention` must be at least the Host attachment object TTL. The Host
 default is 12h; `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS` accepts 60s through 7d and
 rejects anything outside that range (falling back to the default with a
@@ -253,7 +258,7 @@ and must not be reported as Linux CI evidence until it does.
 | Downloads fail after a cache hit; verify logs `missing` | Provider object deleted/expired, lifecycle policy shorter than Access retention, or a wrong prefix | Check bucket lifecycle and prefix. The Host should re-upload automatically; if it does not, collect Host verify metrics/logs. |
 | Verify returns `403` | Wrong credentials, bucket policy, or a device requesting another device's object | Check the policy actions above. Device objects are device-scoped; a foreign device must get `403`, not a successful plan. |
 | Reserve returns `400 expiry exceeds the node retention` | Host TTL/expiry larger than `storage.retention` | Raise `storage.retention` or lower `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS`. |
-| Reserve returns `400` size/quota | `max_object_bytes`, `max_host_bytes`, `max_node_bytes`, `max_objects` | Compare ciphertext bytes (plaintext + 20-byte final frame) with the configured limit. |
+| Reserve returns `400` size/quota | `max_object_bytes`, `max_host_bytes`, `max_node_bytes`, `max_objects` | Compare ciphertext bytes (plaintext plus 20 bytes per STREAM frame, including the final frame) with the configured limit. |
 | `PathStyleDomainForbidden` | `force_path_style: true` against COS | Set it to `false` and use the regional COS endpoint. |
 | `403` on a signed part URL | Part URL expired (`presign_ttl`) or clock skew | Re-open the attachment; check NTP. A retry should get a fresh plan without a new reservation. |
 | Incomplete multipart uploads accumulate | Host killed mid-upload, or cleanup/reconciliation not running | List multipart uploads under the prefix; confirm `AbortMultipartUpload` permission and `cleanup_interval`/`upload_timeout`. |

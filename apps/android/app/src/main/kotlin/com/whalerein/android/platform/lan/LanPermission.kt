@@ -6,6 +6,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import com.whalerein.android.platform.ActivityResultWaiter
 import com.whalerein.android.state.access.LanPermissionState
 import com.whalerein.android.state.access.PairingPort
 import com.whalerein.android.state.access.StandaloneTarget
@@ -15,8 +16,10 @@ import com.whalerein.android.state.core.DiagnosticLevel
 import com.whalerein.android.state.core.DiagnosticSink
 import com.whalerein.android.state.core.InstanceId
 import com.whalerein.android.state.core.Outcome
+import java.net.InetAddress
 import java.net.URI
-import kotlinx.coroutines.CompletableDeferred
+import java.net.URISyntaxException
+import java.net.UnknownHostException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -38,55 +41,29 @@ class ActivityLanPermission(
     private val activity: ComponentActivity,
     private val diagnostics: DiagnosticSink,
 ) : LanPermissionGateway {
-    private var pending: CompletableDeferred<LanPermissionState>? = null
-    private var asked = false
+    private val pending = ActivityResultWaiter<LanPermissionState>()
+    private var lastPermission: LanPermissionState = LanPermissionState.Unknown
 
     private val launcher: ActivityResultLauncher<String> =
         activity.registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            val deferred = synchronized(this) {
-                val current = pending
-                pending = null
-                asked = true
-                current
-            }
-            if (granted) {
-                emit("lan_permission_granted")
-                deferred?.complete(LanPermissionState.Granted)
-            } else {
-                val state = if (activity.shouldShowRequestPermissionRationale(PERMISSION)) {
-                    LanPermissionState.Denied
-                } else {
-                    LanPermissionState.Denied
-                }
-                emit("lan_permission_denied")
-                deferred?.complete(state)
-            }
+            lastPermission = if (granted) LanPermissionState.Granted else LanPermissionState.Denied
+            emit(if (granted) "lan_permission_granted" else "lan_permission_denied")
+            pending.complete(lastPermission)
         }
 
-    override suspend fun state(): LanPermissionState {
-        if (!permissionExists()) return LanPermissionState.NotRequired
-        val granted = ContextCompat.checkSelfPermission(activity, PERMISSION) ==
-            PackageManager.PERMISSION_GRANTED
-        if (granted) return LanPermissionState.Granted
-        return if (asked) LanPermissionState.Revoked else LanPermissionState.Unknown
+    override suspend fun state(): LanPermissionState = withContext(Dispatchers.Main.immediate) {
+        if (!permissionExists()) return@withContext LanPermissionState.NotRequired
+        if (ContextCompat.checkSelfPermission(activity, PERMISSION) == PackageManager.PERMISSION_GRANTED) {
+            lastPermission = LanPermissionState.Granted
+        } else if (lastPermission == LanPermissionState.Granted) {
+            lastPermission = LanPermissionState.Revoked
+        }
+        lastPermission
     }
 
-    override suspend fun request(): LanPermissionState {
-        if (!permissionExists()) return LanPermissionState.NotRequired
-        if (ContextCompat.checkSelfPermission(activity, PERMISSION) ==
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            return LanPermissionState.Granted
-        }
-        val deferred = CompletableDeferred<LanPermissionState>()
-        synchronized(this) {
-            if (pending != null) return LanPermissionState.Unknown
-            pending = deferred
-        }
-        withContext(Dispatchers.Main.immediate) {
-            launcher.launch(PERMISSION)
-        }
-        return deferred.await()
+    override suspend fun request(): LanPermissionState = when (val current = state()) {
+        LanPermissionState.NotRequired, LanPermissionState.Granted -> current
+        else -> pending.launch { launcher.launch(PERMISSION) } ?: LanPermissionState.Unknown
     }
 
     private fun permissionExists(): Boolean = Build.VERSION.SDK_INT >= LOCAL_NETWORK_API
@@ -135,26 +112,32 @@ class LanAwarePairingPort(
         return lan.request()
     }
 
-    internal fun isPrivateTarget(url: String): Boolean = try {
-        val host = URI(url).host?.lowercase() ?: return false
-        host == "localhost" ||
-            host == "::1" ||
-            host.endsWith(".local") ||
-            host.startsWith("127.") ||
-            host.startsWith("10.") ||
-            isPrivate172(host) ||
-            host.startsWith("192.168.") ||
-            host.startsWith("169.254.") ||
-            host.startsWith("fe80:") ||
-            host.startsWith("fc") ||
-            host.startsWith("fd")
-    } catch (_: Exception) {
-        false
-    }
+    internal fun isPrivateTarget(url: String): Boolean {
+        val host = try {
+            URI(url).host?.lowercase()?.removeSurrounding("[", "]")
+        } catch (_: URISyntaxException) {
+            null
+        } ?: return false
 
-    private fun isPrivate172(host: String): Boolean {
-        if (!host.startsWith("172.")) return false
-        val second = host.removePrefix("172.").substringBefore('.').toIntOrNull() ?: return false
-        return second in 16..31
+        if (host == "localhost" || host.endsWith(".local")) return true
+        if (':' in host) {
+            // URI has already validated the IPv6 literal. Strip the interface
+            // scope since classification depends only on the address bytes.
+            val address = try {
+                InetAddress.getByName(host.substringBefore('%'))
+            } catch (_: UnknownHostException) {
+                return false
+            }
+            return address.isLoopbackAddress || address.isLinkLocalAddress || address.isSiteLocalAddress ||
+                (address.address.size == 16 && (address.address[0].toInt() and 0xfe) == 0xfc)
+        }
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        val octets = parts.map { it.toIntOrNull()?.takeIf { octet -> octet in 0..255 } ?: return false }
+        val (first, second) = octets
+        return first == 127 || first == 10 ||
+            (first == 172 && second in 16..31) ||
+            (first == 192 && second == 168) ||
+            (first == 169 && second == 254)
     }
 }

@@ -6,11 +6,80 @@ use serde::Serialize;
 use tauri::{Emitter, State};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use whalerein_hub::runtime::RuntimeSnapshot;
-use whalerein_hub::{CatalogInstance, DiscoveredSource, InstallState, Rights};
+use whalerein_hub::{CatalogInstance, DiscoveredSource, HubError, InstallState, Rights};
 
 use crate::products::{ProductRegistry, SetupPreparation};
 use crate::service;
 use crate::state::AppState;
+
+/// A display-safe failure crossing the native command boundary.
+#[derive(Debug, Serialize)]
+pub struct CommandError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl From<HubError> for CommandError {
+    fn from(error: HubError) -> Self {
+        use HubError::*;
+
+        let (code, safe_message) = match &error {
+            StateLocked | Busy => ("busy", None),
+            Closed | NoAuthority | Offline | InstanceUnavailable => ("unavailable", None),
+            Unauthorized | RightDenied | UnclassifiedOperation | ScopeDenied => ("forbidden", None),
+            Revoked => ("revoked", None),
+            RecoveryRequired | PairingRequired | InvitationInvalid => ("pairing_required", None),
+            ProtocolMismatch { .. } | UnsupportedSchema => ("version_incompatible", None),
+            OperationConflict(_)
+            | AgentConflict
+            | StaleTarget
+            | ApprovalGuardMismatch
+            | AlreadyDecided => ("conflict", None),
+            InstanceNotFound | SessionNotFound | AttachmentNotFound | ApprovalNotFound
+            | QuestionNotFound => ("not_found", None),
+            Unsupported => ("unsupported", None),
+            Expired => ("expired", None),
+            AuthorityModeMismatch
+            | NotChecked
+            | IdentityUnstable
+            | SelectionRequired
+            | InvalidRequest(_)
+            | ValueError(_)
+            | AttachmentRejected(_) => ("invalid_argument", None),
+            Store(error) if error.is_busy() => {
+                ("busy", Some("The Hub database is busy. Try again."))
+            }
+            Store(_) | Io(_) | Adapter(_) => {
+                ("internal", Some("The Hub could not complete the request."))
+            }
+        };
+        Self {
+            code,
+            message: safe_message.map_or_else(|| error.to_string(), str::to_owned),
+        }
+    }
+}
+
+impl From<String> for CommandError {
+    fn from(message: String) -> Self {
+        Self {
+            code: "operation_failed",
+            message,
+        }
+    }
+}
+
+impl From<&str> for CommandError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+impl From<CommandError> for String {
+    fn from(error: CommandError) -> Self {
+        error.message
+    }
+}
 
 /// One agent as the remote-control switch needs it.
 ///
@@ -107,6 +176,14 @@ fn registered_state(connected: bool, remote_enabled: bool) -> SourceState {
 fn default_products() -> &'static ProductRegistry {
     static PRODUCTS: std::sync::OnceLock<ProductRegistry> = std::sync::OnceLock::new();
     PRODUCTS.get_or_init(ProductRegistry::new)
+}
+
+pub(crate) fn source_setup_menu(product: &str) -> (&'static str, &'static str) {
+    default_products()
+        .get(product)
+        .map_or(("share", "Install plugin…"), |extension| {
+            extension.setup_menu()
+        })
 }
 
 /// Status of a discovered but unregistered candidate.
@@ -312,11 +389,11 @@ fn mark_needs_restart(
 /// use the latest local scan for presence while the runtime reconciles catalog
 /// availability. Cloud, channels, watches, errors and uptime come from the
 /// runtime snapshot.
-pub(crate) async fn source_views(state: &AppState) -> Result<Vec<SourceView>, String> {
+pub(crate) async fn source_views(state: &AppState) -> Result<Vec<SourceView>, CommandError> {
     let hub = state.hub()?;
     let products = state.products();
-    let discovered = hub.discover().await.map_err(|error| error.to_string())?;
-    let catalog = hub.owner_catalog().map_err(|error| error.to_string())?;
+    let discovered = hub.discover().await?;
+    let catalog = hub.owner_catalog()?;
     cache_sources(state, &discovered);
     let mut rows = build_views_with(products, &discovered, &catalog, |source| {
         hub.agent_for_source(source)
@@ -360,18 +437,20 @@ pub struct PairingStatus {
 
 /// Canonical runtime status for every window.
 #[tauri::command]
-pub fn runtime_snapshot(state: State<'_, AppState>) -> Result<RuntimeSnapshot, String> {
-    state.runtime_snapshot()
+pub fn runtime_snapshot(state: State<'_, AppState>) -> Result<RuntimeSnapshot, CommandError> {
+    state.runtime_snapshot().map_err(CommandError::from)
 }
 
 /// Device and pairing details are available only to the local Hub windows.
 #[tauri::command]
-pub fn owner_snapshot(state: State<'_, AppState>) -> Result<whalerein_hub::OwnerSnapshot, String> {
+pub fn owner_snapshot(
+    state: State<'_, AppState>,
+) -> Result<whalerein_hub::OwnerSnapshot, CommandError> {
     state.owner_view()
 }
 
 impl AppState {
-    pub(crate) fn owner_view(&self) -> Result<whalerein_hub::OwnerSnapshot, String> {
+    pub(crate) fn owner_view(&self) -> Result<whalerein_hub::OwnerSnapshot, CommandError> {
         let runtime = self.runtime()?;
         let snapshot = runtime.snapshot();
         Ok(match runtime.router() {
@@ -388,38 +467,42 @@ impl AppState {
 pub fn owner_agent_incarnation(
     state: State<'_, AppState>,
     agent_id: String,
-) -> Result<Option<whalerein_hub::OwnerAgentIncarnation>, String> {
+) -> Result<Option<whalerein_hub::OwnerAgentIncarnation>, CommandError> {
     state
         .hub()?
         .owner_agent_incarnation(&agent_id)
-        .map_err(|error| error.to_string())
+        .map_err(CommandError::from)
 }
 
 impl AppState {
-    pub(crate) fn disconnect_owner_device(&self, device_id: &str) -> Result<(), String> {
+    pub(crate) fn disconnect_owner_device(&self, device_id: &str) -> Result<(), CommandError> {
         self.runtime()?.router()?.disconnect_device(device_id);
         Ok(())
     }
 
-    pub(crate) fn revoke_owner_device(&self, device_id: &str) -> Result<(), String> {
+    pub(crate) fn revoke_owner_device(&self, device_id: &str) -> Result<(), CommandError> {
         self.runtime()?
             .router()?
             .revoke_device(device_id)
-            .map_err(|error| error.to_string())
+            .map_err(CommandError::from)
     }
 
-    pub(crate) fn decide_owner_pairing(&self, claim_id: &str, approve: bool) -> Result<(), String> {
+    pub(crate) fn decide_owner_pairing(
+        &self,
+        claim_id: &str,
+        approve: bool,
+    ) -> Result<(), CommandError> {
         self.runtime()?
             .router()?
             .decide_pairing(claim_id, approve)
-            .map_err(|error| error.to_string())
+            .map_err(CommandError::from)
     }
 
     pub(crate) async fn toggle_owner_agent(
         &self,
         id: &str,
         enabled: bool,
-    ) -> Result<Vec<SourceView>, String> {
+    ) -> Result<Vec<SourceView>, CommandError> {
         if enabled {
             enable_source(self, id).await
         } else {
@@ -437,7 +520,7 @@ pub fn disconnect_device(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     device_id: String,
-) -> Result<(), String> {
+) -> Result<(), CommandError> {
     state.disconnect_owner_device(&device_id)?;
     notify_changed(&app);
     Ok(())
@@ -448,7 +531,7 @@ pub fn revoke_device(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     device_id: String,
-) -> Result<(), String> {
+) -> Result<(), CommandError> {
     state.revoke_owner_device(&device_id)?;
     notify_changed(&app);
     Ok(())
@@ -460,7 +543,7 @@ pub fn decide_pairing(
     state: State<'_, AppState>,
     claim_id: String,
     approve: bool,
-) -> Result<(), String> {
+) -> Result<(), CommandError> {
     state.decide_owner_pairing(&claim_id, approve)?;
     notify_changed(&app);
     Ok(())
@@ -475,7 +558,9 @@ pub struct DiagnosticsEndpoint {
 }
 
 #[tauri::command]
-pub fn diagnostics_endpoint(state: State<'_, AppState>) -> Result<DiagnosticsEndpoint, String> {
+pub fn diagnostics_endpoint(
+    state: State<'_, AppState>,
+) -> Result<DiagnosticsEndpoint, CommandError> {
     Ok(DiagnosticsEndpoint {
         endpoint: state.diagnostics_endpoint()?,
     })
@@ -486,7 +571,7 @@ pub async fn export_diagnostics(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
-) -> Result<bool, String> {
+) -> Result<bool, CommandError> {
     let (send, receive) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
@@ -511,16 +596,16 @@ pub async fn export_diagnostics(
 }
 
 #[tauri::command]
-pub fn open_logs_folder(state: State<'_, AppState>) -> Result<(), String> {
+pub fn open_logs_folder(state: State<'_, AppState>) -> Result<(), CommandError> {
     let directory = state.hub()?.config().state_dir.join("logs");
     if !directory.is_dir() {
-        return Err("The Hub logs folder is unavailable.".to_string());
+        return Err("The Hub logs folder is unavailable.".into());
     }
-    open_with_system(directory.as_os_str())
+    open_with_system(directory.as_os_str()).map_err(CommandError::from)
 }
 
 #[tauri::command]
-pub async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceView>, String> {
+pub async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceView>, CommandError> {
     source_views(state.inner()).await
 }
 
@@ -536,7 +621,7 @@ pub struct DshAppServerSetupView {
 pub async fn apply_dsh_app_server(
     state: State<'_, AppState>,
     id: String,
-) -> Result<DshAppServerSetupView, String> {
+) -> Result<DshAppServerSetupView, CommandError> {
     let hub = state.hub()?;
     let dsh = state
         .products()
@@ -544,8 +629,7 @@ pub async fn apply_dsh_app_server(
         .ok_or("The DSH App Server is unavailable.")?;
     let source = hub
         .discover()
-        .await
-        .map_err(|error| error.to_string())?
+        .await?
         .into_iter()
         .find(|source| {
             source.product_key == "dsh"
@@ -572,7 +656,7 @@ pub async fn set_source_remote_enabled(
     state: State<'_, AppState>,
     id: String,
     enabled: bool,
-) -> Result<Vec<SourceView>, String> {
+) -> Result<Vec<SourceView>, CommandError> {
     let result = state.toggle_owner_agent(&id, enabled).await;
     notify_changed(&app);
     result
@@ -596,9 +680,9 @@ pub(crate) enum CodexConnectionView {
 pub async fn connect_codex(
     state: State<'_, AppState>,
     id: String,
-) -> Result<CodexConnectionView, String> {
+) -> Result<CodexConnectionView, CommandError> {
     let hub = state.hub()?;
-    let discovered = hub.discover().await.map_err(|error| error.to_string())?;
+    let discovered = hub.discover().await?;
     let source = discovered
         .iter()
         .find(|source| {
@@ -643,13 +727,13 @@ pub async fn restart_codex_client(
     state: State<'_, AppState>,
     id: String,
     client: crate::codex_setup::Client,
-) -> Result<(), String> {
+) -> Result<(), CommandError> {
     static RESTART: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _restart = RESTART
         .try_lock()
         .map_err(|_| "Codex is already being opened.")?;
     let hub = state.hub()?;
-    let discovered = hub.discover().await.map_err(|error| error.to_string())?;
+    let discovered = hub.discover().await?;
     let source = discovered
         .iter()
         .find(|source| {
@@ -672,19 +756,20 @@ pub async fn restart_codex_client(
         .strip_prefix("unix:")
         .map(std::path::PathBuf::from)
         .ok_or("Hub needs a local App Server socket to connect Codex.")?;
-    crate::codex_setup::restart(profile, socket, client).await
+    crate::codex_setup::restart(profile, socket, client)
+        .await
+        .map_err(CommandError::from)
 }
 
-async fn enable_source(state: &AppState, id: &str) -> Result<Vec<SourceView>, String> {
+async fn enable_source(state: &AppState, id: &str) -> Result<Vec<SourceView>, CommandError> {
     let hub = state.hub()?;
     let products = state.products();
     let mut candidate = cached_source(state, id);
-    let catalog = hub.owner_catalog().map_err(|error| error.to_string())?;
+    let catalog = hub.owner_catalog()?;
     if candidate.is_none() {
         candidate = hub
             .discover()
-            .await
-            .map_err(|error| error.to_string())?
+            .await?
             .into_iter()
             .find(|source| hub.agent_for_source(source).as_deref() == Some(id));
     }
@@ -716,7 +801,7 @@ async fn enable_source(state: &AppState, id: &str) -> Result<Vec<SourceView>, St
         if let Some(ext) = products.get(&source.product_key) {
             match ext.prepare_for_enable(source).await {
                 SetupPreparation::Ready => {}
-                SetupPreparation::Failed(detail) => return Err(detail),
+                SetupPreparation::Failed(detail) => return Err(detail.into()),
                 SetupPreparation::NeedsRestart => {
                     let views = source_views(state).await?;
                     return Ok(mark_needs_restart(
@@ -727,7 +812,7 @@ async fn enable_source(state: &AppState, id: &str) -> Result<Vec<SourceView>, St
                 }
                 SetupPreparation::Rediscover => {
                     // Rediscover the profile before promising that it is ready.
-                    let discovered = hub.discover().await.map_err(|error| error.to_string())?;
+                    let discovered = hub.discover().await?;
                     cache_sources(state, &discovered);
                     match discovered
                         .iter()
@@ -764,13 +849,11 @@ async fn enable_source(state: &AppState, id: &str) -> Result<Vec<SourceView>, St
             if !source.candidate.live {
                 return Err("Connect this agent before enabling sharing.".into());
             }
-            hub.attach(source)
-                .await
-                .map_err(|error| error.to_string())?;
+            hub.attach(source).await?;
         }
     }
 
-    let catalog = hub.owner_catalog().map_err(|error| error.to_string())?;
+    let catalog = hub.owner_catalog()?;
     let public_id = registered_agent_id(
         &catalog,
         id,
@@ -779,16 +862,15 @@ async fn enable_source(state: &AppState, id: &str) -> Result<Vec<SourceView>, St
             .and_then(|source| hub.agent_for_source(source)),
     )
     .ok_or_else(|| "The agent could not be registered. Start it again and retry.".to_string())?;
-    hub.set_checked(&public_id, true)
-        .map_err(|error| error.to_string())?;
+    hub.set_checked(&public_id, true)?;
     state.wake_supervisor();
     source_views(state).await
 }
 
-async fn disable_source(state: &AppState, id: &str) -> Result<Vec<SourceView>, String> {
+async fn disable_source(state: &AppState, id: &str) -> Result<Vec<SourceView>, CommandError> {
     let hub = state.hub()?;
     let candidate = cached_source(state, id);
-    let catalog = hub.owner_catalog().map_err(|error| error.to_string())?;
+    let catalog = hub.owner_catalog()?;
     if let Some(public_id) = registered_agent_id(
         &catalog,
         id,
@@ -796,8 +878,7 @@ async fn disable_source(state: &AppState, id: &str) -> Result<Vec<SourceView>, S
             .as_ref()
             .and_then(|source| hub.agent_for_source(source)),
     ) {
-        hub.set_checked(&public_id, false)
-            .map_err(|error| error.to_string())?;
+        hub.set_checked(&public_id, false)?;
     }
     // An unknown or never-registered id is already off. Recompute anyway so
     // this path is idempotent and still returns authoritative state.
@@ -809,11 +890,11 @@ async fn disable_source(state: &AppState, id: &str) -> Result<Vec<SourceView>, S
 pub async fn begin_standalone_pairing(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-) -> Result<PairingView, String> {
+) -> Result<PairingView, CommandError> {
     let hub = state.hub()?;
     let status = hub.service_status();
     if status.mode != Some(whalerein_hub::ServiceMode::Standalone) {
-        return Err("Standalone pairing requires Standalone mode".to_string());
+        return Err("Standalone pairing requires Standalone mode".into());
     }
     if let Ok(access_url) = std::env::var("WHALEREIN_HUB_ACCESS") {
         state.runtime()?.router()?;
@@ -825,7 +906,10 @@ pub async fn begin_standalone_pairing(
         let invitation = whalerein_hub::transport::access::AccessClient::new(access_url)
             .create_pairing_invitation(&host_id, &identity)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|_| CommandError {
+                code: "unavailable",
+                message: "Access could not create the pairing invitation.".into(),
+            })?;
         let mut pending = state
             .pairing_expiry
             .lock()
@@ -839,9 +923,8 @@ pub async fn begin_standalone_pairing(
             expires_at_unix_ms: Some(invitation.expires_at_unix_ms),
         });
     }
-    let invitation = hub
-        .create_pairing_invitation(Rights::FULL, std::time::Duration::from_secs(600))
-        .map_err(|error| error.to_string())?;
+    let invitation =
+        hub.create_pairing_invitation(Rights::FULL, std::time::Duration::from_secs(600))?;
     let value = format!(
         "whalerein://pair?invitation={}&secret={}",
         invitation.invitation_id,
@@ -871,7 +954,7 @@ pub async fn begin_standalone_pairing(
 pub fn cancel_standalone_pairing(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-) -> Result<(), String> {
+) -> Result<(), CommandError> {
     let mut pending = state
         .pairing_expiry
         .lock()
@@ -910,17 +993,20 @@ pub fn pairing_status(state: State<'_, AppState>) -> PairingStatus {
 }
 
 #[tauri::command]
-pub fn open_pairing_window(app: tauri::AppHandle) -> Result<(), String> {
-    crate::windows::open(&app, crate::windows::WindowKind::Pairing)
+pub fn open_pairing_window(app: tauri::AppHandle) -> Result<(), CommandError> {
+    crate::windows::open(&app, crate::windows::WindowKind::Pairing).map_err(CommandError::from)
 }
 
 #[tauri::command]
-pub fn close_window(app: tauri::AppHandle, label: String) -> Result<(), String> {
-    crate::windows::close(&app, &label)
+pub fn close_window(app: tauri::AppHandle, label: String) -> Result<(), CommandError> {
+    crate::windows::close(&app, &label).map_err(CommandError::from)
 }
 
 #[tauri::command]
-pub async fn quit_hub(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+pub async fn quit_hub(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), CommandError> {
     let count = state
         .owner_view()
         .map(|owner| owner.clients.len())
@@ -949,10 +1035,11 @@ pub async fn switch_service_mode(
     state: State<'_, AppState>,
     mode: String,
     cloud_environment: String,
-) -> Result<service::ServiceSettings, String> {
+) -> Result<service::ServiceSettings, CommandError> {
     state
         .switch_service_mode(app, &mode, &cloud_environment)
         .await
+        .map_err(CommandError::from)
 }
 
 #[tauri::command]
@@ -960,7 +1047,7 @@ pub async fn set_standalone_relay(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     address: String,
-) -> Result<service::ServiceSettings, String> {
+) -> Result<service::ServiceSettings, CommandError> {
     state.set_standalone_relay(app, &address).await?;
     Ok(state.service_settings())
 }
@@ -969,7 +1056,7 @@ pub async fn set_standalone_relay(
 pub async fn begin_cloud_sign_in(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-) -> Result<service::SignInView, String> {
+) -> Result<service::SignInView, CommandError> {
     state.begin_cloud_sign_in(app, true).await?;
     Ok(state.sign_in_status())
 }
@@ -993,7 +1080,7 @@ pub fn sign_in_status(state: State<'_, AppState>) -> service::SignInView {
 pub async fn sign_out_cloud(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-) -> Result<(), String> {
+) -> Result<(), CommandError> {
     if !state.sign_out_cloud(app.clone()).await? {
         app.dialog()
             .message("You signed out on this computer. WhaleRein Cloud could not confirm that the Host was disabled.")
@@ -1005,13 +1092,16 @@ pub async fn sign_out_cloud(
 }
 
 #[tauri::command]
-pub async fn retry_cloud(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    state.retry_cloud(app).await
+pub async fn retry_cloud(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), CommandError> {
+    state.retry_cloud(app).await.map_err(CommandError::from)
 }
 
 #[tauri::command]
-pub fn open_advanced_window(app: tauri::AppHandle) -> Result<(), String> {
-    crate::windows::open(&app, crate::windows::WindowKind::Advanced)
+pub fn open_advanced_window(app: tauri::AppHandle) -> Result<(), CommandError> {
+    crate::windows::open(&app, crate::windows::WindowKind::Advanced).map_err(CommandError::from)
 }
 
 pub(crate) fn device_impact(message: &str, count: usize) -> String {
@@ -1062,14 +1152,16 @@ pub async fn confirm_native(
     window: tauri::WebviewWindow,
     title: String,
     message: String,
-) -> Result<bool, String> {
-    confirm_dialog(&app, Some(&window), title, message).await
+) -> Result<bool, CommandError> {
+    confirm_dialog(&app, Some(&window), title, message)
+        .await
+        .map_err(CommandError::from)
 }
 
 #[tauri::command]
-pub fn open_external_url(url: String) -> Result<(), String> {
+pub fn open_external_url(url: String) -> Result<(), CommandError> {
     let url = service::validate_external_url(&url)?;
-    open_with_system(std::ffi::OsStr::new(&url))
+    open_with_system(std::ffi::OsStr::new(&url)).map_err(CommandError::from)
 }
 
 fn open_with_system(target: &std::ffi::OsStr) -> Result<(), String> {
@@ -1090,6 +1182,19 @@ fn open_with_system(target: &std::ffi::OsStr) -> Result<(), String> {
 mod source_view_tests {
     use super::*;
     use whalerein_hub::{AgentCandidate, Availability, EndpointRef, StoreKind};
+
+    #[test]
+    fn native_command_errors_keep_a_code_and_a_display_safe_message() {
+        let offline = CommandError::from(HubError::Offline);
+        assert_eq!(
+            serde_json::to_value(offline).unwrap(),
+            serde_json::json!({"code":"unavailable","message":"Agent is offline"})
+        );
+        let corrupt = HubError::Store(whalerein_hub::StoreError::Corrupt("private details".into()));
+        let command = CommandError::from(corrupt);
+        assert_eq!(command.code, "internal");
+        assert_eq!(command.message, "The Hub could not complete the request.");
+    }
 
     fn discovered(
         product: &str,

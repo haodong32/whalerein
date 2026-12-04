@@ -9,6 +9,7 @@ description = "WhaleRein client core"
 [features]
 default = ["keyring"]
 keyring = ["dep:keyring"]
+bench = ["dep:hmac"]
 # Test-only fake Access/host fixture for the CLI and Core integration tests.
 test-support = ["whalerein-crypto/protocol-testing"]
 # Low-level drivers used by repository protocol and transport tests.
@@ -21,31 +22,31 @@ whalerein-proto = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 chacha20poly1305 = { workspace = true }
-directories = { workspace = true }
-fs4 = { workspace = true }
 getrandom = { workspace = true }
 hex = { workspace = true }
-hmac = "0.12"
+hmac = { version = "0.12", optional = true }
 md-5 = { workspace = true }
 prost = { workspace = true }
 rand = { workspace = true }
 ring = "0.17"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+reqwest.workspace = true
 rusqlite = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 toml_edit = { version = "0.25", features = ["serde"] }
 thiserror = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 url = { version = "2", features = ["serde"] }
 
 # MQTT 5 is built directly on the rustls version used by rumqttc.
 # Use the same explicitly selected hybrid TLS provider for HTTPS and MQTT.
 rumqttc = { version = "0.25", default-features = false, features = ["use-rustls-no-provider"] }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std", "tls12"] }
-rustls-native-certs = "0.8"
+rustls = { workspace = true, features = ["tls12"] }
 rustls-pemfile = "2"
+
+[target.'cfg(not(any(target_vendor = "apple", windows)))'.dependencies]
+rustls-native-certs = "0.8"
 webpki-roots = "1"
 
 [target.'cfg(any(target_vendor = "apple", windows))'.dependencies]
@@ -64,12 +65,15 @@ keyring = { version = "3.6", features = ["windows-native"], optional = true }
 keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust"], optional = true }
 
 [dev-dependencies]
+fs4 = { workspace = true }
+directories = { workspace = true }
+hmac = "0.12"
 whalerein-crypto = { workspace = true, features = ["protocol-testing"] }
 hkdf = { workspace = true }
 rcgen = "0.14"
 tempfile = { workspace = true }
-tokio = { workspace = true }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio = { workspace = true, features = ["io-util", "rt-multi-thread"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
 [[example]]
 name = "mqtt_transport_driver"

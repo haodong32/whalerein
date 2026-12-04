@@ -1,6 +1,6 @@
 # WhaleRein v1 wire contract
 
-`proto/v1/whalerein.proto` is the only wire contract. HTTPS uses the proto3 JSON
+`proto/v1/whalerein.proto` is the entry point for the v1 wire schemas. HTTPS uses the proto3 JSON
 encoding of these messages (lowerCamel fields, enum value names as written,
 bytes base64). MQTT uses the binary protobuf encoding. There is no peer
 OpenAPI or JSON Schema.
@@ -90,6 +90,11 @@ diagnostic id.
 Identifiers are bounded so a peer cannot amplify logs or database rows, and no
 identifier may contain the `|` AAD separator, which would make two different
 AAD inputs ambiguous. The shared validator is `whalerein_proto::validate_id`.
+The v1 prologue and AAD byte encoding stays stable for accepted identifiers.
+A future protocol version can use length-prefixed fields when changing this
+encoding. Hybrid verification requires both Ed25519 and ML-DSA-65 signatures
+over the same bytes. Rust uses strict Ed25519 verification, and Go uses the
+standard library verifier alongside ML-DSA-65 verification.
 
 | Field | Maximum encoded bytes | Allowed content |
 |---|---|---|
@@ -135,6 +140,9 @@ the result body; callers must not infer business failure from that absence.
 whalerein/v1/h/{host_id}/request
 whalerein/v1/h/{host_id}/result
 whalerein/v1/h/{host_id}/event
+whalerein/v1/h/{host_id}/presence
+whalerein/v1/h/{host_id}/svc/self-status/request
+whalerein/v1/h/{host_id}/svc/self-status/reply
 whalerein/v1/h/{host_id}/d/{device_id}/event
 whalerein/v1/h/{host_id}/d/{device_id}/notice
 whalerein/v1/h/{host_id}/d/{device_id}/ready
@@ -166,6 +174,9 @@ is retired in epoch 5 and no longer appears in the topic list.
 | `.../request` | Access | that Host | `HostRequest`, including `REQUEST_KIND_ACCESS_READY` and admitted queries |
 | `.../result` | Host | Access | `HostResult`, including `HostReady` and query results |
 | `.../event` | Host | Access | `EventEnvelope` (control class) |
+| `.../presence` | Access | that Host | JSON `connection_closed` with `device_id` and `connection_ref`, QoS 1 |
+| `.../svc/self-status/request` | Access | that Host | `HostRequest` (`SELF_STATUS` bootstrap), QoS 1 |
+| `.../svc/self-status/reply` | Host | Access | `HostResult` for the bootstrap request, QoS 1 |
 | `.../d/{device_id}/event` | Access | that Device | `EventEnvelope` (control class) |
 | `.../d/{device_id}/notice` | Access | that Device | `RequestStateNotice` |
 | `.../d/{device_id}/ready` | that Device | Access | `ReceiveAdvertisement` |
@@ -454,7 +465,7 @@ accepted on this epoch.
 
 `POST /v1/hosts/{host_id}/requests` accepts a `HostRequest` from an authorized
 device for the durable command lane. Every request validates the application
-`protocol_version` (2) and `relay_version` (6). A non-matching relay epoch is
+`protocol_version` (1) and `relay_version` (6). A non-matching relay epoch is
 rejected with `protocol_version_incompatible` before admission; Access never
 accepts a v2 frame in place of a `HostRequest`. The retired post-pairing HTTPS
 handshake and session-query path is not an alternative ingress: `HANDSHAKE` and
@@ -498,10 +509,11 @@ host_accepted -> succeeded, failed, unknown
 unknown       -> succeeded, failed
 ```
 
-`host_offline`, `rejected`, `succeeded` and `failed` are final. For control
-commands the host first publishes `host_accepted`, then a terminal result.
-`received` never means the host accepted. `host_accepted` never means DSH
-finished. `unknown` never means success.
+`host_offline`, `rejected`, `succeeded` and `failed` are final. The current
+Host publishes the confirmed result directly. Readers continue to recognize
+`host_accepted` as an optional intermediate state in previous results and
+persisted rows. `received` records Access admission, `host_accepted` records
+Host acceptance, and `unknown` records an unconfirmed outcome.
 
 `HostResult` carries exactly one of `result_body` and `result_reference` when a
 body exists. `HostReady`, pairing results and internal control results are
@@ -644,7 +656,7 @@ forwarded as the native guard.
 
 ## Query lane
 
-Post-pairing Noise establishment and session queries use one MQTT 5
+Post-pairing SIGMA-I establishment and session queries use one MQTT 5
 request/reply lane. It reuses the existing Host `request`/`result` topics and
 adds one Device ingress and one Device reply topic. The command lane is
 unchanged: durable command admission, exact heartbeat and authoritative result
@@ -677,6 +689,9 @@ read stay on HTTPS.
    `whalerein/v1/h/{host}/result` at QoS 1. Correlation Data is the request id,
    there is no Response Topic, and Message Expiry Interval carries the remaining
    deadline. A result whose deadline elapsed before publication is dropped.
+   Access validates both properties when present and keeps the original waiter
+   deadline. For compatibility with deployed Hosts, Access accepts a result
+   that omits both properties when it matches the admitted scope and deadline.
 5. **Access reply.** If the result carries `result_reference`, Access verifies
    that the object is ready, still bound to the original waiter scope and the
    current grant, and marks the reference issued before publishing it. Access
@@ -1748,7 +1763,7 @@ The cutover is one coordinated hard cut to epoch 6:
   a Device or Host advertisement with any other epoch, including epochs 3 and
   4. Admission of a `HostRequest`, `HostResult`, `EventEnvelope`,
   `RequestStateNotice`, query-lane message or relay object request requires the
-  matching epoch and application `protocol_version=2`; direct live delivery
+  matching epoch and application `protocol_version=1`; direct live delivery
   additionally requires an active grant for the receiving Device and a current
   Broker connection reference.
 - **Legacy artifact rejection.** An older Access, Host, Core, CLI, mobile build

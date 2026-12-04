@@ -1214,7 +1214,10 @@ mod tests {
                 operation_id: operation.id.clone(),
                 enrollment_revision: "revision-fixture".into(),
                 host_id: operation.host.clone(),
-                host_public_keys: vec![host_key.public_key().to_vec(), vec![1_u8; 32]],
+                host_public_keys: vec![
+                    host_key.public_key()[..32].to_vec(),
+                    host_key.public_key()[32..].to_vec(),
+                ],
                 device_id: operation.device.clone(),
                 device_public_keys: vec![operation.device_public_key.to_vec()],
                 ..ExternalAuthorization::default()

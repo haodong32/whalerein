@@ -103,6 +103,19 @@ test('gates RPCs by handshake, checks capabilities and removes the socket on shu
   await assert.rejects(lstat(path), { code: 'ENOENT' })
 })
 
+test('bounds JSON-RPC request identifiers by their UTF-8 length', POSIX, async t => {
+  const server = await fixture(t)
+  const client = await peer(t, server.endpoint)
+  const atLimit = 'é'.repeat(128)
+  client.socket.write(JSON.stringify({ jsonrpc: '2.0', id: atLimit, method: 'initialize', params: INITIALIZE }) + '\n')
+  assert.equal((await client.read()).id, atLimit)
+  client.socket.write(JSON.stringify({ jsonrpc: '2.0', id: atLimit + 'a', method: 'ping' }) + '\n')
+  assert.deepEqual(await client.read(), {
+    jsonrpc: '2.0', id: null, error: { code: ERROR.INVALID_REQUEST, message: 'invalid_request' },
+  })
+  assert.equal((await client.call('ping')).result.incarnation_id, IDENTITY.incarnation_id)
+})
+
 test('rejects invalid and oversized frames across partial reads', POSIX, async t => {
   const server = await fixture(t)
   const client = await peer(t, server.endpoint)

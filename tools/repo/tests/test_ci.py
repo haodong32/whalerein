@@ -38,6 +38,10 @@ ROOT = Path(__file__).resolve().parents[3]
         ),
         (["packages/dsh-app-server/src/transport.js"], {"dsh-app-server", "hub-dsh", "hub-app"}),
         (["host/adapters/dsh/src/connection.rs"], {"hub-dsh", "hub-app"}),
+        (
+            ["host/adapters/jsonrpc/src/lib.rs"],
+            {"adapter-jsonrpc", "hub-codex", "hub-dsh", "hub-app"},
+        ),
         (["access/internal/config/config.go"], {"access"}),
         (["go.sum"], {"access"}),
         (
@@ -47,6 +51,7 @@ ROOT = Path(__file__).resolve().parents[3]
         (
             ["Cargo.lock"],
             {
+                "adapter-jsonrpc",
                 "crypto",
                 "core",
                 "cli",
@@ -252,6 +257,7 @@ def test_shared_and_unknown_inputs_select_every_project(path):
     matrix = ci.plan(ROOT, [path])
     assert {project for job in matrix["include"] for project in job["projects"]} == {
         "access",
+        "adapter-jsonrpc",
         "cli",
         "core",
         "crypto",

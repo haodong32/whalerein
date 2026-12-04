@@ -127,6 +127,22 @@ struct ConversationDraftStorageFailureTests {
         #expect(model.draft == "last edit")
     }
 
+    @Test("a close without a draft lease leaves the stored draft intact")
+    func closeWithoutLeasePreservesDraft() async throws {
+        let service = FailingDraftService()
+        try await service.saveDraft(hostId: "studio-mac", sessionId: "s-001", text: "retained draft")
+        service.failLoad = true
+        let model = await makeStartedConversation(service: service)
+
+        model.close()
+        await model.closeDraftFlushTask?.value
+
+        service.failLoad = false
+        let persisted = try await service.loadDraft(hostId: "studio-mac", sessionId: "s-001")
+        #expect(persisted == "retained draft")
+        #expect(service.saveAttempts == 1)
+    }
+
     @Test("a successful close flush reports that the draft survived")
     func closeFlushSuccessIsObservable() async {
         let service = FailingDraftService()

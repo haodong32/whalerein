@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
+use whalerein_core::api::test_support::wire as whalerein_proto;
 
 fn binary() -> Command {
     Command::new(env!("CARGO_BIN_EXE_whalerein"))

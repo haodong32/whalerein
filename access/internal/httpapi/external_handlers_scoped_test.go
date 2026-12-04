@@ -1,11 +1,9 @@
 package httpapi
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,28 +14,9 @@ import (
 	"github.com/whalerein/whalerein/access/internal/external"
 	"github.com/whalerein/whalerein/access/internal/pairing"
 	"github.com/whalerein/whalerein/access/internal/requests"
-	"github.com/whalerein/whalerein/access/internal/store"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"google.golang.org/protobuf/encoding/protojson"
 )
-
-// scopedOperationExternal also implements the proof-scoped operation read that
-// the handler discovers through a type assertion.
-type scopedOperationExternal struct {
-	*fakeExternal
-	hostOperation    *whalereinv1.OperationStatus
-	hostOperationErr error
-	lastOperation    string
-	lastExpires      int64
-}
-
-func (f *scopedOperationExternal) OperationStatusForHost(_ context.Context, hostID, operationID string, authorizationExpiresAtUnixMs int64, proof external.HostOwnershipProof) (*whalereinv1.OperationStatus, error) {
-	f.lastHost = hostID
-	f.lastOperation = operationID
-	f.lastExpires = authorizationExpiresAtUnixMs
-	f.lastProof = proof
-	return f.hostOperation, f.hostOperationErr
-}
 
 // removalExternal implements the scoped durable removal contract on top of the
 // legacy fake.
@@ -79,139 +58,12 @@ func (f *deviceSessionExternal) HostClients(context.Context, string, string, str
 
 // invokeHandler calls one handler with explicit path params, matching how the
 // router dispatches it.
-func invokeHandler(t *testing.T, server *Server, handler func(http.ResponseWriter, *http.Request, map[string]string), method, target string, body []byte, headers map[string]string, params map[string]string) *httptest.ResponseRecorder {
-	t.Helper()
-	var reader io.Reader
-	if body != nil {
-		reader = bytes.NewReader(body)
-	}
-	request := httptest.NewRequest(method, target, reader)
-	if body != nil {
-		request.Header.Set("Content-Type", "application/json")
-	}
-	for key, value := range headers {
-		request.Header.Set(key, value)
-	}
-	recorder := httptest.NewRecorder()
-	handler(recorder, request, params)
-	return recorder
-}
-
-func TestHostOperationStatusHandlerReturnsTheScopedOperation(t *testing.T) {
-	scoped := &scopedOperationExternal{
-		fakeExternal: &fakeExternal{},
-		hostOperation: &whalereinv1.OperationStatus{
-			OperationId: "op-1", HostId: "host-1", Purpose: external.PurposeHostEnrollment,
-		},
-	}
-	server := newExternalFixture(t, scoped)
-	headers := map[string]string{HostProofHeader: hostProofHeader(t, "host-1")}
-	params := map[string]string{"host_id": "host-1", "operation_id": "op-1"}
-
-	recorder := invokeHandler(t, server, server.handleHostOperationStatus, http.MethodGet,
-		"/v1/hosts/host-1/operations/op-1?authorizationExpiresAtUnixMs=1700000000000", nil, headers, params)
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("expected 200, got %d: %s", recorder.Code, recorder.Body.String())
-	}
-	if scoped.lastOperation != "op-1" || scoped.lastExpires != 1700000000000 {
-		t.Fatalf("unexpected scoped request: operation=%q expires=%d", scoped.lastOperation, scoped.lastExpires)
-	}
-	if scoped.lastProof.HostID != "host-1" {
-		t.Fatalf("the proof was not passed through: %+v", scoped.lastProof)
-	}
-	var body map[string]any
-	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
-		t.Fatal(err)
-	}
-	if body["operation_id"] != "op-1" {
-		t.Fatalf("unexpected response body %v", body)
-	}
-
-	// An absent query keeps the default zero deadline.
-	recorder = invokeHandler(t, server, server.handleHostOperationStatus, http.MethodGet,
-		"/v1/hosts/host-1/operations/op-1", nil, headers, params)
-	if recorder.Code != http.StatusOK || scoped.lastExpires != 0 {
-		t.Fatalf("default deadline: status=%d expires=%d", recorder.Code, scoped.lastExpires)
-	}
-}
-
-func TestHostOperationStatusHandlerRejectsBadRequests(t *testing.T) {
-	scoped := &scopedOperationExternal{fakeExternal: &fakeExternal{},
-		hostOperation: &whalereinv1.OperationStatus{OperationId: "op-1"}}
-	server := newExternalFixture(t, scoped)
-	headers := map[string]string{HostProofHeader: hostProofHeader(t, "host-1")}
-	validParams := map[string]string{"host_id": "host-1", "operation_id": "op-1"}
-
-	if recorder := invokeHandler(t, server, server.handleHostOperationStatus, http.MethodGet,
-		"/v1/hosts/bad!/operations/op-1", nil, headers, map[string]string{"host_id": "bad!", "operation_id": "op-1"}); recorder.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for an invalid Host id, got %d", recorder.Code)
-	}
-	if recorder := invokeHandler(t, server, server.handleHostOperationStatus, http.MethodGet,
-		"/v1/hosts/host-1/operations/bad!", nil, headers, map[string]string{"host_id": "host-1", "operation_id": "bad!"}); recorder.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for an invalid operation id, got %d", recorder.Code)
-	}
-	if recorder := invokeHandler(t, server, server.handleHostOperationStatus, http.MethodGet,
-		"/v1/hosts/host-1/operations/op-1", nil, nil, validParams); recorder.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 without a proof, got %d", recorder.Code)
-	}
-	// This handler forwards the parser refusal directly instead of routing it
-	// through classifyExternal, so a malformed proof currently maps to an
-	// internal error rather than a 403.
-	if recorder := invokeHandler(t, server, server.handleHostOperationStatus, http.MethodGet,
-		"/v1/hosts/host-1/operations/op-1", nil, map[string]string{HostProofHeader: "%%%"}, validParams); recorder.Code != http.StatusInternalServerError {
-		t.Fatalf("expected the forwarded proof error to surface as 500, got %d", recorder.Code)
-	}
-	for _, query := range []string{"?authorizationExpiresAtUnixMs=abc", "?authorizationExpiresAtUnixMs=-1"} {
-		if recorder := invokeHandler(t, server, server.handleHostOperationStatus, http.MethodGet,
-			"/v1/hosts/host-1/operations/op-1"+query, nil, headers, validParams); recorder.Code != http.StatusBadRequest {
-			t.Fatalf("%s: expected 400, got %d", query, recorder.Code)
-		}
-	}
-
-	legacy := newExternalFixture(t, &fakeExternal{})
-	if recorder := invokeHandler(t, legacy, legacy.handleHostOperationStatus, http.MethodGet,
-		"/v1/hosts/host-1/operations/op-1", nil, headers, validParams); recorder.Code != http.StatusNotImplemented {
-		t.Fatalf("expected 501 for an unscoped service, got %d", recorder.Code)
-	}
-	disabled := newAPIFixture(t).server
-	if recorder := invokeHandler(t, disabled, disabled.handleHostOperationStatus, http.MethodGet,
-		"/v1/hosts/host-1/operations/op-1", nil, headers, validParams); recorder.Code != http.StatusNotImplemented {
-		t.Fatalf("expected 501 without external mode, got %d", recorder.Code)
-	}
-}
-
-func TestHostOperationStatusHandlerMapsRefusals(t *testing.T) {
-	for name, testCase := range map[string]struct {
-		err  error
-		want int
-	}{
-		"expired":     {external.ErrAuthorizationExpired, http.StatusGone},
-		"refused":     {external.ErrProofInvalid, http.StatusForbidden},
-		"conflict":    {external.ErrOperationConflict, http.StatusConflict},
-		"unavailable": {external.ErrEnforcementUnavailable, http.StatusServiceUnavailable},
-		"missing":     {store.ErrNotFound, http.StatusNotFound},
-		"internal":    {errors.New("boom"), http.StatusInternalServerError},
-	} {
-		t.Run(name, func(t *testing.T) {
-			scoped := &scopedOperationExternal{fakeExternal: &fakeExternal{}, hostOperationErr: testCase.err}
-			server := newExternalFixture(t, scoped)
-			recorder := invokeHandler(t, server, server.handleHostOperationStatus, http.MethodGet,
-				"/v1/hosts/host-1/operations/op-1", nil,
-				map[string]string{HostProofHeader: hostProofHeader(t, "host-1")},
-				map[string]string{"host_id": "host-1", "operation_id": "op-1"})
-			if recorder.Code != testCase.want {
-				t.Fatalf("expected %d, got %d: %s", testCase.want, recorder.Code, recorder.Body.String())
-			}
-		})
-	}
-}
-
 func TestDisableHostEnrollmentScopedReceipt(t *testing.T) {
 	disabledAt := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
 	removal := &removalExternal{fakeExternal: &fakeExternal{}, receipt: external.RemovalReceipt{
 		State:              "pending",
 		RemovalOperationID: "rem-1",
-		Target: store.RemovalTarget{
+		Target: external.RemovalTarget{
 			WorkspaceID: "ws-1", EnrollmentOperationID: "op-1", EnrollmentRevision: "2",
 		},
 		DisabledAt:  disabledAt,
@@ -308,7 +160,7 @@ func TestDisableHostEnrollmentRejectsBadScopedRequests(t *testing.T) {
 		t.Fatalf("expected 403 for a legacy refusal, got %d", recorder.Code)
 	}
 
-	removal.removeErr = store.ErrNotFound
+	removal.removeErr = external.ErrNotFound
 	recorder = doRequest(t, server.PublicHandler(), http.MethodPost, "/v1/enrollments/hosts/host-1/disable", nil, admin)
 	if recorder.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for an unknown removal, got %d", recorder.Code)
@@ -348,7 +200,7 @@ func TestCredentialReplacementRejectsBadRequests(t *testing.T) {
 		want int
 	}{
 		"refused":     {external.ErrAuthorizationMismatch, http.StatusForbidden},
-		"missing":     {store.ErrNotFound, http.StatusNotFound},
+		"missing":     {external.ErrNotFound, http.StatusNotFound},
 		"unavailable": {external.ErrEnforcementUnavailable, http.StatusServiceUnavailable},
 		"expired":     {external.ErrAuthorizationExpired, http.StatusGone},
 		"internal":    {errors.New("boom"), http.StatusInternalServerError},
@@ -387,7 +239,7 @@ func TestEnrollmentStatusPresenceAndErrors(t *testing.T) {
 	}{
 		"pending":  {status: &whalereinv1.HostEnrollmentStatus{HostId: "host-1", State: whalereinv1.EnrollmentState_enrollment_pending}, wantCode: http.StatusOK, presence: "offline"},
 		"disabled": {status: &whalereinv1.HostEnrollmentStatus{HostId: "host-1", State: whalereinv1.EnrollmentState_enrollment_disabled}, wantCode: http.StatusOK, presence: "offline"},
-		"missing":  {err: store.ErrNotFound, wantCode: http.StatusNotFound},
+		"missing":  {err: external.ErrNotFound, wantCode: http.StatusNotFound},
 	} {
 		t.Run(name, func(t *testing.T) {
 			server := newExternalFixture(t, &fakeExternal{statusResponse: testCase.status, statusErr: testCase.err})

@@ -103,6 +103,7 @@ impl Registry {
         &self,
         authority: &AuthorityId,
         product_key: &str,
+        display_name: &str,
         candidate: &AgentCandidate,
         attached: AttachedInstance,
     ) -> HubResult<RegisteredInstance> {
@@ -129,9 +130,9 @@ impl Registry {
         }
 
         let _reconcile = self.reconcile.lock().await;
-        let row = self
-            .store
-            .resolve_agent(authority.as_str(), candidate, &attached)?;
+        let row =
+            self.store
+                .resolve_agent(authority.as_str(), display_name, candidate, &attached)?;
         let previous = self
             .live_guard()
             .get(authority)
@@ -507,7 +508,7 @@ mod tests {
             &self,
             _session: &NativeSessionId,
         ) -> Result<ModelCatalog, crate::adapter::AdapterError> {
-            Ok(ModelCatalog { models: Vec::new() })
+            Ok(ModelCatalog::default())
         }
         async fn queue(
             &self,
@@ -624,6 +625,7 @@ mod tests {
             .register(
                 &authority,
                 "synthetic",
+                "synthetic",
                 &candidate("same-profile", "fp-1"),
                 attached("reg-a", "inc-1", "fp-1"),
             )
@@ -632,6 +634,7 @@ mod tests {
         let second = registry
             .register(
                 &authority,
+                "synthetic",
                 "synthetic",
                 &candidate("same-profile", "fp-2"),
                 attached("reg-b", "inc-1", "fp-2"),
@@ -652,6 +655,7 @@ mod tests {
             .register(
                 &authority,
                 "synthetic",
+                "synthetic",
                 &candidate("same-profile", "fp-1"),
                 original,
             )
@@ -664,6 +668,7 @@ mod tests {
         let replacement = registry
             .register(
                 &authority,
+                "synthetic",
                 "synthetic",
                 &candidate("same-profile", "fp-2"),
                 attached("reg-b", "inc-2", "fp-2"),
@@ -685,6 +690,7 @@ mod tests {
             .register(
                 &authority,
                 "synthetic",
+                "synthetic",
                 &candidate("same-profile", "fp-1"),
                 original,
             )
@@ -696,6 +702,7 @@ mod tests {
         let duplicate = registry
             .register(
                 &authority,
+                "synthetic",
                 "synthetic",
                 &candidate("same-profile", "fp-2"),
                 attached("reg-b", "inc-2", "fp-2"),
@@ -733,6 +740,7 @@ mod tests {
             .register(
                 &authority,
                 "synthetic",
+                "synthetic",
                 &candidate("profile", "first-port"),
                 first,
             )
@@ -744,6 +752,7 @@ mod tests {
         let conflict = registry
             .register(
                 &authority,
+                "synthetic",
                 "synthetic",
                 &candidate("profile", "second-port"),
                 second,
@@ -775,6 +784,7 @@ mod tests {
             .register(
                 &authority,
                 "synthetic",
+                "synthetic",
                 &discovered,
                 attached("same-profile", "new-process", "endpoint"),
             )
@@ -789,6 +799,7 @@ mod tests {
         let instance = registry
             .register(
                 &authority,
+                "synthetic",
                 "synthetic",
                 &candidate("reg-a", "fp-1"),
                 attached("reg-a", "inc-1", "fp-1"),
@@ -807,6 +818,7 @@ mod tests {
         let instance = registry
             .register(
                 &authority,
+                "synthetic",
                 "synthetic",
                 &candidate("reg-a", "fp-1"),
                 attached("reg-a", "inc-1", "fp-1"),
@@ -838,6 +850,7 @@ mod tests {
                 .register(
                     &authority,
                     "synthetic",
+                    "synthetic",
                     &candidate("reg-a", "fp-1"),
                     attached
                 )
@@ -856,6 +869,7 @@ mod tests {
                 .register(
                     &authority,
                     "synthetic",
+                    "synthetic",
                     &candidate("reg-a", "fp-1"),
                     attached
                 )
@@ -871,6 +885,7 @@ mod tests {
             .register(
                 &authority,
                 "synthetic",
+                "synthetic",
                 &candidate("reg-a", "fp-1"),
                 attached("reg-a", "inc-1", "fp-1"),
             )
@@ -879,6 +894,7 @@ mod tests {
         let second = registry
             .register(
                 &authority,
+                "synthetic",
                 "synthetic",
                 &candidate("reg-b", "fp-1"),
                 attached("reg-b", "inc-1", "fp-1"),
@@ -895,6 +911,7 @@ mod tests {
         let instance = registry
             .register(
                 &authority,
+                "synthetic",
                 "synthetic",
                 &candidate("reg-a", "fp-1"),
                 attached("reg-a", "inc-1", "fp-1"),
@@ -938,6 +955,7 @@ mod tests {
             .register(
                 &authority,
                 "synthetic",
+                "synthetic",
                 &candidate("reg-b", "fp-b"),
                 attached("reg-b", "inc-1", "fp-b"),
             )
@@ -946,6 +964,7 @@ mod tests {
         registry
             .register(
                 &authority,
+                "synthetic",
                 "synthetic",
                 &candidate("reg-a", "fp-a"),
                 attached("reg-a", "inc-1", "fp-a"),
@@ -980,6 +999,7 @@ mod tests {
                         store
                             .resolve_agent(
                                 authority.as_str(),
+                                "synthetic",
                                 &candidate,
                                 &attached(
                                     "per-launch-registration",
@@ -1023,6 +1043,7 @@ mod tests {
             .register(
                 &authority,
                 "synthetic",
+                "synthetic",
                 &profile,
                 attached("run-1", "process-1", "port-1"),
             )
@@ -1043,6 +1064,7 @@ mod tests {
             .register(
                 &authority,
                 "synthetic",
+                "synthetic",
                 &moved,
                 attached("run-2", "process-2", "port-2"),
             )
@@ -1054,6 +1076,7 @@ mod tests {
         let third = registry
             .register(
                 &authority,
+                "synthetic",
                 "synthetic",
                 &moved,
                 attached("run-2", "process-2", "port-2"),
@@ -1069,6 +1092,7 @@ mod tests {
         let instance = registry
             .register(
                 &authority,
+                "synthetic",
                 "synthetic",
                 &candidate("reg-a", "fp-1"),
                 attached("reg-a", "inc-1", "fp-1"),

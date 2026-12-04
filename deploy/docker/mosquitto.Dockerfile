@@ -8,12 +8,14 @@
 FROM alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS build
 
 ARG MOSQUITTO_VERSION=2.1.4
+ARG MOSQUITTO_SHA256=11de1aac1a700a85031e744ad6a93661835d8e716bc21d1e40c94eb507b670ef
 
 RUN apk add --no-cache build-base ca-certificates cjson-dev curl libedit-dev \
       openssl-dev patch sqlite-dev
 WORKDIR /src
 RUN curl -fsSLo mosquitto.tar.gz \
       "https://github.com/eclipse-mosquitto/mosquitto/archive/refs/tags/v${MOSQUITTO_VERSION}.tar.gz" && \
+    echo "${MOSQUITTO_SHA256}  mosquitto.tar.gz" | sha256sum -c - && \
     tar xzf mosquitto.tar.gz
 COPY deploy/mosquitto/patches /src/patches
 RUN cd "/src/mosquitto-${MOSQUITTO_VERSION}" && \

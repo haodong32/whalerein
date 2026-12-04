@@ -76,3 +76,16 @@ func (s *Service) hostDenial(ctx context.Context, hostID string) error {
 	}
 	return &AuthorityDenial{Reason: ReasonGrantRevoked, StatusCode: 403}
 }
+
+// mapStoreError exposes only authorization-level refusals to callers while
+// keeping the underlying error available to service diagnostics.
+func mapStoreError(err error) error {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return errors.Join(ErrNotFound, err)
+	case errors.Is(err, store.ErrConflict):
+		return errors.Join(ErrConflict, err)
+	default:
+		return err
+	}
+}

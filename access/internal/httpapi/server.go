@@ -1,8 +1,7 @@
 // Package httpapi is the public and internal HTTP surface for WhaleRein Access.
 //
-// It performs routing, bearer authentication and protojson encoding only. It
-// never accesses PostgreSQL or MQTT directly; all state work goes through the
-// auth, pairing, directory and requests services.
+// It routes requests, checks bearer credentials and encodes protobuf JSON.
+// The Access services own durable state, authorization and MQTT operations.
 package httpapi
 
 import (
@@ -25,7 +24,6 @@ import (
 	"github.com/whalerein/whalerein/access/internal/policy"
 	"github.com/whalerein/whalerein/access/internal/requests"
 	"github.com/whalerein/whalerein/access/internal/selfstatus"
-	"github.com/whalerein/whalerein/access/internal/store"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 )
 
@@ -60,17 +58,17 @@ type PairingService interface {
 }
 
 // DirectoryService is the pre-pair Host display directory boundary. It reads
-// only the exact unfinished invitation identified by the caller's token hash.
+// only the exact unfinished invitation identified by the caller's token.
 type DirectoryService interface {
-	HostDirectory(ctx context.Context, hostID string, tokenHash []byte, now time.Time) (store.HostDirectory, error)
+	HostDirectory(ctx context.Context, hostID, invitation string) (*whalereinv1.HostDirectory, error)
 }
 
 // RequestService is the requests package boundary used by HTTP.
 type RequestService interface {
-	Submit(ctx context.Context, input requests.SubmitInput) (store.Request, bool, error)
-	Release(ctx context.Context, deviceID, sessionID, requestID string, deliveryLimitBytes int64) (store.Request, error)
-	Get(ctx context.Context, deviceID, requestID string) (store.Request, error)
-	Heartbeat(ctx context.Context, deviceID, sessionID, requestID string) (store.Request, error)
+	SubmitReceipt(ctx context.Context, input requests.SubmitInput) (*whalereinv1.RequestReceipt, error)
+	ReleaseState(ctx context.Context, deviceID, sessionID, requestID string, deliveryLimitBytes int64) (*whalereinv1.RequestState, error)
+	HostForRequest(ctx context.Context, deviceID, requestID string) (string, error)
+	RenewLease(ctx context.Context, deviceID, sessionID, requestID string) error
 }
 
 // SelfStatusService is the bounded bootstrap relay boundary. A nil service
@@ -124,9 +122,10 @@ type ExternalService interface {
 
 // Server owns the public and internal HTTP handlers.
 type Server struct {
-	deps     Dependencies
-	public   http.Handler
-	internal http.Handler
+	deps            Dependencies
+	public          http.Handler
+	internal        http.Handler
+	controlRequests chan struct{}
 }
 
 // New constructs the HTTP server.
@@ -159,7 +158,7 @@ func New(deps Dependencies) (*Server, error) {
 		}
 		deps.ClientAddress = resolver
 	}
-	s := &Server{deps: deps}
+	s := &Server{deps: deps, controlRequests: make(chan struct{}, 32)}
 	notFound := func(w http.ResponseWriter, r *http.Request) { s.writeError(w, r, errRouteNotFound) }
 	methodError := func(w http.ResponseWriter, r *http.Request) { s.writeError(w, r, errMethod) }
 	s.public = s.instrument(newRouterWithFallbacks(s.publicRoutes(), notFound, methodError), false)
@@ -176,8 +175,8 @@ func (s *Server) InternalHandler() http.Handler { return s.internal }
 
 func (s *Server) publicRoutes() []routeSpec {
 	routes := []routeSpec{
-		{method: http.MethodPost, pattern: "/v1/pairing/invitations", handler: s.handleInvitation},
-		{method: http.MethodPost, pattern: "/v1/pairing/claims", handler: s.handleClaim},
+		{method: http.MethodPost, pattern: "/v1/pairing/invitations", handler: s.limitControl(s.handleInvitation)},
+		{method: http.MethodPost, pattern: "/v1/pairing/claims", handler: s.limitControl(s.handleClaim)},
 		{method: http.MethodGet, pattern: "/v1/hosts", handler: s.handleHosts},
 		{method: http.MethodGet, pattern: "/v1/hosts/{host_id}/directory", handler: s.handleHostDirectory},
 		{method: http.MethodPost, pattern: "/v1/hosts/{host_id}/requests", handler: s.handleSubmit},
@@ -185,14 +184,14 @@ func (s *Server) publicRoutes() []routeSpec {
 		{method: http.MethodGet, pattern: "/v1/requests/{request_id}", handler: s.handleGetRequest},
 		{method: http.MethodPost, pattern: "/v1/requests/{request_id}/heartbeat", handler: s.handleHeartbeat},
 		{method: http.MethodDelete, pattern: "/v1/devices/{device_id}", handler: s.handleDeleteDevice},
-		{method: http.MethodPost, pattern: "/v1/hosts/{host_id}/devices/{device_id}/revocation", handler: s.handleHostRevocation},
+		{method: http.MethodPost, pattern: "/v1/hosts/{host_id}/devices/{device_id}/revocation", handler: s.limitControl(s.handleHostRevocation)},
 		{method: http.MethodPost, pattern: "/v1/relay/objects", handler: s.handleRelayReserve},
 		{method: http.MethodPut, pattern: "/v1/relay/objects/{object_id}", handler: s.handleRelayUpload},
 		{method: http.MethodPost, pattern: "/v1/relay/objects/{object_id}/finish", handler: s.handleRelayFinish},
 		{method: http.MethodGet, pattern: "/v1/relay/objects/{object_id}", handler: s.handleRelayFetch},
 		{method: http.MethodPost, pattern: "/v1/relay/objects/{object_id}/verify", handler: s.handleRelayVerify},
 		{method: http.MethodDelete, pattern: "/v1/relay/objects/{object_id}", handler: s.handleRelayDelete},
-		{method: http.MethodPost, pattern: "/v1/relay/attachments/fence", handler: s.handleRelayAttachmentFence},
+		{method: http.MethodPost, pattern: "/v1/relay/attachments/fence", handler: s.limitControl(s.handleRelayAttachmentFence)},
 		{method: http.MethodGet, pattern: "/healthz", handler: s.handleHealth},
 		{method: http.MethodGet, pattern: "/readyz", handler: s.handleReady},
 		{method: http.MethodGet, pattern: "/metrics", handler: s.handleMetrics},
@@ -204,19 +203,33 @@ func (s *Server) publicRoutes() []routeSpec {
 		routeSpec{method: http.MethodGet, pattern: "/v1/external/hosts/{host_id}/pairings/{operation_id}", handler: s.handleExternalPairingStatus},
 		routeSpec{method: http.MethodPost, pattern: "/v1/external/sessions/{session_id}/permission", handler: s.handleInstallExternalDeviceSession},
 		routeSpec{method: http.MethodPost, pattern: "/v1/external/sessions/{session_id}/revocation", handler: s.handleRevokeExternalDeviceSession},
-		routeSpec{method: http.MethodPost, pattern: "/v1/sessions/{session_id}/proof", handler: s.handleSessionProof},
-		routeSpec{method: http.MethodPost, pattern: "/v1/enrollments/hosts", handler: s.handleEnrollHost},
-		routeSpec{method: http.MethodPost, pattern: "/v1/enrollments/devices/pairing", handler: s.handleCloudPairing},
+		routeSpec{method: http.MethodPost, pattern: "/v1/sessions/{session_id}/proof", handler: s.limitControl(s.handleSessionProof)},
+		routeSpec{method: http.MethodPost, pattern: "/v1/enrollments/hosts", handler: s.limitControl(s.handleEnrollHost)},
+		routeSpec{method: http.MethodPost, pattern: "/v1/enrollments/devices/pairing", handler: s.limitControl(s.handleCloudPairing)},
 		routeSpec{method: http.MethodGet, pattern: "/v1/enrollments/hosts/{host_id}/devices/{device_id}", handler: s.handleCloudDeviceStatus},
 		routeSpec{method: http.MethodPost, pattern: "/v1/enrollments/hosts/{host_id}/devices/{device_id}/revocation", handler: s.handleCloudDeviceRevocation},
 		routeSpec{method: http.MethodGet, pattern: "/v1/enrollments/hosts/{host_id}", handler: s.handleEnrollmentStatus},
 		routeSpec{method: http.MethodGet, pattern: "/v1/enrollments/hosts/{host_id}/clients", handler: s.handleHostClients},
 		routeSpec{method: http.MethodPost, pattern: "/v1/enrollments/hosts/{host_id}/disable", handler: s.handleDisableHostEnrollment},
-		routeSpec{method: http.MethodPost, pattern: "/v1/enrollments/hosts/{host_id}/credential", handler: s.handleCredentialReplacement},
+		routeSpec{method: http.MethodPost, pattern: "/v1/enrollments/hosts/{host_id}/credential", handler: s.limitControl(s.handleCredentialReplacement)},
 		routeSpec{method: http.MethodGet, pattern: "/v1/hosts/{host_id}/authority", handler: s.handleHostAuthority},
-		routeSpec{method: http.MethodGet, pattern: "/v1/hosts/{host_id}/enrollment", handler: s.handleHostEnrollmentProofStatus},
+		routeSpec{method: http.MethodGet, pattern: "/v1/hosts/{host_id}/enrollment", handler: s.limitControl(s.handleHostEnrollmentProofStatus)},
 		routeSpec{method: http.MethodGet, pattern: "/v1/operations/{operation_id}", handler: s.handleOperationStatus},
 	)
+}
+
+// limitControl bounds concurrent work performed before a control request's
+// signature or portable authorization can be checked.
+func (s *Server) limitControl(handler func(http.ResponseWriter, *http.Request, map[string]string)) func(http.ResponseWriter, *http.Request, map[string]string) {
+	return func(w http.ResponseWriter, r *http.Request, params map[string]string) {
+		select {
+		case s.controlRequests <- struct{}{}:
+			defer func() { <-s.controlRequests }()
+			handler(w, r, params)
+		default:
+			s.writeError(w, r, errControlBusy)
+		}
+	}
 }
 
 func (s *Server) internalRoutes() []routeSpec {

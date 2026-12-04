@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/whalerein/whalerein/crypto/identity"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"google.golang.org/protobuf/proto"
 )
@@ -43,7 +44,7 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 	uncertainCommand := uniqueID("cutover-uncertain-command")
 	uncertainRequest := uniqueID("cutover-uncertain-request")
 
-	hostPin := make([]byte, 32)
+	hostPin := make([]byte, identity.PublicKeySize)
 	if _, err := rand.Read(hostPin); err != nil {
 		t.Fatalf("generate retained host pin: %v", err)
 	}
@@ -51,7 +52,7 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 	snapshotPath := filepath.Join(t.TempDir(), "cutover-snapshot.db")
 	s.withStoppedDatabase(t, func(db *sql.DB) {
 		seedGrant(t, db, hostID, device, token)
-		if _, err := db.ExecContext(ctx, `UPDATE hosts SET fingerprint='cutover-host-fingerprint', authorization_public_key=$2, protocol_version=1 WHERE host_id=$1`, hostID, hostPin); err != nil {
+		if _, err := db.ExecContext(ctx, `UPDATE hosts SET fingerprint='cutover-host-fingerprint', hybrid_authorization_public_key=$2, protocol_version=1 WHERE host_id=$1`, hostID, hostPin); err != nil {
 			t.Fatalf("seed retained host pin: %v", err)
 		}
 		if _, err := db.ExecContext(ctx, `UPDATE devices SET public_key_fingerprint='cutover-device-fingerprint' WHERE device_id=$1`, device); err != nil {
@@ -113,11 +114,12 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 	})
 
 	t.Run("Host pin is retained and not replaced by the new artifact", func(t *testing.T) {
-		replacement := make([]byte, 32)
+		replacement := make([]byte, identity.PublicKeySize)
 		if _, err := rand.Read(replacement); err != nil {
 			t.Fatalf("generate replacement pin: %v", err)
 		}
 		retainedHostReady(t, runtime, host, hostID, replacement)
+		retainedHostReady(t, runtime, host, hostID, hostPin)
 		waitFor(t, 20*time.Second, "rebuilt Host presence", func() bool {
 			status, body := runtime.request(t, http.MethodGet, "/v1/hosts", token, nil)
 			if status != http.StatusOK {
@@ -142,7 +144,7 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 
 		var retained []byte
 		var fingerprint string
-		if err := restored.QueryRowContext(ctx, `SELECT authorization_public_key, fingerprint FROM hosts WHERE host_id=$1`, hostID).Scan(&retained, &fingerprint); err != nil {
+		if err := restored.QueryRowContext(ctx, `SELECT hybrid_authorization_public_key, fingerprint FROM hosts WHERE host_id=$1`, hostID).Scan(&retained, &fingerprint); err != nil {
 			t.Fatalf("read retained host pin: %v", err)
 		}
 		if !bytes.Equal(retained, hostPin) {
@@ -296,15 +298,16 @@ func TestCoordinatedCutoverPreservesRetainedState(t *testing.T) {
 }
 
 // retainedHostReady publishes the documented HostReady handshake from the new
-// Host artifact. Its authorization key deliberately differs from the retained
-// pin so the case can prove the old pin is kept instead of silently re-pinned.
+// Host artifact with the given packed hybrid authorization key.
 func retainedHostReady(t *testing.T, runtime *restoredRuntime, host *mqttClient, hostID string, authorizationKey []byte) {
 	t.Helper()
+	ed25519, pq := identity.Split(authorizationKey)
 	ready, err := proto.Marshal(&whalereinv1.HostReady{
-		HostId:                 hostID,
-		AuthorizationPublicKey: authorizationKey,
-		Receive:                acceptanceAdvertisement(1),
-		RelayVersion:           relayEpochV6,
+		HostId:                   hostID,
+		IdentityEd25519PublicKey: ed25519,
+		IdentityPqPublicKey:      pq,
+		Receive:                  acceptanceAdvertisement(1),
+		RelayVersion:             relayEpochV6,
 	})
 	if err != nil {
 		t.Fatalf("encode retained HostReady: %v", err)

@@ -32,6 +32,7 @@
 pub(crate) mod config;
 pub(crate) mod core;
 mod error;
+mod image_input;
 pub(crate) mod instance;
 mod proto_compat;
 #[cfg(any(test, feature = "test-support"))]
@@ -60,6 +61,7 @@ pub use crate::diagnostics::journal::{
     DiagnosticContext, DiagnosticEvent, DiagnosticKind, DiagnosticLevel, DiagnosticSink,
 };
 pub use crate::diagnostics::MetricSample;
+#[cfg(any(test, feature = "bench"))]
 pub use crate::observation::bench;
 pub use crate::observation::SessionObservation;
 pub use crate::pairing::{PairingDecision, PairingError};
@@ -84,7 +86,11 @@ pub use core::{
     AccountState, ClientStatus, Core, DeviceAccess, ForkOutcome, SendFollowUp, SendOperation,
     SendReply,
 };
-pub use error::{error_code_action, error_code_exit_code, error_code_name, CoreError, CoreResult};
+pub use error::{
+    classify_error_code, error_code_action, error_code_exit_code, error_code_name, CoreError,
+    CoreResult, ErrorCodeInfo,
+};
+pub use image_input::{load_message_images, MessageImage};
 pub use instance::{ClientConfig, ClientService};
 pub use proto_compat::{
     decode_json, protocol_incompatible, require_payload, require_protocol_version, wire_error,

@@ -10,6 +10,52 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+func TestListDeviceSessionHostsPageAppliesWorkspaceScopeBeforePaging(t *testing.T) {
+	ctx := context.Background()
+	data, err := Open(ctx, t.TempDir()+"/access.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	if err := data.MigrateSQLite(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := data.db.Exec(ctx, `INSERT INTO devices(device_id, public_key_fingerprint) VALUES ('device', 'fingerprint')`); err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []struct{ id, workspace string }{
+		{"a-other-workspace", "other"},
+		{"b-eligible", "workspace"},
+		{"c-eligible", "workspace"},
+	} {
+		if _, err := data.EnsureHost(ctx, host.id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := data.db.Exec(ctx, `INSERT INTO external_enrollments
+			(host_id, workspace_id, enrollment_revision, host_signing_public_key, host_noise_public_key, broker_credential_hash, operation_id, state)
+			VALUES ($1, $2, 'revision', X'', X'', X'', $1, 'enrollment_ready')`, host.id, host.workspace); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := data.db.Exec(ctx, `INSERT INTO grants(host_id, device_id, grant_generation, enrollment_generation)
+			VALUES ($1, 'device', 1, 1)`, host.id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := data.db.Exec(ctx, `INSERT INTO pairing_outcomes
+			(claim_id, token_hash, host_id, device_id, finish_hash, grant_generation, auth_hash, commit_request_id,
+				host_confirmed, commit_binding_verified, host_confirmation_verified)
+			VALUES ($1, zeroblob(33), $1, 'device', X'', 1, X'', $1, 1, 1, 1)`, host.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	permission := DeviceSession{DeviceID: "device", WorkspaceID: "workspace", KeyFingerprint: "fingerprint"}
+	for offset, want := range []string{"b-eligible", "c-eligible"} {
+		hosts, err := data.ListDeviceSessionHostsPage(ctx, permission, 1, offset)
+		if err != nil || len(hosts) != 1 || hosts[0].HostID != want {
+			t.Fatalf("offset %d returned %+v, err=%v", offset, hosts, err)
+		}
+	}
+}
+
 func TestListAuthorizedHostsPageValidatesBoundsBeforeQuerying(t *testing.T) {
 	for _, tc := range []struct {
 		name          string

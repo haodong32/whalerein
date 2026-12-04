@@ -66,6 +66,10 @@ func newFakeStore() *fakeStore {
 
 func hashKey(hash []byte) string { return string(hash) }
 
+func (f *fakeStore) HostDirectory(context.Context, string, []byte, time.Time) (store.HostDirectory, error) {
+	return store.HostDirectory{}, store.ErrNotFound
+}
+
 func (f *fakeStore) GetHost(_ context.Context, hostID string) (store.Host, error) {
 	host, ok := f.hosts[hostID]
 	if !ok {
@@ -328,6 +332,18 @@ func TestNewRejectsMissingRequiredDependencies(t *testing.T) {
 	}
 	if _, err := New(Dependencies{Store: newFakeStore(), Policy: &fakePolicy{}, Transport: &fakeTransport{}}); err == nil {
 		t.Fatal("expected presence error")
+	}
+}
+
+func TestCreateInvitationReturnsTypedStorageRefusals(t *testing.T) {
+	f := newFixture(t)
+	for _, failure := range []struct{ storage, want error }{
+		{store.ErrConflict, ErrConflict}, {store.ErrNotFound, ErrHostNotFound},
+	} {
+		f.store.createErr = failure.storage
+		if invitation, err := f.service.CreateInvitation(context.Background(), "h1"); invitation != nil || !errors.Is(err, failure.want) {
+			t.Fatalf("invitation = %v, err = %v, want %v", invitation, err, failure.want)
+		}
 	}
 }
 

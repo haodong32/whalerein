@@ -80,6 +80,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .connection
         .models(&NativeSessionId(String::new()))
         .await?;
-    println!("session/modelCatalog: {} model(s)", catalog.models.len());
+    println!(
+        "session/modelCatalog: {} model(s)",
+        catalog
+            .groups
+            .iter()
+            .map(|group| group.models.len())
+            .sum::<usize>()
+    );
     Ok(())
 }

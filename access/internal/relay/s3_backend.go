@@ -211,11 +211,10 @@ func (b *S3Backend) UploadPart(ctx context.Context, grant PartGrant, body io.Rea
 	for name, value := range grant.Headers {
 		request.Header.Set(name, value)
 	}
-	client := b.client
-	if client == nil {
-		client = http.DefaultClient
+	if b.client == nil {
+		return PartResult{}, fmt.Errorf("%w: provider HTTP client is not configured", ErrProviderUnavailable)
 	}
-	response, err := client.Do(request)
+	response, err := b.client.Do(request)
 	if err != nil {
 		return PartResult{}, fmt.Errorf("%w: part upload did not complete", ErrProviderUnavailable)
 	}
@@ -273,6 +272,9 @@ func (b *S3Backend) Cancel(ctx context.Context, ref payload.Ref) error {
 
 func (b *S3Backend) Recover(ctx context.Context) error {
 	err := translateS3Error(b.service.Recover(ctx))
+	if err != nil && ctx.Err() == nil {
+		b.metrics.PayloadReconcile("failures", 1)
+	}
 	b.publishStorage(ctx)
 	return err
 }

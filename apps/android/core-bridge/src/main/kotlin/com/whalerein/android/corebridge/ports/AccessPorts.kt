@@ -162,6 +162,7 @@ internal class CloudAuthAdapter(
             }
         }
     } catch (error: Throwable) {
+        if (error is kotlinx.coroutines.CancellationException) throw error
         val failure = error.toCoreFailure()
         when (failure.code) {
             "timeout", "unavailable", "host_offline" -> CloudAuthResult.Unconfirmed(failure)
@@ -192,6 +193,7 @@ internal class CloudAuthAdapter(
             Outcome.Cancelled -> CloudAuthResult.Cancelled
         }
     } catch (error: Throwable) {
+        if (error is kotlinx.coroutines.CancellationException) throw error
         val failure = error.toCoreFailure()
         if (failure.retryable) CloudAuthResult.Unconfirmed(failure)
         else CloudAuthResult.Rejected(failure.code)
@@ -405,6 +407,7 @@ internal class PairingAdapter(private val owner: AndroidCore) : PairingPort {
             owner.reloadActive(instance)
             Outcome.Success(CaImportState.Ready(instance))
         } catch (error: Throwable) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
             Outcome.Success(CaImportState.Rejected(error.toCoreFailure().code))
         }
     }

@@ -189,7 +189,7 @@ func TestSubmitTreatsARepeatedCorrelationIdAsPending(t *testing.T) {
 	<-done
 }
 
-func TestPruneExpiresAndEvictsTheOldestChallenge(t *testing.T) {
+func TestPruneExpiresChallengesAndPreservesUnexpiredReplayProtection(t *testing.T) {
 	value := challenge(17)
 	now := time.Unix(1_700_000_000, 0).UTC()
 	publisher := &fakePublisher{}
@@ -216,15 +216,14 @@ func TestPruneExpiresAndEvictsTheOldestChallenge(t *testing.T) {
 	if _, err := service.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value}); err != nil {
 		t.Fatalf("expired challenge was still rejected: %v", err)
 	}
-	// The one-entry ceiling evicts the oldest tombstone instead of growing.
+	// The one-entry ceiling refuses new exchanges until a tombstone expires.
 	second := challenge(18)
 	complete(second)
-	if _, err := service.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: second}); err != nil {
-		t.Fatal(err)
+	if _, err := service.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: second}); !errors.Is(err, ErrBusy) {
+		t.Fatalf("new exchange at capacity = %v", err)
 	}
-	complete(value)
-	if _, err := service.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value}); err != nil {
-		t.Fatalf("evicted challenge was still rejected: %v", err)
+	if _, err := service.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value}); !errors.Is(err, ErrReplay) {
+		t.Fatalf("reused challenge at capacity = %v", err)
 	}
 }
 

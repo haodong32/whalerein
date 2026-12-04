@@ -1,4 +1,5 @@
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from '@playwright/test';
@@ -18,30 +19,32 @@ export const evidenceRoot = process.env.WR_HUB_EVIDENCE_DIR
   : defaultEvidenceRoot;
 
 export async function startHarness() {
-  await build({
-    root: packageRoot,
-    configFile: join(packageRoot, 'vite.config.ts'),
-    logLevel: 'warn'
-  });
-  const server = await preview({
+  const outDir = await mkdtemp(join(tmpdir(), 'whalerein-hub-fixtures-'));
+  const options = {
     root: packageRoot,
     configFile: join(packageRoot, 'vite.config.ts'),
     logLevel: 'warn',
-    preview: { host: '127.0.0.1', port: 0, strictPort: false }
-  });
-  const address = server.httpServer.address();
-  if (address === null || typeof address === 'string') {
-    throw new Error('Vite preview did not expose a TCP address');
-  }
+    mode: 'hub-fixtures',
+    build: { outDir }
+  };
+  let server;
+  let address;
   let browser;
   try {
+    await build(options);
+    server = await preview({
+      ...options,
+      preview: { host: '127.0.0.1', port: 0, strictPort: false }
+    });
+    address = server.httpServer.address();
+    if (!address || typeof address === 'string') {
+      throw new Error('Vite preview did not expose a TCP address');
+    }
     browser = await chromium.launch({ args: ['--force-color-profile=srgb'] });
   } catch (error) {
-    await server.httpServer.close();
-    throw new Error(
-      'Chromium is unavailable. Run `pnpm exec playwright install chromium` and retry.',
-      { cause: error }
-    );
+    if (server) await server.close();
+    await rm(outDir, { recursive: true, force: true });
+    throw error;
   }
   return {
     baseURL: `http://127.0.0.1:${address.port}`,
@@ -50,7 +53,8 @@ export async function startHarness() {
     evidenceRoot,
     async close() {
       await browser.close();
-      await server.httpServer.close();
+      await server.close();
+      await rm(outDir, { recursive: true, force: true });
     }
   };
 }

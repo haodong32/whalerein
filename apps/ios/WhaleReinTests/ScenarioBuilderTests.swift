@@ -61,7 +61,7 @@ final class ScenarioBuilderTests: XCTestCase {
         await runtime.legacy.diagnostics.share()
         let diagnostics = try XCTUnwrap(runtime.legacy.diagnostics.shareFile?.url)
         runtime.legacy.appLog.log(.info, .runtime, "fixture.isolation.test")
-        let exportedLog = try runtime.legacy.appLog.store.exportSnapshot()
+        let exportedLog = try await runtime.legacy.appLog.store.exportSnapshot()
         let prefix = fixtureRoot.standardizedFileURL.path + "/"
         for url in [download.url, diagnostics, exportedLog] {
             XCTAssertTrue(url.standardizedFileURL.path.hasPrefix(prefix))

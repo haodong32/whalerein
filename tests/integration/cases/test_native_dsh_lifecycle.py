@@ -1,0 +1,306 @@
+"""Native DSH integration scenarios for lifecycle."""
+
+import hashlib
+import time
+
+import pytest
+
+from environment import http, wait
+
+from _native_dsh_support import events, text_fields
+
+pytestmark = pytest.mark.__getattr__("native-dsh")
+
+
+def test_native_nested_attachment_error_never_confirms_wrong_identity(scenario, paired_device):
+    """Detect a nested structured attachment failure after a different native session is persisted."""
+    result = scenario.request("workspace-warning-after-persist", sessionId="fixture-actual-session")
+    # The error names a different session than the one actually persisted, so no
+    # identity is claimed and no READY_WITH_WARNING is fabricated.
+    assert result["persisted"] is True
+    assert result["reportedSession"] is None
+    assert scenario.model.calls == 0
+
+
+def test_native_pair_send_revoke(scenario, paired_device):
+    """When an isolated actual DSH Session receives a CLI prompt, it settles one native reply and revocation denies the old transport credential."""
+    session = scenario.create()
+    assert any(
+        item["session_id"] == session for item in paired_device.sessions(scenario.host)
+    )
+    scenario.model.plan()
+    paired_device.send(session, "native integration fixture", delivery="start-if-idle")
+    scenario.wait_idle(session)
+    assert (
+        scenario.request("events", sessionId=session)["types"].count(
+            "assistant/message"
+        )
+        == 1
+    )
+    with scenario.fixture_bearer(paired_device) as bearer:
+        paired_device.revoke()
+        with pytest.raises(RuntimeError, match=r"HTTP (401|403)"):
+            http("/v1/hosts", token=bearer)
+
+
+@pytest.mark.relay_directory
+def test_native_stream_prefix_and_fixed_cut(scenario, paired_device):
+    """When an actual native Attempt streams a large message and later history grows, intact preview prefixes match the final message and fixed-cut paging excludes the later turn."""
+    session = scenario.create()
+    scenario.model.plan("large", hold=True)
+    tail = scenario.tail(paired_device, session)
+    scenario.request("start", sessionId=session)
+    assert scenario.model.started.wait(timeout=15), "Native model request did not start"
+    wait(lambda: scenario.preview_ready(tail), timeout=8, process=tail)
+    scenario.model.release.set()
+    values = events(scenario.finish_tail(tail))
+    final = [
+        item
+        for item in values
+        if item.get("type") == "message" and item.get("role") == "ASSISTANT"
+    ]
+    assert len({item["message_id"] for item in final}) == 1, (
+        "Native final identity duplicated"
+    )
+    body = max(text_fields(final), key=len)
+    accumulated = ""
+    intact = False
+    for item in values:
+        if item.get("type") != "preview":
+            continue
+        accumulated = item["text"] if item["replace"] else accumulated + item["text"]
+        if not item["incomplete"]:
+            intact = True
+            prefix_matches = body.startswith(accumulated)
+            assert prefix_matches, "Native preview prefix diverged"
+    final_size, preview_size = len(body), len(accumulated)
+    # Live previews are ephemeral; settlement may supersede an undelivered suffix.
+    # Every intact observed prefix must match, while final delivery is complete.
+    assert intact and final_size == 80015 and 0 < preview_size <= final_size
+    # Golden digest for the deterministic 80 KB fixture; no payload in failures.
+    final_digest = hashlib.sha256(body.encode()).hexdigest()
+    assert (
+        final_digest
+        == "a2f5e1b62155cd7b3d1a2736527c8ac8273767af6a0985291a605681868e163c"
+    )
+    before = scenario.cached(paired_device, session)
+    page = scenario.request("cut-start", sessionId=session)
+    cut = page["cut"]
+    scenario.model.plan()
+    paired_device.send(session, "native later-turn fixture", delivery="start-if-idle")
+    scenario.wait_idle(session, assistant_count=2)
+    for _ in range(200):
+        if page["complete"]:
+            break
+        page = scenario.request("cut-next", sessionId=session)
+    assert page["complete"] and page["cut"] == cut
+    assert tuple(page["ids"]) == before[1], (
+        "Frozen cut changed native message identities"
+    )
+
+
+def test_native_cold_restart(scenario, paired_device):
+    """When the actual DSH process restarts after an idle turn, cold history preserves cursor/message identity and query recovery starts no new model request."""
+    session = scenario.create()
+    scenario.model.plan()
+    paired_device.send(session, "native restart fixture", delivery="start-if-idle")
+    scenario.wait_idle(session)
+    paired_device.observe_history(session)
+    before = scenario.cached(paired_device, session)
+    calls = scenario.model.calls
+    scenario.native.close()
+    scenario.start_native()
+    paired_device.observe_history(session)
+    assert scenario.cached(paired_device, session) == before
+    assert scenario.model.calls == calls
+    scenario.model.plan()
+    paired_device.send(session, "native post-restart continuation fixture", delivery="start-if-idle")
+    scenario.wait_idle(session, assistant_count=2)
+    paired_device.observe_history(session)
+    after = scenario.cached(paired_device, session)
+    assert after[0] != before[0] and after[1][: len(before[1])] == before[1]
+    assert len(after[1]) == len(set(after[1])) > len(before[1])
+    scenario.access.close()
+    scenario.start_access()
+    assert any(
+        item["session_id"] == session for item in paired_device.sessions(scenario.host)
+    )
+
+
+@pytest.mark.parametrize(
+    "decision,expected,effects",
+    [
+        pytest.param(
+            "approve",
+            "allowed-once",
+            1,
+            marks=pytest.mark.description(
+                "When remote claim approves an actual native permission question, one decision grants exactly one fixture effect and a repeated approval cannot execute it again."
+            ),
+        ),
+        pytest.param(
+            "reject",
+            "rejected",
+            0,
+            marks=pytest.mark.description(
+                "When remote claim rejects an actual native permission question, one rejection settles the turn without executing the fixture effect."
+            ),
+        ),
+    ],
+)
+def test_native_approval(scenario, paired_device, decision, expected, effects):
+    """Native decision and exact fixture effect count agree."""
+    session = scenario.create()
+    scenario.model.plan("tool")
+    paired_device.send(session, "native approval fixture", delivery="start-if-idle")
+    wait(lambda: bool(paired_device.approvals(session)), process=scenario.native)
+    approval = paired_device.approvals(session)[0]
+    paired_device.resolve(decision, approval)
+    scenario.wait_idle(session)
+    assert scenario.request("events", sessionId=session)["decisions"] == [expected]
+    assert scenario.request("effects")["count"] == effects
+    code, _ = paired_device.invoke(
+        "session", "approval", "approve",
+        "--request",
+        approval["approval_id"],
+        "--digest",
+        approval["digest"],
+        "--version",
+        str(approval["version"]),
+        success=False,
+    )
+    assert code != 0 and scenario.request("effects")["count"] == effects
+
+
+def test_native_approval_refuses_a_stale_guard(scenario, paired_device):
+    """A wrong digest or version authorizes nothing, and the same approval still resolves with its exact guard."""
+    session = scenario.create()
+    scenario.model.plan("tool")
+    paired_device.send(session, "native stale approval guard fixture", delivery="start-if-idle")
+    wait(lambda: bool(paired_device.approvals(session)), process=scenario.native)
+    approval = paired_device.approvals(session)[0]
+    for digest, version in (
+        ("00" * 32, approval["version"]),
+        (approval["digest"], approval["version"] + 1),
+    ):
+        code, values = paired_device.invoke(
+            "session", "approval", "approve", "--request", approval["approval_id"], "--digest", digest,
+            "--version", str(version), success=False)
+        # The Host journals a definitive rejection before authorizing the approval.
+        assert code == 8 and values[-1]["error"]["code"] == "approval_version_mismatch"
+        assert values[-1].get("data") is None
+    assert scenario.request("effects")["count"] == 0
+    paired_device.resolve("approve", approval)
+    scenario.wait_idle(session)
+    assert scenario.request("effects")["count"] == 1
+
+
+@pytest.mark.short_approvals
+def test_native_approval_refuses_an_expired_guard(scenario, paired_device):
+    """An approval past its lifetime authorizes nothing even with its exact digest and version."""
+    session = scenario.create()
+    scenario.model.plan("tool")
+    paired_device.send(session, "native expired approval fixture", delivery="start-if-idle")
+    wait(lambda: bool(paired_device.approvals(session)), process=scenario.native)
+    approval = paired_device.approvals(session)[0]
+    wait(
+        lambda: time.time_ns() // 1_000_000 >= int(approval["expires_at_unix_ms"]),
+        timeout=10,
+        process=scenario.native,
+    )
+    code, values = paired_device.invoke(
+        "session", "approval", "approve", "--request", approval["approval_id"], "--digest", approval["digest"],
+        "--version", str(approval["version"]), success=False)
+    assert code == 8 and values[-1]["error"]["code"] == "approval_expired"
+    assert values[-1].get("data") is None
+    assert scenario.request("effects")["count"] == 0
+
+
+def test_native_interrupt_cancels_approval(scenario, paired_device):
+    """When interruption cancels an actual native approval, a late remote approval is rejected and the protected fixture effect never executes."""
+    session = scenario.create()
+    scenario.model.plan("tool")
+    paired_device.send(session, "native cancellation fixture", delivery="start-if-idle")
+    wait(lambda: bool(paired_device.approvals(session)), process=scenario.native)
+    approval = paired_device.approvals(session)[0]
+    paired_device.interrupt(session)
+    wait(
+        lambda: not scenario.request("state", sessionId=session)["running"],
+        process=scenario.native,
+    )
+    code, _ = paired_device.invoke(
+        "session", "approval", "approve",
+        "--request",
+        approval["approval_id"],
+        "--digest",
+        approval["digest"],
+        "--version",
+        str(approval["version"]),
+        success=False,
+    )
+    assert code != 0 and scenario.request("effects")["count"] == 0
+    assert scenario.request("events", sessionId=session)["decisions"] == ["cancelled"]
+
+
+def test_native_browser_settings_persist(scenario):
+    """When the real DSH browser opens WhaleRein settings, credentials stay masked, connection testing authenticates, and saved fields survive a page reload."""
+    scenario.browser(
+        "settings", hostToken=scenario.env["WHALEREIN_HOST_PROVISIONING_TOKEN"]
+    )
+    expected = {"service": "standalone"}
+    assert scenario.request("connection-settings") == expected
+    scenario.native.close()
+    scenario.start_native()
+    assert scenario.request("connection-settings") == expected
+
+
+def test_native_browser_bad_draft_is_read_only(scenario):
+    """When a browser connection draft uses a rejected credential, the real host stays online and reload discards the unsaved secret."""
+    scenario.browser(
+        "bad-draft", hostToken=scenario.env["WHALEREIN_HOST_PROVISIONING_TOKEN"]
+    )
+    assert scenario.request("ready")["connected"]
+
+
+def test_native_browser_invitation_and_revoke(scenario, paired_device):
+    """The DSH browser cannot issue Standalone invitations or revoke a Device."""
+    scenario.browser(
+        "standalone-owner-boundary",
+        hostToken=scenario.env["WHALEREIN_HOST_PROVISIONING_TOKEN"],
+    )
+    assert scenario.host in {host["host_id"] for host in paired_device.hosts()}
+    with scenario.fixture_bearer(paired_device) as bearer:
+        scenario.revoke_from_host(paired_device)
+        with pytest.raises(RuntimeError, match=r"HTTP (401|403)"):
+            http("/v1/hosts", token=bearer)
+
+
+def test_native_browser_claim_ownership(scenario, paired_device):
+    """When a real browser observes the native Session before a claimed question starts, only remote approval owns it and exactly one native decision/effect settles it."""
+    scenario.browser_claim(paired_device)
+
+
+def test_native_interrupt_stream(scenario, paired_device):
+    """When the actual native model stream is interrupted before its held completion, the turn stops and read-only recovery starts no replacement model call."""
+    session = scenario.create()
+    scenario.model.plan(hold=True)
+    paired_device.send(session, "native stream cancellation fixture", delivery="start-if-idle")
+    assert scenario.model.started.wait(timeout=15)
+    paired_device.interrupt(session)
+    wait(
+        lambda: not scenario.request("state", sessionId=session)["running"],
+        process=scenario.native,
+    )
+    calls = scenario.model.calls
+    scenario.model.release.set()
+    paired_device.observe_history(session)
+    assert scenario.model.calls == calls == 1
+
+
+def test_native_first_pair_after_access_restart(scenario):
+    """When Access restarts before the first pairing, the native host recovers framed transport capability without a previously paired client priming it."""
+    scenario.access.close()
+    scenario.start_access()
+    device = scenario.pair()
+    session = scenario.create()
+    assert any(item["session_id"] == session for item in device.sessions(scenario.host))

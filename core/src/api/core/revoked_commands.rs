@@ -278,7 +278,6 @@ mod anchored {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::fs::OpenOptionsExt;
     extern "C" {
-        fn openat(fd: i32, path: *const std::os::raw::c_char, flags: i32, ...) -> i32;
         fn linkat(
             oldfd: i32,
             old: *const std::os::raw::c_char,
@@ -289,7 +288,6 @@ mod anchored {
         fn unlinkat(fd: i32, path: *const std::os::raw::c_char, flags: i32) -> i32;
     }
     const NOFOLLOW: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    const CREATE: i32 = libc::O_CREAT | libc::O_EXCL;
     pub fn profile(path: &Path) -> CoreResult<std::fs::File> {
         let mut options = std::fs::OpenOptions::new();
         options.read(true).custom_flags(NOFOLLOW);
@@ -369,9 +367,14 @@ mod anchored {
     ) -> std::io::Result<std::fs::File> {
         let name = CString::new(name)
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-        let flags = NOFOLLOW | if create { 1 | CREATE } else { 0 };
+        let access = if create {
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL
+        } else {
+            libc::O_RDONLY
+        };
+        let flags = NOFOLLOW | libc::O_CLOEXEC | access;
         // Directory is pinned by its fd; no component supplied here contains a slash.
-        let fd = unsafe { openat(directory.as_raw_fd(), name.as_ptr(), flags, 0o600u32) };
+        let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags, 0o600u32) };
         if fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -407,7 +410,15 @@ mod anchored {
         target_os = "netbsd"
     ))]
     pub fn names(directory: &std::fs::File) -> CoreResult<Vec<String>> {
-        let fd = unsafe { libc::dup(directory.as_raw_fd()) };
+        // Open a separate description so parallel scans never share the
+        // pinned directory handle's read offset.
+        let fd = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                c".".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
         if fd < 0 {
             return Err(failure());
         }

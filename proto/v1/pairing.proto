@@ -1,0 +1,282 @@
+syntax = "proto3";
+
+package whalerein.v1;
+
+option go_package = "github.com/whalerein/whalerein/proto/v1/bindings/go;whalereinv1";
+
+import "common.proto";
+import "envelope.proto";
+
+// ---------------------------------------------------------------------------
+// Pairing
+// ---------------------------------------------------------------------------
+
+message PairingInvitationRequest {
+  string host_id = 1;
+  // Host callers sign whalerein/v1/host-auth|invitation|{host_id}||{signed_at_unix_ms}
+  // with both identity keys. Administrators authenticate with the admin bearer.
+  int64 signed_at_unix_ms = 2;
+  bytes signature = 3;
+  bytes pq_signature = 4;
+}
+
+message PairingInvitation {
+  string token = 1;
+  string host_id = 2;
+  int64 expires_at_unix_ms = 3;
+  // whalerein://pair?... The token is embedded once and is never logged.
+  string pairing_uri = 4;
+}
+
+// Pre-pair directory view for the holder of a valid invitation token. The
+// response contains display metadata only: no grant, route, account or
+// credential is created or disclosed by this read.
+message HostDirectory {
+  string host_id = 1;
+  string display_name = 2;
+  string os_family = 3;
+}
+
+message PairingClaimRequest {
+  string token = 1;
+  // Client-generated, random, opaque. Correlates the two public steps.
+  string claim_id = 2;
+  PairingPhase phase = 3;
+  // Raw hybrid SIGMA-I message (message 1 for HELLO, message 3 for FINISH).
+  bytes noise_message = 4;
+  string device_id = 5;
+  uint32 protocol_version = 6;
+  // The user confirmed the host fingerprint shown after HELLO.
+  bool confirmed = 7;
+  // Client-generated random credential; its hash is authenticated inside SIGMA-I FINISH.
+  // Never logged or persisted by Access. Required for FINISH.
+  string device_token = 8;
+}
+
+message PairingClaimResponse {
+  string claim_id = 1;
+  string host_id = 2;
+  PairingPhase phase = 3;
+  // Raw hybrid SIGMA-I message returned by the host for HELLO. Empty for FINISH.
+  bytes noise_message = 4;
+  bytes host_public_key = 5;
+  string host_fingerprint = 6;
+  string device_id = 7;
+  bytes device_public_key = 8;
+  // Echo of the client-generated credential after confirmed Host activation.
+  string device_token = 9;
+  int64 expires_at_unix_ms = 10;
+  uint32 protocol_version = 11;
+  // Opaque Host-issued grant committed on FINISH and stable for the grant lifetime.
+  string grant_id = 12;
+  PairingClaimStatus status = 13;
+  bytes host_pq_public_key = 14;
+  bytes device_pq_public_key = 15;
+}
+
+// Access -> host, carried as the body of a REQUEST_KIND_PAIRING_CLAIM request.
+message PairingClaim {
+  string claim_id = 1;
+  // Hex SHA-256 of the one-time token. Bound into the SIGMA-I prologue.
+  string token_hash = 2;
+  PairingPhase phase = 3;
+  bytes noise_message = 4;
+  string device_id = 5;
+  // On AUTHORIZE and COMMIT, identifies the staged device key. On Cloud HELLO
+  // and FINISH, names the authorized Device hybrid identity for peer verification.
+  bytes device_public_key = 6;
+  int64 expires_at_unix_ms = 7;
+  // Access-assigned grant incarnation, populated on COMMIT.
+  uint64 grant_generation = 8;
+  // SHA-256 of the client transport credential, verified against SIGMA-I FINISH.
+  bytes device_auth_hash = 9;
+  string display_name = 10;
+  string platform = 11;
+  bytes device_pq_public_key = 12;
+}
+
+// Host -> Access, carried as HostResult.result_body for a pairing claim.
+message PairingClaimResult {
+  bytes noise_message = 1;
+  bytes host_public_key = 2;
+  string host_fingerprint = 3;
+  string device_id = 4;
+  bytes device_public_key = 5;
+  bool authorized = 6;
+  bytes device_auth_hash = 7;
+  // The committed Host-owned grant for this candidate. Returned on the COMMIT
+  // acknowledgement so Access can pass it to the Device.
+  string grant_id = 8;
+  PairingClaimStatus status = 9;
+  bytes host_pq_public_key = 10;
+  bytes device_pq_public_key = 11;
+}
+
+// Access -> host, carried as the body of a REQUEST_KIND_REVOCATION request.
+message RevocationNotice {
+  string replay_id = 1;
+  repeated string device_ids = 2;
+  bool final = 3;
+  int64 revoked_at_unix_ms = 4;
+  // One incarnation per device; missing entries refer only to legacy generation 0.
+  map<string, uint64> grant_generations = 5;
+}
+
+// Host -> Access, carried as HostResult.result_body for a revocation notice.
+message RevocationAck {
+  string replay_id = 1;
+  repeated string device_ids = 2;
+}
+
+// Host -> Access readiness signal, carried as result_body on the result topic
+// with an empty request_id and status succeeded. Access answers with a
+// REQUEST_KIND_ACCESS_READY request whose body is Access's own
+// ReceiveAdvertisement, so the Host knows the Host -> Access hop budget.
+message HostReady {
+  string host_id = 1;
+  int64 connected_at_unix_ms = 2;
+  reserved 3, 13, 14;
+  reserved "authorization_public_key", "route_signing_public_key", "route_noise_public_key";
+  // Retired transport version; the relay epoch replaces it.
+  reserved 4;
+  reserved "transport_version";
+  // Host receive limits for the authenticated broker connection generation.
+  ReceiveAdvertisement receive = 5;
+  // Required relay epoch; must equal RELAY_EPOCH_V6 (6). Access refuses to
+  // mark an older or unknown epoch Host ready.
+  uint32 relay_version = 6;
+  // Host route proof. Access forwards this tuple to Central after verifying it
+  // observed the authenticated Host transport. Central binds the signature to
+  // the serving node and incarnation filled by Access.
+  uint64 route_generation = 7;
+  string route_challenge = 8;
+  int64 route_signed_at_unix_ms = 9;
+  bytes route_signature = 10;
+  string route_service = 11;
+  string route_environment = 12;
+  // Graceful shutdown marker. Access closes the exact open tuple; a transient
+  // disconnect leaves it open for the same process to reattach.
+  bool route_closing = 15;
+  // Human-facing directory metadata. The Host id stays opaque; these fields
+  // are bounded display data and never derive the id or authority. Access may
+  // show them to the holder of a valid invitation for this Host before any
+  // device grant exists.
+  string display_name = 16;
+  string os_family = 17;
+  string authority_id = 18;
+  uint32 agent_count = 19;
+  uint32 connected_clients = 20;
+  int64 summary_at_unix_ms = 21;
+  bytes identity_ed25519_public_key = 22;
+  bytes identity_pq_public_key = 23;
+  bytes route_pq_signature = 24;
+}
+
+// Host-scoped grant revocation. The host id and device id come from the URL.
+// Both signatures cover whalerein/v1/host-auth|revoke|{host_id}|{device_id}|{grant_id}|{grant_generation}|{signed_at_unix_ms}.
+message HostGrantRevocation {
+  int64 signed_at_unix_ms = 1;
+  bytes signature = 2;
+  string grant_id = 3;
+  uint64 grant_generation = 4;
+  bytes pq_signature = 5;
+}
+
+// ---------------------------------------------------------------------------
+// Secure channel
+// ---------------------------------------------------------------------------
+
+// Authenticated encryption envelope used after the hybrid SIGMA-I handshake.
+// Nonce encodes four zero bytes followed by a big-endian u64 record counter.
+message EncryptedFrame {
+  string channel_id = 1;
+  bytes nonce = 2;
+  bytes ciphertext = 3;
+}
+
+// SIGMA-I payload for handshake message 1 (initiator -> responder).
+message ChannelHello {
+  string device_id = 1;
+  string host_id = 2;
+  uint32 protocol_version = 3;
+  CapabilitySet capabilities = 4;
+  string client_nonce = 5;
+  // Device receive limits for the channel this authenticated handshake creates.
+  ReceiveAdvertisement receive = 6;
+  // Routed-source contract version. The Host rejects an unknown version before
+  // dispatch or disclosure.
+  uint32 routing_version = 8;
+  // The exact Host-issued grant this channel expects. The Host snapshots the
+  // active (device key, grant) tuple at the first message and installs the
+  // channel only if that same tuple is still active at finish. The grant
+  // is required and must equal the snapshot.
+  string grant_id = 7;
+}
+
+// SIGMA-I payload for handshake message 2 (responder -> initiator).
+message ChannelReady {
+  string host_id = 1;
+  string device_id = 2;
+  uint32 protocol_version = 3;
+  CapabilitySet capabilities = 4;
+  string host_nonce = 5;
+  // Host receive limits for the channel this authenticated handshake creates.
+  ReceiveAdvertisement receive = 6;
+  // Echo of the grant bound by this channel. Must equal the hello value and the
+  // active Host grant for the authenticated device key.
+  string grant_id = 7;
+  uint32 routing_version = 8;
+}
+
+// SIGMA-I payload for pairing message 1.
+message PairingHello {
+  string device_id = 1;
+  string host_id = 2;
+  uint32 protocol_version = 3;
+  CapabilitySet capabilities = 4;
+  string device_nonce = 5;
+  string display_name = 6;
+  // OS token reported by the client: linux, macos, ios, windows, android,
+  // freebsd, dragonfly, netbsd, openbsd, or solaris. A label only. Access
+  // can observe this Msg 1 field.
+  string os = 7;
+}
+
+// SIGMA-I payload for pairing message 2.
+message PairingHelloReply {
+  string host_id = 1;
+  string device_id = 2;
+  uint32 protocol_version = 3;
+  CapabilitySet capabilities = 4;
+  string host_nonce = 5;
+}
+
+// SIGMA-I payload for pairing message 3. Confirms the user-visible fingerprint.
+message PairingFinish {
+  string device_id = 1;
+  string host_id = 2;
+  string host_fingerprint = 3;
+  bytes device_auth_hash = 4;
+}
+
+// Self-status exchange used after the last ordinary grant closes, carried as
+// the body of REQUEST_KIND_SELF_STATUS. The Host matches the proven device key
+// and claimed grant against its retained row and answers only that tuple.
+message SelfStatusRequest {
+  string grant_id = 1;
+  // Fresh challenge that correlates both steps of the hybrid exchange.
+  bytes challenge = 2;
+  string device_id = 3;
+  bytes handshake_frame = 4;
+  bool finish = 5;
+}
+
+message SelfStatus {
+  string grant_id = 1;
+  bytes challenge = 2;
+  bool active = 3;
+  int64 revoked_at_unix_ms = 4;
+  // Msg 2 at HELLO or an encoded EncryptedFrame after Msg 3.
+  bytes handshake_frame = 5;
+  bool finish = 6;
+}

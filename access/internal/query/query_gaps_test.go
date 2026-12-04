@@ -160,15 +160,15 @@ func TestQueryResultWithoutDeviceRequiresAUniqueWaiter(t *testing.T) {
 		h.service.waiters[key] = &waiter{waiterKey: key}
 	}
 	result := &whalereinv1.HostResult{RequestId: "shared-request"}
-	if h.service.takeResultWaiter(testHost, result) != nil || h.service.waiterCount() != 2 {
+	if w, matched := h.service.takeResultWaiter(testHost, result, broker.MessageProperties{}); w != nil || matched || h.service.waiterCount() != 2 {
 		t.Fatal("ambiguous reply consumed a waiter")
 	}
 	result.DeviceId = "device-b"
-	if w := h.service.takeResultWaiter(testHost, result); w == nil || w.DeviceID != "device-b" {
+	if w, matched := h.service.takeResultWaiter(testHost, result, broker.MessageProperties{}); w == nil || !matched || w.DeviceID != "device-b" {
 		t.Fatal("addressed reply did not resolve its waiter")
 	}
 	result.DeviceId = ""
-	if w := h.service.takeResultWaiter(testHost, result); w == nil || w.DeviceID != "device-a" {
+	if w, matched := h.service.takeResultWaiter(testHost, result, broker.MessageProperties{}); w == nil || !matched || w.DeviceID != "device-a" {
 		t.Fatal("anonymous reply did not resolve the remaining waiter")
 	}
 }

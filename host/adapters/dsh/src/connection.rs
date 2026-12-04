@@ -13,10 +13,10 @@ use tokio::sync::{broadcast, mpsc};
 use whalerein_hub::{
     AdapterError, AgentConnection, ApprovalRequest, CapabilitySet, Completeness, CreateRequest,
     CreatedSession, Decision, ExecutionOutcome, HistoryCursor, HistoryPage, InstanceIdentity,
-    Interests, ModelCatalog, ModelOption, NativeAttachmentRef, NativeCommand, NativeSessionId,
-    NativeTurnId, QuestionAnswer, QuestionOption, QuestionRequest, QueueEntry, QueueSnapshot,
-    Receipt, RejectCode, RuntimeState, ScopeProof, SessionPage, SessionSummary, SourceAttachment,
-    SourceAttachmentChunk, SourceEvent, TurnInput, WatchStream,
+    Interests, ModelCatalog, ModelGroup, ModelOption, NativeAttachmentRef, NativeCommand,
+    NativeSessionId, NativeTurnId, QuestionAnswer, QuestionOption, QuestionRequest, QueueEntry,
+    QueueSnapshot, Receipt, RejectCode, RuntimeState, ScopeProof, SessionPage, SessionSummary,
+    SourceAttachment, SourceAttachmentChunk, SourceEvent, TurnInput, WatchStream,
 };
 
 use crate::discovery::Instance;
@@ -471,35 +471,45 @@ impl AgentConnection for DshConnection {
         let catalog: WireModelCatalog = self
             .call("model.list", json!({"session_id": session.0}))
             .await?;
-        let models = catalog
+        let groups = catalog
             .groups
             .into_iter()
-            .flat_map(|group| {
-                group.models.into_iter().map(move |model| ModelOption {
-                    id: format!("{}/{}", group.id, model.id),
-                    label: if model.name.is_empty() {
-                        model.id
-                    } else {
-                        model.name
-                    },
-                    efforts: model
-                        .reasoning
-                        .as_ref()
-                        .map(|reasoning| {
-                            reasoning
-                                .efforts
-                                .iter()
-                                .map(|effort| effort.id.clone())
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    default_effort: model
-                        .reasoning
-                        .and_then(|reasoning| reasoning.default_effort),
-                })
+            .map(|group| ModelGroup {
+                name: if group.name.is_empty() {
+                    group.id.clone()
+                } else {
+                    group.name
+                },
+                id: group.id,
+                models: group
+                    .models
+                    .into_iter()
+                    .map(|model| ModelOption {
+                        label: if model.name.is_empty() {
+                            model.id.clone()
+                        } else {
+                            model.name
+                        },
+                        id: model.id,
+                        efforts: model
+                            .reasoning
+                            .as_ref()
+                            .map(|reasoning| {
+                                reasoning
+                                    .efforts
+                                    .iter()
+                                    .map(|effort| effort.id.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        default_effort: model
+                            .reasoning
+                            .and_then(|reasoning| reasoning.default_effort),
+                    })
+                    .collect(),
             })
             .collect();
-        Ok(ModelCatalog { models })
+        Ok(ModelCatalog { groups })
     }
 
     async fn queue(&self, session: &NativeSessionId) -> Result<QueueSnapshot, AdapterError> {
@@ -789,7 +799,10 @@ impl AgentConnection for DshConnection {
                 }),
             )
             .await?;
-        let mut attachments = self.attachments.lock().expect("DSH attachment lock");
+        let mut attachments = self
+            .attachments
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = now_ms();
         attachments.retain(|_, entry| entry.deadline > now);
         if opened.handle.is_empty()
@@ -826,7 +839,7 @@ impl AgentConnection for DshConnection {
         let opened = self
             .attachments
             .lock()
-            .expect("DSH attachment lock")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(handle)
             .copied()
             .filter(|entry| now_ms() < entry.deadline)
@@ -885,7 +898,7 @@ impl AgentConnection for DshConnection {
             .await?;
         self.attachments
             .lock()
-            .expect("DSH attachment lock")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(handle);
         Ok(())
     }

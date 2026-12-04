@@ -911,6 +911,46 @@
                 }
               }
             },
+            "EventEnvelope": {
+              "fields": {
+                "host_id": {
+                  "type": "string",
+                  "id": 1
+                },
+                "device_id": {
+                  "type": "string",
+                  "id": 2
+                },
+                "channel_id": {
+                  "type": "string",
+                  "id": 3
+                },
+                "nonce": {
+                  "type": "bytes",
+                  "id": 4
+                },
+                "ciphertext": {
+                  "type": "bytes",
+                  "id": 5
+                },
+                "created_at_unix_ms": {
+                  "type": "int64",
+                  "id": 6
+                },
+                "trace_id": {
+                  "type": "string",
+                  "id": 7
+                },
+                "relay_version": {
+                  "type": "uint32",
+                  "id": 8
+                },
+                "payload_reference": {
+                  "type": "PayloadReference",
+                  "id": 9
+                }
+              }
+            },
             "PairingInvitationRequest": {
               "fields": {
                 "host_id": {
@@ -2984,46 +3024,6 @@
                 "review_availability": {
                   "type": "ApprovalReviewAvailability",
                   "id": 14
-                }
-              }
-            },
-            "EventEnvelope": {
-              "fields": {
-                "host_id": {
-                  "type": "string",
-                  "id": 1
-                },
-                "device_id": {
-                  "type": "string",
-                  "id": 2
-                },
-                "channel_id": {
-                  "type": "string",
-                  "id": 3
-                },
-                "nonce": {
-                  "type": "bytes",
-                  "id": 4
-                },
-                "ciphertext": {
-                  "type": "bytes",
-                  "id": 5
-                },
-                "created_at_unix_ms": {
-                  "type": "int64",
-                  "id": 6
-                },
-                "trace_id": {
-                  "type": "string",
-                  "id": 7
-                },
-                "relay_version": {
-                  "type": "uint32",
-                  "id": 8
-                },
-                "payload_reference": {
-                  "type": "PayloadReference",
-                  "id": 9
                 }
               }
             },

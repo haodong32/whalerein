@@ -112,50 +112,54 @@ def _single(block: dict, key: str, default=None):
 
 def parse_descriptor(text: str) -> dict:
     parsed, _ = _parse_block(text.splitlines())
-    file_block = _single(parsed, "file", {})
     messages: dict[str, dict] = {}
-    enums: dict[str, dict] = {}
-    for message in file_block.get("message_type", []):
-        name = _single(message, "name", "")
-        oneof_names = [
-            _single(oneof, "name", "") for oneof in message.get("oneof_decl", [])
-        ]
-        fields = []
-        for field in message.get("field", []):
-            number = int(_single(field, "number", "0"))
-            optional = _single(field, "proto3_optional") == "true"
-            oneof_index = _single(field, "oneof_index")
-            oneof = None
-            if oneof_index is not None and not optional:
-                index = int(oneof_index)
-                if index >= len(oneof_names):
-                    raise RuntimeError(f"{name}.{_single(field, 'name')} has invalid oneof_index")
-                oneof = oneof_names[index]
-            entry = {
-                "name": _single(field, "name", ""),
-                "number": number,
-                "type": _single(field, "type", ""),
-                "json_name": _single(field, "json_name", ""),
-                "repeated": _single(field, "label", "") == "LABEL_REPEATED",
-            }
-            if "type_name" in field:
-                entry["type_name"] = _single(field, "type_name", "").lstrip(".")
-            if oneof is not None:
-                entry["oneof"] = oneof
-            if optional:
-                entry["optional"] = True
-            fields.append(entry)
-        messages[name] = {"fields": sorted(fields, key=lambda item: item["number"])}
-    for enum in file_block.get("enum_type", []):
-        name = _single(enum, "name", "")
-        values = [
-            {
-                "name": _single(value, "name", ""),
-                "number": int(_single(value, "number", "0")),
-            }
-            for value in enum.get("value", [])
-        ]
-        enums[name] = sorted(values, key=lambda item: item["number"])
+    enums: dict[str, list] = {}
+    for file_block in parsed.get("file", []):
+        if _single(file_block, "package") != "whalerein.v1":
+            continue
+        for message in file_block.get("message_type", []):
+            name = _single(message, "name", "")
+            oneof_names = [
+                _single(oneof, "name", "") for oneof in message.get("oneof_decl", [])
+            ]
+            fields = []
+            for field in message.get("field", []):
+                number = int(_single(field, "number", "0"))
+                optional = _single(field, "proto3_optional") == "true"
+                oneof_index = _single(field, "oneof_index")
+                oneof = None
+                if oneof_index is not None and not optional:
+                    index = int(oneof_index)
+                    if index >= len(oneof_names):
+                        raise RuntimeError(
+                            f"{name}.{_single(field, 'name')} has invalid oneof_index"
+                        )
+                    oneof = oneof_names[index]
+                entry = {
+                    "name": _single(field, "name", ""),
+                    "number": number,
+                    "type": _single(field, "type", ""),
+                    "json_name": _single(field, "json_name", ""),
+                    "repeated": _single(field, "label", "") == "LABEL_REPEATED",
+                }
+                if "type_name" in field:
+                    entry["type_name"] = _single(field, "type_name", "").lstrip(".")
+                if oneof is not None:
+                    entry["oneof"] = oneof
+                if optional:
+                    entry["optional"] = True
+                fields.append(entry)
+            messages[name] = {"fields": sorted(fields, key=lambda item: item["number"])}
+        for enum in file_block.get("enum_type", []):
+            name = _single(enum, "name", "")
+            values = [
+                {
+                    "name": _single(value, "name", ""),
+                    "number": int(_single(value, "number", "0")),
+                }
+                for value in enum.get("value", [])
+            ]
+            enums[name] = sorted(values, key=lambda item: item["number"])
     return {"messages": messages, "enums": enums}
 
 
@@ -284,7 +288,9 @@ def check_snapshot(root: Path, current: dict) -> None:
 
 def _write_json(path: Path, value: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    path.write_text(
+        json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
 
 
 def write_snapshot(root: Path) -> tuple[Path, Path]:

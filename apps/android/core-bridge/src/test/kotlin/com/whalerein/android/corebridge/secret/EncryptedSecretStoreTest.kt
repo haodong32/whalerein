@@ -141,6 +141,24 @@ class EncryptedSecretStoreTest {
     }
 
     @Test
+    @DisplayName("Keystore provider failures become unavailable and preserve the previous document")
+    fun providerFailureBecomesUnavailable() {
+        val backend = FakeBackend()
+        store(backend = backend).save("key", byteArrayOf(1))
+        val previous = backend.document?.copyOf()
+        val failure = object : SecretCrypto {
+            override fun decrypt(ciphertext: ByteArray): ByteArray = ciphertext
+            override fun encrypt(plaintext: ByteArray): ByteArray = throw java.security.ProviderException()
+        }
+        val store = store(crypto = failure, backend = backend)
+
+        assertThrows(SecretStoreException.Unavailable::class.java) {
+            store.save("key", byteArrayOf(2))
+        }
+        assertArrayEquals(previous, backend.document)
+    }
+
+    @Test
     @DisplayName("AC-07.keystore-invalid reports corrupt ciphertext and a corrupt document")
     fun `ac_07_keystore_invalid_reports_corrupt_ciphertext_and_a_corrupt_document`() {
         val backend = FakeBackend()

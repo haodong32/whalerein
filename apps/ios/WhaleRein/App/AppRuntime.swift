@@ -90,15 +90,11 @@ final class AppRuntime {
     }
 
     /// Synchronous scene entry. The privacy shield and the rendering pause must be
-/// applied before the system snapshots the app, so this performs the immediate
-/// part and returns the ordered transition task. Background transitions also
-/// flush the redacted log here instead of on a later turn.
+    /// applied before the system snapshots the app, so this performs the immediate
+    /// part and returns the ordered transition task.
     @discardableResult
     func scenePhaseDidChange(_ phase: AppScenePhase) -> Task<Void, Never> {
-        if phase == .background {
-            legacy.appLog.flush()
-        }
-        return legacy.scenePhaseDidChange(phase)
+        legacy.scenePhaseDidChange(phase)
     }
 
     func handleScenePhase(_ phase: AppScenePhase) async {
@@ -148,7 +144,7 @@ final class AppRuntime {
                 group.model.service.stopWatch()
                 #if DEBUG
                 if group.environment.usesFixtures {
-                    group.log.close()
+                    await group.log.finish()
                     try? AppStorageLocations.removeFixtureDataDirectory(group.environment.dataDirectory, fileManager: fileManager)
                 }
                 #endif
@@ -362,7 +358,7 @@ final class AppRuntime {
         group.isLaunched = false
         #if DEBUG
         if let fixtureDirectory {
-            group.appLog.close()
+            await group.appLog.finish()
             if fileManager.fileExists(atPath: fixtureDirectory.path) {
                 do {
                     try AppStorageLocations.removeFixtureDataDirectory(fixtureDirectory, fileManager: fileManager)

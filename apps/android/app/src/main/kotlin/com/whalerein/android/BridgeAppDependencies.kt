@@ -37,8 +37,6 @@ import com.whalerein.android.state.support.Journal
 import com.whalerein.android.state.support.JournalExporter
 import com.whalerein.android.state.support.OperationsPort
 import java.io.File
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
 /**
  * Production [AppDependencies] over the `:core-bridge` facade.
@@ -113,12 +111,12 @@ class BridgeAppDependencies(
     }
 }
 
-/** Opens the bridge facade off the main thread without logging Core paths. */
-suspend fun openBridgeFacade(
+/** The application graph calls this on its IO scope. */
+internal fun openBridgeFacade(
     context: Context,
     coreSink: DiagnosticSink,
     appVersion: String,
-): Outcome<AndroidCore> = withContext(Dispatchers.IO) {
+): Outcome<AndroidCore> =
     try {
         val document = File(context.noBackupFilesDir, APP_CONFIG_FILE)
         document.parentFile?.mkdirs()
@@ -140,7 +138,6 @@ suspend fun openBridgeFacade(
             ),
         )
     }
-}
 
 private const val APP_CONFIG_FILE = "client/app-config.json"
 private const val DEFAULT_INSTANCE_ID = "cloud-production"

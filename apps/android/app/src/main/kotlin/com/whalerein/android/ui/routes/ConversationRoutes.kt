@@ -7,6 +7,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
@@ -211,23 +212,22 @@ private fun ObserveForeground(
     onHidden: () -> Unit,
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
+    val currentOnVisible by rememberUpdatedState(onVisible)
+    val currentOnHidden by rememberUpdatedState(onHidden)
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START -> onVisible()
-                Lifecycle.Event.ON_STOP -> onHidden()
+                Lifecycle.Event.ON_START -> currentOnVisible()
+                Lifecycle.Event.ON_STOP -> currentOnHidden()
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-            onVisible()
-        }
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             // Leaving the composition (background or another destination) must
             // release the scoped watch; reopening is idempotent in the model.
-            onHidden()
+            currentOnHidden()
         }
     }
 }

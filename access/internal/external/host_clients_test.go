@@ -2,6 +2,7 @@ package external
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"reflect"
 	"strconv"
@@ -175,7 +176,7 @@ func TestPublishAuthorityWaitsForHostAcceptance(t *testing.T) {
 		}, nil
 	}}
 	service := &Service{hostClientProbe: fixture, now: func() time.Time { return time.Unix(1, 0) }}
-	permit := &whalereinv1.ScopedAuthority{AuthorityId: "authority-1", HostId: "host-1", DeviceId: "device-1", SessionId: "session-1"}
+	permit := &whalereinv1.ScopedAuthority{AuthorityId: "authority-1", HostId: "host-1", DeviceId: "device-1", SessionId: "session-1", ExpiresAtUnixMs: 2000}
 	if err := service.PublishAuthority(context.Background(), "host-1", permit); err != nil {
 		t.Fatal(err)
 	}
@@ -190,6 +191,10 @@ func TestPublishAuthorityWaitsForHostAcceptance(t *testing.T) {
 type proofSessionStore struct {
 	session store.DeviceSession
 	err     error
+}
+
+func (proofSessionStore) DeviceSessionHosts(context.Context, store.DeviceSession) (map[string]bool, error) {
+	return map[string]bool{"host-1": true}, nil
 }
 
 func (s proofSessionStore) InstallDeviceSession(context.Context, store.DeviceSession) error {
@@ -209,8 +214,12 @@ func TestRegisterSessionProofChecksTheBearerSessionThenRelaysTheExactProof(t *te
 		SessionId: "session-1", HostId: "host-1", DeviceId: "device-1",
 		ChannelId: "channel-1", TranscriptHash: make([]byte, 32),
 		IssuedAtUnixMs: now.UnixMilli(), ExpiresAtUnixMs: now.Add(30 * time.Second).UnixMilli(),
-		Signature: make([]byte, 64),
 	}
+	pub, private, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof.Signature = ed25519.Sign(private, sessionProofInput(proof))
 	var relayed []whalereinv1.RequestKind
 	fixture := &hostClientsFixture{observe: func(request *whalereinv1.HostRequest) (*whalereinv1.HostResult, error) {
 		relayed = append(relayed, request.GetKind())
@@ -237,7 +246,7 @@ func TestRegisterSessionProofChecksTheBearerSessionThenRelaysTheExactProof(t *te
 	service := &Service{
 		hostClientProbe: fixture, now: func() time.Time { return now },
 		deviceSessions: proofSessionStore{session: store.DeviceSession{
-			ID: "session-1", DeviceID: "device-1", ProofPublicKey: make([]byte, 32),
+			ID: "session-1", DeviceID: "device-1", ProofPublicKey: pub, ExpiresAt: now.Add(time.Minute),
 		}},
 	}
 	if err := service.RegisterSessionProof(context.Background(), "session-1", "credential", proof); err != nil {
@@ -246,7 +255,8 @@ func TestRegisterSessionProofChecksTheBearerSessionThenRelaysTheExactProof(t *te
 	if fixture.calls != 1 || len(relayed) != 1 {
 		t.Fatalf("relay calls = %d/%v", fixture.calls, relayed)
 	}
-	authority := &whalereinv1.ScopedAuthority{SessionId: "session-1", HostId: "host-1", DeviceId: "device-1"}
+	authority := &whalereinv1.ScopedAuthority{SessionId: "session-1", HostId: "host-1", DeviceId: "device-1",
+		SessionProofPublicKey: pub, ExpiresAtUnixMs: now.Add(time.Minute).UnixMilli()}
 	if err := service.PublishAuthority(context.Background(), "host-1", authority); err != nil {
 		t.Fatal(err)
 	}

@@ -11,7 +11,7 @@ Mosquitto to a local WhaleRein Hub Host.
 flowchart LR
     Clients["CLI / iOS / Android"] --> Core["Rust Core"]
     Core -->|HTTPS commands, recovery and objects| Access["Go Access"]
-    Access --> DB[(PostgreSQL)]
+    Access --> DB[(Node-local SQLite)]
     Access <-->|MQTT 5| Broker["Mosquitto + plugin"]
     Broker <-->|MQTT 5| Hub["Hub Host (host/hub)"]
     Broker <-->|MQTT queries, replies, control and previews| Core
@@ -34,7 +34,7 @@ Core is self-contained Rust. Clients provide a `SecretStore` and can register
 a `DiagnosticSink` to receive redacted events.
 All product APIs, credentials, projections, and subscriptions stay behind the
 adapter boundary (`host/hub/src/adapter.rs`). Access is a Go monolith backed by
-PostgreSQL; forwarding work uses the same database. Deployment configuration
+node-local SQLite and uses the same database for forwarding work. Deployment configuration
 stays in `deploy/`.
 
 ## State ownership
@@ -53,8 +53,8 @@ stays in `deploy/`.
 ## Request and event paths
 
 ```text
-Command: Core --HTTPS--> Access/PostgreSQL --MQTT--> Host
-Result:  Host --MQTT--> Access/PostgreSQL --HTTPS result read--> Core
+Command: Core --HTTPS--> Access/SQLite --MQTT--> Host
+Result:  Host --MQTT--> Access/SQLite --HTTPS result read--> Core
 Query:   Core --MQTT query lane--> Access --MQTT request--> Host
 Reply:   Host --MQTT result--> Access --MQTT reply--> Core
 Event:   Host --MQTT--> Access --MQTT device topic--> Core
@@ -68,8 +68,8 @@ durable commands still use `POST /v1/hosts/{host_id}/requests` with the exact
 post-pairing HTTPS handshake/query path is not a fallback. The Host opens
 outbound connections only and exposes no inbound listener.
 
-[`whalerein.proto`](../proto/v1/whalerein.proto) is the only message schema:
-proto3 JSON over HTTPS, binary protobuf over MQTT. The
+[`whalerein.proto`](../proto/v1/whalerein.proto) is the entry point for the v1 message schemas. Messages use
+proto3 JSON over HTTPS and binary protobuf over MQTT. The
 [wire contract](../proto/v1/WIRE.md) defines topics, framing, errors, and IDs.
 
 | Field | Purpose |
@@ -109,7 +109,7 @@ replaces the cache with a snapshot. Offline operation is read-only.
 
 ## Deployment
 
-The [Compose stack](../deploy/README.md) runs Access, PostgreSQL 18, and Mosquitto 2.1.4
+The [Compose stack](../deploy/README.md) runs Access with node-local SQLite and Mosquitto 2.1.4
 with loopback plaintext development ports. Hub runs on the agent host. Production TLS must be configured separately; clients use advertised endpoints.
 
 ## Access operating modes

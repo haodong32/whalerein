@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use prost::Message;
@@ -380,9 +380,9 @@ pub(crate) struct HostConnection {
     changes: watch::Sender<ConnectionSnapshot>,
     global: broadcast::Sender<ConnectionSnapshot>,
     subscribers: Arc<Mutex<Vec<Subscriber>>>,
-    stop: Arc<AtomicBool>,
+    stop: AtomicBool,
     task: Mutex<Option<JoinHandle<()>>>,
-    running: Arc<AtomicBool>,
+    running: AtomicBool,
     queue_bytes: usize,
     /// Broker session generation. It advances on every CONNACK and fences
     /// waiters created under an older session.
@@ -408,9 +408,9 @@ impl HostConnection {
             changes,
             global,
             subscribers: Arc::new(Mutex::new(Vec::new())),
-            stop: Arc::new(AtomicBool::new(false)),
+            stop: AtomicBool::new(false),
             task: Mutex::new(None),
-            running: Arc::new(AtomicBool::new(true)),
+            running: AtomicBool::new(true),
             queue_bytes: input.queue_bytes,
             generation: AtomicU64::new(0),
             queries: QueryWaiters::default(),
@@ -419,9 +419,11 @@ impl HostConnection {
             bench: input.diagnostics.bench().clone(),
             target: Mutex::new(None),
         });
-        let runner = connection.clone();
-        let task = tokio::spawn(async move { runner.run(input).await });
-        *connection.task.lock().expect("connection task") = Some(task);
+        connection.set_state(ConnectionState::Connecting);
+        let owner = Arc::downgrade(&connection);
+        let publisher = connection.publisher.clone();
+        *connection.task.lock().expect("connection task") =
+            Some(tokio::spawn(Self::run(owner, input, publisher)));
         connection
     }
 
@@ -738,8 +740,33 @@ impl HostConnection {
         }
     }
 
-    async fn run(self: Arc<Self>, input: ConnectionInput) {
-        self.set_state(ConnectionState::Connecting);
+    fn stop(&self) {
+        let mut task = self.task.lock().expect("connection task");
+        if self.stop.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // The transport may be blocked in a broker poll. Cancel the task
+        // rather than waiting for a poll or keepalive to complete.
+        if let Some(task) = task.take() {
+            task.abort();
+        }
+        self.interrupt_subscribers("the host connection was stopped");
+        self.set_state(ConnectionState::Disconnected);
+        self.running.store(false, Ordering::SeqCst);
+    }
+
+    /// Callbacks acquire a strong reference only while delivering work.
+    /// Serialize delivery with stop so a late event cannot undo disconnect.
+    fn while_active<T>(owner: &Weak<Self>, f: impl FnOnce(&Self) -> T) -> Option<T> {
+        let owner = owner.upgrade()?;
+        let _task = owner.task.lock().expect("connection task");
+        if owner.stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(f(&owner))
+    }
+
+    async fn run(owner: Weak<Self>, input: ConnectionInput, publisher: Arc<PublisherSlot>) {
         let mut client = DeviceMqttClient::with_diagnostics(
             input.settings,
             &input.host_id,
@@ -747,76 +774,83 @@ impl HostConnection {
             input.token,
             input.diagnostics,
         );
-        if let Some(session) = &input.cloud_session {
-            client = client.with_cloud_session(session.clone());
+        if let Some(session) = input.cloud_session {
+            client = client.with_cloud_session(session);
         }
-        let stop = self.stop.clone();
-        let runtime = self.runtime.clone();
-        let owner = self.clone();
         let result = client
             .run(
-                || stop.load(Ordering::SeqCst) || runtime.is_revoked(),
-                |envelope| {
-                    owner.fan_out(DeliveryClass::Control, envelope);
-                    true
+                || {
+                    input.runtime.is_revoked()
+                        || owner
+                            .upgrade()
+                            .is_none_or(|owner| owner.stop.load(Ordering::SeqCst))
                 },
                 |envelope| {
-                    owner.fan_out(DeliveryClass::Live, envelope);
-                    true
+                    Self::while_active(&owner, |owner| {
+                        owner.fan_out(DeliveryClass::Control, envelope);
+                    })
+                    .is_some()
+                },
+                |envelope| {
+                    Self::while_active(&owner, |owner| {
+                        owner.fan_out(DeliveryClass::Live, envelope);
+                    })
+                    .is_some()
                 },
                 |notice| {
-                    owner.notices.dispatch(notice);
-                    true
+                    Self::while_active(&owner, |owner| owner.notices.dispatch(notice)).is_some()
                 },
-                |reply| owner.dispatch_reply(reply),
-                |event| match event {
-                    // The broker session exists but is not usable until every
-                    // subscription is acknowledged. A new generation fails
-                    // waiters bound to the replaced session.
-                    MqttConnectionEvent::Connected { generation } => {
-                        owner.generation.store(generation, Ordering::SeqCst);
-                        owner.queries.fail_before(generation);
-                        *owner.target.lock().expect("query target") = None;
-                    }
-                    MqttConnectionEvent::Subscribed { .. } => {
-                        owner.notices.reconnected();
-                        owner.set_state(ConnectionState::Connected);
-                    }
-                    MqttConnectionEvent::Disconnected => {
-                        owner.interrupt_subscribers("device connection was interrupted");
-                        owner.set_state(ConnectionState::Reconnecting);
-                    }
+                |reply| {
+                    Self::while_active(&owner, |owner| owner.dispatch_reply(reply)).unwrap_or(false)
                 },
-                Some(&owner.publisher),
+                |event| {
+                    Self::while_active(&owner, |owner| match event {
+                        // A broker session is ready only once every subscription
+                        // is acknowledged. Fail waiters from earlier generations.
+                        MqttConnectionEvent::Connected { generation } => {
+                            owner.generation.store(generation, Ordering::SeqCst);
+                            owner.queries.fail_before(generation);
+                            *owner.target.lock().expect("query target") = None;
+                        }
+                        MqttConnectionEvent::Subscribed { .. } => {
+                            owner.notices.reconnected();
+                            owner.set_state(ConnectionState::Connected);
+                        }
+                        MqttConnectionEvent::Disconnected => {
+                            owner.interrupt_subscribers("device connection was interrupted");
+                            owner.set_state(ConnectionState::Reconnecting);
+                        }
+                    });
+                },
+                Some(&publisher),
             )
             .await;
-        self.running.store(false, Ordering::SeqCst);
-        match result {
-            Ok(()) if self.stop.load(Ordering::SeqCst) => {
-                self.interrupt_subscribers("the host connection was stopped");
-                self.set_state(ConnectionState::Disconnected);
+        Self::while_active(&owner, |owner| {
+            owner.interrupt_subscribers("the host connection closed");
+            match result {
+                Ok(()) => owner.set_state(ConnectionState::Offline),
+                Err(error) => {
+                    let error = CoreError::from(error);
+                    let code = error.code();
+                    let _ = owner
+                        .runtime
+                        .set_state(&owner.host_id, ConnectionState::Offline);
+                    owner.update(ConnectionSnapshot::terminal(&owner.host_id, code));
+                }
             }
-            Ok(()) => {
-                self.interrupt_subscribers("the host connection closed");
-                self.set_state(ConnectionState::Offline);
-            }
-            Err(error) => {
-                let error = CoreError::from(error);
-                let code = error.code();
-                self.interrupt_subscribers("the host connection closed");
-                self.update(ConnectionSnapshot::terminal(&self.host_id, code));
-                let _ = self
-                    .runtime
-                    .set_state(&self.host_id, ConnectionState::Offline);
-            }
-        }
+            owner.running.store(false, Ordering::SeqCst);
+        });
     }
 }
 
 impl Drop for HostConnection {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(task) = self.task.lock().expect("connection task").take() {
+        if let Some(task) = self
+            .task
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+        {
             task.abort();
         }
     }
@@ -917,15 +951,21 @@ impl HostConnections {
         let Some(connection) = entries.get(host_id) else {
             return;
         };
-        connection.stop.store(true, Ordering::SeqCst);
-        connection.interrupt_subscribers("the host connection was stopped");
-        // The transport may be blocked in a long broker poll; dropping the task
-        // closes the socket now instead of waiting for the keepalive.
-        if let Some(task) = connection.task.lock().expect("connection task").take() {
-            task.abort();
-        }
-        connection.running.store(false, Ordering::SeqCst);
-        let snapshot = ConnectionSnapshot::new(host_id, ConnectionState::Disconnected);
-        connection.update(snapshot);
+        connection.stop();
     }
 }
+
+impl Drop for HostConnections {
+    fn drop(&mut self) {
+        let entries = self
+            .entries
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner());
+        for connection in entries.values() {
+            connection.stop();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

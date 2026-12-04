@@ -169,7 +169,7 @@ pub(crate) fn from_core_code(code: &str) -> MobileError {
         | "approval_already_resolved"
         | "approval_unavailable" => MobileError::conflict(),
         "timeout" | "unknown" => MobileError::timeout(),
-        "cancelled" | "pairing_fenced" => MobileError::cancelled(),
+        "cancelled" | "pairing_fenced" | "approval_rejected" => MobileError::cancelled(),
         "security_error"
         | "host_fingerprint_mismatch"
         | "unauthorized"
@@ -261,6 +261,13 @@ mod tests {
             (CoreError::UnknownResult, "timeout"),
             (CoreError::Conflict("x".into()), "conflict"),
             (CoreError::PairingCancelled, "cancelled"),
+            (
+                CoreError::Api {
+                    code: Some(whalerein_proto::ErrorCode::ApprovalRejected),
+                    message: "x".into(),
+                },
+                "cancelled",
+            ),
             (
                 CoreError::Api {
                     code: Some(whalerein_proto::ErrorCode::SnapshotRequired),

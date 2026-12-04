@@ -436,6 +436,7 @@ internal class ComposerAdapter(private val owner: AndroidCore) : ComposerPort {
         }
         view.toReplyResult()
     } catch (error: Throwable) {
+        if (error is kotlinx.coroutines.CancellationException) throw error
         val failure = error.toCoreFailure()
         if (failure.code == "timeout") ReplyResult.TimedOut else ReplyResult.Failed(failure)
     }
@@ -459,6 +460,7 @@ internal class ComposerAdapter(private val owner: AndroidCore) : ComposerPort {
             )
         }
     } catch (error: Throwable) {
+        if (error is kotlinx.coroutines.CancellationException) throw error
         RecoveryResult.Failed(error.toCoreFailure())
     }
 }
@@ -539,7 +541,8 @@ internal class WaitAdapter(private val owner: AndroidCore) : WaitPort {
             // cannot settle into a later, unrelated wait state.
             try {
                 onIoBlocking { owner.core().cancelWait(nativeId) }
-            } catch (_: Throwable) {
+            } catch (error: Throwable) {
+                if (error is kotlinx.coroutines.CancellationException) throw error
                 // The attempt may have settled between the take and the cancel.
             }
             return WaitResult.TimedOut
@@ -627,6 +630,7 @@ internal class CommandAdapter(private val owner: AndroidCore) : CommandPort {
                 else -> StopOutcome.Failed(CoreFailure(command.status, "Stop failed."))
             }
         } catch (error: Throwable) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
             val failure = error.toCoreFailure()
             if (failure.retryable) StopOutcome.Unconfirmed(failure) else StopOutcome.Failed(failure)
         }

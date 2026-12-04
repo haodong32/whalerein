@@ -16,6 +16,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
@@ -83,6 +85,17 @@ class LanPermissionDeviceTest {
             Manifest.permission.ACCESS_LOCAL_NETWORK,
         )
         assertEquals(LanPermissionState.Revoked, runBlocking { gateway.state() })
+    }
+
+    @Test
+    fun classifiesOnlyLocalAddressesAndLocalNamesAsPrivateTargets() {
+        val port = LanAwarePairingPort(FakePairingPort(), CountingLanGateway())
+        for (host in listOf("10.0.0.1", "172.31.2.1", "[::1]", "[FD12::1]", "[feb0::1]", "host.local")) {
+            assertTrue(host, port.isPrivateTarget("https://$host"))
+        }
+        for (host in listOf("fc.example.com", "127.example.com", "172.32.0.1", "[2001:db8::1]")) {
+            assertFalse(host, port.isPrivateTarget("https://$host"))
+        }
     }
 
     @Test

@@ -20,6 +20,12 @@ the case-facts shape and ownership rules are summarized in the
 | Core | Authenticated frame receipt, queue enqueue/dequeue, scoped handling disposition, delivery to the observation stream. |
 | CLI | Successful completion of each public output record write. |
 
+The manifest marks the DSH and Host events whose instrumentation is optional.
+The current DSH App Server and Hub do not emit those eight events. A capture
+can still report end-to-end visibility and any observed boundaries. Missing
+intermediate attribution stays unavailable, and benchmark coverage checks
+still require the boundaries needed by the selected workload.
+
 Every timed process reads the same kernel `CLOCK_MONOTONIC` inside one Linux
 kernel boot and time namespace. Event timestamps are integer nanoseconds and
 durations are direct differences; no offset, drift or remote-clock mapping is

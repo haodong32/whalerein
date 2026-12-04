@@ -64,12 +64,13 @@ and tests.
 
 ## Server stack
 
-[Docker Compose](deploy/README.md) runs Access, PostgreSQL and Mosquitto. The DSH
-plugin runs separately on its host.
+[Docker Compose](deploy/README.md) runs Access with a node-local SQLite
+database and a Mosquitto broker. The DSH plugin runs separately on its host.
 
 ```bash
-docker compose -f deploy/compose/stack.yaml up -d --build
-docker compose -f deploy/compose/stack.yaml ps
+# Create deploy/.env from deploy/.env.example and set a private internal token.
+docker compose --env-file deploy/.env -f deploy/compose/stack.yaml up -d --build
+docker compose --env-file deploy/.env -f deploy/compose/stack.yaml ps
 ```
 
 See the deployment guide for ports, development configuration, readiness probes
@@ -120,9 +121,10 @@ or `./repo doctor proto` for target-specific prerequisites.
 # 1. Toolchain report (never modifies the system)
 ./repo doctor
 
-# 2. Local stack: PostgreSQL 18 on 55432, Mosquitto on 1883, and Access on 8080.
+# 2. Local stack: Mosquitto on 1883 and Access on 8080.
 #    Docker checks image inputs and reuses cached layers.
-docker compose -f deploy/compose/stack.yaml up -d --build
+# Create deploy/.env from deploy/.env.example and set a private internal token.
+docker compose --env-file deploy/.env -f deploy/compose/stack.yaml up -d --build
 curl -sS http://127.0.0.1:8080/readyz
 
 # 3. Build the native CLI and install plugin workspace dependencies.

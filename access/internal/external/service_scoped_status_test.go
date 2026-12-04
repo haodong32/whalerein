@@ -272,7 +272,10 @@ func TestMapStoreErrorMapsEveryTypedRefusal(t *testing.T) {
 		"target mismatch": {store.ErrTargetMismatch, ErrTargetMismatch},
 		"refused":         {store.ErrOperationRefused, ErrOperationConflict},
 		"conflict":        {store.ErrOperationConflict, ErrOperationConflict},
-		"unmapped":        {store.ErrNotFound, store.ErrNotFound},
+		"store conflict":  {store.ErrConflict, ErrOperationConflict},
+		"pairing fence":   {store.ErrPairingFenced, ErrOperationConflict},
+		"not found":       {store.ErrNotFound, ErrNotFound},
+		"missing grant":   {store.ErrCloudGrantMissing, ErrDeviceGrantMissing},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got := mapStoreError(testCase.in)

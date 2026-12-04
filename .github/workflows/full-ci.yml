@@ -193,11 +193,22 @@ jobs:
         if: matrix.kind == 'node'
         run: pnpm install --frozen-lockfile
 
+      - name: Install Playwright Chromium for UI tests
+        if: matrix.kind == 'node' && (contains(matrix.projects, 'ui') || contains(matrix.projects, 'hub-ui'))
+        run: pnpm --filter @whalerein/ui exec playwright install --with-deps chromium
+
       - name: Check, build and test selected projects
         if: ${{ !contains(matrix.projects, 'cli') }}
         env:
           PROJECTS: ${{ toJSON(matrix.projects) }}
         run: uv run --project tools/repo python -m repo.ci run --projects "$PROJECTS"
+
+      - name: Set up Go for CLI acceptance
+        if: contains(matrix.projects, 'cli')
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.4'
+          cache-dependency-path: go.sum
 
       - name: Check, build and test selected projects with an isolated Secret Service
         if: contains(matrix.projects, 'cli')
@@ -221,6 +232,16 @@ jobs:
                       env={**os.environ, **keyring},
                       check=False,
                   )
+                  if result.returncode == 0:
+                      result = subprocess.run(
+                          ["go", "test", "-tags", "acceptance", "./tests/acceptance",
+                           "-run", "^TestCLIDoctorDegradedEnvironment$", "-count=1", "-v"],
+                          env={
+                              **os.environ, **keyring,
+                              "WHALEREIN_ACCEPTANCE_CLI": str(Path.cwd() / "target/debug/whalerein"),
+                          },
+                          check=False,
+                      )
           raise SystemExit(result.returncode)
           PYTHON
 
@@ -254,13 +275,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           packages: 'platforms;android-37.0 build-tools;37.0.0 ndk;28.2.13676358'
 
@@ -270,9 +291,9 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-android-macos-26-${{ hashFiles('apps/android/gradle/wrapper/gradle-wrapper.properties', 'apps/android/gradle/libs.versions.toml', 'apps/android/**/build.gradle.kts') }}
+          key: gradle-android-${{ runner.os }}-ubuntu-24.04-${{ hashFiles('apps/android/gradle/wrapper/gradle-wrapper.properties', 'apps/android/gradle/libs.versions.toml', 'apps/android/**/build.gradle.kts') }}
           restore-keys: |
-            gradle-android-macos-26-
+            gradle-android-${{ runner.os }}-ubuntu-24.04-
 
       - name: Set up uv and Python
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
@@ -305,7 +326,7 @@ jobs:
           sudo udevadm trigger --name-match=kvm
 
       - name: Run Android device suite on a managed emulator
-        uses: reactivecircus/android-emulator-runner@v2
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         with:
           api-level: 36
           target: default
@@ -338,13 +359,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           packages: 'platforms;android-37.0 build-tools;37.0.0 ndk;28.2.13676358'
 
@@ -406,13 +427,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           packages: 'platforms;android-37.0 build-tools;37.0.0'
 
@@ -634,7 +655,10 @@ jobs:
       - name: Prepare the acceptance data directory
         run: |
           mkdir -p "$WHALEREIN_ACCEPTANCE_DATA_DIR/payloads"
+          internal_token=$(openssl rand -hex 32)
+          echo "::add-mask::$internal_token"
           {
+            echo "WHALEREIN_INTERNAL_TOKEN=$internal_token"
             echo "WHALEREIN_ACCEPTANCE_UID=$(id -u)"
             echo "WHALEREIN_ACCEPTANCE_GID=$(id -g)"
           } >> "$GITHUB_ENV"

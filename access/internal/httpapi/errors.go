@@ -11,7 +11,6 @@ import (
 	"github.com/whalerein/whalerein/access/internal/relay"
 	"github.com/whalerein/whalerein/access/internal/requests"
 	"github.com/whalerein/whalerein/access/internal/selfstatus"
-	"github.com/whalerein/whalerein/access/internal/store"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 )
 
@@ -21,6 +20,7 @@ var (
 	errInvalidBody          = errors.New("invalid request body")
 	errInvalidPagination    = errors.New("invalid pagination parameters")
 	errUnsupportedMediaType = errors.New("unsupported content type")
+	errControlBusy          = errors.New("control request limit reached")
 	errBodyTooLarge         = errors.New("request body too large")
 	errMissingAuth          = errors.New("missing bearer token")
 	errDirectoryNotFound    = errors.New("host directory not found")
@@ -95,19 +95,18 @@ func classify(err error) errorInfo {
 			"self-status relay is not configured on this Access deployment", ""}
 	case errors.Is(err, selfstatus.ErrInvalid):
 		return errorInfo{http.StatusBadRequest, whalereinv1.ErrorCode_invalid_argument, "invalid self-status request", ""}
-	case errors.Is(err, selfstatus.ErrInaccessible):
+	case errors.Is(err, selfstatus.ErrInaccessible), errors.Is(err, selfstatus.ErrHostOffline),
+		errors.Is(err, selfstatus.ErrTimeout), errors.Is(err, selfstatus.ErrHostUnavailable):
 		// Deliberately identical to every other absent tuple: an unknown Host, a
 		// foreign grant and a Host refusal must not be distinguishable.
 		return errorInfo{http.StatusNotFound, whalereinv1.ErrorCode_not_found, "not found", ""}
 	case errors.Is(err, selfstatus.ErrReplay):
 		return errorInfo{http.StatusConflict, whalereinv1.ErrorCode_conflict, "self-status exchange already used", ""}
+	case errors.Is(err, errControlBusy):
+		return errorInfo{http.StatusTooManyRequests, whalereinv1.ErrorCode_rate_limited, "control request admission limit reached", "admission_limit"}
 	case errors.Is(err, selfstatus.ErrBusy):
 		return errorInfo{http.StatusTooManyRequests, whalereinv1.ErrorCode_rate_limited,
 			"self-status admission limit reached", "admission_limit"}
-	case errors.Is(err, selfstatus.ErrHostOffline):
-		return errorInfo{http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, "self-status pending", "host_offline"}
-	case errors.Is(err, selfstatus.ErrTimeout), errors.Is(err, selfstatus.ErrHostUnavailable):
-		return errorInfo{http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, "self-status pending", "self_status_pending"}
 	case errors.Is(err, errDirectoryNotFound):
 		// Invalid, unknown, expired and already-used invitations share one
 		// response, so the route discloses nothing about the Host or token.
@@ -142,7 +141,7 @@ func classify(err error) errorInfo {
 		return errorInfo{http.StatusConflict, whalereinv1.ErrorCode_conflict, "operation conflict", ""}
 	case errors.Is(err, auth.ErrBadRequest), errors.Is(err, pairing.ErrInvalidClaim), errors.Is(err, requests.ErrInvalidRequest):
 		return errorInfo{http.StatusBadRequest, whalereinv1.ErrorCode_invalid_argument, "invalid argument", ""}
-	case errors.Is(err, auth.ErrNotFound), errors.Is(err, pairing.ErrHostNotFound), errors.Is(err, requests.ErrNotFound), errors.Is(err, store.ErrNotFound):
+	case errors.Is(err, auth.ErrNotFound), errors.Is(err, pairing.ErrHostNotFound), errors.Is(err, requests.ErrNotFound):
 		return errorInfo{http.StatusNotFound, whalereinv1.ErrorCode_not_found, "not found", ""}
 	case errors.Is(err, pairing.ErrPairingCommittedUnconfirmed):
 		return errorInfo{http.StatusConflict, whalereinv1.ErrorCode_pairing_committed_unconfirmed, "committed pairing Host confirmation unknown", ""}
@@ -166,7 +165,7 @@ func classify(err error) errorInfo {
 		return errorInfo{http.StatusBadRequest, whalereinv1.ErrorCode_protocol_version_incompatible, "protocol version incompatible", ""}
 	case errors.Is(err, requests.ErrDigestMismatch):
 		return errorInfo{http.StatusConflict, whalereinv1.ErrorCode_payload_digest_mismatch, "payload digest mismatch", ""}
-	case errors.Is(err, requests.ErrConflict), errors.Is(err, store.ErrConflict):
+	case errors.Is(err, requests.ErrConflict), errors.Is(err, auth.ErrConflict), errors.Is(err, pairing.ErrConflict):
 		return errorInfo{http.StatusConflict, whalereinv1.ErrorCode_conflict, "conflict", ""}
 	case errors.Is(err, requests.ErrExpired), errors.Is(err, auth.ErrSignatureExpired):
 		return errorInfo{http.StatusGone, whalereinv1.ErrorCode_expired, "request expired", ""}

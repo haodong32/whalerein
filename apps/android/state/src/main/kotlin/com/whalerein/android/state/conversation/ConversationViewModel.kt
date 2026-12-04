@@ -1604,7 +1604,13 @@ class ConversationViewModel(
         if (lease != null && session != null) {
             val text = draftsBySession[session] ?: state.value.composer.text
             CoroutineScope(Dispatchers.Main.immediate).launch {
-                draftStore.release(lease, text)
+                try {
+                    draftStore.release(lease, text)
+                } catch (cancellation: CancellationException) {
+                    throw cancellation
+                } catch (_: Exception) {
+                    // Closing a screen has no destination for a save error.
+                }
             }
         }
         super.onCleared()

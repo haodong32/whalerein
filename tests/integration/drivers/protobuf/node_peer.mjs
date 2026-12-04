@@ -363,7 +363,7 @@ if (argv[0] === '--write') {
     return result
   }
   const fromJson = signatures(loadRoot())
-  const parsed = signatures(protobuf.parse(readFileSync(protoPath, 'utf8')).root)
+  const parsed = signatures(new protobuf.Root().loadSync(protoPath))
   assert.deepStrictEqual(fromJson, parsed)
   console.log('committed JavaScript descriptor fields match proto/v1/whalerein.proto')
 } else {

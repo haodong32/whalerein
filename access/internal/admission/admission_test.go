@@ -256,6 +256,7 @@ func TestDeviceDenyCoversEveryHostUntilNarrowed(t *testing.T) {
 	service := newService(t, source, Config{})
 
 	service.DenyDevice("device")
+	service.DenyDevice("device")
 	if allowed, _ := service.Authorize(context.Background(), "host-a", "device"); allowed {
 		t.Fatal("device-wide denial did not cover host-a")
 	}
@@ -263,6 +264,10 @@ func TestDeviceDenyCoversEveryHostUntilNarrowed(t *testing.T) {
 		t.Fatal("device-wide denial did not cover host-b")
 	}
 	service.Deny("host-a", "device")
+	service.CompleteDeviceRevoke("device")
+	if allowed, _ := service.Authorize(context.Background(), "host-b", "device"); allowed {
+		t.Fatal("the other revocation still owns its device-wide fence")
+	}
 	service.CompleteDeviceRevoke("device")
 	if allowed, _ := service.Authorize(context.Background(), "host-a", "device"); allowed {
 		t.Fatal("confirmed per-grant denial did not apply")

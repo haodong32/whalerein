@@ -227,6 +227,7 @@ class ConversationCommandMappingTest {
         val committed = SessionDetailView(
             hostId = "host-1",
             sessionId = "session-1",
+            instanceId = "instance-1",
             title = "Session",
             cwd = "/workspace",
             createdAtUnixMs = 1,

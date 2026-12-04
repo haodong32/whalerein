@@ -8,6 +8,7 @@ members = [
   "apps/mobile-bindings",
   "tools/noise-peer",
   "host/hub",
+  "host/adapters/jsonrpc",
   "host/adapters/codex",
   "host/adapters/dsh",
   "packages/dsh-app-server/native",
@@ -37,12 +38,13 @@ hkdf = "0.12"
 md-5 = "0.10"
 prost = "0.14"
 rand = "0.9"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["full"] }
+tokio = "1"
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "json", "std"] }

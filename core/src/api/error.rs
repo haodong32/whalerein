@@ -452,6 +452,24 @@ impl From<PairingError> for CoreError {
     }
 }
 
+/// Stable client classifications for a named error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ErrorCodeInfo {
+    pub name: &'static str,
+    pub action: &'static str,
+    pub exit_code: u8,
+}
+
+/// Resolve a case-insensitive protocol error name to its client classifications.
+pub fn classify_error_code(name: &str) -> Option<ErrorCodeInfo> {
+    let code = ErrorCode::from_str_name(&name.to_ascii_lowercase())?;
+    Some(ErrorCodeInfo {
+        name: error_code_name(code),
+        action: error_code_action(code),
+        exit_code: error_code_exit_code(code),
+    })
+}
+
 pub fn error_code_name(code: ErrorCode) -> &'static str {
     match code {
         ErrorCode::Unspecified => "error_code_unspecified",

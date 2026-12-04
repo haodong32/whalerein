@@ -107,8 +107,7 @@ groups:
 
       - alert: WhaleReinAttachmentS3ReconcileFailures
         expr: |
-          sum(increase(payload_reconcile_actions_total{action=~".*(fail|error).*"}[15m])) > 0
-        for: 15m
+          sum(increase(payload_reconcile_actions_total{action="failures"}[15m])) > 0
         labels:
           severity: warning
           component: access
@@ -117,9 +116,7 @@ groups:
           description: >-
             Restart reconciliation could not confirm or delete an object whose
             provider outcome was unknown. Check provider reachability and the
-            s3 cleanup result logs. NOTE: S3 abort failures are not yet
-            exported as a dedicated metric (N12); this rule covers the generic
-            reconcile action label and payload cleanup retries.
+            S3 reconciliation logs.
           runbook_url: docs/operations/attachments.md
 
   - name: whalerein-attachment-host

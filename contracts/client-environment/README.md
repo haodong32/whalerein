@@ -1,11 +1,9 @@
 # Client environment contract
 
-The official environment catalog drives Rust Core and the Node Host runtime.
-CLI and mobile select the client instance TOML described in the [CLI guide](../../apps/cli/README.md).
-The remaining corpus describes the environment document used by Host runtime
-configuration and cross-runtime fixture validation. The
-editable sources are in this directory; generated distribution copies are
-byte-identical and are never edited by hand.
+The official environment catalog is embedded in Rust Core. CLI and mobile
+select the client instance TOML described in the [CLI guide](../../apps/cli/README.md).
+The corpus also records the version 1 environment document and its stable
+validation results for compatibility.
 
 | File | Meaning |
 | --- | --- |
@@ -14,9 +12,8 @@ byte-identical and are never edited by hand.
 | `fixtures/valid/*.toml` | Valid version-1 documents. |
 | `fixtures/invalid/*.toml` | Documents that must be rejected without rewriting. |
 
-Both runtimes must produce the same normalized result or the same stable
-error code for every corpus entry. A test may not relax the corpus to match an
-implementation.
+The corpus records the expected normalized result or stable error code for
+each entry.
 
 ## Document schema (version 1)
 
@@ -37,7 +34,7 @@ ca_provider = "system" | "mkcert" | "file"
 ca_file = "/absolute/path.pem"          # required iff provider is "file"
 ```
 
-Rules enforced on both runtimes:
+Version 1 document rules:
 
 - Only one file loads. `--config` / `config_file` beats `WHALEREIN_CONFIG`,
   which beats `~/.whalerein/config.toml`. No merge, no current-directory
@@ -69,7 +66,7 @@ Rules enforced on both runtimes:
 `missing_config`, `unreadable_config`, `revision_conflict`, `import_conflict`,
 `import_unsupported`, `import_storage_unavailable`.
 
-Validation order is fixed so both runtimes report the same first error:
+The version 1 validation order defines the first reported error:
 
 1. read → `missing_config` / `unreadable_config`
 2. parse → `invalid_syntax` / `duplicate_key`
@@ -137,13 +134,8 @@ production when the selected name is unknown.
 
 ## Packaging
 
-- Rust embeds `catalog.json` and `cases.json` with `include_str!` from this
-  canonical directory, so binaries resolve built-ins outside the source tree.
-- `host/runtime/src/configuration/catalog.json` and
-  `host/runtime/src/configuration/cases.json` are generated copies produced by
-  `host/runtime/scripts/sync-client-environment-contract.mjs` and shipped by
-  the package `files` list. A repository test fails when a generated copy
-  differs from the canonical file.
+- Rust embeds `catalog.json` with `include_str!` from this canonical directory,
+  so Core resolves built-ins outside the source tree.
 - The Linux integration builder reads `contracts/client-environment` from its
   frozen public source. The resulting Core artifacts retain the embedded
   contract and can execute independently of the Cloud checkout.
