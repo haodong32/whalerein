@@ -45,6 +45,10 @@ UINT32_LIMIT = 2**32 - 1
 UINT64_LIMIT = 2**64 - 1
 
 
+def schema_files(root: Path) -> list[Path]:
+    return sorted((root / PROTO_REL).parent.glob("*.proto"))
+
+
 def go_command(root: Path, out_dir: Path, plugin: str | None = None) -> list[str]:
     argv = ["protoc", f"--proto_path={root / 'proto/v1'}"]
     if plugin:
@@ -52,7 +56,7 @@ def go_command(root: Path, out_dir: Path, plugin: str | None = None) -> list[str
     argv += [
         f"--go_out={out_dir}",
         "--go_opt=paths=source_relative",
-        str(root / PROTO_REL),
+        *(str(path) for path in schema_files(root)),
     ]
     return argv
 
@@ -471,7 +475,9 @@ def _regenerate(
                 raise CommandFailedError("protoc Go generation failed: " + go_result.tail(1000))
             results["go"] = go_result
             if check:
-                _compare_go(go_dir / "whalerein.pb.go", go_target / "whalerein.pb.go", out)
+                for schema in schema_files(root):
+                    generated = schema.stem + ".pb.go"
+                    _compare_go(go_dir / generated, go_target / generated, out)
         if "js" in targets:
             js_target = tmp_path / "whalerein.json" if check else js_path
             js_result = runner.run(js_command(root, js_target), root)

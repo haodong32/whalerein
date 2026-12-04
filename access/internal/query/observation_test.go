@@ -87,6 +87,7 @@ func TestQueryInlineEmitsAdmissionForwardReply(t *testing.T) {
 	}
 	expiry := uint32(20)
 	message := broker.Message{Topic: broker.ResultTopic(testHost), Payload: mustMarshal(t, result)}
+	message.Properties.CorrelationData = []byte(result.GetRequestId())
 	message.Properties.MessageExpiry = &expiry
 	if !h.service.Complete(context.Background(), testHost, message) {
 		t.Fatal("result was not consumed")

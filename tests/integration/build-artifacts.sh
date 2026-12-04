@@ -22,11 +22,11 @@ for artifact in "$@"; do
             go build -o /products/.verification/bin/whalerein-access ./access/cmd/server ;;
         broker-plugin)
             mkdir -p /cache/plugin
-            rsync -c deploy/mosquitto/plugin/{Makefile,whalerein.c} /cache/plugin
+            rsync -c deploy/mosquitto/plugin/{Makefile,*.c,*.h} /cache/plugin
             make -C /cache/plugin MOSQUITTO_INCLUDE=/opt/mosquitto/include
             publish /cache/plugin/whalerein.so .verification/lib/whalerein.so ;;
         cli)
-            cargo_build -p whalerein-cli --features whalerein-core/protocol-testing
+            cargo_build -p whalerein-cli --features bench,whalerein-core/protocol-testing
             publish /cache/target/debug/whalerein target/debug/whalerein ;;
         noise-peer|proto-peer)
             if [[ "$artifact" == noise-peer ]]; then driver=noise; else driver=protobuf; fi

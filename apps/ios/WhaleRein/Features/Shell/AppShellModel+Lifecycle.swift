@@ -253,6 +253,7 @@ extension AppShellModel {
             // are entirely synchronous.
             break
         case .background:
+            await appLog.flushPending()
             await suspendObservationForBackground()
         case .active:
             if transition.resumesObservation {

@@ -6,13 +6,13 @@
 //! notifications are broadcast to watchers. A transport loss fails every
 //! outstanding request; callers must never resend a mutation.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify};
+use tokio::sync::{broadcast, mpsc, oneshot, Notify};
+use whalerein_adapter_jsonrpc::{PendingRequests, RequestIds};
 
 use crate::protocol::{parse_incoming, Incoming, JsonId, RpcError};
 use crate::transport::{JsonReader, JsonWriter, TransportError};
@@ -66,14 +66,10 @@ struct Outbound {
     ack: Option<oneshot::Sender<Result<(), TransportError>>>,
 }
 
-struct Pending {
-    sender: oneshot::Sender<Result<Value, RpcError>>,
-}
-
 pub(crate) struct RpcClient {
-    next_id: AtomicI64,
+    ids: RequestIds,
     outbound: mpsc::Sender<Outbound>,
-    pending: Mutex<HashMap<JsonId, Pending>>,
+    pending: PendingRequests<JsonId, Result<Value, RpcError>>,
     alive: AtomicBool,
     closed: Notify,
     requests: mpsc::Sender<ServerRequest>,
@@ -93,9 +89,9 @@ impl RpcClient {
         let (request_tx, request_rx) = mpsc::channel::<ServerRequest>(32);
         let (notification_tx, _) = broadcast::channel::<Notification>(256);
         let client = Arc::new(Self {
-            next_id: AtomicI64::new(1),
+            ids: RequestIds::default(),
             outbound: outbound_tx,
-            pending: Mutex::new(HashMap::new()),
+            pending: PendingRequests::new(usize::MAX),
             alive: AtomicBool::new(true),
             closed: Notify::new(),
             requests: request_tx,
@@ -112,7 +108,7 @@ impl RpcClient {
                     let _ = ack.send(result);
                 }
                 if failed {
-                    writer_client.mark_dead("transport write failed").await;
+                    writer_client.mark_dead();
                     break;
                 }
             }
@@ -125,10 +121,7 @@ impl RpcClient {
                 match reader.read().await {
                     Ok(Some(value)) => match parse_incoming(value) {
                         Ok(Incoming::Response { id, result }) => {
-                            let pending = reader_client.pending.lock().await.remove(&id);
-                            if let Some(pending) = pending {
-                                let _ = pending.sender.send(result);
-                            }
+                            reader_client.pending.complete(&id, result);
                         }
                         Ok(Incoming::Request { id, method, params }) => {
                             if reader_client
@@ -153,16 +146,16 @@ impl RpcClient {
                                     params: json!({"detail": detail}),
                                 })
                                 .ok();
-                            reader_client.mark_dead("protocol error").await;
+                            reader_client.mark_dead();
                             break;
                         }
                     },
                     Ok(None) => {
-                        reader_client.mark_dead("transport closed").await;
+                        reader_client.mark_dead();
                         break;
                     }
-                    Err(error) => {
-                        reader_client.mark_dead(&error.to_string()).await;
+                    Err(_) => {
+                        reader_client.mark_dead();
                         break;
                     }
                 }
@@ -191,20 +184,16 @@ impl RpcClient {
         notified.await;
     }
 
-    async fn mark_dead(&self, detail: &str) {
+    fn mark_dead(&self) {
         if !self.alive.swap(false, Ordering::SeqCst) {
             return;
         }
-        let mut pending = self.pending.lock().await;
-        // Dropping the response senders wakes every waiter with a transport
-        // failure; `detail` is retained by the connection-level diagnostics.
-        let _ = detail;
-        pending.clear();
+        self.pending.close();
         self.closed.notify_waiters();
     }
 
     fn take_id(&self) -> JsonId {
-        JsonId::Number(self.next_id.fetch_add(1, Ordering::SeqCst))
+        JsonId::Number(self.ids.next() as i64)
     }
 
     /// Send a request and await its response. Transport failure/timeout are
@@ -218,11 +207,12 @@ impl RpcClient {
             return Err(RpcFailure::transport("connection is not alive"));
         }
         let id = self.take_id();
-        let (sender, receiver) = oneshot::channel();
-        self.pending
-            .lock()
-            .await
-            .insert(id.clone(), Pending { sender });
+        let (_pending, receiver) = self.pending.register(id.clone()).map_err(|error| {
+            RpcFailure::transport(match error {
+                whalerein_adapter_jsonrpc::RegisterError::Closed => "connection is not alive",
+                whalerein_adapter_jsonrpc::RegisterError::Busy => "request ID is already pending",
+            })
+        })?;
         let value = json!({"id": id, "method": method, "params": params});
         if self
             .outbound
@@ -230,18 +220,14 @@ impl RpcClient {
             .await
             .is_err()
         {
-            self.pending.lock().await.remove(&id);
             return Err(RpcFailure::transport("writer is closed"));
         }
         match tokio::time::timeout(self.timeout, receiver).await {
             Ok(Ok(result)) => Ok(result),
             Ok(Err(_)) => Err(RpcFailure::transport("connection dropped the request")),
-            Err(_) => {
-                self.pending.lock().await.remove(&id);
-                Err(RpcFailure::timeout(format!(
-                    "{method} did not answer within the deadline"
-                )))
-            }
+            Err(_) => Err(RpcFailure::timeout(format!(
+                "{method} did not answer within the deadline"
+            ))),
         }
     }
 

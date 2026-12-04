@@ -384,55 +384,7 @@ metrics_fetch() {
 # metric_sum <file> <metric> [label=value ...]
 # Prints the sum of matching samples, or NA when the family/label set is absent.
 metric_sum() {
-    local file="$1" metric="$2"
-    shift 2
-    python3 - "$file" "$metric" "$@" <<'PY'
-import re
-import sys
-
-path, metric = sys.argv[1], sys.argv[2]
-wanted = {}
-for item in sys.argv[3:]:
-    key, value = item.split("=", 1)
-    wanted[key] = value
-label_pattern = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:[^"\\]|\\.)*)"')
-total = 0.0
-family_seen = False
-sample_seen = False
-try:
-    lines = open(path, errors="replace")
-except FileNotFoundError:
-    print("NA")
-    raise SystemExit(0)
-for line in lines:
-    if not line:
-        continue
-    if line.startswith("# TYPE "):
-        parts = line.split()
-        if len(parts) >= 3 and parts[2] == metric:
-            family_seen = True
-        continue
-    if line.startswith("#"):
-        continue
-    match = re.match(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+(\S+)", line)
-    if match is None or match.group(1) != metric:
-        continue
-    family_seen = True
-    labels = dict(label_pattern.findall(match.group(2) or ""))
-    if any(labels.get(key) != value for key, value in wanted.items()):
-        continue
-    try:
-        total += float(match.group(3))
-    except ValueError:
-        continue
-    sample_seen = True
-# A known family with no matching label combination is zero, not absent. An
-# unknown family is NA so callers can report a metrics-contract dependency.
-if sample_seen or family_seen:
-    print(int(total) if total.is_integer() else total)
-else:
-    print("NA")
-PY
+    python3 "$REPO_ROOT/tools/repo/src/repo/attachment_cos.py" metric-sum "$@"
 }
 
 metric_family_present() {
@@ -485,9 +437,15 @@ require_delta() {
     e2e_log "METRIC_DELTA $label=$actual"
 }
 
+access_metrics_fetch() {
+    local output="$1"
+    printf 'Authorization: Bearer %s\n' "$(read_token admin-token)" |
+        curl -fsS --max-time 5 --header @- "http://127.0.0.1:$ACCESS_PORT/metrics" >"$output"
+}
+
 access_metrics_snapshot() {
     local tag="$1"
-    metrics_fetch "http://127.0.0.1:$ACCESS_PORT/metrics" "$RUN_DIR/metrics-access-$tag.prom" ||
+    access_metrics_fetch "$RUN_DIR/metrics-access-$tag.prom" ||
         die "could not read Access /metrics"
 }
 
@@ -644,32 +602,7 @@ stop_watchdog() {
 
 finalize_results() {
     local exit_code="${1:-0}"
-    python3 - "$RUN_DIR/results.json" "$RUN_DIR/provenance.json" "$exit_code" ${E2E_RESULTS[@]+"${E2E_RESULTS[@]}"} <<'PY'
-import json
-import pathlib
-import sys
-
-out, provenance_path, exit_code = sys.argv[1], sys.argv[2], int(sys.argv[3])
-scenarios = []
-for record in sys.argv[4:]:
-    name, status, reason = (record.split("|", 2) + ["", ""])[:3]
-    scenarios.append({"name": name, "status": status, "reason": reason})
-payload = {
-    "result": "PASS" if exit_code == 0 else "FAIL",
-    "exit_code": exit_code,
-}
-try:
-    payload["provenance"] = json.loads(pathlib.Path(provenance_path).read_text())
-except FileNotFoundError:
-    payload["provenance"] = {}
-payload["scenarios"] = scenarios
-pathlib.Path(out).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
-counts = {}
-for item in scenarios:
-    counts[item["status"]] = counts.get(item["status"], 0) + 1
-print("SUMMARY " + " ".join(f"{key}={counts[key]}" for key in sorted(counts)))
-for item in scenarios:
-    suffix = f" reason={item['reason']}" if item["reason"] else ""
-    print(f"RESULT {item['name']}={item['status']}{suffix}")
-PY
+    python3 "$REPO_ROOT/tools/repo/src/repo/attachment_cos.py" results \
+        "$RUN_DIR/results.json" "$RUN_DIR/provenance.json" "$exit_code" \
+        ${E2E_RESULTS[@]+"${E2E_RESULTS[@]}"}
 }

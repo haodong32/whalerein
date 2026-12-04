@@ -1,0 +1,671 @@
+//! Session watches, channel ownership and watch generations.
+
+use super::*;
+
+#[tokio::test]
+async fn watch_returns_a_baseline_and_unwatch_clears_it() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let sessions = query(
+        &router,
+        &mut device,
+        "q-w-list",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: None,
+                ..Default::default()
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(sessions) = sessions.payload.unwrap() else {
+        panic!("sessions");
+    };
+    let session = sessions.sessions[0].session_id.clone();
+    let ready = query(
+        &router,
+        &mut device,
+        "q-watch",
+        RequestPayload {
+            payload: Some(request_payload::Payload::WatchSession(
+                whalerein_proto::WatchSession {
+                    session_id: session.clone(),
+                    interests: Some(whalerein_proto::ObservationInterests {
+                        conversation: true,
+                        questions: false,
+                    }),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::WatchReady(ready) = ready.payload.unwrap() else {
+        panic!("watch ready");
+    };
+    assert!(!ready.watch_id.is_empty());
+    let state = ready.state.unwrap();
+    assert_eq!(state.session.as_ref().unwrap().session_id, session);
+    assert!(!state.live_epoch.is_empty());
+    assert_eq!(state.projection_id, "whalerein/hub/v1");
+
+    let unwatch = query(
+        &router,
+        &mut device,
+        "q-unwatch",
+        RequestPayload {
+            payload: Some(request_payload::Payload::UnwatchSession(
+                whalerein_proto::UnwatchSession {
+                    watch_id: ready.watch_id,
+                },
+            )),
+        },
+    )
+    .await;
+    assert!(unwatch.payload.is_none());
+    assert!(
+        router.active_watch_ids().is_empty(),
+        "an explicit unwatch releases its watch"
+    );
+}
+
+#[tokio::test]
+async fn a_channel_close_releases_its_watch() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let watch_id = open_watch(&router, &mut device, "q-cc-watch", &session).await;
+    assert_eq!(router.active_watch_ids(), vec![watch_id.clone()]);
+
+    // A fresh process may connect on a new channel while the old channel owns
+    // a live watch. Closing that old channel is the only path that releases
+    // the watch; the sibling handshake must not supersede it.
+    reconnect(&router, &mut device, "channel-2").await;
+    assert_eq!(
+        router.active_watch_ids(),
+        vec![watch_id.clone()],
+        "a sibling channel must not close a live watch"
+    );
+    router.close_channel_for_test("channel-1");
+    assert!(
+        router.active_watch_ids().is_empty(),
+        "closing the owning channel must release its watch"
+    );
+    let check = query_host(
+        &router,
+        &mut device,
+        "q-cc-check",
+        RequestPayload {
+            payload: Some(request_payload::Payload::CheckVersions(
+                whalerein_proto::CheckVersions {
+                    session_id: session.clone(),
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        check.error_code,
+        whalerein_proto::ErrorCode::NotFound as i32,
+        "the closed channel must not advertise a dead watch"
+    );
+
+    // No Hub restart: the reconnected channel can open a replacement watch.
+    let replacement = open_watch(&router, &mut device, "q-cc-replace", &session).await;
+    assert_eq!(router.active_watch_ids(), vec![replacement]);
+}
+
+#[tokio::test]
+async fn a_channel_expiry_releases_its_watch() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let watch_id = open_watch(&router, &mut device, "q-ce-watch", &session).await;
+    assert_eq!(router.active_watch_ids(), vec![watch_id]);
+
+    // A disconnected Device never sends another request, so expiry (not a
+    // later handshake) must be the path that releases its watch.
+    router.expire_channel_for_test("channel-1");
+    router.prune_expired();
+    assert_eq!(router.channel_count(), 0);
+    assert!(
+        router.active_watch_ids().is_empty(),
+        "channel expiry must release its watch"
+    );
+}
+
+#[tokio::test]
+async fn a_sibling_send_does_not_close_a_live_watch() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let watch_id = open_watch(&router, &mut device, "q-ss-watch", &session).await;
+
+    // A second connection for the same Device may carry ordinary queries, but
+    // it must not reclaim the channel that owns the observation.
+    reconnect(&router, &mut device, "channel-2").await;
+    assert_eq!(router.channel_count(), 2);
+    assert!(router.has_channel("channel-1"));
+    assert!(router.has_channel("channel-2"));
+
+    query(
+        &router,
+        &mut device,
+        "q-ss-ping",
+        RequestPayload {
+            payload: Some(request_payload::Payload::Ping(Ping {
+                client_time_unix_ms: 1,
+            })),
+        },
+    )
+    .await;
+
+    assert_eq!(
+        router.active_watch_ids(),
+        vec![watch_id],
+        "a send on a sibling channel must not kill the watch"
+    );
+}
+
+#[tokio::test]
+async fn an_idle_sibling_channel_is_reclaimed() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+
+    reconnect(&router, &mut device, "channel-2").await;
+
+    assert_eq!(router.channel_count(), 1);
+    assert!(!router.has_channel("channel-1"));
+    assert!(router.has_channel("channel-2"));
+}
+
+#[tokio::test]
+async fn closing_a_channel_releases_its_watch_permit() {
+    let (hub, router, mut device) = fixture_with_limits(crate::IsolationConfig {
+        max_watches_per_instance: 1,
+        ..Default::default()
+    })
+    .await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let watch_id = open_watch(&router, &mut device, "q-pr-watch", &session).await;
+    assert_eq!(router.active_watch_ids(), vec![watch_id]);
+
+    router.close_channel_for_test("channel-1");
+    for _ in 0..100 {
+        if router.active_watch_ids().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        router.active_watch_ids().is_empty(),
+        "closing the owner removes its watch"
+    );
+
+    // The only watch permit must be available again without a Hub restart.
+    reconnect(&router, &mut device, "channel-2").await;
+    let replacement = open_watch(&router, &mut device, "q-pr-replace", &session).await;
+    assert_eq!(router.active_watch_ids(), vec![replacement]);
+}
+
+#[tokio::test]
+async fn a_broker_reconnect_drops_channels_and_watches() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let watch_id = open_watch(&router, &mut device, "q-br-watch", &session).await;
+    assert_eq!(router.active_watch_ids(), vec![watch_id]);
+
+    // The MQTT loop calls this before every replacement broker connection.
+    router.reset_connection();
+    assert_eq!(router.channel_count(), 0);
+    assert!(
+        router.active_watch_ids().is_empty(),
+        "a broker reconnect must not revive an old watch"
+    );
+    let stale = query_host(
+        &router,
+        &mut device,
+        "q-br-stale",
+        RequestPayload {
+            payload: Some(request_payload::Payload::CheckVersions(
+                whalerein_proto::CheckVersions {
+                    session_id: session,
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        stale.error_code,
+        whalerein_proto::ErrorCode::Unauthorized as i32
+    );
+}
+
+#[tokio::test]
+async fn a_replacement_watch_supersedes_the_previous_watch() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+
+    let first = open_watch(&router, &mut device, "q-rw-first", &session).await;
+    let second = open_watch(&router, &mut device, "q-rw-second", &session).await;
+    assert_ne!(first, second);
+    assert_eq!(
+        router.active_watch_ids(),
+        vec![second.clone()],
+        "a new watch for the Device session replaces the superseded watch"
+    );
+
+    // The superseded id is inert: unwatching it cannot remove the live watch.
+    close_watch(&router, &mut device, "q-rw-stale", &first).await;
+    assert_eq!(router.active_watch_ids(), vec![second.clone()]);
+
+    let check = query(
+        &router,
+        &mut device,
+        "q-rw-check",
+        RequestPayload {
+            payload: Some(request_payload::Payload::CheckVersions(
+                whalerein_proto::CheckVersions {
+                    session_id: session,
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::VersionChecks(versions) = check.payload.unwrap() else {
+        panic!("version checks");
+    };
+    assert_eq!(versions.checks[0].watch_id, second);
+}
+
+#[tokio::test]
+async fn receive_advertisements_use_fresh_monotonic_generations() {
+    let (_hub, router, mut device) = fixture().await;
+    establish(&router, &mut device).await;
+    let first = device
+        .ready
+        .as_ref()
+        .and_then(|ready| ready.receive.as_ref())
+        .map(|receive| receive.connection_generation)
+        .expect("channel ready carries a receive advertisement");
+    assert!(first > 1, "a receive generation is never the literal 1");
+
+    reconnect(&router, &mut device, "channel-2").await;
+    let second = device
+        .ready
+        .as_ref()
+        .and_then(|ready| ready.receive.as_ref())
+        .map(|receive| receive.connection_generation)
+        .expect("channel ready carries a receive advertisement");
+    assert!(
+        second > first,
+        "a reconnect must advertise a fresh monotonic generation"
+    );
+}
+
+#[tokio::test]
+async fn a_superseded_watch_cannot_keep_a_permit() {
+    let (hub, router, mut device) = fixture_with_limits(crate::IsolationConfig {
+        max_watches_per_instance: 1,
+        ..Default::default()
+    })
+    .await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+
+    let first = open_watch(&router, &mut device, "q-permit-first", &session).await;
+    let second = open_watch(&router, &mut device, "q-permit-second", &session).await;
+    assert_ne!(first, second);
+    assert_eq!(router.active_watch_ids(), vec![second]);
+}
+
+#[tokio::test]
+async fn a_cross_channel_watch_replacement_returns_the_old_channel_to_idle() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let first = open_watch(&router, &mut device, "q-xch-first", &session).await;
+
+    // A live watch keeps its sibling channel alive across a reconnect.
+    reconnect(&router, &mut device, "channel-2").await;
+    assert!(router.has_channel("channel-1"));
+    assert_eq!(
+        router.channel_state_for_test("channel-1"),
+        Some(crate::runtime::channel::ChannelState::Watching)
+    );
+
+    // Moving the watch to the replacement channel supersedes the old entry;
+    // the old channel must become idle and therefore reclaimable.
+    let second = open_watch(&router, &mut device, "q-xch-second", &session).await;
+    assert_ne!(first, second);
+    assert_eq!(
+        router.channel_state_for_test("channel-1"),
+        Some(crate::runtime::channel::ChannelState::Idle)
+    );
+    assert_eq!(
+        router.channel_state_for_test("channel-2"),
+        Some(crate::runtime::channel::ChannelState::Watching)
+    );
+
+    // A later handshake reclaims the now-idle old channel, while the channel
+    // that still owns the watch survives.
+    reconnect(&router, &mut device, "channel-3").await;
+    assert!(!router.has_channel("channel-1"));
+    assert!(router.has_channel("channel-2"));
+    assert_eq!(
+        router.channel_state_for_test("channel-2"),
+        Some(crate::runtime::channel::ChannelState::Watching)
+    );
+}
+
+#[tokio::test]
+async fn watch_replacements_are_reported_and_counted() {
+    use crate::observe::metrics::HubMetrics;
+
+    let (hub, router, mut device) = fixture().await;
+    let metrics = Arc::new(HubMetrics::new());
+    router.set_hub_metrics(Arc::clone(&metrics));
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+
+    let first = open_watch(&router, &mut device, "q-count-first", &session).await;
+    let second = open_watch(&router, &mut device, "q-count-second", &session).await;
+    assert_ne!(first, second);
+
+    let (_, watches) = router.channel_summaries();
+    assert_eq!(watches.len(), 1);
+    assert_eq!(watches[0].id, second);
+    assert_eq!(watches[0].replacements, 1);
+    assert!(
+        metrics
+            .render_prometheus()
+            .contains("whalerein_hub_watch_replacements_total 1"),
+        "one superseded watch is counted once:\n{}",
+        metrics.render_prometheus()
+    );
+}
+
+#[tokio::test]
+async fn check_versions_accepts_an_uppercase_session_id() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+    let watch = open_watch(&router, &mut device, "q-upper-watch", &session).await;
+
+    let upper = session.to_ascii_uppercase();
+    let response = query(
+        &router,
+        &mut device,
+        "q-upper-check",
+        RequestPayload {
+            payload: Some(request_payload::Payload::CheckVersions(
+                whalerein_proto::CheckVersions { session_id: upper },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::VersionChecks(checks) = response.payload.unwrap() else {
+        panic!("version checks");
+    };
+    assert_eq!(checks.checks[0].watch_id, watch);
+}
+
+#[tokio::test]
+async fn watch_events_are_sealed_for_the_device_channel() {
+    use chacha20poly1305::aead::{Aead, Payload as AeadPayload};
+    use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
+
+    let channel = Arc::new(crate::transport::crypto::SecureChannel::new(
+        "channel-1",
+        ChannelKeys::from_split(([1u8; 32], [2u8; 32])),
+    ));
+    let (sender, mut published) = tokio::sync::mpsc::channel(512);
+    let (events, receiver) = tokio::sync::mpsc::channel(4);
+    let (_cancel, cancel_rx) = tokio::sync::oneshot::channel();
+    let session = crate::PublicSessionId::from_hex("0123456789abcdef0123456789abcdef").unwrap();
+    let key = whalerein_proto::SessionKey {
+        host_id: "host-1".into(),
+        session_id: session.as_str().to_string(),
+    };
+    tokio::spawn(super::super::run_watch(
+        receiver,
+        cancel_rx,
+        super::super::WatchContext {
+            registry: Arc::new(crate::runtime::channel::ChannelRegistry::new()),
+            outbox: super::super::Outbox {
+                sender,
+                overflow: Arc::new(tokio::sync::Notify::new()),
+            },
+            channel: Arc::clone(&channel),
+            host_id: "host-1".into(),
+            device_id: PHONE.into(),
+            watch_id: "watch-1".into(),
+            session: key.clone(),
+            identity: HostIdentity::generate(),
+            authority: "authority".into(),
+            instance: "instance".into(),
+            session_authorities: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        },
+    ));
+    events
+        .send(crate::RoutedEvent::HistoryBatch {
+            session: session.clone(),
+            from: None,
+            messages: vec![crate::HistoryMessage {
+                message_id: "m1".into(),
+                role: "assistant".into(),
+                text: "streamed".into(),
+                blocks: Vec::new(),
+            }],
+            cursor: crate::HistoryCursor("cursor-1".into()),
+        })
+        .await
+        .unwrap();
+
+    let envelope = take_envelope(
+        tokio::time::timeout(std::time::Duration::from_secs(2), published.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let aad = crate::transport::crypto::event_aad(&crate::transport::crypto::EventAad {
+        host_id: "host-1",
+        device_id: PHONE,
+        channel_id: "channel-1",
+        created_at_unix_ms: envelope.created_at_unix_ms,
+    });
+    let cipher = ChaCha20Poly1305::new_from_slice(&[2u8; 32]).unwrap();
+    let plaintext = cipher
+        .decrypt(
+            Nonce::from_slice(&envelope.nonce),
+            AeadPayload {
+                msg: &envelope.ciphertext,
+                aad: &aad,
+            },
+        )
+        .unwrap();
+    let payload = whalerein_proto::EventPayload::decode(plaintext.as_slice()).unwrap();
+    let update = payload.update.unwrap();
+    assert_eq!(update.watch_id, "watch-1");
+    assert_eq!(update.session.as_ref().unwrap(), &key);
+    let whalerein_proto::session_update::Payload::History(batch) = update.payload.unwrap() else {
+        panic!("history update");
+    };
+    assert_eq!(batch.to_cursor, "cursor-1");
+    assert_eq!(batch.projection_id, "whalerein/hub/v1");
+    let message = batch.changes[0].message.as_ref().unwrap();
+    assert_eq!(message.role, whalerein_proto::MessageRole::Assistant as i32);
+    assert!(matches!(
+        message.blocks[0].content,
+        Some(whalerein_proto::content_block::Content::Text(_))
+    ));
+
+    let decrypt = |envelope: &whalerein_proto::EventEnvelope| {
+        let aad = crate::transport::crypto::event_aad(&crate::transport::crypto::EventAad {
+            host_id: "host-1",
+            device_id: PHONE,
+            channel_id: "channel-1",
+            created_at_unix_ms: envelope.created_at_unix_ms,
+        });
+        let cipher = ChaCha20Poly1305::new_from_slice(&[2u8; 32]).unwrap();
+        let plaintext = cipher
+            .decrypt(
+                Nonce::from_slice(&envelope.nonce),
+                AeadPayload {
+                    msg: &envelope.ciphertext,
+                    aad: &aad,
+                },
+            )
+            .unwrap();
+        whalerein_proto::EventPayload::decode(plaintext.as_slice()).unwrap()
+    };
+
+    let live = [
+        crate::LiveUpdate::Started { turn: 1, step: 1 },
+        crate::LiveUpdate::Delta {
+            block_id: "reasoning-0".into(),
+            kind: crate::LiveBlockKind::Reasoning,
+            text: "think".into(),
+        },
+        crate::LiveUpdate::Reset {
+            block_id: "reasoning-0".into(),
+            kind: crate::LiveBlockKind::Reasoning,
+            text: "thought".into(),
+        },
+        crate::LiveUpdate::Delta {
+            block_id: "text-1".into(),
+            kind: crate::LiveBlockKind::Text,
+            text: "answer".into(),
+        },
+        crate::LiveUpdate::Ended {
+            committed: true,
+            committed_seq: Some(4),
+        },
+    ];
+    for update in live {
+        events
+            .send(crate::RoutedEvent::Live {
+                session: session.clone(),
+                attempt: "attempt-1".into(),
+                update,
+            })
+            .await
+            .unwrap();
+        let envelope = take_envelope(published.recv().await.unwrap());
+        let payload = decrypt(&envelope);
+        let whalerein_proto::session_update::Payload::Live(frame) =
+            payload.update.unwrap().payload.unwrap()
+        else {
+            panic!("live update");
+        };
+        assert_eq!(frame.attempt.as_ref().unwrap().attempt_id, "attempt-1");
+        assert_eq!(frame.first_seq, frame.last_seq);
+    }
+
+    events
+        .send(crate::RoutedEvent::HistoryReset {
+            session: session.clone(),
+            reason: "projection changed".into(),
+        })
+        .await
+        .unwrap();
+    let envelope = take_envelope(published.recv().await.unwrap());
+    let payload = decrypt(&envelope);
+    let whalerein_proto::session_update::Payload::Reset(reset) =
+        payload.update.unwrap().payload.unwrap()
+    else {
+        panic!("reset update");
+    };
+    assert_eq!(reset.reason, "projection changed");
+
+    events
+        .send(crate::RoutedEvent::SessionWithdrawn {
+            instance: "i".into(),
+            session: session.clone(),
+        })
+        .await
+        .unwrap();
+    let envelope = take_envelope(published.recv().await.unwrap());
+    let payload = decrypt(&envelope);
+    let closed = payload.watch_closed.unwrap();
+    assert_eq!(closed.watch_id, "watch-1");
+    assert_eq!(closed.reason, "session_withdrawn");
+}
+
+#[tokio::test]
+async fn version_checks_follow_the_active_watch() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let sessions = query(
+        &router,
+        &mut device,
+        "q-v-list",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ListSessions(ListSessions {
+                instance_id: None,
+                ..Default::default()
+            })),
+        },
+    )
+    .await;
+    let response_payload::Payload::SessionList(sessions) = sessions.payload.unwrap() else {
+        panic!("sessions");
+    };
+    let session = sessions.sessions[0].session_id.clone();
+    let check = || RequestPayload {
+        payload: Some(request_payload::Payload::CheckVersions(
+            whalerein_proto::CheckVersions {
+                session_id: session.clone(),
+            },
+        )),
+    };
+    let before = query_host(&router, &mut device, "q-v-none", check()).await;
+    assert_eq!(
+        before.error_code,
+        whalerein_proto::ErrorCode::NotFound as i32
+    );
+
+    let ready = query(
+        &router,
+        &mut device,
+        "q-v-watch",
+        RequestPayload {
+            payload: Some(request_payload::Payload::WatchSession(
+                whalerein_proto::WatchSession {
+                    session_id: session.clone(),
+                    interests: Some(whalerein_proto::ObservationInterests {
+                        conversation: true,
+                        questions: false,
+                    }),
+                },
+            )),
+        },
+    )
+    .await;
+    let response_payload::Payload::WatchReady(ready) = ready.payload.unwrap() else {
+        panic!("watch ready");
+    };
+    let versions = query(&router, &mut device, "q-v-check", check()).await;
+    let response_payload::Payload::VersionChecks(versions) = versions.payload.unwrap() else {
+        panic!("version checks");
+    };
+    let first = &versions.checks[0];
+    assert_eq!(first.watch_id, ready.watch_id);
+    assert_eq!(first.projection_id, "whalerein/hub/v1");
+    assert!(!first.live_epoch.is_empty());
+}

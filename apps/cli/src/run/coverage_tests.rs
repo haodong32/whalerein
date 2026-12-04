@@ -1,14 +1,13 @@
-use super::{run_with_signal, Cli, CliOutcome};
-use crate::diagnostics::CliDiagnosticSink;
+use super::{run_test_cli, Cli, CliOutcome};
 use clap::Parser;
-use std::cell::Cell;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tempfile::TempDir;
+use whalerein_core::api::test_support::wire as whalerein_proto;
 use whalerein_core::api::{
     test_support::{FakeAccess, LifecycleReply},
-    ClientConfig, ClientService, DiagnosticContext, MemorySecretStore, PairingDecision,
-    SecretStore,
+    ClientConfig, ClientService, MemorySecretStore, PairingDecision, SecretStore,
 };
 use whalerein_core::Core;
 use whalerein_proto::{Approval, ApprovalDecision, ApprovalState, ErrorCode, MessageReplyState};
@@ -50,7 +49,7 @@ impl Fixture {
     pub(super) async fn run_with_interrupt(
         &self,
         args: &[&str],
-        signal: impl std::future::Future<Output = ()>,
+        signal: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> CliOutcome {
         let cli = Cli::try_parse_from(
             [
@@ -63,16 +62,7 @@ impl Fixture {
             .chain(args.iter().copied()),
         )
         .unwrap();
-        let diagnostics = CliDiagnosticSink::disabled();
-        Box::pin(run_with_signal(
-            cli,
-            self.secrets.clone(),
-            signal,
-            &diagnostics,
-            DiagnosticContext::new(diagnostics.clone()),
-            &mut std::io::sink(),
-        ))
-        .await
+        run_test_cli(cli, self.secrets.clone(), signal).await
     }
 }
 
@@ -656,9 +646,10 @@ async fn observe_fixture(mut ready: impl FnMut() -> bool) {
 async fn grouped_wait_signal_cancels_observation_without_a_write_receipt() {
     let f = Fixture::paired().await;
     f.access.host.lock().unwrap().wait_timeouts = usize::MAX;
+    let host = f.access.host.clone();
     let cancelled = f
-        .run_with_interrupt(&["session", "wait", "session-1"], async {
-            observe_fixture(|| f.access.host.lock().unwrap().wait_last_timeout_ms > 0).await;
+        .run_with_interrupt(&["session", "wait", "session-1"], async move {
+            observe_fixture(|| host.lock().unwrap().wait_last_timeout_ms > 0).await;
         })
         .await;
     assert_eq!(cancelled.exit, 2, "{cancelled:?}");
@@ -672,7 +663,9 @@ async fn grouped_send_signal_retains_uncertain_operation_without_echoing_message
     // Keep the foreground send waiting even after it receives a message ID.
     f.access.host.lock().unwrap().message_reply_state =
         Some(MessageReplyState::MessageReplyPending);
-    let signalled = Cell::new(false);
+    let signalled = Arc::new(AtomicBool::new(false));
+    let observed_signal = signalled.clone();
+    let host = f.access.host.clone();
     let operation = "7".repeat(32);
     let message = "synthetic message for interrupted operation";
     let cancelled = f
@@ -685,13 +678,16 @@ async fn grouped_send_signal_retains_uncertain_operation_without_echoing_message
                 "--operation-id",
                 &operation,
             ],
-            async {
-                observe_fixture(|| f.access.host.lock().unwrap().commands_seen > 0).await;
-                signalled.set(true);
+            async move {
+                observe_fixture(|| host.lock().unwrap().commands_seen > 0).await;
+                observed_signal.store(true, Ordering::Relaxed);
             },
         )
         .await;
-    assert!(signalled.get(), "send finished before the interruption");
+    assert!(
+        signalled.load(Ordering::Relaxed),
+        "send finished before the interruption"
+    );
     assert_eq!(cancelled.exit, 7);
     let value = cancelled.to_json();
     assert_eq!(value["error"]["code"], "unknown");

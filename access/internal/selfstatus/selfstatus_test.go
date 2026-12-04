@@ -63,7 +63,7 @@ func (f *fakePublisher) last(t *testing.T) broker.Message {
 
 func newTestService(t *testing.T, presence Presence, publisher Publisher, mutate func(*Config)) *Service {
 	t.Helper()
-	cfg := Config{}
+	cfg := Config{ExchangeTimeout: 50 * time.Millisecond}
 	if mutate != nil {
 		mutate(&cfg)
 	}
@@ -338,7 +338,7 @@ func TestSubmitRejectsMalformedFramesAndIdentifiers(t *testing.T) {
 	}
 }
 
-func TestSubmitSurfacesAPublishFailureAsPendingAndKeepsTheChallengeUsable(t *testing.T) {
+func TestSubmitRetainsReplayProtectionAfterAPublishFailure(t *testing.T) {
 	publisher := &fakePublisher{err: broker.ErrUnavailable}
 	service := newTestService(t, fakePresence{online: true, known: true}, publisher, nil)
 	value := challenge(8)
@@ -346,7 +346,7 @@ func TestSubmitSurfacesAPublishFailureAsPendingAndKeepsTheChallengeUsable(t *tes
 	if !errors.Is(err, ErrHostUnavailable) {
 		t.Fatalf("err = %v, want unavailable", err)
 	}
-	// The frame never reached the Host, so the same challenge may be retried.
+	// A transport failure does not establish whether the frame was delivered.
 	publisher.mu.Lock()
 	publisher.err = nil
 	publisher.onPublish = func(message broker.Message) {
@@ -355,7 +355,7 @@ func TestSubmitSurfacesAPublishFailureAsPendingAndKeepsTheChallengeUsable(t *tes
 			successResult(t, request.GetRequestId(), "g1", value))
 	}
 	publisher.mu.Unlock()
-	if _, err := service.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value}); err != nil {
-		t.Fatalf("retry after publish failure: %v", err)
+	if _, err := service.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value}); !errors.Is(err, ErrReplay) {
+		t.Fatalf("reused challenge after publish failure: %v", err)
 	}
 }

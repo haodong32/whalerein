@@ -1,0 +1,505 @@
+"""Native DSH integration scenarios for fork."""
+
+from pathlib import Path
+import json
+import sqlite3
+
+import pytest
+
+from environment import Device, http, wait
+
+from _native_dsh_support import events
+
+pytestmark = pytest.mark.__getattr__("native-dsh")
+
+
+def test_native_adapter_fork_completed_turn(scenario, paired_device):
+    """A native fork delegates boundary selection and creates no automatic child run."""
+    session = scenario.create()
+    scenario.model.plan()
+    paired_device.send(session, "native integration fixture", delivery="start-if-idle")
+    scenario.wait_idle(session)
+    calls = scenario.model.calls
+    receipt = scenario.request("fork-adapter", sessionId=session)
+    child = (receipt.get("identity") or {}).get("session_id", "")
+    assert child and child != session and (receipt.get("identity") or {}).get("parent_session_id") == session
+    assert any(item["session_id"] == child for item in paired_device.sessions(scenario.host))
+    assert scenario.model.calls == calls
+    assert not scenario.request("state", sessionId=child)["running"]
+
+
+def test_native_fork_running_source_with_queued_followup(scenario, paired_device):
+    """A running source with queued work forks only its latest completed prefix."""
+    parent = scenario.create()
+    scenario.model.plan()
+    paired_device.send(parent, "first synthetic turn", delivery="start-if-idle")
+    scenario.wait_idle(parent)
+    scenario.model.plan(hold=True)
+    scenario.request("start", sessionId=parent)
+    assert scenario.model.started.wait(timeout=15)
+    scenario.request("start", sessionId=parent)
+    wait(lambda: scenario.request("state", sessionId=parent)["queueCount"] == 1, process=scenario.native)
+    receipt = scenario.request("fork-adapter", sessionId=parent)
+    child = (receipt.get("identity") or {}).get("session_id", "")
+    parent_state = scenario.request("state", sessionId=parent)
+    child_state = scenario.request("state", sessionId=child)
+    assert parent_state["running"] and parent_state["queueCount"] == 1
+    assert not child_state["running"] and child_state["queueCount"] in (None, 0)
+    assert scenario.request("events", sessionId=child)["types"].count("assistant/message") == 1
+    assert scenario.model.calls == 1
+    scenario.model.release.set()
+    scenario.wait_idle(parent, assistant_count=3)
+
+
+def test_native_fork_empty_parent_rejected(scenario, paired_device):
+    """A native source without a completed turn fails before child creation."""
+    parent = scenario.create()
+    before = {item["session_id"] for item in paired_device.sessions(scenario.host)}
+    result = scenario.request("fork-empty-check", sessionId=parent)
+    assert result["rejected"] is True and result["code"] == "conflict" and result["definitive"] is True
+    assert {item["session_id"] for item in paired_device.sessions(scenario.host)} == before
+
+
+def test_native_fork_cold_parent(scenario, paired_device):
+    """A cold source can be forked without restoring or changing its parent."""
+    parent = scenario.create()
+    scenario.model.plan()
+    paired_device.send(parent, "synthetic turn", delivery="start-if-idle")
+    scenario.wait_idle(parent)
+    scenario.native.close()
+    scenario.start_native()
+    before = scenario.request("state", sessionId=parent)
+    assert not before["active"]
+    receipt = scenario.request("fork-adapter", sessionId=parent)
+    identity = receipt.get("identity") or {}
+    assert identity.get("parent_session_id") == parent and identity.get("session_id") != parent
+    assert not scenario.request("state", sessionId=parent)["active"]
+    child = identity["session_id"]
+    assert not scenario.request("state", sessionId=child)["running"]
+    assert scenario.request("same-cwd", sessionId=parent, config={"childId": child})["same"]
+    parent_types = scenario.request("snapshot-types", sessionId=parent)["types"]
+    child_types = scenario.request("snapshot-types", sessionId=child)["types"]
+    assert parent_types.count("assistant/message") == child_types.count("assistant/message") == 1
+    scenario.native.close()
+    scenario.start_native()
+    after = {item["session_id"] for item in paired_device.sessions(scenario.host)}
+    assert {parent, child}.issubset(after)
+    assert scenario.request("snapshot-types", sessionId=parent)["types"] == parent_types
+    assert scenario.request("snapshot-types", sessionId=child)["types"] == child_types
+
+
+def test_native_fork_workspace_attach_fault(scenario, paired_device):
+    """An unproven native workspace fault remains unknown even when a child was created."""
+    parent = scenario.create()
+    scenario.model.plan()
+    paired_device.send(parent, "synthetic turn", delivery="start-if-idle")
+    scenario.wait_idle(parent)
+    before = {item["session_id"] for item in paired_device.sessions(scenario.host)}
+    result = scenario.request("fork-with-attach-fault", sessionId=parent)
+    facts = result.get("result", result)
+    assert facts.get("entered") is True
+    # Any identity is only the child that was actually created; an injected
+    # unverified fault must never produce a fabricated one.
+    child = (facts.get("identity") or {}).get("session_id")
+    after = {item["session_id"] for item in paired_device.sessions(scenario.host)}
+    assert len(after - before) == 1
+    if child:
+        assert child in after - before
+
+
+def test_native_remote_fork_running_queue_replay_and_recovery(scenario, paired_device):
+    """An encrypted fork preserves a running source and recovers its original identity after restart."""
+    parent = scenario.create()
+    scenario.model.plan()
+    paired_device.send(parent, "first synthetic turn", delivery="start-if-idle")
+    scenario.wait_idle(parent)
+    scenario.model.plan(hold=True)
+    scenario.request("start", sessionId=parent)
+    assert scenario.model.started.wait(timeout=15)
+    scenario.request("start", sessionId=parent)
+    wait(lambda: scenario.request("state", sessionId=parent)["queueCount"] == 1, process=scenario.native)
+    assert scenario.request("test-enable-fork")["enabled"]
+    before = {s["session_id"] for s in paired_device.sessions(scenario.host)}
+    result = paired_device.call("session", "fork", parent)
+    receipt = result["lifecycle_receipt"]
+    child = receipt["session_id"]
+    assert receipt["parent_session_id"] == parent and child not in before
+    assert scenario.request("state", sessionId=parent)["queueCount"] == 1
+    assert scenario.request("state", sessionId=parent)["running"]
+    assert not scenario.request("state", sessionId=child)["running"]
+    assert scenario.request("events", sessionId=child)["types"].count("assistant/message") == 1
+    identities = {s["session_id"] for s in paired_device.sessions(scenario.host)}
+    status, replay = scenario.replay_command(paired_device)
+    assert status in (200, 202) and replay["requestId"] == result["request_id"]
+    assert {s["session_id"] for s in paired_device.sessions(scenario.host)} == identities
+    scenario.model.release.set()
+    scenario.wait_idle(parent, assistant_count=3)
+    # Simulate a client that durably recorded the intent but lost its terminal projection.
+    with sqlite3.connect(paired_device.data_dir / "cache.sqlite3") as db:
+        assert db.execute("UPDATE commands SET status='unknown' WHERE request_id=?", (result["request_id"],)).rowcount == 1
+    scenario.native.close()
+    scenario.start_native()
+    recovered = paired_device.call("operation", "recover", result["request_id"])
+    assert recovered["lifecycle_receipt"]["session_id"] == child
+    assert recovered["lifecycle_receipt"]["parent_session_id"] == parent
+    assert {s["session_id"] for s in paired_device.sessions(scenario.host)} == identities
+
+
+def test_native_remote_fork_safety_workspace_unknown(scenario, paired_device):
+    """An unproven native workspace fault stays unknown through encrypted transport."""
+    parent = scenario.create()
+    scenario.model.plan()
+    paired_device.send(parent, "synthetic turn", delivery="start-if-idle")
+    scenario.wait_idle(parent)
+    assert scenario.request("test-enable-fork")["enabled"]
+    before = {s["session_id"] for s in paired_device.sessions(scenario.host)}
+    assert scenario.request("arm-fork-attach-fault", sessionId=parent)["armed"]
+    code, envelopes = paired_device.invoke("session", "fork", parent, success=False)
+    after = {s["session_id"] for s in paired_device.sessions(scenario.host)}
+    assert len(after - before) == 1
+    receipt = envelopes[-1].get("data", {}).get("lifecycle_receipt") or {}
+    # A single injected attachment fault must not abort the existing child.
+    assert {s["session_id"] for s in paired_device.sessions(scenario.host)} == after
+    if receipt:
+        assert receipt.get("session_id") in after
+
+
+def test_native_remote_fork_journal_fault_stays_unknown(scenario, paired_device):
+    """An uncommitted Host result stays unknown after restart and does not re-execute."""
+    parent = scenario.create()
+    scenario.model.plan()
+    paired_device.send(parent, "synthetic turn", delivery="start-if-idle")
+    scenario.wait_idle(parent)
+    assert scenario.request("test-enable-fork")["enabled"]
+    before = {s["session_id"] for s in paired_device.sessions(scenario.host)}
+    assert scenario.request("arm-fork-journal-fault")["armed"]
+    code, envelopes = paired_device.invoke("session", "fork", parent, success=False)
+    assert code == 7 and envelopes[-1]["error"]["code"] == "unknown"
+    pending = paired_device.call("operation", "list")["pending_commands"]
+    assert len(pending) == 1
+    request = pending[0]["request_id"]
+    after = {s["session_id"] for s in paired_device.sessions(scenario.host)}
+    assert len(after - before) == 1
+    scenario.native.close()
+    scenario.start_native()
+    # The native fork already produced one child and its Host operation record
+    # survived the terminal-write fault, so recovery reports that proven
+    # outcome without forking again.
+    code, envelopes = paired_device.invoke("operation", "recover", request, success=False)
+    # The native child exists but the Host could not persist its terminal
+    # receipt, so recovery must stay conservative and never fork again.
+    assert code == 7 and envelopes[-1]["error"]["code"] == "unknown"
+    assert {s["session_id"] for s in paired_device.sessions(scenario.host)} == after
+
+
+def test_native_remote_fork_parent_child_histories_independent(scenario, paired_device):
+    """A forked child gets an independent cache and subsequent child work leaves its parent intact."""
+    parent = scenario.create()
+    scenario.model.plan()
+    paired_device.send(parent, "synthetic parent turn", delivery="start-if-idle")
+    scenario.wait_idle(parent)
+    paired_device.observe_history(parent)
+    before = scenario.cached(paired_device, parent)
+    assert before[0] and before[1]
+    assert scenario.request("test-enable-fork")["enabled"]
+    receipt = paired_device.call("session", "fork", parent)["lifecycle_receipt"]
+    child = receipt["session_id"]
+    paired_device.observe_history(child)
+    child_before = scenario.cached(paired_device, child)
+    assert child_before[0] and child_before[1]
+    assert scenario.cached(paired_device, parent) == before
+    scenario.model.plan()
+    paired_device.send(child, "synthetic child turn", delivery="start-if-idle")
+    scenario.wait_idle(child, assistant_count=2)
+    paired_device.observe_history(child)
+    child_after = scenario.cached(paired_device, child)
+    assert child_after != child_before
+    assert scenario.cached(paired_device, parent) == before
+    assert scenario.request("events", sessionId=parent)["types"].count("assistant/message") == 1
+
+
+def test_native_remote_fork_open_empty_source_unknown(scenario, paired_device):
+    """An open fork entry rejects an empty source conservatively without adding sessions."""
+    parent = scenario.create()
+    before = {s["session_id"] for s in paired_device.sessions(scenario.host)}
+    code, envelopes = paired_device.invoke("session", "fork", parent, success=False)
+    assert code != 0
+    receipt = envelopes[-1].get("data", {}).get("lifecycle_receipt") or {}
+    assert receipt.get("disposition") == "FAILED" and not receipt.get("session_id")
+    assert {s["session_id"] for s in paired_device.sessions(scenario.host)} == before
+
+
+def test_native_remote_fork_new_distinct_commands(scenario, paired_device):
+    """Two explicit remote fork commands create distinct children with the source directory."""
+    parent = scenario.create()
+    scenario.model.plan()
+    paired_device.send(parent, "synthetic parent turn", delivery="start-if-idle")
+    scenario.wait_idle(parent)
+    calls = scenario.model.calls
+    assert scenario.request("test-enable-fork")["enabled"]
+    assert scenario.request("mark-working-directory")["marked"]
+    first = paired_device.call("session", "fork", parent)["lifecycle_receipt"]
+    second = paired_device.call("session", "fork", parent)["lifecycle_receipt"]
+    first_id, second_id = first["session_id"], second["session_id"]
+    assert len({parent, first_id, second_id}) == 3
+    assert first["parent_session_id"] == second["parent_session_id"] == parent
+    assert scenario.request("same-cwd", sessionId=parent, config={"childId": first_id})["same"]
+    assert scenario.request("same-cwd", sessionId=parent, config={"childId": second_id})["same"]
+    assert not scenario.request("state", sessionId=first_id)["running"]
+    assert not scenario.request("state", sessionId=second_id)["running"]
+    assert scenario.model.calls == calls
+    assert scenario.request("working-directory-unchanged")["unchanged"]
+
+
+def test_native_remote_fork_new_missing_source(scenario, paired_device):
+    """A missing source returns not found without creating a new native session."""
+    assert scenario.request("test-enable-fork")["enabled"]
+    before = {s["session_id"] for s in paired_device.sessions(scenario.host)}
+    code, envelopes = paired_device.invoke("session", "fork", "fixture-missing-session", success=False)
+    # A missing source is a proven preflight failure: FAILED with
+    # SOURCE_NOT_FOUND and no native child, never a fabricated identity.
+    assert code != 0
+    receipt = envelopes[-1].get("data", {}).get("lifecycle_receipt") or {}
+    assert receipt.get("disposition") == "FAILED"
+    assert receipt.get("reason_code") == "SOURCE_NOT_FOUND"
+    assert {s["session_id"] for s in paired_device.sessions(scenario.host)} == before
+
+
+def test_native_remote_fork_new_postchange_fault(scenario, paired_device):
+    """A fault after native child creation is reported as unknown and never replayed."""
+    parent = scenario.create()
+    scenario.model.plan()
+    paired_device.send(parent, "synthetic parent turn", delivery="start-if-idle")
+    scenario.wait_idle(parent)
+    assert scenario.request("test-enable-fork")["enabled"]
+    before = {s["session_id"] for s in paired_device.sessions(scenario.host)}
+    assert scenario.request("arm-fork-postchange-fault")["armed"]
+    code, envelopes = paired_device.invoke("session", "fork", parent, success=False)
+    # The throwing fixture returns no native facts, so the Host keeps the
+    # conservative UNKNOWN outcome and never claims a child identity.
+    assert code == 7 and envelopes[-1]["error"]["code"] == "unknown"
+    receipt = envelopes[-1].get("data", {}).get("lifecycle_receipt") or {}
+    assert receipt.get("disposition") == "UNKNOWN"
+    assert not receipt.get("session_id")
+    assert receipt.get("reconcile_mode") == "PARENT_SESSION_ID" and receipt.get("reconcile_key") == parent
+    pending = paired_device.call("operation", "list")["pending_commands"]
+    after = {s["session_id"] for s in paired_device.sessions(scenario.host)}
+    # A terminal UNKNOWN receipt settles the command; one child exists.
+    assert pending == [] and len(after - before) == 1
+    # A terminal UNKNOWN receipt settles the local command, so post-restart
+    # recovery has no pending identity to re-execute and must not fork again.
+    scenario.native.close()
+    scenario.start_native()
+    assert paired_device.call("operation", "list")["pending_commands"] == []
+    assert {s["session_id"] for s in paired_device.sessions(scenario.host)} == after
+
+
+def test_native_remote_fork_safety_nested_warning_spoof(scenario, paired_device):
+    """A nested preset error cannot confirm an unrelated session as the fork child."""
+    parent = scenario.create()
+    victim = scenario.create()
+    scenario.model.plan()
+    paired_device.send(parent, "synthetic parent turn", delivery="start-if-idle")
+    scenario.wait_idle(parent)
+    assert scenario.request("test-enable-fork")["enabled"]
+    before = {s["session_id"] for s in paired_device.sessions(scenario.host)}
+    assert scenario.request("arm-fork-preset-spoof", config={"victimId": victim})["armed"]
+    code, envelopes = paired_device.invoke("session", "fork", parent, success=False)
+    after = {s["session_id"] for s in paired_device.sessions(scenario.host)}
+    receipt = envelopes[-1].get("data", {}).get("lifecycle_receipt") or {}
+    # The spoofed victim id must never be reported as the fork child.
+    assert victim not in {receipt.get("session_id")} | ({receipt.get("parent_session_id")} - {parent})
+    for child in after - before:
+        assert child != victim
+        if receipt.get("session_id"):
+            assert receipt["session_id"] in after
+
+
+def test_native_remote_fork_boundaries_authorization_revoked(scenario, paired_device):
+    """After device revocation a replay of the original encrypted fork is denied without another child."""
+    parent = scenario.create()
+    scenario.model.plan()
+    paired_device.send(parent, "synthetic parent turn", delivery="start-if-idle")
+    scenario.wait_idle(parent)
+    assert scenario.request("test-enable-fork")["enabled"]
+    receipt = paired_device.call("session", "fork", parent)
+    before = scenario.request("session-count")["count"]
+    with scenario.fixture_bearer(paired_device) as bearer:
+        paired_device.revoke()
+        with pytest.raises(RuntimeError, match=r"HTTP (401|403)"):
+            http("/v1/hosts", token=bearer)
+        with pytest.raises(RuntimeError, match=r"HTTP (401|403)"):
+            scenario.replay_command(paired_device, token_override=bearer)
+    assert scenario.request("session-count")["count"] == before
+    assert receipt["lifecycle_receipt"]["parent_session_id"] == parent
+
+
+def test_native_remote_fork_boundaries_offline_no_deferred_action(scenario, paired_device):
+    """An offline fork is rejected and is not queued for later host restart."""
+    parent = scenario.create()
+    scenario.model.plan()
+    paired_device.send(parent, "synthetic parent turn", delivery="start-if-idle")
+    scenario.wait_idle(parent)
+    assert scenario.request("test-enable-fork")["enabled"]
+    before = {s["session_id"] for s in paired_device.sessions(scenario.host)}
+    scenario.native.close()
+    wait(lambda: not next((h["online"] for h in paired_device.hosts() if h["host_id"] == scenario.host), True), timeout=30)
+    code, _ = paired_device.invoke("session", "fork", parent, success=False)
+    assert code != 0
+    scenario.start_native()
+    assert {s["session_id"] for s in paired_device.sessions(scenario.host)} == before
+
+
+def test_native_fork_proven_context_prefix(scenario, paired_device):
+    """A fork of a running parent copies exactly the prior committed message content."""
+    parent = scenario.create()
+    scenario.model.plan()
+    paired_device.send(parent, "synthetic complete turn", delivery="start-if-idle")
+    scenario.wait_idle(parent)
+    baseline = scenario.request("snapshot-content-digest", sessionId=parent)
+    full_prefix = scenario.request("snapshot-prefix-digest", sessionId=parent)
+    assert baseline["count"] >= 2 and full_prefix["count"] >= baseline["count"]
+    assert full_prefix["contextCount"] > 0
+    scenario.model.plan(hold=True)
+    scenario.request("start", sessionId=parent)
+    assert scenario.model.started.wait(timeout=15)
+    scenario.request("start", sessionId=parent)
+    wait(lambda: scenario.request("state", sessionId=parent)["queueCount"] == 1, process=scenario.native)
+    child = (scenario.request("fork-adapter", sessionId=parent).get("identity") or {}).get("session_id", "")
+    assert scenario.request("snapshot-content-digest", sessionId=child) == baseline
+    assert scenario.request("snapshot-prefix-digest", sessionId=child, config={"count":full_prefix["count"]}) == full_prefix
+    assert scenario.request("state", sessionId=parent)["running"]
+    assert not scenario.request("state", sessionId=child)["running"]
+    scenario.model.release.set()
+    scenario.wait_idle(parent, assistant_count=3)
+
+
+def test_native_fork_proven_default_model_and_preset(scenario, paired_device):
+    """Native fork inherits recorded selection and preset while using current defaults as fallback."""
+    parent = scenario.create()
+    scenario.model.plan()
+    paired_device.send(parent, "synthetic complete turn", delivery="start-if-idle")
+    scenario.wait_idle(parent)
+    result = scenario.request("fork-native-default-probe", sessionId=parent)
+    assert result["childId"] != parent
+    assert result["defaultFallback"] and result["currentInherited"] and result["parentUnchanged"] and result["inheritedPreset"]
+    assert not scenario.request("state", sessionId=result["childId"])["running"]
+
+
+def test_native_fork_proven_wrong_host_route(scenario, paired_device):
+    """A fork request routed to the wrong Host cannot create another child."""
+    parent = scenario.create()
+    scenario.model.plan()
+    paired_device.send(parent, "synthetic complete turn", delivery="start-if-idle")
+    scenario.wait_idle(parent)
+    assert scenario.request("test-enable-fork")["enabled"]
+    paired_device.call("session", "fork", parent)
+    before = scenario.request("session-count")["count"]
+    with pytest.raises(RuntimeError, match=r"HTTP (400|401|403|404)"):
+        scenario.replay_command(paired_device, route_host_override="fixture-wrong-host")
+    assert scenario.request("session-count")["count"] == before
+
+
+def test_native_fork_proven_concurrent_watches(scenario, paired_device):
+    """Two devices watch parent and child concurrently without crossing native live events."""
+    parent = scenario.create()
+    scenario.model.plan()
+    paired_device.send(parent, "synthetic complete turn", delivery="start-if-idle")
+    scenario.wait_idle(parent)
+    child = (scenario.request("fork-adapter", sessionId=parent).get("identity") or {}).get("session_id", "")
+    second_dir = scenario.directory / "second-device"
+    second_dir.mkdir()
+    second = Device(second_dir)
+    invitation = scenario.create_invitation()
+    second.pair(invitation["pairingUri"])
+    parent_tail = scenario.tail(paired_device, parent, baseline=True)
+    child_tail = scenario.tail(second, child, baseline=True)
+    wait(lambda: scenario.request("watches") == 2, timeout=8, process=scenario.native)
+    scenario.model.plan(hold=True)
+    scenario.request("start", sessionId=parent)
+    scenario.request("start", sessionId=child)
+    wait(lambda: scenario.model.calls >= 2, timeout=8, process=scenario.native)
+    wait(lambda: scenario.preview_ready(parent_tail) and scenario.preview_ready(child_tail), timeout=8, process=scenario.native)
+    scenario.model.release.set()
+    parent_events = events(scenario.finish_tail(parent_tail))
+    child_events = events(scenario.finish_tail(child_tail))
+    for stream, expected in [(parent_events, parent), (child_events, child)]:
+        visible = [item for item in stream if item.get("type") in ("preview", "message")]
+        assert visible
+        assert all(item.get("session") == {"host_id":scenario.host, "session_id":expected} for item in visible)
+        assert any(item.get("type") == "preview" for item in visible)
+        assert any(item.get("type") == "message" and item.get("role") == "ASSISTANT" for item in visible)
+
+
+def test_native_fork_start_while_watch_baselines_inflight(scenario, paired_device):
+    """Parent and child live events remain isolated when execution starts before their watch baselines complete."""
+    parent = scenario.create()
+    scenario.model.plan()
+    paired_device.send(parent, "synthetic complete turn", delivery="start-if-idle")
+    scenario.wait_idle(parent)
+    child = (scenario.request("fork-adapter", sessionId=parent).get("identity") or {}).get("session_id", "")
+    second_dir = scenario.directory / "second-device"
+    second_dir.mkdir()
+    second = Device(second_dir)
+    invitation = scenario.create_invitation()
+    second.pair(invitation["pairingUri"])
+    scenario.request("arm-watch-baseline-barrier")
+    parent_tail = scenario.tail(paired_device, parent)
+    child_tail = scenario.tail(second, child)
+    wait(lambda: scenario.request("watches") == 2, timeout=8, process=scenario.native)
+    wait(lambda: scenario.request("watch-baseline-barrier-count")["count"] == 2, timeout=8, process=scenario.native)
+    scenario.model.plan(hold=True)
+    scenario.request("start", sessionId=parent)
+    scenario.request("start", sessionId=child)
+    wait(lambda: scenario.model.calls >= 2, timeout=8, process=scenario.native)
+    scenario.request("release-watch-baseline-barrier")
+    wait(lambda: scenario.preview_ready(parent_tail) and scenario.preview_ready(child_tail), timeout=8, process=scenario.native)
+    scenario.model.release.set()
+    parent_events = events(scenario.finish_tail(parent_tail))
+    child_events = events(scenario.finish_tail(child_tail))
+    for stream, expected in [(parent_events, parent), (child_events, child)]:
+        visible = [item for item in stream if item.get("type") in ("preview", "message")]
+        assert visible
+        assert all(item.get("session") == {"host_id":scenario.host, "session_id":expected} for item in visible)
+        assert any(item.get("type") == "preview" for item in visible)
+        assert any(item.get("type") == "message" and item.get("role") == "ASSISTANT" for item in visible)
+
+
+@pytest.mark.privacy_debug_logging
+def test_native_remote_fork_privacy_in_cli_access_dsh_logs(scenario, paired_device):
+    """Encrypted fork diagnostics and its receipt do not expose a synthetic prior message."""
+    import os
+    import subprocess
+    from environment import ROOT
+
+    secret = "fork-synthetic-private-content-91e9d7"
+    parent = scenario.create()
+    scenario.model.plan("tool-sensitive")
+    paired_device.send(parent, secret, delivery="start-if-idle")
+    wait(lambda: bool(paired_device.approvals(parent)), process=scenario.native)
+    paired_device.resolve("approve", paired_device.approvals(parent)[0])
+    scenario.wait_idle(parent)
+    assert scenario.request("synthetic-tool-marker-present", sessionId=parent)["present"]
+    assert scenario.request("test-enable-fork")["enabled"]
+    # Inspect only output emitted after the source has already consumed the marker.
+    outputs = [scenario.access.output, scenario.native.output]
+    positions = {stream.name: Path(stream.name).stat().st_size for stream in outputs}
+    result = subprocess.run(
+        paired_device.args("session", 'fork', parent),
+        cwd=ROOT, env=paired_device.env(),
+        capture_output=True, text=True, timeout=90, check=False,
+    )
+    assert result.returncode == 0
+    envelope = json.loads(result.stdout)
+    assert envelope["data"]["lifecycle_receipt"]["parent_session_id"] == parent
+    markers = [secret, "fork-synthetic-tool-parameter-b4821"]
+    assert all(marker not in result.stdout and marker not in result.stderr for marker in markers)
+    for stream in outputs:
+        stream.flush()
+        assert all(marker.encode() not in Path(stream.name).read_bytes()[positions[stream.name]:] for marker in markers)
+    native_log = Path(scenario.native.output.name).read_bytes()[positions[scenario.native.output.name]:]
+    assert b"mqtt_publish_started" in native_log
+    with sqlite3.connect(scenario.directory / "plugin/state.sqlite") as db:
+        receipts = db.execute("SELECT result_payload FROM commands WHERE request_id=?", (envelope["data"]["request_id"],)).fetchall()
+    assert len(receipts) == 1
+    assert all(marker.encode() not in (receipts[0][0] or b"") for marker in markers)

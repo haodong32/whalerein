@@ -4,6 +4,7 @@ export const PROTOCOL_VERSION = manifest.dshAppServerProtocol
 export const SERVER_VERSION = manifest.version
 export const MIN_DSH_VERSION = '0.2.2-rc.1'
 export const MAX_FRAME_BYTES = 8 * 1024 * 1024
+export const MAX_CONNECTIONS = 32
 
 export const ERROR = Object.freeze({
   INVALID_REQUEST: -32600,

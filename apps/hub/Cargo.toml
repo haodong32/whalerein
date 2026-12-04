@@ -11,14 +11,16 @@ publish = false
 tauri-build = { version = "2", features = [] }
 
 [dev-dependencies]
+whalerein-hub = { path = "../../host/hub", features = ["test-support"] }
+tokio = { workspace = true, features = ["io-util", "net"] }
 tempfile = { workspace = true }
 
 [dependencies]
 zeroize = "=1.9.1"
 async-trait = "0.1"
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rustls.workspace = true
 base64 = { workspace = true }
-reqwest = { workspace = true, features = ["rustls-tls-native-roots"] }
+reqwest = { workspace = true, features = ["rustls-tls-native-roots-no-provider"] }
 sha2 = "0.10"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
@@ -35,7 +37,7 @@ tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-autostart = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["macros", "process", "rt", "sync", "time"] }
 
 
 [target.'cfg(target_os = "macos")'.dependencies]

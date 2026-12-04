@@ -14,9 +14,9 @@ func TestACLUsesExactHostDeviceGrantForEventsNoticesAndReady(t *testing.T) {
 	fs.grants[grantKey("h1", "d2")] = true
 	first := BrokerIdentity{Kind: KindDevice, DeviceID: "d1"}
 	second := BrokerIdentity{Kind: KindDevice, DeviceID: "d2"}
-	check := func(identity BrokerIdentity, action ACLAction, topic string, expected bool) {
+	check := func(identity BrokerIdentity, action string, topic string, expected bool) {
 		t.Helper()
-		allowed, err := service.AuthorizeACL(ctx, identity, action, topic)
+		allowed, err := projectedTopicPermission(ctx, service, identity, action, topic)
 		if err != nil || allowed != expected {
 			t.Fatalf("action=%s allowed=%v err=%v", action, allowed, err)
 		}

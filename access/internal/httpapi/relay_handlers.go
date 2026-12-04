@@ -87,7 +87,7 @@ func (disabledRelay) Fence(context.Context, relay.FenceRequest) error {
 
 func (s *Server) handleRelayReserve(w http.ResponseWriter, r *http.Request, _ map[string]string) {
 	var message whalereinv1.RelayObjectReserveRequest
-	if err := s.decodeProto(w, r, &message); err != nil {
+	if err := decodeBoundedProto(w, r, s.deps.MaxBodyBytes, &message); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
@@ -117,6 +117,7 @@ func (s *Server) handleRelayReserve(w http.ResponseWriter, r *http.Request, _ ma
 		s.writeRelayError(w, r, err)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	s.writeProto(w, http.StatusOK, &whalereinv1.RelayObjectReservation{
 		ObjectId:            reservation.ObjectID,
 		OwnerNodeId:         reservation.OwnerNodeID,
@@ -171,7 +172,7 @@ func (s *Server) handleRelayUpload(w http.ResponseWriter, r *http.Request, param
 
 func (s *Server) handleRelayFinish(w http.ResponseWriter, r *http.Request, params map[string]string) {
 	var message whalereinv1.RelayObjectFinishRequest
-	if err := s.decodeProto(w, r, &message); err != nil {
+	if err := decodeBoundedProto(w, r, s.deps.MaxBodyBytes, &message); err != nil {
 		s.writeError(w, r, err)
 		return
 	}

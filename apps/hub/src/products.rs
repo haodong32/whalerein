@@ -55,6 +55,10 @@ fn unsupported_state(detail: &'static str) -> SourceState {
 pub(crate) trait ProductExtension: Send + Sync {
     fn product_key(&self) -> &'static str;
 
+    fn setup_menu(&self) -> (&'static str, &'static str) {
+        ("share", "Install plugin…")
+    }
+
     fn candidate_state(&self, install: &InstallState, live: bool) -> SourceState;
 
     fn owner_row_id(&self, source: &DiscoveredSource) -> String {
@@ -222,6 +226,10 @@ struct CodexProduct;
 impl ProductExtension for CodexProduct {
     fn product_key(&self) -> &'static str {
         "codex"
+    }
+
+    fn setup_menu(&self) -> (&'static str, &'static str) {
+        ("connect", "Connect…")
     }
 
     fn candidate_state(&self, install: &InstallState, live: bool) -> SourceState {

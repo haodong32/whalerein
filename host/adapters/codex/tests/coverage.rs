@@ -73,15 +73,16 @@ async fn models_are_listed_once_and_cached() {
     let (store, _server, _adapter, connection) = external_harness(directory.path()).await;
 
     let catalog = connection.models(&session("s1")).await.unwrap();
-    assert_eq!(catalog.models.len(), 3);
-    let first = &catalog.models[0];
+    assert_eq!(catalog.groups[0].id, "codex");
+    assert_eq!(catalog.groups[0].models.len(), 3);
+    let first = &catalog.groups[0].models[0];
     assert_eq!(first.id, "model-a");
     assert_eq!(first.label, "Model A");
     assert_eq!(first.efforts, vec!["low", "medium", "high"]);
     assert_eq!(first.default_effort.as_deref(), Some("medium"));
 
     let again = connection.models(&session("s1")).await.unwrap();
-    assert_eq!(again.models.len(), 3);
+    assert_eq!(again.groups[0].models.len(), 3);
     let calls = store
         .log_entries()
         .await
@@ -126,7 +127,7 @@ async fn model_catalog_follows_native_pagination() {
 
     let catalog = connection.models(&session("s1")).await.unwrap();
     assert_eq!(
-        catalog
+        catalog.groups[0]
             .models
             .iter()
             .map(|model| model.id.as_str())
@@ -152,7 +153,7 @@ async fn set_model_checks_effort_catalog_and_native_acknowledgement() {
     let effort = connection
         .execute(NativeCommand::SetModel {
             session: target.clone(),
-            model: "model-b".into(),
+            model: "codex/model-b".into(),
             effort: Some("high".into()),
         })
         .await
@@ -194,7 +195,7 @@ async fn set_model_checks_effort_catalog_and_native_acknowledgement() {
         ExecutionOutcome::Confirmed(receipt) if receipt.native_receipt == "model-b"
     ));
     let state = connection.read_state(&target).await.unwrap();
-    assert_eq!(state.selected_model.as_deref(), Some("model-b"));
+    assert_eq!(state.selected_model.as_deref(), Some("codex/model-b"));
 }
 
 #[tokio::test]

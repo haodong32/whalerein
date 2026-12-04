@@ -103,8 +103,7 @@ final class AppLogStore: @unchecked Sendable {
         }
     }
 
-    /// Synchronously drains buffered records. Called on background and before
-    /// an export so the file reflects what the user just saw.
+    /// Synchronous drain for fixture teardown and tests.
     func flush() {
         writer.sync { [weak self] in
             self?.drain()
@@ -117,39 +116,53 @@ final class AppLogStore: @unchecked Sendable {
         flush()
     }
 
-    /// Deletes every segment and clears the in-memory buffer.
+    /// Awaits the writer without blocking the caller's executor.
+    func flushPending() async {
+        await withCheckedContinuation { continuation in
+            writer.async {
+                self.drain()
+                continuation.resume()
+            }
+        }
+    }
+
+    /// Waits for pending writes before removing an isolated fixture root.
+    func finish() async {
+        lock.locked { isClosed = true }
+        await flushPending()
+    }
+
+    /// Enqueues deletion of every segment and clears the in-memory buffer.
     func reset() {
-        writer.sync { [weak self] in
-            guard let self else { return }
+        writer.async {
             self.lock.locked {
                 self.buffer.removeAll()
                 self.bufferBytes = 0
             }
             try? self.fileManager.removeItem(at: self.currentURL)
             try? self.fileManager.removeItem(at: self.rotatedURL)
+            try? self.fileManager.removeItem(at: self.exportDirectory)
             self.currentBytes = 0
         }
     }
 
     /// Writes the bounded, redacted snapshot to an app-private staging file and
     /// returns its URL. Replaces any previous staging file.
-    func exportSnapshot() throws -> URL {
-        guard !lock.locked({ isClosed }) else { throw StoreError.ioFailure }
-        flush()
-        let staging = exportDirectory
-        try? fileManager.removeItem(at: staging)
-        try fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
-        let target = staging.appendingPathComponent("whalerein-log.jsonl")
-        try fileManager.copyItem(at: currentURL, to: target)
-        // Keep a single file: a user exporting twice gets the latest snapshot,
-        // not an ever-growing directory.
-        return target
-    }
-
-    /// Removes the staging directory after sharing completes or at next launch.
-    func discardExportStaging() {
-        let staging = exportDirectory
-        try? fileManager.removeItem(at: staging)
+    func exportSnapshot() async throws -> URL {
+        try await withCheckedThrowingContinuation { continuation in
+            writer.async {
+                continuation.resume(with: Result {
+                    guard !self.lock.locked({ self.isClosed }) else { throw StoreError.ioFailure }
+                    self.drain()
+                    let staging = self.exportDirectory
+                    try? self.fileManager.removeItem(at: staging)
+                    try self.fileManager.createDirectory(at: staging, withIntermediateDirectories: true)
+                    let target = staging.appendingPathComponent("whalerein-log.jsonl")
+                    try self.fileManager.copyItem(at: self.currentURL, to: target)
+                    return target
+                })
+            }
+        }
     }
 
     // MARK: - Writer

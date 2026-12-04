@@ -6,6 +6,7 @@
 //! Plain (non-JSON) invocations keep clap's own help and error text.
 
 mod account;
+#[cfg(any(test, feature = "bench"))]
 mod bench;
 mod cli;
 mod diagnostics;
@@ -27,6 +28,8 @@ use whalerein_core::api::DiagnosticContext;
 use crate::cli::Cli;
 use crate::output::CliOutcome;
 
+const CLI_STACK_BYTES: usize = 16 * 1024 * 1024;
+
 fn main() -> ExitCode {
     // Windows gives the main thread a 1 MiB stack while the pairing future is
     // larger than that once the Access client and TLS state are inlined. Run
@@ -34,7 +37,7 @@ fn main() -> ExitCode {
     // other platforms provide instead of overflowing before the first output.
     std::thread::Builder::new()
         .name("whalerein".into())
-        .stack_size(16 * 1024 * 1024)
+        .stack_size(CLI_STACK_BYTES)
         .spawn(|| {
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -60,8 +63,11 @@ async fn async_main() -> ExitCode {
     let (diagnostics, completion) = diagnostics::CliDiagnosticSink::start(parsed.verbose, json);
     // One process outlet is shared by Core facts and CLI write stamps. `off`
     // and `aggregate` compose a disabled context and create no writer.
+    let context = DiagnosticContext::new(diagnostics.clone());
+    #[cfg(any(test, feature = "bench"))]
     let bench = bench::BenchSetup::from_env();
-    let context = DiagnosticContext::new(diagnostics.clone()).with_bench(bench.core_context());
+    #[cfg(any(test, feature = "bench"))]
+    let context = context.with_bench(bench.core_context());
     let trace_id = context.trace_id().to_owned();
     let started = Instant::now();
     let outcome = run::run(parsed, &diagnostics, context).await;
@@ -79,6 +85,7 @@ async fn async_main() -> ExitCode {
     diagnostics.finish(completion);
     // Flush and fsync the observation outlet with a bounded shutdown. A
     // stalled writer cannot change the CLI exit code.
+    #[cfg(any(test, feature = "bench"))]
     bench.finish();
     ExitCode::from(exit)
 }

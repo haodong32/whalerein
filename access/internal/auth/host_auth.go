@@ -99,7 +99,7 @@ func (s *Service) AuthenticateHostRequest(ctx context.Context, proof HostProof) 
 		if errors.Is(err, store.ErrNotFound) {
 			return ErrUnauthorized
 		}
-		return fmt.Errorf("authenticate host request: %w", err)
+		return fmt.Errorf("authenticate host request: %w", mapStoreError(err))
 	}
 	message := hostAuthMessage(proof.Purpose, proof.HostID, proof.DeviceID, proof.SignedAtUnixMs)
 	if proof.Purpose == HostAuthRevoke {
@@ -108,7 +108,7 @@ func (s *Service) AuthenticateHostRequest(ctx context.Context, proof HostProof) 
 	if !identity.Verify(publicKey, message, proof.Signature) {
 		return ErrUnauthorized
 	}
-	return s.rememberSignatureOnce(ctx, proof)
+	return mapStoreError(s.rememberSignatureOnce(ctx, proof))
 }
 
 func hostGrantRevocationMessage(proof HostProof) []byte {
@@ -127,7 +127,7 @@ func (s *Service) RevokeHostGrantProof(ctx context.Context, proof HostProof) err
 		return nil
 	}
 	if err != nil {
-		return err
+		return mapStoreError(err)
 	}
 	scope := grantScope(grant, proof.HostID, proof.DeviceID)
 	at := s.now()
@@ -137,10 +137,10 @@ func (s *Service) RevokeHostGrantProof(ctx context.Context, proof HostProof) err
 	})
 	finish()
 	if err != nil || !revoked {
-		return err
+		return mapStoreError(err)
 	}
 	if _, err := s.enforceFrozenGrant(ctx, scope, false); err != nil {
-		return fmt.Errorf("revoke grant policy: %w", err)
+		return fmt.Errorf("revoke grant policy: %w", mapStoreError(err))
 	}
 	s.logger.Info("revocation committed", "source", "host_settings", "trace_id", diagnostics.TraceID(ctx),
 		"host", s.masker.Host(proof.HostID), "device", s.masker.Device(proof.DeviceID), "revoked_at_unix_ms", at.UnixMilli())

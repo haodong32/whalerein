@@ -1,5 +1,5 @@
 # One-command WhaleRein server stack:
-#   docker compose -f deploy/compose/stack.yaml up -d --build
+#   docker compose --env-file deploy/.env -f deploy/compose/stack.yaml up -d --build
 #
 # Services: Mosquitto 2.1.4 (WhaleRein plugin) and one independent Access node.
 # The DSH plugin runs on the DSH host (not in this compose) and connects to the
@@ -24,7 +24,7 @@ services:
     restart: unless-stopped
     environment:
       WHALEREIN_BROKER_PASSWORD: "${WHALEREIN_BROKER_PASSWORD:-dev-broker-password}"
-      WHALEREIN_INTERNAL_TOKEN: "compose-internal-token"
+      WHALEREIN_INTERNAL_TOKEN: "${WHALEREIN_INTERNAL_TOKEN:?set WHALEREIN_INTERNAL_TOKEN}"
       # Broker PUBLISH ceiling. The packaged brokerPacketLimitBytes is 1 MiB
       # and every transport profile packet budget must not exceed it. The
       # entrypoint renders the mounted config from this value.
@@ -57,7 +57,7 @@ services:
       WHALEREIN_ADMIN_TOKEN: "${WHALEREIN_ADMIN_TOKEN:-dev-admin-token}"
       WHALEREIN_HOST_PROVISIONING_TOKEN: "${WHALEREIN_HOST_PROVISIONING_TOKEN:-dev-host-token}"
       WHALEREIN_BROKER_PASSWORD: "${WHALEREIN_BROKER_PASSWORD:-dev-broker-password}"
-      WHALEREIN_INTERNAL_TOKEN: "compose-internal-token"
+      WHALEREIN_INTERNAL_TOKEN: "${WHALEREIN_INTERNAL_TOKEN:?set WHALEREIN_INTERNAL_TOKEN}"
       # Must match the Host/client transport profile. Access fails startup on
       # an unknown or invalid profile, and derives HTTP result bounds from it.
       WHALEREIN_TRANSPORT_PROFILE: "${WHALEREIN_TRANSPORT_PROFILE:-default}"

@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"google.golang.org/protobuf/encoding/protojson"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/whalerein/whalerein/access/internal/requests"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
@@ -24,11 +23,7 @@ func TestGetRequestReturnsStoredResultReferenceWithoutRenewal(t *testing.T) {
 		ExpiresAtUnixMs: time.Now().Add(time.Hour).UnixMilli(),
 		Purpose:         whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_RESULT,
 	}
-	encoded, err := proto.Marshal(reference)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.requests.row.ResultReference = encoded
+	f.requests.state.ResultReference = reference
 	recorder := doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/requests/r1", nil,
 		map[string]string{"Authorization": "Bearer device-token"})
 	if recorder.Code != http.StatusOK {

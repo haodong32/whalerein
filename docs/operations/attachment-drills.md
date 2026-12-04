@@ -24,7 +24,7 @@ whalerein --config "$CLIENT_CONFIG" --secrets-dir "$CLIENT_SECRETS" \
   session download "$REFERENCE" --host "$HOST" --session "$SESSION" --to /tmp/a
 
 # 2. Restart Access with its normal supervision (Compose or systemd).
-docker compose -f deploy/compose/stack.yaml restart access
+docker compose --env-file deploy/.env -f deploy/compose/stack.yaml restart access
 # or: systemctl restart whalerein-access
 
 # 3. Wait for readiness, then read history again for a fresh sealed reference.

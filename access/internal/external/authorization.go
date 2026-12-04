@@ -174,7 +174,7 @@ func (t Trust) Verify(auth *whalereinv1.ExternalAuthorization, purpose string, n
 	// An omitted bound is open on that side. Reading a zero bound as an instant
 	// turned "no not_after configured" into "ended in 1970", which refused every
 	// authorization and looked like a bad signature.
-	if !key.NotBefore.IsZero() && issuedAt.Add(-skew).Before(key.NotBefore) {
+	if !key.NotBefore.IsZero() && issuedAt.Add(skew).Before(key.NotBefore) {
 		return fmt.Errorf("%w: %s starts at %s", ErrKeyNotValid, key.ID, key.NotBefore.UTC())
 	}
 	if !key.NotAfter.IsZero() && !issuedAt.Add(-skew).Before(key.NotAfter) {

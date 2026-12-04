@@ -532,6 +532,8 @@ func NewMetrics() *Metrics {
 		m.AccessStageBytes,
 		m.AccessStageInfo,
 	)
+	// Export a zero sample so the first reconciliation failure can be alerted.
+	m.PayloadReconcileActions.WithLabelValues("failures")
 	return m
 }
 
@@ -902,7 +904,7 @@ func (m *Metrics) PayloadReconcile(action string, count int) {
 		return
 	}
 	switch action {
-	case "repairs", "orphans":
+	case "repairs", "orphans", "failures":
 	default:
 		action = "repairs"
 	}

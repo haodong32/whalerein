@@ -76,11 +76,9 @@ func scanDeviceSession(row interface{ Scan(...any) error }) (DeviceSession, erro
 	return permission, wrapRequestScan(err)
 }
 
-// DeviceSessionHosts restricts the Device's grants to the permit's workspace
-// and the enrolled key. A Device ID alone never establishes session authority.
-func (s *Store) DeviceSessionHosts(ctx context.Context, permission DeviceSession) (map[string]bool, error) {
-	rows, err := s.poolQuery(ctx, `
-		SELECT g.host_id FROM grant_authority g
+// deviceSessionHostScope is shared by policy projection and Host paging.
+const deviceSessionHostScope = ` FROM grant_authority g
+		JOIN hosts h ON h.host_id=g.host_id
 		JOIN external_enrollments e ON e.host_id=g.host_id
 		JOIN devices d ON d.device_id=g.device_id
 		WHERE g.device_id=$1 AND d.public_key_fingerprint=$2 AND g.active
@@ -88,7 +86,12 @@ func (s *Store) DeviceSessionHosts(ctx context.Context, permission DeviceSession
 		AND EXISTS (SELECT 1 FROM pairing_outcomes p
 			WHERE p.host_id=g.host_id AND p.device_id=g.device_id AND p.grant_generation=g.grant_generation
 			AND p.host_confirmed AND p.host_confirmation_verified AND p.commit_binding_verified
-			AND octet_length(p.token_hash)=33)`, permission.DeviceID, permission.KeyFingerprint, permission.WorkspaceID)
+			AND octet_length(p.token_hash)=33)`
+
+// DeviceSessionHosts restricts the Device's grants to the permit's workspace
+// and the enrolled key. A Device ID alone never establishes session authority.
+func (s *Store) DeviceSessionHosts(ctx context.Context, permission DeviceSession) (map[string]bool, error) {
+	rows, err := s.poolQuery(ctx, `SELECT g.host_id`+deviceSessionHostScope, permission.DeviceID, permission.KeyFingerprint, permission.WorkspaceID)
 	if err != nil {
 		return nil, err
 	}

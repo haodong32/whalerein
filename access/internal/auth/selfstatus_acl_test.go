@@ -2,31 +2,43 @@ package auth
 
 import (
 	"context"
+	"slices"
 	"testing"
+
+	"github.com/whalerein/whalerein/access/internal/broker"
+	"github.com/whalerein/whalerein/access/internal/policy"
 )
 
-// TestSelfStatusServiceTopicACLsMatchOnlyTheServicePrincipals pins the private
-// service-only bootstrap lane: Access publishes the request and reads the reply,
-// the addressed Host does the reverse, and a Device can never address it.
+const (
+	ActionPublish   = "write"
+	ActionSubscribe = "subscribe"
+)
+
+func projectedTopicPermission(ctx context.Context, service *Service, identity BrokerIdentity, action, topic string) (bool, error) {
+	// Access has an internal policy compiled into the plugin. This assertion
+	// inspects the policy that Go actually returns for Host, Device and probe.
+	connection, err := service.BrokerPolicy(ctx, identity)
+	return slices.ContainsFunc(connection.Entries, func(entry policy.Entry) bool {
+		return entry.Access == action && entry.Filter == topic
+	}), err
+}
+
+// The addressed Host subscribes to the private bootstrap request and can
+// publish its reply. Device policies never include the service subtree.
 func TestSelfStatusServiceTopicACLsMatchOnlyTheServicePrincipals(t *testing.T) {
 	service, fs, _, _ := newService(t)
 	ctx := context.Background()
 	fs.grants[grantKey("h1", "d1")] = true
-	access := BrokerIdentity{Kind: KindAccess}
 	host := BrokerIdentity{Kind: KindHost, HostID: "h1"}
 	device := BrokerIdentity{Kind: KindDevice, DeviceID: "d1"}
 
 	cases := []struct {
 		name     string
 		identity BrokerIdentity
-		action   ACLAction
+		action   string
 		topic    string
 		allow    bool
 	}{
-		{"allows Access to subscribe to the service reply filter", access, ActionSubscribe, "whalerein/v1/h/+/svc/self-status/reply", true},
-		{"denies Access a concrete service reply subscription", access, ActionSubscribe, "whalerein/v1/h/h1/svc/self-status/reply", false},
-		{"allows Access to publish a service request", access, ActionPublish, "whalerein/v1/h/h1/svc/self-status/request", true},
-		{"denies Access a service reply publish", access, ActionPublish, "whalerein/v1/h/h1/svc/self-status/reply", false},
 		{"allows the addressed Host to subscribe to its service request", host, ActionSubscribe, "whalerein/v1/h/h1/svc/self-status/request", true},
 		{"denies a Host another Host's service request", host, ActionSubscribe, "whalerein/v1/h/h2/svc/self-status/request", false},
 		{"denies a Host wildcard service subscription", host, ActionSubscribe, "whalerein/v1/h/+/svc/self-status/request", false},
@@ -40,7 +52,7 @@ func TestSelfStatusServiceTopicACLsMatchOnlyTheServicePrincipals(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			allowed, err := service.AuthorizeACL(ctx, tc.identity, tc.action, tc.topic)
+			allowed, err := projectedTopicPermission(ctx, service, tc.identity, tc.action, tc.topic)
 			if err != nil {
 				t.Fatalf("err = %v", err)
 			}
@@ -52,7 +64,7 @@ func TestSelfStatusServiceTopicACLsMatchOnlyTheServicePrincipals(t *testing.T) {
 
 	// A revoked Device remains denied even on the service subtree.
 	fs.grants[grantKey("h1", "d1")] = false
-	if allowed, _ := service.AuthorizeACL(ctx, device, ActionSubscribe, "whalerein/v1/h/h1/svc/self-status/reply"); allowed {
+	if allowed, _ := projectedTopicPermission(ctx, service, device, ActionSubscribe, "whalerein/v1/h/h1/svc/self-status/reply"); allowed {
 		t.Fatal("revoked device reached the service reply topic")
 	}
 }
@@ -69,7 +81,7 @@ func TestParseTopicRejectsEveryForeignShape(t *testing.T) {
 		"whalerein/v1/h/h1/x/d1/event", "whalerein/v1/h/h1/d/d1/other",
 		"whalerein/v1/h/+/svc/self-status/request", "other/v1/h/h1/request",
 	} {
-		if parsed, ok := parseTopic(topic); ok {
+		if parsed, err := broker.ParseTopic(topic); err == nil {
 			t.Fatalf("parseTopic(%q) = %+v, want rejection", topic, parsed)
 		}
 	}

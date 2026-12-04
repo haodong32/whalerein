@@ -199,6 +199,16 @@ func newTestManager(t *testing.T, store Store, control *broker.Control, applier 
 	if err != nil {
 		t.Fatal(err)
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		manager.RunPairingPolicy(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
 	return manager
 }
 
@@ -428,11 +438,14 @@ func TestApplyPairingToleratesNotConnectedAndSurfacesFailures(t *testing.T) {
 
 	// Broker projection failures are best effort: the device receives the
 	// committed policy when it authenticates, and reconcile retries later.
-	fs.setDeviceErr(errors.New("db down"))
-	if err := newTestManager(t, fs, okControl, &fakeApplier{}, testPresence(t)).ApplyPairing(context.Background(), "h1", "d1"); err != nil {
+	dbDown := &fakeStore{deviceErr: errors.New("db down")}
+	downManager := newTestManager(t, dbDown, okControl, &fakeApplier{}, testPresence(t))
+	if err := downManager.ApplyPairing(context.Background(), "h1", "d1"); err != nil {
 		t.Fatalf("background projection failure must not fail pairing: %v", err)
 	}
-	fs.setDeviceErr(nil)
+	// Run the projection with a stable failing store. The enqueue above may
+	// still be pending when fixture cancellation begins.
+	downManager.applyDevicePolicy(context.Background(), "d1")
 
 	setFailure, _ := newTestControl(t, func(request recordedRequest) (string, error) {
 		if request.op == "set" {

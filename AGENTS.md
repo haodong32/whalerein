@@ -10,7 +10,7 @@
 - Use `./repo` for monorepo tasks (`tools/repo/`, Python + uv). For task selection or runner changes, use [whalerein-repo](.agents/skills/whalerein-repo/SKILL.md).
 - DSH owns sessions; access its APIs only through the plugin adapter.
 - Keep Core self-contained in Rust. Inject `SecretStore` for credentials and an optional `DiagnosticSink` for redacted events.
-- Use PostgreSQL for server state and internal tasks; review additional infrastructure before introducing it.
+- Access uses node-local SQLite. Keep PostgreSQL migration fixtures independent and review additional infrastructure before introducing it.
 - Never commit secrets or expose message contents, tool parameters, private keys, or pairing tokens in logs or tests.
 - Use staged validation: iterate with `./repo check TARGET` and `./repo test TARGET --only TEXT`; finish with affected-project unit tests and coverage once after the final relevant edit. Require ≥90% coverage per Rust crate, Go package, and Node.js package. Documentation-only changes need document checks.
 - Before expanding or repeating tests, state the new relevant edit, failure, or uncovered risk. Choose integration targets by changed behavior; directory count alone does not justify full integration. Follow [test selection and timing policy](docs/testing.md#choose-checks-for-a-change); local command defaults remain available for intentional full validation.

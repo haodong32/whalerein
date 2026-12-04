@@ -14,11 +14,10 @@ extension LiveSessionService: ConversationHistoryService {
         maxMessages: Int,
         maxBytes: Int
     ) async throws -> ConversationHistoryPage {
-        let core = self.core
         let useCache = source == .cache
         let messages = max(1, min(maxMessages, 1_000))
         let bytes = max(1, min(maxBytes, 1_024 * 1_024))
-        let view = try await call {
+        let view = try await call { core in
             try core.historyPage(
                 hostId: hostId,
                 sessionId: sessionId,
@@ -38,7 +37,6 @@ extension LiveSessionService: ConversationHistoryService {
 
 extension LiveSessionService: AttachmentTransferService {
     func beginAttachmentDownload(_ request: AttachmentDownloadRequest) async throws -> String {
-        let core = self.core
         let binding = WhaleReinMobile.AttachmentDownloadRequestView(
             reference: WhaleReinMobile.AttachmentReferenceView(
                 session: WhaleReinMobile.SessionKeyView(
@@ -51,25 +49,23 @@ extension LiveSessionService: AttachmentTransferService {
             fileName: request.fileName,
             overwrite: request.overwrite
         )
-        return try await call { try core.beginAttachmentDownload(request: binding) }
+        return try await call { core in try core.beginAttachmentDownload(request: binding) }
     }
 
     func attachmentDownloadProgress(
         _ downloadId: String
     ) async -> AttachmentDownloadProgress? {
-        let core = self.core
-        return try? await call {
+        let view = try? await call { core in
             core.attachmentDownloadProgress(downloadId: downloadId)
-                .map(Self.map(attachmentProgress:))
         }
+        return view.map(Self.map(attachmentProgress:))
     }
 
     func takeAttachmentResult(
         _ downloadId: String,
         waitMs: UInt64
     ) async throws -> AttachmentTransferSnapshot {
-        let core = self.core
-        let view = try await call {
+        let view = try await call { core in
             try core.takeAttachmentResult(
                 downloadId: downloadId,
                 waitMs: min(waitMs, 30_000)
@@ -79,8 +75,7 @@ extension LiveSessionService: AttachmentTransferService {
     }
 
     func cancelAttachmentDownload(_ downloadId: String) async {
-        let core = self.core
-        _ = try? await call { core.cancelAttachmentDownload(downloadId: downloadId) }
+        _ = try? await call { core in core.cancelAttachmentDownload(downloadId: downloadId) }
     }
 }
 

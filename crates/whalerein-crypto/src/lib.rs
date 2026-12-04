@@ -34,6 +34,8 @@ pub enum CryptoError {
     Authentication,
     #[error("invalid handshake frame")]
     InvalidHandshake,
+    #[error("invalid attachment frame")]
+    InvalidAttachmentFrame,
     #[error("peer fingerprint mismatch")]
     FingerprintMismatch,
     #[error("record nonce exhausted")]

@@ -169,7 +169,7 @@ struct SettingsView: View {
                         .accessibilityIdentifier("settings.shareLogs")
                     } else {
                         Button {
-                            settings.prepareLogExport()
+                            Task { await settings.prepareLogExport() }
                         } label: {
                             Text(L10n.settingsExportLogs.key)
                         }

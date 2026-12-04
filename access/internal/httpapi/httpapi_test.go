@@ -142,15 +142,12 @@ func (f *fakePairing) Claim(context.Context, *whalereinv1.PairingClaimRequest) (
 }
 
 type fakeRequests struct {
-	row            store.Request
-	created        bool
+	state          *whalereinv1.RequestState
 	submitErr      error
 	getErr         error
 	releaseErr     error
 	touchErr       error
 	heartbeatErr   error
-	heartbeatRow   store.Request
-	touchRenewed   bool
 	submitted      []requests.SubmitInput
 	gotDevice      string
 	gotRequest     string
@@ -161,42 +158,41 @@ type fakeRequests struct {
 	touchRequest   string
 }
 
-func (f *fakeRequests) Submit(_ context.Context, input requests.SubmitInput) (store.Request, bool, error) {
+func (f *fakeRequests) SubmitReceipt(_ context.Context, input requests.SubmitInput) (*whalereinv1.RequestReceipt, error) {
 	f.submitted = append(f.submitted, input)
-	return f.row, f.created, f.submitErr
+	return &whalereinv1.RequestReceipt{
+		RequestId:       f.state.GetRequestId(),
+		Status:          f.state.GetStatus(),
+		CommandId:       f.state.GetCommandId(),
+		ExpiresAtUnixMs: f.state.GetExpiresAtUnixMs(),
+	}, f.submitErr
 }
 
-func (f *fakeRequests) Release(_ context.Context, deviceID, sessionID, requestID string, deliveryLimitBytes int64) (store.Request, error) {
+func (f *fakeRequests) ReleaseState(_ context.Context, deviceID, sessionID, requestID string, deliveryLimitBytes int64) (*whalereinv1.RequestState, error) {
 	f.gotDevice = deviceID
 	f.gotRequest = requestID
 	f.releaseDevice = deviceID
 	f.releaseSession = sessionID
 	f.releaseLimit = deliveryLimitBytes
 	if f.releaseErr != nil {
-		return store.Request{}, f.releaseErr
+		return nil, f.releaseErr
 	}
-	return f.row, f.getErr
+	return f.state, f.getErr
 }
 
-func (f *fakeRequests) Get(_ context.Context, deviceID, requestID string) (store.Request, error) {
+func (f *fakeRequests) HostForRequest(_ context.Context, deviceID, requestID string) (string, error) {
 	f.gotDevice = deviceID
 	f.gotRequest = requestID
-	return f.row, f.getErr
+	return f.state.GetHostId(), f.getErr
 }
 
-func (f *fakeRequests) Heartbeat(_ context.Context, deviceID, sessionID, requestID string) (store.Request, error) {
+func (f *fakeRequests) RenewLease(_ context.Context, deviceID, sessionID, requestID string) error {
 	f.touchDevice = deviceID
 	f.touchRequest = requestID
 	if f.heartbeatErr != nil {
-		return store.Request{}, f.heartbeatErr
+		return f.heartbeatErr
 	}
-	if f.touchErr != nil {
-		return store.Request{}, f.touchErr
-	}
-	if f.heartbeatRow.RequestID != "" {
-		return f.heartbeatRow, nil
-	}
-	return f.row, nil
+	return f.touchErr
 }
 
 type apiFixture struct {
@@ -222,14 +218,14 @@ func newAPIFixture(t *testing.T) *apiFixture {
 		invitation: &whalereinv1.PairingInvitation{Token: "pair-token", HostId: "h1", ExpiresAtUnixMs: now.Add(time.Minute).UnixMilli(), PairingUri: "whalerein://pair?v=1"},
 		claim:      &whalereinv1.PairingClaimResponse{ClaimId: "c1", HostId: "h1", DeviceId: "d1", DeviceToken: "device-token"},
 	}
-	fr := &fakeRequests{row: store.Request{
-		RequestID: "r1", HostID: "h1", DeviceID: "d1", CommandID: "c1", PayloadDigest: []byte("digest"),
-		Kind: whalereinv1.RequestKind_REQUEST_KIND_COMMAND, ProtocolVersion: 1, Status: whalereinv1.OnlineStatus_received,
-		ResultBody: []byte("result"), ChannelID: "channel-1", ExpiresAt: now.Add(time.Hour), UpdatedAt: now,
-	}, created: true}
+	fr := &fakeRequests{state: &whalereinv1.RequestState{
+		RequestId: "r1", HostId: "h1", DeviceId: "d1", CommandId: "c1", PayloadDigest: []byte("digest"),
+		Status: whalereinv1.OnlineStatus_received, ResultBody: []byte("result"), ChannelId: "channel-1",
+		ExpiresAtUnixMs: now.Add(time.Hour).UnixMilli(), UpdatedAtUnixMs: now.UnixMilli(),
+	}}
 	readiness := diagnostics.NewReadiness()
 	readiness.Add("database", func(context.Context) error { return nil })
-	fd := &fakeDirectory{directory: store.HostDirectory{HostID: "h1", DisplayName: "Studio Mac", OSFamily: "macos"}}
+	fd := &fakeDirectory{directory: &whalereinv1.HostDirectory{HostId: "h1", DisplayName: "Studio Mac", OsFamily: "macos"}}
 	server, err := New(Dependencies{
 		Auth: fa, Pairing: fp, Requests: fr, Directory: fd, Readiness: readiness,
 		Metrics: diagnostics.NewMetrics(), Masker: diagnostics.NewMaskerWithKey([]byte("http")),
@@ -414,7 +410,7 @@ func TestSubmitRouteValidatesAndReturnsRequestReceipt(t *testing.T) {
 	assertError(t, recorder, http.StatusConflict, whalereinv1.ErrorCode_payload_digest_mismatch)
 
 	f = newAPIFixture(t)
-	f.requests.row.Status = whalereinv1.OnlineStatus_host_offline
+	f.requests.state.Status = whalereinv1.OnlineStatus_host_offline
 	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/hosts/h1/requests", submitBody(), map[string]string{"Authorization": "Bearer device-token"})
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("offline status = %d body=%s", recorder.Code, recorder.Body.String())
@@ -488,8 +484,7 @@ func TestGetRequestDeniesFencedCiphertextAndKeepsMetadata(t *testing.T) {
 	// COMMAND recovery is metadata-only: the body is withheld without turning
 	// the recorded outcome into an error.
 	f = newAPIFixture(t)
-	f.requests.row.Kind = whalereinv1.RequestKind_REQUEST_KIND_COMMAND
-	f.requests.row.ResultBody = nil
+	f.requests.state.ResultBody = nil
 	recorder = doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/requests/r1", nil, map[string]string{"Authorization": "Bearer device-token"})
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("command metadata status = %d body=%s", recorder.Code, recorder.Body.String())
@@ -552,6 +547,9 @@ func TestDiagnosticsRoutesReportHealthReadinessAndMetrics(t *testing.T) {
 		t.Fatalf("not ready = %d", recorder.Code)
 	}
 	recorder = doRequest(t, f.server.PublicHandler(), http.MethodGet, "/metrics", nil, nil)
+	assertError(t, recorder, http.StatusUnauthorized, whalereinv1.ErrorCode_unauthorized)
+	recorder = doRequest(t, f.server.PublicHandler(), http.MethodGet, "/metrics", nil,
+		map[string]string{"Authorization": "Bearer " + f.auth.adminToken})
 	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "http_request_duration_ms") {
 		t.Fatalf("metrics = %d", recorder.Code)
 	}
@@ -697,7 +695,6 @@ func TestClassifyErrorsMapsProtocolAndServiceFailures(t *testing.T) {
 		{"auth_ErrNotFound_maps_NotFound", auth.ErrNotFound, http.StatusNotFound, whalereinv1.ErrorCode_not_found},
 		{"pairing_ErrHostNotFound_maps_NotFound", pairing.ErrHostNotFound, http.StatusNotFound, whalereinv1.ErrorCode_not_found},
 		{"requests_ErrNotFound_maps_NotFound", requests.ErrNotFound, http.StatusNotFound, whalereinv1.ErrorCode_not_found},
-		{"store_ErrNotFound_maps_NotFound", store.ErrNotFound, http.StatusNotFound, whalereinv1.ErrorCode_not_found},
 		{"pairing_ErrTokenUsed_maps_Conflict", pairing.ErrTokenUsed, http.StatusConflict, whalereinv1.ErrorCode_conflict},
 		{"pairing_ErrTokenExpired_maps_Gone", pairing.ErrTokenExpired, http.StatusGone, whalereinv1.ErrorCode_expired},
 		{"pairing_ErrFailureBudget_maps_TooManyRequests", pairing.ErrFailureBudget, http.StatusTooManyRequests, whalereinv1.ErrorCode_rate_limited},
@@ -710,7 +707,8 @@ func TestClassifyErrorsMapsProtocolAndServiceFailures(t *testing.T) {
 		{"requests_ErrProtocolVersion_maps_BadRequest", requests.ErrProtocolVersion, http.StatusBadRequest, whalereinv1.ErrorCode_protocol_version_incompatible},
 		{"requests_ErrDigestMismatch_maps_Conflict", requests.ErrDigestMismatch, http.StatusConflict, whalereinv1.ErrorCode_payload_digest_mismatch},
 		{"requests_ErrConflict_maps_Conflict", requests.ErrConflict, http.StatusConflict, whalereinv1.ErrorCode_conflict},
-		{"store_ErrConflict_maps_Conflict", store.ErrConflict, http.StatusConflict, whalereinv1.ErrorCode_conflict},
+		{"auth_ErrConflict_maps_Conflict", auth.ErrConflict, http.StatusConflict, whalereinv1.ErrorCode_conflict},
+		{"pairing_ErrConflict_maps_Conflict", pairing.ErrConflict, http.StatusConflict, whalereinv1.ErrorCode_conflict},
 		{"requests_ErrExpired_maps_Gone", requests.ErrExpired, http.StatusGone, whalereinv1.ErrorCode_expired},
 		{"requests_ErrForbidden_maps_Forbidden", requests.ErrForbidden, http.StatusForbidden, whalereinv1.ErrorCode_forbidden},
 		{"requests_ErrResultMismatch_maps_Forbidden", requests.ErrResultMismatch, http.StatusForbidden, whalereinv1.ErrorCode_forbidden},

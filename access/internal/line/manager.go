@@ -56,8 +56,9 @@ type Manager struct {
 	masker        *diagnostics.Masker
 	logger        *slog.Logger
 
-	appliedMu sync.Mutex
-	applied   map[string]uint64
+	appliedMu       sync.Mutex
+	applied         map[string]uint64
+	pairingPolicies chan string
 }
 
 // Dependencies wires a line manager.
@@ -93,15 +94,16 @@ func New(deps Dependencies) (*Manager, error) {
 		deps.Config.Timeout = 5 * time.Second
 	}
 	return &Manager{
-		store:    deps.Store,
-		control:  deps.Control,
-		applier:  deps.Admission,
-		presence: deps.Presence,
-		cfg:      deps.Config,
-		metrics:  deps.Metrics,
-		masker:   deps.Masker,
-		logger:   deps.Logger,
-		applied:  map[string]uint64{},
+		store:           deps.Store,
+		control:         deps.Control,
+		applier:         deps.Admission,
+		presence:        deps.Presence,
+		cfg:             deps.Config,
+		metrics:         deps.Metrics,
+		masker:          deps.Masker,
+		logger:          deps.Logger,
+		applied:         map[string]uint64{},
+		pairingPolicies: make(chan string, 32),
 	}, nil
 }
 
@@ -287,12 +289,28 @@ func (m *Manager) ApplyPairing(ctx context.Context, hostID, deviceID string) err
 	if err := m.applier.Allow(ctx, hostID, deviceID); err != nil {
 		return fmt.Errorf("line: apply pairing admission: %w", err)
 	}
-	go m.applyDevicePolicy(deviceID)
+	select {
+	case m.pairingPolicies <- deviceID:
+	default:
+		// Periodic reconciliation projects any updates dropped at capacity.
+	}
 	return nil
 }
 
-func (m *Manager) applyDevicePolicy(deviceID string) {
-	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.Timeout)
+// RunPairingPolicy projects recent pairing updates until the service stops.
+func (m *Manager) RunPairingPolicy(ctx context.Context) {
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return
+		case deviceID := <-m.pairingPolicies:
+			m.applyDevicePolicy(ctx, deviceID)
+		}
+	}
+}
+
+func (m *Manager) applyDevicePolicy(ctx context.Context, deviceID string) {
+	ctx, cancel := context.WithTimeout(ctx, m.cfg.Timeout)
 	defer cancel()
 	grants, err := m.store.ListDeviceGrants(ctx, deviceID)
 	if err != nil {

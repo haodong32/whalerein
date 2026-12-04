@@ -112,6 +112,22 @@ pub trait AgentAdapter: Send + Sync {
     /// Stable product lookup key used for presentation and registration only.
     fn product_key(&self) -> &'static str;
 
+    /// Human-readable product prefix for newly registered Agent names.
+    fn display_name(&self) -> &'static str {
+        self.product_key()
+    }
+
+    /// Keep setup candidates visible when no runtime is currently available.
+    fn keep_unavailable_candidates(&self) -> bool {
+        false
+    }
+
+    /// Optional owner-facing connector kind. The default comes from the
+    /// transport descriptor's scheme.
+    fn endpoint_label(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Read-only discovery of installed/supported products and running sources.
     async fn discover(&self) -> Result<Vec<AgentCandidate>, AdapterError>;
 
@@ -296,8 +312,15 @@ pub struct CreatedSession {
     pub title: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModelCatalog {
+    pub groups: Vec<ModelGroup>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModelGroup {
+    pub id: String,
+    pub name: String,
     pub models: Vec<ModelOption>,
 }
 

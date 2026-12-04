@@ -263,6 +263,13 @@ mod tests {
             (CoreError::PairingCancelled, "cancelled"),
             (
                 CoreError::Api {
+                    code: Some(whalerein_proto::ErrorCode::ApprovalRejected),
+                    message: "x".into(),
+                },
+                "cancelled",
+            ),
+            (
+                CoreError::Api {
                     code: Some(whalerein_proto::ErrorCode::SnapshotRequired),
                     message: "x".into(),
                 },

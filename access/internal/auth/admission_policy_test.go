@@ -10,7 +10,7 @@ import (
 	"github.com/whalerein/whalerein/access/internal/store"
 )
 
-func TestRevokeDeviceFencesAdmissionBeforeDurableWriteAndLeavesFenceOnFailure(t *testing.T) {
+func TestRevokeDeviceFencesAdmissionUntilRevocationReturns(t *testing.T) {
 	service, fs, admission, _, _, enforcer := newServiceWithFakes(t)
 	var events []string
 	fs.events = &events
@@ -31,7 +31,7 @@ func TestRevokeDeviceFencesAdmissionBeforeDurableWriteAndLeavesFenceOnFailure(t 
 		t.Fatalf("enforcer calls = %v", enforcer.calls)
 	}
 
-	// A failed durable write must leave the provisional device fence in place.
+	// A failed durable write releases the provisional device fence.
 	fs.devices["d2"] = store.Device{DeviceID: "d2"}
 	fs.grants[grantKey("h1", "d2")] = true
 	fs.revokeErr = errors.New("db down")
@@ -39,16 +39,34 @@ func TestRevokeDeviceFencesAdmissionBeforeDurableWriteAndLeavesFenceOnFailure(t 
 	if err := service.RevokeDevice(ctx, "d2"); err == nil {
 		t.Fatal("expected durable write failure")
 	}
-	wantEvents := []string{"admission.deny_device", "store.revoke_device"}
+	wantEvents := []string{"admission.deny_device", "store.revoke_device", "admission.complete_device_revoke"}
 	if !reflect.DeepEqual(events, wantEvents) {
 		t.Fatalf("failed write events = %v", events)
 	}
-	if !admission.deviceDenied["d2"] {
-		t.Fatal("device fence was lifted after a failed durable write")
+	if admission.deviceDenied["d2"] {
+		t.Fatal("device fence remained after a failed durable write")
 	}
 	if len(enforcer.calls) != 1 {
 		t.Fatalf("enforcer ran despite the failed write: %v", enforcer.calls)
 	}
+
+	fs.revokeErr = nil
+	if err := service.RevokeDevice(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown device revoke = %v", err)
+	}
+	if admission.deviceDenied["missing"] {
+		t.Fatal("provisional device fence remained after a missing device response")
+	}
+
+	for _, failure := range []struct{ storage, want error }{
+		{store.ErrConflict, ErrConflict}, {store.ErrNotFound, ErrNotFound},
+	} {
+		fs.revokeErr = failure.storage
+		if err := service.RevokeDevice(ctx, "d2"); !errors.Is(err, failure.want) {
+			t.Fatalf("revoke error = %v, want %v", err, failure.want)
+		}
+	}
+
 }
 
 func TestRevokeHostGrantFencesAdmissionBeforeWriteAndCallsEnforcerWithGrantScope(t *testing.T) {

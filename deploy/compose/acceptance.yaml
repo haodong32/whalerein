@@ -7,6 +7,7 @@
 # and the container can both use the same WAL database.
 #
 # Usage (the base file stays authoritative for every non-acceptance run):
+#   export WHALEREIN_INTERNAL_TOKEN="$(openssl rand -hex 32)"
 #   export WHALEREIN_ACCEPTANCE_DATA_DIR="$PWD/.data/acceptance/data"
 #   export WHALEREIN_ACCEPTANCE_UID="$(id -u)"
 #   export WHALEREIN_ACCEPTANCE_GID="$(id -g)"

@@ -6,13 +6,11 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/whalerein/whalerein/access/internal/auth"
 	"github.com/whalerein/whalerein/access/internal/external"
-	"github.com/whalerein/whalerein/access/internal/store"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 )
 
@@ -45,6 +43,7 @@ func (s *Server) handleEnrollHost(w http.ResponseWriter, r *http.Request, _ map[
 		s.writeError(w, r, classifyExternal(err))
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	s.writeProto(w, http.StatusOK, response)
 }
 
@@ -177,6 +176,7 @@ func (s *Server) handleCredentialReplacement(w http.ResponseWriter, r *http.Requ
 		s.writeError(w, r, classifyExternal(err))
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	s.writeJSON(w, http.StatusOK, credentialReplacementResponse{
 		Credential: issuedCredentialResponse{
 			HostID:             replacement.Credential.HostID,
@@ -190,48 +190,6 @@ func (s *Server) handleCredentialReplacement(w http.ResponseWriter, r *http.Requ
 		State:    replacement.State,
 		Revision: replacement.Revision,
 	})
-}
-
-// handleHostOperationStatus reports one operation to the original Host with
-// its scoped proof. It never returns a credential or a foreign operation.
-func (s *Server) handleHostOperationStatus(w http.ResponseWriter, r *http.Request, params map[string]string) {
-	if s.deps.External == nil {
-		s.writeError(w, r, errExternalNotConfigured)
-		return
-	}
-	hostID := params["host_id"]
-	operationID := params["operation_id"]
-	if !validResourceID(hostID) || !validResourceID(operationID) {
-		s.writeError(w, r, auth.ErrBadRequest)
-		return
-	}
-	proof, err := requireHostProof(r)
-	if err != nil {
-		s.writeError(w, r, err)
-		return
-	}
-	expires := int64(0)
-	if raw := strings.TrimSpace(r.URL.Query().Get("authorizationExpiresAtUnixMs")); raw != "" {
-		value, parseErr := strconv.ParseInt(raw, 10, 64)
-		if parseErr != nil || value < 0 {
-			s.writeError(w, r, auth.ErrBadRequest)
-			return
-		}
-		expires = value
-	}
-	scoped, ok := s.deps.External.(interface {
-		OperationStatusForHost(context.Context, string, string, int64, external.HostOwnershipProof) (*whalereinv1.OperationStatus, error)
-	})
-	if !ok {
-		s.writeError(w, r, errExternalNotConfigured)
-		return
-	}
-	status, err := scoped.OperationStatusForHost(r.Context(), hostID, operationID, expires, proof)
-	if err != nil {
-		s.writeError(w, r, classifyExternal(err))
-		return
-	}
-	s.writeJSON(w, http.StatusOK, status)
 }
 
 // handleDisableHostEnrollment durably disables one Host enrollment. It is an
@@ -257,14 +215,14 @@ func (s *Server) handleDisableHostEnrollment(w http.ResponseWriter, r *http.Requ
 	}
 	var request removalEnforcementRequest
 	if r.Body != nil {
-		if err := decodeOptionalJSON(r.Body, &request); err != nil {
-			s.writeError(w, r, errInvalidBody)
+		if err := decodeOptionalJSON(http.MaxBytesReader(w, r.Body, min(s.deps.MaxBodyBytes, maxControlBodyBytes)), &request); err != nil {
+			s.writeError(w, r, err)
 			return
 		}
 	}
 	removal := external.RemovalRequest{RemovalOperationID: request.RemovalOperationID}
 	if request.WorkspaceID != "" || request.EnrollmentOperationID != "" || request.EnrollmentRevision != "" {
-		removal.Target = &store.RemovalTarget{
+		removal.Target = &external.RemovalTarget{
 			WorkspaceID:           request.WorkspaceID,
 			EnrollmentOperationID: request.EnrollmentOperationID,
 			EnrollmentRevision:    request.EnrollmentRevision,
@@ -313,14 +271,21 @@ func (s *Server) handleDisableHostEnrollment(w http.ResponseWriter, r *http.Requ
 
 // decodeOptionalJSON accepts an empty body as the legacy unscoped request.
 func decodeOptionalJSON(body io.Reader, target any) error {
-	data, err := io.ReadAll(io.LimitReader(body, 1<<20))
+	data, err := io.ReadAll(body)
 	if err != nil {
-		return err
+		var limit *http.MaxBytesError
+		if errors.As(err, &limit) {
+			return errBodyTooLarge
+		}
+		return errInvalidBody
 	}
 	if len(strings.TrimSpace(string(data))) == 0 {
 		return nil
 	}
-	return json.Unmarshal(data, target)
+	if err := json.Unmarshal(data, target); err != nil {
+		return errInvalidBody
+	}
+	return nil
 }
 
 // requireHostProof parses the signed JSON proof header. A missing header is an
@@ -417,14 +382,11 @@ func classifyExternal(err error) error {
 		errors.Is(err, external.ErrEnrollmentDisabled):
 		return errAuthorizationRefused
 	case errors.Is(err, external.ErrOperationConflict),
-		errors.Is(err, store.ErrPairingFenced),
-		errors.Is(err, store.ErrOperationConflict),
-		errors.Is(err, store.ErrConflict),
 		errors.Is(err, external.ErrStaleRevision):
 		return errOperationConflict
 	case errors.Is(err, external.ErrEnforcementUnavailable):
 		return auth.ErrUnavailable
-	case errors.Is(err, store.ErrNotFound), errors.Is(err, external.ErrNotFound):
+	case errors.Is(err, external.ErrNotFound):
 		return errRouteNotFound
 	default:
 		return err

@@ -110,7 +110,7 @@ class EncryptedSecretStore(
             crypto.encrypt(value)
         } catch (_: KeyInvalidatedException) {
             keyInvalidated()
-        } catch (_: CryptoUnavailableException) {
+        } catch (_: Exception) {
             unavailable()
         }
         val document = readDocument() ?: mutableMapOf()

@@ -1,0 +1,1160 @@
+use super::migrations::{SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6};
+use super::*;
+use crate::types::{
+    ApprovalRequest, HistoryCursor, InstanceIdentity, NativeSessionId, PublicSessionId,
+    QuestionOption, QuestionRequest, Rights, ScopeProof, SessionSummary, StoreKind,
+};
+use rusqlite::Connection;
+use std::collections::BTreeSet;
+
+#[test]
+fn sqlite_contention_and_constraints_keep_their_error_codes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("fixture.sqlite");
+    let active = Connection::open(&path).unwrap();
+    let waiting = Connection::open(&path).unwrap();
+    waiting.busy_timeout(std::time::Duration::ZERO).unwrap();
+    active
+        .execute_batch("CREATE TABLE fixture (id INTEGER PRIMARY KEY); BEGIN IMMEDIATE; INSERT INTO fixture VALUES (1);")
+        .unwrap();
+    let busy = StoreError::from(
+        waiting
+            .execute("INSERT INTO fixture VALUES (2)", [])
+            .unwrap_err(),
+    );
+    assert!(busy.is_busy());
+    assert!(matches!(
+        busy,
+        StoreError::Sqlite(error)
+            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+    ));
+    active.execute_batch("COMMIT;").unwrap();
+    let duplicate = StoreError::from(
+        waiting
+            .execute("INSERT INTO fixture VALUES (1)", [])
+            .unwrap_err(),
+    );
+    assert!(!duplicate.is_busy());
+    assert!(matches!(
+        duplicate,
+        StoreError::Sqlite(error)
+            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
+    ));
+}
+
+fn store() -> (tempfile::TempDir, Store) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store = Store::open(&dir.path().join("hub.sqlite")).expect("open store");
+    (dir, store)
+}
+
+#[cfg(unix)]
+#[test]
+fn state_directory_and_database_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().expect("temp dir");
+    let directory = root.path().join("hub-state");
+    let path = directory.join("hub.sqlite");
+    let store = Store::open(&path).expect("open store");
+    assert_eq!(
+        std::fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    drop(store);
+    let wal = super::sqlite_sidecar(&path, "-wal");
+    if wal.exists() {
+        assert_eq!(
+            std::fs::metadata(&wal).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+fn authority() -> &'static str {
+    "cloud:acct:ws"
+}
+
+fn session(native: &str) -> SessionSummary {
+    SessionSummary {
+        native_id: NativeSessionId(native.to_string()),
+        title: "Test".to_string(),
+        cwd: Some("/tmp/work".to_string()),
+        updated_at_unix_ms: 10,
+        scope: ScopeProof {
+            store_id: None,
+            proved_membership: true,
+            evidence: "test".to_string(),
+        },
+        verified_target: true,
+    }
+}
+
+fn instance(store: &Store) -> String {
+    let identity = InstanceIdentity {
+        product_key: "synthetic".to_string(),
+        registration: "reg-1".to_string(),
+        incarnation: "inc-1".to_string(),
+        label: "Instance".to_string(),
+        store: StoreKind::Isolated,
+    };
+    store
+        .insert_instance(
+            authority(),
+            &identity,
+            "public-instance",
+            "fingerprint",
+            &BTreeSet::new(),
+            Availability::Online,
+        )
+        .expect("insert instance");
+    "public-instance".to_string()
+}
+
+fn legacy_database(path: &std::path::Path) -> Connection {
+    let conn = Connection::open(path).unwrap();
+    for version in [
+        SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6,
+    ] {
+        conn.execute_batch(version).unwrap();
+    }
+    conn.pragma_update(None, "user_version", 6).unwrap();
+    conn.execute_batch(
+        "INSERT INTO instances (authority, public_id, registration, product_key, incarnation,
+            label, endpoint_fingerprint, store_kind, store_opt_in, capabilities, availability,
+            checked, visibility_generation, created_at, updated_at)
+         VALUES ('standalone:local', 'old-1', 'registration-1', 'dsh', 'process',
+            '', 'address-1', 'isolated', 0, '[]', 'online', 1, 1, 1, 2),
+            ('standalone:local', 'old-2', 'registration-2', 'dsh', 'process',
+            'DSH · default · 8af5de31', 'address-2', 'isolated', 0, '[]', 'offline', 0, 1, 3, 4);
+         INSERT INTO grants (authority, grant_id, device_id, mode, public_key, rights, created_at)
+         VALUES ('standalone:local', 'read-only', 'synthetic-test-device', 'standalone', 'public',
+            1, 1);",
+    )
+    .unwrap();
+    conn
+}
+
+#[test]
+fn agent_schema_migration_preserves_ids_names_and_restricted_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.sqlite");
+    drop(legacy_database(&path));
+    let store = Store::open(&path).unwrap();
+    let rows = store.instances("standalone:local").unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].public_id, "old-1");
+    assert_eq!(rows[0].label, "DSH · default");
+    assert!(rows[0].checked);
+    assert_eq!(rows[1].label, "DSH · default (2)");
+    assert_eq!(rows[0].availability, Availability::Offline);
+    let conn = store.lock();
+    let rights: i64 = conn
+        .query_row(
+            "SELECT rights FROM grants WHERE grant_id = 'read-only'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rights, 1);
+    let tables: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'instances'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 0);
+    let columns: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('agents')")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    for name in [
+        "authority_id",
+        "agent_id",
+        "product",
+        "agent_key",
+        "name",
+        "profile",
+        "locator",
+        "current_instance_id",
+        "current_endpoint",
+        "started_at",
+        "last_seen_at",
+        "state",
+        "created_at",
+    ] {
+        assert!(
+            columns.iter().any(|column| column == name),
+            "missing {name}"
+        );
+    }
+    for column in ["agent_id", "agent_key", "name"] {
+        assert!(conn.execute(
+            &format!("UPDATE agents SET {column} = (SELECT {column} FROM agents WHERE agent_id = 'old-1')
+                      WHERE agent_id = 'old-2'"), []
+        ).is_err(), "{column} uniqueness was not enforced");
+    }
+    drop(conn);
+    drop(store);
+    let backup = std::path::PathBuf::from(format!("{}.pre-agent-identity", path.display()));
+    let backup =
+        Connection::open_with_flags(backup, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(
+        backup
+            .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        6
+    );
+    assert_eq!(
+        Store::open(&path).unwrap().schema_version().unwrap(),
+        SCHEMA_VERSION
+    );
+}
+
+#[tokio::test]
+async fn migrated_agent_adopts_a_verified_key_once_and_keeps_the_session_alias() {
+    use crate::{AgentAdapter, StoreKind, SyntheticAdapter, SyntheticInstanceSpec};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.sqlite");
+    let legacy = legacy_database(&path);
+    legacy
+        .execute_batch(
+            "INSERT INTO sessions (authority, public_id, registration, incarnation, native_id,
+            title, active, stale, scope_proved, verified_target, generation, updated_at, created_at)
+         VALUES ('standalone:local', 'known-session-id', 'registration-1', 'old-process',
+            'local-session', 'Existing session', 1, 0, 1, 1, 1, 2, 1);",
+        )
+        .unwrap();
+    drop(legacy);
+
+    let store = Store::open(&path).unwrap();
+    let authority = "standalone:local";
+    let saved = store
+        .session_by_public(authority, "known-session-id")
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.agent_id, "old-1");
+    assert!(saved.stale);
+    let adapter = SyntheticAdapter::new(vec![SyntheticInstanceSpec::new(
+        "registration-1",
+        "Fixture",
+        "active-endpoint",
+        StoreKind::Isolated,
+    )]);
+    let mut candidate = adapter.candidate("registration-1").unwrap();
+    candidate.product = "dsh".into();
+    candidate.agent_key = "durable-profile-key".into();
+    candidate.profile = "web".into();
+    let mut attached = adapter.attach(&candidate).await.unwrap();
+    attached.identity.product_key = "dsh".into();
+
+    let adopted = store
+        .resolve_agent(authority, "DSH", &candidate, &attached)
+        .unwrap();
+    assert_eq!(adopted.public_id, "old-1");
+    assert!(adopted.checked);
+    assert_eq!(adopted.label, "DSH · default");
+    assert_eq!(adopted.profile, "web");
+    assert!(store
+        .agent_by_key(authority, "dsh", "legacy:registration-1")
+        .unwrap()
+        .is_none());
+    let adopted = store
+        .transition_agent(
+            authority,
+            &adopted,
+            Some((&attached, &candidate.endpoint)),
+            Availability::Online,
+        )
+        .unwrap();
+    let previous = store
+        .session_by_public(authority, &saved.public_id)
+        .unwrap()
+        .unwrap();
+    assert!(
+        !previous.active,
+        "reattachment invalidates stale membership"
+    );
+    assert!(store
+        .replace_instance_inventory(
+            authority,
+            &adopted.registration,
+            adopted.visibility_generation,
+            &adopted.incarnation,
+            &[session("local-session")],
+        )
+        .unwrap());
+    let restored = store
+        .session_by_public(authority, &saved.public_id)
+        .unwrap()
+        .unwrap();
+    assert!(restored.active);
+    assert_eq!(restored.agent_id, adopted.public_id);
+
+    // The per-launch registration is never considered again after the
+    // durable identity was adopted.
+    candidate.agent_key = "another-profile-key".into();
+    let different = store
+        .resolve_agent(authority, "DSH", &candidate, &attached)
+        .unwrap();
+    assert_ne!(different.public_id, adopted.public_id);
+    assert!(!different.checked);
+    let other = store
+        .resolve_agent("standalone:other", "DSH", &candidate, &attached)
+        .unwrap();
+    assert_ne!(other.public_id, different.public_id);
+    assert_eq!(other.label, different.label);
+}
+
+#[test]
+fn agent_schema_migration_rolls_back_and_rejects_a_corrupt_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.sqlite");
+    let legacy = legacy_database(&path);
+    legacy
+        .execute_batch("ALTER TABLE sessions ADD COLUMN agent_id TEXT;")
+        .unwrap();
+    drop(legacy);
+    assert!(Store::open(&path).is_err());
+    let old = Connection::open(&path).unwrap();
+    assert_eq!(
+        old.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        6
+    );
+    assert_eq!(
+        old.query_row("SELECT count(*) FROM instances", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert!(old.prepare("SELECT * FROM agents").is_err());
+    drop(old);
+    let backup = super::sqlite_sidecar(&path, ".pre-agent-identity");
+    std::fs::write(backup, b"malformed database").unwrap();
+    assert!(Store::open(&path).is_err());
+}
+
+#[test]
+fn agent_migration_requires_a_backup_from_the_same_schema_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.sqlite");
+    let legacy = legacy_database(&path);
+    let backup = legacy_database(&sqlite_sidecar(&path, ".pre-agent-identity"));
+    backup.pragma_update(None, "user_version", 5).unwrap();
+    drop(backup);
+
+    assert!(matches!(
+        Store::open(&path),
+        Err(StoreError::Corrupt(reason)) if reason == "migration backup failed integrity verification"
+    ));
+    let version = legacy
+        .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+        .unwrap();
+    assert_eq!(version, 6);
+    assert!(legacy.prepare("SELECT agent_id FROM agents").is_err());
+}
+
+#[test]
+fn schema_migration_is_idempotent_and_versioned() {
+    let (dir, store) = store();
+    assert_eq!(store.schema_version().expect("version"), SCHEMA_VERSION);
+    drop(store);
+    let reopened = Store::open(&dir.path().join("hub.sqlite")).expect("reopen");
+    assert_eq!(reopened.schema_version().expect("version"), SCHEMA_VERSION);
+}
+
+#[test]
+fn attachment_objects_persist_expire_and_purge() {
+    let (dir, store) = store();
+    let now = now_unix_ms();
+    let live = AttachmentObjectRow {
+        cache_key: "live".into(),
+        object_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        device_id: "device-1".into(),
+        session_id: "session-1".into(),
+        metadata: vec![1, 2, 3],
+        key_sealed: vec![4, 5, 6],
+        expires_at_unix_ms: now + 60_000,
+    };
+    let expired = AttachmentObjectRow {
+        cache_key: "expired".into(),
+        object_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+        device_id: "device-1".into(),
+        session_id: "session-1".into(),
+        metadata: vec![7],
+        key_sealed: vec![8],
+        expires_at_unix_ms: now - 1,
+    };
+    store
+        .upsert_attachment_object(authority(), &live)
+        .expect("insert live");
+    store
+        .upsert_attachment_object(authority(), &expired)
+        .expect("insert expired");
+
+    drop(store);
+    let store = Store::open(&dir.path().join("hub.sqlite")).expect("reopen");
+    // Startup cleanup removes the row that expired while the Host was down.
+    assert!(store
+        .attachment_object(authority(), "expired", now)
+        .expect("load expired")
+        .is_none());
+    let loaded = store
+        .attachment_object(authority(), "live", now)
+        .expect("load live")
+        .expect("live row");
+    assert_eq!(loaded.metadata, vec![1, 2, 3]);
+    assert_eq!(loaded.key_sealed, vec![4, 5, 6]);
+
+    // A row that expires after startup is deleted on lookup, not returned.
+    let stale = AttachmentObjectRow {
+        expires_at_unix_ms: now - 1,
+        ..live
+    };
+    store
+        .upsert_attachment_object(authority(), &stale)
+        .expect("insert stale");
+    assert!(store
+        .attachment_object(authority(), "live", now)
+        .expect("load stale")
+        .is_none());
+    assert!(store
+        .attachment_object(authority(), "live", now)
+        .expect("load deleted")
+        .is_none());
+
+    let purged = AttachmentObjectRow {
+        cache_key: "purged".into(),
+        object_id: "cccccccccccccccccccccccccccccccc".into(),
+        device_id: "device-1".into(),
+        session_id: "session-1".into(),
+        metadata: vec![9],
+        key_sealed: vec![10],
+        expires_at_unix_ms: now - 1,
+    };
+    store
+        .upsert_attachment_object(authority(), &purged)
+        .expect("insert purged");
+    assert_eq!(
+        store.purge_expired_attachment_objects(now).expect("purge"),
+        1
+    );
+}
+
+#[test]
+fn session_alias_is_unique_in_both_directions() {
+    let (_dir, store) = store();
+    instance(&store);
+    let generation = store
+        .set_instance_checked(authority(), "public-instance", true, now_unix_ms())
+        .expect("check");
+    let summary = session("native-1");
+    store
+        .replace_instance_inventory(
+            authority(),
+            "reg-1",
+            generation,
+            "inc-1",
+            std::slice::from_ref(&summary),
+        )
+        .expect("inventory");
+    let first = store
+        .session_by_native(authority(), "reg-1", "native-1")
+        .expect("query")
+        .expect("row");
+    store
+        .replace_instance_inventory(authority(), "reg-1", generation, "inc-1", &[summary])
+        .expect("inventory");
+    let second = store
+        .session_by_native(authority(), "reg-1", "native-1")
+        .expect("query")
+        .expect("row");
+    assert_eq!(first.public_id, second.public_id);
+    assert!(PublicSessionId::from_hex(&first.public_id).is_ok());
+}
+
+#[test]
+fn stale_generation_and_unshare_do_not_replace_membership() {
+    let (_dir, store) = store();
+    instance(&store);
+    let generation = store
+        .set_instance_checked(authority(), "public-instance", true, now_unix_ms())
+        .expect("check");
+    store
+        .replace_instance_inventory(authority(), "reg-1", generation, "inc-1", &[session("a")])
+        .expect("inventory");
+    assert!(!store
+        .replace_instance_inventory(
+            authority(),
+            "reg-1",
+            generation + 1,
+            "inc-1",
+            &[session("b")]
+        )
+        .expect("stale page"));
+    assert!(store
+        .session_by_native(authority(), "reg-1", "b")
+        .expect("query")
+        .is_none());
+    store
+        .set_instance_checked(authority(), "public-instance", false, now_unix_ms())
+        .expect("uncheck");
+    assert!(!store
+        .replace_instance_inventory(
+            authority(),
+            "reg-1",
+            generation + 1,
+            "inc-1",
+            &[session("c")]
+        )
+        .expect("unchecked page"));
+}
+
+#[test]
+fn journal_admission_is_durable_and_recovery_marks_unknown() {
+    let (_dir, store) = store();
+    let entry = NewJournal {
+        grant_id: "grant-1",
+        operation_id: "op-1",
+        digest: "digest",
+        kind: "send",
+        instance_public: Some("public-instance"),
+        public_session: Some("session"),
+        incarnation: Some("inc-1"),
+    };
+    assert!(matches!(
+        store.admit_journal(authority(), &entry).expect("admit"),
+        Admission::Inserted
+    ));
+    let existing = store
+        .journal_entry(authority(), "grant-1", "op-1")
+        .expect("entry")
+        .expect("row");
+    assert_eq!(existing.state, JournalState::Admitted);
+    let recovered = store
+        .recover_journal(authority(), "device-1", "op-1")
+        .expect("recover");
+    // No grant exists for device-1, so recovery must not disclose the row.
+    assert!(recovered.is_none());
+}
+
+#[test]
+fn journal_requires_an_authoritative_grant_match() {
+    let (_dir, store) = store();
+    let grant = GrantRow {
+        grant_id: "grant-1".to_string(),
+        device_id: "device-1".to_string(),
+        mode: ServiceMode::Cloud,
+        public_key: "aa".into(),
+        rights: Rights::FULL,
+        revoked_at: None,
+        created_at: 1,
+    };
+    store.insert_grant(authority(), &grant).expect("grant");
+    let entry = NewJournal {
+        grant_id: "grant-1",
+        operation_id: "op-1",
+        digest: "digest",
+        kind: "send",
+        instance_public: None,
+        public_session: None,
+        incarnation: None,
+    };
+    store.admit_journal(authority(), &entry).expect("admit");
+    let recovered = store
+        .recover_journal(authority(), "device-1", "op-1")
+        .expect("recover")
+        .expect("row");
+    assert_eq!(recovered.state, JournalState::Unknown);
+    assert!(store
+        .recover_journal(authority(), "device-2", "op-1")
+        .expect("recover")
+        .is_none());
+}
+
+#[test]
+fn approval_alias_is_minted_once_per_native_id_and_incarnation() {
+    let (_dir, store) = store();
+    instance(&store);
+    let request = ApprovalRequest {
+        native_id: "native-approval".to_string(),
+        session: NativeSessionId("native-session".to_string()),
+        turn: None,
+        tool_name: "bash".to_string(),
+        call_id: "call".to_string(),
+        reason: "test".to_string(),
+        version: 1,
+        expires_at_unix_ms: 100,
+        native_guard: "guard".to_string(),
+    };
+    let first = store
+        .alias_approval(authority(), "reg-1", "inc-1", "public-session", &request)
+        .expect("alias");
+    let second = store
+        .alias_approval(authority(), "reg-1", "inc-1", "public-session", &request)
+        .expect("alias");
+    assert_eq!(first.public_id, second.public_id);
+    let other = store
+        .alias_approval(authority(), "reg-1", "inc-2", "public-session", &request)
+        .expect("alias");
+    assert_ne!(first.public_id, other.public_id);
+}
+
+#[test]
+fn debug_output_redacts_internal_facts() {
+    let (_dir, store) = store();
+    instance(&store);
+    let row = store
+        .instance_by_public(authority(), "public-instance")
+        .expect("instance")
+        .expect("row");
+    let rendered = format!("{row:?}");
+    assert!(!rendered.contains("fingerprint"));
+    assert!(!rendered.contains("reg-1"));
+    assert!(!format!("{store:?}").contains("hub.sqlite"));
+}
+
+#[test]
+fn store_consent_is_scoped_by_authority() {
+    let (_dir, store) = store();
+    assert!(!store
+        .store_consent(authority(), "store-1")
+        .expect("consent"));
+    store
+        .set_store_consent(authority(), "store-1", true, now_unix_ms())
+        .expect("set");
+    assert!(store
+        .store_consent(authority(), "store-1")
+        .expect("consent"));
+    assert!(!store
+        .store_consent("standalone:local", "store-1")
+        .expect("consent"));
+}
+
+#[test]
+fn history_cursor_is_not_persisted_as_content() {
+    // Guard the store surface: only opaque cursor values cross it.
+    let cursor = HistoryCursor("c1".to_string());
+    assert_eq!(cursor.0, "c1");
+}
+
+#[test]
+fn journal_state_strings_round_trip() {
+    for state in [
+        JournalState::Admitted,
+        JournalState::Confirmed,
+        JournalState::Rejected,
+        JournalState::Unknown,
+        JournalState::Denied,
+        JournalState::FailedBeforeDispatch,
+    ] {
+        assert_eq!(JournalState::parse(state.as_str()), state);
+    }
+}
+
+#[test]
+fn row_debug_outputs_redact_internal_facts() {
+    let grant = GrantRow {
+        grant_id: "g".into(),
+        device_id: "device-secret".into(),
+        mode: ServiceMode::Cloud,
+        public_key: "key-secret".into(),
+        rights: Rights::FULL,
+        revoked_at: Some(1),
+        created_at: 1,
+    };
+    assert!(!format!("{grant:?}").contains("device-secret"));
+    assert!(!format!("{grant:?}").contains("key-secret"));
+    let invitation = InvitationRow {
+        invitation_id: "i".into(),
+        secret_hash: "hash-secret".into(),
+        mode: ServiceMode::Standalone,
+        rights: Rights::FULL,
+        created_at: 1,
+        expires_at: 2,
+        redeemed_at: None,
+        redeemed_grant: None,
+    };
+    assert!(!format!("{invitation:?}").contains("hash-secret"));
+    let session = SessionRow {
+        agent_id: "agent".into(),
+        public_id: "p".into(),
+        registration: "registration-secret".into(),
+        incarnation: "inc".into(),
+        native_id: "native-secret".into(),
+        title: "t".into(),
+        cwd: None,
+        active: true,
+        stale: false,
+        scope_store_id: None,
+        scope_proved: true,
+        verified_target: true,
+        generation: 1,
+        updated_at_unix_ms: 1,
+    };
+    assert!(!format!("{session:?}").contains("native-secret"));
+    let approval = ApprovalRow {
+        public_id: "a".into(),
+        registration: "reg".into(),
+        incarnation: "inc".into(),
+        public_session: "session".into(),
+        native_session: "native".into(),
+        native_turn: None,
+        native_id: "native-approval".into(),
+        native_guard: "guard-secret".into(),
+        tool_name: "bash".into(),
+        call_id: "call".into(),
+        reason: "reason".into(),
+        version: 1,
+        expires_at_unix_ms: 2,
+        retired: false,
+        active: true,
+        decision: None,
+        outcome: None,
+    };
+    assert!(!format!("{approval:?}").contains("guard-secret"));
+    let question = QuestionRow {
+        public_id: "q".into(),
+        registration: "reg".into(),
+        incarnation: "inc".into(),
+        public_session: "session".into(),
+        native_session: "native".into(),
+        native_turn: None,
+        native_id: "native-question".into(),
+        native_guard: "guard-secret".into(),
+        prompt: "prompt".into(),
+        options: Vec::new(),
+        allows_free_text: true,
+        answers: None,
+        version: 1,
+        expires_at_unix_ms: 2,
+        retired: false,
+        active: true,
+        answered: false,
+        outcome: None,
+    };
+    assert!(!format!("{question:?}").contains("guard-secret"));
+    let journal = JournalRow {
+        grant_id: "g".into(),
+        operation_id: "op".into(),
+        digest: "d".into(),
+        kind: "send".into(),
+        instance_public: None,
+        public_session: None,
+        incarnation: None,
+        state: JournalState::Confirmed,
+        code: None,
+        detail: None,
+        result: None,
+    };
+    assert!(format!("{journal:?}").contains("Confirmed"));
+    let attachment = AttachmentRow {
+        handle: "h".into(),
+        grant_id: "g".into(),
+        registration: "reg".into(),
+        incarnation: "inc".into(),
+        public_session: "session".into(),
+        native_handle: "native-secret".into(),
+        generation: 1,
+        open: true,
+    };
+    assert!(!format!("{attachment:?}").contains("native-secret"));
+}
+
+#[test]
+fn open_rejects_a_newer_schema() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("hub.sqlite");
+    {
+        let connection = Connection::open(&path).expect("connection");
+        connection
+            .pragma_update(None, "user_version", 99)
+            .expect("version");
+    }
+    assert!(matches!(
+        Store::open(&path),
+        Err(StoreError::SchemaTooNew {
+            found: 99,
+            supported: SCHEMA_VERSION
+        })
+    ));
+}
+
+#[test]
+fn metadata_and_authority_round_trip() {
+    let (dir, store) = store();
+    assert!(store.meta_get("missing").expect("meta").is_none());
+    store.meta_set("k", "v").expect("set");
+    assert_eq!(store.meta_get("k").expect("get"), Some("v".to_string()));
+    assert!(store.path().ends_with("hub.sqlite"));
+    assert!(store.persisted_authority().expect("none").is_none());
+    store
+        .persist_authority(authority(), ServiceMode::Cloud)
+        .expect("persist");
+    assert_eq!(
+        store.persisted_authority().expect("some"),
+        Some((authority().to_string(), "cloud".to_string()))
+    );
+    drop(store);
+    let _ = dir;
+}
+
+#[test]
+fn grant_queries_cover_active_revoked_and_key_lookup() {
+    let (_dir, store) = store();
+    let grant = GrantRow {
+        grant_id: "grant-1".into(),
+        device_id: "device-1".into(),
+        mode: ServiceMode::Cloud,
+        public_key: "aa".into(),
+        rights: Rights::FULL,
+        revoked_at: None,
+        created_at: 1,
+    };
+    store.insert_grant(authority(), &grant).expect("insert");
+    assert!(store
+        .active_grant_for_device(authority(), "device-1")
+        .expect("active")
+        .is_some());
+    assert!(store
+        .grant_for_device_key(authority(), "device-1", "aa")
+        .expect("key")
+        .is_some());
+    assert!(store
+        .grant_by_id(authority(), "grant-1")
+        .expect("id")
+        .is_some());
+    store
+        .update_grant_rights(authority(), "grant-1", Rights::NONE)
+        .expect("rights");
+    assert!(store
+        .revoke_grant(authority(), "grant-1", "owner", 2)
+        .expect("revoke"));
+    assert!(!store
+        .revoke_grant(authority(), "grant-1", "owner", 3)
+        .expect("revoke again"));
+    assert!(store
+        .latest_grant_for_device(authority(), "device-1")
+        .expect("latest")
+        .expect("row")
+        .revoked_at
+        .is_some());
+}
+
+#[test]
+fn revocations_record_the_highest_generation_and_survive_reopen() {
+    let (dir, store) = store();
+    assert!(!store.is_revoked(authority(), "device-1").expect("clear"));
+    store
+        .record_revocation(authority(), "device-1", 3, "replay-3", 7, 8)
+        .expect("record");
+    assert!(store.is_revoked(authority(), "device-1").expect("revoked"));
+    assert_eq!(
+        store
+            .revocation_generation(authority(), "device-1")
+            .expect("generation"),
+        Some(3)
+    );
+    // A stale replay cannot roll the durable fence back.
+    store
+        .record_revocation(authority(), "device-1", 2, "replay-2", 1, 2)
+        .expect("stale replay");
+    assert_eq!(
+        store
+            .revocation_generation(authority(), "device-1")
+            .expect("generation"),
+        Some(3)
+    );
+    assert!(!store
+        .is_revoked("cloud:other:ws", "device-1")
+        .expect("other authority"));
+
+    drop(store);
+    let store = Store::open(&dir.path().join("hub.sqlite")).expect("reopen");
+    assert!(store.is_revoked(authority(), "device-1").expect("revoked"));
+}
+
+#[test]
+fn installed_generation_only_moves_forward_and_survives_reopen() {
+    let (dir, store) = store();
+    assert_eq!(
+        store
+            .installed_generation(authority(), "device-1")
+            .expect("absent"),
+        None
+    );
+    store
+        .record_installed_generation(authority(), "device-1", 4, 10)
+        .expect("record");
+    // A delayed handshake still naming the older generation cannot lower
+    // the installed value.
+    store
+        .record_installed_generation(authority(), "device-1", 2, 20)
+        .expect("stale handshake");
+    assert_eq!(
+        store
+            .installed_generation(authority(), "device-1")
+            .expect("generation"),
+        Some(4)
+    );
+    store
+        .record_installed_generation(authority(), "device-1", 5, 30)
+        .expect("advance");
+    assert_eq!(
+        store
+            .installed_generation(authority(), "device-1")
+            .expect("generation"),
+        Some(5)
+    );
+    assert_eq!(
+        store
+            .installed_generation("cloud:other:ws", "device-1")
+            .expect("other authority"),
+        None
+    );
+
+    drop(store);
+    let store = Store::open(&dir.path().join("hub.sqlite")).expect("reopen");
+    assert_eq!(
+        store
+            .installed_generation(authority(), "device-1")
+            .expect("generation"),
+        Some(5)
+    );
+}
+
+#[test]
+fn invitation_flow_round_trip() {
+    let (_dir, store) = store();
+    let invitation = InvitationRow {
+        invitation_id: "i-1".into(),
+        secret_hash: "hash".into(),
+        mode: ServiceMode::Standalone,
+        rights: Rights::FULL,
+        created_at: 1,
+        expires_at: 2,
+        redeemed_at: None,
+        redeemed_grant: None,
+    };
+    store
+        .insert_invitation(authority(), &invitation)
+        .expect("insert");
+    assert!(store.invitation(authority(), "i-1").expect("get").is_some());
+    assert!(store
+        .redeem_invitation(authority(), "i-1", "grant-1", 3)
+        .expect("redeem"));
+    assert!(!store
+        .redeem_invitation(authority(), "i-1", "grant-2", 4)
+        .expect("redeem again"));
+}
+
+#[test]
+fn instance_metadata_and_visibility_generation_helpers() {
+    let (_dir, store) = store();
+    instance(&store);
+    assert!(store
+        .instance_by_registration(authority(), "reg-1")
+        .expect("registration")
+        .is_some());
+    assert!(store
+        .agent_by_key(authority(), "synthetic", "reg-1")
+        .expect("Agent key")
+        .is_some());
+    let generation = store
+        .bump_instance_generation(authority(), "public-instance")
+        .expect("bump");
+    assert_eq!(generation, 1);
+    store
+        .update_instance_metadata(
+            authority(),
+            "public-instance",
+            "Renamed",
+            &BTreeSet::new(),
+            Availability::Stale,
+            2,
+        )
+        .expect("metadata");
+    assert_eq!(
+        store
+            .instance_by_public(authority(), "public-instance")
+            .expect("query")
+            .expect("row")
+            .availability,
+        Availability::Stale
+    );
+    store
+        .set_instance_availability(authority(), "public-instance", Availability::Offline, 3)
+        .expect("availability");
+    store.set_all_offline(authority()).expect("all offline");
+    assert_eq!(
+        store
+            .instance_by_public(authority(), "public-instance")
+            .expect("query")
+            .expect("row")
+            .availability,
+        Availability::Offline
+    );
+}
+
+#[test]
+fn approval_and_question_reservations_are_single_use() {
+    let (_dir, store) = store();
+    instance(&store);
+    let request = ApprovalRequest {
+        native_id: "native-approval".into(),
+        session: NativeSessionId("native-session".into()),
+        turn: None,
+        tool_name: "bash".into(),
+        call_id: "call".into(),
+        reason: "test".into(),
+        version: 1,
+        expires_at_unix_ms: now_unix_ms() + 60_000,
+        native_guard: "guard".into(),
+    };
+    let alias = store
+        .alias_approval(authority(), "reg-1", "inc-1", "public-session", &request)
+        .expect("alias");
+    let entry = NewJournal {
+        grant_id: "grant-1",
+        operation_id: "op-approval",
+        digest: "digest",
+        kind: "approve",
+        instance_public: None,
+        public_session: None,
+        incarnation: None,
+    };
+    assert!(matches!(
+        store
+            .admit_approval(
+                authority(),
+                &entry,
+                &alias.public_id,
+                "approve",
+                now_unix_ms()
+            )
+            .expect("admit"),
+        Admission::Inserted
+    ));
+    assert!(matches!(
+        store
+            .admit_approval(
+                authority(),
+                &entry,
+                &alias.public_id,
+                "approve",
+                now_unix_ms()
+            )
+            .expect("again"),
+        Admission::Existing(_)
+    ));
+    store
+        .complete_approval(authority(), &alias.public_id, "confirmed")
+        .expect("complete");
+    assert!(store
+        .approval_by_native(authority(), "reg-1", "inc-1", "native-approval")
+        .expect("native")
+        .is_some());
+    store
+        .retire_approvals(authority(), "reg-1")
+        .expect("retire");
+    assert!(store
+        .approval_by_native(authority(), "reg-1", "inc-1", "native-approval")
+        .expect("native")
+        .is_none());
+
+    let question = QuestionRequest {
+        native_id: "native-question".into(),
+        session: NativeSessionId("native-session".into()),
+        turn: None,
+        prompt: "prompt".into(),
+        options: vec![QuestionOption {
+            id: "a".into(),
+            label: "A".into(),
+        }],
+        allows_free_text: false,
+        answers: Some(1),
+        version: 1,
+        expires_at_unix_ms: now_unix_ms() + 60_000,
+        native_guard: "guard".into(),
+    };
+    let question_alias = store
+        .alias_question(authority(), "reg-1", "inc-1", "public-session", &question)
+        .expect("question alias");
+    let question_entry = NewJournal {
+        grant_id: "grant-1",
+        operation_id: "op-question",
+        digest: "digest",
+        kind: "answer_question",
+        instance_public: None,
+        public_session: None,
+        incarnation: None,
+    };
+    assert!(matches!(
+        store
+            .admit_answer(
+                authority(),
+                &question_entry,
+                &question_alias.public_id,
+                now_unix_ms()
+            )
+            .expect("admit"),
+        Admission::Inserted
+    ));
+    store
+        .complete_question(authority(), &question_alias.public_id, "confirmed")
+        .expect("complete");
+    assert!(store
+        .question_by_native(authority(), "reg-1", "inc-1", "native-question")
+        .expect("native")
+        .is_some());
+    store
+        .retire_questions(authority(), "reg-1")
+        .expect("retire");
+    assert!(store
+        .question_by_native(authority(), "reg-1", "inc-1", "native-question")
+        .expect("native")
+        .is_none());
+}
+
+#[test]
+fn attachment_round_trip_and_close() {
+    let (_dir, store) = store();
+    store
+        .insert_attachment(
+            authority(),
+            "handle-1",
+            "grant-1",
+            "reg-1",
+            "inc-1",
+            "session-1",
+            "native-handle",
+            1,
+        )
+        .expect("insert");
+    let attachment = store
+        .attachment(authority(), "handle-1")
+        .expect("get")
+        .expect("row");
+    assert!(attachment.open);
+    assert_eq!(attachment.native_handle, "native-handle");
+    store
+        .close_attachment(authority(), "handle-1")
+        .expect("close");
+    assert!(
+        !store
+            .attachment(authority(), "handle-1")
+            .expect("get")
+            .expect("row")
+            .open
+    );
+}

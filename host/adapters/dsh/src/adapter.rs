@@ -374,6 +374,14 @@ impl AgentAdapter for DshAdapter {
         "dsh"
     }
 
+    fn display_name(&self) -> &'static str {
+        "DSH"
+    }
+
+    fn endpoint_label(&self) -> Option<&'static str> {
+        Some("DSH bridge")
+    }
+
     async fn discover(&self) -> Result<Vec<AgentCandidate>, AdapterError> {
         let active = self.active().await?;
         let mut candidates: Vec<_> = active

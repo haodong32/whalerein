@@ -448,21 +448,26 @@ async fn old_cleanup_does_not_erase_recreated_profile() {
     use crate::security::{MemorySecretStore, SecretError, SecretStore};
     use std::sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Barrier,
+        mpsc, Arc, Mutex,
     };
     struct PausingStore {
         inner: Arc<MemorySecretStore>,
         armed: AtomicBool,
-        read: Barrier,
-        resume: Barrier,
+        read: mpsc::Sender<()>,
+        resume: Mutex<mpsc::Receiver<()>>,
     }
     impl SecretStore for PausingStore {
         fn load(&self, key: &str) -> Result<Option<Vec<u8>>, SecretError> {
             let value = self.inner.load(key)?;
-            if key.starts_with("whalerein:v2:identity:") && self.armed.swap(false, Ordering::SeqCst)
+            if key.starts_with("whalerein:pq-v1:identity:")
+                && self.armed.swap(false, Ordering::SeqCst)
             {
-                self.read.wait();
-                self.resume.wait();
+                self.read.send(()).expect("send identity read notification");
+                self.resume
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("release the stale reader");
             }
             Ok(value)
         }
@@ -485,11 +490,13 @@ async fn old_cleanup_does_not_erase_recreated_profile() {
         .pair(&access.pairing_uri(), |_| PairingDecision::approve())
         .await
         .unwrap();
+    let (read, observed) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
     let gate = Arc::new(PausingStore {
         inner: secrets.clone(),
         armed: AtomicBool::new(false),
-        read: Barrier::new(2),
-        resume: Barrier::new(2),
+        read,
+        resume: Mutex::new(resume),
     });
     let stale = Core::new(CoreOptions {
         data_dir: dir.path().into(),
@@ -499,10 +506,10 @@ async fn old_cleanup_does_not_erase_recreated_profile() {
     gate.armed.store(true, Ordering::SeqCst);
     let old_id = original.device_id.clone();
     let cleanup = tokio::task::spawn_blocking(move || stale.clear_local_pairing(&old_id));
-    let wait = gate.clone();
-    tokio::task::spawn_blocking(move || wait.read.wait())
+    tokio::task::spawn_blocking(move || observed.recv_timeout(Duration::from_secs(10)))
         .await
-        .unwrap();
+        .unwrap()
+        .expect("observe the old identity read");
     paired.forget_local_device().unwrap();
     let fresh = Core::new(CoreOptions {
         data_dir: dir.path().into(),
@@ -514,10 +521,7 @@ async fn old_cleanup_does_not_erase_recreated_profile() {
         .await
         .unwrap();
     assert_ne!(original.device_id, next.device_id);
-    let release = gate.clone();
-    tokio::task::spawn_blocking(move || release.resume.wait())
-        .await
-        .unwrap();
+    release.send(()).expect("resume stale identity cleanup");
     let _ = cleanup.await.unwrap();
     assert!(
         dir.path().join("config.json").exists(),
@@ -618,8 +622,7 @@ async fn pending_finish_save_failure_blocks_finish_and_leaves_invitation_reusabl
             self.inner.load(key)
         }
         fn save(&self, key: &str, value: &[u8]) -> Result<(), SecretError> {
-            if key.starts_with("whalerein:v1:pending-pairing:") && self.fail.load(Ordering::SeqCst)
-            {
+            if key.starts_with(&keys::pending_pairing("")) && self.fail.load(Ordering::SeqCst) {
                 return Err(SecretError::Failed);
             }
             self.inner.save(key, value)
@@ -927,12 +930,8 @@ async fn a_channel_ready_grant_echo_must_match_the_authenticated_hello() {
     access.host.lock().unwrap().ready_grant_override = Some("grant_echo:other".into());
     core.runtime().clear_channel("host-1");
     let error = core.ensure_channel("host-1", true).await.unwrap_err();
-    assert!(matches!(error, CoreError::Security(_)));
+    assert!(matches!(error, CoreError::Unauthorized));
     assert!(core.runtime().channel("host-1").is_none());
-
-    // A legacy profile without a grant id is not upgraded by the echo and still
-    // completes; the Host stays the authority for what it installed.
-    access.host.lock().unwrap().ready_grant_override = None;
 }
 
 #[tokio::test]

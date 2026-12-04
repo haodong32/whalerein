@@ -4,18 +4,19 @@ FROM golang:1.27.4-trixie@sha256:b54b2639de8c1bfe538ec5ffc45f29b1932235ac5f6d63c
 FROM node:26.13.1-trixie-slim@sha256:e6bedef217677b276c591795e169840edd9096dbf13f29df8ef8d1856b8820bc AS node
 FROM postgres:18.7-trixie@sha256:9f4fd4aa918f52ae3d6f3b687f1de90d8f867cd4d520021545a9a50c120eae3b AS postgres
 FROM python:3.15.2-slim-trixie@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928 AS python
-FROM mcr.microsoft.com/playwright:v1.65.1-noble@sha256:1507cbfc550a63a6b7396791ca4f00df17beb56342d2447b3f106c306f525579 AS browsers
 
 # Build the pinned broker and install its matching headers for the product plug-in.
 FROM debian:trixie@sha256:9c6e381421d0f48d1b8133e573f33c185ee16cbf505eda9c4a8a4791b25ea8a6 AS mosquitto-build
 USER root
 ARG MOSQUITTO_VERSION=2.1.4
+ARG MOSQUITTO_SHA256=11de1aac1a700a85031e744ad6a93661835d8e716bc21d1e40c94eb507b670ef
 RUN apt-get update && \
     apt-get install -y --no-install-recommends build-essential ca-certificates curl libcjson-dev libedit-dev libsqlite3-dev libssl-dev patch && \
     rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 RUN curl -fsSLo mosquitto.tar.gz \
       "https://github.com/eclipse-mosquitto/mosquitto/archive/refs/tags/v${MOSQUITTO_VERSION}.tar.gz" && \
+    echo "${MOSQUITTO_SHA256}  mosquitto.tar.gz" | sha256sum -c - && \
     tar xzf mosquitto.tar.gz
 COPY deploy/mosquitto/patches /src/patches
 RUN cd "/src/mosquitto-${MOSQUITTO_VERSION}" && patch -p0 < /src/patches/loop-tick-schedule.patch
@@ -88,9 +89,7 @@ ENTRYPOINT []
 
 FROM services AS native
 COPY --from=native-tools /opt/native /opt/native
-ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers WHALEREIN_CHROMIUM_PATH=/usr/bin/chromium
+ENV WHALEREIN_CHROMIUM_PATH=/usr/bin/chromium
 ENV PATH=/opt/native/node_modules/.bin:$PATH
 RUN apt-get update && apt-get install -y --no-install-recommends chromium \
-    && node /opt/native/node_modules/playwright/cli.js install-deps chromium \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=browsers /ms-playwright/chromium_headless_shell-1255 /opt/playwright-browsers/chromium_headless_shell-1255

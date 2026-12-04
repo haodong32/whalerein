@@ -16,3 +16,17 @@ pub(super) fn core(dir: &std::path::Path) -> (Core, Arc<MemorySecretStore>) {
     .unwrap();
     (core, secrets)
 }
+
+/// The FakeAccess alias shares the original Host's key and grant fixture.
+pub(super) fn authorize_extra_host(core: &Core) {
+    let mut config = core.current_config().unwrap();
+    let pin = config.host_fingerprint.clone().unwrap();
+    let grant = config
+        .host_grant_id_for(&config.host_id)
+        .unwrap()
+        .to_owned();
+    config.host_fingerprints.insert("host-2".into(), pin);
+    config.set_host_grant_id("host-2", &grant);
+    core.config_store().save(&config).unwrap();
+    *core.config.write().unwrap() = Some(config);
+}

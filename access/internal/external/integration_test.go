@@ -270,6 +270,10 @@ func (nopExternalHostClients) PublishAndAwait(context.Context, string, *whalerei
 
 type nopExternalDeviceSessions struct{}
 
+func (nopExternalDeviceSessions) DeviceSessionHosts(context.Context, store.DeviceSession) (map[string]bool, error) {
+	return nil, nil
+}
+
 func (nopExternalDeviceSessions) InstallDeviceSession(context.Context, store.DeviceSession) error {
 	return errors.New("device session store is not configured")
 }
@@ -596,9 +600,7 @@ func (acceptAdmin) AuthenticateBroker(context.Context, string, string, string) (
 func (acceptAdmin) IdentityFromCredentials(string, string) (auth.BrokerIdentity, error) {
 	return auth.BrokerIdentity{}, errors.New("unused")
 }
-func (acceptAdmin) AuthorizeACL(context.Context, auth.BrokerIdentity, auth.ACLAction, string) (bool, error) {
-	return false, nil
-}
+
 func (acceptAdmin) BrokerPolicy(context.Context, auth.BrokerIdentity) (policy.Connection, error) {
 	return policy.Connection{}, nil
 }
@@ -614,22 +616,20 @@ func (stubPairing) Claim(context.Context, *whalereinv1.PairingClaimRequest) (*wh
 
 type stubRequests struct{}
 
-func (stubRequests) Submit(context.Context, requests.SubmitInput) (store.Request, bool, error) {
-	return store.Request{}, false, errors.New("unused")
+func (stubRequests) SubmitReceipt(context.Context, requests.SubmitInput) (*whalereinv1.RequestReceipt, error) {
+	return nil, errors.New("unused")
 }
 
-func (stubRequests) Get(context.Context, string, string) (store.Request, error) {
-	return store.Request{}, errors.New("unused")
+func (stubRequests) HostForRequest(context.Context, string, string) (string, error) {
+	return "", errors.New("unused")
 }
 
-func (stubRequests) Release(context.Context, string, string, string, int64) (store.Request, error) {
-	return store.Request{}, errors.New("unused")
+func (stubRequests) ReleaseState(context.Context, string, string, string, int64) (*whalereinv1.RequestState, error) {
+	return nil, errors.New("unused")
 }
 
-func (stubRequests) Touch(context.Context, string, string) (bool, error) { return false, nil }
-
-func (stubRequests) Heartbeat(context.Context, string, string, string) (store.Request, error) {
-	return store.Request{}, errors.New("unused")
+func (stubRequests) RenewLease(context.Context, string, string, string) error {
+	return errors.New("unused")
 }
 
 // TestHostProofStatusReadsTheEnrollmentWithoutACredential proves that the

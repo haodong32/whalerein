@@ -381,10 +381,10 @@ async fn socket_rpc_round_trip_and_mutation_fences() {
     let state = connection.read_state(&session).await.unwrap();
     assert_eq!(state.selected_model.as_deref(), Some("fixture/model"));
     assert_eq!(state.turn, Some(NativeTurnId("2".into())));
-    assert_eq!(
-        connection.models(&session).await.unwrap().models[0].efforts,
-        ["low"]
-    );
+    let catalog = connection.models(&session).await.unwrap();
+    assert_eq!(catalog.groups[0].id, "fixture");
+    assert_eq!(catalog.groups[0].models[0].id, "model");
+    assert_eq!(catalog.groups[0].models[0].efforts, ["low"]);
     assert_eq!(
         connection.queue(&session).await.unwrap().entries[0].text,
         "fixture"

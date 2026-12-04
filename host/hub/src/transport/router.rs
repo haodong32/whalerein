@@ -1,6 +1,6 @@
 //! Host request router for the relay wire.
 //!
-//! The router owns Noise channel state, opens encrypted query/command frames,
+//! The router owns SIGMA-I channel state, opens encrypted query/command frames,
 //! dispatches into the Hub service and seals the response. It is independent of
 //! the MQTT client so the same logic is exercised by in-process tests.
 //!
@@ -9,14 +9,17 @@
 //! * `WHALEREIN_ATTACHMENT_OBJECT_TTL_MS`: object/cache lifetime, default 12 h.
 //! * `WHALEREIN_ATTACHMENT_MIN_REMAINING_MS`: cache-hit safety margin, default
 //!   5 min; a hit with less lifetime left is re-materialized.
-//! * `WHALEREIN_ATTACHMENT_MAX_BYTES`: local admission limit, default 32 MiB.
+//! * `WHALEREIN_ATTACHMENT_MAX_BYTES`: plaintext admission limit, default 16 MiB less STREAM framing.
 //! * `WHALEREIN_ATTACHMENT_VERIFY_TTL_MS` / `..._NEGATIVE_TTL_MS`: verify result
 //!   cache lifetimes, default 30 s / 15 s.
 //! * `WHALEREIN_ATTACHMENT_VERIFY_CACHE_ENTRIES`: bounded verify cache, 4096.
 //! * `WHALEREIN_HUB_ATTACHMENT_CONCURRENCY`: request/upload task limit, 8.
-//!   unless set.
 
+mod attachments;
+mod handshake;
 mod owner;
+mod pairing;
+mod watch;
 
 pub use owner::OwnerSnapshot;
 
@@ -31,10 +34,10 @@ use prost::Message as _;
 use sha2::Digest as _;
 use whalerein_crypto::{IncomingHello, Responder, HYBRID_PUBLIC_KEY_LEN};
 use whalerein_proto::{
-    request_payload, response_payload, ChannelHello, ChannelReady, EncryptedFrame, ErrorCode,
-    HostRequest, HostResult, ListSessions, OnlineStatus, PairingFinish, Ping, Pong, RequestKind,
-    RequestPayload, ResponsePayload, SessionList, SourceAvailability, SourceCatalog,
-    SourceInstance,
+    request_payload, response_payload, validate_id, ChannelHello, ChannelReady, EncryptedFrame,
+    ErrorCode, HostRequest, HostResult, IdKind, ListSessions, OnlineStatus, PairingFinish, Ping,
+    Pong, RequestKind, RequestPayload, ResponsePayload, SessionList, SourceAvailability,
+    SourceCatalog, SourceInstance,
 };
 
 use super::access::{AccessError, VerifyOutcome};
@@ -126,6 +129,29 @@ pub enum Outbound {
     },
 }
 
+#[derive(Clone)]
+struct Outbox {
+    sender: mpsc::Sender<Outbound>,
+    overflow: Arc<tokio::sync::Notify>,
+}
+
+impl Outbox {
+    fn send(&self, outbound: Outbound) -> Result<bool, ()> {
+        let live = matches!(outbound, Outbound::Live { .. });
+        match self.sender.try_send(outbound) {
+            Ok(()) => Ok(true),
+            Err(mpsc::error::TrySendError::Full(_)) if live => Ok(false),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                // Control delivery is authoritative. Reconnect so clients
+                // detect the gap and recover through their watch baseline.
+                self.overflow.notify_one();
+                Err(())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(()),
+        }
+    }
+}
+
 struct Pending {
     device: String,
     connection_ref: String,
@@ -194,8 +220,14 @@ const ATTACHMENT_VERIFY_POSITIVE_MS: i64 = 30_000;
 const ATTACHMENT_VERIFY_NEGATIVE_MS: i64 = 15_000;
 /// Bounded verify result cache size.
 const ATTACHMENT_VERIFY_CACHE_ENTRIES: usize = 4096;
-/// Local admission limit before any spool file is created.
-const ATTACHMENT_MAX_BYTES: u64 = 32 * 1024 * 1024;
+/// Access's default storage.max_object_bytes measures the whole ciphertext
+/// object, even when S3 uploads it in multiple parts.
+const DEFAULT_ACCESS_OBJECT_BYTES: u64 = 16 * 1024 * 1024;
+/// Reserve length prefixes and AEAD tags for each STREAM frame, including the
+/// final frame. The default fits 15 full frames and one nearly full final frame.
+const ATTACHMENT_MAX_BYTES: u64 = DEFAULT_ACCESS_OBJECT_BYTES
+    - (DEFAULT_ACCESS_OBJECT_BYTES / whalerein_crypto::attachment_stream::FRAME_BYTES as u64)
+        * whalerein_crypto::attachment_stream::FRAME_OVERHEAD_BYTES as u64;
 
 /// Resolve the configured attachment object lifetime.
 ///
@@ -262,6 +294,17 @@ fn attachment_verify_negative_ms() -> i64 {
         .and_then(|value| value.trim().parse::<i64>().ok())
         .filter(|value| *value >= 0)
         .unwrap_or(ATTACHMENT_VERIFY_NEGATIVE_MS)
+}
+
+async fn attachment_disk<T: Send + 'static>(
+    message: &'static str,
+    operation: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T, (ErrorCode, String)> {
+    tokio::task::spawn_blocking(operation)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| (ErrorCode::Internal, message.into()))
 }
 
 fn parse_attachment_max_bytes(raw: Option<&str>) -> Result<u64, String> {
@@ -716,7 +759,7 @@ pub struct HostRouter {
     session_authorities: Arc<Mutex<HashMap<String, whalerein_proto::ScopedAuthority>>>,
     cloud_route: Mutex<Option<CloudRoute>>,
     route_challenge: String,
-    outbox: Mutex<Option<mpsc::UnboundedSender<Outbound>>>,
+    outbox: Mutex<Option<Outbox>>,
     access: Arc<Mutex<Option<crate::transport::access::AccessClient>>>,
     attachment_flights: Mutex<HashMap<String, Arc<AttachmentFlight>>>,
     spool_dir: std::path::PathBuf,
@@ -1410,7 +1453,8 @@ impl HostRouter {
         let route = self
             .cloud_route
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
         let route = route
             .as_ref()
             .filter(|_| binding.mode == ServiceMode::Cloud);
@@ -1486,12 +1530,16 @@ impl HostRouter {
         ready.route_pq_signature = signature.ml_dsa65().to_vec();
     }
 
-    /// Attach the transport publisher. Called once before the broker loop.
-    pub fn set_outbox(&self, outbox: mpsc::UnboundedSender<Outbound>) {
+    /// Attach this broker connection's bounded event queue.
+    pub(crate) fn set_outbox(
+        &self,
+        sender: mpsc::Sender<Outbound>,
+        overflow: Arc<tokio::sync::Notify>,
+    ) {
         *self
             .outbox
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outbox);
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Outbox { sender, overflow });
     }
 
     /// Attach the Access client used to resolve referenced request bodies.
@@ -1510,7 +1558,7 @@ impl HostRouter {
             .clone()
     }
 
-    fn outbox(&self) -> Option<mpsc::UnboundedSender<Outbound>> {
+    fn outbox(&self) -> Option<Outbox> {
         self.outbox
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1538,7 +1586,7 @@ impl HostRouter {
     pub async fn handle(&self, request: HostRequest) -> Option<HostResult> {
         self.sync_channel_authority();
         self.ensure_maintenance();
-        if request.request_id.is_empty() || request.request_id.len() > 128 {
+        if validate_id(IdKind::Request, &request.request_id).is_err() {
             return None;
         }
         let kind = RequestKind::try_from(request.kind).ok()?;
@@ -1567,6 +1615,20 @@ impl HostRouter {
                 OnlineStatus::Rejected,
                 ErrorCode::Forbidden,
                 "host mismatch",
+            ));
+        }
+        let valid_scope = validate_id(IdKind::Host, &request.host_id).is_ok()
+            && (request.device_id.is_empty()
+                || validate_id(IdKind::Device, &request.device_id).is_ok())
+            && (request.channel_id.is_empty()
+                || validate_id(IdKind::Channel, &request.channel_id).is_ok())
+            && validate_id(IdKind::Command, &request.command_id).is_ok();
+        if !valid_scope {
+            return Some(self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::InvalidArgument,
+                "request scope contains an invalid identifier",
             ));
         }
         // The Broker's Message Expiry Interval is advisory to us: the Host
@@ -1718,1026 +1780,6 @@ impl HostRouter {
             );
         }
         self.reply_empty(&request, OnlineStatus::Succeeded)
-    }
-
-    async fn pairing(&self, request: HostRequest) -> HostResult {
-        use whalerein_proto::{
-            PairingClaim, PairingClaimResult, PairingClaimStatus, PairingHello, PairingHelloReply,
-            PairingPhase,
-        };
-        if self.revocations_pending() {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::RevocationsPending,
-                "revocation replay pending",
-            );
-        }
-        let claim = match PairingClaim::decode(request.body.as_slice()) {
-            Ok(claim) => claim,
-            Err(_) => {
-                return self.reply(
-                    &request,
-                    OnlineStatus::Rejected,
-                    ErrorCode::InvalidArgument,
-                    "pairing claim invalid",
-                )
-            }
-        };
-        let phase = PairingPhase::try_from(claim.phase).unwrap_or(PairingPhase::Unspecified);
-        let now = crate::util::now_unix_ms();
-        if claim.expires_at_unix_ms != 0 && claim.expires_at_unix_ms < now {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::Expired,
-                "pairing claim expired",
-            );
-        }
-        let token_required = matches!(phase, PairingPhase::Hello | PairingPhase::Finish);
-        if claim.claim_id.is_empty()
-            || claim.device_id.is_empty()
-            || (token_required && claim.token_hash.is_empty())
-        {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::InvalidArgument,
-                "pairing claim incomplete",
-            );
-        }
-        if let Some(result) = self.standalone_pairing(&request, &claim, phase, now) {
-            return result;
-        }
-        // COMMIT is the only phase that names the grant generation Access is
-        // activating. Earlier phases carry no generation and create no grant,
-        // and Access has already fenced its own revoked devices there.
-        if matches!(phase, PairingPhase::Commit) {
-            if let Ok(device) = DeviceId::parse(claim.device_id.clone()) {
-                if self.device_revoked(&device, claim.grant_generation) {
-                    return self.reply(
-                        &request,
-                        OnlineStatus::Rejected,
-                        ErrorCode::Forbidden,
-                        "device revoked",
-                    );
-                }
-            }
-        }
-        match phase {
-            PairingPhase::Hello => {
-                if self
-                    .pairing_pending
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .len()
-                    >= MAX_PENDING_HANDSHAKES
-                {
-                    return self.reply(
-                        &request,
-                        OnlineStatus::Rejected,
-                        ErrorCode::RateLimited,
-                        "too many pending handshakes",
-                    );
-                }
-                if claim.noise_message.is_empty() {
-                    return self.reply(
-                        &request,
-                        OnlineStatus::Rejected,
-                        ErrorCode::InvalidArgument,
-                        "pairing hello missing",
-                    );
-                }
-                let prologue = crate::transport::crypto::pairing_prologue(
-                    &self.host_id,
-                    &claim.token_hash,
-                    &claim.claim_id,
-                );
-                let incoming = match IncomingHello::parse(&prologue, &claim.noise_message) {
-                    Ok(incoming) => incoming,
-                    Err(_) => {
-                        return self.reply(
-                            &request,
-                            OnlineStatus::Rejected,
-                            ErrorCode::Unauthorized,
-                            "pairing hello rejected",
-                        )
-                    }
-                };
-                let hello = match PairingHello::decode(incoming.payload()) {
-                    Ok(hello) => hello,
-                    Err(_) => {
-                        return self.reply(
-                            &request,
-                            OnlineStatus::Rejected,
-                            ErrorCode::InvalidArgument,
-                            "pairing hello invalid",
-                        )
-                    }
-                };
-                if hello.device_id != claim.device_id
-                    || hello.host_id != self.host_id
-                    || hello.protocol_version != APPLICATION_PROTOCOL
-                {
-                    return self.reply(
-                        &request,
-                        OnlineStatus::Rejected,
-                        ErrorCode::Forbidden,
-                        "pairing identity mismatch",
-                    );
-                }
-                let reply = PairingHelloReply {
-                    host_id: self.host_id.clone(),
-                    device_id: claim.device_id.clone(),
-                    protocol_version: APPLICATION_PROTOCOL,
-                    capabilities: Some(host_capabilities()),
-                    host_nonce: hex::encode(crate::util::random_bytes(16)),
-                };
-                let (handshake, message) =
-                    match incoming.respond(self.identity.signing(), &reply.encode_to_vec()) {
-                        Ok(response) => response,
-                        Err(_) => {
-                            return self.reply(
-                                &request,
-                                OnlineStatus::Rejected,
-                                ErrorCode::Internal,
-                                "pairing reply failed",
-                            )
-                        }
-                    };
-                self.pairing_pending
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(
-                        claim.claim_id.clone(),
-                        PairingPending {
-                            device: claim.device_id.clone(),
-                            device_public_key: claim_public_key(&claim),
-                            handshake,
-                            display_name: hello.display_name,
-                            platform: hello.os,
-                            token_hash: claim.token_hash.clone(),
-                            expires_at_unix_ms: if claim.expires_at_unix_ms == 0 {
-                                now + 120_000
-                            } else {
-                                claim.expires_at_unix_ms
-                            },
-                        },
-                    );
-                let result = PairingClaimResult {
-                    noise_message: message,
-                    host_public_key: self.identity.authorization_public_key().to_vec(),
-                    host_pq_public_key: self.identity.pq_public_key().to_vec(),
-                    host_fingerprint: self.fingerprint(),
-                    device_id: claim.device_id,
-                    device_public_key: claim.device_public_key,
-                    device_pq_public_key: claim.device_pq_public_key,
-                    authorized: false,
-                    device_auth_hash: Vec::new(),
-                    grant_id: String::new(),
-                    status: PairingClaimStatus::Unspecified as i32,
-                };
-                let mut result_host = self.reply_empty(&request, OnlineStatus::Succeeded);
-                result_host.result_body = result.encode_to_vec();
-                result_host
-            }
-            PairingPhase::Finish => {
-                if claim.noise_message.is_empty() {
-                    return self.reply(
-                        &request,
-                        OnlineStatus::Rejected,
-                        ErrorCode::InvalidArgument,
-                        "pairing finish missing",
-                    );
-                }
-                let pending = self
-                    .pairing_pending
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&claim.claim_id);
-                let Some(pending) = pending else {
-                    return self.reply(
-                        &request,
-                        OnlineStatus::Rejected,
-                        ErrorCode::Unauthorized,
-                        "pairing claim is not pending",
-                    );
-                };
-                if pending.device != claim.device_id
-                    || pending.token_hash != claim.token_hash
-                    || (pending.expires_at_unix_ms != 0 && pending.expires_at_unix_ms < now)
-                {
-                    return self.reply(
-                        &request,
-                        OnlineStatus::Rejected,
-                        ErrorCode::Unauthorized,
-                        "pairing claim changed",
-                    );
-                }
-                let (session, payload) = match pending.handshake.finish(&claim.noise_message) {
-                    Ok(finish) => finish,
-                    Err(_) => {
-                        return self.reply(
-                            &request,
-                            OnlineStatus::Rejected,
-                            ErrorCode::Unauthorized,
-                            "pairing finish rejected",
-                        )
-                    }
-                };
-                let finish = match PairingFinish::decode(payload.as_slice()) {
-                    Ok(finish) => finish,
-                    Err(_) => {
-                        return self.reply(
-                            &request,
-                            OnlineStatus::Rejected,
-                            ErrorCode::InvalidArgument,
-                            "pairing finish invalid",
-                        )
-                    }
-                };
-                if finish.device_id != claim.device_id || finish.host_id != self.host_id {
-                    return self.reply(
-                        &request,
-                        OnlineStatus::Rejected,
-                        ErrorCode::Forbidden,
-                        "pairing identity mismatch",
-                    );
-                }
-                if finish.host_fingerprint != self.fingerprint() {
-                    return self.reply(
-                        &request,
-                        OnlineStatus::Rejected,
-                        ErrorCode::Unauthorized,
-                        "host fingerprint not confirmed",
-                    );
-                }
-                if claim.device_auth_hash.len() != 32
-                    || claim.device_auth_hash.as_slice() != finish.device_auth_hash.as_slice()
-                {
-                    return self.reply(
-                        &request,
-                        OnlineStatus::Rejected,
-                        ErrorCode::Unauthorized,
-                        "pairing credential binding mismatch",
-                    );
-                }
-                let remote = session.peer.as_bytes();
-                if !pending.device_public_key.is_empty()
-                    && remote.as_slice() != pending.device_public_key.as_slice()
-                {
-                    return self.reply(
-                        &request,
-                        OnlineStatus::Rejected,
-                        ErrorCode::Forbidden,
-                        "pairing key mismatch",
-                    );
-                }
-                if DeviceId::parse(claim.device_id.clone()).is_err() {
-                    return self.reply(
-                        &request,
-                        OnlineStatus::Rejected,
-                        ErrorCode::InvalidArgument,
-                        "device id invalid",
-                    );
-                }
-                if let Some(binding) = self
-                    .hub
-                    .authority()
-                    .filter(|binding| binding.mode == ServiceMode::Standalone)
-                {
-                    use crate::store::presence::{device_metadata, StandaloneClaim};
-                    if claim.device_auth_hash.len() != 32 {
-                        return self.reply(
-                            &request,
-                            OnlineStatus::Rejected,
-                            ErrorCode::Unauthorized,
-                            "pairing credential binding required",
-                        );
-                    }
-                    let store = self.hub.store();
-                    match store
-                        .active_grant_for_device(binding.authority.as_str(), &claim.device_id)
-                    {
-                        Ok(None) => {}
-                        Ok(Some(_)) => {
-                            return self.reply(
-                                &request,
-                                OnlineStatus::Rejected,
-                                ErrorCode::PairingFenced,
-                                "an active grant already authorizes this device",
-                            );
-                        }
-                        Err(_) => {
-                            return self.reply(
-                                &request,
-                                OnlineStatus::Rejected,
-                                ErrorCode::Internal,
-                                "pairing unavailable",
-                            );
-                        }
-                    }
-                    let (display_name, platform) =
-                        device_metadata(&claim.device_id, &pending.display_name, &pending.platform);
-                    let intent = StandaloneClaim {
-                        claim_id: claim.claim_id.clone(),
-                        device_id: claim.device_id.clone(),
-                        public_key: remote.to_vec(),
-                        auth_hash: finish.device_auth_hash,
-                        finish_hash: sha256_bytes(&claim.noise_message).to_vec(),
-                        token_hash: pending.token_hash,
-                        display_name,
-                        platform,
-                        expires_at: if claim.expires_at_unix_ms > 0 {
-                            claim.expires_at_unix_ms.min(pending.expires_at_unix_ms)
-                        } else {
-                            pending.expires_at_unix_ms
-                        },
-                        status: PairingClaimStatus::PendingApproval,
-                        grant_id: String::new(),
-                        grant_generation: 0,
-                    };
-                    return match store.stage_standalone_claim(binding.authority.as_str(), &intent) {
-                        Ok(true) => {
-                            self.standalone_pairing_response(&request, &intent, intent.status)
-                        }
-                        Ok(false) => self.reply(
-                            &request,
-                            OnlineStatus::Rejected,
-                            ErrorCode::PairingFenced,
-                            "pairing invitation already claimed",
-                        ),
-                        Err(_) => self.reply(
-                            &request,
-                            OnlineStatus::Rejected,
-                            ErrorCode::Internal,
-                            "pairing unavailable",
-                        ),
-                    };
-                }
-                self.completed_pairings
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .insert(
-                        claim.claim_id.clone(),
-                        CompletedPairing {
-                            device: claim.device_id.clone(),
-                            device_public_key: remote.to_vec(),
-                            device_auth_hash: finish.device_auth_hash.clone(),
-                            display_name: pending.display_name,
-                            platform: pending.platform,
-                            token_hash: pending.token_hash,
-                            expires_at_unix_ms: if claim.expires_at_unix_ms == 0 {
-                                now + 120_000
-                            } else {
-                                claim.expires_at_unix_ms
-                            },
-                        },
-                    );
-                let result = PairingClaimResult {
-                    noise_message: Vec::new(),
-                    host_public_key: self.identity.authorization_public_key().to_vec(),
-                    host_pq_public_key: self.identity.pq_public_key().to_vec(),
-                    host_fingerprint: self.fingerprint(),
-                    device_id: claim.device_id,
-                    device_public_key: session.peer.ed25519().to_vec(),
-                    device_pq_public_key: session.peer.ml_dsa65().to_vec(),
-                    authorized: false,
-                    device_auth_hash: finish.device_auth_hash,
-                    grant_id: String::new(),
-                    status: PairingClaimStatus::Unspecified as i32,
-                };
-                let mut result_host = self.reply_empty(&request, OnlineStatus::Succeeded);
-                result_host.result_body = result.encode_to_vec();
-                result_host
-            }
-            PairingPhase::Authorize => self.pairing_authorize(&request, &claim, now),
-            PairingPhase::Commit => self.pairing_commit(&request, &claim, now),
-            _ => self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::UnsupportedCapability,
-                "pairing phase is not served here",
-            ),
-        }
-    }
-
-    fn pairing_authorize(
-        &self,
-        request: &HostRequest,
-        claim: &whalerein_proto::PairingClaim,
-        now: i64,
-    ) -> HostResult {
-        let completed = self
-            .completed_pairings
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&claim.claim_id)
-            .map(|completed| CompletedPairing {
-                device: completed.device.clone(),
-                device_public_key: completed.device_public_key.clone(),
-                device_auth_hash: completed.device_auth_hash.clone(),
-                display_name: completed.display_name.clone(),
-                platform: completed.platform.clone(),
-                token_hash: completed.token_hash.clone(),
-                expires_at_unix_ms: completed.expires_at_unix_ms,
-            });
-        let Some(completed) = completed else {
-            return self.reply(
-                request,
-                OnlineStatus::Rejected,
-                ErrorCode::Unauthorized,
-                "pairing not finished",
-            );
-        };
-        if completed.device != claim.device_id
-            || (!claim.token_hash.is_empty() && completed.token_hash != claim.token_hash)
-            || (completed.expires_at_unix_ms != 0 && completed.expires_at_unix_ms < now)
-            || claim_public_key(claim) != completed.device_public_key
-        {
-            return self.reply(
-                request,
-                OnlineStatus::Rejected,
-                ErrorCode::Unauthorized,
-                "pairing candidate mismatch",
-            );
-        }
-        let result = whalerein_proto::PairingClaimResult {
-            device_id: completed.device,
-            device_public_key: completed.device_public_key[..32].to_vec(),
-            device_pq_public_key: completed.device_public_key[32..].to_vec(),
-            authorized: true,
-            ..Default::default()
-        };
-        let mut host = self.reply_empty(request, OnlineStatus::Succeeded);
-        host.result_body = result.encode_to_vec();
-        host
-    }
-
-    fn pairing_commit(
-        &self,
-        request: &HostRequest,
-        claim: &whalerein_proto::PairingClaim,
-        now: i64,
-    ) -> HostResult {
-        let completed = self
-            .completed_pairings
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&claim.claim_id)
-            .map(|completed| CompletedPairing {
-                device: completed.device.clone(),
-                device_public_key: completed.device_public_key.clone(),
-                device_auth_hash: completed.device_auth_hash.clone(),
-                display_name: completed.display_name.clone(),
-                platform: completed.platform.clone(),
-                token_hash: completed.token_hash.clone(),
-                expires_at_unix_ms: completed.expires_at_unix_ms,
-            });
-        let Some(completed) = completed else {
-            return self.reply(
-                request,
-                OnlineStatus::Rejected,
-                ErrorCode::Unauthorized,
-                "pairing not finished",
-            );
-        };
-        if completed.device != claim.device_id
-            || (!claim.token_hash.is_empty() && completed.token_hash != claim.token_hash)
-            || (completed.expires_at_unix_ms != 0 && completed.expires_at_unix_ms < now)
-            || claim_public_key(claim) != completed.device_public_key
-        {
-            return self.reply(
-                request,
-                OnlineStatus::Rejected,
-                ErrorCode::Unauthorized,
-                "pairing candidate mismatch",
-            );
-        }
-        let device = match DeviceId::parse(claim.device_id.clone()) {
-            Ok(device) => device,
-            Err(_) => {
-                return self.reply(
-                    request,
-                    OnlineStatus::Rejected,
-                    ErrorCode::InvalidArgument,
-                    "device id invalid",
-                )
-            }
-        };
-        let key: [u8; HYBRID_PUBLIC_KEY_LEN] =
-            match completed.device_public_key.as_slice().try_into() {
-                Ok(key) => key,
-                Err(_) => {
-                    return self.reply(
-                        request,
-                        OnlineStatus::Rejected,
-                        ErrorCode::Unauthorized,
-                        "pairing key invalid",
-                    )
-                }
-            };
-        let cloud = self.hub.service_status().mode == Some(crate::ServiceMode::Cloud);
-        let admitted = if cloud {
-            self.hub.admit_cloud_paired(&device, &key)
-        } else {
-            self.hub.admit_paired_device(&device, &key)
-        };
-        let grant = match admitted {
-            Ok(grant) => grant,
-            Err(error) => {
-                let (code, detail) = hub_error(error);
-                return self.reply(request, OnlineStatus::Rejected, code, &detail);
-            }
-        };
-        if let Some(binding) = self.hub.authority() {
-            let name = if claim.display_name.is_empty() {
-                &completed.display_name
-            } else {
-                &claim.display_name
-            };
-            let platform = if claim.platform.is_empty() {
-                &completed.platform
-            } else {
-                &claim.platform
-            };
-            let (name, platform) =
-                crate::store::presence::device_metadata(&claim.device_id, name, platform);
-            if self
-                .hub
-                .store()
-                .set_grant_metadata(
-                    binding.authority.as_str(),
-                    &grant.grant_id,
-                    &name,
-                    &platform,
-                )
-                .is_err()
-            {
-                return self.reply(
-                    request,
-                    OnlineStatus::Rejected,
-                    ErrorCode::Internal,
-                    "grant metadata unavailable",
-                );
-            }
-        }
-        // COMMIT is the pairing phase that names the grant generation Access
-        // is activating. Persist it with the grant so a later stale notice
-        // cannot revoke this repaired generation.
-        if !self.persist_installed_generation(device.as_str(), claim.grant_generation) {
-            return self.reply(
-                request,
-                OnlineStatus::Rejected,
-                ErrorCode::Internal,
-                "installed grant generation could not be persisted",
-            );
-        }
-        self.completed_pairings
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&claim.claim_id);
-        let result = whalerein_proto::PairingClaimResult {
-            host_public_key: self.identity.authorization_public_key().to_vec(),
-            host_pq_public_key: self.identity.pq_public_key().to_vec(),
-            host_fingerprint: self.fingerprint(),
-            device_id: completed.device,
-            device_public_key: completed.device_public_key[..32].to_vec(),
-            device_pq_public_key: completed.device_public_key[32..].to_vec(),
-            authorized: true,
-            device_auth_hash: completed.device_auth_hash,
-            grant_id: grant.grant_id,
-            noise_message: Vec::new(),
-            status: whalerein_proto::PairingClaimStatus::Committed as i32,
-        };
-        let mut host = self.reply_empty(request, OnlineStatus::Succeeded);
-        host.result_body = result.encode_to_vec();
-        host
-    }
-
-    fn self_status(&self, request: &HostRequest) -> HostResult {
-        use whalerein_proto::{SelfStatus, SelfStatusRequest};
-        let denied = || {
-            self.reply(
-                request,
-                OnlineStatus::Rejected,
-                ErrorCode::Forbidden,
-                "self-status proof rejected",
-            )
-        };
-        let Ok(frame) = SelfStatusRequest::decode(request.body.as_slice()) else {
-            return denied();
-        };
-        if frame.grant_id.is_empty()
-            || frame.grant_id.len() > 128
-            || !(16..=64).contains(&frame.challenge.len())
-            || DeviceId::parse(frame.device_id.clone()).is_err()
-        {
-            return denied();
-        }
-
-        let now = crate::util::now_unix_ms();
-        let challenge = hex::encode(&frame.challenge);
-        let pending_id = format!("self-status:{challenge}");
-        let key = self
-            .hub
-            .authority()
-            .and_then(|binding| {
-                self.hub
-                    .store()
-                    .self_status_peer(
-                        binding.authority.as_str(),
-                        &frame.device_id,
-                        &frame.grant_id,
-                    )
-                    .ok()
-                    .flatten()
-            })
-            .and_then(|key| key.try_into().ok());
-
-        let answer = if frame.finish {
-            let pending = self
-                .pending
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .remove(&pending_id);
-            let Some(pending) = pending else {
-                return denied();
-            };
-            if pending.expires_at_unix_ms <= now
-                || pending.device != frame.device_id
-                || pending.grant_id != frame.grant_id
-            {
-                return denied();
-            }
-            let Ok((session, payload)) = pending.handshake.finish(&frame.handshake_frame) else {
-                return denied();
-            };
-            if !payload.is_empty()
-                || key.as_ref() != Some(session.peer.as_bytes())
-                || pending.device_key != *session.peer.as_bytes()
-            {
-                return denied();
-            }
-            let Some(binding) = self.hub.authority() else {
-                return denied();
-            };
-            let Ok(Some(grant)) = self
-                .hub
-                .store()
-                .grant_by_id(binding.authority.as_str(), &frame.grant_id)
-            else {
-                return denied();
-            };
-            if grant.device_id != frame.device_id {
-                return denied();
-            }
-            let plaintext = SelfStatus {
-                grant_id: frame.grant_id.clone(),
-                challenge: frame.challenge.clone(),
-                active: grant.revoked_at.is_none(),
-                revoked_at_unix_ms: grant.revoked_at.unwrap_or_default(),
-                ..Default::default()
-            };
-            let channel = SecureChannel::new(&challenge, session.keys);
-            let Ok(result) = channel.seal_response(
-                b"whalerein/v1/self-status/result",
-                &plaintext.encode_to_vec(),
-            ) else {
-                return denied();
-            };
-            result.encode_to_vec()
-        } else {
-            if frame.handshake_frame.len() > 4096 {
-                return denied();
-            }
-            let prologue = whalerein_crypto::self_status_prologue(
-                &self.host_id,
-                &frame.device_id,
-                &frame.grant_id,
-            );
-            let Ok(hello) = IncomingHello::parse(&prologue, &frame.handshake_frame) else {
-                return denied();
-            };
-            if hello.payload() != frame.challenge {
-                return denied();
-            }
-            let mut pending = self.pending.lock().unwrap_or_else(|err| err.into_inner());
-            pending.retain(|_, entry| entry.expires_at_unix_ms > now);
-            if pending.len() >= MAX_PENDING_HANDSHAKES || pending.contains_key(&pending_id) {
-                return denied();
-            }
-            let Ok((handshake, response)) =
-                hello.respond(self.identity.signing(), &frame.challenge)
-            else {
-                return denied();
-            };
-            pending.insert(
-                pending_id,
-                Pending {
-                    device: frame.device_id.clone(),
-                    grant_id: frame.grant_id.clone(),
-                    connection_ref: String::new(),
-                    device_key: key.unwrap_or([0; HYBRID_PUBLIC_KEY_LEN]),
-                    handshake,
-                    expires_at_unix_ms: now + 15_000,
-                },
-            );
-            response
-        };
-        let mut result = self.reply_empty(request, OnlineStatus::Succeeded);
-        result.result_body = SelfStatus {
-            grant_id: frame.grant_id,
-            challenge: frame.challenge,
-            handshake_frame: answer,
-            finish: frame.finish,
-            ..Default::default()
-        }
-        .encode_to_vec();
-        result
-    }
-
-    async fn handshake(&self, request: HostRequest) -> HostResult {
-        if self.revocations_pending() {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::RevocationsPending,
-                "revocation replay pending",
-            );
-        }
-        if request.channel_id.is_empty() || request.device_id.is_empty() || request.body.is_empty()
-        {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::InvalidArgument,
-                "handshake envelope incomplete",
-            );
-        }
-        let device = match DeviceId::parse(request.device_id.clone()) {
-            Ok(device) => device,
-            Err(_) => {
-                return self.reply(
-                    &request,
-                    OnlineStatus::Rejected,
-                    ErrorCode::InvalidArgument,
-                    "device id invalid",
-                )
-            }
-        };
-        if self.device_revoked(&device, request.grant_generation) {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::Forbidden,
-                "device revoked",
-            );
-        }
-        let Some((peer_key, grant_id)) = self.hub.transport_peer(&device).ok().flatten() else {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::Unauthorized,
-                "device has no active grant",
-            );
-        };
-        let pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&request.channel_id);
-        let Some(pending) = pending else {
-            return self
-                .start_handshake(request, device, peer_key, grant_id)
-                .await;
-        };
-        if pending.device != request.device_id
-            || pending.grant_id != grant_id
-            || pending.connection_ref != request.connection_ref
-        {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::Unauthorized,
-                "handshake identity changed",
-            );
-        }
-        if pending.expires_at_unix_ms <= crate::util::now_unix_ms() {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::Expired,
-                "handshake expired",
-            );
-        }
-        let (session, payload) = match pending.handshake.finish(&request.body) {
-            Ok(result) => result,
-            Err(_) => {
-                return self.reply(
-                    &request,
-                    OnlineStatus::Rejected,
-                    ErrorCode::Unauthorized,
-                    "handshake finish rejected",
-                )
-            }
-        };
-        if !payload.is_empty()
-            || session.peer.as_bytes() != &pending.device_key
-            || pending.device_key != peer_key
-        {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::Unauthorized,
-                "device key or payload mismatch",
-            );
-        }
-        let channel = Arc::new(SecureChannel::new(request.channel_id.clone(), session.keys));
-        let now = crate::util::now_unix_ms();
-        self.prune(now);
-        // Persist the generation this channel is actually installing before it
-        // becomes usable. A stale revocation replay compares against this
-        // value, so it must not be inferred from an older handshake.
-        if !self.persist_installed_generation(&request.device_id, request.grant_generation) {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::Internal,
-                "installed grant generation could not be persisted",
-            );
-        }
-        // The registry owns replacement: a reused channel id replaces itself,
-        // while idle sibling channels for the same Device are reclaimed and a
-        // sibling with a live watch is left alone.
-        let _pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if self.device_revoked(&device, request.grant_generation) {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::Forbidden,
-                "device revoked",
-            );
-        }
-        if let Err(error) = self.channel_registry.install(
-            &request.channel_id,
-            &request.device_id,
-            grant_id,
-            request.connection_ref.clone(),
-            channel,
-            now,
-        ) {
-            let (code, detail) = channel_error(error);
-            self.record_diagnostic("channel_install_failed", ErrorLayer::Router, detail.clone());
-            return self.reply(&request, OnlineStatus::Rejected, code, &detail);
-        }
-        self.persist_device_activity(&request.device_id, now);
-        self.reply_empty(&request, OnlineStatus::Succeeded)
-    }
-
-    async fn start_handshake(
-        &self,
-        request: HostRequest,
-        device: DeviceId,
-        peer_key: [u8; HYBRID_PUBLIC_KEY_LEN],
-        grant_id: String,
-    ) -> HostResult {
-        let now = crate::util::now_unix_ms();
-        self.prune(now);
-        {
-            let pending = self
-                .pending
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if pending.len() >= MAX_PENDING_HANDSHAKES {
-                return self.reply(
-                    &request,
-                    OnlineStatus::Rejected,
-                    ErrorCode::RateLimited,
-                    "too many pending handshakes",
-                );
-            }
-        }
-        if self.channel_registry.contains(&request.channel_id) {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::Conflict,
-                "channel already installed",
-            );
-        }
-        let prologue = channel_prologue(
-            &self.host_id,
-            request.device_id.as_str(),
-            &request.channel_id,
-        );
-        let incoming = match IncomingHello::parse(&prologue, &request.body) {
-            Ok(incoming) => incoming,
-            Err(_) => {
-                return self.reply(
-                    &request,
-                    OnlineStatus::Rejected,
-                    ErrorCode::Unauthorized,
-                    "handshake hello rejected",
-                )
-            }
-        };
-        let hello = match ChannelHello::decode(incoming.payload()) {
-            Ok(hello) => hello,
-            Err(_) => {
-                return self.reply(
-                    &request,
-                    OnlineStatus::Rejected,
-                    ErrorCode::InvalidArgument,
-                    "hello is not a ChannelHello",
-                )
-            }
-        };
-        if hello.device_id != request.device_id || hello.host_id != self.host_id {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::Forbidden,
-                "hello identity mismatch",
-            );
-        }
-        if hello.protocol_version != APPLICATION_PROTOCOL {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::ProtocolVersionIncompatible,
-                "application protocol mismatch",
-            );
-        }
-        if hello.routing_version != ROUTING_VERSION {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::ProtocolVersionIncompatible,
-                "routing version mismatch",
-            );
-        }
-        if hello.grant_id.is_empty() || hello.grant_id != grant_id {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::Forbidden,
-                "channel grant mismatch",
-            );
-        }
-        let ready = ChannelReady {
-            host_id: self.host_id.clone(),
-            device_id: request.device_id.clone(),
-            protocol_version: APPLICATION_PROTOCOL,
-            capabilities: Some(host_capabilities()),
-            host_nonce: hex::encode(crate::util::random_bytes(16)),
-            receive: Some(whalerein_proto::ReceiveAdvertisement {
-                profile: whalerein_proto::TransportProfile::Default as i32,
-                budget: Some(whalerein_proto::TransportBudget {
-                    packet_bytes: 65536,
-                    envelope_bytes: 16 * 1024 * 1024,
-                    bulk_concurrency: 4,
-                    reserved_bytes: 32 * 1024 * 1024,
-                    transfer_timeout_ms: 120_000,
-                }),
-                connection_generation: next_receive_generation(),
-                relay_version: relay_version(),
-            }),
-            grant_id: grant_id.clone(),
-            routing_version: ROUTING_VERSION,
-        };
-        let (handshake, message) =
-            match incoming.respond(self.identity.signing(), &ready.encode_to_vec()) {
-                Ok(response) => response,
-                Err(_) => {
-                    return self.reply(
-                        &request,
-                        OnlineStatus::Rejected,
-                        ErrorCode::Internal,
-                        "handshake write failed",
-                    )
-                }
-            };
-        self.pending
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(
-                request.channel_id.clone(),
-                Pending {
-                    device: device.as_str().to_string(),
-                    connection_ref: request.connection_ref.clone(),
-                    grant_id,
-                    device_key: peer_key,
-                    handshake,
-                    expires_at_unix_ms: now + 60_000,
-                },
-            );
-        let mut result = self.reply_empty(&request, OnlineStatus::Succeeded);
-        result.result_body = message;
-        result
     }
 
     async fn encrypted(&self, request: HostRequest) -> HostResult {
@@ -3670,225 +2712,6 @@ impl HostRouter {
         })
     }
 
-    async fn watch_session(
-        &self,
-        request: &HostRequest,
-        device: &DeviceId,
-        watch: whalerein_proto::WatchSession,
-    ) -> Result<ResponsePayload, (ErrorCode, String)> {
-        if self.revocations_pending() {
-            return Err((
-                ErrorCode::RevocationsPending,
-                "revocation replay pending".into(),
-            ));
-        }
-        if self.device_revoked(device, request.grant_generation) {
-            return Err((ErrorCode::Forbidden, "device revoked".into()));
-        }
-        let session = PublicSessionId::from_hex(&watch.session_id)
-            .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))?;
-        // A replacement watch owns the Device session. Release the superseded
-        // entry before acquiring another permit so a client that disappeared
-        // cannot leave a stale watch behind. If the replacement aborts, the
-        // prepared count is rolled back so the next successful watch never
-        // reports a replacement that did not happen.
-        let superseded = self
-            .channel_registry
-            .prepare_watch(&request.device_id, session.as_str());
-        let outcome = self
-            .watch_session_prepared(request, device, &session, watch, superseded)
-            .await;
-        if outcome.is_err() {
-            self.channel_registry.abort_prepared_watch(
-                &request.device_id,
-                session.as_str(),
-                superseded,
-            );
-        }
-        outcome
-    }
-
-    async fn watch_session_prepared(
-        &self,
-        request: &HostRequest,
-        device: &DeviceId,
-        session: &PublicSessionId,
-        watch: whalerein_proto::WatchSession,
-        prepared: usize,
-    ) -> Result<ResponsePayload, (ErrorCode, String)> {
-        let (channel, outbox) = {
-            let channel = self
-                .channel_registry
-                .channel_for_watch(&request.channel_id, &request.device_id)
-                .map_err(|error| {
-                    let (code, detail) = channel_error(error);
-                    self.record_diagnostic(
-                        "watch_channel_rejected",
-                        ErrorLayer::Router,
-                        detail.clone(),
-                    );
-                    (code, detail)
-                })?;
-            let outbox = self.outbox().ok_or((
-                ErrorCode::Unavailable,
-                "event transport is not ready".into(),
-            ))?;
-            (channel, outbox)
-        };
-        let handle = {
-            let mut attempts = 0u8;
-            loop {
-                match self.hub.watch(device, session).await {
-                    Ok(handle) => break handle,
-                    Err(crate::HubError::Busy) if attempts < 100 => {
-                        attempts += 1;
-                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                    }
-                    Err(error) => return Err(hub_error(error)),
-                }
-            }
-        };
-        let watch_id = hex::encode(crate::util::random_bytes(16));
-        let (cancel, cancel_rx) = tokio::sync::oneshot::channel();
-        let key = whalerein_proto::SessionKey {
-            host_id: self.host_id.clone(),
-            session_id: session.as_str().to_string(),
-        };
-        let state = whalerein_proto::SessionState {
-            session: Some(key.clone()),
-            live_epoch: format!("watch:{watch_id}"),
-            revision: 0,
-            history_head: "history-start".into(),
-            run_phase: whalerein_proto::RunPhase::Idle as i32,
-            questions: None,
-            projection_id: WATCH_PROJECTION.into(),
-        };
-        // Re-check the channel while installing the entry. A reconnect may
-        // have replaced this channel while the Hub watch was starting; the
-        // registry checks the same state under the lock it inserts into, so a
-        // dead connection can never gain a live watch.
-        if let Ok(agent) = self
-            .hub
-            .session_instance(&request.device_id, session.as_str())
-        {
-            self.channel_registry
-                .associate_session(&request.channel_id, session.as_str(), agent);
-        }
-        let replaced = self
-            .channel_registry
-            .install_watch(
-                watch_id.clone(),
-                &request.channel_id,
-                &request.device_id,
-                session.as_str(),
-                crate::util::now_unix_ms(),
-                cancel,
-            )
-            .map_err(|error| {
-                let (code, detail) = channel_error(error);
-                self.record_diagnostic("watch_install_failed", ErrorLayer::Router, detail.clone());
-                (code, detail)
-            })?;
-        // Count only an installed replacement, not a preparation that later
-        // aborted or was pruned.
-        self.record_watch_replacements(prepared + replaced);
-        let context = WatchContext {
-            registry: Arc::clone(&self.channel_registry),
-            outbox,
-            channel,
-            host_id: self.host_id.clone(),
-            device_id: request.device_id.clone(),
-            watch_id: watch_id.clone(),
-            session: key,
-            identity: self.identity.clone(),
-            authority: self
-                .hub
-                .authority()
-                .map(|binding| binding.authority.as_str().to_string())
-                .unwrap_or_default(),
-            instance: self
-                .hub
-                .session_instance(&request.device_id, session.as_str())
-                .unwrap_or_default(),
-            session_authorities: Arc::clone(&self.session_authorities),
-        };
-        let registry = Arc::clone(&self.channel_registry);
-        let cleanup_id = watch_id.clone();
-        tokio::spawn(async move {
-            run_watch(handle.events, cancel_rx, context).await;
-            // A watch whose source closed (withdrawn session, adapter drop)
-            // removes itself so `CheckVersions` cannot observe a dead watch.
-            registry.remove_watch(&cleanup_id, None);
-        });
-        let questions = watch
-            .interests
-            .as_ref()
-            .filter(|interests| interests.questions)
-            .map(|_| whalerein_proto::QuestionDescriptor {
-                availability: whalerein_proto::QuestionAvailability::Available as i32,
-                unavailable_code: String::new(),
-                stamp: Some(question_stamp(session.as_str())),
-            });
-        Ok(ResponsePayload {
-            payload: Some(response_payload::Payload::WatchReady(
-                whalerein_proto::WatchReady {
-                    watch_id,
-                    state: Some(state),
-                    lease_ms: 60_000,
-                    questions,
-                },
-            )),
-            ..Default::default()
-        })
-    }
-
-    fn check_versions(
-        &self,
-        request: &HostRequest,
-        check: whalerein_proto::CheckVersions,
-    ) -> Result<ResponsePayload, (ErrorCode, String)> {
-        let session = PublicSessionId::from_hex(&check.session_id)
-            .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))?;
-        let watch = self.channel_registry.watch_for(
-            &request.device_id,
-            &request.channel_id,
-            session.as_str(),
-        );
-        let Some(watch_id) = watch else {
-            return Err((ErrorCode::NotFound, "watch is not active".into()));
-        };
-        Ok(ResponsePayload {
-            payload: Some(response_payload::Payload::VersionChecks(
-                whalerein_proto::VersionChecks {
-                    checks: vec![whalerein_proto::VersionCheck {
-                        watch_id: watch_id.clone(),
-                        revision: 0,
-                        run_phase: whalerein_proto::RunPhase::Idle as i32,
-                        live_epoch: format!("watch:{watch_id}"),
-                        history_head: "history-end".into(),
-                        projection_id: WATCH_PROJECTION.into(),
-                        questions: None,
-                    }],
-                },
-            )),
-            ..Default::default()
-        })
-    }
-
-    fn unwatch_session(
-        &self,
-        request: &HostRequest,
-        unwatch: &whalerein_proto::UnwatchSession,
-    ) -> Result<ResponsePayload, (ErrorCode, String)> {
-        // Unwatch is scoped to the authenticated Device. A watch id minted for
-        // another Device (or already replaced) is ignored, not removed. It
-        // shares the one removal path so cancellation cannot drift from
-        // replacement and channel close.
-        self.channel_registry
-            .remove_watch(&unwatch.watch_id, Some(&request.device_id));
-        Ok(ResponsePayload::default())
-    }
-
     fn list_sources(&self, device: &DeviceId) -> Result<ResponsePayload, (ErrorCode, String)> {
         let catalog = self.hub.catalog(device).map_err(hub_error)?;
         // Every checked instance advances its own visibility generation, so the
@@ -4041,1001 +2864,6 @@ impl HostRouter {
         })
     }
 
-    async fn attachment_open(
-        &self,
-        device: &DeviceId,
-        channel_id: &str,
-        trace_id: &str,
-        open: whalerein_proto::OpenAttachment,
-    ) -> Result<ResponsePayload, (ErrorCode, String)> {
-        if open.attachment_ref.len() > whalerein_proto::IdKind::Attachment.max_bytes() {
-            return Err((
-                ErrorCode::InvalidArgument,
-                "attachment reference is too large".into(),
-            ));
-        }
-        let session = open.session.clone().ok_or((
-            ErrorCode::InvalidArgument,
-            "attachment session is missing".into(),
-        ))?;
-        let public_session = PublicSessionId::from_hex(&session.session_id).map_err(|_| {
-            (
-                ErrorCode::InvalidArgument,
-                "attachment session is invalid".into(),
-            )
-        })?;
-        // Both the cache-hit and the materialize path run this exact check. A
-        // cached object must never outlive a revoked grant, a deleted session,
-        // an unchecked instance, hidden inventory or withdrawn shared-store
-        // consent. A transiently unavailable instance or stale session only
-        // rejects the open; it does not invalidate the object.
-        let (binding, _grant, instance, _target_session, _attached) = match self
-            .hub
-            .attachment_target(device, &session.session_id)
-            .await
-        {
-            Ok(target) => target,
-            Err(error) => {
-                // Permanent authorization loss (the instance is no longer
-                // checked, inventory visibility or shared-store consent
-                // changed, or the session is gone) releases the cached
-                // objects and fences the conversation scope before
-                // rejecting the open.
-                //
-                // Transient target failures are different: an offline
-                // instance or a temporarily stale session says nothing
-                // about whether the cached object is still authorized.
-                // Evicting it would turn a short agent restart into a
-                // cache-wide invalidation, so those errors only reject
-                // this open.
-                if matches!(
-                    error,
-                    HubError::NotChecked | HubError::ScopeDenied | HubError::SessionNotFound
-                ) {
-                    self.delete_session_attachments(&session.session_id).await;
-                }
-                return Err(hub_error(error));
-            }
-        };
-        let instance = instance.public_id;
-        let scope =
-            self.attachment_scope(device.as_str(), Some(&public_session), Some(&instance))?;
-        debug_assert_eq!(scope.authority, binding.authority.as_str());
-        let native_ref = crate::transport::attachment_handle::open(
-            &self.identity,
-            &open.attachment_ref,
-            &scope,
-            crate::util::now_unix_ms(),
-        )
-        .map_err(|_| {
-            (
-                ErrorCode::NotFound,
-                "attachment handle is invalid or expired".into(),
-            )
-        })?;
-
-        // A history entry that carries native byte metadata is enough to name
-        // the object. Look it up before opening a native handle so the common
-        // cache hit never touches the adapter at all.
-        if native_ref.bytes.is_some() {
-            let cache_key = attachment_cache_key(
-                &self.host_id,
-                &scope.authority,
-                &instance,
-                &session.session_id,
-                device.as_str(),
-                &native_ref,
-                native_ref.bytes.unwrap_or_default(),
-            );
-            if let Some(metadata) = self
-                .cached_attachment_for(
-                    &scope.authority,
-                    &cache_key,
-                    &session,
-                    &open.attachment_ref,
-                    device,
-                    trace_id,
-                )
-                .await?
-            {
-                return Ok(attachment_open_response(metadata));
-            }
-        }
-
-        // One flight per native attachment occurrence: concurrent opens for the
-        // same attachment share one native open, spool and Access upload even
-        // when each carries a freshly sealed handle.
-        let flight_key = attachment_flight_key(
-            &self.host_id,
-            &scope.authority,
-            &instance,
-            &session.session_id,
-            device.as_str(),
-            &native_ref,
-        );
-        let flight = {
-            let mut flights = self
-                .attachment_flights
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match flights.get(&flight_key) {
-                Some(existing) => Arc::clone(existing),
-                None => {
-                    let flight = Arc::new(AttachmentFlight::new());
-                    flights.insert(flight_key.clone(), Arc::clone(&flight));
-                    self.metrics.flight_started();
-                    flight
-                }
-            }
-        };
-        let result = flight
-            .get_or_init(|| async {
-                self.materialize_attachment(
-                    device,
-                    channel_id,
-                    &scope.authority,
-                    &instance,
-                    &session,
-                    &open.attachment_ref,
-                    &native_ref,
-                    trace_id,
-                )
-                .await
-            })
-            .await
-            .clone();
-        {
-            let mut flights = self
-                .attachment_flights
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if flights
-                .get(&flight_key)
-                .is_some_and(|current| Arc::ptr_eq(current, &flight))
-            {
-                flights.remove(&flight_key);
-                self.metrics.flight_finished();
-            }
-        }
-        Ok(attachment_open_response(result?))
-    }
-
-    /// Return one attachment object, using the durable cache when possible.
-    #[allow(clippy::too_many_arguments)]
-    async fn materialize_attachment(
-        &self,
-        device: &DeviceId,
-        channel_id: &str,
-        authority: &str,
-        instance: &str,
-        session: &whalerein_proto::SessionKey,
-        attachment_ref: &str,
-        native_ref: &crate::NativeAttachmentRef,
-        trace_id: &str,
-    ) -> Result<whalerein_proto::AttachmentMetadata, (ErrorCode, String)> {
-        // The pre-flight lookup normally covers byte-bearing handles. Repeat it
-        // inside the flight so a concurrent winner that populated the cache in
-        // between is reused instead of uploading a duplicate.
-        if native_ref.bytes.is_some() {
-            let cache_key = attachment_cache_key(
-                &self.host_id,
-                authority,
-                instance,
-                &session.session_id,
-                device.as_str(),
-                native_ref,
-                native_ref.bytes.unwrap_or_default(),
-            );
-            if let Some(metadata) = self
-                .cached_attachment_for(
-                    authority,
-                    &cache_key,
-                    session,
-                    attachment_ref,
-                    device,
-                    trace_id,
-                )
-                .await?
-            {
-                return Ok(metadata);
-            }
-        }
-
-        let opened = self
-            .hub
-            .attachment_open(device, &session.session_id, native_ref)
-            .await
-            .map_err(hub_error)?;
-        let mut guard = OpenAttachmentGuard::new(Arc::clone(&self.hub), device, &opened.handle);
-        let cache_key = attachment_cache_key(
-            &self.host_id,
-            authority,
-            instance,
-            &session.session_id,
-            device.as_str(),
-            native_ref,
-            opened.size,
-        );
-        // A handle without native byte metadata only reveals the cache identity
-        // after the open. Close it immediately on a hit so no native handle
-        // outlives the request.
-        if let Some(metadata) = self
-            .cached_attachment_for(
-                authority,
-                &cache_key,
-                session,
-                attachment_ref,
-                device,
-                trace_id,
-            )
-            .await?
-        {
-            guard.close(false).await;
-            return Ok(metadata);
-        }
-        self.metrics.cache_miss();
-        let mut key = [0u8; 32];
-        let mut nonce = [0u8; 7];
-        crate::util::fill_random(&mut key);
-        crate::util::fill_random(&mut nonce);
-        let max_bytes = self.attachment_max_bytes.load(Ordering::Relaxed);
-        // Every fallible step stays inside this block. The guard is closed once
-        // after the block settles, on both the success and the error path.
-        let spooled = async {
-            let access = self.access().ok_or((
-                ErrorCode::Unavailable,
-                "attachment object transport is not configured".into(),
-            ))?;
-            // The declared size can come from the opened handle or the history
-            // entry. A zero value means unknown; the first pull's total size is
-            // the last trustworthy source before spooling starts.
-            let mut chunk = self
-                .hub
-                .attachment_pull(device, &opened.handle, 0, NATIVE_ATTACHMENT_CHUNK_BYTES)
-                .await
-                .map_err(hub_error)?;
-            let declared = if opened.size > 0 {
-                Some(opened.size)
-            } else {
-                native_ref.bytes.filter(|bytes| *bytes > 0)
-            };
-            let expected = declared.or_else(|| (chunk.total_size > 0).then_some(chunk.total_size));
-            if let Some(expected) = expected {
-                if expected > max_bytes {
-                    return Err((
-                        ErrorCode::PayloadTooLarge,
-                        "attachment exceeds the Host size limit".into(),
-                    ));
-                }
-            } else if !chunk.data.is_empty() {
-                return Err((
-                    ErrorCode::PayloadDigestMismatch,
-                    "attachment size is unknown".into(),
-                ));
-            }
-            // AAD is bound to the plaintext byte count Core will use. The
-            // expected count is verified against the spooled bytes below, so a
-            // wrong declaration can never produce a cacheable object.
-            let aad = attachment_aad(&nonce, expected.unwrap_or(0));
-            let mut spooler = crate::transport::attachment_spool::Spooler::create_in(
-                &self.spool_dir,
-                &key,
-                &nonce,
-                &aad,
-            )
-            .map_err(|_| (ErrorCode::Internal, "attachment spool failed".into()))?;
-            #[cfg(test)]
-            if self.spool_fail_next.swap(false, Ordering::SeqCst) {
-                spooler
-                    .fail_writes()
-                    .map_err(|_| (ErrorCode::Internal, "attachment spool failed".into()))?;
-            }
-            let mut plaintext_bytes = 0u64;
-            loop {
-                plaintext_bytes = plaintext_bytes
-                    .checked_add(chunk.data.len() as u64)
-                    .ok_or((ErrorCode::Internal, "attachment size overflow".into()))?;
-                if plaintext_bytes > max_bytes {
-                    return Err((
-                        ErrorCode::PayloadTooLarge,
-                        "attachment exceeds the Host size limit".into(),
-                    ));
-                }
-                spooler
-                    .push(&chunk.data)
-                    .map_err(|_| (ErrorCode::Internal, "attachment spool write failed".into()))?;
-                if chunk.final_chunk {
-                    break;
-                }
-                if chunk.data.is_empty() {
-                    return Err((ErrorCode::Internal, "attachment made no progress".into()));
-                }
-                let offset = chunk
-                    .offset
-                    .checked_add(chunk.data.len() as u64)
-                    .ok_or((ErrorCode::Internal, "attachment offset overflow".into()))?;
-                chunk = self
-                    .hub
-                    .attachment_pull(
-                        device,
-                        &opened.handle,
-                        offset,
-                        NATIVE_ATTACHMENT_CHUNK_BYTES,
-                    )
-                    .await
-                    .map_err(hub_error)?;
-            }
-            let spooled = spooler
-                .finish()
-                .map_err(|_| (ErrorCode::Internal, "attachment spool finish failed".into()))?;
-            if let Some(expected) = expected {
-                if spooled.plaintext_bytes != expected {
-                    return Err((
-                        ErrorCode::PayloadDigestMismatch,
-                        "attachment size does not match its declaration".into(),
-                    ));
-                }
-            }
-            Ok::<_, (ErrorCode, String)>((spooled, access))
-        }
-        .await;
-        guard.close(false).await;
-        let (spooled, access) = spooled?;
-        // Access, the returned metadata and the durable cache row share one
-        // effective expiry. Access rejects an expiry beyond its configured
-        // retention instead of silently shortening it.
-        let expires_at = crate::util::now_unix_ms() + self.attachment_ttl_ms;
-        // One stable key per attachment object. Access's wire field still calls
-        // this `partId`, but the Host models one object rather than a part.
-        let attachment_object_key = hex::encode(sha256_bytes(attachment_ref.as_bytes()));
-        let object = access
-            .upload_attachment_file(
-                spooled.file(),
-                spooled.ciphertext_bytes,
-                &spooled.ciphertext_sha256,
-                &self.host_id,
-                device.as_str(),
-                &session.session_id,
-                channel_id,
-                &attachment_object_key,
-                expires_at,
-                trace_id,
-                &self.identity,
-            )
-            .await
-            .map_err(|error| {
-                self.metrics.upload_failure(match error {
-                    AccessError::Transport(_) => UploadFailureReason::Transport,
-                    AccessError::Rejected { .. } | AccessError::InvalidBody => {
-                        UploadFailureReason::Rejected
-                    }
-                });
-                (
-                    ErrorCode::Unavailable,
-                    "attachment object upload failed".into(),
-                )
-            })?;
-        let _ = std::fs::remove_file(&spooled.path);
-        let plaintext_bytes = spooled.plaintext_bytes;
-        let metadata = whalerein_proto::AttachmentMetadata {
-            session: Some(session.clone()),
-            attachment_ref: attachment_ref.to_string(),
-            media_type: crate::transport::attachment_media::normalize_media_type(
-                &opened.media_type,
-            ),
-            name: opened.name,
-            size: plaintext_bytes,
-            policy: Some(attachment_policy(plaintext_bytes)),
-            transfer_id: hex::encode(crate::util::random_bytes(16)),
-            expires_at_unix_ms: expires_at,
-            object: Some(whalerein_proto::AttachmentObject {
-                object: Some(object),
-                key: key.to_vec(),
-                nonce: nonce.to_vec(),
-                plaintext_sha256: spooled.plaintext_sha256.to_vec(),
-                plaintext_bytes: spooled.plaintext_bytes,
-            }),
-        };
-        // The object is already uploaded and readable; failing to persist the
-        // cache entry only costs one future re-upload.
-        self.persist_attachment_object(
-            authority,
-            &cache_key,
-            device.as_str(),
-            &session.session_id,
-            &metadata,
-            &key,
-            expires_at,
-        );
-        Ok(metadata)
-    }
-
-    /// Load one durable cache entry, prove the Access object still exists and
-    /// restamp it for the current open.
-    ///
-    /// `404` and `409` are definitive deaths: the old Access object is deleted,
-    /// the local row is removed only if it still names that exact object, and
-    /// the caller re-materializes. Provider/network failures are retried a
-    /// bounded number of times and then fail closed with `Unavailable`; a
-    /// transient outage must never be converted into serving a stale reference.
-    #[allow(clippy::too_many_arguments)]
-    async fn cached_attachment_for(
-        &self,
-        authority: &str,
-        cache_key: &str,
-        session: &whalerein_proto::SessionKey,
-        attachment_ref: &str,
-        device: &DeviceId,
-        trace_id: &str,
-    ) -> Result<Option<whalerein_proto::AttachmentMetadata>, (ErrorCode, String)> {
-        let mut metadata = match self.cached_attachment(authority, cache_key) {
-            AttachmentCacheLookup::Hit(metadata) => *metadata,
-            AttachmentCacheLookup::Dead { object_id, reason } => {
-                self.evict_dead_attachment(
-                    authority,
-                    cache_key,
-                    object_id.as_deref(),
-                    device,
-                    trace_id,
-                    reason,
-                )
-                .await;
-                return Ok(None);
-            }
-            AttachmentCacheLookup::Miss => return Ok(None),
-        };
-        let Some(object_id) = metadata
-            .object
-            .as_ref()
-            .and_then(|object| object.object.as_ref())
-            .map(|reference| reference.object_id.clone())
-            .filter(|object_id| !object_id.is_empty())
-        else {
-            self.evict_dead_attachment(
-                authority,
-                cache_key,
-                None,
-                device,
-                trace_id,
-                "missing object reference",
-            )
-            .await;
-            return Ok(None);
-        };
-        if let Some(access) = self.access() {
-            let outcome = self
-                .verify_attachment_with_cache(&access, &object_id, device, trace_id)
-                .await?;
-            match outcome {
-                VerifyOutcome::Found => {}
-                VerifyOutcome::Missing => {
-                    self.evict_dead_attachment(
-                        authority,
-                        cache_key,
-                        Some(&object_id),
-                        device,
-                        trace_id,
-                        "verify missing",
-                    )
-                    .await;
-                    return Ok(None);
-                }
-                VerifyOutcome::Mismatch => {
-                    self.evict_dead_attachment(
-                        authority,
-                        cache_key,
-                        Some(&object_id),
-                        device,
-                        trace_id,
-                        "verify mismatch",
-                    )
-                    .await;
-                    return Ok(None);
-                }
-            }
-        }
-        // Core rejects metadata whose session or reference differs from the
-        // request, and a fresh history read always carries a fresh sealed
-        // reference.
-        metadata.session = Some(session.clone());
-        metadata.attachment_ref = attachment_ref.to_string();
-        // A row written by an older build may carry an empty or parameterized
-        // media type. Normalize on the way out too so a cache hit can never
-        // reproduce the permanent Core failure.
-        metadata.media_type =
-            crate::transport::attachment_media::normalize_media_type(&metadata.media_type);
-        self.metrics.cache_hit();
-        Ok(Some(metadata))
-    }
-
-    /// Verify one object once per short TTL window, with bounded retries for
-    /// transport and 5xx failures.
-    async fn verify_attachment_with_cache(
-        &self,
-        access: &crate::transport::access::AccessClient,
-        object_id: &str,
-        device: &DeviceId,
-        trace_id: &str,
-    ) -> Result<VerifyOutcome, (ErrorCode, String)> {
-        let now = crate::util::now_unix_ms();
-        if let Some(outcome) = self.verify_cache.get(object_id, now) {
-            return Ok(outcome);
-        }
-        let mut last_error = None;
-        for attempt in 0..3 {
-            match access
-                .verify_attachment_object(
-                    object_id,
-                    &self.host_id,
-                    device.as_str(),
-                    trace_id,
-                    &self.identity,
-                )
-                .await
-            {
-                Ok(outcome) => {
-                    match outcome {
-                        VerifyOutcome::Found => self.metrics.verify_found(),
-                        VerifyOutcome::Missing | VerifyOutcome::Mismatch => {
-                            self.metrics.verify_missing()
-                        }
-                    }
-                    self.verify_cache
-                        .insert(object_id, outcome, crate::util::now_unix_ms());
-                    return Ok(outcome);
-                }
-                Err(error) => {
-                    last_error = Some(error);
-                    if attempt < 2 {
-                        tokio::time::sleep(std::time::Duration::from_millis(
-                            50 * (attempt as u64 + 1),
-                        ))
-                        .await;
-                    }
-                }
-            }
-        }
-        let label = last_error
-            .as_ref()
-            .map(Self::access_error_label)
-            .unwrap_or("unknown");
-        self.metrics.verify_error();
-        logging::warn(
-            LogFields::new("attachment", "verify_failed_closed")
-                .with_error_code("attachment_verify_unavailable"),
-            &format!(
-                "attachment verify failed closed object={} class={label}",
-                Self::object_label(object_id)
-            ),
-        );
-        Err((
-            ErrorCode::Unavailable,
-            "attachment object verification is unavailable".into(),
-        ))
-    }
-
-    /// Delete one dead cache object and its local row.
-    ///
-    /// The Access delete is best effort: a concurrent cleanup may already have
-    /// removed the object, and a provider failure must not stop the local row
-    /// from being dropped so the next open re-materializes.
-    #[allow(clippy::too_many_arguments)]
-    async fn evict_dead_attachment(
-        &self,
-        authority: &str,
-        cache_key: &str,
-        object_id: Option<&str>,
-        device: &DeviceId,
-        trace_id: &str,
-        reason: &str,
-    ) {
-        if let Some(object_id) = object_id.filter(|object_id| !object_id.is_empty()) {
-            self.metrics.reupload();
-            // A verify-derived negative result is exactly what suppresses an
-            // immediate second verify of a still-referenced dead object. Only
-            // other evictions (corrupt row, explicit invalidation) forget it.
-            if !matches!(reason, "verify missing" | "verify mismatch") {
-                self.verify_cache.invalidate(object_id);
-            }
-            if let Some(access) = self.access() {
-                if let Err(error) = access
-                    .delete_attachment_object(
-                        object_id,
-                        &self.host_id,
-                        device.as_str(),
-                        trace_id,
-                        &self.identity,
-                    )
-                    .await
-                {
-                    logging::warn(
-                        LogFields::new("attachment", "object_delete_failed")
-                            .with_error_code("attachment_object_delete_failed"),
-                        &format!(
-                            "attachment delete failed object={} class={}",
-                            Self::object_label(object_id),
-                            Self::access_error_label(&error)
-                        ),
-                    );
-                }
-            }
-        }
-        // Conditional on the exact object generation: a verify result for an
-        // old object must never delete a row another open just wrote.
-        let deleted = match object_id.filter(|object_id| !object_id.is_empty()) {
-            Some(object_id) => self
-                .hub
-                .store()
-                .delete_attachment_object_versioned(authority, cache_key, object_id)
-                .unwrap_or(false),
-            None => self
-                .hub
-                .store()
-                .delete_attachment_object(authority, cache_key)
-                .is_ok(),
-        };
-        logging::info(
-            LogFields::new("attachment", "cache_evicted"),
-            &format!(
-                "attachment cache evicted key={} object={} reason={reason} deleted={deleted}",
-                Self::cache_key_label(cache_key),
-                object_id.map(Self::object_label).unwrap_or_default()
-            ),
-        );
-    }
-
-    fn cached_attachment(&self, authority: &str, cache_key: &str) -> AttachmentCacheLookup {
-        let store = self.hub.store();
-        let now = crate::util::now_unix_ms();
-        let row = match store.attachment_object(authority, cache_key, now) {
-            Ok(Some(row)) => row,
-            Ok(None) => return AttachmentCacheLookup::Miss,
-            Err(error) => {
-                logging::warn(
-                    LogFields::new("attachment", "cache_read_failed")
-                        .with_error_code("attachment_cache_read_failed"),
-                    &format!(
-                        "attachment cache read failed key={} error={error}",
-                        Self::cache_key_label(cache_key)
-                    ),
-                );
-                return AttachmentCacheLookup::Miss;
-            }
-        };
-        let object_id = Some(row.object_id.clone()).filter(|object_id| !object_id.is_empty());
-        let key = match crate::transport::attachment_object::open_key(
-            &self.identity,
-            cache_key,
-            &row.key_sealed,
-        ) {
-            Ok(key) => key,
-            Err(_) => {
-                return AttachmentCacheLookup::Dead {
-                    object_id,
-                    reason: "sealed key",
-                };
-            }
-        };
-        let metadata = match crate::transport::attachment_object::open_metadata(
-            &self.identity,
-            cache_key,
-            &row.object_id,
-            &row.metadata,
-            key,
-        ) {
-            Ok(metadata) => metadata,
-            Err(_) => {
-                return AttachmentCacheLookup::Dead {
-                    object_id,
-                    reason: "sealed metadata",
-                };
-            }
-        };
-        // The row lifetime and the referenced Access object lifetime are
-        // normally identical. Re-check the reference itself so a row written by
-        // an older version can never hand out an already expired object.
-        let payload_expires_at = metadata
-            .object
-            .as_ref()
-            .and_then(|object| object.object.as_ref())
-            .map(|reference| reference.expires_at_unix_ms);
-        let payload_expired = payload_expires_at.is_none_or(|expires| expires <= now);
-        if metadata.expires_at_unix_ms <= now || payload_expired {
-            return AttachmentCacheLookup::Dead {
-                object_id,
-                reason: "expired",
-            };
-        }
-        // A cache hit that leaves the client less than the safety margin has no
-        // usable download budget. Re-materialize now instead of handing out an
-        // object that expires mid-fetch.
-        let remaining = row
-            .expires_at_unix_ms
-            .min(metadata.expires_at_unix_ms)
-            .min(payload_expires_at.unwrap_or(i64::MAX))
-            .saturating_sub(now);
-        if remaining <= self.attachment_min_remaining_ms {
-            return AttachmentCacheLookup::Dead {
-                object_id,
-                reason: "near expiry",
-            };
-        }
-        AttachmentCacheLookup::Hit(Box::new(metadata))
-    }
-
-    /// Stable, bounded log label for one cache key. The raw key is a digest of
-    /// native identifiers and never appears in logs.
-    fn cache_key_label(cache_key: &str) -> String {
-        hex::encode(&sha256_bytes(cache_key.as_bytes())[..8])
-    }
-
-    /// Bounded log label for one Access object id.
-    fn object_label(object_id: &str) -> String {
-        object_id.chars().take(16).collect()
-    }
-
-    /// A stable, identifier-free label for one failed verify attempt. The raw
-    /// transport error can contain the provider URL, so only its class is logged.
-    fn access_error_label(error: &crate::transport::access::AccessError) -> &'static str {
-        use crate::transport::access::AccessError;
-        match error {
-            AccessError::Transport(_) => "transport",
-            AccessError::Rejected { .. } => "rejected",
-            AccessError::InvalidBody => "invalid body",
-        }
-    }
-
-    /// Run one attachment maintenance pass with an injected clock.
-    ///
-    /// The background loop calls this hourly; tests and operational tooling can
-    /// call it directly with a deterministic `now`.
-    pub async fn run_attachment_maintenance_at(&self, now_unix_ms: i64) {
-        attachment_maintenance_once(&self.hub, now_unix_ms, &self.metrics, false).await;
-    }
-
-    /// Test-only: make the next spool write fail like a full disk.
-    #[cfg(test)]
-    pub(crate) fn fail_next_spool_writes(&self) {
-        self.spool_fail_next.store(true, Ordering::SeqCst);
-    }
-
-    /// Test-only: lower the local admission limit without touching the
-    /// process environment (which is shared by parallel tests).
-    #[cfg(test)]
-    pub(crate) fn set_attachment_max_bytes_for_test(&self, max_bytes: u64) {
-        self.attachment_max_bytes.store(max_bytes, Ordering::SeqCst);
-    }
-
-    /// Delete every cached object bound to one conversation and, when any
-    /// cached row was actually removed, fence the scope at Access.
-    ///
-    /// Called when a session is deleted or revoked and when inventory
-    /// visibility or shared-store consent is lost. Object deletion and fence
-    /// are both best effort with structured logging; the local rows are always
-    /// removed first so a dead scope is never served from this Host again.
-    ///
-    /// The fence is conditional on this call having removed at least one row.
-    /// A session with no cached objects has nothing to protect: the caller is
-    /// often an `attachment_open` for an unknown or unauthorized session id,
-    /// and fencing those would let any reader create one indefinite Access
-    /// fence row per arbitrary id. When rows do exist, the local delete decides
-    /// the fence even if the Access object delete failed, because the row is
-    /// gone from this Host either way.
-    pub async fn delete_session_attachments(&self, session_id: &str) -> usize {
-        let Some(binding) = self.hub.authority() else {
-            return 0;
-        };
-        let authority = binding.authority.as_str();
-        let rows = self
-            .hub
-            .store()
-            .attachment_objects_for_session(authority, session_id)
-            .unwrap_or_default();
-        let removed = self.purge_attachment_rows(&rows).await;
-        if removed > 0 {
-            self.fence_attachment_scope(session_id).await;
-            logging::info(
-                LogFields::new("attachment", "scope_released"),
-                &format!(
-                    "attachment scope released session={} rows={removed}",
-                    Self::cache_key_label(session_id)
-                ),
-            );
-        }
-        removed
-    }
-
-    /// Delete every cached object bound to one device, used when a grant is
-    /// revoked.
-    ///
-    /// Only the revoked device's rows and Access objects are released. The
-    /// shared conversation scope is deliberately left unfenced: Access commits
-    /// the grant revocation before notifying this Host and enforces ownership
-    /// per object, so fencing the scope would add no protection for the revoked
-    /// device while invalidating other devices' cached objects in the same
-    /// conversation.
-    pub async fn delete_device_attachments(&self, device_id: &str) -> usize {
-        let Some(binding) = self.hub.authority() else {
-            return 0;
-        };
-        let removed = purge_device_attachments_with(
-            &self.hub,
-            &binding.authority,
-            self.access().as_ref(),
-            &self.identity,
-            &self.host_id,
-            device_id,
-            &self.verify_cache,
-        )
-        .await;
-        if removed > 0 {
-            logging::info(
-                LogFields::new("attachment", "device_released"),
-                &format!(
-                    "attachment device released device={} rows={removed}",
-                    Self::cache_key_label(device_id)
-                ),
-            );
-        }
-        removed
-    }
-
-    async fn purge_attachment_rows(&self, rows: &[crate::store::AttachmentObjectRow]) -> usize {
-        let Some(binding) = self.hub.authority() else {
-            return 0;
-        };
-        purge_attachment_rows_with(
-            &self.hub,
-            &binding.authority,
-            self.access().as_ref(),
-            &self.identity,
-            &self.host_id,
-            rows,
-            &self.verify_cache,
-        )
-        .await
-    }
-
-    async fn fence_attachment_scope(&self, scope: &str) {
-        let Some(access) = self.access() else {
-            return;
-        };
-        if let Err(error) = access
-            .fence_attachment_scope(&self.host_id, scope, &self.identity)
-            .await
-        {
-            logging::warn(
-                LogFields::new("attachment", "fence_failed")
-                    .with_error_code("attachment_fence_failed"),
-                &format!(
-                    "attachment fence failed scope={} class={}",
-                    Self::cache_key_label(scope),
-                    Self::access_error_label(&error)
-                ),
-            );
-        }
-    }
-
-    /// Drop one durable attachment object cache entry.
-    ///
-    /// This is the single invalidation path for a cache entry that may no
-    /// longer be trustworthy. It is deliberately narrow: it only removes the
-    /// Host's local row; it never deletes the Access/COS object, because a
-    /// second device may still be reading it or a retry may still be in
-    /// flight.
-    ///
-    /// [`cached_attachment_for`](Self::cached_attachment_for) calls this after
-    /// the provider-backed verify route answers `404`. That route proves the
-    /// object is gone without presigning a download, so the next open
-    /// re-materializes it.
-    ///
-    /// Returns `false` only when the Host has no active authority or the store
-    /// rejected the delete.
-    pub fn invalidate_attachment_cache(&self, cache_key: &str) -> bool {
-        let Some(binding) = self.hub.authority() else {
-            return false;
-        };
-        let authority = binding.authority.as_str();
-        if let Ok(Some(row)) =
-            self.hub
-                .store()
-                .attachment_object(authority, cache_key, crate::util::now_unix_ms())
-        {
-            if !row.object_id.is_empty() {
-                self.verify_cache.invalidate(&row.object_id);
-            }
-        }
-        self.invalidate_attachment_cache_at(authority, cache_key, None)
-    }
-
-    /// Delete one local cache row, optionally only when it still names the
-    /// expected Access object generation.
-    fn invalidate_attachment_cache_at(
-        &self,
-        authority: &str,
-        cache_key: &str,
-        object_id: Option<&str>,
-    ) -> bool {
-        match object_id.filter(|object_id| !object_id.is_empty()) {
-            Some(object_id) => self
-                .hub
-                .store()
-                .delete_attachment_object_versioned(authority, cache_key, object_id)
-                .unwrap_or(false),
-            None => self
-                .hub
-                .store()
-                .delete_attachment_object(authority, cache_key)
-                .is_ok(),
-        }
-    }
-
-    /// Test-only: expire one cache row without waiting for its real TTL.
-    #[cfg(test)]
-    pub(crate) fn set_attachment_cache_expiry(
-        &self,
-        authority: &str,
-        cache_key: &str,
-        expires_at_unix_ms: i64,
-    ) {
-        let _ =
-            self.hub
-                .store()
-                .set_attachment_object_expiry(authority, cache_key, expires_at_unix_ms);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn persist_attachment_object(
-        &self,
-        authority: &str,
-        cache_key: &str,
-        device_id: &str,
-        session_id: &str,
-        metadata: &whalerein_proto::AttachmentMetadata,
-        key: &[u8; 32],
-        expires_at_unix_ms: i64,
-    ) {
-        let object_id = metadata
-            .object
-            .as_ref()
-            .and_then(|object| object.object.as_ref())
-            .map(|reference| reference.object_id.clone())
-            .unwrap_or_default();
-        let sealed = match crate::transport::attachment_object::seal_metadata(
-            &self.identity,
-            cache_key,
-            &object_id,
-            metadata,
-        ) {
-            Ok(sealed) => sealed,
-            Err(_) => {
-                logging::warn(
-                    LogFields::new("attachment", "metadata_seal_failed")
-                        .with_error_code("attachment_metadata_unavailable"),
-                    &format!(
-                        "attachment cache metadata seal failed key={}",
-                        Self::cache_key_label(cache_key)
-                    ),
-                );
-                return;
-            }
-        };
-        let row = crate::store::AttachmentObjectRow {
-            cache_key: cache_key.to_string(),
-            object_id,
-            device_id: device_id.to_string(),
-            session_id: session_id.to_string(),
-            metadata: sealed,
-            key_sealed: crate::transport::attachment_object::seal_key(
-                &self.identity,
-                cache_key,
-                key,
-            ),
-            expires_at_unix_ms,
-        };
-        let _ = self.hub.store().upsert_attachment_object(authority, &row);
-    }
-
     async fn operation(
         &self,
         request: &HostRequest,
@@ -5158,7 +2986,7 @@ impl HostRouter {
                         .result
                         .clone()
                         .and_then(|value| serde_json::from_value(value).ok())
-                        .unwrap_or(crate::ModelCatalog { models: Vec::new() });
+                        .unwrap_or_default();
                     return Ok(ResponsePayload {
                         payload: Some(response_payload::Payload::ModelCatalog(model_catalog(
                             catalog,
@@ -5565,30 +3393,33 @@ impl HostRouter {
 }
 
 fn model_catalog(catalog: crate::ModelCatalog) -> whalerein_proto::ModelCatalog {
-    let models = catalog
-        .models
-        .into_iter()
-        .map(|model| whalerein_proto::ModelEntry {
-            id: model.id,
-            name: model.label,
-            efforts: model
-                .efforts
-                .into_iter()
-                .map(|effort| whalerein_proto::ModelEffort {
-                    name: effort.clone(),
-                    id: effort,
-                })
-                .collect(),
-            default_effort: model.default_effort.unwrap_or_default(),
-        })
-        .collect();
     whalerein_proto::ModelCatalog {
         default_selection: None,
-        groups: vec![whalerein_proto::ModelProvider {
-            id: "synthetic".into(),
-            name: "Synthetic".into(),
-            models,
-        }],
+        groups: catalog
+            .groups
+            .into_iter()
+            .map(|group| whalerein_proto::ModelProvider {
+                id: group.id,
+                name: group.name,
+                models: group
+                    .models
+                    .into_iter()
+                    .map(|model| whalerein_proto::ModelEntry {
+                        id: model.id,
+                        name: model.label,
+                        efforts: model
+                            .efforts
+                            .into_iter()
+                            .map(|effort| whalerein_proto::ModelEffort {
+                                name: effort.clone(),
+                                id: effort,
+                            })
+                            .collect(),
+                        default_effort: model.default_effort.unwrap_or_default(),
+                    })
+                    .collect(),
+            })
+            .collect(),
         failures: Vec::new(),
         effect_scope: "source".into(),
         complete: true,
@@ -5819,7 +3650,7 @@ fn event_batch(
 
 struct WatchContext {
     registry: Arc<ChannelRegistry>,
-    outbox: mpsc::UnboundedSender<Outbound>,
+    outbox: Outbox,
     channel: Arc<SecureChannel>,
     host_id: String,
     device_id: String,
@@ -6007,11 +3838,14 @@ async fn run_watch(
                 envelope,
             }
         };
-        if outbox.send(outbound).is_err() {
-            return false;
+        match outbox.send(outbound) {
+            Ok(true) => {
+                registry.note_watch_delivery(&watch_id, created_at);
+                true
+            }
+            Ok(false) => true,
+            Err(()) => false,
         }
-        registry.note_watch_delivery(&watch_id, created_at);
-        true
     };
     loop {
         tokio::select! {

@@ -10,6 +10,8 @@ import time
 
 import pytest
 
+from environment import wait
+
 pytestmark = pytest.mark.storage
 
 
@@ -114,7 +116,7 @@ def test_ac07_hard_expiry_denies_a_late_fetch(scenario, paired_device):
         assert status == 204, body
         status, _, body = directory.finish(bearer, reservation["objectId"], payload)
         assert status == 200, body
-        time.sleep(2.2)
+        wait(lambda: time.time_ns() // 1_000_000 >= expires, timeout=5)
         status, _, body = directory.fetch(bearer, reservation["objectId"])
         assert status == 410, body
         assert json.loads(body)["code"] == "expired"

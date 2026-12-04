@@ -13,7 +13,7 @@ import WhaleReinMobile
 @MainActor
 final class LiveSessionService: SessionService {
     private let coreHandle: CoreHandle
-    var core: MobileCore { coreHandle.core }
+    private var core: MobileCore { coreHandle.core }
     let instanceId: String
     let appVersion: String
 
@@ -36,7 +36,17 @@ final class LiveSessionService: SessionService {
         qos: .default
     )
 
-    private final class CoreHandle {
+    private nonisolated static let callQueue = DispatchQueue(
+        label: "com.whalerein.ios.core-calls",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    private nonisolated static let eventQueue = DispatchQueue(
+        label: "com.whalerein.ios.core-events",
+        qos: .utility
+    )
+
+    private final class CoreHandle: @unchecked Sendable {
         // The owning retain is released on the lifecycle queue because the
         // final UniFFI release can join the Rust runtime thread.
         private let reference: Unmanaged<MobileCore>
@@ -64,34 +74,34 @@ final class LiveSessionService: SessionService {
         secretStore: @escaping @Sendable () throws -> any SecretStore
     ) async throws -> LiveSessionService {
         do {
-            let core: MobileCore = try await withCheckedThrowingContinuation { continuation in
+            let handle: CoreHandle = try await withCheckedThrowingContinuation { continuation in
                 coreQueue.async {
                     continuation.resume(with: Result {
                         let store = try secretStore()
                         if let diagnosticSink {
-                            return try MobileCore.newWithDiagnosticSink(
+                            return try CoreHandle(MobileCore.newWithDiagnosticSink(
                                 configPath: configPath.path,
                                 secretStore: store,
                                 appVersion: appVersion,
                                 sink: diagnosticSink
-                            )
+                            ))
                         }
-                        return try MobileCore(
+                        return try CoreHandle(MobileCore(
                             configPath: configPath.path,
                             secretStore: store,
                             appVersion: appVersion
-                        )
+                        ))
                     })
                 }
             }
-            return LiveSessionService(core: core, appVersion: appVersion, instanceId: instanceId)
+            return LiveSessionService(coreHandle: handle, appVersion: appVersion, instanceId: instanceId)
         } catch let error as MobileError {
             throw SessionServiceError(Self.map(error: error))
         }
     }
 
-    private init(core: MobileCore, appVersion: String, instanceId: String) {
-        self.coreHandle = CoreHandle(core)
+    private init(coreHandle: CoreHandle, appVersion: String, instanceId: String) {
+        self.coreHandle = coreHandle
         self.instanceId = instanceId
         self.appVersion = appVersion
         self.eventPump = startEventPump()
@@ -99,6 +109,12 @@ final class LiveSessionService: SessionService {
 
     deinit {
         eventPump?.cancel()
+        for continuation in continuations.values {
+            continuation.finish()
+        }
+        for waiter in pairingWaiters.values {
+            waiter.resume(throwing: CancellationError())
+        }
     }
 
     // MARK: - Event stream
@@ -116,13 +132,16 @@ final class LiveSessionService: SessionService {
     }
 
     private func startEventPump() -> Task<Void, Never> {
-        let core = self.core
-        return Task.detached(priority: .utility) { [weak self, core] in
+        let handle = coreHandle
+        return Task(priority: .utility) { [weak self] in
             while !Task.isCancelled {
-                guard self != nil else { return }
-                let events = core.pollEvents(timeoutMs: 500)
-                if events.isEmpty { continue }
-                await self?.ingest(events)
+                let events = await withCheckedContinuation { continuation in
+                    Self.eventQueue.async {
+                        continuation.resume(returning: handle.core.pollEvents(timeoutMs: 500))
+                    }
+                }
+                guard !Task.isCancelled, let self else { return }
+                if !events.isEmpty { await self.ingest(events) }
             }
         }
     }
@@ -146,8 +165,7 @@ final class LiveSessionService: SessionService {
         switch event {
         case .pairingFinished(let hostId, let code):
             let outcome = PairingOutcome(hostId: hostId, code: code)
-            lastPairingOutcome = outcome
-            resumePairingWaiters(with: outcome)
+            deliverPairingOutcome(outcome)
             return
         case .pairingPrompt:
             return
@@ -342,8 +360,7 @@ final class LiveSessionService: SessionService {
 
     func pairingStart(invitation: String) async throws -> PairingPrompt {
         lastPairingOutcome = nil
-        let core = self.core
-        let view = try await call { try core.pairingStart(invitation: invitation) }
+        let view = try await call { core in try core.pairingStart(invitation: invitation) }
         guard let accessURL = URL(string: view.accessUrl) else {
             throw SessionServiceError(.invalidInvitation)
         }
@@ -359,8 +376,7 @@ final class LiveSessionService: SessionService {
     }
 
     func pairingDecide(approved: Bool, expectedFingerprint: String?) async throws {
-        let core = self.core
-        try await call {
+        try await call { core in
             try core.pairingDecide(approved: approved, expectedFingerprint: expectedFingerprint)
         }
         guard approved else { return }
@@ -371,14 +387,13 @@ final class LiveSessionService: SessionService {
     }
 
     func pairingCancel() async {
-        let core = self.core
-        _ = try? await call { core.pairingCancel() }
+        _ = try? await call { core in core.pairingCancel() }
         let outcome = PairingOutcome(hostId: nil, code: "cancelled")
-        lastPairingOutcome = outcome
-        resumePairingWaiters(with: outcome)
+        deliverPairingOutcome(outcome)
     }
 
     private func awaitPairingOutcome(timeout: Duration) async throws -> PairingOutcome {
+        try Task.checkCancellation()
         if let outcome = lastPairingOutcome {
             lastPairingOutcome = nil
             return outcome
@@ -387,20 +402,30 @@ final class LiveSessionService: SessionService {
         let timeoutTask = Task { [weak self] in
             try? await Task.sleep(for: timeout)
             guard !Task.isCancelled else { return }
-            self?.failPairingWaiter(id)
+            self?.failPairingWaiter(id, with: SessionServiceError(.timeout))
         }
         defer { timeoutTask.cancel() }
-        return try await withCheckedThrowingContinuation { continuation in
-            pairingWaiters[id] = continuation
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                pairingWaiters[id] = continuation
+            }
+        } onCancel: { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.failPairingWaiter(id, with: CancellationError())
+            }
         }
     }
 
-    private func failPairingWaiter(_ id: UUID) {
-        guard let continuation = pairingWaiters.removeValue(forKey: id) else { return }
-        continuation.resume(throwing: SessionServiceError(.timeout))
+    private func failPairingWaiter(_ id: UUID, with error: any Error) {
+        pairingWaiters.removeValue(forKey: id)?.resume(throwing: error)
     }
 
-    private func resumePairingWaiters(with outcome: PairingOutcome) {
+    private func deliverPairingOutcome(_ outcome: PairingOutcome) {
+        guard !pairingWaiters.isEmpty else {
+            lastPairingOutcome = outcome
+            return
+        }
         let waiters = pairingWaiters
         pairingWaiters.removeAll()
         for continuation in waiters.values {
@@ -411,8 +436,7 @@ final class LiveSessionService: SessionService {
     // MARK: - Hosts and sessions
 
     func hosts() async throws -> [HostSummary] {
-        let core = self.core
-        let hosts = try await call { try core.hosts() }
+        let hosts = try await call { core in try core.hosts() }
         return hosts.map { host in
             HostSummary(
                 hostId: host.hostId,
@@ -429,9 +453,8 @@ final class LiveSessionService: SessionService {
     }
 
     func sessions(hostId: String) async throws -> [SessionSummary] {
-        let core = self.core
         do {
-            let sessions = try await call { try core.sessions(hostId: hostId) }
+            let sessions = try await call { core in try core.sessions(hostId: hostId) }
             return sessions.map(Self.map(session:))
         } catch let error as SessionServiceError
             where error.code == .timeout || error.code == .unavailable || error.code == .hostOffline {
@@ -445,14 +468,12 @@ final class LiveSessionService: SessionService {
     }
 
     func cachedSessions(hostId: String) async throws -> [SessionSummary] {
-        let core = self.core
-        let sessions = try await call { try core.cachedSessions(hostId: hostId) }
+        let sessions = try await call { core in try core.cachedSessions(hostId: hostId) }
         return sessions.map(Self.map(session:))
     }
 
     func capabilities(hostId: String, sessionId: String) async throws -> SessionCapabilities {
-        let core = self.core
-        let sessions = try await call { try core.sessions(hostId: hostId) }
+        let sessions = try await call { core in try core.sessions(hostId: hostId) }
         guard let summary = sessions.first(where: { $0.sessionId == sessionId }) else {
             throw SessionServiceError(.unavailable)
         }
@@ -462,7 +483,7 @@ final class LiveSessionService: SessionService {
         } else {
             // The Source did not report capabilities on the summary. Ask Core
             // directly; it fails with `unavailable` instead of inventing them.
-            view = try await call { try core.capabilities(hostId: hostId, sessionId: sessionId) }
+            view = try await call { core in try core.capabilities(hostId: hostId, sessionId: sessionId) }
         }
         return Self.map(capabilities: view, running: summary.running)
     }
@@ -475,12 +496,11 @@ final class LiveSessionService: SessionService {
         let previous = watchTransition
         activeWatch = nil
         activeGeneration = nil
-        let core = self.core
         let transition = Task {
             defer { if watchRequest == request { watchTransition = nil } }
             _ = try? await previous?.value
             guard watchRequest == request else { throw CancellationError() }
-            let generation = try await call {
+            let generation = try await call { core in
                 try core.startWatch(
                     hostId: hostId,
                     sessionId: sessionId,
@@ -504,11 +524,10 @@ final class LiveSessionService: SessionService {
         let previous = watchTransition
         activeWatch = nil
         activeGeneration = nil
-        let core = self.core
         watchTransition = Task {
             defer { if watchRequest == request { watchTransition = nil } }
             _ = try? await previous?.value
-            try await call { core.stopWatch() }
+            try await call { core in core.stopWatch() }
         }
     }
 
@@ -524,9 +543,8 @@ final class LiveSessionService: SessionService {
         text: String,
         delivery: DeliveryChoice
     ) async throws -> CommandReceipt {
-        let core = self.core
         let bindingDelivery = Self.map(delivery: delivery)
-        let view = try await call {
+        let view = try await call { core in
             try core.send(
                 hostId: hostId,
                 sessionId: sessionId,
@@ -538,16 +556,14 @@ final class LiveSessionService: SessionService {
     }
 
     func stop(hostId: String, sessionId: String) async throws -> CommandReceipt {
-        let core = self.core
-        let view = try await call { try core.stop(hostId: hostId, sessionId: sessionId) }
+        let view = try await call { core in try core.stop(hostId: hostId, sessionId: sessionId) }
         return Self.map(command: view, delivery: nil)
     }
 
     // MARK: - Pending queue
 
     func pendingQueue(hostId: String, sessionId: String) async throws -> QueueSnapshot {
-        let core = self.core
-        let view = try await call {
+        let view = try await call { core in
             try core.pendingQueue(hostId: hostId, sessionId: sessionId)
         }
         return Self.map(queue: view)
@@ -560,9 +576,8 @@ final class LiveSessionService: SessionService {
         action: QueueAction,
         text: String
     ) async throws -> QueueMutation {
-        let core = self.core
         let bindingAction = Self.map(queueAction: action)
-        let view = try await call {
+        let view = try await call { core in
             try core.updatePendingQueue(
                 hostId: hostId,
                 sessionId: sessionId,
@@ -595,38 +610,33 @@ final class LiveSessionService: SessionService {
     // MARK: - Wait
 
     func beginWait(hostId: String, sessionId: String, timeoutMs: UInt64) async throws -> String {
-        let core = self.core
-        return try await call {
+        return try await call { core in
             try core.beginWait(hostId: hostId, sessionId: sessionId, timeoutMs: timeoutMs)
         }
     }
 
     func takeWaitResult(waitId: String, waitMs: UInt64) async throws -> WaitResult? {
-        let core = self.core
-        let view = try await call {
+        let view = try await call { core in
             try core.takeWaitResult(waitId: waitId, waitMs: waitMs)
         }
         return view.map(Self.map(wait:))
     }
 
     func cancelWait(waitId: String) async throws -> Bool {
-        let core = self.core
-        return try await call { try core.cancelWait(waitId: waitId) }
+        return try await call { core in try core.cancelWait(waitId: waitId) }
     }
 
     // MARK: - Questions
 
     func listQuestions(hostId: String, sessionId: String, cursor: String) async throws -> QuestionPage {
-        let core = self.core
-        let page = try await call {
+        let page = try await call { core in
             try core.listQuestions(hostId: hostId, sessionId: sessionId, cursor: cursor)
         }
         return Self.map(page: page)
     }
 
     func question(hostId: String, sessionId: String, batchId: String) async throws -> QuestionBatch {
-        let core = self.core
-        let batch = try await call {
+        let batch = try await call { core in
             try core.getQuestion(hostId: hostId, sessionId: sessionId, batchId: batchId)
         }
         return Self.map(questionBatch: batch)
@@ -638,10 +648,9 @@ final class LiveSessionService: SessionService {
         batch: QuestionBatch,
         answers: [QuestionAnswer]
     ) async throws -> CommandReceipt {
-        let core = self.core
         let bindingBatch = Self.map(questionBatch: batch)
         let bindingAnswers = answers.map(Self.map(answer:))
-        let view = try await call {
+        let view = try await call { core in
             try core.answerQuestion(
                 hostId: hostId,
                 sessionId: sessionId,
@@ -657,8 +666,7 @@ final class LiveSessionService: SessionService {
         sessionId: String,
         commandId: String
     ) async throws -> Bool {
-        let core = self.core
-        return try await call {
+        return try await call { core in
             try core.cancelQuestionAnswer(
                 hostId: hostId,
                 sessionId: sessionId,
@@ -672,8 +680,7 @@ final class LiveSessionService: SessionService {
         sessionId: String,
         commandId: String
     ) async throws -> QuestionCancelReceipt {
-        let core = self.core
-        let view = try await call {
+        let view = try await call { core in
             try core.requestQuestionAnswerCancel(
                 hostId: hostId,
                 sessionId: sessionId,
@@ -689,14 +696,12 @@ final class LiveSessionService: SessionService {
     // MARK: - Approvals
 
     func approvals(hostId: String, sessionId: String) async throws -> [Approval] {
-        let core = self.core
-        let approvals = try await call { try core.approvals(hostId: hostId, sessionId: sessionId) }
+        let approvals = try await call { core in try core.approvals(hostId: hostId, sessionId: sessionId) }
         return approvals.map(Self.map(approval:))
     }
 
     func approval(hostId: String, approvalId: String) async throws -> Approval {
-        let core = self.core
-        let view = try await call {
+        let view = try await call { core in
             try core.getApproval(hostId: hostId, approvalId: approvalId)
         }
         return Self.map(approval: view)
@@ -710,11 +715,10 @@ final class LiveSessionService: SessionService {
         digestHex: String,
         allow: Bool
     ) async throws -> Approval {
-        let core = self.core
         // The exact Host-scoped read, not the pending list, owns the guard the
         // decision is bound to. A changed, resolved or out-of-scope request is
         // refused before any decision is submitted.
-        let reviewed = try await call {
+        let reviewed = try await call { core in
             try core.getApproval(hostId: hostId, approvalId: approvalId)
         }
         guard reviewed.sessionId == sessionId else {
@@ -727,7 +731,7 @@ final class LiveSessionService: SessionService {
               reviewed.digestHex.caseInsensitiveCompare(digestHex) == .orderedSame else {
             throw SessionServiceError(.staleApproval)
         }
-        _ = try await call {
+        _ = try await call { core in
             try core.resolveApproval(
                 hostId: hostId,
                 sessionId: sessionId,
@@ -745,29 +749,25 @@ final class LiveSessionService: SessionService {
     // MARK: - Drafts
 
     func saveDraft(hostId: String, sessionId: String, text: String) async throws {
-        let core = self.core
-        try await call { try core.saveDraft(hostId: hostId, sessionId: sessionId, text: text) }
+        try await call { core in try core.saveDraft(hostId: hostId, sessionId: sessionId, text: text) }
     }
 
     func loadDraft(hostId: String, sessionId: String) async throws -> String? {
-        let core = self.core
-        return try await call { try core.loadDraft(hostId: hostId, sessionId: sessionId) }
+        return try await call { core in try core.loadDraft(hostId: hostId, sessionId: sessionId) }
     }
 
     func clearDraft(hostId: String, sessionId: String) async throws {
-        let core = self.core
-        try await call { try core.clearDraft(hostId: hostId, sessionId: sessionId) }
+        try await call { core in try core.clearDraft(hostId: hostId, sessionId: sessionId) }
     }
 
     // MARK: - Diagnostics
 
     func diagnosticsCapture(refresh: Bool) async throws -> DiagnosticsCapture {
-        let core = self.core
         // Core owns one immutable capture. `diagnosticsSnapshot` returns the
         // existing bytes; only `refreshDiagnostics` replaces them. The model
         // parses and shares exactly these bytes; there is no second export or
         // Swift-side redaction pass.
-        let view = try await call {
+        let view = try await call { core in
             if refresh {
                 return try core.refreshDiagnostics()
             }
@@ -788,7 +788,7 @@ final class LiveSessionService: SessionService {
     }
 
     func clearDiagnostics() async throws {
-        try core.clearDiagnostics()
+        try await call { core in try core.clearDiagnostics() }
     }
 
     /// Local-only Host decoration for the captured labels.
@@ -823,34 +823,26 @@ final class LiveSessionService: SessionService {
     // MARK: - Device lifecycle
 
     func forgetDevice() async throws {
-        let core = self.core
-        try await call { try core.forgetDevice() }
+        try await call { core in try core.forgetDevice() }
         stopWatch()
     }
 
     func revoke() async throws {
-        let core = self.core
-        try await call { try core.revoke() }
+        try await call { core in try core.revoke() }
         stopWatch()
     }
 
     // MARK: - Core calls
 
-    /// Runs one synchronous Core call on a detached thread and converts binding
-    /// failures into typed app errors. Raw Core text never crosses this seam.
-    // MARK: - Feature extension access
-
-    /// Binding access for feature adapters that live in separate files.
-    var bindingCore: MobileCore { core }
-
-    /// Runs one binding call with this service's typed error mapping.
-    func bindingCall<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
-        try await call(body)
-    }
-
-    func call<T: Sendable>(_ body: @escaping @Sendable () throws -> T) async throws -> T {
+    /// Runs one binding call on the Core queue with typed error mapping.
+    func call<T: Sendable>(_ body: @escaping @Sendable (MobileCore) throws -> T) async throws -> T {
+        let handle = coreHandle
         do {
-            return try await Task.detached(priority: .userInitiated) { try body() }.value
+            return try await withCheckedThrowingContinuation { continuation in
+                Self.callQueue.async {
+                    continuation.resume(with: Result { try body(handle.core) })
+                }
+            }
         } catch let error as MobileError {
             throw SessionServiceError(Self.map(error: error))
         } catch let error as SessionServiceError {

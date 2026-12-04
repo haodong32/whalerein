@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"time"
 
 	"github.com/whalerein/whalerein/access/internal/auth"
 	"github.com/whalerein/whalerein/access/internal/config"
@@ -43,10 +42,10 @@ func (s *Server) handleSelfStatus(w http.ResponseWriter, r *http.Request, params
 	trace := ""
 	if meta := requestMetaFrom(r.Context()); meta != nil {
 		trace = meta.traceID
-		// A windowed pseudonym bounds per-caller admission without retaining or
-		// logging the raw address.
-		if reference, _ := s.deps.ClientReference.Reference(meta.client.Address, time.Now().UTC()); reference != "" {
-			caller = reference
+		// Keep one stable per-address budget independent of log pseudonym
+		// configuration and rotation. The raw address stays in memory.
+		if meta.client.Address.IsValid() {
+			caller = meta.client.Address.Unmap().String()
 		}
 	}
 	status, err := s.deps.SelfStatus.Submit(r.Context(), selfstatus.Input{

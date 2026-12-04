@@ -679,20 +679,43 @@ mod fake_host_tests {
     use super::*;
     use crate::api::test_support::FakeAccess;
 
+    fn fixture_authority(access: &FakeAccess) -> (String, String) {
+        let host = access.host.lock().unwrap();
+        (
+            crate::security::fingerprint(host.identity.public_key()),
+            host.pair_grant_id.clone(),
+        )
+    }
+
     #[tokio::test]
     async fn reconnect_always_uses_a_new_channel() {
         let access = FakeAccess::start().await;
+        let (pin, grant_id) = fixture_authority(&access);
         let client = AccessClient::new(access.url(), Some("device-token".into())).unwrap();
         let identity = StaticIdentity::generate();
         let runtime = Runtime::new();
         let first = ensure_channel(
-            &runtime, &client, &identity, "host-1", "d-1", false, None, None,
+            &runtime,
+            &client,
+            &identity,
+            "host-1",
+            "d-1",
+            false,
+            Some(&pin),
+            Some(&grant_id),
         )
         .await
         .unwrap();
         assert_eq!(runtime.handshake_phase("host-1"), HandshakePhase::Complete);
         let second = ensure_channel(
-            &runtime, &client, &identity, "host-1", "d-1", true, None, None,
+            &runtime,
+            &client,
+            &identity,
+            "host-1",
+            "d-1",
+            true,
+            Some(&pin),
+            Some(&grant_id),
         )
         .await
         .unwrap();
@@ -709,6 +732,7 @@ mod fake_host_tests {
         use crate::access::transport::{TransportBudget, TransportProfile, TransportSettings};
 
         let access = FakeAccess::start().await;
+        let (pin, grant_id) = fixture_authority(&access);
         let compact = TransportBudget::resolve(&TransportSettings {
             profile: TransportProfile::Compact,
             overrides: None,
@@ -722,7 +746,14 @@ mod fake_host_tests {
         let runtime = Runtime::new();
         runtime.set_transport_budget(compact);
         let _channel = ensure_channel(
-            &runtime, &client, &identity, "host-1", "d-1", false, None, None,
+            &runtime,
+            &client,
+            &identity,
+            "host-1",
+            "d-1",
+            false,
+            Some(&pin),
+            Some(&grant_id),
         )
         .await
         .unwrap();
@@ -748,6 +779,7 @@ mod fake_host_tests {
         use crate::access::transport::{TransportBudget, TransportProfile};
 
         let access = FakeAccess::start().await;
+        let (pin, grant_id) = fixture_authority(&access);
         let mut host_receive = TransportBudget::default().advertisement(9).unwrap();
         {
             let budget = host_receive.budget.as_mut().unwrap();
@@ -762,7 +794,14 @@ mod fake_host_tests {
         let identity = StaticIdentity::generate();
         let runtime = Runtime::new();
         let _first = ensure_channel(
-            &runtime, &client, &identity, "host-1", "d-1", false, None, None,
+            &runtime,
+            &client,
+            &identity,
+            "host-1",
+            "d-1",
+            false,
+            Some(&pin),
+            Some(&grant_id),
         )
         .await
         .unwrap();
@@ -785,7 +824,14 @@ mod fake_host_tests {
         // Reconnect on the same Host broker connection: the local generation
         // advances while the Host channel advertisement keeps generation 9.
         let _second = ensure_channel(
-            &runtime, &client, &identity, "host-1", "d-1", true, None, None,
+            &runtime,
+            &client,
+            &identity,
+            "host-1",
+            "d-1",
+            true,
+            Some(&pin),
+            Some(&grant_id),
         )
         .await
         .unwrap();
@@ -806,13 +852,21 @@ mod fake_host_tests {
     #[tokio::test]
     async fn reconnect_clears_a_stale_channel_receive_advertisement() {
         let access = FakeAccess::start().await;
+        let (pin, grant_id) = fixture_authority(&access);
         let budget = crate::access::transport::TransportBudget::default();
         access.host.lock().unwrap().channel_receive = Some(budget.advertisement(4).unwrap());
         let client = AccessClient::new(access.url(), Some("device-token".into())).unwrap();
         let identity = StaticIdentity::generate();
         let runtime = Runtime::new();
         let _ = ensure_channel(
-            &runtime, &client, &identity, "host-1", "d-1", false, None, None,
+            &runtime,
+            &client,
+            &identity,
+            "host-1",
+            "d-1",
+            false,
+            Some(&pin),
+            Some(&grant_id),
         )
         .await
         .unwrap();
@@ -822,7 +876,14 @@ mod fake_host_tests {
         // receive budget and generation must not carry over to it.
         access.host.lock().unwrap().omit_channel_receive = true;
         let error = ensure_channel(
-            &runtime, &client, &identity, "host-1", "d-1", true, None, None,
+            &runtime,
+            &client,
+            &identity,
+            "host-1",
+            "d-1",
+            true,
+            Some(&pin),
+            Some(&grant_id),
         )
         .await
         .unwrap_err();
@@ -851,6 +912,7 @@ mod fake_host_tests {
         let local = TransportBudget::resolve(&settings).unwrap();
 
         let access = FakeAccess::start().await;
+        let (pin, grant_id) = fixture_authority(&access);
         let client = AccessClient::new(access.url(), Some("device-token".into()))
             .unwrap()
             .with_transport_budget(local);
@@ -858,7 +920,14 @@ mod fake_host_tests {
         let runtime = Runtime::new();
         runtime.set_transport_budget(local);
         let _ = ensure_channel(
-            &runtime, &client, &identity, "host-1", "d-1", false, None, None,
+            &runtime,
+            &client,
+            &identity,
+            "host-1",
+            "d-1",
+            false,
+            Some(&pin),
+            Some(&grant_id),
         )
         .await
         .unwrap();
@@ -880,12 +949,20 @@ mod fake_host_tests {
     #[tokio::test]
     async fn a_missing_or_invalid_host_receive_advertisement_fails_the_handshake() {
         let access = FakeAccess::start().await;
+        let (pin, grant_id) = fixture_authority(&access);
         access.host.lock().unwrap().omit_channel_receive = true;
         let client = AccessClient::new(access.url(), Some("device-token".into())).unwrap();
         let identity = StaticIdentity::generate();
         let runtime = Runtime::new();
         let error = ensure_channel(
-            &runtime, &client, &identity, "host-1", "d-1", false, None, None,
+            &runtime,
+            &client,
+            &identity,
+            "host-1",
+            "d-1",
+            false,
+            Some(&pin),
+            Some(&grant_id),
         )
         .await
         .unwrap_err();
@@ -902,7 +979,14 @@ mod fake_host_tests {
         access.host.lock().unwrap().channel_receive = Some(invalid);
         let client = AccessClient::new(access.url(), Some("device-token".into())).unwrap();
         let error = ensure_channel(
-            &runtime, &client, &identity, "host-1", "d-1", false, None, None,
+            &runtime,
+            &client,
+            &identity,
+            "host-1",
+            "d-1",
+            false,
+            Some(&pin),
+            Some(&grant_id),
         )
         .await
         .unwrap_err();
@@ -915,6 +999,7 @@ mod fake_host_tests {
         use whalerein_proto::{request_payload::Payload, Capability, ListSessions, WatchSession};
 
         let access = FakeAccess::start().await;
+        let (pin, grant_id) = fixture_authority(&access);
         let mut advertised = default_capabilities();
         advertised
             .capabilities
@@ -925,7 +1010,14 @@ mod fake_host_tests {
         let identity = StaticIdentity::generate();
         let runtime = Runtime::new();
         let _channel = ensure_channel(
-            &runtime, &client, &identity, "host-1", "d-1", false, None, None,
+            &runtime,
+            &client,
+            &identity,
+            "host-1",
+            "d-1",
+            false,
+            Some(&pin),
+            Some(&grant_id),
         )
         .await
         .unwrap();
@@ -981,11 +1073,19 @@ mod fake_host_tests {
         };
 
         let access = FakeAccess::start().await;
+        let (pin, grant_id) = fixture_authority(&access);
         let client = AccessClient::new(access.url(), Some("device-token".into())).unwrap();
         let identity = StaticIdentity::generate();
         let runtime = Runtime::new();
         let channel = ensure_channel(
-            &runtime, &client, &identity, "host-1", "d-1", false, None, None,
+            &runtime,
+            &client,
+            &identity,
+            "host-1",
+            "d-1",
+            false,
+            Some(&pin),
+            Some(&grant_id),
         )
         .await
         .unwrap();
@@ -1088,12 +1188,20 @@ mod fake_host_tests {
     #[tokio::test]
     async fn revocations_pending_handshake_rejection_stays_retryable() {
         let access = FakeAccess::start().await;
+        let (pin, grant_id) = fixture_authority(&access);
         access.host.lock().unwrap().handshake_rejection = Some(ErrorCode::RevocationsPending);
         let client = AccessClient::new(access.url(), Some("device-token".into())).unwrap();
         let identity = StaticIdentity::generate();
         let runtime = Runtime::new();
         let error = ensure_channel(
-            &runtime, &client, &identity, "host-1", "d-1", false, None, None,
+            &runtime,
+            &client,
+            &identity,
+            "host-1",
+            "d-1",
+            false,
+            Some(&pin),
+            Some(&grant_id),
         )
         .await
         .unwrap_err();
@@ -1120,12 +1228,20 @@ mod fake_host_tests {
     #[tokio::test]
     async fn unauthorized_handshake_rejection_keeps_the_reauth_contract() {
         let access = FakeAccess::start().await;
+        let (pin, grant_id) = fixture_authority(&access);
         access.host.lock().unwrap().handshake_rejection = Some(ErrorCode::Forbidden);
         let client = AccessClient::new(access.url(), Some("device-token".into())).unwrap();
         let identity = StaticIdentity::generate();
         let runtime = Runtime::new();
         let error = ensure_channel(
-            &runtime, &client, &identity, "host-1", "d-1", false, None, None,
+            &runtime,
+            &client,
+            &identity,
+            "host-1",
+            "d-1",
+            false,
+            Some(&pin),
+            Some(&grant_id),
         )
         .await
         .unwrap_err();
@@ -1138,12 +1254,20 @@ mod fake_host_tests {
     #[tokio::test]
     async fn offline_host_marks_the_runtime_offline_and_records_the_error() {
         let access = FakeAccess::start().await;
+        let (pin, grant_id) = fixture_authority(&access);
         access.host.lock().unwrap().host_online = false;
         let client = AccessClient::new(access.url(), Some("device-token".into())).unwrap();
         let identity = StaticIdentity::generate();
         let runtime = Runtime::new();
         let error = ensure_channel(
-            &runtime, &client, &identity, "host-1", "d-1", false, None, None,
+            &runtime,
+            &client,
+            &identity,
+            "host-1",
+            "d-1",
+            false,
+            Some(&pin),
+            Some(&grant_id),
         )
         .await
         .unwrap_err();

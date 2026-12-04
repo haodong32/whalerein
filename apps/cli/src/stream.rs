@@ -37,11 +37,13 @@ pub fn write_all(stream: &mut impl Write, bytes: &[u8]) -> Result<(), WriteFailu
     stream.flush().map_err(classify)
 }
 
+#[cfg(any(test, feature = "bench"))]
 struct CountingWriter<'a, W: Write> {
     inner: &'a mut W,
     written: u64,
 }
 
+#[cfg(any(test, feature = "bench"))]
 impl<W: Write> Write for CountingWriter<'_, W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let written = self.inner.write(buf)?;
@@ -60,6 +62,7 @@ impl<W: Write> Write for CountingWriter<'_, W> {
 /// accepted before the pipe closed or the sink failed) from a failed write
 /// that never reached the sink. A successful result always counts every
 /// requested byte.
+#[cfg(any(test, feature = "bench"))]
 pub fn write_all_counted(stream: &mut impl Write, bytes: &[u8]) -> (Result<(), WriteFailure>, u64) {
     let requested = bytes.len() as u64;
     let mut counter = CountingWriter {

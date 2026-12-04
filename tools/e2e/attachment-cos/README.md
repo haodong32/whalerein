@@ -136,7 +136,7 @@ digests are re-checked after the scenarios, so a replaced binary fails the run.
 
 ### Access metrics
 
-Snapshots of `http://127.0.0.1:<access>/metrics` are parsed with a small
+Snapshots of `http://127.0.0.1:<access>/metrics` use the isolated stack’s admin bearer and are parsed with a small
 Prometheus-text reader. Per scenario the harness asserts deltas such as:
 
 ```text

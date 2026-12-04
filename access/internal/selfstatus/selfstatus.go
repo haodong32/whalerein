@@ -56,6 +56,8 @@ const (
 	MaxInflightPerCaller = 8
 	// MaxChallenges bounds the in-memory replay tombstones.
 	MaxChallenges = 4096
+	// MaxChallengesPerCaller caps each caller's distinct exchanges per replay window.
+	MaxChallengesPerCaller = 32
 )
 
 // Typed refusals. None of them carries a peer identity, topic or frame byte, so
@@ -146,7 +148,13 @@ type waiter struct {
 	challenge []byte
 	caller    string
 	deadline  time.Time
+	completed bool
 	result    chan outcome
+}
+
+type challengeRecord struct {
+	caller string
+	until  time.Time
 }
 
 type outcome struct {
@@ -164,12 +172,13 @@ type Service struct {
 	logger    *slog.Logger
 	random    io.Reader
 
-	mu         sync.Mutex
-	waiters    map[string]*waiter
-	inflight   int
-	byHost     map[string]int
-	byCaller   map[string]int
-	challenges map[replayKey]time.Time
+	mu             sync.Mutex
+	waiters        map[string]*waiter
+	inflight       int
+	byHost         map[string]int
+	byCaller       map[string]int
+	challenges     map[replayKey]challengeRecord
+	replayByCaller map[string]int
 }
 
 // New builds the bounded self-status relay.
@@ -212,16 +221,17 @@ func New(deps Dependencies) (*Service, error) {
 		deps.Logger = slog.Default()
 	}
 	return &Service{
-		presence:   deps.Presence,
-		publisher:  deps.Publisher,
-		cfg:        cfg,
-		metrics:    deps.Metrics,
-		logger:     deps.Logger,
-		random:     cfg.Random,
-		waiters:    map[string]*waiter{},
-		byHost:     map[string]int{},
-		byCaller:   map[string]int{},
-		challenges: map[replayKey]time.Time{},
+		presence:       deps.Presence,
+		publisher:      deps.Publisher,
+		cfg:            cfg,
+		metrics:        deps.Metrics,
+		logger:         deps.Logger,
+		random:         cfg.Random,
+		waiters:        map[string]*waiter{},
+		byHost:         map[string]int{},
+		byCaller:       map[string]int{},
+		challenges:     map[replayKey]challengeRecord{},
+		replayByCaller: map[string]int{},
 	}, nil
 }
 
@@ -251,15 +261,6 @@ func (s *Service) Submit(ctx context.Context, input Input) (*whalereinv1.SelfSta
 		return nil, err
 	}
 	challenge := append([]byte(nil), input.Challenge...)
-	online, known := s.presence.HostPresence(input.HostID)
-	if !known {
-		// Access has no reconciled Host directory, so it cannot prove the Host
-		// absent; an unknown id and an offline Host both stay bounded pending.
-		return nil, ErrHostUnavailable
-	}
-	if !online {
-		return nil, ErrHostOffline
-	}
 
 	now := s.cfg.Now()
 	s.mu.Lock()
@@ -276,7 +277,8 @@ func (s *Service) Submit(ctx context.Context, input Input) (*whalereinv1.SelfSta
 	}
 	if s.inflight >= s.cfg.MaxInflight ||
 		s.byHost[input.HostID] >= s.cfg.MaxInflightPerHost ||
-		s.byCaller[caller] >= s.cfg.MaxInflightPerCaller {
+		s.byCaller[caller] >= s.cfg.MaxInflightPerCaller ||
+		len(s.challenges) >= s.cfg.MaxChallenges || s.replayByCaller[caller] >= MaxChallengesPerCaller {
 		s.mu.Unlock()
 		s.observe("self_status_submit", started, "busy")
 		return nil, ErrBusy
@@ -301,8 +303,28 @@ func (s *Service) Submit(ctx context.Context, input Input) (*whalereinv1.SelfSta
 	s.inflight++
 	s.byHost[input.HostID]++
 	s.byCaller[caller]++
-	s.challenges[key] = now.Add(s.cfg.ReplayTTL)
+	s.challenges[key] = challengeRecord{caller: caller, until: now.Add(s.cfg.ReplayTTL)}
+	s.replayByCaller[caller]++
 	s.mu.Unlock()
+	defer s.removeWaiter(w)
+
+	// Reserve the same caller, Host and replay budget for every exchange before
+	// consulting presence. Negative answers take the same bounded time;
+	// only a matching Host reply discloses an accessible tuple.
+	exchangeCtx, cancel := context.WithTimeout(ctx, s.cfg.ExchangeTimeout)
+	defer cancel()
+	unavailable := func(err error) (*whalereinv1.SelfStatus, error) {
+		<-exchangeCtx.Done()
+		s.observe("self_status_submit", started, outcomeName(err))
+		return nil, err
+	}
+	online, known := s.presence.HostPresence(input.HostID)
+	if !known {
+		return unavailable(ErrHostUnavailable)
+	}
+	if !online {
+		return unavailable(ErrHostOffline)
+	}
 
 	request := &whalereinv1.HostRequest{
 		RequestId:       requestID,
@@ -318,15 +340,13 @@ func (s *Service) Submit(ctx context.Context, input Input) (*whalereinv1.SelfSta
 	}
 	payload, err := proto.Marshal(request)
 	if err != nil || len(payload) > s.cfg.MaxFrameBytes+256 {
-		s.abortWaiter(w, key)
 		return nil, ErrInvalid
 	}
 	expiry := remainingSeconds(s.cfg.ExchangeTimeout)
 	if expiry == nil {
-		s.abortWaiter(w, key)
-		return nil, ErrHostUnavailable
+		return unavailable(ErrHostUnavailable)
 	}
-	if err := s.publisher.PublishMessage(ctx, broker.Message{
+	if err := s.publisher.PublishMessage(exchangeCtx, broker.Message{
 		Topic:   broker.SelfStatusRequestTopic(input.HostID),
 		Payload: payload,
 		QoS:     1,
@@ -336,29 +356,21 @@ func (s *Service) Submit(ctx context.Context, input Input) (*whalereinv1.SelfSta
 			MessageExpiry:   expiry,
 		},
 	}); err != nil {
-		// The frame never reached the Host, so this challenge was not consumed:
-		// a bounded retry must remain possible.
-		s.abortWaiter(w, key)
+		// A publish error can follow broker acceptance. Retain this challenge
+		// for the replay window and let the caller start a fresh exchange.
 		s.logger.Warn("self-status publish failed", "error", err.Error())
-		s.observe("self_status_submit", started, "unavailable")
-		return nil, ErrHostUnavailable
+		return unavailable(ErrHostUnavailable)
 	}
 
-	timer := time.NewTimer(s.cfg.ExchangeTimeout)
-	defer timer.Stop()
 	select {
-	case <-ctx.Done():
-		s.removeWaiter(w)
-		s.observe("self_status_submit", started, "canceled")
-		return nil, ErrHostUnavailable
-	case <-timer.C:
-		s.removeWaiter(w)
-		s.observe("self_status_submit", started, "timeout")
-		return nil, ErrTimeout
+	case <-exchangeCtx.Done():
+		if ctx.Err() != nil {
+			return unavailable(ErrHostUnavailable)
+		}
+		return unavailable(ErrTimeout)
 	case result := <-w.result:
 		if result.err != nil {
-			s.observe("self_status_submit", started, outcomeName(result.err))
-			return nil, result.err
+			return unavailable(result.err)
 		}
 		s.observe("self_status_submit", started, "ok")
 		return result.status, nil
@@ -377,7 +389,7 @@ func (s *Service) Complete(_ context.Context, topicHost string, result *whalerei
 	}
 	s.mu.Lock()
 	w := s.waiters[result.GetRequestId()]
-	if w == nil || w.hostID != topicHost {
+	if w == nil || w.completed || w.hostID != topicHost || !s.cfg.Now().Before(w.deadline) {
 		s.mu.Unlock()
 		return false
 	}
@@ -400,13 +412,9 @@ func (s *Service) Complete(_ context.Context, topicHost string, result *whalerei
 	default:
 		resolved.err = ErrHostUnavailable
 	}
-	delete(s.waiters, w.requestID)
-	s.releaseLocked(w)
+	w.completed = true
+	w.result <- resolved
 	s.mu.Unlock()
-	select {
-	case w.result <- resolved:
-	default:
-	}
 	return true
 }
 
@@ -440,18 +448,6 @@ func (s *Service) removeWaiter(w *waiter) {
 	s.mu.Unlock()
 }
 
-// abortWaiter releases a waiter whose frame never reached the Host and returns
-// the challenge to the replay set, so a bounded retry is possible.
-func (s *Service) abortWaiter(w *waiter, key replayKey) {
-	s.mu.Lock()
-	if s.waiters[w.requestID] == w {
-		delete(s.waiters, w.requestID)
-		s.releaseLocked(w)
-	}
-	delete(s.challenges, key)
-	s.mu.Unlock()
-}
-
 func (s *Service) releaseLocked(w *waiter) {
 	if s.inflight > 0 {
 		s.inflight--
@@ -468,27 +464,17 @@ func (s *Service) releaseLocked(w *waiter) {
 	}
 }
 
-// pruneLocked drops expired challenge tombstones and, at the ceiling, the
-// oldest ones first so the replay set is always bounded.
+// pruneLocked drops expired challenges. New exchanges are refused at the
+// ceiling so an unexpired replay record always stays in force.
 func (s *Service) pruneLocked(now time.Time) {
-	for key, until := range s.challenges {
-		if !now.Before(until) {
+	for key, record := range s.challenges {
+		if !now.Before(record.until) {
 			delete(s.challenges, key)
-		}
-	}
-	for len(s.challenges) >= s.cfg.MaxChallenges {
-		var oldest replayKey
-		var oldestUntil time.Time
-		first := true
-		for key, until := range s.challenges {
-			if first || until.Before(oldestUntil) {
-				oldest, oldestUntil, first = key, until, false
+			s.replayByCaller[record.caller]--
+			if s.replayByCaller[record.caller] == 0 {
+				delete(s.replayByCaller, record.caller)
 			}
 		}
-		if first {
-			return
-		}
-		delete(s.challenges, oldest)
 	}
 }
 

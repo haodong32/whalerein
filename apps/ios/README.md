@@ -125,6 +125,7 @@ WhaleReinTests/         Swift Testing unit tests
 WhaleReinUITests/       XCTest UI tests
 WhaleReinIntegrationTests/ Stack-backed Integration suite
 Config/WhaleRein-Info.plist
+Config/WhaleRein-Debug-Info.plist
 TestPlans/{Unit,Integration,UI}.xctestplan
 scripts/{build,test,test-integration}.sh
 ```

@@ -1,7 +1,8 @@
 use std::io::ErrorKind;
 
 use super::*;
-use crate::api::Environment;
+use crate::api::image_input::validate_message_images;
+use crate::api::{Environment, MessageImage};
 use crate::configuration::writer;
 
 const DEFAULT_HOST: &str = "default-host.json";
@@ -202,29 +203,13 @@ impl Core {
         key: &SessionKey,
         text: &str,
         mode: DeliveryMode,
-        images: &[whalerein_proto::ImageInput],
+        images: &[MessageImage],
     ) -> CoreResult<SendOperation> {
         self.authorized_session(key)?;
         if text.trim().is_empty() && images.is_empty() {
             return Err(CoreError::InvalidInput("message is empty".into()));
         }
-        if images.len() > 4 {
-            return Err(CoreError::InvalidInput(
-                "at most four images may be attached".into(),
-            ));
-        }
-        let mut total = 0usize;
-        for image in images {
-            if !image.media_type.starts_with("image/") || image.data.is_empty() {
-                return Err(CoreError::InvalidInput("invalid image attachment".into()));
-            }
-            total = total.saturating_add(image.data.len());
-        }
-        if total > 8 * 1024 * 1024 {
-            return Err(CoreError::InvalidInput(
-                "image attachments exceed the 8 MiB budget".into(),
-            ));
-        }
+        validate_message_images(images)?;
         let config = self.require_config()?;
         let path = self.send_record_path(operation_id)?;
         use sha2::{Digest, Sha256};
@@ -279,7 +264,10 @@ impl Core {
                     session_id: key.session_id.clone(),
                     text: text.to_owned(),
                     delivery_mode: whalerein_proto::DeliveryMode::from(mode) as i32,
-                    images: images.to_vec(),
+                    images: images
+                        .iter()
+                        .map(whalerein_proto::ImageInput::from)
+                        .collect(),
                 },
             )),
         };

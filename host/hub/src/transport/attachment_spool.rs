@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
 
-use super::attachment_stream::{FrameEncryptor, FRAME_BYTES};
+use whalerein_crypto::attachment_stream::{FrameEncryptor, FRAME_BYTES};
 
 fn remove_spool_file(path: &Path) -> Option<()> {
     // A successful upload may have removed the file already; a retry after an
@@ -107,7 +107,12 @@ impl Spooler {
     pub fn push(&mut self, data: &[u8]) -> std::io::Result<()> {
         self.plaintext.update(data);
         self.plaintext_bytes += data.len() as u64;
-        let frames = self.encryptor.as_mut().expect("spool encryptor").push(data);
+        let frames = self
+            .encryptor
+            .as_mut()
+            .expect("spool encryptor")
+            .push(data)
+            .map_err(std::io::Error::other)?;
         self.write_frames(&frames)
     }
 
@@ -121,7 +126,12 @@ impl Spooler {
     }
 
     pub fn finish(mut self) -> std::io::Result<SpooledAttachment> {
-        let final_frame = self.encryptor.take().expect("spool encryptor").finish();
+        let final_frame = self
+            .encryptor
+            .take()
+            .expect("spool encryptor")
+            .finish()
+            .map_err(std::io::Error::other)?;
         self.write_frames(&final_frame)?;
         self.file.as_mut().expect("spool file").sync_all()?;
         let ciphertext_sha256 = self.ciphertext.finalize_reset().into();
@@ -234,7 +244,7 @@ pub const SPOOL_FRAME_BYTES: usize = FRAME_BYTES;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::attachment_stream::decrypt_frames;
+    use whalerein_crypto::attachment_stream::decrypt_frames;
 
     #[test]
     fn spools_incrementally_and_removes_the_file_on_drop() {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -35,6 +36,38 @@ func (f *managedAuthFixture) ActiveDeviceSession(_ context.Context, id string, _
 
 func (f *managedAuthFixture) DeviceSessionHosts(context.Context, store.DeviceSession) (map[string]bool, error) {
 	return f.hosts, f.err
+}
+
+func (f *managedAuthFixture) ListDeviceSessionHostsPage(_ context.Context, _ store.DeviceSession, limit, offset int) ([]store.Host, error) {
+	ids := make([]string, 0, len(f.hosts))
+	for id, granted := range f.hosts {
+		if granted {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	hosts := make([]store.Host, 0, limit)
+	for _, id := range ids[min(offset, len(ids)):min(offset+limit, len(ids))] {
+		hosts = append(hosts, store.Host{HostID: id})
+	}
+	return hosts, f.err
+}
+
+func TestManagedHostPageRequiresACurrentSession(t *testing.T) {
+	service, _, _, _ := newService(t)
+	ctx := context.Background()
+	identity := Identity{DeviceID: "device", SessionID: "session"}
+	if views, truncated, err := service.ListHosts(ctx, identity, 1, 0); views != nil || truncated || !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("missing session provider: hosts=%v truncated=%v err=%v", views, truncated, err)
+	}
+	if _, err := service.BrokerPolicy(ctx, BrokerIdentity{Kind: KindDevice, DeviceID: identity.DeviceID, SessionID: identity.SessionID}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("missing session provider broker policy = %v", err)
+	}
+	errStorage := errors.New("fixture database unavailable")
+	service.sessions = &managedAuthFixture{permit: store.DeviceSession{ID: identity.SessionID}, err: errStorage}
+	if _, err := service.BrokerPolicy(ctx, BrokerIdentity{Kind: KindDevice, DeviceID: identity.DeviceID, SessionID: identity.SessionID}); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("unavailable session provider broker policy = %v", err)
+	}
 }
 
 // Managed HTTP and MQTT both require a current credential and the exact

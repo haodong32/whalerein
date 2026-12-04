@@ -3,37 +3,30 @@ package httpapi
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/whalerein/whalerein/access/internal/store"
+	"github.com/whalerein/whalerein/access/internal/pairing"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
 type fakeDirectory struct {
-	directory store.HostDirectory
+	directory *whalereinv1.HostDirectory
 	err       error
 	calls     int
 	hostID    string
-	tokenHash []byte
-	now       time.Time
+	token     string
 }
 
-func (f *fakeDirectory) HostDirectory(_ context.Context, hostID string, tokenHash []byte, now time.Time) (store.HostDirectory, error) {
+func (f *fakeDirectory) HostDirectory(_ context.Context, hostID, invitation string) (*whalereinv1.HostDirectory, error) {
 	f.calls++
 	f.hostID = hostID
-	f.tokenHash = append([]byte(nil), tokenHash...)
-	f.now = now
-	if f.err != nil {
-		return store.HostDirectory{}, f.err
-	}
-	return f.directory, nil
+	f.token = invitation
+	return f.directory, f.err
 }
 
 func TestHostDirectoryRouteReturnsDisplayMetadataOnly(t *testing.T) {
@@ -53,9 +46,8 @@ func TestHostDirectoryRouteReturnsDisplayMetadataOnly(t *testing.T) {
 	if recorder.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("cache-control = %q", recorder.Header().Get("Cache-Control"))
 	}
-	wantHash := sha256.Sum256([]byte("invitation-token"))
-	if f.directory.hostID != "h1" || !bytes.Equal(f.directory.tokenHash, wantHash[:]) {
-		t.Fatalf("store call host=%q hash=%x", f.directory.hostID, f.directory.tokenHash)
+	if f.directory.hostID != "h1" || f.directory.token != "invitation-token" {
+		t.Fatal("directory service did not receive the expected Host and invitation")
 	}
 }
 
@@ -67,10 +59,10 @@ func TestHostDirectoryRouteHidesEveryInvalidInvitation(t *testing.T) {
 	}{
 		"missing token":    {path: "/v1/hosts/h1/directory", token: ""},
 		"malformed token":  {path: "/v1/hosts/h1/directory", token: "Basic abc"},
-		"unknown token":    {path: "/v1/hosts/h1/directory", token: "Bearer unknown", err: store.ErrNotFound},
-		"used token":       {path: "/v1/hosts/h1/directory", token: "Bearer used", err: store.ErrNotFound},
-		"expired token":    {path: "/v1/hosts/h1/directory", token: "Bearer expired", err: store.ErrNotFound},
-		"wrong host token": {path: "/v1/hosts/h2/directory", token: "Bearer other-host", err: store.ErrNotFound},
+		"unknown token":    {path: "/v1/hosts/h1/directory", token: "Bearer unknown", err: pairing.ErrHostNotFound},
+		"used token":       {path: "/v1/hosts/h1/directory", token: "Bearer used", err: pairing.ErrHostNotFound},
+		"expired token":    {path: "/v1/hosts/h1/directory", token: "Bearer expired", err: pairing.ErrHostNotFound},
+		"wrong host token": {path: "/v1/hosts/h2/directory", token: "Bearer other-host", err: pairing.ErrHostNotFound},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newAPIFixture(t)
@@ -117,7 +109,7 @@ func TestHostDirectoryRouteNeverLogsTokenOrDisplayValues(t *testing.T) {
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
 	}
-	f.directory.err = store.ErrNotFound
+	f.directory.err = pairing.ErrHostNotFound
 	recorder = doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/hosts/h1/directory", nil,
 		map[string]string{"Authorization": "Bearer " + token})
 	assertError(t, recorder, http.StatusNotFound, whalereinv1.ErrorCode_not_found)

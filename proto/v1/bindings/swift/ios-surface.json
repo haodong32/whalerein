@@ -156,6 +156,11 @@
       "swiftCase": "Unavailable",
       "wireAction": "resync",
       "status": "mapped"
+    },
+    "approval_rejected": {
+      "swiftCase": "Cancelled",
+      "wireAction": "restart_pairing",
+      "status": "follow-up"
     }
   },
   "comment": "Current Swift-visible surface. A status of follow-up means the wire action cannot be represented yet; the check fails when a new wire code is unclassified, not when a recorded follow-up exists."

@@ -99,7 +99,12 @@ func TestRunHealthyServerAgainstDatabase(t *testing.T) {
 	}
 	_ = response.Body.Close()
 
-	response, err = http.Get(base + "/metrics")
+	metricsRequest, err := http.NewRequest(http.MethodGet, base+"/metrics", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metricsRequest.Header.Set("Authorization", "Bearer admin-token-value")
+	response, err = http.DefaultClient.Do(metricsRequest)
 	if err != nil {
 		t.Fatal(err)
 	}

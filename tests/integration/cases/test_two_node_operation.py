@@ -455,7 +455,7 @@ def test_two_node_ac09_expired_object_is_terminal_and_reclaimed(scenario, paired
             first, token, scenario, device, payload, owner_node=NODE_A_OWNER,
             channel_id='channel-expired', expires_at_ms=expires)
         object_id = reservation['objectId']
-        time.sleep(2.2)
+        wait(lambda: time.time_ns() // 1_000_000 >= expires, timeout=5)
         status, _, body = first.fetch(token, object_id, owner_node=NODE_A_OWNER)
         assert status == 410, body
         assert error(body)['code'] == 'expired'

@@ -55,7 +55,7 @@ impl ConnectionState {
         if next == Self::Revoked {
             return true;
         }
-        if next == Self::Offline {
+        if matches!(next, Self::Disconnected | Self::Offline) {
             return true;
         }
         matches!(
@@ -63,7 +63,6 @@ impl ConnectionState {
             (Self::Disconnected, Self::Connecting)
                 | (Self::Connecting, Self::Connected)
                 | (Self::Connected, Self::Reconnecting)
-                | (Self::Connected, Self::Disconnected)
                 | (Self::Reconnecting, Self::Connecting)
                 | (Self::Reconnecting, Self::Connected)
                 | (Self::Offline, Self::Connecting)

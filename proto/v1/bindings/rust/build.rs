@@ -1,6 +1,17 @@
 fn main() {
     let proto = "../../whalerein.proto";
-    println!("cargo:rerun-if-changed={proto}");
+    for entry in std::path::Path::new("../..")
+        .read_dir()
+        .expect("read protobuf directory")
+    {
+        let path = entry.expect("read protobuf entry").path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "proto")
+        {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
 
     let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR");
     let descriptor_path = format!("{out_dir}/whalerein_descriptor.bin");

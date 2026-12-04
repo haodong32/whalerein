@@ -191,6 +191,7 @@ impl DiagnosticContext {
         Self(Arc::new(Diagnostics::new(Some(sink))))
     }
 
+    #[cfg(any(test, feature = "bench"))]
     /// Attach the process bench outlet. The context must be composed before
     /// `Core::open`; modules then emit through the injected context instead of
     /// global state.
@@ -198,6 +199,7 @@ impl DiagnosticContext {
         Self(Arc::new(self.0.with_bench(bench)))
     }
 
+    #[cfg(any(test, feature = "bench"))]
     /// Bench context for this process lifetime. Disabled unless the
     /// composition root injected a trace outlet.
     pub fn bench(&self) -> &Arc<crate::observation::bench::BenchContext> {
@@ -205,6 +207,7 @@ impl DiagnosticContext {
     }
 
     /// Same outlet and sequence stream with a different producer role.
+    #[cfg(any(test, feature = "bench"))]
     pub fn bench_for(
         &self,
         producer: crate::observation::bench::Producer,
@@ -283,6 +286,7 @@ impl Diagnostics {
         }
     }
 
+    #[cfg(any(test, feature = "bench"))]
     /// Replace the disabled bench context with the process outlet. Diagnostics
     /// history is empty at composition time, so rebuilding it here loses no
     /// records.

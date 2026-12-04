@@ -13,16 +13,10 @@ integration group adds actual DSH services and headless Chromium with a local
 deterministic model; its pinned Linux configuration does not establish behavior
 for every DSH version, external model, desktop shell or platform SecretStore. An integration or tooling-harness pass is not release validation.
 
-Every native scenario records provenance before a case runs. The connector
-driver reports the files it actually loaded and a content digest of
-`host/runtime/src` and `host/dsh/src`; the harness compares those digests with
-the mounted worktree and requires each loaded entry to resolve inside
-`/workspace`. A cached, copied or registry bundle therefore fails the scenario
-instead of producing results for code that was never edited. The driver also
-writes transport counters (adapter events, live preview attempts and accepted
-or rejected publishes, and native stream frame phases) next to the provenance
-record so a failing case can separate "nothing was produced" from "production
-was dropped".
+Native DSH scenario evidence includes the loaded entry points, source digests,
+and transport counters. Provenance checks require entries inside the mounted
+worktree and compare digests against its sources. The counters record adapter
+events, attempted and accepted preview publishes, and stream frame phases.
 
 ## Platform-specific tests
 
@@ -150,39 +144,17 @@ naming the file to review; do not regenerate a snapshot just to make it pass.
 
 ## Client environment contract checks
 
-The shared contract at `contracts/client-environment/` is the only schema source.
-Rust and Node parity tests read `cases.json` and must produce the same
-normalized document or stable error code for every fixture and resolution entry;
-neither runtime may relax the corpus to match its implementation. A Node test
-compares `catalog.json` and `cases.json` against the canonical files byte for
-byte; regenerate only with
-`host/runtime/scripts/sync-client-environment-contract.mjs`.
+The shared catalog and version 1 compatibility corpus are in
+`contracts/client-environment/`. Rust Core embeds the catalog with
+`include_str!`, so the installed client resolves built-ins outside the source
+tree. The [contract guide](../contracts/client-environment/README.md) describes
+the normalized version 1 documents and expected errors.
 
-Rust embeds the catalog and corpus with `include_str!`; the Node package ships
-generated copies under `src/configuration/` and the integration Dockerfile
-copies `contracts/client-environment/`, so installed artifacts resolve built-ins
-without a checkout-relative path. Packaging and clean-room probes (embedded
-catalog from a moved source tree, `npm pack` tarball, Docker context copy) are
-recorded evidence, not a substitute for a full Linux image build or a release
-installation.
-
-Both runtimes implement the same writer protocol: the sidecar
-`<config>.lock.sqlite` with table `whalerein_config_lock`, `BEGIN IMMEDIATE`,
-a revision recheck under the lock, and temp + fsync + rename + directory fsync.
-Unit tests cover stale revisions, changed targets, validation before write,
-fault injection, crash lock release and concurrent writers per runtime. The
-cross-runtime lock and reader matrix is recorded macOS evidence only; Linux,
-Windows, NFS/SMB, power-loss durability and an automated cross-runtime CI case
-are not run.
-
-Platform and native gates remain honest limitations, not implied passes:
-two-device isolation, real Cordis/DSH browser lifecycle, macOS Keychain and real
-DSH credential write/restart, live enrollment and TLS/MQTT ALPN against real
-ingress stay BLOCKED where no prerequisite exists. Fixture certificates,
-loopback handshakes, synthetic legacy layouts and file secret stores do not
-establish those claims. Record per-AC status and prerequisites under
-`.local-docs/acceptance/`; a skipped platform test is not evidence for that
-platform.
+Platform and native gates cover two-device isolation, real Cordis/DSH browser
+lifecycle, macOS Keychain, DSH credential write and restart, live enrollment,
+and TLS/MQTT ALPN against ingress. Report results and prerequisites under
+`.local-docs/acceptance/`. Fixture certificates, loopback handshakes, synthetic
+legacy layouts, and file secret stores cover only their tested scope.
 
 ## Deployment acceptance
 
@@ -223,6 +195,7 @@ fault-injection tests, not by a deployment drill.
 | `WHALEREIN_HOST_PROVISIONING_TOKEN` / `WHALEREIN_ADMIN_TOKEN` | no | Compose development tokens; override for a non-default stack. |
 
 ```bash
+export WHALEREIN_INTERNAL_TOKEN="$(openssl rand -hex 32)"
 export WHALEREIN_ACCEPTANCE_DATA_DIR="$PWD/.data/acceptance/data"
 export WHALEREIN_ACCEPTANCE_UID="$(id -u)"
 export WHALEREIN_ACCEPTANCE_GID="$(id -g)"

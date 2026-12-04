@@ -714,11 +714,15 @@ impl AgentConnection for SyntheticConnection {
 
     async fn models(&self, _session: &NativeSessionId) -> Result<ModelCatalog, AdapterError> {
         Ok(ModelCatalog {
-            models: vec![ModelOption {
-                id: "synthetic-model".to_string(),
-                label: "Synthetic".to_string(),
-                efforts: vec!["low".to_string(), "high".to_string()],
-                default_effort: Some("low".to_string()),
+            groups: vec![crate::ModelGroup {
+                id: "synthetic".into(),
+                name: "Synthetic".into(),
+                models: vec![ModelOption {
+                    id: "synthetic-model".into(),
+                    label: "Synthetic".into(),
+                    efforts: vec!["low".into(), "high".into()],
+                    default_effort: Some("low".into()),
+                }],
             }],
         })
     }
@@ -1055,7 +1059,7 @@ mod tests {
             .models(&NativeSessionId("native-1".into()))
             .await
             .expect("models");
-        assert_eq!(models.models.len(), 1);
+        assert_eq!(models.groups[0].models.len(), 1);
         assert!(attached
             .connection
             .queue(&NativeSessionId("native-1".into()))

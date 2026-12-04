@@ -41,7 +41,9 @@ impl From<whalerein_crypto::CryptoError> for SecurityError {
             CryptoError::Replay => Self::ReplayDetected,
             CryptoError::Stale => Self::StaleCounter,
             CryptoError::RotationRequired => Self::ChannelMismatch,
-            CryptoError::InvalidHandshake => Self::InvalidMessage,
+            CryptoError::InvalidHandshake | CryptoError::InvalidAttachmentFrame => {
+                Self::InvalidMessage
+            }
             CryptoError::Authentication | CryptoError::FingerprintMismatch => {
                 Self::AuthenticationFailed
             }

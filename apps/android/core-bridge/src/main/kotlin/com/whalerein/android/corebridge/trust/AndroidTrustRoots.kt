@@ -9,7 +9,7 @@ import java.util.Base64
  * Android platform trust for Core's system-trust consumer (HTTPS and MQTT).
  *
  * Rust cannot enumerate Android's system store, so this helper reads
- * `AndroidCAStore` and returns the anchors as one PEM bundle. Core receives that
+ * `AndroidCAStore` and returns its system anchors as one PEM bundle. Core receives that
  * bundle as constructor data and uses it for system mode; nothing is written to
  * disk and no process-global certificate path is changed. Custom-CA instances
  * ignore it and trust their own bundle. The bundle contains only public
@@ -55,6 +55,7 @@ object AndroidTrustRoots {
             val factory = CertificateFactory.getInstance("X.509")
             while (aliases.hasMoreElements()) {
                 val alias = aliases.nextElement()
+                if (!alias.startsWith("system:")) continue
                 val certificate = store.getCertificate(alias) as? X509Certificate ?: continue
                 // Skip expired or not-yet-valid roots; they cannot verify peers.
                 try {

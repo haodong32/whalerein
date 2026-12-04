@@ -1,8 +1,11 @@
 package external
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/base64"
+	"fmt"
 	"time"
 
 	"github.com/whalerein/whalerein/access/internal/config"
@@ -41,7 +44,7 @@ func (s *Service) HostClients(ctx context.Context, workspaceID, hostID, revision
 	}
 	ids, err := s.hostClientGrants.HostClientIDs(ctx, workspaceID, hostID, revision)
 	if err != nil {
-		return HostClientList{}, err
+		return HostClientList{}, mapStoreError(err)
 	}
 	list := HostClientList{Presence: "unavailable", Devices: make([]HostClient, 0, len(ids))}
 	for _, id := range ids {
@@ -103,33 +106,84 @@ func (s *Service) observeHostClients(ctx context.Context, hostID string) (map[st
 	return observing, true
 }
 
-// RegisterSessionProof verifies that the bearer names the exact live Device
-// session, then relays the transcript-bound possession proof to the Host.
+type sessionProofScope struct {
+	sessionID string
+	hostID    string
+	deviceID  string
+}
+
+type cachedSessionProof struct {
+	proof     *whalereinv1.SessionProof
+	publicKey [ed25519.PublicKeySize]byte
+	expiresAt time.Time
+}
+
+// RegisterSessionProof relays a possession proof for an authorized Host of the
+// exact live Device session named by the bearer.
 func (s *Service) RegisterSessionProof(ctx context.Context, sessionID, credential string, proof *whalereinv1.SessionProof) error {
-	if s.hostClientProbe == nil || proof == nil || credential == "" {
-		return ErrEnforcementUnavailable
-	}
-	if s.deviceSessions == nil {
+	if s.hostClientProbe == nil || s.deviceSessions == nil {
 		return ErrEnforcementUnavailable
 	}
 	now := s.now()
 	issued, expires := proof.GetIssuedAtUnixMs(), proof.GetExpiresAtUnixMs()
-	if issued <= 0 || expires <= now.UnixMilli() || expires-issued > 60_000 ||
-		issued > now.Add(5*time.Second).UnixMilli() {
+	if credential == "" || proof.GetSessionId() != sessionID || !sessionIDField.MatchString(sessionID) ||
+		!sessionField.MatchString(proof.GetHostId()) || !sessionField.MatchString(proof.GetDeviceId()) ||
+		!sessionField.MatchString(proof.GetChannelId()) || len(proof.GetTranscriptHash()) != 32 ||
+		issued <= 0 || expires <= issued || expires <= now.UnixMilli() ||
+		expires-issued > 60_000 || issued > now.Add(5*time.Second).UnixMilli() {
 		return ErrAuthorizationMismatch
 	}
 	permission, err := s.deviceSessions.DeviceSessionByCredential(ctx, HashBytes([]byte(credential)), now)
 	if err != nil || permission.ID != sessionID || permission.DeviceID != proof.GetDeviceId() ||
+		permission.AuthorityRevision != s.trust.SessionAuthorityRevision ||
 		len(permission.ProofPublicKey) != ed25519.PublicKeySize {
 		return ErrAuthorizationMismatch
 	}
+	hosts, err := s.deviceSessions.DeviceSessionHosts(ctx, permission)
+	if err != nil {
+		return fmt.Errorf("%w: read session proof scope", ErrEnforcementUnavailable)
+	}
+	if !hosts[proof.GetHostId()] {
+		return ErrAuthorizationMismatch
+	}
+	if !ed25519.Verify(permission.ProofPublicKey, sessionProofInput(proof), proof.GetSignature()) {
+		return ErrProofInvalid
+	}
+	key := sessionProofScope{sessionID, proof.GetHostId(), proof.GetDeviceId()}
+	cached := cachedSessionProof{
+		proof:     proto.Clone(proof).(*whalereinv1.SessionProof),
+		publicKey: [ed25519.PublicKeySize]byte(permission.ProofPublicKey),
+		expiresAt: permission.ExpiresAt,
+	}
+	if proofExpiry := time.UnixMilli(expires); proofExpiry.Before(cached.expiresAt) {
+		cached.expiresAt = proofExpiry
+	}
 	s.proofMu.Lock()
 	if s.sessionProofs == nil {
-		s.sessionProofs = map[string]*whalereinv1.SessionProof{}
+		s.sessionProofs = make(map[sessionProofScope]cachedSessionProof)
 	}
-	s.sessionProofs[proof.GetSessionId()] = proto.Clone(proof).(*whalereinv1.SessionProof)
+	s.sessionProofs[key] = cached
 	s.proofMu.Unlock()
 	return s.relaySessionProof(ctx, proof)
+}
+
+func sessionProofInput(proof *whalereinv1.SessionProof) []byte {
+	return []byte(fmt.Sprintf("whalerein/v1/session-proof|%s|%s|%s|%s|%s|%d|%d",
+		proof.GetSessionId(), proof.GetHostId(), proof.GetDeviceId(), proof.GetChannelId(),
+		base64.RawURLEncoding.EncodeToString(proof.GetTranscriptHash()),
+		proof.GetIssuedAtUnixMs(), proof.GetExpiresAtUnixMs()))
+}
+
+// SweepSessionProofs reclaims expired entries even when no new proofs arrive.
+func (s *Service) SweepSessionProofs() {
+	now := s.now()
+	s.proofMu.Lock()
+	defer s.proofMu.Unlock()
+	for scope, cached := range s.sessionProofs {
+		if !now.Before(cached.expiresAt) {
+			delete(s.sessionProofs, scope)
+		}
+	}
 }
 
 func (s *Service) relaySessionProof(ctx context.Context, proof *whalereinv1.SessionProof) error {
@@ -179,6 +233,9 @@ func (s *Service) PublishAuthority(ctx context.Context, hostID string, authority
 	if s.hostClientProbe == nil || authority == nil {
 		return ErrEnforcementUnavailable
 	}
+	if authority.GetHostId() != hostID || authority.GetExpiresAtUnixMs() <= s.now().UnixMilli() {
+		return ErrAuthorizationMismatch
+	}
 	body, err := proto.Marshal(authority)
 	if err != nil {
 		return err
@@ -191,10 +248,11 @@ func (s *Service) PublishAuthority(ctx context.Context, hostID string, authority
 	// A proof can arrive before its permit. Retry the stored proof now that the
 	// Host has staged the authority.
 	s.proofMu.Lock()
-	proof := s.sessionProofs[authority.GetSessionId()]
+	scope := sessionProofScope{authority.GetSessionId(), hostID, authority.GetDeviceId()}
+	cached := s.sessionProofs[scope]
 	s.proofMu.Unlock()
-	if proof != nil {
-		_ = s.relaySessionProof(ctx, proof)
+	if s.now().Before(cached.expiresAt) && bytes.Equal(cached.publicKey[:], authority.GetSessionProofPublicKey()) {
+		_ = s.relaySessionProof(ctx, cached.proof)
 	}
 	return nil
 }

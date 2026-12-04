@@ -125,6 +125,7 @@ pub fn forget(secrets: &Arc<dyn SecretStore>, profile: &Path) -> Result<(), Secu
 }
 
 /// OS-released profile lock: crashes cannot leave a stale exclusive lock.
+#[derive(Debug)]
 pub struct ProfileLock {
     _file: std::fs::File,
     directory: std::fs::File,
@@ -203,6 +204,10 @@ impl ProfileLock {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    pub(crate) fn try_acquire(profile: &Path, name: &str) -> std::io::Result<Self> {
+        Self::acquire_file(profile, name, false, false)
     }
 
     pub(crate) async fn acquire_admission_async(

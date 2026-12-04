@@ -177,9 +177,9 @@ func TestSelfStatusRouteMapsServiceRefusalsToBoundedAnswers(t *testing.T) {
 		reason string
 	}{
 		{"unknown or foreign tuple", selfstatus.ErrInaccessible, http.StatusNotFound, whalereinv1.ErrorCode_not_found, ""},
-		{"offline host stays pending", selfstatus.ErrHostOffline, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, "host_offline"},
-		{"timed-out exchange stays pending", selfstatus.ErrTimeout, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, "self_status_pending"},
-		{"unavailable relay stays pending", selfstatus.ErrHostUnavailable, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable, "self_status_pending"},
+		{"offline host matches inaccessible tuple", selfstatus.ErrHostOffline, http.StatusNotFound, whalereinv1.ErrorCode_not_found, ""},
+		{"timed-out exchange matches inaccessible tuple", selfstatus.ErrTimeout, http.StatusNotFound, whalereinv1.ErrorCode_not_found, ""},
+		{"unavailable relay matches inaccessible tuple", selfstatus.ErrHostUnavailable, http.StatusNotFound, whalereinv1.ErrorCode_not_found, ""},
 		{"reused challenge", selfstatus.ErrReplay, http.StatusConflict, whalereinv1.ErrorCode_conflict, ""},
 		{"admission limit", selfstatus.ErrBusy, http.StatusTooManyRequests, whalereinv1.ErrorCode_rate_limited, "admission_limit"},
 		{"malformed frame", selfstatus.ErrInvalid, http.StatusBadRequest, whalereinv1.ErrorCode_invalid_argument, ""},
@@ -287,7 +287,7 @@ func TestSelfStatusRouteCompletesThroughTheRealRelay(t *testing.T) {
 	}
 }
 
-func TestSelfStatusRouteReturnsPendingForOfflineAndUnknownHosts(t *testing.T) {
+func TestSelfStatusRouteRefusesOfflineAndUnknownHostsUniformly(t *testing.T) {
 	value := testChallenge(9)
 	for name, presence := range map[string]relayTestPresence{
 		"offline": {known: true},
@@ -307,9 +307,7 @@ func TestSelfStatusRouteReturnsPendingForOfflineAndUnknownHosts(t *testing.T) {
 			installSelfStatus(f, service)
 			body := selfStatusEnvelope(t, "h1", whalereinv1.RequestKind_REQUEST_KIND_SELF_STATUS, "g1", value)
 			recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/hosts/h1/self-status", body, nil)
-			// Both a known-offline Host and an unreconciled directory stay
-			// bounded pending: Access cannot prove an absent Host.
-			assertError(t, recorder, http.StatusServiceUnavailable, whalereinv1.ErrorCode_unavailable)
+			assertError(t, recorder, http.StatusNotFound, whalereinv1.ErrorCode_not_found)
 		})
 	}
 }

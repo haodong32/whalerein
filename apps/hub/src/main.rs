@@ -19,7 +19,7 @@ mod windows;
 use tauri::Manager;
 
 fn main() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut builder = tauri::Builder::default();
     if std::env::var_os("WHALEREIN_HUB_STATE_DIR").is_none() {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {

@@ -50,7 +50,7 @@ func (s *Service) PairDevice(ctx context.Context, authorization *whalereinv1.Ext
 			return nil, ErrAuthorizationMismatch
 		}
 		if err != nil {
-			return nil, err
+			return nil, mapStoreError(err)
 		}
 	}
 
@@ -85,7 +85,7 @@ func (s *Service) PairDevice(ctx context.Context, authorization *whalereinv1.Ext
 		if errors.Is(err, store.ErrNotFound) {
 			return nil, ErrAuthorizationMismatch
 		}
-		return nil, err
+		return nil, mapStoreError(err)
 	}
 	if host.DisabledAt != nil || host.State != "enrollment_ready" {
 		return nil, ErrEnrollmentDisabled
@@ -100,19 +100,25 @@ func (s *Service) PairDevice(ctx context.Context, authorization *whalereinv1.Ext
 	if permission.ID != "" {
 		ctx = store.WithDeviceSessionAuthority(ctx, s.trust.SessionAuthorityRevision)
 	}
-	return s.devicePairing.ClaimCloud(ctx, claim, pairing.CloudScope{
+	response, err := s.devicePairing.ClaimCloud(ctx, claim, pairing.CloudScope{
 		Issuer: a.Issuer, Audience: a.Audience, WorkspaceID: a.WorkspaceId, RegionID: a.RegionId,
 		Revision: a.EnrollmentRevision, HostID: a.HostId, DeviceID: a.DeviceId,
 		OperationID: a.OperationId, SessionID: permission.ID, HostKey: identity.PublicKey(host.HostSigningPublicKey, host.HostPqPublicKey), DeviceKey: a.DevicePublicKeys[0],
 		ExpiresAt: time.UnixMilli(a.ExpiresAtUnixMs),
 	})
+	return response, mapStoreError(err)
 }
+
+// ErrDeviceGrantMissing means the exact Host is known in the requested scope
+// and has no grant for this Device.
+var ErrDeviceGrantMissing = errors.New("Cloud Device grant is missing")
 
 func (s *Service) DeviceGrantStatus(ctx context.Context, workspaceID, hostID, deviceID string) (string, error) {
 	if s.deviceGrants == nil {
 		return "", ErrEnforcementUnavailable
 	}
-	return s.deviceGrants.CloudDeviceGrantStatus(ctx, workspaceID, hostID, deviceID)
+	state, err := s.deviceGrants.CloudDeviceGrantStatus(ctx, workspaceID, hostID, deviceID)
+	return state, mapStoreError(err)
 }
 
 // RevokeDeviceGrant leaves a pending fence if live enforcement is unavailable.
@@ -126,17 +132,17 @@ func (s *Service) RevokeDeviceGrant(ctx context.Context, workspaceID, hostID, de
 	}
 	frozen, err := s.deviceGrants.BeginCloudDeviceRevocation(ctx, workspaceID, hostID, deviceID, s.now())
 	if err != nil {
-		return err
+		return mapStoreError(err)
 	}
 	if frozen.Enforced {
 		return nil
 	}
 	if !frozen.Exists {
-		return s.deviceGrants.CompleteCloudDeviceRevocationAt(ctx, hostID, deviceID, frozen.EnrollmentGeneration, nil, s.now())
+		return mapStoreError(s.deviceGrants.CompleteCloudDeviceRevocationAt(ctx, hostID, deviceID, frozen.EnrollmentGeneration, nil, s.now()))
 	}
 	receipt, err := s.deviceEnforcer.EnforceRevocationScope(ctx, frozen.Scope())
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrEnforcementUnavailable, err)
 	}
-	return s.deviceGrants.CompleteCloudDeviceRevocationAt(ctx, hostID, deviceID, frozen.EnrollmentGeneration, receipt.Primary(), s.now())
+	return mapStoreError(s.deviceGrants.CompleteCloudDeviceRevocationAt(ctx, hostID, deviceID, frozen.EnrollmentGeneration, receipt.Primary(), s.now()))
 }

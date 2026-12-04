@@ -217,6 +217,14 @@ impl AgentAdapter for CodexAdapter {
         PRODUCT_KEY
     }
 
+    fn display_name(&self) -> &'static str {
+        "Codex"
+    }
+
+    fn keep_unavailable_candidates(&self) -> bool {
+        true
+    }
+
     async fn discover(&self) -> Result<Vec<AgentCandidate>, AdapterError> {
         let mut candidates = Vec::new();
         if !self.existing_only {

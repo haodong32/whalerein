@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use whalerein_core::api::test_support::wire as whalerein_proto;
 
 use whalerein_core::api::bench::{
     BenchContext, BenchEvent, BenchMode, BenchRecord, BenchSink, CapturingSink, Decode,

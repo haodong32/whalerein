@@ -44,7 +44,10 @@ use crate::security::{keys, load_device_token, load_or_create_cache_key, SecretS
 use crate::session::SessionKey;
 use crate::sync::SyncService;
 
+mod account_session;
 pub(super) mod cloud_pairing;
+#[cfg(test)]
+mod legacy_profile_fixture;
 pub(crate) mod revoked_commands;
 
 /// Internal options for selecting storage and credentials.
@@ -448,158 +451,6 @@ impl Core {
         }
     }
 
-    pub async fn login(
-        &self,
-        present: impl FnOnce(crate::api::AccountLoginPrompt),
-    ) -> CoreResult<crate::api::SignedInAccount> {
-        self.account_client(true).await?.login(present).await
-    }
-
-    /// End this App session. A false result means remote sign-out is pending.
-    pub async fn logout(&self) -> CoreResult<bool> {
-        let expected = self.cloud_session_id().ok().flatten();
-        match self.account_client(false).await {
-            Ok(client) => {
-                let complete = client.logout().await?;
-                self.runtime
-                    .disconnect_cloud_session_if(expected.as_deref());
-                Ok(complete)
-            }
-            Err(CoreError::Unauthorized) => Ok(true),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Inspect the locally retained verified account without network requests or refresh.
-    pub fn account_status(&self) -> CoreResult<Option<crate::api::SignedInAccount>> {
-        let Some(instance) = &self.instance else {
-            return Ok(None);
-        };
-        crate::account::native::AccountClient::local_status(instance, &self.options.secrets)
-    }
-
-    pub async fn cloud_account_sessions(&self) -> CoreResult<Vec<crate::api::AccountSessionInfo>> {
-        self.account_client(false).await?.sessions().await
-    }
-
-    pub async fn revoke_cloud_account_session(
-        &self,
-        id: &str,
-    ) -> CoreResult<crate::api::AccountSessionState> {
-        let current = self.cloud_session_id()?;
-        let state = self.account_client(false).await?.revoke_session(id).await?;
-        if current.as_deref() == Some(id) {
-            self.runtime.disconnect_cloud_session_if(current.as_deref());
-        }
-        Ok(state)
-    }
-
-    pub async fn revoke_all_cloud_account_sessions(
-        &self,
-    ) -> CoreResult<crate::api::AccountSessionState> {
-        let expected = self.cloud_session_id()?;
-        let result = self
-            .account_client(false)
-            .await?
-            .revoke_all_sessions()
-            .await;
-        match self.cloud_session_id() {
-            Ok(current) if current == expected => {}
-            Ok(_) | Err(CoreError::AuthenticationRequired) => {
-                self.runtime
-                    .disconnect_cloud_session_if(expected.as_deref());
-            }
-            Err(error) => return Err(error),
-        }
-        result
-    }
-
-    pub async fn account_hosts(&self) -> CoreResult<Vec<crate::api::AccountHost>> {
-        let device_id = if self.options.data_dir.is_dir() {
-            crate::security::device::existing_device_id(
-                &self.options.secrets,
-                &self.options.data_dir,
-            )?
-        } else {
-            None
-        };
-        self.account_client(false)
-            .await?
-            .hosts_for_device(device_id.as_deref())
-            .await
-    }
-
-    /// Begin the native iOS authorization-code flow. Core owns the attempt,
-    /// PKCE material, Cloud state and local credential material.
-    pub async fn cloud_auth_start(&self) -> CoreResult<crate::api::CloudAuthAttempt> {
-        self.account_client(true).await?.auth_start().await
-    }
-
-    /// Begin the Android authorization-code flow with the pinned local client,
-    /// `/api/v1/client/android` routes and the HTTPS App Link callback.
-    pub async fn cloud_auth_start_android(&self) -> CoreResult<crate::api::CloudAuthAttempt> {
-        self.account_client(true)
-            .await?
-            .auth_start_platform(crate::api::CloudAuthPlatform::Android)
-            .await
-    }
-
-    /// Recover a lost exchange response with the pending attempt credential and
-    /// the scoped `/me`. Never re-exchanges the authorization code.
-    pub async fn cloud_auth_recover(&self) -> CoreResult<crate::api::SignedInAccount> {
-        self.account_client(false).await?.auth_recover().await
-    }
-
-    /// Complete the exact pending iOS attempt from the callback URL. This is
-    /// the only path that binds an account for the native flow.
-    pub async fn cloud_auth_complete(
-        &self,
-        callback_url: &str,
-    ) -> CoreResult<crate::api::SignedInAccount> {
-        if callback_url.is_empty() || callback_url.len() > 8192 {
-            return Err(CoreError::InvalidInput(
-                "invalid Cloud sign-in callback".into(),
-            ));
-        }
-        self.account_client(false)
-            .await?
-            .auth_complete(callback_url)
-            .await
-    }
-
-    /// Drop the pending iOS attempt. A later callback cannot complete it.
-    pub async fn cloud_auth_cancel(&self) -> CoreResult<()> {
-        match self.account_client(false).await {
-            Ok(client) => client.auth_cancel().await,
-            Err(CoreError::Unauthorized) => Ok(()),
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Refresh the verified Cloud session against Cloud. A revoked or expired
-    /// session clears the local active session and reports re-authentication.
-    pub async fn refresh_account_status(&self) -> CoreResult<crate::api::SignedInAccount> {
-        self.account_client(false).await?.status().await
-    }
-
-    /// True when a local sign-out still needs remote confirmation.
-    pub fn account_logout_pending(&self) -> CoreResult<bool> {
-        crate::account::native::AccountClient::local_logout_pending(&self.options.secrets)
-    }
-
-    async fn account_client(
-        &self,
-        create: bool,
-    ) -> CoreResult<crate::account::native::AccountClient> {
-        let instance = self.instance.as_ref().ok_or(CoreError::Unsupported)?;
-        crate::account::native::AccountClient::for_instance(
-            instance.clone(),
-            self.options.secrets.clone(),
-            create,
-            self.platform_roots(),
-        )
-        .await
-    }
     /// Allocate a non-secret command identity before starting a control.
     pub fn new_command_id() -> String {
         crate::util::random_id(16)
@@ -607,153 +458,6 @@ impl Core {
     #[cfg(test)]
     pub(crate) fn set_directory_timeout(&self, timeout: Duration) {
         *self.directory_timeout.lock().unwrap() = Some(timeout);
-    }
-
-    #[cfg(test)]
-    pub fn new(mut options: CoreOptions) -> CoreResult<Self> {
-        let root = options.data_dir.clone();
-        let existed = root.exists();
-        std::fs::create_dir_all(&root)
-            .map_err(|_| CoreError::Config("data directory could not be created".into()))?;
-        #[cfg(unix)]
-        if !existed {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mut open = std::fs::OpenOptions::new();
-            open.read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-            let directory = open.open(&root).map_err(|_| {
-                CoreError::Config("data directory could not be opened safely".into())
-            })?;
-            if !directory
-                .metadata()
-                .map_err(|_| CoreError::Config("data directory could not be inspected".into()))?
-                .is_dir()
-            {
-                return Err(CoreError::Config(
-                    "data directory is not a directory".into(),
-                ));
-            }
-            directory
-                .set_permissions(std::fs::Permissions::from_mode(0o700))
-                .map_err(|_| {
-                    CoreError::Config("data directory permissions could not be set".into())
-                })?;
-        }
-        #[cfg(not(unix))]
-        let _ = existed;
-        // The shared activation lease is acquired before the active profile is
-        // resolved: a switch that completes while this process waits cannot
-        // leave Core on a selection the lease no longer covers.
-        let activation = Arc::new(crate::profiles::ActivationGuard::shared(&root)?);
-        let profiles = crate::profiles::Profiles::new(&root);
-        let profile = profiles.resolve_active(&options.secrets)?;
-        options.data_dir = profile.state_dir.clone();
-        let store = ConfigStore::new(&options.data_dir);
-        let startup_marker = revoked_commands::marker(&options.data_dir)?;
-        let config = match store.load() {
-            Ok(config) => config,
-            Err(error)
-                if startup_marker
-                    .as_ref()
-                    .is_some_and(|value| value.starts_with("confirmed:")) =>
-            {
-                if let Some(device_id) = crate::security::device::existing_device_id(
-                    &options.secrets,
-                    &options.data_dir,
-                )? {
-                    let guard = crate::security::device::ProfileLock::acquire_admission_waiting(
-                        &options.data_dir,
-                    )
-                    .map_err(|_| CoreError::Config("profile admission lock unavailable".into()))?;
-                    if revoked_commands::marker_in(guard.directory())? == startup_marker {
-                        Self::clear_pairing_secrets_with(&options.secrets, &device_id)?;
-                    }
-                }
-                return Err(CoreError::Internal(format!(
-                    "revocation cleanup requires manual inspection; configuration could not be read ({})",
-                    error.code()
-                )));
-            }
-            Err(error) => return Err(error),
-        };
-        let mut core = Self::from_parts(options, config, None, Arc::default(), None);
-        core.profile = Some(profile);
-        core._activation = Some(activation);
-        if startup_marker
-            .as_deref()
-            .and_then(revoked_commands::confirmed_phase)
-            == Some("conflict")
-        {
-            let configured_device = core.current_config().map(|config| config.device_id);
-            if let Some(device_id) = crate::security::device::existing_device_id(
-                &core.options.secrets,
-                &core.options.data_dir,
-            )?
-            .or_else(|| configured_device.clone())
-            {
-                let guard = crate::security::device::ProfileLock::acquire_admission_waiting(
-                    &core.options.data_dir,
-                )
-                .map_err(|_| CoreError::Config("profile admission lock unavailable".into()))?;
-                if revoked_commands::marker_in(guard.directory())? == startup_marker {
-                    let pending =
-                        core.redact_pending_pairing_after_revocation(&device_id, guard.directory());
-                    let secrets = core.clear_local_pairing_secrets(&device_id);
-                    pending?;
-                    secrets?;
-                    if configured_device.is_some() {
-                        return Err(CoreError::Internal("revocation cleanup requires manual inspection; command retention is unverified".into()));
-                    }
-                }
-            }
-        } else if startup_marker
-            .as_ref()
-            .is_some_and(|v| v.starts_with("confirmed"))
-        {
-            if let Some(config) = core.current_config() {
-                core.clear_local_pairing_inner(&config.device_id, true, startup_marker.as_deref())?;
-            } else if let Some(device_id) = crate::security::device::existing_device_id(
-                &core.options.secrets,
-                &core.options.data_dir,
-            )? {
-                #[cfg(feature = "protocol-testing")]
-                if let Some(path) = std::env::var_os("WHALEREIN_TEST_STARTUP_FENCE_BARRIER") {
-                    let path = std::path::PathBuf::from(path);
-                    std::fs::write(&path, b"paused")
-                        .map_err(|_| CoreError::Internal("test barrier failed".into()))?;
-                    while path.exists() {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                }
-                core.resume_unconfigured_revocation(
-                    &device_id,
-                    startup_marker.as_deref().expect("confirmed marker"),
-                )?;
-            }
-        }
-        Ok(core)
-    }
-
-    #[cfg(test)]
-    fn resume_unconfigured_revocation(&self, device_id: &str, expected: &str) -> CoreResult<()> {
-        let _admission =
-            crate::security::device::ProfileLock::acquire_admission_waiting(&self.options.data_dir)
-                .map_err(|_| CoreError::Config("profile admission lock unavailable".into()))?;
-        if revoked_commands::marker_in(_admission.directory())?.as_deref() == Some(expected)
-            && self.config_store().load()?.is_none()
-        {
-            revoked_commands::ensure_pairing_epoch_in(_admission.directory())?;
-            if self
-                .redact_pending_pairing_after_revocation(device_id, _admission.directory())
-                .is_err()
-            {
-                revoked_commands::write_marker_in(_admission.directory(), "confirmed-lost")?;
-            }
-            self.clear_local_pairing_credentials(device_id, _admission.directory(), None)?;
-        } else {
-            *self.config.write().expect("config lock") = self.config_store().load()?;
-        }
-        Ok(())
     }
 
     /// Ephemeral operation ID shared with Access and host logs.
@@ -800,13 +504,6 @@ impl Core {
 
     pub fn data_dir(&self) -> &Path {
         &self.options.data_dir
-    }
-
-    /// Resolved local profile for this regional Core instance. Native account
-    /// sign-in and directory reads use the account client.
-    #[cfg(test)]
-    pub fn profile(&self) -> &crate::profiles::ProfileContext {
-        self.profile.as_ref().expect("legacy profile")
     }
 
     #[cfg(test)]
@@ -961,19 +658,19 @@ impl Core {
     fn regional_access(
         &self,
         base: Url,
-        region: crate::account::native::RegionalSession,
+        mut region: crate::account::native::RegionalSession,
     ) -> CoreResult<AccessClient> {
         let ca = self.ca_pem();
         let roots = self.platform_roots();
         Ok(AccessClient::with_trust(
             base,
-            Some(region.token),
+            Some(std::mem::take(&mut region.token)),
             ca.as_deref(),
             roots.as_deref(),
             self.diagnostics.clone(),
         )?
         .with_transport_budget(self.transport_budget())
-        .with_cloud_session(region.id, self.options.secrets.clone()))
+        .with_cloud_session(std::mem::take(&mut region.id), self.options.secrets.clone()))
     }
 
     pub(crate) async fn check_managed_host_authority(
@@ -2691,7 +2388,7 @@ impl Core {
             device_id: config.device_id.clone(),
             settings: self.mqtt_settings(&config)?,
             token,
-            cloud_session: regional.map(|session| session.id),
+            cloud_session: regional.map(|mut session| std::mem::take(&mut session.id)),
             runtime: self.runtime.clone(),
             diagnostics: self.diagnostics.clone(),
             queue_bytes: self.transport_budget().reserved_bytes as usize,

@@ -59,7 +59,7 @@ final class AppLogStoreTests: XCTestCase {
         XCTAssertEqual(text.split(separator: "\n").count, 2)
     }
 
-    func testFixtureExportUsesItsOwnStagingDirectory() throws {
+    func testFixtureExportUsesItsOwnStagingDirectory() async throws {
         let liveExport = directory.appendingPathComponent("live-export", isDirectory: true)
         let fixtureExport = directory.appendingPathComponent("fixture-export", isDirectory: true)
         try FileManager.default.createDirectory(at: liveExport, withIntermediateDirectories: true)
@@ -70,13 +70,14 @@ final class AppLogStoreTests: XCTestCase {
             exportDirectory: fixtureExport
         )
         store.append(makeRecord("fixture"))
-        let exported = try store.exportSnapshot()
+        let exported = try await store.exportSnapshot()
         XCTAssertEqual(exported.deletingLastPathComponent(), fixtureExport)
-        store.discardExportStaging()
+        store.reset()
+        await store.flushPending()
         XCTAssertEqual(try Data(contentsOf: sentinel), Data("live".utf8))
     }
 
-    func testClosedFixtureLogDoesNotRecreateItsDirectory() throws {
+    func testClosedFixtureLogDoesNotRecreateItsDirectory() async throws {
         let logs = directory.appendingPathComponent("fixture-log", isDirectory: true)
         let store = AppLogStore(directory: logs, exportDirectory: directory.appendingPathComponent("export"))
         store.append(makeRecord("before-close"))
@@ -85,7 +86,12 @@ final class AppLogStoreTests: XCTestCase {
         store.append(makeRecord("after-close"))
         store.flush()
         XCTAssertFalse(FileManager.default.fileExists(atPath: logs.path))
-        XCTAssertThrowsError(try store.exportSnapshot())
+        do {
+            _ = try await store.exportSnapshot()
+            XCTFail("A closed store must reject exports")
+        } catch AppLogStore.StoreError.ioFailure {
+            // Expected.
+        }
     }
 
     func testMemoryBoundDropsOldestAndCounts() throws {
@@ -119,27 +125,28 @@ final class AppLogStoreTests: XCTestCase {
         XCTAssertLessThanOrEqual(rotated, bounds.segmentBytes)
     }
 
-    func testExportWritesSingleStagingSnapshot() throws {
+    func testExportWritesSingleStagingSnapshot() async throws {
         let store = AppLogStore(directory: directory)
         store.append(makeRecord("exported"))
         store.flush()
-        let first = try store.exportSnapshot()
+        let first = try await store.exportSnapshot()
         XCTAssertTrue(FileManager.default.fileExists(atPath: first.path))
         let text = try String(contentsOf: first, encoding: .utf8)
         XCTAssertTrue(text.contains("exported"))
 
-        let second = try store.exportSnapshot()
+        let second = try await store.exportSnapshot()
         XCTAssertEqual(first, second)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(
             at: first.deletingLastPathComponent(),
             includingPropertiesForKeys: nil
         ).count, 1)
 
-        store.discardExportStaging()
+        store.reset()
+        await store.flushPending()
         XCTAssertFalse(FileManager.default.fileExists(atPath: first.path))
     }
 
-    func testResetDeletesBothSegments() throws {
+    func testResetDeletesBothSegments() async throws {
         let bounds = AppLogStore.Bounds(segmentBytes: 512)
         let store = AppLogStore(directory: directory, bounds: bounds)
         for index in 0..<10 {
@@ -148,6 +155,7 @@ final class AppLogStoreTests: XCTestCase {
         }
         XCTAssertTrue(FileManager.default.fileExists(atPath: store.rotatedURL.path))
         store.reset()
+        await store.flushPending()
         XCTAssertFalse(FileManager.default.fileExists(atPath: store.currentURL.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: store.rotatedURL.path))
     }

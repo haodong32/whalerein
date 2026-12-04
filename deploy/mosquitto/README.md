@@ -1,7 +1,7 @@
 # Mosquitto line
 
 The deployed line runs one Access process and one Mosquitto 2.1.4 broker with
-the WhaleRein plugin in `plugin/`. PostgreSQL stays external and authoritative.
+the WhaleRein plugin in `plugin/`. Access owns durable authority in its node-local SQLite database.
 See [the architecture](../../docs/architecture/mosquitto.md) for the policy,
 presence and failure contract.
 
@@ -10,7 +10,7 @@ presence and failure contract.
 | File | Purpose |
 |---|---|
 | `mosquitto.conf` | Listener, plugin options, policy validity window |
-| `plugin/whalerein.c` | Native plugin: deferred CONNECT validation, local ACLs, `$CONTROL` management, snapshot/notifications, targeted disconnect |
+| `plugin/` | Native plugin: deferred CONNECT validation, local ACLs, `$CONTROL` management, snapshot/notifications, targeted disconnect |
 | `plugin/Makefile` | Local build against the pinned broker headers |
 | `patches/loop-tick-schedule.patch` | Broker-local tick scheduling fix applied by both deployment images |
 | `plugin/*.so` | Build output (Git-ignored) |
@@ -21,7 +21,7 @@ presence and failure contract.
 The Compose stack builds the image from `deploy/docker/mosquitto.Dockerfile`:
 
 ```bash
-docker compose -f deploy/compose/stack.yaml up -d --build
+docker compose --env-file deploy/.env -f deploy/compose/stack.yaml up -d --build
 ```
 
 Native fixture (requires local Mosquitto 2.1.4 headers and broker binary):

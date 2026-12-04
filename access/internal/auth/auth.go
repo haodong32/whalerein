@@ -29,6 +29,7 @@ var (
 	ErrUnauthorized     = errors.New("unauthorized")
 	ErrForbidden        = errors.New("forbidden")
 	ErrNotFound         = errors.New("not found")
+	ErrConflict         = errors.New("authorization conflict")
 	ErrBadRequest       = errors.New("invalid credentials")
 	ErrUnavailable      = errors.New("unavailable")
 	ErrSignatureExpired = errors.New("host signature expired")
@@ -266,6 +267,9 @@ func HashToken(token string) []byte {
 }
 
 func tokenEqual(a, b string) bool {
+	if b == "" {
+		return false
+	}
 	left := sha256.Sum256([]byte(a))
 	right := sha256.Sum256([]byte(b))
 	return subtle.ConstantTimeCompare(left[:], right[:]) == 1
@@ -294,7 +298,7 @@ func (s *Service) AuthenticateDeviceToken(ctx context.Context, token string) (Id
 			return Identity{DeviceID: permission.DeviceID, SessionID: permission.ID}, nil
 		}
 		if !errors.Is(err, store.ErrNotFound) {
-			return Identity{}, err
+			return Identity{}, mapStoreError(err)
 		}
 	}
 	if s.cfg.RequireDeviceSession {
@@ -305,7 +309,7 @@ func (s *Service) AuthenticateDeviceToken(ctx context.Context, token string) (Id
 		if errors.Is(err, store.ErrNotFound) {
 			return Identity{}, ErrUnauthorized
 		}
-		return Identity{}, fmt.Errorf("authenticate device: %w", err)
+		return Identity{}, fmt.Errorf("authenticate device: %w", mapStoreError(err))
 	}
 	return Identity{DeviceID: device.DeviceID}, nil
 }
@@ -347,26 +351,26 @@ func (s *Service) ListHosts(ctx context.Context, identity Identity, limit, offse
 	if offset < 0 {
 		return nil, false, ErrBadRequest
 	}
-	hosts, err := s.store.ListAuthorizedHostsPage(ctx, identity.DeviceID, limit+1, offset)
+	var hosts []store.Host
+	var err error
+	if identity.SessionID == "" {
+		hosts, err = s.store.ListAuthorizedHostsPage(ctx, identity.DeviceID, limit+1, offset)
+	} else {
+		permission, permitErr := s.activeSession(ctx, identity)
+		if permitErr != nil {
+			return nil, false, mapStoreError(permitErr)
+		}
+		hosts, err = s.sessions.ListDeviceSessionHostsPage(ctx, permission, limit+1, offset)
+	}
 	if err != nil {
-		return nil, false, fmt.Errorf("list hosts: %w", err)
+		return nil, false, fmt.Errorf("list hosts: %w", mapStoreError(err))
 	}
 	truncated := len(hosts) > limit
 	if truncated {
 		hosts = hosts[:limit]
 	}
-	var scoped map[string]bool
-	if identity.SessionID != "" {
-		_, scoped, err = s.sessionHosts(ctx, identity)
-		if err != nil {
-			return nil, false, err
-		}
-	}
 	views := make([]HostView, 0, len(hosts))
 	for _, host := range hosts {
-		if scoped != nil && !scoped[host.HostID] {
-			continue
-		}
 		views = append(views, HostView{
 			HostID:                  host.HostID,
 			Fingerprint:             host.Fingerprint,
@@ -455,7 +459,7 @@ func (s *Service) AuthenticateBroker(ctx context.Context, clientID, username, pa
 	case KindProbe:
 		// Probe the same credential without provisioning a host or granting topic
 		// access. The ACL default denies every operation for this role.
-		if !tokenEqual(password, s.cfg.HostProvisioningToken) {
+		if s.cfg.RequireHostEnrollment || !tokenEqual(password, s.cfg.HostProvisioningToken) {
 			return BrokerIdentity{}, ErrUnauthorized
 		}
 		return identity, nil
@@ -479,8 +483,7 @@ func (s *Service) AuthenticateBroker(ctx context.Context, clientID, username, pa
 			// Standalone deployment has no external enrollment table content,
 			// so it keeps the existing deployment provisioning token; managed
 			// enrollments never accept that shared token.
-			if s.cfg.RequireHostEnrollment || s.cfg.HostProvisioningToken == "" ||
-				!tokenEqual(password, s.cfg.HostProvisioningToken) {
+			if s.cfg.RequireHostEnrollment || !tokenEqual(password, s.cfg.HostProvisioningToken) {
 				return BrokerIdentity{}, ErrUnauthorized
 			}
 		default:

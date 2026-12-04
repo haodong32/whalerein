@@ -3,7 +3,8 @@
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use whalerein_proto::PairingClaimStatus;
 
-use super::{display_segment, mode_key, rights_to_i64, Store, StoreError, StoreResult};
+use super::grants::{mode_key, rights_to_i64};
+use super::{display_segment, Store, StoreError, StoreResult};
 use crate::{PublicKeyRef, Rights, ServiceMode};
 
 pub(super) fn migrate(tx: &Transaction<'_>) -> StoreResult<()> {

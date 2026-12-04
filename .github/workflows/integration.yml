@@ -259,6 +259,7 @@ jobs:
             libsqlite3-dev libssl-dev patch
           curl -fsSLo "$RUNNER_TEMP/mosquitto.tar.gz" \
             "https://github.com/eclipse-mosquitto/mosquitto/archive/refs/tags/v${MOSQUITTO_VERSION}.tar.gz"
+          echo "11de1aac1a700a85031e744ad6a93661835d8e716bc21d1e40c94eb507b670ef  $RUNNER_TEMP/mosquitto.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/mosquitto.tar.gz" -C "$RUNNER_TEMP"
           cd "$RUNNER_TEMP/mosquitto-${MOSQUITTO_VERSION}"
           patch -p0 < "$GITHUB_WORKSPACE/deploy/mosquitto/patches/loop-tick-schedule.patch"
@@ -273,10 +274,8 @@ jobs:
       - name: Build the Mosquitto broker plugin
         run: |
           set -euo pipefail
-          cc -O2 -Wall -Wextra -Werror -fPIC -std=c11 \
-            -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE \
-            -I"$MOSQUITTO_INCLUDE" -shared -pthread \
-            -o "$RUNNER_TEMP/whalerein.so" deploy/mosquitto/plugin/whalerein.c
+          make -C deploy/mosquitto/plugin "MOSQUITTO_INCLUDE=$MOSQUITTO_INCLUDE" \
+            "OUTPUT=$RUNNER_TEMP/whalerein.so"
           test -s "$RUNNER_TEMP/whalerein.so"
           file "$RUNNER_TEMP/whalerein.so"
           echo "MOSQUITTO_PLUGIN=$RUNNER_TEMP/whalerein.so" >> "$GITHUB_ENV"

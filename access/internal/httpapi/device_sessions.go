@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 
+	"github.com/whalerein/whalerein/access/internal/auth"
+
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 )
 
@@ -33,13 +35,17 @@ func (s *Server) requireExternalDeviceSessionManager(w http.ResponseWriter, r *h
 }
 
 func (s *Server) handleInstallExternalDeviceSession(w http.ResponseWriter, r *http.Request, params map[string]string) {
+	if !validResourceID(params["session_id"]) {
+		s.writeError(w, r, auth.ErrBadRequest)
+		return
+	}
 	service, body := s.requireExternalDeviceSessionManager(w, r)
 	if service == nil {
 		return
 	}
 	var authorization whalereinv1.ExternalAuthorization
-	if decodeJSONMessage(body, &authorization) != nil {
-		s.writeError(w, r, errInvalidBody)
+	if err := decodeJSONMessage(body, &authorization); err != nil {
+		s.writeError(w, r, err)
 		return
 	}
 	if err := service.InstallDeviceSession(r.Context(), params["session_id"], &authorization); err != nil {
@@ -50,6 +56,10 @@ func (s *Server) handleInstallExternalDeviceSession(w http.ResponseWriter, r *ht
 }
 
 func (s *Server) handleRevokeExternalDeviceSession(w http.ResponseWriter, r *http.Request, params map[string]string) {
+	if !validResourceID(params["session_id"]) {
+		s.writeError(w, r, auth.ErrBadRequest)
+		return
+	}
 	service, body := s.requireExternalDeviceSessionManager(w, r)
 	if service == nil {
 		return

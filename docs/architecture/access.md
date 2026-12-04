@@ -8,10 +8,10 @@ relay. One local SQLite database owns durable server state; the pinned
 Mosquitto 2.1.4 line (with the WhaleRein broker plugin) supplies transport and
 connection facts. No other Access node shares either resource.
 
-Access implements Standalone mode in one process with installation-scoped resources.
-External account mode, separate API/relay deployments and regional automation
-remain later work in the [deployment and identity design](access-evolution.md).
-Unknown modes fail configuration validation; there is no external-account fallback.
+Access implements Standalone mode with installation-scoped resources and External
+account mode with managed enrollment and App-session authority. Each process
+owns its own broker and SQLite state. Unknown modes fail configuration
+validation. See [the deployment and identity design](access-evolution.md).
 
 ## Modules
 
@@ -22,8 +22,11 @@ Unknown modes fail configuration validation; there is no external-account fallba
 | `internal/auth/` | Credentials, grants, ACL decisions, host signatures, revocation. |
 | `internal/pairing/` | Invitations, HELLO/FINISH, grant creation, host authorization. |
 | `internal/requests/` | Validation, dedupe, forwarding leases/retries, result application. |
-| `internal/events/` | Route opaque events by outer device ID. |
-| `internal/broker/` | MQTT, topics, transient query admission and correlation, presence, disconnect. |
+| `internal/broker/` | MQTT, readiness, presence, disconnect and opaque event routing. |
+| `internal/query/`, `internal/selfstatus/` | Transient query correlation and bounded self-status relay. |
+| `internal/admission/`, `internal/line/`, `internal/policy/` | Grant admission, broker reconciliation and connection policy projection. |
+| `internal/external/`, `internal/route/`, `internal/control/`, `internal/authority/` | Managed enrollment, regional routing, node heartbeat and App-session permits. |
+| `internal/observation/` | Redacted protocol and latency observations. |
 | `internal/payload/` | Node-local temporary ciphertext admission, staged write, hard expiry, reader leases, reconciliation and cleanup. |
 | `internal/relay/`, `internal/s3payload/` | Deployment-fixed object-backend seam: authorization, part manifest, signed S3 upload/download plans, Complete/Abort and bounded cleanup. |
 | `internal/store/` | SQL, transactions, migrations, cleanup. |
@@ -32,14 +35,15 @@ Unknown modes fail configuration validation; there is no external-account fallba
 
 ```text
 httpapi -> auth, pairing, requests, payload
-pairing / requests / events -> store, broker
+pairing / requests -> store, broker
 payload -> store, quota directory
 store -> local SQLite
 broker -> local Mosquitto plugin
 ```
 
-Handlers do not access SQL/MQTT directly. `cmd/server` wires callbacks;
-`auth` and `broker` do not import each other.
+Handlers use services for state and MQTT operations. `cmd/server` installs the
+broker callback set once after creating the services. The broker receives a
+narrow admission interface for event routing.
 
 ## Client address
 
@@ -55,7 +59,11 @@ its window (`client_ref_window`), and how the address was selected
 (`client_addr_status`). The log sink additionally redacts any address literal
 written through it, so a later handler or library error cannot leak one. The
 master key is an environment secret; without it, records still omit the address
-and use the `[client]` placeholder.
+and use the `[client]` placeholder. Self-status admission keeps per-address
+limits in memory regardless of logging configuration. When no Host reply
+proves the tuple is accessible, the public route returns the same bounded
+`404 not_found` response. New exchanges can be refused if the replay window
+is full, so unexpired challenges remain protected.
 
 ## Client TLS trust
 
@@ -95,8 +103,10 @@ There is no silent fallback from system verification to custom roots.
 Application tables use one checksummed, apply-once SQLite schema. A changed
 checksum or a database with an unknown newer migration prevents startup. One
 serialized writer, WAL, foreign keys and full synchronous commits keep local
-transactions short; a busy or full disk is a retryable failure, never a durable
-receipt.
+transactions short. A busy or full disk is a retryable failure. The server
+runs SQLite migrations directly. Historical PostgreSQL migration fixtures
+use an isolated adapter, while the shared SQL still passes through the
+SQLite compatibility layer.
 A partial unique `(host_id, device_id, command_id)` index enforces control dedupe.
 Forwarding work stays on the request row; revocation replay stays on the grant.
 In `access-http` mode, temporary ciphertext capacity is charged from reservation
@@ -449,7 +459,7 @@ epoch, with HostReady as the readiness gate. A device Will is not a presence or
 revocation source. Active disconnect uses the private
 `$CONTROL/whalerein/v1` interface. See [Mosquitto line](mosquitto.md).
 
-Connection-test clients use username `probe:<host_id>` and a random client ID
+Standalone connection-test clients use username `probe:<host_id>` and a random client ID
 `whalerein-probe-<32 lowercase hex digits>`. Access validates the same provisioning
 token as host authentication, but returns a distinct `probe` principal, calls no
 host-registration storage operation, and denies every publish/subscribe topic.
@@ -459,7 +469,7 @@ old Access versions reject it. Successful login proves credential acceptance,
 not the normal host's topic permissions or protocol execution.
 
 `/healthz` reports liveness; `/readyz` requires the local SQLite write probe and subscribed MQTT;
-`/metrics` exposes bounded labels. Public routes are defined in
+`/metrics` exposes bounded labels and requires the Access admin bearer. Public routes are defined in
 [`server.go`](../../access/internal/httpapi/server.go); encoding is defined by the
 [wire contract](../../proto/v1/WIRE.md).
 

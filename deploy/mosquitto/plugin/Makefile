@@ -17,12 +17,17 @@ else
 LDFLAGS ?= -shared -pthread
 endif
 
+OUTPUT ?= whalerein.so
+
+SOURCES := whalerein.c acl_store.c control.c http_client.c
+HEADERS := acl_store.h control.h http_client.h
+
 .PHONY: all clean
 
-all: whalerein.so
+all: $(OUTPUT)
 
-whalerein.so: whalerein.c
-	$(CC) $(CFLAGS) -I$(MOSQUITTO_INCLUDE) $(LDFLAGS) -o $@ $<
+$(OUTPUT): $(SOURCES) $(HEADERS)
+	$(CC) $(CFLAGS) -I$(MOSQUITTO_INCLUDE) $(LDFLAGS) -o "$@" $(SOURCES)
 
 clean:
-	rm -f whalerein.so
+	rm -f $(OUTPUT)

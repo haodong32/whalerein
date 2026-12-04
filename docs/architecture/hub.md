@@ -14,6 +14,7 @@ windows consume the public `packages/ui` package.
 | `host/hub` | Authority-scoped checked set, instance registry, opaque session and approval identities, inventory reconciliation, durable command journal, per-instance isolation and dispatch. |
 | `host/adapters/codex` | Codex App Server transport, thread/turn/item mapping, approvals and questions. |
 | `host/adapters/dsh` | DSH App Server discovery, protocol client, Host operation mapping, and per-profile installation. |
+| `host/adapters/jsonrpc` | Shared bounded line framing and request correlation for the two local adapter protocols. |
 | `packages/dsh-app-server` | Cordis bindings and the local DSH App Server protocol. |
 | `host/hub/src/adapter.rs` | The only contract between the Host and a product. |
 

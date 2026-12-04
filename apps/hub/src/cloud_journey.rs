@@ -46,7 +46,7 @@ async fn wait_ready(runtime: &Runtime) {
 #[tokio::test]
 #[ignore = "requires the local Cloud stack and the Cloud Playwright device-flow fixture"]
 async fn hub_local_cloud_device_journey() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let bridge = PathBuf::from(
         std::env::var_os("WHALEREIN_HUB_E2E_BRIDGE").expect("set the private browser bridge path"),
     );

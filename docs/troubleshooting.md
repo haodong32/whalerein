@@ -88,7 +88,7 @@ do not prove command execution.
 
 ## Local stack
 
-Use `docker compose -f deploy/compose/stack.yaml ps` for development services.
+Use `docker compose --env-file deploy/.env -f deploy/compose/stack.yaml ps` for development services.
 Default Access probes are `http://127.0.0.1:8080/healthz` and `/readyz`; see
 [deployment](../deploy/README.md). Integration uses independent container-owned
 services without published ports. Inspect its saved run report under `.data/runs/`

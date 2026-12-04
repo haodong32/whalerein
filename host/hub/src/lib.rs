@@ -23,6 +23,7 @@ pub mod router;
 pub mod runtime;
 mod state_acl;
 pub mod store;
+#[cfg(any(test, feature = "test-support"))]
 pub mod synthetic;
 pub mod transport;
 pub mod types;
@@ -30,8 +31,8 @@ pub mod util;
 
 pub use adapter::{
     AdapterError, AgentAdapter, AgentCandidate, AgentConnection, AttachedInstance, CreateRequest,
-    CreatedSession, EndpointRef, InstallState, ModelCatalog, ModelOption, SourceAttachment,
-    SourceAttachmentChunk, SourceFeatures, WatchStream,
+    CreatedSession, EndpointRef, InstallState, ModelCatalog, ModelGroup, ModelOption,
+    SourceAttachment, SourceAttachmentChunk, SourceFeatures, WatchStream,
 };
 pub use authority::{AuthorityBinding, AuthorityManager, AuthorityNamespace};
 pub use error::{HubError, HubResult};
@@ -47,6 +48,7 @@ pub use router::{
     VisibleSession, WatchHandle,
 };
 pub use store::{Availability, JournalState, Store, StoreError};
+#[cfg(any(test, feature = "test-support"))]
 pub use synthetic::{
     session as synthetic_session, Gate, InventoryMode, SyntheticAdapter, SyntheticInstanceSpec,
 };

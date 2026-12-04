@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/whalerein/whalerein/access/internal/external"
-	"github.com/whalerein/whalerein/access/internal/store"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 )
 
@@ -82,7 +81,7 @@ func TestManagedDeviceSessionHTTPContract(t *testing.T) {
 			t.Fatalf("outage of %s returned %d", route, got.Code)
 		}
 	}
-	fixture.err = store.ErrNotFound
+	fixture.err = external.ErrNotFound
 	if got := doRequest(t, server.PublicHandler(), http.MethodGet, status, nil, device); got.Code != http.StatusNotFound {
 		t.Fatalf("unresolved outcome returned %d", got.Code)
 	}

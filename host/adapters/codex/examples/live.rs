@@ -85,8 +85,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .connection
         .models(&whalerein_hub::NativeSessionId(String::new()))
         .await?;
-    println!("model/list: {} model(s)", models.models.len());
-    for model in models.models.iter().take(3) {
+    println!("model/list: {} model(s)", models.groups[0].models.len());
+    for model in models.groups[0].models.iter().take(3) {
         println!("  model={} efforts={:?}", model.id, model.efforts);
     }
     Ok(())

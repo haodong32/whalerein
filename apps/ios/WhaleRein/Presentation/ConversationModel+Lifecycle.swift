@@ -47,6 +47,7 @@ extension ConversationModel {
     }
 
     private func restoreConversationDraft(initialEditID: UUID) async {
+        guard !isClosed else { return }
         // A composer edit or an accepted send while the claim is in flight owns
         // the text now. The stored draft is older than that action and must not
         // resurrect text the user already sent or replaced.
@@ -55,7 +56,11 @@ extension ConversationModel {
                 self?.applySubmittedDraftClear(editID: editID, persisted: persisted)
             }
             if isClosed {
-                try await drafts.release(claim.lease, text: claim.text, editID: claim.editID)
+                // A close during this read can preserve a real first edit
+                // only after the original lease confirms the slot was empty.
+                if claim.text.isEmpty, !draft.isEmpty {
+                    try await drafts.release(claim.lease, text: draft, editID: draftEditID)
+                }
                 return
             }
             draftLease = claim.lease
@@ -197,13 +202,17 @@ extension ConversationModel {
         draftSaveTask = nil
         let text = draft
         let editID = draftEditID
+        service.stopWatch()
+        closeDraftFlushErrorKey = nil
+        let lease = draftLease
+        guard lease != nil || !text.isEmpty else {
+            closeDraftFlushDidComplete = true
+            return
+        }
+        let drafts = drafts
         let hostId = hostId
         let sessionId = sessionId
-        let service = service
-        let drafts = drafts
-        let lease = draftLease
         closeDraftFlushDidComplete = false
-        closeDraftFlushErrorKey = nil
         // The coordinator owns ordering and generation fencing. Releasing this
         // lease is a final save only while this conversation still owns the
         // session.
@@ -212,7 +221,9 @@ extension ConversationModel {
                 if let lease {
                     try await drafts.release(lease, text: text, editID: editID)
                 } else {
-                    try await service.saveDraft(hostId: hostId, sessionId: sessionId, text: text)
+                    try await drafts.preserveFirstEdit(
+                        hostId: hostId, sessionId: sessionId, text: text, editID: editID
+                    )
                 }
                 self?.closeDraftFlushErrorKey = nil
             } catch {
@@ -220,6 +231,5 @@ extension ConversationModel {
             }
             self?.closeDraftFlushDidComplete = true
         }
-        service.stopWatch()
     }
 }

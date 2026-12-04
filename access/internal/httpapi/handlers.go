@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,7 +20,6 @@ import (
 	"github.com/whalerein/whalerein/access/internal/pairing"
 	"github.com/whalerein/whalerein/access/internal/policy"
 	"github.com/whalerein/whalerein/access/internal/requests"
-	"github.com/whalerein/whalerein/access/internal/store"
 	"github.com/whalerein/whalerein/crypto/identity"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/proto/v1/routeproof"
@@ -33,6 +33,7 @@ import (
 var resourceIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 
 const (
+	maxControlBodyBytes = 128 << 10
 	// Host list bounds. The default equals the hard cap so ordinary devices
 	// keep one request; a larger grant set pages with limit/offset and sees
 	// explicit truncation headers.
@@ -76,6 +77,7 @@ func (s *Server) handleInvitation(w http.ResponseWriter, r *http.Request, _ map[
 		s.writeError(w, r, err)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	s.writeProto(w, http.StatusOK, invitation)
 }
 
@@ -160,6 +162,7 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request, _ map[strin
 		s.writeError(w, r, err)
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	s.writeProto(w, http.StatusOK, response)
 }
 
@@ -222,9 +225,9 @@ func (s *Server) handleHostDirectory(w http.ResponseWriter, r *http.Request, par
 		s.writeError(w, r, errDirectoryUnavailable)
 		return
 	}
-	directory, err := s.deps.Directory.HostDirectory(r.Context(), hostID, pairing.HashInvitationToken(token), time.Now().UTC())
+	directory, err := s.deps.Directory.HostDirectory(r.Context(), hostID, token)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
+		if errors.Is(err, pairing.ErrHostNotFound) {
 			s.writeError(w, r, errDirectoryNotFound)
 			return
 		}
@@ -234,11 +237,7 @@ func (s *Server) handleHostDirectory(w http.ResponseWriter, r *http.Request, par
 	// The invitation is one-time and the response is Host-owned metadata. No
 	// intermediary may cache it past the token's single use.
 	w.Header().Set("Cache-Control", "no-store")
-	s.writeProto(w, http.StatusOK, &whalereinv1.HostDirectory{
-		HostId:      directory.HostID,
-		DisplayName: directory.DisplayName,
-		OsFamily:    directory.OSFamily,
-	})
+	s.writeProto(w, http.StatusOK, directory)
 }
 
 func hostListBounds(r *http.Request) (int, int, error) {
@@ -278,7 +277,7 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request, params map
 		return
 	}
 	var request whalereinv1.HostRequest
-	if err := s.decodeProto(w, r, &request); err != nil {
+	if err := decodeBoundedProto(w, r, s.deps.MaxBodyBytes, &request); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
@@ -308,7 +307,7 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request, params map
 			request.TraceId = meta.traceID
 		}
 	}
-	row, _, err := s.deps.Requests.Submit(r.Context(), requests.SubmitInput{
+	receipt, err := s.deps.Requests.SubmitReceipt(r.Context(), requests.SubmitInput{
 		DeviceID:  identity.DeviceID,
 		SessionID: identity.SessionID,
 		HostID:    hostID,
@@ -318,12 +317,7 @@ func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request, params map
 		s.writeError(w, r, err)
 		return
 	}
-	s.writeProto(w, http.StatusOK, &whalereinv1.RequestReceipt{
-		RequestId:       row.RequestID,
-		Status:          row.Status,
-		CommandId:       row.CommandID,
-		ExpiresAtUnixMs: row.ExpiresAt.UnixMilli(),
-	})
+	s.writeProto(w, http.StatusOK, receipt)
 }
 
 func (s *Server) handleGetRequest(w http.ResponseWriter, r *http.Request, params map[string]string) {
@@ -340,34 +334,11 @@ func (s *Server) handleGetRequest(w http.ResponseWriter, r *http.Request, params
 	// One durable decision authorizes ownership, the active grant revisions and
 	// the result bound. No second authorization call can race a revocation
 	// between the decision and the response write.
-	row, err := s.deps.Requests.Release(r.Context(), identity.DeviceID, identity.SessionID, requestID,
+	state, err := s.deps.Requests.ReleaseState(r.Context(), identity.DeviceID, identity.SessionID, requestID,
 		requests.ResultValueLimit(s.deps.MaxBodyBytes))
 	if err != nil {
 		s.writeError(w, r, err)
 		return
-	}
-	// A status read is observational for execution liveness: it never renews
-	// the request lease or extends expires_at. Only an explicit heartbeat
-	// sustains a live one-shot command.
-	state := &whalereinv1.RequestState{
-		RequestId:       row.RequestID,
-		HostId:          row.HostID,
-		DeviceId:        row.DeviceID,
-		Status:          row.Status,
-		CommandId:       row.CommandID,
-		PayloadDigest:   row.PayloadDigest,
-		ResultBody:      row.ResultBody,
-		ErrorCode:       row.ErrorCode,
-		ErrorMessage:    row.ErrorMessage,
-		ExpiresAtUnixMs: row.ExpiresAt.UnixMilli(),
-		UpdatedAtUnixMs: row.UpdatedAt.UnixMilli(),
-		ChannelId:       row.ChannelID,
-	}
-	if len(row.ResultReference) > 0 {
-		var reference whalereinv1.PayloadReference
-		if err := proto.Unmarshal(row.ResultReference, &reference); err == nil {
-			state.ResultReference = &reference
-		}
 	}
 	s.writeProto(w, http.StatusOK, state)
 }
@@ -383,13 +354,13 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request, params 
 		s.writeError(w, r, auth.ErrBadRequest)
 		return
 	}
-	row, err := s.deps.Requests.Get(r.Context(), identity.DeviceID, requestID)
+	hostID, err := s.deps.Requests.HostForRequest(r.Context(), identity.DeviceID, requestID)
 	if err != nil {
 		s.writeError(w, r, err)
 		return
 	}
 	if identity.SessionID != "" {
-		if err := s.deps.Auth.AuthorizeHost(r.Context(), identity, row.HostID); err != nil {
+		if err := s.deps.Auth.AuthorizeHost(r.Context(), identity, hostID); err != nil {
 			s.writeError(w, r, err)
 			return
 		}
@@ -397,7 +368,7 @@ func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request, params 
 	// The store takes the row lock and renews only the exact live,
 	// non-terminal, unexpired request. A non-renewal is a typed 404/410/409,
 	// never a silent 204.
-	if _, err := s.deps.Requests.Heartbeat(r.Context(), identity.DeviceID, identity.SessionID, requestID); err != nil {
+	if err := s.deps.Requests.RenewLease(r.Context(), identity.DeviceID, identity.SessionID, requestID); err != nil {
 		s.writeError(w, r, err)
 		return
 	}
@@ -470,6 +441,11 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request, _ map[strin
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request, _ map[string]string) {
+	w.Header().Set("Cache-Control", "no-store")
+	if err := s.externalReadAuth(r); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
 	s.deps.Metrics.Handler().ServeHTTP(w, r)
 }
 
@@ -491,7 +467,11 @@ func bearerToken(r *http.Request) (string, error) {
 }
 
 func (s *Server) decodeProto(w http.ResponseWriter, r *http.Request, message proto.Message) error {
-	data, err := s.readJSONBody(w, r)
+	return decodeBoundedProto(w, r, min(s.deps.MaxBodyBytes, maxControlBodyBytes), message)
+}
+
+func decodeBoundedProto(w http.ResponseWriter, r *http.Request, limit int64, message proto.Message) error {
+	data, err := readBoundedJSONBody(w, r, limit)
 	if err != nil {
 		return err
 	}
@@ -502,19 +482,30 @@ func (s *Server) decodeProto(w http.ResponseWriter, r *http.Request, message pro
 // the raw bytes so a wrapper document can be decoded before its embedded
 // protobuf message.
 func (s *Server) readJSONBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	return readBoundedJSONBody(w, r, min(s.deps.MaxBodyBytes, maxControlBodyBytes))
+}
+
+func readBoundedJSONBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
 	if err := requireJSONContentType(r); err != nil {
 		return nil, err
 	}
-	reader := http.MaxBytesReader(w, r.Body, s.deps.MaxBodyBytes)
-	data, err := io.ReadAll(reader)
+	data, err := readBoundedBody(w, r.Body, limit)
+	if err != nil {
+		return nil, err
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, errInvalidBody
+	}
+	return data, nil
+}
+
+func readBoundedBody(w http.ResponseWriter, body io.ReadCloser, limit int64) ([]byte, error) {
+	data, err := io.ReadAll(http.MaxBytesReader(w, body, limit))
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			return nil, errBodyTooLarge
 		}
-		return nil, errInvalidBody
-	}
-	if len(strings.TrimSpace(string(data))) == 0 {
 		return nil, errInvalidBody
 	}
 	return data, nil

@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use prost::Message as _;
-use rumqttc::v5::mqttbytes::QoS;
+use rumqttc::v5::mqttbytes::{v5::PublishProperties, QoS};
 use rumqttc::v5::{AsyncClient, Event, Incoming, MqttOptions};
 use rumqttc::Transport;
 use std::sync::Arc;
@@ -54,6 +54,36 @@ async fn run_with_permit<T>(
 ) -> T {
     let _permit = permits.acquire_owned().await;
     task.await
+}
+
+struct QueryReply {
+    request_id: String,
+    expires_at_unix_ms: i64,
+    broker_deadline: Option<tokio::time::Instant>,
+}
+
+impl QueryReply {
+    fn properties(self) -> Option<PublishProperties> {
+        let remaining_ms = self
+            .expires_at_unix_ms
+            .saturating_sub(crate::util::now_unix_ms());
+        if remaining_ms <= 0 {
+            return None;
+        }
+        let remaining = Duration::from_millis(remaining_ms as u64);
+        let remaining = self.broker_deadline.map_or(remaining, |deadline| {
+            remaining.min(deadline.saturating_duration_since(tokio::time::Instant::now()))
+        });
+        if remaining.is_zero() {
+            return None;
+        }
+        let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+        Some(PublishProperties {
+            correlation_data: Some(self.request_id.into_bytes().into()),
+            message_expiry_interval: Some(u32::try_from(seconds).unwrap_or(u32::MAX)),
+            ..PublishProperties::default()
+        })
+    }
 }
 
 /// One MQTT endpoint. Credentials stay in memory and never appear in logs.
@@ -219,8 +249,6 @@ pub async fn run(
     let permits = Arc::new(Semaphore::new(request_concurrency()));
     let mut requests = tokio::task::JoinSet::new();
     let topics = Topics::new(router.host_id());
-    let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::unbounded_channel();
-    router.set_outbox(outbound_tx);
     let mut reconnecting = false;
     // One outage produces one diagnostic, not one per retry attempt.
     let mut reported_connection_failure = false;
@@ -246,6 +274,10 @@ pub async fn run(
             options.set_transport(transport);
         }
         let (client, mut eventloop) = AsyncClient::new(options, 64);
+        const OUTBOUND_CAPACITY: usize = 512;
+        let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::channel(OUTBOUND_CAPACITY);
+        let outbound_overflow = Arc::new(tokio::sync::Notify::new());
+        router.set_outbox(outbound_tx, outbound_overflow.clone());
         // One stable generation identifies this broker connection; every
         // HostReady advertisement for it (connect, presence, closing) reuses
         // it while a reconnect mints the next monotonic value.
@@ -258,10 +290,17 @@ pub async fn run(
         loop {
             tokio::select! {
                 _ = requests.join_next(), if !requests.is_empty() => {}
-                Some(outbound) = outbound_rx.recv() => {
-                    if ready {
-                        let (topic, qos, body) = outbound_message(outbound, router.host_id(), &topics.event);
-                        let _ = client.publish(&topic, qos, false, body).await;
+                _ = outbound_overflow.notified() => {
+                    router.note_cloud_lost();
+                    break;
+                }
+                Some(outbound) = outbound_rx.recv(), if ready => {
+                    let (topic, qos, body) = outbound_message(outbound, router.host_id(), &topics.event);
+                    // The current task polls the event loop. Waiting for its
+                    // own publish queue to drain would stall the connection.
+                    if client.try_publish(topic, qos, false, body).is_err() && qos == QoS::AtLeastOnce {
+                        router.note_cloud_lost();
+                        break;
                     }
                 }
                 _ = shutdown.changed() => {
@@ -402,20 +441,50 @@ pub async fn run(
                                 } else {
                                     topics.result.clone()
                                 };
+                                let query_reply = if matches!(
+                                    RequestKind::try_from(request.kind),
+                                    Ok(RequestKind::Query | RequestKind::Handshake)
+                                ) {
+                                    let broker_deadline = publish.properties
+                                        .as_ref()
+                                        .and_then(|properties| properties.message_expiry_interval)
+                                        .map(|seconds| tokio::time::Instant::now() + Duration::from_secs(seconds.into()));
+                                    Some(QueryReply {
+                                        request_id: request.request_id.clone(),
+                                        expires_at_unix_ms: request.expires_at_unix_ms,
+                                        broker_deadline,
+                                    })
+                                } else {
+                                    None
+                                };
                                 requests.spawn(async move {
                                     let Some(result) =
                                         run_with_permit(permits, router.handle(request)).await
                                     else {
                                         return;
                                     };
-                                    let _ = client
-                                        .publish(
-                                            &result_topic,
-                                            QoS::AtLeastOnce,
-                                            false,
-                                            result.encode_to_vec(),
-                                        )
-                                        .await;
+                                    if let Some(query_reply) = query_reply {
+                                        if let Some(properties) = query_reply.properties() {
+                                            let _ = client
+                                                .publish_with_properties(
+                                                    &result_topic,
+                                                    QoS::AtLeastOnce,
+                                                    false,
+                                                    result.encode_to_vec(),
+                                                    properties,
+                                                )
+                                                .await;
+                                        }
+                                    } else {
+                                        let _ = client
+                                            .publish(
+                                                &result_topic,
+                                                QoS::AtLeastOnce,
+                                                false,
+                                                result.encode_to_vec(),
+                                            )
+                                            .await;
+                                    }
                                 });
                             }
                         }
@@ -527,6 +596,226 @@ mod tests {
     }
 
     #[test]
+    fn relay_tls_uses_the_hybrid_group_and_explicit_alpn() {
+        let plain_tls = tls_with_ca(Vec::new());
+        let configured_alpn = vec![b"mqtt".to_vec()];
+        let relay_tls = tls_with_ca_alpn(Vec::new(), Some(configured_alpn.clone()));
+        for (transport, expected_alpn) in [(plain_tls, vec![]), (relay_tls, configured_alpn)] {
+            let Transport::Tls(rumqttc::TlsConfiguration::Rustls(config)) = transport else {
+                panic!("expected rustls transport");
+            };
+            assert_eq!(config.alpn_protocols, expected_alpn);
+            let groups = config.crypto_provider().kx_groups.as_slice();
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0].name(), rustls::NamedGroup::X25519MLKEM768);
+        }
+    }
+
+    #[test]
+    fn reply_expiry_respects_both_deadlines_and_keeps_correlation() {
+        let broker_now = tokio::time::Instant::now();
+        let app_now = crate::util::now_unix_ms();
+        let properties = |expires_at_unix_ms, broker_deadline| {
+            QueryReply {
+                request_id: "fixture-query".into(),
+                expires_at_unix_ms,
+                broker_deadline,
+            }
+            .properties()
+        };
+        assert!(properties(app_now - 1, None).is_none());
+        assert!(properties(app_now + 30_000, Some(broker_now)).is_none());
+
+        let capped = properties(app_now + 30_000, Some(broker_now + Duration::from_secs(2)))
+            .expect("broker deadline has time remaining");
+        assert_eq!(
+            capped.correlation_data.as_deref(),
+            Some(&b"fixture-query"[..])
+        );
+        assert_eq!(capped.message_expiry_interval, Some(2));
+
+        let app_only = properties(app_now + 10_000, None)
+            .expect("application deadline works without a broker property");
+        assert_eq!(app_only.correlation_data, capped.correlation_data);
+        assert_eq!(app_only.message_expiry_interval, Some(10));
+    }
+
+    #[tokio::test]
+    async fn mqtt_result_lane_sends_query_properties_and_plain_control_results() {
+        use prost::bytes::BytesMut;
+        use rumqttc::v5::mqttbytes::{
+            v5::{
+                ConnAck, ConnectReturnCode, Packet, PubAck, Publish, SubAck, SubscribeReasonCode,
+            },
+            Error,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn read_packet(socket: &mut TcpStream, buffer: &mut BytesMut) -> Packet {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match Packet::read(buffer, None) {
+                        Ok(packet) => return packet,
+                        Err(Error::InsufficientBytes(_)) => {
+                            assert_ne!(socket.read_buf(buffer).await.unwrap(), 0);
+                        }
+                        Err(error) => panic!("fixture MQTT decode failed: {error}"),
+                    }
+                }
+            })
+            .await
+            .expect("fixture packet arrived")
+        }
+
+        async fn write_packet(socket: &mut TcpStream, packet: Packet) {
+            let mut bytes = BytesMut::new();
+            packet.write(&mut bytes, None).unwrap();
+            socket.write_all(&bytes).await.unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let hub = crate::Hub::open(crate::HubConfig::new(dir.path())).unwrap();
+        hub.set_authority(
+            crate::AuthorityId::standalone("fixture").unwrap(),
+            crate::ServiceMode::Standalone,
+        )
+        .unwrap();
+        let router = Arc::new(HostRouter::new(
+            hub,
+            "host-1",
+            super::super::crypto::HostIdentity::generate(),
+        ));
+        let (shutdown, receiver) = watch::channel(false);
+        let config = MqttConfig {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            client_id: "fixture-host".into(),
+            username: String::new(),
+            password: String::new(),
+            keep_alive: Duration::from_secs(30),
+            tls: None,
+        };
+        let transport = tokio::spawn(run(router, config, receiver));
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buffer = BytesMut::new();
+        assert!(matches!(
+            read_packet(&mut socket, &mut buffer).await,
+            Packet::Connect(..)
+        ));
+        write_packet(
+            &mut socket,
+            Packet::ConnAck(ConnAck {
+                session_present: false,
+                code: ConnectReturnCode::Success,
+                properties: None,
+            }),
+        )
+        .await;
+        let topics = Topics::new("host-1");
+        loop {
+            match read_packet(&mut socket, &mut buffer).await {
+                Packet::Subscribe(subscription) => {
+                    write_packet(
+                        &mut socket,
+                        Packet::SubAck(SubAck {
+                            pkid: subscription.pkid,
+                            return_codes: vec![
+                                SubscribeReasonCode::Success(QoS::AtLeastOnce);
+                                subscription.filters.len()
+                            ],
+                            properties: None,
+                        }),
+                    )
+                    .await;
+                }
+                Packet::Publish(ready) => {
+                    assert_eq!(ready.topic.as_ref(), topics.result.as_bytes());
+                    let result = HostResult::decode(ready.payload).unwrap();
+                    assert!(result.request_id.is_empty());
+                    assert!(HostReady::decode(result.result_body.as_slice())
+                        .unwrap()
+                        .receive
+                        .is_some());
+                    write_packet(&mut socket, Packet::PubAck(PubAck::new(ready.pkid, None))).await;
+                    break;
+                }
+                packet => panic!("unexpected fixture packet: {packet:?}"),
+            }
+        }
+
+        for (request_id, kind, deadline) in [
+            ("expired-query", RequestKind::Query, -1),
+            ("current-query", RequestKind::Query, 20_000),
+            ("host-status", RequestKind::HostClients, 20_000),
+        ] {
+            let request = HostRequest {
+                request_id: request_id.into(),
+                host_id: "host-1".into(),
+                device_id: "fixture-phone".into(),
+                kind: kind as i32,
+                expires_at_unix_ms: crate::util::now_unix_ms() + deadline,
+                protocol_version: super::super::router::APPLICATION_PROTOCOL,
+                relay_version: outgoing_epoch(),
+                ..Default::default()
+            };
+            let properties = (kind == RequestKind::Query).then_some(PublishProperties {
+                message_expiry_interval: Some(5),
+                ..Default::default()
+            });
+            write_packet(
+                &mut socket,
+                Packet::Publish(Publish::new(
+                    &topics.request,
+                    QoS::AtMostOnce,
+                    request.encode_to_vec(),
+                    properties,
+                )),
+            )
+            .await;
+        }
+
+        let mut query_observed = false;
+        let mut control_observed = false;
+        while !(query_observed && control_observed) {
+            let Packet::Publish(reply) = read_packet(&mut socket, &mut buffer).await else {
+                panic!("Host result publish");
+            };
+            assert_eq!(reply.topic.as_ref(), topics.result.as_bytes());
+            write_packet(&mut socket, Packet::PubAck(PubAck::new(reply.pkid, None))).await;
+            let result = HostResult::decode(reply.payload).unwrap();
+            match result.request_id.as_str() {
+                "current-query" => {
+                    let properties = reply.properties.expect("query reply properties");
+                    assert_eq!(
+                        properties.correlation_data.as_deref(),
+                        Some(&b"current-query"[..])
+                    );
+                    assert!((1..=5).contains(&properties.message_expiry_interval.unwrap()));
+                    query_observed = true;
+                }
+                "host-status" => {
+                    assert!(reply.properties.is_none());
+                    assert_eq!(result.status, OnlineStatus::Succeeded as i32);
+                    control_observed = true;
+                }
+                "" => (),
+                other => panic!("unexpected reply scope: {other}"),
+            }
+        }
+        shutdown.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), transport)
+            .await
+            .expect("transport shutdown")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
     fn readiness_coalesces_count_changes_and_refreshes_unchanged_counts() {
         assert!(!summary_due(Duration::from_millis(900), true));
         assert!(summary_due(Duration::from_millis(1500), true));
@@ -536,7 +825,7 @@ mod tests {
 
     #[test]
     fn topics_are_host_scoped() {
-        let topics = Topics::new("host-1");
+        let topics = topics("host-1");
         assert_eq!(topics.request, "whalerein/v1/h/host-1/request");
         assert_eq!(topics.result, "whalerein/v1/h/host-1/result");
         assert_eq!(

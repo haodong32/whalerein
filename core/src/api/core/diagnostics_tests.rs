@@ -1,4 +1,4 @@
-use super::test_support::core;
+use super::test_support::{authorize_extra_host, core};
 use super::*;
 use crate::api::test_support::FakeAccess;
 use crate::api::{DiagnosticExportMode, DiagnosticExportTarget, PairingDecision, SessionSummary};
@@ -565,12 +565,7 @@ async fn a_capture_for_another_host_is_replaced_instead_of_reused() {
         host.extra_host = true;
         host.extra_host_online = true;
     }
-    let mut config = core.current_config().unwrap();
-    config
-        .host_fingerprints
-        .insert("host-2".into(), config.host_fingerprint.clone().unwrap());
-    core.config_store().save(&config).unwrap();
-    *core.config.write().unwrap() = Some(config);
+    authorize_extra_host(&core);
 
     let first = core.diagnostics_snapshot_for_host("host-1").await.unwrap();
 

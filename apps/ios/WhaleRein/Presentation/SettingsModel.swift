@@ -61,9 +61,10 @@ final class SettingsModel {
 
     /// Prepares the redacted log snapshot on demand. Nothing leaves the device
     /// until the user picks a share destination.
-    func prepareLogExport() {
+    func prepareLogExport() async {
+        guard state.logExport != .preparing else { return }
         state = SettingsReduce.reduce(state, .logExportStarted)
-        if let url = try? appLog.exportSnapshot() {
+        if let url = try? await appLog.exportSnapshot() {
             state = SettingsReduce.reduce(state, .logExportReady(url))
         } else {
             state = SettingsReduce.reduce(state, .logExportFailed)

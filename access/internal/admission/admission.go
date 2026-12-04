@@ -68,6 +68,13 @@ type Dependencies struct {
 	Logger  *slog.Logger
 }
 
+// deviceLoadFence tracks overlapping pairing reloads and is removed when the
+// last reader leaves. Device-wide revocations need no permanent entry.
+type deviceLoadFence struct {
+	version uint64
+	readers int
+}
+
 // Service implements local grant admission.
 type Service struct {
 	store   Store
@@ -79,9 +86,9 @@ type Service struct {
 
 	mu             sync.RWMutex
 	denies         map[Key]struct{}
-	deviceDenies   map[string]struct{}
+	deviceDenies   map[string]int
 	keyFences      map[Key]uint64
-	deviceFences   map[string]uint64
+	deviceLoads    map[string]deviceLoadFence
 	grantRevokes   map[Key]int
 	reconcileEpoch uint64
 	loadSemaphore  chan struct{}
@@ -128,9 +135,9 @@ func New(deps Dependencies) (*Service, error) {
 		masker:        deps.Masker,
 		logger:        deps.Logger,
 		denies:        map[Key]struct{}{},
-		deviceDenies:  map[string]struct{}{},
+		deviceDenies:  map[string]int{},
 		keyFences:     map[Key]uint64{},
-		deviceFences:  map[string]uint64{},
+		deviceLoads:   map[string]deviceLoadFence{},
 		grantRevokes:  map[Key]int{},
 		loadSemaphore: make(chan struct{}, deps.Config.MaxBackgroundLoads),
 	}, nil
@@ -140,8 +147,7 @@ func (s *Service) deniedLocked(key Key) bool {
 	if _, ok := s.denies[key]; ok {
 		return true
 	}
-	_, ok := s.deviceDenies[key.DeviceID]
-	return ok
+	return s.deviceDenies[key.DeviceID] > 0
 }
 
 // denied reports whether a scoped denial currently covers the grant.
@@ -299,16 +305,28 @@ func (s *Service) Reconcile(ctx context.Context) error {
 // Fence versions also reject a read that overlapped a revocation after it ends.
 func (s *Service) Allow(ctx context.Context, hostID, deviceID string) error {
 	key := Key{HostID: hostID, DeviceID: deviceID}
-	s.mu.RLock()
-	keyFence := s.keyFences[key]
-	deviceFence := s.deviceFences[key.DeviceID]
-	reconcileEpoch := s.reconcileEpoch
-	_, deviceRevoking := s.deviceDenies[key.DeviceID]
-	revoking := s.grantRevokes[key] > 0 || deviceRevoking
-	s.mu.RUnlock()
-	if revoking {
+	s.mu.Lock()
+	if s.grantRevokes[key] > 0 || s.deviceDenies[deviceID] > 0 {
+		s.mu.Unlock()
 		return errors.New("admission: pairing completion raced a revocation")
 	}
+	keyFence := s.keyFences[key]
+	load := s.deviceLoads[deviceID]
+	load.readers++
+	s.deviceLoads[deviceID] = load
+	reconcileEpoch := s.reconcileEpoch
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		current := s.deviceLoads[deviceID]
+		current.readers--
+		if current.readers == 0 {
+			delete(s.deviceLoads, deviceID)
+		} else {
+			s.deviceLoads[deviceID] = current
+		}
+	}()
 	// Read directly so an active row cannot enter the cache before the fence check.
 	s.cache.Invalidate(key)
 	grant, err := s.loader(ctx, key)
@@ -320,7 +338,7 @@ func (s *Service) Allow(ctx context.Context, hostID, deviceID string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.keyFences[key] != keyFence || s.deviceFences[key.DeviceID] != deviceFence ||
+	if s.keyFences[key] != keyFence || s.deviceLoads[deviceID].version != load.version ||
 		s.reconcileEpoch != reconcileEpoch {
 		return errors.New("admission: pairing completion raced a revocation or reconcile")
 	}
@@ -370,18 +388,27 @@ func (s *Service) DenyDevice(deviceID string) {
 		return
 	}
 	s.mu.Lock()
-	s.deviceDenies[deviceID] = struct{}{}
-	s.deviceFences[deviceID]++
+	s.deviceDenies[deviceID]++
+	if load, reading := s.deviceLoads[deviceID]; reading {
+		load.version++
+		s.deviceLoads[deviceID] = load
+	}
 	s.mu.Unlock()
 }
 
-// CompleteDeviceRevoke narrows a provisional device fence after the confirmed
-// per-grant denials are installed.
+// CompleteDeviceRevoke releases one provisional device fence. A concurrent
+// revocation retains its own fence until it completes.
 func (s *Service) CompleteDeviceRevoke(deviceID string) {
 	s.mu.Lock()
-	delete(s.deviceDenies, deviceID)
-	s.deviceFences[deviceID]++
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	switch s.deviceDenies[deviceID] {
+	case 0:
+		return
+	case 1:
+		delete(s.deviceDenies, deviceID)
+	default:
+		s.deviceDenies[deviceID]--
+	}
 }
 
 // Denied reports whether a scoped denial is currently installed. Tests and

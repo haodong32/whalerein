@@ -59,18 +59,25 @@ type CredentialReplacement struct {
 	Revision             string
 }
 
+// RemovalTarget identifies the exact enrollment generation a caller intends to remove.
+type RemovalTarget struct {
+	WorkspaceID           string
+	EnrollmentOperationID string
+	EnrollmentRevision    string
+}
+
 // RemovalRequest is the optional durable removal target. Its zero value keeps
 // the legacy bodyless behavior: Access applies the effective binding.
 type RemovalRequest struct {
 	RemovalOperationID string
-	Target             *store.RemovalTarget
+	Target             *RemovalTarget
 }
 
 // RemovalReceipt is the credential-free outcome of one Host removal.
 type RemovalReceipt struct {
 	State              string
 	RemovalOperationID string
-	Target             store.RemovalTarget
+	Target             RemovalTarget
 	DisabledAt         time.Time
 	EnforcedAt         *time.Time
 	Revocations        map[string]uint64
@@ -138,7 +145,7 @@ type Service struct {
 	hostClientProbe    HostClientProbe
 	hostPresence       HostPresence
 	proofMu            sync.Mutex
-	sessionProofs      map[string]*whalereinv1.SessionProof
+	sessionProofs      map[sessionProofScope]cachedSessionProof
 }
 
 // Validate checks the complete external-mode construction contract. It is
@@ -218,7 +225,7 @@ func (s *Service) EnrollHost(ctx context.Context, request *whalereinv1.HostEnrol
 	}
 	existing, err := s.store.Enrollment(ctx, request.GetHostId())
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return nil, fmt.Errorf("load enrollment: %w", err)
+		return nil, mapStoreError(fmt.Errorf("load enrollment: %w", err))
 	}
 	// A disabled generation is refused by the store unless this authorization
 	// carries a strictly higher revision, in which case it starts the next
@@ -260,7 +267,7 @@ func (s *Service) EnrollHost(ctx context.Context, request *whalereinv1.HostEnrol
 		case store.OperationCommitted:
 			enrollment, loadErr := s.store.Enrollment(ctx, request.GetHostId())
 			if loadErr != nil {
-				return nil, loadErr
+				return nil, mapStoreError(loadErr)
 			}
 			if enrollment.OperationID != recorded.OperationID {
 				return nil, ErrOperationConflict
@@ -309,7 +316,7 @@ func (s *Service) EnrollHost(ctx context.Context, request *whalereinv1.HostEnrol
 func (s *Service) EnrollmentStatus(ctx context.Context, hostID string) (*whalereinv1.HostEnrollmentStatus, error) {
 	enrollment, err := s.store.Enrollment(ctx, hostID)
 	if err != nil {
-		return nil, err
+		return nil, mapStoreError(err)
 	}
 	return enrollmentStatus(enrollment), nil
 }
@@ -352,7 +359,7 @@ func removalState(enrollment store.ExternalEnrollment) string {
 func (s *Service) EnrollmentStatusForHost(ctx context.Context, hostID string, proof HostOwnershipProof) (*whalereinv1.HostEnrollmentStatus, error) {
 	enrollment, err := s.store.Enrollment(ctx, hostID)
 	if err != nil {
-		return nil, err
+		return nil, mapStoreError(err)
 	}
 	// The Host may sign the recorded operation id or an empty subject when it
 	// lost the original reply. Both are bound to this enrollment.
@@ -373,7 +380,7 @@ func (s *Service) RecoverCredential(ctx context.Context, hostID string, auth *wh
 	}
 	enrollment, err := s.store.Enrollment(ctx, hostID)
 	if err != nil {
-		return nil, err
+		return nil, mapStoreError(err)
 	}
 	if enrollment.DisabledAt != nil || enrollment.State == "enrollment_disabled" {
 		return nil, ErrEnrollmentDisabled
@@ -493,14 +500,14 @@ func (s *Service) DisableHost(ctx context.Context, hostID string) (time.Time, er
 // retry with the same removal operation id re-issues exactly the stored
 // denials, and enforced_at is recorded only after a matching acknowledgement.
 func (s *Service) RemoveHost(ctx context.Context, hostID string, request RemovalRequest) (RemovalReceipt, error) {
-	disabled, err := s.store.DisableEnrollmentWithTarget(ctx, hostID, request.RemovalOperationID, request.Target, s.now())
+	disabled, err := s.store.DisableEnrollmentWithTarget(ctx, hostID, request.RemovalOperationID, (*store.RemovalTarget)(request.Target), s.now())
 	if err != nil {
 		return RemovalReceipt{}, mapStoreError(err)
 	}
 	receipt := RemovalReceipt{
 		State:              "pending",
 		RemovalOperationID: disabled.RemovalOperationID,
-		Target:             disabled.Target,
+		Target:             RemovalTarget(disabled.Target),
 		DisabledAt:         disabled.DisabledAt,
 		EnforcedAt:         disabled.EnforcedAt,
 		Revocations:        disabled.Revocations,
@@ -535,7 +542,7 @@ func (s *Service) RemoveHost(ctx context.Context, hostID string, request Removal
 	}
 	enforcedAt := s.now()
 	if err := s.store.MarkRemovalEnforcedAt(ctx, disabled.RemovalOperationID, enforcement.Primary(), enforcedAt); err != nil {
-		return receipt, fmt.Errorf("record removal enforcement: %w", err)
+		return receipt, mapStoreError(fmt.Errorf("record removal enforcement: %w", err))
 	}
 	receipt.State = "enforced"
 	receipt.EnforcedAt = &enforcedAt
@@ -566,7 +573,7 @@ func (s *Service) verifyHostOwnership(ctx context.Context, enrollment store.Exte
 		}
 		consumed, err := s.store.ConsumeHostProofNonce(ctx, HostProofNonceHash(proof.Nonce), purpose, now)
 		if err != nil {
-			return fmt.Errorf("record host proof nonce: %w", err)
+			return mapStoreError(fmt.Errorf("record host proof nonce: %w", err))
 		}
 		if !consumed {
 			return ErrProofReplay
@@ -584,7 +591,7 @@ func (s *Service) verifyHostOwnership(ctx context.Context, enrollment store.Exte
 func (s *Service) OperationStatus(ctx context.Context, operationID string) (*whalereinv1.OperationStatus, error) {
 	operation, err := s.store.Operation(ctx, operationID)
 	if err != nil {
-		return nil, err
+		return nil, mapStoreError(err)
 	}
 	return operationStatus(operation), nil
 }
@@ -696,6 +703,12 @@ func mapStoreError(err error) error {
 		return ErrOperationConflict
 	case errors.Is(err, store.ErrOperationConflict):
 		return ErrOperationConflict
+	case errors.Is(err, store.ErrConflict), errors.Is(err, store.ErrPairingFenced):
+		return errors.Join(ErrOperationConflict, err)
+	case errors.Is(err, store.ErrNotFound):
+		return errors.Join(ErrNotFound, err)
+	case errors.Is(err, store.ErrCloudGrantMissing):
+		return errors.Join(ErrDeviceGrantMissing, err)
 	default:
 		return err
 	}

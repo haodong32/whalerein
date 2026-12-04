@@ -1,0 +1,174 @@
+syntax = "proto3";
+
+package whalerein.v1;
+
+option go_package = "github.com/whalerein/whalerein/proto/v1/bindings/go;whalereinv1";
+
+
+// ---------------------------------------------------------------------------
+// Enumerations
+// ---------------------------------------------------------------------------
+
+// Lowercase enum value names are intentional: proto3 JSON encodes an enum as
+// its value name, so the online status strings on the wire are exactly the
+// names required by the architecture (received, host_offline, ...).
+enum OnlineStatus {
+  online_status_unspecified = 0;
+  received = 1;
+  host_offline = 2;
+  rejected = 3;
+  host_accepted = 4;
+  succeeded = 5;
+  failed = 6;
+  unknown = 7;
+}
+
+enum RequestKind {
+  REQUEST_KIND_UNSPECIFIED = 0;
+  // A Noise XX handshake message. `body` is raw Noise bytes.
+  REQUEST_KIND_HANDSHAKE = 1;
+  // An encrypted query. `body` is an EncryptedFrame.
+  REQUEST_KIND_QUERY = 2;
+  // An encrypted control command. `body` is an EncryptedFrame.
+  REQUEST_KIND_COMMAND = 3;
+  // A first-registration pairing claim. `body` is a PairingClaim.
+  REQUEST_KIND_PAIRING_CLAIM = 4;
+  // Access -> host authorization notice, after Access wrote devices/grants.
+  REQUEST_KIND_PAIRING_AUTHORIZE = 5;
+  // Access -> host revocation replay notice.
+  REQUEST_KIND_REVOCATION = 6;
+  // Access -> Host query for Devices with a current Session observation.
+  REQUEST_KIND_HOST_CLIENTS = 7;
+  // Access -> Host receive advertisement for the Host -> Access hop. `body` is
+  // a ReceiveAdvertisement. Internal: a Device request can never submit it.
+  REQUEST_KIND_ACCESS_READY = 8;
+  // Access -> Host Central-signed App-session permit. `body` is a
+  // ScopedAuthority. The Host verifies it independently before installing it.
+  REQUEST_KIND_AUTHORITY = 9;
+  // Device -> Host proof of possession for the App-session key, bound to the
+  // exact Noise transcript. Access relays it but cannot verify the signature.
+  REQUEST_KIND_SESSION_PROOF = 10;
+  // Bounded status-only exchange for a device that lost the last revocation
+  // receipt. Access admits it at the verified HTTPS bootstrap entry and relays
+  // it on a restricted service topic without ordinary broker admission. The
+  // Host answers only the exact (Host, device key, grant) tuple and exposes no
+  // session, grant-edit, enrollment or ticket operation.
+  REQUEST_KIND_SELF_STATUS = 11;
+}
+
+enum ErrorCode {
+  error_code_unspecified = 0;
+  invalid_argument = 1;
+  unauthorized = 2;
+  forbidden = 3;
+  not_found = 4;
+  conflict = 5;
+  expired = 6;
+  unsupported_capability = 7;
+  protocol_version_incompatible = 8;
+  payload_digest_mismatch = 9;
+  approval_expired = 10;
+  approval_version_mismatch = 11;
+  approval_already_resolved = 12;
+  approval_unavailable = 13;
+  snapshot_required = 14;
+  revocations_pending = 15;
+  rate_limited = 16;
+  internal = 17;
+  unavailable = 18;
+  payload_too_large = 19;
+  // An unfinished pairing intent was invalidated and cannot be committed.
+  pairing_fenced = 20;
+  // This exact FINISH committed, but its original grant is no longer active.
+  pairing_committed_unavailable = 21;
+  // Access committed this exact FINISH, but Host confirmation is unavailable.
+  pairing_committed_unconfirmed = 22;
+  // The Host's serving route is closed or has been superseded by a newer
+  // generation. This is a routing outcome, not a policy denial: the Device may
+  // refresh the directory and retry on the current node.
+  route_stale = 23;
+  // Current managed policy refuses this exact scope. A Device must not retry
+  // the request on another node; the denial is terminal for the scope.
+  policy_denied = 24;
+  // The authenticated node is not accepting new placements or has no current
+  // authority for the Host.
+  node_unavailable = 25;
+  // More than one eligible source instance exists and the caller did not name
+  // one. The Host refuses before any source dispatch.
+  selection_required = 26;
+  // The named instance is not checked, offline, stale or unknown.
+  instance_unavailable = 27;
+  approval_rejected = 28;
+  // The authenticated Host replaced the channel that owned this observation.
+  channel_replaced = 220;
+}
+
+enum Capability {
+  capability_unspecified = 0;
+  sessions = 1;
+  events = 2;
+  messages = 3;
+  approvals = 4;
+  interrupt = 5;
+  sync = 6;
+  snapshot = 7;
+}
+
+// Availability of the bounded, credential-masked approval review facts.
+enum ApprovalReviewAvailability {
+  approval_review_unspecified = 0;
+  // Every essential fact was safely established and masked.
+  approval_review_complete = 1;
+  // Some essential context is unavailable; remote Allow must be withheld.
+  approval_review_incomplete = 2;
+  // Review is unavailable for this call or this device.
+  approval_review_unavailable = 3;
+}
+
+enum PairingPhase {
+  PAIRING_PHASE_UNSPECIFIED = 0;
+  PAIRING_PHASE_HELLO = 1;
+  PAIRING_PHASE_FINISH = 2;
+  // Internal Access -> host step. Never accepted from a public request.
+  PAIRING_PHASE_AUTHORIZE = 3;
+  // Internal commit after Access atomically activates the grant.
+  PAIRING_PHASE_COMMIT = 4;
+  // Poll the same authenticated claim after standalone FINISH.
+  PAIRING_PHASE_STATUS = 5;
+}
+
+enum PairingClaimStatus {
+  PAIRING_CLAIM_STATUS_UNSPECIFIED = 0;
+  PAIRING_CLAIM_STATUS_PENDING_APPROVAL = 1;
+  PAIRING_CLAIM_STATUS_APPROVED_PENDING_COMMIT = 2;
+  PAIRING_CLAIM_STATUS_COMMITTED = 3;
+  PAIRING_CLAIM_STATUS_REJECTED = 4;
+  PAIRING_CLAIM_STATUS_EXPIRED = 5;
+}
+
+
+
+enum ApprovalState {
+  APPROVAL_STATE_UNSPECIFIED = 0;
+  APPROVAL_STATE_PENDING = 1;
+  APPROVAL_STATE_APPROVED = 2;
+  APPROVAL_STATE_REJECTED = 3;
+  APPROVAL_STATE_EXPIRED = 4;
+  APPROVAL_STATE_UNAVAILABLE = 5;
+}
+
+enum ApprovalDecision {
+  APPROVAL_DECISION_UNSPECIFIED = 0;
+  APPROVAL_DECISION_APPROVE = 1;
+  APPROVAL_DECISION_REJECT = 2;
+}
+
+// Questions can be independently unavailable or unsupported while the rest of
+// a session observation keeps working. An absent descriptor is never an empty
+// current collection.
+enum QuestionAvailability {
+  QUESTION_AVAILABILITY_UNSPECIFIED = 0;
+  QUESTION_AVAILABILITY_UNSUPPORTED = 1;
+  QUESTION_AVAILABILITY_UNAVAILABLE = 2;
+  QUESTION_AVAILABILITY_AVAILABLE = 3;
+}

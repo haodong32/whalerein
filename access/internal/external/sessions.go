@@ -27,6 +27,7 @@ type DeviceSessionStore interface {
 	RevokeDeviceSession(context.Context, string, int64) error
 	DeviceSessionByCredential(context.Context, []byte, time.Time) (store.DeviceSession, error)
 	DeviceSessionPairingStatus(context.Context, store.DeviceSession, string, string) (string, error)
+	DeviceSessionHosts(context.Context, store.DeviceSession) (map[string]bool, error)
 }
 
 type DeviceSessionEnforcer interface {
@@ -72,7 +73,7 @@ func (s *Service) InstallDeviceSession(ctx context.Context, id string, a *whaler
 		Revision: revision, ExpiresAt: expiresAt,
 	}
 	if err := s.deviceSessions.InstallDeviceSession(ctx, permission); err != nil {
-		return err
+		return mapStoreError(err)
 	}
 	if s.sessionEnforcer == nil {
 		return ErrEnforcementUnavailable
@@ -91,10 +92,14 @@ func (s *Service) RevokeDeviceSession(ctx context.Context, id string, revision i
 		return ErrAuthorizationMismatch
 	}
 	if err := s.deviceSessions.RevokeDeviceSession(ctx, id, revision); err != nil {
-		return err
+		return mapStoreError(err)
 	}
 	s.proofMu.Lock()
-	delete(s.sessionProofs, id)
+	for scope := range s.sessionProofs {
+		if scope.sessionID == id {
+			delete(s.sessionProofs, scope)
+		}
+	}
 	s.proofMu.Unlock()
 	if err := s.sessionEnforcer.EndDeviceSession(ctx, id); err != nil {
 		return fmt.Errorf("%w: %v", ErrEnforcementUnavailable, err)
@@ -118,10 +123,11 @@ func (s *Service) DeviceSessionPairingStatus(ctx context.Context, credential, ho
 		return "", ErrAuthorizationMismatch
 	}
 	if err != nil {
-		return "", err
+		return "", mapStoreError(err)
 	}
 	if permission.AuthorityRevision != s.trust.SessionAuthorityRevision {
 		return "", ErrAuthorizationMismatch
 	}
-	return s.deviceSessions.DeviceSessionPairingStatus(ctx, permission, hostID, claimID)
+	status, err := s.deviceSessions.DeviceSessionPairingStatus(ctx, permission, hostID, claimID)
+	return status, mapStoreError(err)
 }

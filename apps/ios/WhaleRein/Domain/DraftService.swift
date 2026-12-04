@@ -165,6 +165,18 @@ actor DraftService {
         try await task.value
     }
 
+    /// A model can close before its startup task claims the session. Preserve
+    /// a first edit only if no model has claimed that session and storage
+    /// confirms there is no draft to overwrite.
+    func preserveFirstEdit(
+        hostId: String, sessionId: String, text: String, editID: UUID
+    ) async throws {
+        guard !text.isEmpty, sessions[Key(hostId: hostId, sessionId: sessionId)] == nil else { return }
+        let claim = try await claim(hostId: hostId, sessionId: sessionId)
+        guard claim.text.isEmpty else { return }
+        try await release(claim.lease, text: text, editID: editID)
+    }
+
     /// Final save for a closing model. A replaced lease cannot overwrite its
     /// successor, and reopening can recognize an unchanged original edit.
     func release(_ lease: Lease, text: String, editID: UUID? = nil) async throws {

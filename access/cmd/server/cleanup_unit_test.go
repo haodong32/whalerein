@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -526,6 +527,54 @@ func closedListenerOnce(t *testing.T) net.Listener {
 	}
 	_ = listener.Close()
 	return listener
+}
+
+type waitingSweepContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (c *waitingSweepContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
+func TestExpirySweeperStopsWhileWaitingForItsFirstTick(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	observed := &waitingSweepContext{Context: ctx, waiting: make(chan struct{})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runExpirySweep(observed, time.Hour, func() { t.Error("idle sweeper ran before its first tick") })
+	}()
+	select {
+	case <-observed.waiting:
+		cancel()
+	case <-time.After(time.Second):
+		t.Fatal("sweeper did not reach its cancellation wait")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("idle sweeper did not stop on cancellation")
+	}
+}
+
+func TestExpirySweeperRunsEachSweepAndJoinsOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var swept []string
+	runExpirySweep(ctx, time.Millisecond, func() {
+		swept = append(swept, "queries")
+	}, func() {
+		swept = append(swept, "proofs")
+		cancel()
+	})
+	if !reflect.DeepEqual(swept, []string{"queries", "proofs"}) {
+		t.Fatalf("sweep order = %v", swept)
+	}
 }
 
 func TestRunServerWithStoreStartsServersAndStopsOnCancellation(t *testing.T) {

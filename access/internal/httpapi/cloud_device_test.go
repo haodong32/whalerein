@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/whalerein/whalerein/access/internal/external"
-	"github.com/whalerein/whalerein/access/internal/store"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 )
 
@@ -64,7 +63,7 @@ func TestHostClientReadRequiresAdminAndExactEnrollmentScope(t *testing.T) {
 		!slices.Equal(fake.received, []string{"workspace", "host", "3"}) {
 		t.Fatalf("authorized read: status=%d scope=%v", got.Code, fake.received)
 	}
-	fake.err = store.ErrNotFound
+	fake.err = external.ErrNotFound
 	if got := doRequest(t, api, http.MethodGet, path+scope, nil, admin); got.Code != http.StatusNotFound {
 		t.Fatalf("foreign enrollment returned %d", got.Code)
 	}
@@ -121,8 +120,8 @@ func TestCloudDeviceAdminScopeAndStatus(t *testing.T) {
 		state              string
 	}{
 		{"scoped", http.MethodGet, path + scope, admin, nil, http.StatusOK, "pending"},
-		{"missing", http.MethodGet, path + scope, admin, store.ErrCloudGrantMissing, http.StatusNotFound, "missing_grant"},
-		{"other scope", http.MethodGet, path + scope, admin, store.ErrNotFound, http.StatusNotFound, ""},
+		{"missing", http.MethodGet, path + scope, admin, external.ErrDeviceGrantMissing, http.StatusNotFound, "missing_grant"},
+		{"other scope", http.MethodGet, path + scope, admin, external.ErrNotFound, http.StatusNotFound, ""},
 		{"missing auth", http.MethodGet, path + scope, nil, nil, http.StatusUnauthorized, ""},
 		{"no workspace", http.MethodGet, path, admin, nil, http.StatusBadRequest, ""},
 		{"ambiguous workspace", http.MethodGet, path + scope + "&workspaceId=another", admin, nil, http.StatusBadRequest, ""},

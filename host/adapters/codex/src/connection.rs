@@ -994,7 +994,9 @@ impl crate::AgentConnection for CodexConnection {
             turn: meta
                 .and_then(|meta| meta.active_turn.clone())
                 .map(NativeTurnId),
-            selected_model: meta.and_then(|meta| meta.model.clone()),
+            selected_model: meta
+                .and_then(|meta| meta.model.as_ref())
+                .map(|model| format!("{}/{model}", crate::PRODUCT_KEY)),
             selected_effort: meta.and_then(|meta| meta.effort.clone()),
         })
     }
@@ -1117,7 +1119,11 @@ impl crate::AgentConnection for CodexConnection {
 
     async fn models(&self, _session: &NativeSessionId) -> Result<ModelCatalog, AdapterError> {
         Ok(ModelCatalog {
-            models: self.catalog().await?,
+            groups: vec![whalerein_hub::ModelGroup {
+                id: crate::PRODUCT_KEY.into(),
+                name: "Codex".into(),
+                models: self.catalog().await?,
+            }],
         })
     }
 
@@ -1331,6 +1337,11 @@ impl crate::AgentConnection for CodexConnection {
                     ));
                 }
                 let catalog = self.catalog().await?;
+                let model = if catalog.iter().any(|option| option.id == model) {
+                    model.as_str()
+                } else {
+                    model.strip_prefix("codex/").unwrap_or(&model)
+                };
                 if !catalog.iter().any(|option| option.id == model) {
                     return Ok(rejected(
                         RejectCode::InvalidRequest,
@@ -1358,7 +1369,7 @@ impl crate::AgentConnection for CodexConnection {
                         let response: ThreadResumeResult = serde_json::from_value(value)
                             .map_err(|error| AdapterError::Protocol(error.to_string()))?;
                         if response.model == model {
-                            self.cache_selection(&session.0, Some(model.clone()), None)
+                            self.cache_selection(&session.0, Some(model.to_owned()), None)
                                 .await;
                             Ok(ExecutionOutcome::Confirmed(Receipt::new(response.model)))
                         } else {

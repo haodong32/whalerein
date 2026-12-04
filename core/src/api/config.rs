@@ -119,18 +119,14 @@ impl PersistedConfig {
         }
         // A Host-owned grant identity is opaque but bounded. An absent value is
         // the legacy pairing; an empty string is accepted and used as absent.
-        if self
-            .host_grant_id
-            .as_deref()
-            .is_some_and(|grant| !crate::pairing::is_valid_host_grant_id(grant))
-        {
+        if self.host_grant_id.as_deref().is_some_and(|grant| {
+            !grant.is_empty() && !crate::pairing::is_valid_host_grant_id(grant)
+        }) {
             return Err(CoreError::Config("invalid Host grant identity".into()));
         }
-        if self
-            .host_grant_ids
-            .iter()
-            .any(|(host, grant)| host.is_empty() || !crate::pairing::is_valid_host_grant_id(grant))
-        {
+        if self.host_grant_ids.iter().any(|(host, grant)| {
+            host.is_empty() || (!grant.is_empty() && !crate::pairing::is_valid_host_grant_id(grant))
+        }) {
             return Err(CoreError::Config(
                 "invalid additional Host grant identity".into(),
             ));
@@ -370,7 +366,7 @@ mod tests {
             "access_url": "https://access.test/",
             "host_id": "h-1",
             "device_id": "d-1",
-            "protocol_version": 1,
+            "protocol_version": whalerein_proto::MIN_SUPPORTED_PROTOCOL_VERSION - 1,
         });
         let file = dir.path().join(CONFIG_FILE);
         std::fs::write(&file, serde_json::to_vec(&legacy).unwrap()).unwrap();

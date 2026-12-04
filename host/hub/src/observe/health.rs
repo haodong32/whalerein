@@ -18,12 +18,13 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::observe::metrics::HubMetrics;
 use crate::runtime::RuntimeSnapshot;
 
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
+const MAX_CONNECTIONS: usize = 16;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Environment variable that pins the loopback health/metrics listener.
@@ -131,6 +132,7 @@ impl HealthServer {
         }
         let (shutdown, mut shutdown_rx) = watch::channel(false);
         let task = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
             loop {
                 tokio::select! {
                     changed = shutdown_rx.changed() => {
@@ -138,10 +140,11 @@ impl HealthServer {
                             break;
                         }
                     }
-                    accepted = listener.accept() => {
+                    _ = connections.join_next(), if !connections.is_empty() => {}
+                    accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
                         match accepted {
                             Ok((stream, _)) => {
-                                tokio::spawn(handle_connection(stream, probe.clone(), metrics.clone()));
+                                connections.spawn(handle_connection(stream, probe.clone(), metrics.clone()));
                             }
                             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                             Err(_) => {
@@ -153,6 +156,7 @@ impl HealthServer {
                     }
                 }
             }
+            connections.shutdown().await;
         });
         Ok(Self {
             addr,
@@ -189,8 +193,11 @@ async fn handle_connection(
         Ok(Ok(None)) => HttpResponse::bad_request(),
         Ok(Err(_)) | Err(_) => HttpResponse::bad_request(),
     };
-    let _ = stream.write_all(&response.into_bytes()).await;
-    let _ = stream.shutdown().await;
+    let _ = tokio::time::timeout(REQUEST_TIMEOUT, async {
+        stream.write_all(&response.into_bytes()).await?;
+        stream.shutdown().await
+    })
+    .await;
 }
 
 async fn read_request(stream: &mut TcpStream) -> io::Result<Option<(String, String)>> {
@@ -671,6 +678,72 @@ mod tests {
         assert!(body.contains("\"schema_version\""));
 
         server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn loopback_listener_serves_complete_requests_and_closes_on_shutdown() {
+        let probe: Arc<dyn HealthProbe> = Arc::new(FakeProbe::ready(false, true));
+        let server = HealthServer::start_bound(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            probe,
+            Arc::new(HubMetrics::new()),
+        )
+        .await
+        .unwrap();
+        let address = server.local_addr();
+
+        let (status, body) = fetch(address, "GET /healthz?probe=fixture HTTP/1.1\r\n\r\n").await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["status"],
+            "ok"
+        );
+        assert_eq!(fetch(address, "GET /healthz\r\n\r\n").await.0, 400);
+        assert_eq!(fetch(address, "GET /healthz HTTP/2.0\r\n\r\n").await.0, 400);
+        assert_eq!(
+            fetch(address, "HEAD /healthz HTTP/1.1\r\n\r\n").await.0,
+            405
+        );
+
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client
+            .write_all(b"GET /healthz HTTP/1.1\r\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(REQUEST_TIMEOUT, server.shutdown())
+            .await
+            .expect("shutdown waits for accepted task cleanup");
+        let mut response = Vec::new();
+        let closed =
+            tokio::time::timeout(Duration::from_secs(1), client.read_to_end(&mut response))
+                .await
+                .expect("an unfinished request cannot outlive server shutdown");
+        assert!(
+            closed.is_ok()
+                || closed.is_err_and(|error| error.kind() == io::ErrorKind::ConnectionReset)
+        );
+        assert!(response.is_empty());
+    }
+
+    #[tokio::test]
+    async fn embedded_metrics_does_not_listen_without_configuration() {
+        let _lock = METRICS_ADDR_LOCK.lock().await;
+        let _env = MetricsAddrEnv::set(None);
+        let probe: Arc<dyn HealthProbe> = Arc::new(FakeProbe::ready(false, true));
+        let metrics = Arc::new(HubMetrics::new());
+        assert!(
+            HealthServer::start_if_configured(probe.clone(), metrics.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let error =
+            HealthServer::start_bound(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)), probe, metrics)
+                .await
+                .err()
+                .expect("the bound address must be loopback");
+        assert_eq!(error.kind(), io::ErrorKind::AddrNotAvailable);
     }
 
     #[test]

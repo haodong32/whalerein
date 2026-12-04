@@ -1,4 +1,4 @@
-use super::test_support::core;
+use super::test_support::{authorize_extra_host, core};
 use super::*;
 use crate::api::test_support::FakeAccess;
 use crate::api::PairingDecision;
@@ -48,16 +48,6 @@ fn fixture_approval(id: &str, state: whalerein_proto::ApprovalState) -> whalerei
         decision: whalerein_proto::ApprovalDecision::Unspecified as i32,
         ..Default::default()
     }
-}
-
-/// Authorize the FakeHost's optional host-2 identity with the same pin.
-fn authorize_extra_host(core: &Core) {
-    let mut config = core.current_config().unwrap();
-    config
-        .host_fingerprints
-        .insert("host-2".into(), config.host_fingerprint.clone().unwrap());
-    core.config_store().save(&config).unwrap();
-    *core.config.write().unwrap() = Some(config);
 }
 
 #[tokio::test]

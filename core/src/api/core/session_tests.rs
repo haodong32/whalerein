@@ -3,7 +3,7 @@
 //! These assert the Core-observable behavior the CLI relies on: routing
 //! classification, cache fallback shape and order, lifecycle receipts and the
 //! local pre-submission validation contract.
-use super::test_support::{core, key};
+use super::test_support::{authorize_extra_host, core, key};
 use super::*;
 use crate::api::test_support::{FakeAccess, LifecycleReply};
 use crate::api::CreateSessionInput;
@@ -671,12 +671,7 @@ async fn scoped_session_key_requires_a_live_authorized_host_and_keys_fail_closed
     let dir = tempfile::tempdir().unwrap();
     let client = paired(&access, &dir).await;
     access.host.lock().unwrap().extra_host = true;
-    let mut config = client.current_config().unwrap();
-    config
-        .host_fingerprints
-        .insert("host-2".into(), config.host_fingerprint.clone().unwrap());
-    client.config_store().save(&config).unwrap();
-    *client.config.write().unwrap() = Some(config);
+    authorize_extra_host(&client);
 
     // An explicit key may only name a Host that the live listing advertises.
     let scoped = client
@@ -786,12 +781,7 @@ async fn unqualified_session_resolution_names_the_candidate_hosts() {
     let dir = tempfile::tempdir().unwrap();
     let client = paired(&access, &dir).await;
     access.host.lock().unwrap().extra_host = true;
-    let mut config = client.current_config().unwrap();
-    config
-        .host_fingerprints
-        .insert("host-2".into(), config.host_fingerprint.clone().unwrap());
-    client.config_store().save(&config).unwrap();
-    *client.config.write().unwrap() = Some(config);
+    authorize_extra_host(&client);
 
     // Both Hosts report the same source session id, so an unqualified resolve
     // cannot choose one.
@@ -827,12 +817,7 @@ async fn an_incomplete_host_listing_fails_unqualified_resolution() {
     // not an empty cache.
     client.sessions("host-1").await.unwrap();
     access.host.lock().unwrap().extra_host = true;
-    let mut config = client.current_config().unwrap();
-    config
-        .host_fingerprints
-        .insert("host-2".into(), config.host_fingerprint.clone().unwrap());
-    client.config_store().save(&config).unwrap();
-    *client.config.write().unwrap() = Some(config);
+    authorize_extra_host(&client);
     access.host.lock().unwrap().extra_host_online = false;
     // A cache fallback or an unreachable Host cannot prove uniqueness, so an
     // unqualified resolve fails closed instead of guessing.
@@ -849,12 +834,7 @@ async fn unqualified_resolution_aborts_when_service_denial_lands_mid_resolution(
     let dir = tempfile::tempdir().unwrap();
     let client = paired(&access, &dir).await;
     access.host.lock().unwrap().extra_host = true;
-    let mut config = client.current_config().unwrap();
-    config
-        .host_fingerprints
-        .insert("host-2".into(), config.host_fingerprint.clone().unwrap());
-    client.config_store().save(&config).unwrap();
-    *client.config.write().unwrap() = Some(config);
+    authorize_extra_host(&client);
 
     // Discovery succeeds with two Hosts; Access then rejects the device token
     // before the first per-Host session listing can complete.
@@ -888,12 +868,8 @@ async fn service_denial_retains_independent_host_pins_and_both_cache_partitions(
     let dir = tempfile::tempdir().unwrap();
     let client = paired(&access, &dir).await;
     access.host.lock().unwrap().extra_host = true;
-    let mut config = client.current_config().unwrap();
-    config
-        .host_fingerprints
-        .insert("host-2".into(), config.host_fingerprint.clone().unwrap());
-    client.config_store().save(&config).unwrap();
-    *client.config.write().unwrap() = Some(config.clone());
+    authorize_extra_host(&client);
+    let config = client.current_config().unwrap();
     // Publish both pins and prime each Host's cache partition.
     assert_eq!(client.hosts().await.unwrap().len(), 2);
     assert_eq!(

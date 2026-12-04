@@ -115,12 +115,8 @@ build_broker_plugin() {
         if [ "$(uname -s)" = Darwin ] && command -v brew >/dev/null 2>&1; then
             include="$(brew --prefix)/include"
         fi
-        local -a cflags=(-O2 -Wall -Wextra -Werror -fPIC -std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE)
-        local -a ldflags=(-shared -pthread)
-        [ "$(uname -s)" = Darwin ] && ldflags=(-shared -pthread -undefined dynamic_lookup)
-        if ! cc "${cflags[@]}" -I"$include" "${ldflags[@]}" \
-            -o "$output" "$REPO_ROOT/deploy/mosquitto/plugin/whalerein.c" \
-            >"$LOG_DIR/build-plugin.log" 2>&1; then
+        if ! make -C "$REPO_ROOT/deploy/mosquitto/plugin" \
+            "MOSQUITTO_INCLUDE=$include" "OUTPUT=$output" >"$LOG_DIR/build-plugin.log" 2>&1; then
             if [ -f "$REPO_ROOT/deploy/mosquitto/plugin/whalerein.so" ]; then
                 e2e_note "could not compile the broker plugin; copying the checked-in .so into this run"
                 cp "$REPO_ROOT/deploy/mosquitto/plugin/whalerein.so" "$output"
@@ -488,7 +484,7 @@ PY
 
 access_observed_host_ready() {
     local snapshot="$RUN_DIR/access-startup-presence.prom"
-    metrics_fetch "http://127.0.0.1:$ACCESS_PORT/metrics" "$snapshot" &&
+    access_metrics_fetch "$snapshot" &&
         [ "$(metric_sum "$snapshot" connected_hosts)" = 1 ]
 }
 
@@ -507,6 +503,7 @@ start_host() {
         "WHALEREIN_DSH_BUNDLE=$DSH_BUNDLE"
         "DSH_APP_SERVER_RUN_DIR=$DSH_APP_SERVER_RUN_DIR"
         "TMPDIR=$WORK_DIR/host-tmp"
+        "WHALEREIN_ATTACHMENT_MAX_BYTES=${WHALEREIN_ATTACHMENT_MAX_BYTES:-33554432}"
         "WHALEREIN_HUB_METRICS_ADDR=${WHALEREIN_HUB_METRICS_ADDR:-127.0.0.1:$HOST_METRICS_PORT}"
     )
     if [ "${#HOST_EXTRA_ENV[@]}" -gt 0 ]; then

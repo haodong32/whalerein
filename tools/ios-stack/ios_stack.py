@@ -4,7 +4,7 @@
 The stack runs the real components over loopback on one macOS host:
 
 - WhaleRein Access built from this worktree (Go, stock server).
-- PostgreSQL 18 in an isolated disposable Docker container.
+- A node-local Access SQLite database in the disposable run directory.
 - Mosquitto 2.1.4 with the repository broker plugin in a disposable Docker
   container (the pinned `whalerein-mosquitto:local` image).
 - The repository FakeDSH fixture and the real Host plugin runtime (Node.js).
@@ -55,22 +55,18 @@ RUN_MARKER_ARG = "--ios-stack-run"
 ACCESS_BIN = BIN_DIR / "whalerein-access"
 ACCESS_SOURCE = "access/cmd/server"
 
-POSTGRES_IMAGE = (
-    "postgres:18.7-alpine3.24@sha256:"
-    "75dcac3dfb1cd01ca3536910bbc84128759362f8b118bf8c55b38a94f68f3b73"
-)
 MOSQUITTO_IMAGE = os.environ.get("WHALEREIN_IOS_BROKER_IMAGE", "whalerein-mosquitto:local")
 MOSQUITTO_DOCKERFILE = ROOT / "deploy" / "docker" / "mosquitto.Dockerfile"
 
 WORKTREE_ID = hashlib.sha256(os.fsencode(ROOT)).hexdigest()[:12]
-POSTGRES_CONTAINER = f"whalerein-ios-stack-{WORKTREE_ID}-pg"
+# Earlier runs may still need their labeled fixture container removed.
+LEGACY_POSTGRES_CONTAINER = f"whalerein-ios-stack-{WORKTREE_ID}-pg"
 MOSQUITTO_CONTAINER = f"whalerein-ios-stack-{WORKTREE_ID}-mqtt"
 LABEL_STACK = "com.whalerein.ios-stack"
 LABEL_RUN = "com.whalerein.ios-stack.run"
 LABEL_WORKTREE = "com.whalerein.ios-stack.worktree"
 
 SCHEMA = "whalerein/ios-stack/v1"
-DATABASE_NAME = "whalerein_ios"
 FIXTURE_SESSION_ID = "session-ios-1"
 INITIAL_TRANSCRIPT = ("fixture output", "fixture output")
 STREAM_PREVIEW_TEXT = "x"
@@ -239,15 +235,6 @@ def remove_owned_container(name: str, run_id: str | None) -> bool:
     return True
 
 
-def ensure_image(image: str, build_args: list[str] | None = None, timeout: float = 1800.0) -> None:
-    if docker("image", "inspect", image, check=False).returncode == 0:
-        return
-    if build_args is None:
-        docker("pull", image, timeout=timeout)
-        return
-    docker("build", *build_args, timeout=timeout)
-
-
 class Child:
     """One owned process in its own process group."""
 
@@ -368,7 +355,7 @@ class Child:
 
 
 class Supervisor:
-    """Owns one stack: one Access, one fixture Host, two containers."""
+    """Owns one Access process, its local SQLite file, the broker and fixture Host."""
 
     def __init__(self, directory: Path):
         self.directory = directory
@@ -490,55 +477,6 @@ plugin_opt_policy_ttl_ms 15000
         if info is not None:
             remove_owned_container(name, self.run_id)
 
-    def start_postgres(self) -> None:
-        self._ensure_no_foreign_container(POSTGRES_CONTAINER)
-        docker(
-            "run",
-            "-d",
-            "--name",
-            POSTGRES_CONTAINER,
-            "--label",
-            f"{LABEL_STACK}=1",
-            "--label",
-            f"{LABEL_WORKTREE}={WORKTREE_ID}",
-            "--label",
-            f"{LABEL_RUN}={self.run_id}",
-            "-e",
-            "POSTGRES_USER=postgres",
-            "-e",
-            f"POSTGRES_DB={DATABASE_NAME}",
-            "-e",
-            "POSTGRES_HOST_AUTH_METHOD=trust",
-            "-p",
-            f"127.0.0.1:{self.ports['postgres']}:5432",
-            POSTGRES_IMAGE,
-            timeout=120,
-        )
-        log_line(self.directory, "postgres container started")
-
-        def database_ready() -> bool:
-            completed = docker(
-                "exec",
-                POSTGRES_CONTAINER,
-                "psql",
-                "-U",
-                "postgres",
-                "-d",
-                DATABASE_NAME,
-                "-tAc",
-                "select 1",
-                timeout=10,
-                check=False,
-            )
-            return completed.returncode == 0 and completed.stdout.strip() == "1"
-
-        try:
-            wait_until("PostgreSQL readiness", database_ready, READY_TIMEOUT)
-        except StackError:
-            logs = docker("logs", "--tail", "40", POSTGRES_CONTAINER, check=False).stdout
-            raise StackError("postgres_failed", f"PostgreSQL did not become ready: {logs.strip()}")
-        log_line(self.directory, "postgres ready")
-
     def start_broker(self) -> None:
         self._ensure_no_foreign_container(MOSQUITTO_CONTAINER)
         config = self._mosquitto_config()
@@ -590,10 +528,6 @@ plugin_opt_policy_ttl_ms 15000
     def _access_environment(self) -> dict[str, str]:
         return {
             **os.environ,
-            "WHALEREIN_DATABASE_URL": (
-                f"postgres://postgres@127.0.0.1:{self.ports['postgres']}/{DATABASE_NAME}"
-                "?sslmode=disable"
-            ),
             "WHALEREIN_ADMIN_TOKEN": self.secrets["admin-token"],
             "WHALEREIN_HOST_PROVISIONING_TOKEN": self.secrets["host-token"],
             "WHALEREIN_BROKER_PASSWORD": self.secrets["broker-password"],
@@ -871,7 +805,6 @@ plugin_opt_policy_ttl_ms 15000
             ],
             "cli": {"config": str(client_config)},
             "containers": {
-                "postgres": POSTGRES_CONTAINER,
                 "broker": MOSQUITTO_CONTAINER,
             },
             "ports": dict(self.ports),
@@ -930,7 +863,6 @@ plugin_opt_policy_ttl_ms 15000
             "access": free_port(),
             "internal": free_port(),
             "mqtt": free_port(),
-            "postgres": free_port(),
         }
         self.control_port = free_port()
         self._access_config()
@@ -938,7 +870,6 @@ plugin_opt_policy_ttl_ms 15000
             path = self.directory / name
             path.mkdir(exist_ok=True)
             os.chmod(path, 0o700)
-        self.start_postgres()
         self.start_broker()
         self.start_access()
         self.start_fixture()
@@ -951,19 +882,14 @@ plugin_opt_policy_ttl_ms 15000
         log_line(self.directory, f"stack ready run={self.run_id}")
 
     def health(self) -> bool:
-        containers = [
-            container_info(MOSQUITTO_CONTAINER),
-            container_info(POSTGRES_CONTAINER),
-        ]
+        broker = container_info(MOSQUITTO_CONTAINER)
         return (
             self.ready
             and bool(self.access and self.access.alive())
             and bool(self.dsh and self.dsh.alive())
             and bool(self.plugin and self.plugin.alive())
-            and all(
-                info is not None and info["state"].get("Status") == "running"
-                for info in containers
-            )
+            and broker is not None
+            and broker["state"].get("Status") == "running"
         )
 
     def status(self) -> dict:
@@ -987,13 +913,9 @@ plugin_opt_policy_ttl_ms 15000
                 current = None
             if current is not None and current.get("state") == "pending":
                 pending_approval = self.last_approval
-        containers = {}
-        artifacts = {}
-        for key, name in (("postgres", POSTGRES_CONTAINER), ("broker", MOSQUITTO_CONTAINER)):
-            info = container_info(name)
-            containers[key] = None if info is None else info["state"].get("Status")
-            if info is not None:
-                artifacts[key] = info["image"]
+        broker = container_info(MOSQUITTO_CONTAINER)
+        containers = {"broker": None if broker is None else broker["state"].get("Status")}
+        artifacts = {} if broker is None else {"broker": broker["image"]}
         if ACCESS_BIN.is_file():
             with ACCESS_BIN.open("rb") as binary:
                 artifacts["access"] = hashlib.file_digest(binary, "sha256").hexdigest()
@@ -1156,7 +1078,7 @@ plugin_opt_policy_ttl_ms 15000
                 child.close()
             except OSError as error:
                 errors.append(f"{child.name}: {error}")
-        for name in (MOSQUITTO_CONTAINER, POSTGRES_CONTAINER):
+        for name in (MOSQUITTO_CONTAINER, LEGACY_POSTGRES_CONTAINER):
             try:
                 if remove_owned_container(name, self.run_id):
                     removed.append(name)
@@ -1450,7 +1372,7 @@ def cleanup_run(directory: Path, state: dict | None = None) -> dict:
         start = starts.get(str(pid), "")
         if _pid_alive(pid) and not _terminate_pid(pid, start, markers) and _pid_alive(pid):
             errors.append(f"process ownership unverified: {pid}")
-    for name in (MOSQUITTO_CONTAINER, POSTGRES_CONTAINER):
+    for name in (MOSQUITTO_CONTAINER, LEGACY_POSTGRES_CONTAINER):
         try:
             if remove_owned_container(name, run_id):
                 removed.append(name)
@@ -1504,12 +1426,11 @@ def ensure_access_binary() -> None:
 
 def ensure_dependencies() -> None:
     if shutil.which("docker") is None:
-        raise StackError("missing_command", "docker is required for PostgreSQL and Mosquitto")
+        raise StackError("missing_command", "docker is required for Mosquitto")
     if shutil.which("node") is None:
         raise StackError("missing_command", "node is required for the fixture Host")
     if docker("info", timeout=30, check=False).returncode != 0:
         raise StackError("docker_unavailable", "the Docker engine is not reachable")
-    ensure_image(POSTGRES_IMAGE, timeout=1800)
     if docker("image", "inspect", MOSQUITTO_IMAGE, check=False).returncode != 0:
         sys.stderr.write(
             f"building {MOSQUITTO_IMAGE} from {MOSQUITTO_DOCKERFILE.relative_to(ROOT)}...\n"
@@ -1713,7 +1634,7 @@ def cmd_down(args: argparse.Namespace) -> int:
             "state_path": str(state_path),
         }
         remaining = []
-        for name in (MOSQUITTO_CONTAINER, POSTGRES_CONTAINER):
+        for name in (MOSQUITTO_CONTAINER, LEGACY_POSTGRES_CONTAINER):
             info = container_info(name)
             if info is not None:
                 remaining.append(name)

@@ -8,7 +8,7 @@ contract that an XCTest can read.
 iOS Simulator / XCTest
   │  pair invitation, HTTP + MQTT over 127.0.0.1
   ▼
-WhaleRein Access (Go, built from this worktree) ── PostgreSQL 18 (Docker)
+WhaleRein Access (Go, built from this worktree) ── node-local SQLite file
   │  MQTT 5 + private $CONTROL
   ▼
 Mosquitto 2.1.4 + repo broker plugin (Docker)
@@ -21,10 +21,8 @@ Host plugin runtime + FakeDSH fixture (Node.js, repo fixtures)
   current worktree on every fresh `up`. Access itself has no SecretStore
   abstraction; the file SecretStore in the contract belongs to the repository
   CLI. The iOS app continues to use its Keychain-backed SecretStore.
-- PostgreSQL runs from the pinned deployment image in a disposable container with a per-run database. A fresh
-  `up` creates a new container and database; an idempotent `up` reuses the
-  current one; `down` removes the container, which removes the database. Nothing
-  is written to a host volume.
+- Access uses an SQLite file in the run directory. A fresh `up` creates it,
+  an idempotent `up` reuses it, and successful `down` removes the run directory.
 - Mosquitto runs the pinned `whalerein-mosquitto:local` image (Mosquitto 2.1.4
   with the repository plugin and loop-tick patch). The image is built from
   `deploy/docker/mosquitto.Dockerfile` if it is missing.
@@ -149,7 +147,7 @@ files are mode 0600; keep the directory user-owned.
 
 | Command | Behavior |
 |---|---|
-| `up [--fresh] [--env] [--timeout S]` | Build Access, ensure images, start PostgreSQL/broker/Access/fixture, seed history, mint an invitation, write the contract. Prints JSON by default or the shell env contract with `--env`. Bounded waits; a failure prints a code and cleans up containers/processes it started. |
+| `up [--fresh] [--env] [--timeout S]` | Build Access, ensure images, start broker/Access/fixture, seed history, mint an invitation, write the contract. Prints JSON by default or the shell env contract with `--env`. Bounded waits; a failure prints a code and cleans up containers/processes it started. |
 | `status [--json]` | Supervisor process/container/fixture readiness. Exit 1 when not ready. Never prints the invitation or tokens. |
 | `invitation [--json] [--refresh]` | Print the current invitation, or mint a fresh one that the Host is online for. |
 | `seed-event KIND` | Drive FakeDSH: `output` appends a committed message, `stream` emits preview `x`, holds `WHALEREIN_IOS_STACK_PREVIEW_PAUSE_MS` (default 600 ms), then commits `xy`, `preview` emits the preview `x` only, `final` commits `xy`, `approval` creates a pending approval and marks the session running, `running`/`idle` change runtime state. |
@@ -342,7 +340,7 @@ not apply, but the plaintext limitation still does.
   expect each other's messages in history. The stack does not create a session
   per test.
 - Restart tests use `restart access` / `restart broker`; pairing credentials
-  survive in PostgreSQL and the Host state directory.
+  survive in Access SQLite and the Host state directory.
 - Cleanup is verified: `down` exits nonzero and keeps `current/` if a container
   or owned process remains. It never removes unrelated Docker containers or
   images.
@@ -388,7 +386,7 @@ not apply, but the plaintext limitation still does.
 - `status --json` reports process/container/fixture health and no secrets.
 - `current/supervisor.log` has bounded readiness and cleanup events;
   `access.log`, `plugin.log`, and `dsh.log` have component diagnostics.
-- `up` failure codes include `docker_unavailable`, `postgres_failed`,
+- `up` failure codes include `docker_unavailable`,
   `broker_failed`, `access_failed`, `host_failed`, `invitation_failed`, and
   `timeout`. The stack cleans up what it started before returning.
 - If a run is interrupted, `down` uses the recorded state and command markers;

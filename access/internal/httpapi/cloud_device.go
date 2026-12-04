@@ -8,7 +8,6 @@ import (
 
 	"github.com/whalerein/whalerein/access/internal/auth"
 	"github.com/whalerein/whalerein/access/internal/external"
-	"github.com/whalerein/whalerein/access/internal/store"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 )
 
@@ -67,9 +66,12 @@ func (s *Server) handleCloudPairing(w http.ResponseWriter, r *http.Request, _ ma
 	}
 	var authorization whalereinv1.ExternalAuthorization
 	var claim whalereinv1.PairingClaimRequest
-	if decodeJSONMessage(envelope["authorization"], &authorization) != nil ||
-		decodeJSONMessage(envelope["claim"], &claim) != nil {
-		s.writeError(w, r, errInvalidBody)
+	if err := decodeJSONMessage(envelope["authorization"], &authorization); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if err := decodeJSONMessage(envelope["claim"], &claim); err != nil {
+		s.writeError(w, r, err)
 		return
 	}
 	ctx := r.Context()
@@ -81,6 +83,7 @@ func (s *Server) handleCloudPairing(w http.ResponseWriter, r *http.Request, _ ma
 		s.writeError(w, r, classifyExternal(err))
 		return
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	s.writeProto(w, http.StatusOK, response)
 }
 
@@ -109,7 +112,7 @@ func (s *Server) handleCloudDeviceStatus(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	state, err := service.DeviceGrantStatus(r.Context(), workspace, params["host_id"], params["device_id"])
-	if errors.Is(err, store.ErrCloudGrantMissing) {
+	if errors.Is(err, external.ErrDeviceGrantMissing) {
 		s.writeJSON(w, http.StatusNotFound, map[string]string{"state": "missing_grant"})
 		return
 	}

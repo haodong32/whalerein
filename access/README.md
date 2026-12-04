@@ -248,10 +248,11 @@ warning. Set it explicitly for self-hosted brokers and official 443/ALPN.
 ## Docker Compose
 
 The Access server image is built by `deploy/docker/access.Dockerfile` and is
-part of `deploy/compose/stack.yaml` together with Mosquitto 2.1.4:
+part of `deploy/compose/stack.yaml` together with Mosquitto 2.1.4. Copy
+`deploy/.env.example` to `deploy/.env` and set a private internal token first:
 
 ```bash
-docker compose -f deploy/compose/stack.yaml up -d --build
+docker compose --env-file deploy/.env -f deploy/compose/stack.yaml up -d --build
 curl -sS http://127.0.0.1:8080/readyz
 ```
 
@@ -284,11 +285,11 @@ forwarding `HostRouteAttach` to Central.
 Go 1.26+ is required. The root `go.mod` selects Go 1.27.4 for development when toolchain switching is enabled.
 If Compose Access
 is already running, stop it first with
-`docker compose -f deploy/compose/stack.yaml stop access` to free its listeners.
+`docker compose --env-file deploy/.env -f deploy/compose/stack.yaml stop access` to free its listeners.
 
 ```bash
 # Dependencies only; the Access process runs natively below.
-docker compose -f deploy/compose/stack.yaml up -d mosquitto
+docker compose --env-file deploy/.env -f deploy/compose/stack.yaml up -d mosquitto
 # Access creates its SQLite database under the mounted data volume.
 
 # Validate config and apply versioned migrations.
@@ -307,7 +308,7 @@ Endpoints:
 ```text
 GET    /healthz     process liveness, always 200 while serving
 GET    /readyz      database ping plus write probe and established MQTT session
-GET    /metrics     Prometheus text exposition
+GET    /metrics     Prometheus text exposition (admin bearer)
 POST   /v1/pairing/invitations
 POST   /v1/pairing/claims
 GET    /v1/hosts
@@ -576,7 +577,7 @@ is stored verbatim while the row has not expired. A late result may still advanc
 - `/readyz`: database ping plus an established, subscribed MQTT session; when
   temporary storage is enabled it also requires a writable quota directory and
   free space above the configured reserve.
-- `/metrics`: `http_request_duration_ms`, `http_request_errors_total{code}`,
+- `/metrics` requires the Access admin bearer and exposes `http_request_duration_ms`, `http_request_errors_total{code}`,
   `host_request_duration_ms`, `host_request_errors_total`,
   `mqtt_route_errors_total`, `event_route_dropped_total`, `connected_hosts`,
   `connected_devices`, `revocation_latency_ms`,
