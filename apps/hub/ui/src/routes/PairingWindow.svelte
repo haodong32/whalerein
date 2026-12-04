@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount, tick } from 'svelte';
-  import { Badge, Button, Card, Field, Input, Notice, toast } from '@whalerein/ui';
+  import { Badge, Button, Card, Notice, toast } from '@whalerein/ui';
   import {
     bridge,
     safeDetail,
@@ -19,10 +19,6 @@
   let statusDetail = $state<string | null>(null);
   let errorText = $state('');
   let now = $state(Date.now());
-  let formOpen = $state(false);
-  let inviteCode = $state('');
-  let inviteError = $state<string | undefined>(undefined);
-  let inviteSubmitting = $state(false);
   let cancelBusy = $state(false);
   let timer: ReturnType<typeof setInterval> | null = null;
   let polling = false;
@@ -137,9 +133,6 @@
     requests = [];
     approvedDevice = null;
     errorText = '';
-    formOpen = false;
-    inviteCode = '';
-    inviteError = undefined;
     try {
       const info = await bridge.beginStandalonePairing();
       pairing = info;
@@ -152,31 +145,6 @@
     } catch (error) {
       errorText = safeDetail(error);
       phase = 'error';
-    }
-  }
-
-  async function submitInvitation(event: SubmitEvent) {
-    event.preventDefault();
-    const code = inviteCode.trim();
-    if (!code) {
-      inviteError = 'Enter the invitation shown on the device.';
-      return;
-    }
-    inviteSubmitting = true;
-    inviteError = undefined;
-    try {
-      await bridge.submitDeviceInvitation(code);
-      inviteCode = '';
-      formOpen = false;
-      toast.success('Invitation submitted', {
-        description: 'Waiting for the device to approve this invitation.'
-      });
-      const next = await bridge.pairingStatus();
-      if (applyStatus(next)) startPolling();
-    } catch (error) {
-      inviteError = safeDetail(error);
-    } finally {
-      inviteSubmitting = false;
     }
   }
 
@@ -302,57 +270,6 @@
         </Card>
 
         <PairingRequests {requests} {onDecision} />
-
-        <Card
-          title="Enter a device invitation"
-          description="Use this when the device shows a code instead of scanning a QR code."
-        >
-          {#if !formOpen}
-            <Button variant="secondary" size="sm" onclick={() => (formOpen = true)}>
-              Enter invitation instead
-            </Button>
-          {:else}
-            <form class="invite-form" onsubmit={submitInvitation}>
-              <Field
-                id="device-invitation"
-                label="Device invitation"
-                description="Paste the invitation shown on the device."
-                error={inviteError}
-              >
-                {#snippet children(attributes)}
-                  <Input
-                    {...attributes}
-                    bind:value={inviteCode}
-                    autocomplete="off"
-                    spellcheck={false}
-                    placeholder="WRH-XXXX-XXXX"
-                  />
-                {/snippet}
-              </Field>
-              <div class="form-actions">
-                <Button
-                  type="submit"
-                  loading={inviteSubmitting}
-                  loadingLabel="Submitting…"
-                  disabled={!inviteCode.trim()}
-                >
-                  Submit invitation
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  onclick={() => {
-                    formOpen = false;
-                    inviteError = undefined;
-                  }}
-                >
-                  Cancel
-                </Button>
-              </div>
-            </form>
-          {/if}
-        </Card>
 
         <div class="state-actions">
           <Button variant="danger-ghost" disabled={cancelBusy} onclick={confirmCancel}>

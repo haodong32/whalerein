@@ -337,8 +337,7 @@ async fn callback(
 
     loop {
         let (stream, _) = listener.accept().await.map_err(|_| Error::Network)?;
-        let (outgoing, mut incoming) = tokio::sync::oneshot::channel();
-        let outgoing = std::sync::Mutex::new(Some(outgoing));
+        let received = std::sync::Mutex::new(None);
         let handler = service_fn(|request: Request<Incoming>| {
             let target = request.uri();
             let valid = request.method() == hyper::Method::GET
@@ -373,10 +372,8 @@ async fn callback(
                 ),
                 None => (400, "This sign-in response is invalid."),
             };
-            if let Some(result) = result {
-                if let Some(sender) = outgoing.lock().expect("callback lock poisoned").take() {
-                    let _ = sender.send(result);
-                }
+            if result.is_some() {
+                *received.lock().expect("callback lock poisoned") = result;
             }
             std::future::ready(Ok::<_, std::convert::Infallible>(
                 Response::builder()
@@ -392,7 +389,7 @@ async fn callback(
             .keep_alive(false)
             .serve_connection(TokioIo::new(stream), handler);
         let _ = tokio::time::timeout(Duration::from_secs(3), connection).await;
-        if let Ok(result) = incoming.try_recv() {
+        if let Some(result) = received.into_inner().expect("callback lock poisoned") {
             return result;
         }
     }

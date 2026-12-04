@@ -304,13 +304,6 @@ export interface HubBridge {
   pairingStatus(): Promise<PairingStatus>;
   openPairingWindow(): Promise<void>;
   closeWindow(label?: 'settings' | 'pairing' | 'advanced'): Promise<void>;
-  quitHub(): Promise<void>;
-  /**
-   * Optional UI extension: the reviewed command list has no command for a manually
-   * entered device invitation. The Rust side may implement this name; when it does
-   * not, the form reports a safe remediation instead of breaking the window.
-   */
-  submitDeviceInvitation(invitation: string): Promise<void>;
 }
 
 export const HUB_WINDOW_CLOSED_EVENT = 'whalerein:hub-window-closed';
@@ -914,22 +907,6 @@ function createTauriBridge(): HubBridge {
     async closeWindow(label) {
       const target = label ?? 'settings';
       await invoke('close_window', { label: target });
-    },
-    async quitHub() {
-      await invoke('quit_hub');
-    },
-    async submitDeviceInvitation(invitation) {
-      try {
-        await invoke('submit_device_invitation', { invitation });
-      } catch (error) {
-        const message = String((error as { message?: unknown } | null)?.message ?? error ?? '');
-        if (/not found|unknown command|not allowed/i.test(message)) {
-          throw new HubBridgeError(
-            'This Hub build does not accept a typed device invitation yet. Use the invitation shown above.'
-          );
-        }
-        throw error;
-      }
     }
   };
 }
@@ -2037,24 +2014,6 @@ function createMockBridge(): HubBridge & { control: HubMockControl } {
       const target = label ?? 'settings';
       record('close_window', { label: target });
       window.dispatchEvent(new CustomEvent(HUB_WINDOW_CLOSED_EVENT));
-    },
-    async quitHub() {
-      record('quit_hub');
-      window.dispatchEvent(new CustomEvent(HUB_WINDOW_CLOSED_EVENT));
-    },
-    async submitDeviceInvitation(invitation) {
-      record('submit_device_invitation', { invitation });
-      ensureNetwork();
-      const code = invitation.trim();
-      if (!/^[A-Za-z0-9-]{4,64}$/.test(code)) {
-        throw new HubBridgeError('That invitation does not match the expected format.');
-      }
-      if (!activePairing) {
-        activePairing = true;
-        pairingState = 'waiting';
-      }
-      pairingState = 'paired';
-      pairingDetail = 'Device approved.';
     }
   };
 

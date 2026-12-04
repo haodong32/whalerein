@@ -358,8 +358,7 @@ body {
   font-weight: 600;
 }
 
-.state-actions,
-.form-actions {
+.state-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -461,11 +460,6 @@ body {
 .identity-meta,
 .pairing-hint.muted {
   color: var(--wr-text-muted);
-}
-
-.invite-form {
-  display: grid;
-  gap: 10px;
 }
 
 .closed-window {

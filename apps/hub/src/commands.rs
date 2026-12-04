@@ -524,11 +524,6 @@ pub async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceView>,
     source_views(state.inner()).await
 }
 
-#[tauri::command]
-pub async fn refresh_sources(state: State<'_, AppState>) -> Result<Vec<SourceView>, String> {
-    source_views(state.inner()).await
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DshAppServerSetupView {
@@ -810,96 +805,6 @@ async fn disable_source(state: &AppState, id: &str) -> Result<Vec<SourceView>, S
     source_views(state).await
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DshInstallView {
-    pub state: String,
-    pub detail: Option<String>,
-    pub restart_required: bool,
-}
-
-/// Install the bundled DSH App Server into one profile. This mutates only the
-/// user's DSH profile through its own plugin manager; it never starts or stops
-/// a DSH process. A running profile must be restarted by the owner afterward.
-#[tauri::command]
-pub async fn install_dsh_app_server(
-    state: State<'_, AppState>,
-    profile: String,
-) -> Result<DshInstallView, String> {
-    let dsh = state
-        .products()
-        .dsh()
-        .ok_or_else(|| "the DSH adapter is not available in this build".to_string())?;
-    if profile.trim().is_empty() {
-        return Err("a DSH profile is required".to_string());
-    }
-    let outcome = dsh.install_plugin(profile.trim()).await;
-    match outcome {
-        whalerein_hub_dsh::InstallOutcome::Installed { restart_required } => Ok(DshInstallView {
-            state: "installed".to_string(),
-            detail: Some(
-                if restart_required {
-                    "DSH App Server installed. Quit and reopen this DSH profile to finish setup."
-                } else {
-                    "DSH App Server installed. Open this profile to connect it."
-                }
-                .to_string(),
-            ),
-            restart_required,
-        }),
-        whalerein_hub_dsh::InstallOutcome::AlreadyInstalled => Ok(DshInstallView {
-            state: "installed".to_string(),
-            detail: Some("DSH App Server is already installed for this profile.".to_string()),
-            restart_required: false,
-        }),
-        whalerein_hub_dsh::InstallOutcome::Unsupported { detail } => Ok(DshInstallView {
-            state: "unsupported".to_string(),
-            detail: Some(detail),
-            restart_required: false,
-        }),
-        whalerein_hub_dsh::InstallOutcome::Failed { detail } => Err(detail),
-    }
-}
-
-/// Low-level registry flag. Kept for diagnostics; the primary UI uses
-/// [`set_source_remote_enabled`], which installs and registers as needed.
-#[tauri::command]
-pub fn set_checked(
-    state: State<'_, AppState>,
-    registration: String,
-    checked: bool,
-) -> Result<(), String> {
-    let hub = state.hub()?;
-    hub.set_checked(&registration, checked)
-        .map(|_| ())
-        .map_err(|error| error.to_string())
-}
-
-/// Low-level registration step without the install/check flow. Kept for
-/// diagnostics; the primary UI uses [`set_source_remote_enabled`].
-#[tauri::command]
-pub async fn attach_source(state: State<'_, AppState>, registration: String) -> Result<(), String> {
-    let hub = state.hub()?;
-    let candidate = {
-        let cache = state
-            .discovery
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache
-            .iter()
-            .find(|entry| entry.source.candidate.registration_key == registration)
-            .map(|entry| entry.source.clone())
-    };
-    let Some(source) = candidate else {
-        // Already registered under a public id.
-        return Ok(());
-    };
-    hub.attach(&source)
-        .await
-        .map(|_| ())
-        .map_err(|error| error.to_string())
-}
-
 #[tauri::command]
 pub async fn begin_standalone_pairing(
     app: tauri::AppHandle,
@@ -1002,11 +907,6 @@ pub fn pairing_status(state: State<'_, AppState>) -> PairingStatus {
             }
         }
     }
-}
-
-#[tauri::command]
-pub fn open_settings_window(app: tauri::AppHandle) -> Result<(), String> {
-    crate::windows::open(&app, crate::windows::WindowKind::Settings)
 }
 
 #[tauri::command]
