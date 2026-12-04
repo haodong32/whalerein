@@ -148,17 +148,6 @@ def fixture_has_secret(device, key):
     return b'object path "/org/freedesktop/secrets/collection/' in result.stdout
 
 
-def remove_fixture_cache_key(device):
-    """Delete only the case-owned cache key via Secret Service attributes."""
-    username = fixture_secret_username(device, "cache-key")
-    assert username is not None, "Fixture cache key removal requires an instance"
-    result = subprocess.run(
-        ["secret-tool", "clear", "service", "whalerein", "username", username],
-        env=_fixture_secret_environment(device), capture_output=True, timeout=5, check=False,
-    )
-    assert result.returncode == 0, "Fixture cache key removal failed"
-
-
 class CutoverClient:
     def __init__(self, directory, instance, keyring):
         self.config = directory / f"{instance}.toml"

@@ -30,7 +30,7 @@ def test_native_adapter_workspace_attachment_and_failure(scenario, paired_device
     assert scenario.model.calls == 0
 
 
-def test_native_adapter_creation_concurrency_and_restart(scenario, paired_device):
+def test_native_adapter_creation_concurrency_and_restart(scenario):
     """Native per-ID ordering preserves one blank identity across concurrent claims and a restart."""
     preferred = "fixture-preferred-identity"
     result = scenario.request("create-preferred-race", sessionId=preferred)
@@ -101,7 +101,7 @@ def test_native_remote_workspace_creation(scenario, paired_device):
     assert scenario.model.calls == 0
 
 
-def test_native_create_falls_back_from_started_and_archived_identity(scenario, paired_device):
+def test_native_create_falls_back_from_started_and_archived_identity(scenario):
     """Preferred identities that have started or are archived use native fallback identities."""
     started = scenario.request("create-adapter")["identity"]["session_id"]
     scenario.model.plan()
@@ -168,7 +168,7 @@ def test_native_remote_workspace_with_preset_and_independent_creations(scenario,
     assert scenario.model.calls == 0
 
 
-def test_native_workspace_error_can_occur_after_session_persistence(scenario, paired_device):
+def test_native_workspace_error_can_occur_after_session_persistence(scenario):
     """Detect whether the same workspace error can arise inside preset setup after persistence."""
     result = scenario.request("workspace-error-after-persist", sessionId="fixture-workspace-race")
     assert result["persisted"] is True

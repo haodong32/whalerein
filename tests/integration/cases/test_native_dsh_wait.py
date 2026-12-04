@@ -10,7 +10,7 @@ from environment import ROOT, wait
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
-def test_native_wait_probe(scenario, paired_device):
+def test_native_wait_probe(scenario):
     """Native wait observes running timeouts, independent cancellation, and cold idle without starting work."""
     session = scenario.create()
     scenario.model.plan(hold=True)
@@ -44,7 +44,7 @@ def test_native_wait_probe(scenario, paired_device):
     assert scenario.model.calls == calls
 
 
-def test_native_wait_refreshes_silent_input(scenario, paired_device):
+def test_native_wait_refreshes_silent_input(scenario):
     """The native wait resamples input without a Session event or Agent interruption."""
     session = scenario.create()
     scenario.model.plan(hold=True)

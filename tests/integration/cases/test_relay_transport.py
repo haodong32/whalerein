@@ -3,9 +3,7 @@
 Each case runs one Node probe that uses the real Host ``RelayTransport`` (or
 ``MqttAccess``) and a real Mosquitto connection. The probe prints only sizes,
 representation names and stable codes; Python owns the case identity and the
-assertion. The in-process directory stub is not evidence for Access storage: the
-real directory appears in ``test_relay_authorization.py`` and
-``test_relay_storage.py``.
+assertion. The real Access directory is exercised by ``test_relay_chain.py``.
 """
 
 import json

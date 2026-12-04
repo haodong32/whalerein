@@ -900,7 +900,8 @@ async fn a_missing_cache_key_rebuilds_the_cache_and_keeps_pairing() {
     );
     assert!(dir.path().join("cache.sqlite3.quarantine").is_file());
     // Doctor and Host discovery keep working after the rebuild.
-    assert!(reopened.doctor().is_ok());
+    assert_eq!(reopened.doctor().unwrap().commands.non_terminal, 0);
+    assert_eq!(reopened.sessions("host-1").await.unwrap().sessions.len(), 1);
     assert_eq!(reopened.hosts().await.unwrap().len(), 1);
     assert_eq!(
         reopened.hosts().await.unwrap()[0].host_id,
@@ -942,7 +943,9 @@ async fn a_file_level_corrupt_cache_is_quarantined_not_treated_as_identity_damag
         Some("cache_file_corrupt")
     );
     assert!(reopened.is_paired(), "cache damage must not revoke pairing");
-    assert!(reopened.doctor().is_ok());
+    assert_eq!(reopened.doctor().unwrap().commands.non_terminal, 0);
+    assert_eq!(reopened.sessions("host-1").await.unwrap().sessions.len(), 1);
+    assert!(reopened.hosts().await.unwrap()[0].online);
     assert!(
         dir.path()
             .join("cache.sqlite3.quarantine")
@@ -965,14 +968,26 @@ async fn a_future_schema_cache_is_refused_without_destroying_it() {
         .unwrap();
     drop(conn);
     let before = std::fs::read(&path).unwrap();
-    let reopened = Core::new(options).unwrap();
-    let error = reopened.cached_sessions("host-1").unwrap_err();
+    let reopened = Core::new(options.clone()).unwrap();
+    let error = reopened.sessions("host-1").await.unwrap_err();
     assert_eq!(error.code(), "cache_error");
     assert_eq!(error.exit_code(), 1);
     assert!(reopened.is_paired());
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert!(!dir.path().join("cache.sqlite3.quarantine").exists());
     assert!(reopened.cache_recovery_reason().unwrap().is_none());
+
+    drop(reopened);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE meta SET value=?1 WHERE key='schema_version'",
+        [crate::cache::SCHEMA_VERSION.to_string()],
+    )
+    .unwrap();
+    drop(conn);
+    let reopened = Core::new(options).unwrap();
+    assert!(reopened.is_paired());
+    assert_eq!(reopened.sessions("host-1").await.unwrap().sessions.len(), 1);
 }
 
 // ---------------------------------------------------------------------------

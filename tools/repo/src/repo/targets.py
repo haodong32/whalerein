@@ -18,7 +18,7 @@ class Target:
 
 INTEGRATION = (
     Target("integration", "integration", "all Linux integration leaves", leaf=False),
-    Target("protocol", "integration", "protocol-vectors and protocol-http", leaf=False),
+    Target("protocol", "integration", "protocol-vectors", leaf=False),
     *(
         Target(name, "integration", f"{len(leaf.paths)} pytest modules")
         for name, leaf in LEAVES.items()

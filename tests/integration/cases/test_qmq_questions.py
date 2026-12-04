@@ -1,58 +1,8 @@
 """QMQ question lifecycle: phases, pagination cursors, content budgets and reads."""
 
-import json
-
 import pytest
 
-from environment import wait
-
 pytestmark = pytest.mark.chain
-
-
-def _answer_args(session, batch, phase=None):
-    return (
-        "--session", session,
-        "--batch", batch["batch_id"],
-        "--epoch", batch["source_epoch"],
-        "--version", str(batch["version"]),
-        "--digest", batch["digest"],
-        "--phase", phase or batch["phase"],
-    )
-
-
-@pytest.mark.description("An unanswerable or mistyped question phase is invalid_argument, not a stale conflict.")
-def test_question_phase_errors_are_input_errors(scenario, paired_device, session_id):
-    scenario.dsh.process.control("request_question_unanswerable", session_id=session_id)
-    batch = paired_device.call("session", "question", "list", "--session", session_id)["batches"][0]
-    assert batch["phase"] == "QUESTION_REPLY_QUEUED"
-    assert batch["answerable"] is False
-    answer = scenario.directory / "qmq-phase-answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": []}]}))
-
-    # The same (unanswerable) phase is rejected as an input problem.
-    code, values = paired_device.invoke(
-        "session", "question", "answer", *_answer_args(session_id, batch), "--input", str(answer), success=False
-    )
-    assert code == 2
-    assert values[-1]["error"]["code"] == "invalid_argument"
-    assert "not answerable" in values[-1]["error"]["message"]
-
-    # A misspelled phase is also an input problem, never a stale-data conflict.
-    code, values = paired_device.invoke(
-        "session", "question", "answer", *_answer_args(session_id, batch, "QUESTION_OPNE"), "--input", str(answer), success=False
-    )
-    assert code == 2
-    assert values[-1]["error"]["code"] == "invalid_argument"
-    assert "unknown question phase" in values[-1]["error"]["message"]
-
-    # A valid requested phase against an unanswerable source phase stays an
-    # input error instead of telling the user the question changed.
-    code, values = paired_device.invoke(
-        "session", "question", "answer", *_answer_args(session_id, batch, "QUESTION_CONTINUED"), "--input", str(answer), success=False
-    )
-    assert code == 2
-    assert values[-1]["error"]["code"] == "invalid_argument"
-    assert "current question phase" in values[-1]["error"]["message"]
 
 
 @pytest.mark.description("Question content with Unicode, newlines and tabs round-trips without loss.")
@@ -120,27 +70,3 @@ def test_question_read_distinguishes_unsupported_from_offline(scenario, paired_d
     code, values = paired_device.invoke("session", "question", "list", "--session", session_id, success=False)
     assert code == 5
     assert values[-1]["error"]["code"] == "host_offline"
-
-
-@pytest.mark.description("A mistyped question-cancel command id points at real pending commands instead of a missing request.")
-def test_question_cancel_typo_guidance_is_actionable(scenario, paired_device, session_id):
-    paired_device.sessions(scenario.host)
-    code, values = paired_device.invoke(
-        "session", "question", "cancel", "--session", session_id, "--command", "qmq-typo-command", success=False
-    )
-    assert code == 0
-    assert values[-1]["data"]["cancellation_requested"] is False
-    # The human guidance is a separate channel from JSON; exercise it without --json.
-    from environment import ROOT  # local import keeps the case module light
-    import os
-    import subprocess
-
-    result = subprocess.run(
-        [str(ROOT / "target/debug/whalerein"), "--config", str(paired_device.config_path),
-         "session", "question", "cancel", "--session", session_id, "--command", "qmq-typo-command"],
-        cwd=ROOT, env=paired_device.env(), capture_output=True, text=True, timeout=60, check=False,
-    )
-    assert result.returncode == 0, result.stderr
-    assert "No pending command matches" in result.stdout
-    assert "operation list" in result.stdout
-    assert "operation recover" not in result.stdout

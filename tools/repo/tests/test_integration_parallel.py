@@ -200,16 +200,17 @@ def run(root, runner, *, name="run", **options):
 def test_linux_leaves_are_a_partition_and_require_only_their_products():
     root = Path(__file__).resolve().parents[3]
     validate_inventory(root)
-    assert set(collection_paths("protocol")) == set(collection_paths("protocol-vectors")) | set(
-        collection_paths("protocol-http")
-    )
+    assert collection_paths("protocol") == collection_paths("protocol-vectors")
+    two_node = "tests/integration/cases/test_two_node_operation.py"
+    assert two_node in collection_paths("chain")
+    assert two_node not in collection_paths("native-dsh")
     assert selected_artifacts("protocol-vectors") == (
         "node-dependencies",
         "noise-peer",
         "proto-peer",
     )
     assert "storage-tests" not in selected_artifacts("protocol")
-    assert "storage-tests" in selected_artifacts("storage")
+    assert selected_artifacts("storage") == ("storage-tests",)
 
 
 def test_parallel_has_one_build_and_exact_cover(worktree):

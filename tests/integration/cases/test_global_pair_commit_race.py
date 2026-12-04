@@ -3,15 +3,14 @@ import json
 import subprocess
 import pytest
 from environment import ROOT, wait
-from native_environment import NativeScenario
+from journey_helpers import SecondHost
 
-pytestmark = pytest.mark.__getattr__('native-dsh')
+pytestmark = pytest.mark.chain
 
 
 def test_old_pairing_reply_cannot_restore_credentials_after_global_revoke(scenario, paired_device):
     """A second Host FINISH reply cannot restore local credentials after a global revoke commits."""
-    directory=scenario.directory/'second-native';directory.mkdir()
-    other=NativeScenario(directory,scenario.schema);other.host='host-integration-2';other.http_port=3110;other.env=scenario.env.copy()
+    other = SecondHost(scenario)
     pair_process=None;revoke_process=None
     barrier=scenario.directory/'pair-before-config'
     env = paired_device.env()
@@ -22,8 +21,7 @@ def test_old_pairing_reply_cannot_restore_credentials_after_global_revoke(scenar
             for row in scenario.query("SELECT device_id FROM grants WHERE revoked_at IS NULL")
         )
     try:
-        other.start_native()
-        invite=other.create_invitation()['pairingUri']
+        invite=scenario.create_invitation(other.host)['pairingUri']
         pair_process=subprocess.Popen([*common, 'host', 'connect', '--invite-stdin'],cwd=ROOT,env={**env,'WHALEREIN_TEST_PAIR_BEFORE_CONFIG_BARRIER':str(barrier)},stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
         pair_process.stdin.write(invite)
         pair_process.stdin.close()
@@ -96,3 +94,66 @@ def test_revoke_then_ordinary_forget_allows_a_new_pairing(scenario, paired_devic
     assert paired.returncode == 0
     assert json.loads(paired.stdout)['data']['device_id'] != paired_device.identity['device_id']
     assert (paired_device.data_dir / 'regional.json').exists()
+
+
+def test_sigkill_after_repair_commit_keeps_new_grant(scenario, paired_device):
+    """A killed re-pair after its config commit never replays old revocation onto the new grant."""
+    assert paired_device.invoke("device", "revoke", "--yes", success=False)[0] == 0
+    invitation = scenario.create_invitation()
+    barrier = paired_device.directory / "after-repair"
+    process = subprocess.Popen(
+        paired_device.args("--yes", "host", "connect", "--invite-stdin"),
+        cwd=ROOT,
+        env=paired_device.env(WHALEREIN_TEST_PAIR_COMMITTED_BARRIER=str(barrier)),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        process.stdin.write(invitation["pairingUri"])
+        process.stdin.close()
+        process.stdin = None
+        wait(barrier.exists, timeout=20)
+        process.kill()
+        process.communicate(timeout=5)
+        assert not (paired_device.data_dir / "admission-revoked").exists()
+        assert paired_device.call("host", "list")["hosts"]
+        assert (paired_device.data_dir / "regional.json").exists()
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.communicate(timeout=5)
+
+
+def test_read_only_startup_does_not_clear_new_grant(scenario, paired_device):
+    """Opening status preserves a newer pairing while its revocation is pending."""
+    paired_device.revoke()
+    invitation = scenario.create_invitation()
+    paired_device.pair(invitation["pairingUri"])
+    path = paired_device.data_dir
+    barrier = paired_device.directory / "new-revoke"
+    process = subprocess.Popen(
+        paired_device.args("device", "revoke", "--yes"),
+        cwd=ROOT,
+        env=paired_device.env(WHALEREIN_TEST_BEFORE_DELETE_BARRIER=str(barrier)),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        wait(barrier.exists, timeout=20)
+        marker = path / "admission-revoked"
+        before = marker.read_bytes() if marker.exists() else None
+        config = (path / "regional.json").read_bytes()
+        assert paired_device.has_secret("device-token")
+        outcome = paired_device.call("status")
+        assert outcome["device_access"] == "revocation_pending"
+        assert (path / "regional.json").read_bytes() == config
+        assert (marker.read_bytes() if marker.exists() else None) == before
+        assert paired_device.has_secret("device-token")
+    finally:
+        barrier.unlink(missing_ok=True)
+        if process.poll() is None:
+            process.kill()
+            process.communicate(timeout=5)

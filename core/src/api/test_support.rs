@@ -587,6 +587,8 @@ pub struct FakeHost {
     /// When set, these pages are served in order by `ListQuestions`.
     pub question_pages: std::collections::VecDeque<whalerein_proto::QuestionPage>,
     pub question_error: Option<ErrorCode>,
+    pub question_phase: whalerein_proto::QuestionPhase,
+    pub question_cancellation_requested: bool,
     pub question_reads: usize,
     pub history_reads: usize,
     /// Requested byte bound for each online history read, in order.
@@ -937,6 +939,8 @@ impl FakeHost {
             question_descriptor: fake_question_descriptor(),
             question_pages: std::collections::VecDeque::new(),
             question_error: None,
+            question_phase: whalerein_proto::QuestionPhase::QuestionContinued,
+            question_cancellation_requested: true,
             question_reads: 0,
             history_reads: 0,
             history_request_bytes: Vec::new(),
@@ -1792,7 +1796,7 @@ impl FakeHost {
                 }
                 let page = self.question_pages.pop_front().unwrap_or_else(|| {
                     whalerein_proto::QuestionPage {
-                        batches: vec![fake_question(&list.session_id)],
+                        batches: vec![fake_question(&list.session_id, self.question_phase)],
                         next_cursor: String::new(),
                         stamp: self
                             .question_descriptor
@@ -1814,7 +1818,7 @@ impl FakeHost {
             }
             Some(Payload::GetQuestion(get)) => ResponsePayload {
                 payload: Some(whalerein_proto::response_payload::Payload::QuestionBatch(
-                    fake_question(&get.session_id),
+                    fake_question(&get.session_id, self.question_phase),
                 )),
                 ..Default::default()
             },
@@ -1822,7 +1826,7 @@ impl FakeHost {
                 payload: Some(
                     whalerein_proto::response_payload::Payload::QuestionCancelReceipt(
                         whalerein_proto::QuestionCancelReceipt {
-                            cancellation_requested: true,
+                            cancellation_requested: self.question_cancellation_requested,
                         },
                     ),
                 ),
@@ -3173,14 +3177,17 @@ pub fn fake_succeeded_status() -> OnlineStatus {
     OnlineStatus::Succeeded
 }
 
-fn fake_question(session_id: &str) -> whalerein_proto::QuestionBatch {
+fn fake_question(
+    session_id: &str,
+    phase: whalerein_proto::QuestionPhase,
+) -> whalerein_proto::QuestionBatch {
     whalerein_proto::QuestionBatch {
         session_id: session_id.into(),
         batch_id: "batch-1".into(),
         source_epoch: "epoch".into(),
         version: 1,
         digest: vec![7; 32],
-        phase: whalerein_proto::QuestionPhase::QuestionContinued as i32,
+        phase: phase as i32,
         questions: vec![whalerein_proto::QuestionItem {
             id: "q".into(),
             question: "Synthetic question".into(),
@@ -3190,7 +3197,11 @@ fn fake_question(session_id: &str) -> whalerein_proto::QuestionBatch {
             }],
             ..Default::default()
         }],
-        answerable: true,
+        answerable: matches!(
+            phase,
+            whalerein_proto::QuestionPhase::QuestionOpen
+                | whalerein_proto::QuestionPhase::QuestionContinued
+        ),
         content_unavailable: false,
     }
 }

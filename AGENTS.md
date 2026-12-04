@@ -14,6 +14,7 @@
 - Never commit secrets or expose message contents, tool parameters, private keys, or pairing tokens in logs or tests.
 - Use staged validation: iterate with `./repo check TARGET` and `./repo test TARGET --only TEXT`; finish with affected-project unit tests and coverage once after the final relevant edit. Require ≥90% coverage per Rust crate, Go package, and Node.js package. Documentation-only changes need document checks.
 - Before expanding or repeating tests, state the new relevant edit, failure, or uncovered risk. Choose integration targets by changed behavior; directory count alone does not justify full integration. Follow [test selection and timing policy](docs/testing.md#choose-checks-for-a-change); local command defaults remain available for intentional full validation.
+- Default to unit tests; add an integration test only when unit tests cannot prove the boundary, and pick the lightest leaf. Follow [test layer placement](docs/testing.md#test-layer-placement).
 - If a test cannot execute on the current operating system, skip it with an explicit platform reason; do not emulate, cross-run, or force it. Gate OS-specific tests (`cfg`, build tags, `t.Skip`, `pytest.mark.skipif`) so the matching GitHub Actions OS job runs them. A skip on another OS is not evidence.
 - Claim only verified API, integration, and deployment behavior.
 - Before committing, read [commit rules](docs/commits.md).

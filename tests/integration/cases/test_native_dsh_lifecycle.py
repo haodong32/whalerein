@@ -12,7 +12,7 @@ from _native_dsh_support import events, text_fields
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
-def test_native_nested_attachment_error_never_confirms_wrong_identity(scenario, paired_device):
+def test_native_nested_attachment_error_never_confirms_wrong_identity(scenario):
     """Detect a nested structured attachment failure after a different native session is persisted."""
     result = scenario.request("workspace-warning-after-persist", sessionId="fixture-actual-session")
     # The error names a different session than the one actually persisted, so no

@@ -4,7 +4,7 @@ import urllib.error
 import urllib.request
 
 import pytest
-from environment import Device, http, wait
+from environment import wait
 from tls_environment import TLS_DIR, TlsBroker, ca_bundle, certificate
 
 pytestmark = pytest.mark.transport
@@ -168,22 +168,6 @@ def test_self_signed_certificate_fails_closed(scenario):
     finally:
         scenario.access.close()
         tls.close()
-
-
-@pytest.mark.description(
-    "A missing CA file stops Access at startup with a configuration/security error instead of treating hosts as offline."
-)
-def test_missing_ca_file_fails_closed(scenario):
-    scenario.access.close()
-    scenario.plugin.close()
-    scenario.configure_tls(scenario.directory / "missing-ca.pem")
-    _enable_access_logs(scenario)
-    scenario.start_access_process()
-    exit_code = scenario.access.child.wait(timeout=25)
-    assert exit_code != 0, "Access started without a readable MQTT CA file"
-    log = _log(scenario.access).lower()
-    assert "ca_file" in log and ("cannot be read" in log or "read ca file" in log), log
-    assert not _ready()
 
 
 @pytest.mark.tls

@@ -23,7 +23,7 @@ Use `./repo COMMAND --help` to find the exact target for an operation.
 | Final affected-project unit tests / coverage | `./repo test ID` / `./repo test ID --coverage` |
 | Find cases without executing their bodies | `./repo test ID --list` |
 | Run matching cases in a leaf target | `./repo test TARGET --only TEXT` |
-| Run both protocol integration targets | `./repo test protocol` |
+| Run cross-language protocol vectors | `./repo test protocol` |
 | Check or regenerate protocol bindings | `./repo check proto` / `./repo proto` |
 | Render saved facts without executing tests | `./repo report RUN_DIRECTORY` |
 | Diagnose missing tools | `./repo doctor TARGET` |

@@ -119,6 +119,131 @@ async fn grouped_lifecycle_create_preserves_capability_and_receipts() {
 }
 
 #[tokio::test]
+async fn local_create_validation_does_not_submit_or_journal_commands() {
+    let f = Fixture::paired().await;
+    {
+        let mut host = f.access.host.lock().unwrap();
+        host.routing_version = 1;
+        host.session_create_supported = true;
+    }
+    for (flag, value) in [
+        ("--cwd", ""),
+        ("--cwd", "relative/worktree"),
+        ("--preset", "   "),
+        ("--session-id", ""),
+    ] {
+        let result = f
+            .run(&["session", "create", "--host", "host-1", flag, value])
+            .await;
+        assert_eq!(result.exit, 2);
+        assert_eq!(result.to_json()["error"]["code"], "invalid_argument");
+    }
+    assert_eq!(f.access.host.lock().unwrap().commands_seen, 0);
+    let pending = f.run(&["operation", "list"]).await;
+    assert_eq!(pending.exit, 0);
+    assert_eq!(
+        pending.to_json()["data"]["pending_commands"],
+        serde_json::json!([])
+    );
+}
+
+#[tokio::test]
+async fn local_blank_send_validation_does_not_submit_a_message() {
+    let f = Fixture::paired().await;
+    for text in ["", "   ", "\t\n"] {
+        let result = f.run(&["session", "send", "session-1", text]).await;
+        assert_eq!(result.exit, 2);
+        assert_eq!(result.to_json()["error"]["code"], "invalid_argument");
+    }
+    assert_eq!(f.access.host.lock().unwrap().commands_seen, 0);
+}
+
+#[tokio::test]
+async fn session_list_reports_an_unknown_host_without_pairing_guidance() {
+    let f = Fixture::paired().await;
+    let result = f.run(&["session", "list", "--host", "missing-host"]).await;
+    assert_eq!(result.exit, 3);
+    let value = result.to_json();
+    assert_eq!(value["error"]["code"], "not_found");
+    let message = value["error"]["message"].as_str().unwrap().to_lowercase();
+    assert!(!message.contains("fingerprint"));
+    assert!(!message.contains("pair"));
+    let hosts = f.run(&["host", "list"]).await;
+    assert_eq!(hosts.exit, 0);
+    assert_eq!(hosts.to_json()["data"]["hosts"][0]["host_id"], "host-1");
+}
+
+#[tokio::test]
+async fn question_phase_rejections_are_input_errors_before_submission() {
+    let f = Fixture::paired().await;
+    f.access.host.lock().unwrap().question_phase =
+        whalerein_proto::QuestionPhase::QuestionReplyQueued;
+    let listed = f.run(&["session", "question", "list", "session-1"]).await;
+    let value = listed.to_json();
+    let batch = &value["data"]["batches"][0];
+    assert_eq!(batch["phase"], "QUESTION_REPLY_QUEUED");
+    assert_eq!(batch["answerable"], false);
+
+    let digest = "07".repeat(32);
+    for (phase, detail) in [
+        ("QUESTION_REPLY_QUEUED", "not answerable"),
+        ("QUESTION_OPNE", "unknown question phase"),
+        ("QUESTION_CONTINUED", "current question phase"),
+    ] {
+        let result = f
+            .run(&[
+                "session",
+                "question",
+                "answer",
+                "session-1",
+                "batch-1",
+                "--epoch",
+                "epoch",
+                "--version",
+                "1",
+                "--digest",
+                &digest,
+                "--phase",
+                phase,
+                "--input",
+                "-",
+            ])
+            .await;
+        assert_eq!(result.exit, 2);
+        let value = result.to_json();
+        assert_eq!(value["error"]["code"], "invalid_argument");
+        assert!(value["error"]["message"].as_str().unwrap().contains(detail));
+    }
+    assert_eq!(f.access.host.lock().unwrap().commands_seen, 0);
+}
+
+#[tokio::test]
+async fn question_cancel_typo_points_to_pending_operations() {
+    let f = Fixture::paired().await;
+    f.access
+        .host
+        .lock()
+        .unwrap()
+        .question_cancellation_requested = false;
+    let result = f
+        .run(&[
+            "session",
+            "question",
+            "cancel",
+            "session-1",
+            "--command",
+            "missing-command",
+        ])
+        .await;
+    assert_eq!(result.exit, 0);
+    assert_eq!(result.to_json()["data"]["cancellation_requested"], false);
+    let text = result.render();
+    assert!(text.contains("No pending command matches"));
+    assert!(text.contains("operation list"));
+    assert!(!text.contains("operation recover"));
+}
+
+#[tokio::test]
 async fn grouped_lifecycle_fork_keeps_child_on_failed_summary() {
     let f = Fixture::paired().await;
     let args = ["session", "fork", "session-1", "--host", "host-1"];

@@ -426,7 +426,7 @@ def test_w8_compaction_lifecycle_and_missing_summary(scenario, paired_device):
     assert summary_window["types"] == ["compaction/summary"]
 
 
-def test_w8_cold_history_continuations(scenario, paired_device):
+def test_w8_cold_history_continuations(scenario):
     """When a cold native session holds more than one message-aligned page, repeated passive pages continue toward older turns with bounded per-page staging and complete coverage."""
     session = scenario.create()
     turns = 520
@@ -453,7 +453,7 @@ def test_w8_cold_history_continuations(scenario, paired_device):
     )
 
 
-def test_w8_send_reply_ownership(scenario, paired_device):
+def test_w8_send_reply_ownership(scenario):
     """When a native prompt is submitted with a client operation id, the durable user message keeps that id only as its rpcId while the settled assistant reply is a distinct ordered message with its own identity and provider metadata."""
     session = scenario.create()
     receipt = scenario.request("send-request-id", sessionId=session)

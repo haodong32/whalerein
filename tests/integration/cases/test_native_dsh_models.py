@@ -10,7 +10,7 @@ from environment import Device, http, wait
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
-def test_native_model_selection_adapter(scenario, paired_device):
+def test_native_model_selection_adapter(scenario):
     """Observe model selection through the isolated native DSH controller and adapter."""
     session = scenario.create()
     catalog = scenario.request("model-catalog")
@@ -38,7 +38,7 @@ def test_native_model_selection_adapter(scenario, paired_device):
     assert receipt["selected"]["model"] == selection["model"]
 
 
-def test_native_model_selection_running_and_queued(scenario, paired_device):
+def test_native_model_selection_running_and_queued(scenario):
     """When the native model is running with a queued message, selection delegates to DSH without cancelling the run or clearing its queue."""
     session = scenario.create()
     group = scenario.request("model-catalog")["groups"][0]
@@ -76,7 +76,7 @@ def test_native_model_selection_while_approval_waits(scenario, paired_device):
     assert scenario.request("effects")["count"] == 0
 
 
-def test_native_model_selection_background_save_failure(scenario, paired_device):
+def test_native_model_selection_background_save_failure(scenario):
     """When isolated DSH default persistence fails, an accepted session selection remains accepted without retry or rollback."""
     session = scenario.create()
     catalog = scenario.request("model-catalog")
@@ -92,7 +92,7 @@ def test_native_model_selection_background_save_failure(scenario, paired_device)
     assert after["default_selection"] == catalog["default_selection"]
 
 
-def test_native_model_selection_while_user_question_waits(scenario, paired_device):
+def test_native_model_selection_while_user_question_waits(scenario):
     """When a real DSH user question is awaiting an answer, model selection leaves that question pending and unanswered."""
     session = scenario.create()
     group = scenario.request("model-catalog")["groups"][0]
@@ -246,7 +246,7 @@ def test_native_remote_model_selection_preserves_gateway_pending_input(scenario,
         scenario.request("test-model-owner-close")
 
 
-def test_model_extra_native_explicit_effort(scenario, paired_device):
+def test_model_extra_native_explicit_effort(scenario):
     """When an advertised native reasoning effort is selected, the adapter preserves that exact effort in the receipt and projection."""
     session = scenario.create()
     group = scenario.request("model-catalog")["groups"][0]
@@ -257,7 +257,7 @@ def test_model_extra_native_explicit_effort(scenario, paired_device):
     assert scenario.request("model-read", sessionId=session)["next"]["effort"] == selection["effort"]
 
 
-def test_model_extra_native_concurrent_local_change(scenario, paired_device):
+def test_model_extra_native_concurrent_local_change(scenario):
     """When local and adapter selections race, each native receipt names its own choice and the later observation reflects a native outcome without rollback."""
     session = scenario.create()
     group = scenario.request("model-catalog")["groups"][0]
@@ -271,7 +271,7 @@ def test_model_extra_native_concurrent_local_change(scenario, paired_device):
     assert observed["next"]["model"] in {first["model"], second["model"]}
 
 
-def test_model_extra_native_catalog_provider_failure(scenario, paired_device):
+def test_model_extra_native_catalog_provider_failure(scenario):
     """When one injected native model provider fails, healthy routes remain visible and its private error is replaced with a stable availability code."""
     catalog = scenario.request("model-catalog-provider-failure")
     assert catalog["groups"] and catalog["groups"][0]["models"]
@@ -280,7 +280,7 @@ def test_model_extra_native_catalog_provider_failure(scenario, paired_device):
     assert "fixture-provider-private-diagnostic" not in str(catalog)
 
 
-def test_model_extra_native_unavailable_route_and_invalid_effort(scenario, paired_device):
+def test_model_extra_native_unavailable_route_and_invalid_effort(scenario):
     """When native model selection rejects an unavailable route or invalid effort, the adapter exposes a sanitized uncertain outcome and leaves the observed selection unchanged."""
     session = scenario.create()
     group = scenario.request("model-catalog")["groups"][0]
@@ -298,7 +298,7 @@ def test_model_extra_native_unavailable_route_and_invalid_effort(scenario, paire
         assert scenario.request("model-read", sessionId=session)["next"] == before["next"]
 
 
-def test_model_native_default_save_observed(scenario, paired_device):
+def test_model_native_default_save_observed(scenario):
     """When isolated DSH persists a changed model default, the session receipt remains unconfirmed while native save completion changes the source default."""
     session = scenario.create()
     catalog = scenario.request("model-catalog")
@@ -313,7 +313,7 @@ def test_model_native_default_save_observed(scenario, paired_device):
     assert scenario.request("model-read", sessionId=session)["next"]["model"] == selection["model"]
 
 
-def test_model_native_selection_does_not_prompt(scenario, paired_device):
+def test_model_native_selection_does_not_prompt(scenario):
     """When selecting an idle native session model, the adapter does not start an assistant model request."""
     session = scenario.create()
     group = scenario.request("model-catalog")["groups"][0]
@@ -325,7 +325,7 @@ def test_model_native_selection_does_not_prompt(scenario, paired_device):
     assert not scenario.request("state", sessionId=session)["running"]
 
 
-def test_model_native_cold_unknown_queue_selection(scenario, paired_device):
+def test_model_native_cold_unknown_queue_selection(scenario):
     """When native cold session state has no live inbox observation, model selection delegates to DSH and returns its acceptance."""
     session = scenario.create()
     group = scenario.request("model-catalog")["groups"][0]

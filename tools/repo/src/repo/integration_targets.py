@@ -23,11 +23,7 @@ LEAVES = {
         ("acc02_host_auth_vectors", "observation_artifact", "proto_compat", "protocol"),
         ("node-dependencies", "noise-peer", "proto-peer"),
     ),
-    "protocol-http": Leaf(("acc_http_contract",), CLI),
-    "storage": Leaf(
-        ("relay_storage", "storage", "stream_cache"),
-        (*CLI, "storage-tests"),
-    ),
+    "storage": Leaf(("storage",), ("storage-tests",)),
     "transport": Leaf(
         (
             "relay_authorization",
@@ -42,8 +38,6 @@ LEAVES = {
     "chain": Leaf(
         (
             "acc01_presence_unavailable",
-            "acc08_invitation_budget",
-            "acc10_revocation_idempotency",
             "approval_delegate",
             "approval_lifecycle",
             "approval_multihost",
@@ -54,11 +48,15 @@ LEAVES = {
             "cli_contract",
             "creation_acceptance_extra",
             "cutover_host_state",
+            "global_pair_commit_race",
+            "global_pending_pairing_revoke",
             "gx_faults",
             "journeys",
+            "multihost_finish",
             "pair_invitation_contract",
             "pair_invitation_single_use",
             "pair_prompt_cancel",
+            "pair_revoke_race",
             "qmq_model",
             "qmq_queue",
             "qmq_questions",
@@ -72,6 +70,7 @@ LEAVES = {
             "stream_fields",
             "stream_once",
             "stream_reconnect",
+            "two_node_operation",
             "wait_deadline",
         ),
         (*CLI, "delivery-driver", "wait-driver"),
@@ -80,8 +79,6 @@ LEAVES = {
         (
             "native_bundle_provenance",
             "native_client_recovery",
-            "global_pair_commit_race",
-            "global_pending_pairing_revoke",
             "gx03_stress",
             "gx_native_creation_variants",
             "gx_native_delivery_recovery",
@@ -96,7 +93,6 @@ LEAVES = {
             "journeys_native",
             "late_pairing_ack",
             "multihost_committed_unavailable",
-            "multihost_finish",
             "multihost_outcome_cleanup",
             "multihost_outcome_unconfirmed",
             "multihost_routing",
@@ -119,11 +115,9 @@ LEAVES = {
             "pair_host_revoke_race",
             "pair_offline_host_revocation",
             "pair_precommit_interruption",
-            "pair_revoke_race",
             "primary_host_repair",
             "qmq_multihost",
             "qmq_native",
-            "two_node_operation",
         ),
         CLI,
     ),
@@ -135,7 +129,7 @@ def select_leaves(target):
     if target in (None, "integration"):
         return TARGETS
     if target == "protocol":
-        return ("protocol-vectors", "protocol-http")
+        return ("protocol-vectors",)
     if target in LEAVES:
         return (target,)
     raise UsageError(f"Unknown Linux integration target: {target}")

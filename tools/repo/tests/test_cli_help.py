@@ -102,7 +102,7 @@ def test_test_help_describes_real_targets_and_prerequisites(capsys):
         ["test", "core", "--parallel", "2"],
         ["test", "core", "--only", " "],
         ["test", "core", "--simulator", "target"],
-        ["test", "protocol-http", "--coverage"],
+        ["test", "protocol-vectors", "--coverage"],
         ["test", "ios-integration", "--parallel", "2"],
         ["test", "ios-unit", "--shard", "1/4"],
         ["test", "ios-ui", "--shard", "5/4"],
@@ -155,7 +155,7 @@ def test_bare_test_and_check_keep_distinct_local_defaults(monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)["command"] == "check"
 
 
-@pytest.mark.parametrize("target", ["protocol-vectors", "protocol-http", "protocol", "integration"])
+@pytest.mark.parametrize("target", ["protocol-vectors", "storage", "protocol", "integration"])
 def test_public_linux_targets_share_offline_report_contract(monkeypatch, capsys, tmp_path, target):
     from repo import testing, verification
 

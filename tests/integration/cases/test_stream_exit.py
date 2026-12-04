@@ -21,9 +21,9 @@ def _finish_watch(client, *args):
 
 
 @pytest.mark.description(
-    "A bounded watch that produces no output times out with exit 7, and --timeout 0 is rejected locally as invalid_argument before any watch starts."
+    "A bounded watch that produces no output times out with exit 7."
 )
-def test_watch_timeout_matrix_reports_timeout_and_rejects_zero(
+def test_watch_without_output_reports_timeout(
     paired_client, session_id
 ):
     paired_client.call("session", "send", session_id, "timeout matrix fixture", "--detach")
@@ -33,17 +33,6 @@ def test_watch_timeout_matrix_reports_timeout_and_rejects_zero(
     )
     assert code == 7
     assert value["error"]["code"] == "timeout"
-
-    code, value = _finish_watch(
-        paired_client, session_id, "--once", "--timeout", "0"
-    )
-    assert code == 2
-    assert value["error"]["code"] == "invalid_argument"
-    code, value = paired_client.invoke(
-        "session", "wait", session_id, "--timeout", "0"
-    )
-    assert code == 2
-    assert value["error"]["code"] == "invalid_argument"
 
 
 @pytest.mark.description(

@@ -82,8 +82,9 @@ all affected projects except the Android-only state project. Missing history
 fails selection rather than silently skipping.
 
 `projects.toml` remains the project inventory. Its `depends_on` relationships
-expand affected consumers: Core changes include CLI and noise-peer; Host changes
-include DSH. Rust/Node root manifests and lockfiles select their ecosystem;
+expand affected consumers: Core changes include CLI and noise-peer; Hub
+changes include `hub-codex`, `hub-dsh`, and `hub-app`; `dsh-app-server` changes
+include `hub-dsh` and `hub-app`. Rust/Node root manifests and lockfiles select their ecosystem;
 protocol, fixtures, shared tooling, workflow, deployment and integration changes
 select all projects except the Android-only project. Android state source and
 shared Android Gradle inputs select only `android-state`; app and bridge changes
@@ -116,11 +117,11 @@ ordinary quick `CI gate`. Protocol generation is checked
 once in the contract job rather than again in the Node job. `Full CI gate` requires every selected job; it is distinct
 from the required quick `CI gate`.
 
-Affected Rust projects additionally run on `macos-15` and `windows-2025` native
+Affected Rust projects additionally run on `macos-26` and `windows-2025` native
 runners, with checks, builds and per-crate coverage gates. The native matrix uses
 the same project inventory and consumer expansion as Linux. Native failures
-block `Full CI gate`. Client-environment contract files select Core and Host and
-their consumers, without scheduling unrelated Access or repository tooling.
+block `Full CI gate`. Client-environment contract files select Core and
+its consumers, without scheduling unrelated Access or repository tooling.
 The macOS Core job explicitly runs the otherwise ignored Keychain round-trip
 in a temporary keychain and verifies execution and cleanup. Windows also runs
 focused repository-runner tests for its native pipes and process-tree deadlines.
@@ -391,9 +392,8 @@ validation are required. The command accepts:
 ./repo test ios-integration --simulator SIMULATOR_UDID
 ```
 
-`protocol` aggregates `protocol-vectors` and `protocol-http`. `integration` runs
-both protocol targets and the `storage`, `transport`, `chain`, and `native-dsh`
-targets. The iOS targets require a native macOS host. Use
+`protocol` is an alias for `protocol-vectors`. `integration` runs
+`protocol-vectors`, `storage`, `transport`, `chain`, and `native-dsh`. The iOS targets require a native macOS host. Use
 `ios-unit`, `ios-ui`, and `ios-integration` for whole plans, or `ios-ui-smoke`
 for the CI smoke selection. Bare test selects registered unit targets only.
 

@@ -638,6 +638,34 @@ func TestHelloRejectsOfflineHostAndInvalidInvitation(t *testing.T) {
 	}
 }
 
+func TestInvitationSurvivesOfflineHost(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	_, token := f.invite(t)
+
+	f.presence.online["h1"] = false
+	for attempt := 0; attempt <= f.service.cfg.MaxFailures; attempt++ {
+		claimID := fmt.Sprintf("offline-%d", attempt)
+		if _, err := f.service.Claim(ctx, helloRequest(token, claimID, "d1")); !errors.Is(err, ErrHostOffline) {
+			t.Fatalf("offline attempt %d: %v", attempt, err)
+		}
+	}
+	if failures := f.store.failures[hashKey(mustHash(token))]; failures != 0 {
+		t.Fatalf("offline attempts consumed %d invitation failures", failures)
+	}
+
+	f.presence.online["h1"] = true
+	if _, err := f.service.Claim(ctx, helloRequest(token, "recovered", "d1")); err != nil {
+		t.Fatalf("HELLO with the original invitation after recovery: %v", err)
+	}
+	if _, err := f.service.Claim(ctx, finishRequest(token, "recovered", "d1")); err != nil {
+		t.Fatalf("FINISH with the original invitation after recovery: %v", err)
+	}
+	if !f.store.grants["h1|d1"] {
+		t.Fatal("pairing did not create a grant after recovery")
+	}
+}
+
 func TestFinishAuthorizesDeviceBeforeReturningTransportToken(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()

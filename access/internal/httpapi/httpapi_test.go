@@ -276,8 +276,14 @@ func TestPublicInvitationAuthenticatesAndReturnsInvitation(t *testing.T) {
 		t.Fatal("trace header missing")
 	}
 
-	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/pairing/invitations", []byte(`{"hostId":"h1"}`), nil)
-	assertError(t, recorder, http.StatusUnauthorized, whalereinv1.ErrorCode_unauthorized)
+	f.pairing.invited = ""
+	for _, headers := range []map[string]string{nil, {"Authorization": "Bearer admin-token"}} {
+		recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/pairing/invitations", []byte(`{"hostId":"h1"}`), headers)
+		assertError(t, recorder, http.StatusUnauthorized, whalereinv1.ErrorCode_unauthorized)
+		if bytes.Contains(recorder.Body.Bytes(), []byte(`"token"`)) || f.pairing.invited != "" {
+			t.Fatal("an unsigned invitation reached the pairing service or returned a token")
+		}
+	}
 
 	recorder = doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/pairing/invitations", []byte("bad"), map[string]string{"Authorization": "Bearer admin-token"})
 	assertError(t, recorder, http.StatusBadRequest, whalereinv1.ErrorCode_invalid_argument)
@@ -796,8 +802,9 @@ func assertError(t *testing.T, recorder *httptest.ResponseRecorder, status int, 
 	if response.GetCode() != code {
 		t.Fatalf("code = %v, want %v body=%s", response.GetCode(), code, recorder.Body.String())
 	}
-	if recorder.Header().Get(TraceHeader) == "" {
-		t.Fatal("error response missing trace header")
+	trace := recorder.Header().Get(TraceHeader)
+	if trace == "" || response.GetTraceId() != trace {
+		t.Fatal("error trace ID must match the response header")
 	}
 }
 

@@ -21,9 +21,8 @@ from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from environment import DATABASE_BY_SCHEMA, ROOT, Process, http, wait, approval_card
+from environment import DATABASE_BY_SCHEMA, ROOT, Process, wait, approval_card
 
-CLI = ROOT / "target/debug/whalerein"
 DSH_FIXTURE = ROOT / "tests/integration/fixtures/dsh.mjs"
 PLUGIN_FIXTURE = ROOT / "tests/integration/fixtures/plugin.mjs"
 JOURNEY_BROWSER = ROOT / "tests/integration/native/journey-browser.mjs"
@@ -412,23 +411,6 @@ def assistant_texts(values):
 
 def pending_commands(device):
     return device.call("operation", "list")["pending_commands"]
-
-
-# --- human output -----------------------------------------------------------
-
-
-def human_invoke(device, *args, timeout=60):
-    """Run one CLI command without `--json` and return its exit/stdout/stderr."""
-    result = subprocess.run(
-        [str(CLI), "--config", str(device.config_path), *args],
-        cwd=ROOT,
-        env=device.env(),
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
-    return result.returncode, result.stdout, result.stderr
 
 
 # --- clock, process and transport controls ---------------------------------

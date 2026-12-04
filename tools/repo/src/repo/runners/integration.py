@@ -472,19 +472,15 @@ def _expected_paths(artifacts):
     return {path for artifact in artifacts for path in paths[artifact]}
 
 
-def prepare(context, runner, target):
+def prepare(context, runner, requirements, *, native=False):
     """Prepare the same source, builder, and artifacts for suites or benchmarks."""
     source = context.sources["public"]
     worktree = context.invocation.sources[0].root
-    requirements = selected_artifacts(target)
     artifacts = tuple(artifact for artifact in requirements if artifact != "node-dependencies")
-    runtime = (
-        "native"
-        if "native-dsh" in select_leaves(target)
-        else "services"
-        if "access" in artifacts
-        else "vectors"
-    )
+    needs_services = "access" in artifacts or "storage-tests" in artifacts
+    runtime = "services" if needs_services else "vectors"
+    if native:
+        runtime = "native"
     products = context.run_directory / "products"
     products.mkdir()
     with context.phase("environment-preparation"):
@@ -510,7 +506,7 @@ def prepare(context, runner, target):
             raise VerificationError("unsupported-docker-platform", 3)
         platform = f"linux/{native_arch}"
         image = _build_target(context, runner, source.root, runtime, platform)
-        builder_target = "services-builder" if "access" in artifacts else "vectors-builder"
+        builder_target = "services-builder" if needs_services else "vectors-builder"
         builder = _build_target(context, runner, source.root, builder_target, platform)
     _compile(context, runner, source.root, worktree, builder, architecture, artifacts, products)
     with context.phase("artifact-publication"):
@@ -644,7 +640,9 @@ def run_platform(context, runner, request, paths):
     target = request.group or "integration"
     with context.phase("scope"):
         validate_inventory(context.sources["public"].root)
-    image, workspace = prepare(context, runner, target)
+    image, workspace = prepare(
+        context, runner, selected_artifacts(target), native="native-dsh" in select_leaves(target)
+    )
     export_root = context.run_directory / "container"
     with context.phase("collection"):
         listing = export_root / "collection"

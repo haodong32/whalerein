@@ -151,7 +151,7 @@ jobs:
       - name: Run the complete isolated suite
         if: steps.selection.outputs.run == 'true'
         id: tests
-        run: ./repo test integration --output .data/runs/integration
+        run: ./repo test integration --parallel 2 --output .data/runs/integration
 
       - name: Record complete success
         if: >-
