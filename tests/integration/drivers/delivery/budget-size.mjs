@@ -5,9 +5,9 @@
 // packet-sized body_reference. The admission bound is the complete sealed body
 // (the EncryptedFrame), not the plaintext. The reference envelope itself is
 // modeled too so a case can prove it is packet-sized and purpose-bound.
-import { codec } from '../../../../host/runtime/src/protocol.js'
-import { DEFAULT_TRANSPORT_PROFILE, RELAY_VERSION, transportProfileBudget } from '../../../../host/runtime/src/contracts/transport.js'
-import { maxPlaintextBytes, publishPacketBytes } from '../../../../host/runtime/src/access/packet.js'
+import { codec } from '../support/protocol.mjs'
+import { DEFAULT_TRANSPORT_PROFILE, RELAY_VERSION, transportProfileBudget } from '../support/contracts/transport.mjs'
+import { maxPlaintextBytes, publishPacketBytes } from '../support/access/packet.mjs'
 
 const [hostId, deviceId, sessionId, itemId] = process.argv.slice(2)
 const wire = codec()

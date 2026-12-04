@@ -8,5 +8,3 @@
 !package.json
 !pnpm-workspace.yaml
 !pnpm-lock.yaml
-!host/dsh/package.json
-!host/runtime/package.json

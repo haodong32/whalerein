@@ -96,9 +96,9 @@ func TestCompleteRejectsNilMalformedAndForeignReplies(t *testing.T) {
 				t.Errorf("%s settled the exchange", name)
 			}
 		}
-		service.Complete(context.Background(), "h1", successResult(t, request.GetRequestId(), "g1", value, true, 0))
+		service.Complete(context.Background(), "h1", successResult(t, request.GetRequestId(), "g1", value))
 	}
-	if _, err := service.Submit(context.Background(), Input{HostID: "h1", GrantID: "g1", Challenge: value}); err != nil {
+	if _, err := service.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -114,7 +114,7 @@ func TestCompleteMapsNonTerminalStatusToPending(t *testing.T) {
 			Status: whalereinv1.OnlineStatus_failed, RelayVersion: broker.RelayEpoch,
 		})
 	}
-	if _, err := service.Submit(context.Background(), Input{HostID: "h1", GrantID: "g1", Challenge: value}); !errors.Is(err, ErrHostUnavailable) {
+	if _, err := service.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value}); !errors.Is(err, ErrHostUnavailable) {
 		t.Fatalf("err = %v, want pending", err)
 	}
 }
@@ -125,10 +125,10 @@ func TestSubmitCarriesTheBoundedTraceAndDropsAnOversizedOne(t *testing.T) {
 	service := newTestService(t, fakePresence{online: true, known: true}, publisher, nil)
 	publisher.onPublish = func(message broker.Message) {
 		request := decodeRequest(t, message)
-		service.Complete(context.Background(), "h1", successResult(t, request.GetRequestId(), "g1", value, true, 0))
+		service.Complete(context.Background(), "h1", successResult(t, request.GetRequestId(), "g1", value))
 	}
 	if _, err := service.Submit(context.Background(), Input{
-		HostID: "h1", GrantID: "g1", Challenge: value, TraceID: "trace-1",
+		DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value, TraceID: "trace-1",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -140,10 +140,10 @@ func TestSubmitCarriesTheBoundedTraceAndDropsAnOversizedOne(t *testing.T) {
 	otherService := newTestService(t, fakePresence{online: true, known: true}, publisher, nil)
 	publisher.onPublish = func(message broker.Message) {
 		request := decodeRequest(t, message)
-		otherService.Complete(context.Background(), "h1", successResult(t, request.GetRequestId(), "g1", other, true, 0))
+		otherService.Complete(context.Background(), "h1", successResult(t, request.GetRequestId(), "g1", other))
 	}
 	if _, err := otherService.Submit(context.Background(), Input{
-		HostID: "h1", GrantID: "g1", Challenge: other, TraceID: string(bytes.Repeat([]byte("t"), 65)),
+		DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: other, TraceID: string(bytes.Repeat([]byte("t"), 65)),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func TestSubmitTreatsAnUnreadableRandomSourceAsPending(t *testing.T) {
 	service := newTestService(t, fakePresence{online: true, known: true}, &fakePublisher{}, func(cfg *Config) {
 		cfg.Random = bytes.NewReader(nil)
 	})
-	if _, err := service.Submit(context.Background(), Input{HostID: "h1", GrantID: "g1", Challenge: challenge(14)}); !errors.Is(err, ErrHostUnavailable) {
+	if _, err := service.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: challenge(14)}); !errors.Is(err, ErrHostUnavailable) {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -178,11 +178,11 @@ func TestSubmitTreatsARepeatedCorrelationIdAsPending(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := service.Submit(ctx, Input{HostID: "h1", GrantID: "g1", Challenge: value})
+		_, err := service.Submit(ctx, Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value})
 		done <- err
 	}()
-	<-published
-	if _, err := service.Submit(context.Background(), Input{HostID: "h1", GrantID: "g2", Challenge: challenge(16)}); !errors.Is(err, ErrHostUnavailable) {
+	waitPublished(t, published)
+	if _, err := service.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g2", Challenge: challenge(16)}); !errors.Is(err, ErrHostUnavailable) {
 		t.Fatalf("err = %v", err)
 	}
 	cancel()
@@ -204,26 +204,26 @@ func TestPruneExpiresAndEvictsTheOldestChallenge(t *testing.T) {
 		publisher.onPublish = func(message broker.Message) {
 			request := decodeRequest(t, message)
 			service.Complete(context.Background(), "h1",
-				successResult(t, request.GetRequestId(), "g1", challengeValue, true, 0))
+				successResult(t, request.GetRequestId(), "g1", challengeValue))
 		}
 	}
 	complete(value)
-	if _, err := service.Submit(context.Background(), Input{HostID: "h1", GrantID: "g1", Challenge: value}); err != nil {
+	if _, err := service.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value}); err != nil {
 		t.Fatal(err)
 	}
 	// An expired tombstone no longer blocks reuse.
 	now = now.Add(2 * time.Minute)
-	if _, err := service.Submit(context.Background(), Input{HostID: "h1", GrantID: "g1", Challenge: value}); err != nil {
+	if _, err := service.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value}); err != nil {
 		t.Fatalf("expired challenge was still rejected: %v", err)
 	}
 	// The one-entry ceiling evicts the oldest tombstone instead of growing.
 	second := challenge(18)
 	complete(second)
-	if _, err := service.Submit(context.Background(), Input{HostID: "h1", GrantID: "g1", Challenge: second}); err != nil {
+	if _, err := service.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: second}); err != nil {
 		t.Fatal(err)
 	}
 	complete(value)
-	if _, err := service.Submit(context.Background(), Input{HostID: "h1", GrantID: "g1", Challenge: value}); err != nil {
+	if _, err := service.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value}); err != nil {
 		t.Fatalf("evicted challenge was still rejected: %v", err)
 	}
 }
@@ -241,12 +241,12 @@ func TestReleaseLockedKeepsSiblingWaitersCounted(t *testing.T) {
 	done := make(chan struct{}, 2)
 	for _, value := range [][]byte{challenge(19), challenge(20)} {
 		go func(challengeValue []byte) {
-			_, _ = service.Submit(ctx, Input{HostID: "h1", GrantID: "g1", Challenge: challengeValue, Caller: "shared"})
+			_, _ = service.Submit(ctx, Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: challengeValue, Caller: "shared"})
 			done <- struct{}{}
 		}(value)
 	}
-	<-published
-	<-published
+	waitPublished(t, published)
+	waitPublished(t, published)
 	cancel()
 	<-done
 	<-done

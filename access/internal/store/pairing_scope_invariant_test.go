@@ -3,14 +3,13 @@ package store
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/whalerein/whalerein/crypto/identity"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"google.golang.org/protobuf/proto"
 )
@@ -29,11 +28,11 @@ func newBoundCommitFixture(t *testing.T) *boundCommitFixture {
 	t.Helper()
 	now := time.Now().UTC()
 	key := bytes.Repeat([]byte{3}, 32)
-	keyHash := sha256.Sum256(key)
+	pq := make([]byte, identity.PQPublicKeySize)
 	tokenHash, authHash := bytes.Repeat([]byte{4}, 32), bytes.Repeat([]byte{5}, 32)
-	response := &whalereinv1.PairingClaimResponse{ClaimId: "claim", HostId: "host", DeviceId: "device", Phase: whalereinv1.PairingPhase_PAIRING_PHASE_FINISH, DevicePublicKey: append([]byte(nil), key...), ExpiresAtUnixMs: now.Add(time.Minute).UnixMilli(), ProtocolVersion: 1}
-	claim := &whalereinv1.PairingClaim{ClaimId: "claim", DeviceId: "device", Phase: whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT, DevicePublicKey: append([]byte(nil), key...), ExpiresAtUnixMs: now.Add(time.Minute).UnixMilli()}
-	f := &boundCommitFixture{response: response, claim: claim, tokenHash: tokenHash, authHash: authHash, fingerprint: hex.EncodeToString(keyHash[:]), now: now}
+	response := &whalereinv1.PairingClaimResponse{ClaimId: "claim", HostId: "host", DeviceId: "device", Phase: whalereinv1.PairingPhase_PAIRING_PHASE_FINISH, DevicePublicKey: append([]byte(nil), key...), DevicePqPublicKey: pq, ExpiresAtUnixMs: now.Add(time.Minute).UnixMilli(), ProtocolVersion: 1}
+	claim := &whalereinv1.PairingClaim{ClaimId: "claim", DeviceId: "device", Phase: whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT, DevicePublicKey: append([]byte(nil), key...), DevicePqPublicKey: pq, ExpiresAtUnixMs: now.Add(time.Minute).UnixMilli()}
+	f := &boundCommitFixture{response: response, claim: claim, tokenHash: tokenHash, authHash: authHash, fingerprint: identity.Fingerprint(identity.PublicKey(key, pq)), now: now}
 	f.notice = &whalereinv1.HostRequest{RequestId: "pair-commit-fixture", HostId: "host", DeviceId: "device", Kind: whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE, ProtocolVersion: 1, ExpiresAtUnixMs: now.Add(time.Minute).UnixMilli()}
 	f.op = PairingOperation{ClaimID: "claim", HostID: "host", DeviceID: "device", TokenHash: tokenHash, HelloHash: bytes.Repeat([]byte{6}, 32), HelloResponse: []byte("opaque"), ExpiresAt: now.Add(time.Minute), FinishHash: bytes.Repeat([]byte{7}, 32)}
 	f.encode(t)

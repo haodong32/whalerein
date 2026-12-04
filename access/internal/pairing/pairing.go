@@ -26,6 +26,7 @@ import (
 
 	"github.com/whalerein/whalerein/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/access/internal/store"
+	"github.com/whalerein/whalerein/crypto/identity"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"google.golang.org/protobuf/proto"
 )
@@ -450,7 +451,7 @@ func (s *Service) claim(ctx context.Context, request *whalereinv1.PairingClaimRe
 				if proto.Unmarshal(op.FinishResponse, &retained) == nil && retained.DeviceToken == "" &&
 					retained.ClaimId == recovered.ClaimId && retained.HostId == recovered.HostId && retained.DeviceId == recovered.DeviceId &&
 					retained.Phase == whalereinv1.PairingPhase_PAIRING_PHASE_FINISH && retained.ProtocolVersion == recovered.ProtocolVersion &&
-					bytes.Equal(retained.DevicePublicKey, recovered.DevicePublicKey) {
+					bytes.Equal(retained.DevicePublicKey, recovered.DevicePublicKey) && bytes.Equal(retained.DevicePqPublicKey, recovered.DevicePqPublicKey) {
 					recovered.ExpiresAtUnixMs = retained.ExpiresAtUnixMs
 				}
 				return recovered, nil
@@ -549,20 +550,16 @@ func (s *Service) committedOutcome(ctx context.Context, request *whalereinv1.Pai
 	if outcome.CommitBindingUnproven {
 		return nil, ErrPairingCommittedUnconfirmed
 	}
-	if !outcome.HostConfirmed || len(outcome.DevicePublicKey) != 32 || outcome.ProtocolVersion != request.ProtocolVersion {
+	if !outcome.HostConfirmed || len(outcome.DevicePublicKey) != identity.PublicKeySize || outcome.GrantID == "" || outcome.ProtocolVersion != request.ProtocolVersion {
 		return nil, ErrPairingCommittedUnconfirmed
 	}
-	if store.IsCloudPairingHash(tokenHash) || request.ProtocolVersion >= 2 {
-		if err := s.policy.ApplyPairing(ctx, outcome.HostID, outcome.DeviceID); err != nil {
-			return nil, ErrHostUnavailable
-		}
+	if err := s.policy.ApplyPairing(ctx, outcome.HostID, outcome.DeviceID); err != nil {
+		return nil, ErrHostUnavailable
 	}
+	ed, pq := identity.Split(outcome.DevicePublicKey)
 	return &whalereinv1.PairingClaimResponse{ClaimId: outcome.ClaimID, HostId: outcome.HostID, DeviceId: outcome.DeviceID,
-		Phase: whalereinv1.PairingPhase_PAIRING_PHASE_FINISH, DevicePublicKey: outcome.DevicePublicKey,
+		Phase: whalereinv1.PairingPhase_PAIRING_PHASE_FINISH, DevicePublicKey: ed, DevicePqPublicKey: pq,
 		DeviceToken: request.DeviceToken, ProtocolVersion: outcome.ProtocolVersion,
-		// The durable outcome carries the exact Host grant, so a retry after a
-		// lost response needs no new Host round trip. Empty stays empty when the
-		// Host predates grant IDs.
 		GrantId: outcome.GrantID, Status: statusCommitted}, nil
 }
 
@@ -580,7 +577,7 @@ func (s *Service) hello(ctx context.Context, request *whalereinv1.PairingClaimRe
 		ExpiresAtUnixMs: token.ExpiresAt.UnixMilli(),
 	}
 	if scope != nil {
-		claim.DevicePublicKey = scope.DeviceKey
+		claim.DevicePublicKey, claim.DevicePqPublicKey = identity.Split(scope.DeviceKey)
 	}
 	result, err := s.forward(ctx, token.HostID, whalereinv1.RequestKind_REQUEST_KIND_PAIRING_CLAIM, claim, now)
 	if err != nil {
@@ -588,7 +585,7 @@ func (s *Service) hello(ctx context.Context, request *whalereinv1.PairingClaimRe
 		return nil, err
 	}
 	claimResult, err := decodePairingResult(result)
-	if err != nil || len(claimResult.GetNoiseMessage()) == 0 || !scope.matchesHost(claimResult.GetHostPublicKey()) {
+	if err != nil || len(claimResult.GetNoiseMessage()) == 0 || !scope.matchesHost(identity.PublicKey(claimResult.GetHostPublicKey(), claimResult.GetHostPqPublicKey())) {
 		s.recordFailure(ctx, token.TokenHash, now)
 		return nil, ErrHostRejected
 	}
@@ -600,8 +597,7 @@ func (s *Service) hello(ctx context.Context, request *whalereinv1.PairingClaimRe
 		return nil, ErrClaimRequired
 	}
 
-	// HELLO is small enough to bootstrap an unknown peer using legacy framing.
-	// Require verified capability after its reply, before creating a grant.
+	// Require verified capability after HELLO and before creating a grant.
 	if !s.transport.SupportsPairing(token.HostID) {
 		return nil, ErrProtocolVersion
 	}
@@ -614,7 +610,8 @@ func (s *Service) hello(ctx context.Context, request *whalereinv1.PairingClaimRe
 		Phase:           whalereinv1.PairingPhase_PAIRING_PHASE_HELLO,
 		NoiseMessage:    claimResult.GetNoiseMessage(),
 		HostPublicKey:   claimResult.GetHostPublicKey(),
-		HostFingerprint: claimResult.GetHostFingerprint(),
+		HostPqPublicKey: claimResult.GetHostPqPublicKey(),
+		HostFingerprint: identity.Fingerprint(identity.PublicKey(claimResult.GetHostPublicKey(), claimResult.GetHostPqPublicKey())),
 		DeviceId:        request.GetDeviceId(),
 		ExpiresAtUnixMs: token.ExpiresAt.UnixMilli(),
 		ProtocolVersion: request.GetProtocolVersion(),
@@ -653,8 +650,7 @@ func (s *Service) finish(ctx context.Context, request *whalereinv1.PairingClaimR
 		return nil, ErrInternal
 	}
 	hashHex := pairingPrologueHash(token.TokenHash)
-	// Version 2 is the only application protocol supported by Access.
-	approvalRequired := scope == nil && request.ProtocolVersion >= 2
+	approvalRequired := scope == nil
 	phase := whalereinv1.PairingPhase_PAIRING_PHASE_FINISH
 	expiresAt := token.ExpiresAt
 	var approvals approvalStore
@@ -703,7 +699,7 @@ func (s *Service) finish(ctx context.Context, request *whalereinv1.PairingClaimR
 	authHash := sha256.Sum256([]byte(request.DeviceToken))
 	claim.DeviceAuthHash = authHash[:]
 	if scope != nil {
-		claim.DevicePublicKey = scope.DeviceKey
+		claim.DevicePublicKey, claim.DevicePqPublicKey = identity.Split(scope.DeviceKey)
 	}
 	result, err := s.forward(ctx, token.HostID, whalereinv1.RequestKind_REQUEST_KIND_PAIRING_CLAIM, claim, now)
 	if err != nil {
@@ -739,7 +735,8 @@ func (s *Service) finish(ctx context.Context, request *whalereinv1.PairingClaimR
 			return nil, ErrHostRejected
 		}
 	}
-	if len(claimResult.GetDevicePublicKey()) != 32 || !scope.matchesDevice(claimResult.GetDevicePublicKey()) || !scope.matchesHost(claimResult.GetHostPublicKey()) {
+	deviceKey := identity.PublicKey(claimResult.GetDevicePublicKey(), claimResult.GetDevicePqPublicKey())
+	if deviceKey == nil || !scope.matchesDevice(deviceKey) || !scope.matchesHost(identity.PublicKey(claimResult.GetHostPublicKey(), claimResult.GetHostPqPublicKey())) {
 		s.recordFailure(ctx, token.TokenHash, now)
 		return nil, ErrHostRejected
 	}
@@ -751,16 +748,16 @@ func (s *Service) finish(ctx context.Context, request *whalereinv1.PairingClaimR
 		return nil, ErrHostRejected
 	}
 	deviceToken := request.DeviceToken
-	fingerprint := sha256.Sum256(claimResult.GetDevicePublicKey())
-	fingerprintText := hex.EncodeToString(fingerprint[:])
+	fingerprintText := identity.Fingerprint(deviceKey)
 
 	authorize := &whalereinv1.PairingClaim{
-		ClaimId:         request.GetClaimId(),
-		TokenHash:       hashHex,
-		Phase:           whalereinv1.PairingPhase_PAIRING_PHASE_AUTHORIZE,
-		DeviceId:        request.GetDeviceId(),
-		DevicePublicKey: claimResult.GetDevicePublicKey(),
-		ExpiresAtUnixMs: now.Add(s.cfg.ClaimTTL).UnixMilli(),
+		ClaimId:           request.GetClaimId(),
+		TokenHash:         hashHex,
+		Phase:             whalereinv1.PairingPhase_PAIRING_PHASE_AUTHORIZE,
+		DeviceId:          request.GetDeviceId(),
+		DevicePublicKey:   claimResult.GetDevicePublicKey(),
+		DevicePqPublicKey: claimResult.GetDevicePqPublicKey(),
+		ExpiresAtUnixMs:   now.Add(s.cfg.ClaimTTL).UnixMilli(),
 	}
 	if approvalRequired {
 		authorize.DeviceAuthHash = authHash[:]
@@ -799,7 +796,7 @@ func (s *Service) finish(ctx context.Context, request *whalereinv1.PairingClaimR
 	// by committedOutcome, which is the retry/lost-response path.
 	durableResponse := &whalereinv1.PairingClaimResponse{ClaimId: request.ClaimId, HostId: token.HostID,
 		Phase: whalereinv1.PairingPhase_PAIRING_PHASE_FINISH, DeviceId: request.DeviceId,
-		DevicePublicKey: claimResult.DevicePublicKey, ExpiresAtUnixMs: token.ExpiresAt.UnixMilli(), ProtocolVersion: request.ProtocolVersion}
+		DevicePublicKey: claimResult.DevicePublicKey, DevicePqPublicKey: claimResult.DevicePqPublicKey, ExpiresAtUnixMs: token.ExpiresAt.UnixMilli(), ProtocolVersion: request.ProtocolVersion}
 	if approvalRequired {
 		durableResponse.Status = statusApproved
 		durableResponse.GrantId = claimResult.GetGrantId()
@@ -860,14 +857,15 @@ func (s *Service) finish(ctx context.Context, request *whalereinv1.PairingClaimR
 	s.logger.Info("pairing grant committed",
 		"host", s.masker.Host(token.HostID), "device", s.masker.Device(request.GetDeviceId()))
 	response := &whalereinv1.PairingClaimResponse{
-		ClaimId:         request.GetClaimId(),
-		HostId:          token.HostID,
-		Phase:           whalereinv1.PairingPhase_PAIRING_PHASE_FINISH,
-		DeviceId:        request.GetDeviceId(),
-		DevicePublicKey: claimResult.GetDevicePublicKey(),
-		DeviceToken:     deviceToken,
-		ExpiresAtUnixMs: token.ExpiresAt.UnixMilli(),
-		ProtocolVersion: request.GetProtocolVersion(),
+		ClaimId:           request.GetClaimId(),
+		HostId:            token.HostID,
+		Phase:             whalereinv1.PairingPhase_PAIRING_PHASE_FINISH,
+		DeviceId:          request.GetDeviceId(),
+		DevicePublicKey:   claimResult.GetDevicePublicKey(),
+		DevicePqPublicKey: claimResult.GetDevicePqPublicKey(),
+		DeviceToken:       deviceToken,
+		ExpiresAtUnixMs:   durableResponse.ExpiresAtUnixMs,
+		ProtocolVersion:   request.GetProtocolVersion(),
 	}
 	response.GrantId = durableResponse.GrantId
 	response.Status = durableResponse.Status

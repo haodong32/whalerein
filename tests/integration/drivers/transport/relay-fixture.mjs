@@ -6,12 +6,11 @@
 // makes the object readable only after finish. Real Access directory coverage
 // lives in the Python chain/storage cases.
 
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { sha256Bytes } from '../../../../host/runtime/src/security/digest.js'
-import { publishPacketBytes } from '../../../../host/runtime/src/access/packet.js'
+import { publishPacketBytes } from '../support/access/packet.mjs'
 
-const require = createRequire(new URL('../../../../host/runtime/package.json', import.meta.url))
+const require = createRequire(new URL('../../../../package.json', import.meta.url))
 export const mqtt = require('mqtt')
 
 const OBJECT_ID = () => randomBytes(16).toString('hex')
@@ -29,7 +28,7 @@ export function createRelayStub({ now = Date.now } = {}) {
         scope: input,
         ciphertext: null,
         readable: false,
-        digest: sha256Bytes(input.ciphertext),
+        digest: createHash('sha256').update(input.ciphertext).digest(),
         expiresAt: input.expiresAt,
       }
       objects.set(objectId, object)

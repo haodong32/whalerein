@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"github.com/whalerein/whalerein/access/internal/config"
 	"io"
 	"log/slog"
 	"sync"
@@ -76,7 +77,7 @@ func TestSelfStatusReplyRoutesOnlyFromThePrivateServiceTopic(t *testing.T) {
 	})
 
 	body, _ := proto.Marshal(&whalereinv1.SelfStatus{GrantId: "g1", Challenge: []byte("challenge-000001"), Active: false})
-	result, _ := proto.Marshal(&whalereinv1.HostResult{
+	result, _ := proto.Marshal(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion,
 		RequestId: "s1", HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded,
 		ResultBody: body, RelayVersion: RelayEpoch,
 	})
@@ -94,7 +95,7 @@ func TestSelfStatusReplyRoutesOnlyFromThePrivateServiceTopic(t *testing.T) {
 	handler.mu.Unlock()
 
 	// A reply on the ordinary Host result topic remains a durable result.
-	ordinary, _ := proto.Marshal(&whalereinv1.HostResult{RequestId: "s2", HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: RelayEpoch})
+	ordinary, _ := proto.Marshal(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, RequestId: "s2", HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: RelayEpoch})
 	service.HandleMessage(Message{Topic: ResultTopic("h1"), Payload: ordinary})
 	if handler.count() != 1 {
 		t.Fatal("ordinary result reached the self-status handler")
@@ -112,8 +113,8 @@ func TestSelfStatusReplyRejectsForeignOrStaleEnvelopes(t *testing.T) {
 	service.SetSelfStatusHandler(handler)
 
 	cases := map[string][]byte{
-		"wrong relay epoch": mustResult(t, &whalereinv1.HostResult{RequestId: "s1", HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: RelayEpoch - 1}),
-		"host mismatch":     mustResult(t, &whalereinv1.HostResult{RequestId: "s1", HostId: "h2", Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: RelayEpoch}),
+		"wrong relay epoch": mustResult(t, &whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, RequestId: "s1", HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: RelayEpoch - 1}),
+		"host mismatch":     mustResult(t, &whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, RequestId: "s1", HostId: "h2", Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: RelayEpoch}),
 		"malformed":         []byte("not a HostResult"),
 	}
 	for name, payload := range cases {
@@ -146,7 +147,7 @@ func TestServiceWithoutSelfStatusHandlerDropsTheReply(t *testing.T) {
 	service := testService(t, &fakeConnector{sessions: []*fakeSession{session}})
 	service.setSession(session, true)
 	service.SetSelfStatusHandler(nil)
-	payload, _ := proto.Marshal(&whalereinv1.HostResult{RequestId: "s1", HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: RelayEpoch})
+	payload, _ := proto.Marshal(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, RequestId: "s1", HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: RelayEpoch})
 	// No panic and no handler; the bounded route records a routing error.
 	service.HandleMessage(Message{Topic: SelfStatusReplyTopic("h1"), Payload: payload})
 }

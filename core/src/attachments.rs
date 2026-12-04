@@ -15,12 +15,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chacha20poly1305::aead::stream::DecryptorBE32;
-use chacha20poly1305::aead::{Aead as _, Payload as AeadPayload};
-use chacha20poly1305::{ChaCha20Poly1305, KeyInit as _, Nonce};
+#[cfg(test)]
+use chacha20poly1305::aead::Payload as AeadPayload;
+#[cfg(test)]
+use chacha20poly1305::ChaCha20Poly1305;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
+use whalerein_crypto::attachment_stream::FrameDecryptor;
 use whalerein_proto::{
     request_payload, response_payload, ErrorCode, IdKind, OpenAttachment, OpenAttachmentResult,
     RequestPayload, ResponsePayload,
@@ -843,7 +845,7 @@ fn validate_metadata(
         .object
         .as_ref()
         .ok_or_else(|| CoreError::Security("attachment object from the Host is missing".into()))?;
-    if object.key.len() != 32 || !matches!(object.nonce.len(), 7 | 12) {
+    if object.key.len() != 32 || object.nonce.len() != 7 {
         return Err(CoreError::Security(
             "attachment object key material is invalid".into(),
         ));
@@ -885,46 +887,6 @@ fn validate_metadata(
     Ok(())
 }
 
-/// Legacy one-shot object used before the Host adopted the fragmented
-/// STREAM profile. Its 12-byte nonce and whole-object AEAD remain supported so
-/// existing Hosts and fixtures keep working; new objects use [`FrameReader`].
-fn decrypt_attachment_object(
-    reference: &str,
-    size: u64,
-    object: &whalerein_proto::AttachmentObject,
-    ciphertext: &[u8],
-) -> CoreResult<Vec<u8>> {
-    if object.key.len() != 32 || object.nonce.len() != 12 {
-        return Err(CoreError::Security(
-            "attachment object key material is invalid".into(),
-        ));
-    }
-    let aad = attachment_object_aad(reference, size);
-    let cipher = ChaCha20Poly1305::new_from_slice(&object.key)
-        .map_err(|_| CoreError::Security("attachment object key is invalid".into()))?;
-    let plaintext = cipher
-        .decrypt(
-            Nonce::from_slice(&object.nonce),
-            AeadPayload {
-                msg: ciphertext,
-                aad: &aad,
-            },
-        )
-        .map_err(|_| CoreError::Security("attachment object authentication failed".into()))?;
-    if plaintext.len() as u64 != size {
-        return Err(digest_mismatch(
-            "attachment object length does not match the declared size",
-        ));
-    }
-    let digest = Sha256::digest(&plaintext);
-    if digest.as_slice() != object.plaintext_sha256.as_slice() {
-        return Err(digest_mismatch(
-            "attachment object digest does not match the declared digest",
-        ));
-    }
-    Ok(plaintext)
-}
-
 fn attachment_stream_aad(nonce: &[u8], plaintext_bytes: u64) -> Vec<u8> {
     format!(
         "whalerein/attachment/v4|{}|{plaintext_bytes}",
@@ -933,14 +895,10 @@ fn attachment_stream_aad(nonce: &[u8], plaintext_bytes: u64) -> Vec<u8> {
     .into_bytes()
 }
 
-fn attachment_object_aad(reference: &str, plaintext_bytes: u64) -> Vec<u8> {
-    format!("whalerein/attachment/v2|{reference}|{plaintext_bytes}").into_bytes()
-}
-
 /// STREAM AEAD tag bytes appended to every frame ciphertext.
 const STREAM_FRAME_TAG_BYTES: usize = 16;
 /// Host-side plaintext frame size. The last frame may be shorter or empty.
-const STREAM_FRAME_PLAINTEXT_BYTES: usize = 1024 * 1024;
+const STREAM_FRAME_PLAINTEXT_BYTES: usize = whalerein_crypto::attachment_stream::FRAME_BYTES;
 const STREAM_FRAME_MAX_CIPHERTEXT_BYTES: usize =
     STREAM_FRAME_PLAINTEXT_BYTES + STREAM_FRAME_TAG_BYTES;
 
@@ -959,7 +917,7 @@ struct StreamedFrameSummary {
 /// one partial frame (one MiB plus its tag) is retained, and each completed
 /// frame is handed to the caller for immediate staging.
 struct FrameReader {
-    decryptor: Option<DecryptorBE32<ChaCha20Poly1305>>,
+    decryptor: FrameDecryptor,
     aad: Vec<u8>,
     expected_ciphertext_bytes: u64,
     expected_plaintext_bytes: u64,
@@ -991,10 +949,7 @@ impl FrameReader {
             ));
         }
         Ok(Self {
-            decryptor: Some(DecryptorBE32::new(
-                chacha20poly1305::aead::generic_array::GenericArray::from_slice(&key),
-                chacha20poly1305::aead::generic_array::GenericArray::from_slice(&nonce),
-            )),
+            decryptor: FrameDecryptor::new(&key, &nonce),
             aad,
             expected_ciphertext_bytes,
             expected_plaintext_bytes,
@@ -1069,24 +1024,12 @@ impl FrameReader {
                 break;
             }
             let frame = &remaining[4..frame_total];
-            let plaintext = if is_last {
-                self.decryptor
-                    .take()
-                    .ok_or_else(|| CoreError::Security("attachment frame is invalid".into()))?
-                    .decrypt_last(AeadPayload {
-                        msg: frame,
-                        aad: &self.aad,
-                    })
-            } else {
-                self.decryptor
-                    .as_mut()
-                    .ok_or_else(|| CoreError::Security("attachment frame is invalid".into()))?
-                    .decrypt_next(AeadPayload {
-                        msg: frame,
-                        aad: &self.aad,
-                    })
-            }
-            .map_err(|_| CoreError::Security("attachment object authentication failed".into()))?;
+            let plaintext = self
+                .decryptor
+                .open_frame(frame, &self.aad, is_last)
+                .map_err(|_| {
+                    CoreError::Security("attachment object authentication failed".into())
+                })?;
             self.processed_ciphertext_bytes = frame_end;
             self.frames = self
                 .frames
@@ -1474,7 +1417,7 @@ impl Core {
             .ok_or_else(|| CoreError::Security("attachment object is missing".into()))?;
         let expected_sha = object.plaintext_sha256.clone();
         let client = self.access_client().await?;
-        let (received, parts, digest) = if object.nonce.len() == 7 {
+        let (received, parts, digest) = {
             let aad = attachment_stream_aad(&object.nonce, effective_total);
             let mut reader = FrameReader::new(
                 &object.key,
@@ -1574,26 +1517,6 @@ impl Core {
                 summary.frames,
                 summary.plaintext_sha256,
             )
-        } else {
-            let ciphertext = client
-                .fetch_relay_object(&reference)
-                .await
-                .map_err(relay_error)?;
-            let plaintext = decrypt_attachment_object(
-                &request.reference.attachment_ref,
-                effective_total,
-                &object,
-                &ciphertext,
-            )?;
-            staging.write_all(&plaintext)?;
-            let mut hasher = Sha256::new();
-            hasher.update(&plaintext);
-            let received = plaintext.len() as u64;
-            progress(DownloadProgress {
-                received,
-                total: effective_total,
-            });
-            (received, 1, hasher.finalize().into())
         };
 
         if expected_sha.len() != 32 || expected_sha != digest.as_slice() {
@@ -2516,37 +2439,6 @@ mod download_tests {
                 vector["plaintext_sha256_hex"].as_str().unwrap()
             );
         }
-
-        // The legacy whole-object profile is still decodable, but only through
-        // an actual AttachmentObject.
-        let legacy = &document["legacy_v2"];
-        let key = hex::decode(legacy["key_hex"].as_str().unwrap()).unwrap();
-        let nonce = hex::decode(legacy["nonce_hex"].as_str().unwrap()).unwrap();
-        let plaintext_bytes = legacy["plaintext_bytes"].as_u64().unwrap();
-        let ciphertext = hex::decode(legacy["ciphertext_hex"].as_str().unwrap()).unwrap();
-        assert_eq!(
-            crate::util::sha256_hex(&ciphertext),
-            legacy["ciphertext_sha256_hex"].as_str().unwrap()
-        );
-        let object = whalerein_proto::AttachmentObject {
-            object: None,
-            key,
-            nonce,
-            plaintext_sha256: hex::decode(legacy["plaintext_sha256_hex"].as_str().unwrap())
-                .unwrap(),
-            plaintext_bytes,
-        };
-        let plaintext = decrypt_attachment_object(
-            legacy["attachment_ref"].as_str().unwrap(),
-            plaintext_bytes,
-            &object,
-            &ciphertext,
-        )
-        .unwrap();
-        assert_eq!(
-            plaintext,
-            hex::decode(legacy["plaintext_hex"].as_str().unwrap()).unwrap()
-        );
     }
 
     #[tokio::test]
@@ -2789,11 +2681,11 @@ mod download_tests {
     }
 
     #[tokio::test]
-    async fn the_legacy_one_shot_read_keeps_the_access_error_code() {
+    async fn the_streamed_read_keeps_the_access_error_code() {
         let (directory, core, access) = paired().await;
         {
             let mut host = access.host.lock().unwrap();
-            host.attachment_streaming = false;
+            host.attachment_streaming = true;
             host.relay_status_override = Some((404, ErrorCode::NotFound));
             host.put_attachment(attachment(
                 "session-1",
@@ -2853,43 +2745,6 @@ mod download_tests {
         let text = serde_json::to_string(&*sink.0.lock().unwrap()).unwrap();
         assert!(text.contains("\"event\":\"attachment_transfer\""));
         assert!(text.contains("download_cancel"));
-    }
-
-    #[test]
-    fn attachment_objects_decrypt_and_reject_tampering() {
-        let plaintext = b"sealed attachment".to_vec();
-        let key = [7u8; 32];
-        let nonce = [9u8; 12];
-        let reference = "handle";
-        let aad = attachment_object_aad(reference, plaintext.len() as u64);
-        let cipher = ChaCha20Poly1305::new((&key).into());
-        let ciphertext = cipher
-            .encrypt(
-                Nonce::from_slice(&nonce),
-                AeadPayload {
-                    msg: &plaintext,
-                    aad: &aad,
-                },
-            )
-            .unwrap();
-        let object = whalerein_proto::AttachmentObject {
-            object: None,
-            key: key.to_vec(),
-            nonce: nonce.to_vec(),
-            plaintext_sha256: Sha256::digest(&plaintext).to_vec(),
-            plaintext_bytes: plaintext.len() as u64,
-        };
-        assert_eq!(
-            decrypt_attachment_object(reference, plaintext.len() as u64, &object, &ciphertext)
-                .unwrap(),
-            plaintext
-        );
-        let mut tampered = ciphertext.clone();
-        tampered[0] ^= 1;
-        assert!(
-            decrypt_attachment_object(reference, plaintext.len() as u64, &object, &tampered)
-                .is_err()
-        );
     }
 
     fn stream_frames(key: &[u8; 32], nonce: &[u8; 7], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {

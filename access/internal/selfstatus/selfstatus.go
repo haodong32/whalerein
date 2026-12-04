@@ -36,9 +36,9 @@ import (
 // lower a limit through Config but cannot raise it past these constants.
 const (
 	// MaxFrameBytes bounds the serialized SelfStatusRequest body.
-	MaxFrameBytes = 512
+	MaxFrameBytes = 12*1024 + 512
 	// MaxRequestBytes bounds the HTTPS envelope that carries the frame.
-	MaxRequestBytes = 2048
+	MaxRequestBytes = 20 * 1024
 	// MinChallengeBytes and MaxChallengeBytes bound the fresh client challenge.
 	MinChallengeBytes = 16
 	MaxChallengeBytes = 64
@@ -94,6 +94,9 @@ type Publisher interface {
 
 // Input is one bounded HTTPS self-status submission.
 type Input struct {
+	DeviceID       string
+	HandshakeFrame []byte
+	Finish         bool
 	// HostID is the pinned opaque Host route from the request path.
 	HostID string
 	// GrantID is the claimed Host-issued grant identity.
@@ -129,12 +132,14 @@ type Dependencies struct {
 }
 
 type replayKey struct {
+	finish    bool
 	host      string
 	grant     string
 	challenge [32]byte
 }
 
 type waiter struct {
+	finish    bool
 	requestID string
 	hostID    string
 	grantID   string
@@ -242,7 +247,7 @@ func (s *Service) Submit(ctx context.Context, input Input) (*whalereinv1.SelfSta
 	if !resourceIDPattern.MatchString(input.HostID) {
 		return nil, fmt.Errorf("%w: host id", ErrInvalid)
 	}
-	if err := ValidateFrame(input.GrantID, input.Challenge); err != nil {
+	if err := ValidateExchange(input.GrantID, input.Challenge, input.DeviceID, input.HandshakeFrame, input.Finish); err != nil {
 		return nil, err
 	}
 	challenge := append([]byte(nil), input.Challenge...)
@@ -259,7 +264,7 @@ func (s *Service) Submit(ctx context.Context, input Input) (*whalereinv1.SelfSta
 	now := s.cfg.Now()
 	s.mu.Lock()
 	s.pruneLocked(now)
-	key := replayKey{host: input.HostID, grant: input.GrantID, challenge: sha256.Sum256(challenge)}
+	key := replayKey{host: input.HostID, grant: input.GrantID, challenge: sha256.Sum256(challenge), finish: input.Finish}
 	if _, used := s.challenges[key]; used {
 		s.mu.Unlock()
 		s.observe("self_status_submit", started, "replay")
@@ -283,6 +288,7 @@ func (s *Service) Submit(ctx context.Context, input Input) (*whalereinv1.SelfSta
 		return nil, ErrHostUnavailable
 	}
 	w := &waiter{
+		finish:    input.Finish,
 		requestID: requestID,
 		hostID:    input.HostID,
 		grantID:   input.GrantID,
@@ -305,7 +311,7 @@ func (s *Service) Submit(ctx context.Context, input Input) (*whalereinv1.SelfSta
 		ExpiresAtUnixMs: w.deadline.UnixMilli(),
 		ProtocolVersion: config.MinSupportedProtocolVersion,
 		RelayVersion:    broker.RelayEpoch,
-		Body:            mustMarshalFrame(input.GrantID, challenge),
+		Body:            marshalExchange(input, challenge),
 	}
 	if len(input.TraceID) > 0 && len(input.TraceID) <= 64 {
 		request.TraceId = input.TraceID
@@ -414,7 +420,8 @@ func matchStatus(w *waiter, body []byte) (*whalereinv1.SelfStatus, bool) {
 	if err := proto.Unmarshal(body, &status); err != nil {
 		return nil, false
 	}
-	if status.GetGrantId() != w.grantID {
+	if status.GetGrantId() != w.grantID || status.GetFinish() != w.finish ||
+		len(status.GetHandshakeFrame()) == 0 || status.GetActive() || status.GetRevokedAtUnixMs() != 0 {
 		return nil, false
 	}
 	if len(status.GetChallenge()) != len(w.challenge) ||
@@ -501,13 +508,30 @@ func (s *Service) newRequestIDLocked() (string, error) {
 	return "", errors.New("selfstatus: request id collision")
 }
 
-func mustMarshalFrame(grantID string, challenge []byte) []byte {
-	body, err := proto.Marshal(&whalereinv1.SelfStatusRequest{GrantId: grantID, Challenge: challenge})
+func marshalExchange(input Input, challenge []byte) []byte {
+	body, err := proto.Marshal(&whalereinv1.SelfStatusRequest{
+		GrantId: input.GrantID, Challenge: challenge, DeviceId: input.DeviceID,
+		HandshakeFrame: input.HandshakeFrame, Finish: input.Finish,
+	})
 	if err != nil {
-		// A fixed two-field message cannot fail to marshal.
 		return nil
 	}
 	return body
+}
+
+// ValidateExchange limits the two opaque SIGMA-I relay steps.
+func ValidateExchange(grantID string, challenge []byte, deviceID string, frame []byte, finish bool) error {
+	if err := ValidateFrame(grantID, challenge); err != nil {
+		return err
+	}
+	minimum, maximum := 1216, 4*1024
+	if finish {
+		minimum, maximum = 5373, 12*1024
+	}
+	if !resourceIDPattern.MatchString(deviceID) || len(frame) < minimum || len(frame) > maximum {
+		return ErrInvalid
+	}
+	return nil
 }
 
 // remainingSeconds renders the positive remaining whole seconds for the MQTT

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"io"
 	"log/slog"
@@ -21,6 +22,11 @@ import (
 	"github.com/whalerein/whalerein/access/internal/store"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"google.golang.org/protobuf/encoding/protojson"
+)
+
+var (
+	testEdSignature = base64.StdEncoding.EncodeToString(make([]byte, 64))
+	testPqSignature = base64.StdEncoding.EncodeToString(make([]byte, 3309))
 )
 
 type fakeAuth struct {
@@ -258,7 +264,7 @@ func doRequest(t *testing.T, handler http.Handler, method, path string, body []b
 
 func TestPublicInvitationAuthenticatesAndReturnsInvitation(t *testing.T) {
 	f := newAPIFixture(t)
-	body := []byte(`{"hostId":"h1","signedAtUnixMs":"1700000000000","signature":"AQ=="}`)
+	body := []byte(`{"hostId":"h1","signedAtUnixMs":"1700000000000","signature":"` + testEdSignature + `","pqSignature":"` + testPqSignature + `"}`)
 	recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/pairing/invitations", body, nil)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d body=%s", recorder.Code, recorder.Body.String())
@@ -926,7 +932,7 @@ func TestRoutesRejectInvalidAuthAndOversizedBodies(t *testing.T) {
 
 func TestHostSignatureAuthorizesInvitationAndSingleGrantRevocation(t *testing.T) {
 	f := newAPIFixture(t)
-	body := []byte(`{"hostId":"h1","signedAtUnixMs":"1700000000000","signature":"AQ=="}`)
+	body := []byte(`{"hostId":"h1","signedAtUnixMs":"1700000000000","signature":"` + testEdSignature + `","pqSignature":"` + testPqSignature + `"}`)
 	recorder := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/pairing/invitations", body, nil)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("host invitation status %d body %s", recorder.Code, recorder.Body.Bytes())
@@ -950,7 +956,7 @@ func TestHostSignatureAuthorizesInvitationAndSingleGrantRevocation(t *testing.T)
 	assertError(t, expired, http.StatusGone, whalereinv1.ErrorCode_expired)
 	f.auth.hostErr = nil
 
-	revokeBody := []byte(`{"signedAtUnixMs":"1700000000001","signature":"AQ==","grantId":"grant-a","grantGeneration":"1"}`)
+	revokeBody := []byte(`{"signedAtUnixMs":"1700000000001","signature":"` + testEdSignature + `","pqSignature":"` + testPqSignature + `","grantId":"grant-a","grantGeneration":"1"}`)
 	revoked := doRequest(t, f.server.PublicHandler(), http.MethodPost, "/v1/hosts/h1/devices/d1/revocation", revokeBody, nil)
 	if revoked.Code != http.StatusNoContent {
 		t.Fatalf("revoke status %d", revoked.Code)

@@ -15,7 +15,7 @@ Ratified v1 shape, in one place:
   with no JSON in the signed bytes (R1);
 - credential recovery proves possession by replaying the exact committed
   FINISH within its recovery window, not by a fresh Noise exchange (R2);
-- enrollment asserts both the Host signing and Noise keys and refuses
+- enrollment asserts both the Host Ed25519 and ML-DSA-65 keys and refuses
   contradictions (R3);
 - re-enrollment revokes only the affected key's grants (R4);
 - unknown fields are tolerated on management apply and rejected on endpoint
@@ -110,13 +110,13 @@ an authorization or accepting disable.
 
 | Operation | Account service endpoint | Proof purpose | Proof subject |
 | --- | --- | --- | --- |
-| Issue an enrollment authorization | `POST /api/hosts/enroll-authorization` | `enroll_authorization` | `<hostId>:<hostNoisePublicKey base64url without padding>` |
+| Issue an enrollment authorization | `POST /api/hosts/enroll-authorization` | `enroll_authorization` | `<hostId>:<hostPqPublicKey base64url without padding>` |
 | Disable a Host | `POST /api/hosts/{hostId}/disable` | `disable` | `<hostId>` |
 
 Enrollment takes a JSON body with `hostId`, `displayName`,
-`hostSigningPublicKey` and `hostNoisePublicKey`. Both request keys use standard
+`hostSigningPublicKey` and `hostPqPublicKey`. Both request keys use standard
 base64. The enrollment proof binds the signing key by signature verification
-and the Noise key through the proof subject. The account service responds with
+and the ML-DSA-65 key through the proof subject. The account service responds with
 a portable `host_enrollment` authorization in `authorization` and its assigned
 `route`, which includes `accessOrigin` and `region`.
 

@@ -763,7 +763,7 @@ mod tests {
         }
 
         fn snapshot(&self) -> RuntimeSnapshot {
-            let even = self.next.fetch_add(1, Ordering::SeqCst) % 2 == 0;
+            let even = self.next.fetch_add(1, Ordering::SeqCst).is_multiple_of(2);
             if even {
                 RuntimeSnapshot::at(
                     1,

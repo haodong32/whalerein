@@ -49,11 +49,8 @@ FROM node AS node-dependencies
 RUN npm install --global pnpm@12.21.0
 WORKDIR /opt/whalerein-node
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
-COPY host/dsh/package.json host/dsh/package.json
-COPY host/runtime/package.json host/runtime/package.json
 RUN --mount=type=cache,id=whalerein-integration-pnpm,target=/cache/pnpm,sharing=locked \
-    pnpm install --prod --frozen-lockfile --store-dir /cache/pnpm && \
-    ln -s /workspace/host/runtime/src host/runtime/src
+    pnpm install --prod --frozen-lockfile --store-dir /cache/pnpm
 
 # Test-only DSH/browser tools are pinned independently of application packages.
 FROM node AS native-tools
@@ -63,13 +60,14 @@ RUN --mount=type=cache,id=whalerein-native-npm,target=/root/.npm,sharing=locked 
     npm ci --ignore-scripts --no-audit --no-fund
 
 FROM python AS vectors
+COPY --from=go /usr/local/go /usr/local/go
 COPY --from=rust-tools /usr/local/bin/protoc /usr/local/bin/protoc
 COPY --from=rust-tools /usr/local/include/google /usr/local/include/google
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node-dependencies /opt/whalerein-node /opt/whalerein-node
 RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 && rm -rf /var/lib/apt/lists/*
 RUN python3 -m pip install --no-cache-dir pytest==9.2.0
-ENV PYTHONPATH=/workspace/tools/repo/src WHALEREIN_INTEGRATION_CONTAINER=1 PYTHONDONTWRITEBYTECODE=1
+ENV PATH=/usr/local/go/bin:$PATH PYTHONPATH=/workspace/tools/repo/src WHALEREIN_INTEGRATION_CONTAINER=1 PYTHONDONTWRITEBYTECODE=1
 WORKDIR /workspace
 
 FROM postgres AS services

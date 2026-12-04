@@ -587,7 +587,7 @@ func TestCommitPairingFencedTransactionPublishesOnlyAfterCommit(t *testing.T) {
 			if accepted != tc.accepted || !errors.Is(err, tc.want) {
 				t.Fatalf("accepted=%v error=%v steps=%v", accepted, err, tx.steps)
 			}
-			if tx.steps[len(tx.steps)-1] != "rollback" {
+			if len(tx.steps) == 0 || tx.steps[len(tx.steps)-1] != "rollback" {
 				t.Fatalf("missing rollback defer: %v", tx.steps)
 			}
 			if !tc.accepted && !bytes.Equal(notice.Body, claimBody) {

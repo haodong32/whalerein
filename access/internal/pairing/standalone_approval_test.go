@@ -1,7 +1,6 @@
 package pairing
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"path/filepath"
@@ -56,7 +55,7 @@ func TestStandaloneStatusRecoversAnApprovedGrantAfterCommitDisconnect(t *testing
 			}
 		}
 		result := &whalereinv1.PairingClaimResult{
-			DeviceId: claim.GetDeviceId(), DevicePublicKey: bytes.Repeat([]byte{4}, 32),
+			DeviceId: claim.GetDeviceId(), DevicePublicKey: testDeviceEd, DevicePqPublicKey: testDevicePQ,
 			DeviceAuthHash: claim.DeviceAuthHash, Status: approval,
 		}
 		if approval == statusApproved {
@@ -134,6 +133,8 @@ func TestStandaloneStatusRecoversAnApprovedGrantAfterCommitDisconnect(t *testing
 	}
 }
 
+type pairingStoreWithoutApproval struct{ Store }
+
 func TestStandalonePairingFailsClosedWithoutApprovalPersistence(t *testing.T) {
 	ctx := context.Background()
 	f := newFixture(t)
@@ -144,6 +145,7 @@ func TestStandalonePairingFailsClosedWithoutApprovalPersistence(t *testing.T) {
 	if _, err := f.service.Claim(ctx, hello); err != nil {
 		t.Fatal(err)
 	}
+	f.service.store = pairingStoreWithoutApproval{f.store}
 	finish := finishRequest(token, "claim", "device")
 	finish.ProtocolVersion = f.service.cfg.ProtocolVersion
 	if _, err := f.service.Claim(ctx, finish); !errors.Is(err, ErrInternal) {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"github.com/whalerein/whalerein/crypto/identity"
 	"testing"
 	"time"
 
@@ -19,7 +20,7 @@ func TestCloudPairingSeparatesInvitationTokensAndRequiresAnExactReplay(t *testin
 	scope := CloudScope{
 		Issuer: "issuer", Audience: "https://regional.fixture.test", RegionID: "region",
 		WorkspaceID: "workspace", Revision: "revision", HostID: "h1", DeviceID: "device", OperationID: "operation",
-		HostKey: bytes.Repeat([]byte{8}, 32), DeviceKey: bytes.Repeat([]byte{4}, 32), ExpiresAt: f.now.Add(time.Hour),
+		HostKey: identity.PublicKey(testHostEd, testHostPQ), DeviceKey: identity.PublicKey(testDeviceEd, testDevicePQ), ExpiresAt: f.now.Add(time.Hour),
 	}
 	hello := &whalereinv1.PairingClaimRequest{ClaimId: scope.OperationID, DeviceId: scope.DeviceID,
 		NoiseMessage: []byte("initial-proof"), Phase: whalereinv1.PairingPhase_PAIRING_PHASE_HELLO, ProtocolVersion: 1}
@@ -33,7 +34,7 @@ func TestCloudPairingSeparatesInvitationTokensAndRequiresAnExactReplay(t *testin
 		if err := proto.Unmarshal(req.Body, &claim); err != nil {
 			return nil, err
 		}
-		if !bytes.Equal(claim.DevicePublicKey, scope.DeviceKey) {
+		if !bytes.Equal(identity.PublicKey(claim.DevicePublicKey, claim.DevicePqPublicKey), scope.DeviceKey) {
 			t.Fatal("Access did not relay the approved key")
 		}
 		if claim.Phase == whalereinv1.PairingPhase_PAIRING_PHASE_HELLO &&
@@ -48,7 +49,7 @@ func TestCloudPairingSeparatesInvitationTokensAndRequiresAnExactReplay(t *testin
 		if err := proto.Unmarshal(result.ResultBody, &reply); err != nil {
 			return nil, err
 		}
-		reply.HostPublicKey = scope.HostKey
+		reply.HostPublicKey, reply.HostPqPublicKey = identity.Split(scope.HostKey)
 		if claim.GetPhase() == whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT {
 			reply.GrantId = "grant_cloud_hostowned"
 		}
@@ -124,7 +125,7 @@ func TestCloudPairingWhileHostOfflineCreatesNoUsableGrant(t *testing.T) {
 	scope := CloudScope{
 		Issuer: "issuer", Audience: "https://regional.fixture.test", RegionID: "region",
 		WorkspaceID: "workspace", Revision: "revision", HostID: "h1", DeviceID: "device", OperationID: "operation",
-		HostKey: []byte("host-key"), DeviceKey: bytes.Repeat([]byte{4}, 32), ExpiresAt: f.now.Add(time.Hour),
+		HostKey: identity.PublicKey(testHostEd, testHostPQ), DeviceKey: identity.PublicKey(testDeviceEd, testDevicePQ), ExpiresAt: f.now.Add(time.Hour),
 	}
 	hello := &whalereinv1.PairingClaimRequest{ClaimId: scope.OperationID, DeviceId: scope.DeviceID,
 		NoiseMessage: []byte("initial-proof"), Phase: whalereinv1.PairingPhase_PAIRING_PHASE_HELLO, ProtocolVersion: 1}
@@ -143,7 +144,7 @@ func TestCloudPairingWhileHostOfflineCreatesNoUsableGrant(t *testing.T) {
 		if err := proto.Unmarshal(result.ResultBody, &reply); err != nil {
 			return nil, err
 		}
-		reply.HostPublicKey = scope.HostKey
+		reply.HostPublicKey, reply.HostPqPublicKey = identity.Split(scope.HostKey)
 		result.ResultBody, err = proto.Marshal(&reply)
 		return result, err
 	}

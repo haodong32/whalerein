@@ -12,6 +12,7 @@ generated from it here so Access, Host and Core consume one source.
 from __future__ import annotations
 
 import json
+import sys
 import tempfile
 from pathlib import Path
 
@@ -21,13 +22,14 @@ from .process import ProcessResult, Runner
 
 PROTO_REL = "proto/v1/whalerein.proto"
 GO_OUT_REL = "proto/v1/bindings/go"
-JS_OUT_REL = "host/runtime/src/generated/whalerein.json"
+JS_OUT_REL = "proto/v1/bindings/js/whalerein.json"
 JS_GENERATOR_REL = "tools/repo/js/protobufjs-json.mjs"
-PLUGIN_REL = "host/runtime"
+JS_DEPENDENCIES_REL = "."
+COMPAT_DRIVER_REL = "tests/integration/drivers/protobuf/proto_compat.py"
 PROFILES_REL = "proto/v1/transport_profiles.json"
 PROFILES_SCHEMA = "whalerein/transport-profiles/v1"
 PROFILE_GO_REL = "proto/v1/bindings/go/transport_profiles_gen.go"
-PROFILE_NODE_REL = "host/runtime/src/generated/transport-profiles.js"
+PROFILE_NODE_REL = "proto/v1/bindings/js/transport-profiles.mjs"
 PROFILE_RUST_REL = "proto/v1/bindings/rust/src/transport_profiles.rs"
 PROFILE_TARGETS = ("go", "js", "profiles")
 PROFILE_FIELDS = (
@@ -61,7 +63,7 @@ def js_command(root: Path, out_path: Path) -> list[str]:
         str(root / JS_GENERATOR_REL),
         str(root / PROTO_REL),
         str(out_path),
-        str(root / PLUGIN_REL),
+        str(root / JS_DEPENDENCIES_REL),
     ]
 
 
@@ -101,9 +103,9 @@ def _check_protoc_gen_go(runner: Runner) -> str:
 
 
 def _check_node_deps(root: Path) -> None:
-    if not (root / PLUGIN_REL / "node_modules" / "protobufjs").is_dir():
+    if not (root / JS_DEPENDENCIES_REL / "node_modules" / "protobufjs").is_dir():
         raise ToolMissingError(
-            "protobufjs is not installed in host/runtime; run `pnpm install` at the repository root"
+            "protobufjs is not installed; run `pnpm install` at the repository root"
         )
 
 
@@ -512,11 +514,21 @@ def run(
     root: Path,
     check: bool = False,
     targets: tuple[str, ...] = PROFILE_TARGETS,
+    rationale: str | None = None,
 ) -> dict:
     unknown = [target for target in targets if target not in PROFILE_TARGETS]
     if unknown:
         raise RepoError(f"unknown protobuf target: {', '.join(unknown)}")
     results = _regenerate(runner, out, root, check, targets)
+    if rationale is not None:
+        driver = root / COMPAT_DRIVER_REL
+        for options in (("--update-baseline", "--rationale", rationale), ("--write",)):
+            result = runner.run([sys.executable, str(driver), *options], root)
+            if not result.ok:
+                raise CommandFailedError(
+                    "protobuf compatibility update failed: " + result.tail(1000)
+                )
+        out.info("Wrote protobuf compatibility baseline and field snapshot")
     return {
         "check": check,
         "targets": list(targets),

@@ -60,29 +60,14 @@ def test_protobuf_vector(language, vector, tmp_path):
     check([*command, str(fixture)])
 
 
-@pytest.mark.parametrize(
-    "language",
-    [
-        pytest.param(
-            language,
-            marks=pytest.mark.description(
-                f"When {label} performs the fixed Noise XX exchange, handshake bytes, derived keys and tamper rejection match the committed transcript."
-            ),
-        )
-        for language, label in (("node", "Node.js"), ("rust", "Rust"))
-    ],
-)
-def test_noise_transcript(language):
-    """Matches the fixed Noise transcript, derived keys, and tamper checks."""
-    peer = ROOT / "tests/integration/drivers/noise"
-    command = (
-        ["node", str(peer / "node_peer.mjs"), "--check"]
-        if language == "node"
-        else [
-            str(peer / "rust-peer/target/debug/whalerein-noise-peer"),
-        ]
-    )
-    check([*command, str(ROOT / "tests/fixtures/noise/xx-transcript.json")])
+@pytest.mark.description("Rust and Go verify the fixed WhaleRein v1 handshake and frames.")
+def test_pq_v1_vectors():
+    peer = ROOT / "tests/integration/drivers/noise/rust-peer"
+    check([
+        str(peer / "target/debug/whalerein-noise-peer"),
+        str(ROOT / "proto/v1/pq_v1_vectors.json"),
+    ])
+    check(["go", "test", "./crypto/identity", "-run", "TestPQV1"])
 
 
 def test_javascript_descriptor():

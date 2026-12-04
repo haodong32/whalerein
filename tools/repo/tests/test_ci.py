@@ -22,19 +22,32 @@ ROOT = Path(__file__).resolve().parents[3]
         (["core/src/api.rs"], {"core", "cli", "noise-peer", "mobile-bindings"}),
         (["apps/cli/src/main.rs"], {"cli"}),
         (["apps/mobile-bindings/src/lib.rs"], {"mobile-bindings"}),
-        (["host/runtime/src/host.js"], {"host", "dsh"}),
-        (["host/dsh/client.js"], {"dsh"}),
+        (
+            ["crates/whalerein-crypto/src/lib.rs"],
+            {
+                "crypto",
+                "core",
+                "cli",
+                "mobile-bindings",
+                "noise-peer",
+                "hub",
+                "hub-codex",
+                "hub-dsh",
+                "hub-app",
+            },
+        ),
         (["packages/dsh-app-server/src/transport.js"], {"dsh-app-server", "hub-dsh", "hub-app"}),
         (["host/adapters/dsh/src/connection.rs"], {"hub-dsh", "hub-app"}),
         (["access/internal/config/config.go"], {"access"}),
         (["go.sum"], {"access"}),
         (
             ["contracts/client-environment/catalog.json"],
-            {"core", "cli", "noise-peer", "mobile-bindings", "host", "dsh"},
+            {"core", "cli", "noise-peer", "mobile-bindings"},
         ),
         (
             ["Cargo.lock"],
             {
+                "crypto",
                 "core",
                 "cli",
                 "proto",
@@ -48,7 +61,7 @@ ROOT = Path(__file__).resolve().parents[3]
         ),
         (
             ["pnpm-lock.yaml"],
-            {"host", "dsh", "dsh-app-server", "hub-dsh", "hub-app", "hub-ui", "ui"},
+            {"dsh-app-server", "hub-dsh", "hub-app", "hub-ui", "ui"},
         ),
         (["apps/android/state/src/test/kotlin/SampleTest.kt"], {"android-state"}),
         (["apps/android/gradle/libs.versions.toml"], {"android-state"}),
@@ -241,9 +254,8 @@ def test_shared_and_unknown_inputs_select_every_project(path):
         "access",
         "cli",
         "core",
-        "dsh",
+        "crypto",
         "dsh-app-server",
-        "host",
         "hub",
         "hub-app",
         "hub-codex",
@@ -276,10 +288,10 @@ def test_diff_preserves_deleted_and_renamed_paths(monkeypatch):
 def test_execution_excludes_unselected_projects_and_unsupported_build(monkeypatch):
     calls = []
     monkeypatch.setattr(ci.subprocess, "run", lambda cmd, **kwargs: calls.append(cmd))
-    ci.run_projects(ROOT, ["dsh"])
+    ci.run_projects(ROOT, ["dsh-app-server"])
     assert calls == [
-        [sys.executable, "-m", "repo", "check", "dsh"],
-        [sys.executable, "-m", "repo", "test", "dsh", "--coverage"],
+        [sys.executable, "-m", "repo", "check", "dsh-app-server"],
+        [sys.executable, "-m", "repo", "test", "dsh-app-server", "--coverage"],
     ]
     calls.clear()
     ci.run_projects(ROOT, ["cli"])
@@ -313,14 +325,22 @@ def test_native_commands_follow_the_affected_selection():
     assert ["cargo", "test", "--package", "whalerein-cli"] in commands
     assert ["cargo", "test", "--package", "noise-peer"] in commands
     assert ["cargo", "test", "--package", "whalerein-mobile"] in commands
-    assert ["go", "test", "./access/...", "./proto/v1/bindings/go/..."] in commands
+    assert [
+        "go",
+        "test",
+        "./access/...",
+        "./proto/v1/bindings/go/...",
+        "./crypto/identity/...",
+        "./proto/v1/routeproof/...",
+    ] in commands
 
 
 def test_native_commands_cover_node_and_python_projects():
-    node = ci.plan(ROOT, ["host/runtime/src/host.js"])
+    node = ci.plan(ROOT, ["packages/dsh-app-server/src/transport.js"])
     assert ci.native_commands(ROOT, node) == [
-        ["pnpm", "--filter", "whalerein-host", "test"],
-        ["pnpm", "--filter", "whalerein-dsh", "test"],
+        ["pnpm", "--filter", "@whalerein/dsh-app-server", "test"],
+        ["cargo", "test", "--package", "whalerein-hub-dsh"],
+        ["cargo", "test", "--package", "whalerein-hub-app"],
     ]
     python = ci.plan(ROOT, ["tools/repo/src/repo/testing.py"])
     assert [
@@ -361,7 +381,7 @@ def test_native_plan_schedules_matching_rust_consumers_on_both_systems():
     jobs = ci.native_plan(ROOT, ["core/src/api.rs"])["include"]
     assert {job["os"] for job in jobs} == {"macos-26", "windows-2025"}
     assert all(set(job["projects"]) == {"core", "cli", "noise-peer"} for job in jobs)
-    assert ci.native_plan(ROOT, ["host/dsh/client.js"]) == {"include": []}
+    assert ci.native_plan(ROOT, ["packages/ui/src/index.ts"]) == {"include": []}
     assert ci.native_plan(ROOT, ["docs/testing.md"]) == {"include": []}
     assert all(
         "proto" in job["projects"]
@@ -372,7 +392,7 @@ def test_native_plan_schedules_matching_rust_consumers_on_both_systems():
 def test_quick_checks_never_compile_rust_or_collect_coverage(monkeypatch):
     calls = []
     monkeypatch.setattr(ci.subprocess, "run", lambda cmd, **kwargs: calls.append(cmd))
-    ci.run_quick(ROOT, ["core", "cli", "dsh"])
+    ci.run_quick(ROOT, ["core", "cli", "dsh-app-server"])
     rust = [cmd for cmd in calls if cmd[0] == "cargo"]
     assert len(rust) == 2
     assert all(cmd[1] == "fmt" and cmd[-2:] == ["--", "--check"] for cmd in rust)
@@ -393,7 +413,7 @@ def test_quick_failure_stops_subsequent_checks(monkeypatch):
 
     monkeypatch.setattr(ci.subprocess, "run", fail)
     with pytest.raises(subprocess.CalledProcessError):
-        ci.run_quick(ROOT, ["core", "dsh"])
+        ci.run_quick(ROOT, ["core", "dsh-app-server"])
     assert len(calls) == 1
 
 

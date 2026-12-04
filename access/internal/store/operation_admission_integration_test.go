@@ -51,7 +51,7 @@ func TestAdmittedOperationCommitsAfterItsAuthorizationDeadline(t *testing.T) {
 	go func() {
 		enrollment, credential, committed, err := s.EnrollHost(ctx, operation, store.ExternalEnrollment{
 			HostID: "host-barrier", WorkspaceID: "ws-barrier", EnrollmentRevision: "1",
-			HostSigningPublicKey: make([]byte, 32), HostNoisePublicKey: make([]byte, 32),
+			HostSigningPublicKey: make([]byte, 32), HostPqPublicKey: make([]byte, 32),
 			State: "enrollment_pending",
 		})
 		done <- result{enrollment, credential, committed, err}
@@ -89,7 +89,7 @@ func TestOperationAdmittedPastTheDeadlineIsFencedWithoutMutation(t *testing.T) {
 	}
 	if _, _, _, err := s.EnrollHost(ctx, operation, store.ExternalEnrollment{
 		HostID: "host-late", WorkspaceID: "ws-late", EnrollmentRevision: "1",
-		HostSigningPublicKey: make([]byte, 32), HostNoisePublicKey: make([]byte, 32),
+		HostSigningPublicKey: make([]byte, 32), HostPqPublicKey: make([]byte, 32),
 	}); err != store.ErrAuthorizationExpired {
 		t.Fatalf("expected an expiry fence, got %v", err)
 	}
@@ -117,7 +117,7 @@ func TestReplacementAdmittedBeforeDeadlineCommitsAfterExpiryAndReplaysWithoutASe
 	}
 	enrolled, credential, committed, err := s.EnrollHost(ctx, enrollOp, store.ExternalEnrollment{
 		HostID: "host-replace", WorkspaceID: "ws-replace", EnrollmentRevision: "1",
-		HostSigningPublicKey: make([]byte, 32), HostNoisePublicKey: make([]byte, 32),
+		HostSigningPublicKey: make([]byte, 32), HostPqPublicKey: make([]byte, 32),
 		State: "enrollment_pending",
 	})
 	if err != nil || !committed || credential == "" || enrolled.State != "enrollment_pending" {

@@ -8,8 +8,8 @@ import { createRequire } from 'node:module'
 import { MqttAccess } from '../../../../host/runtime/src/access/mqtt.js'
 import { RelayObjectClient } from '../../../../host/runtime/src/access/relay-client.js'
 import { RelayTransport } from '../../../../host/runtime/src/access/transport.js'
-import { maxPlaintextBytes, publishPacketBytes } from '../../../../host/runtime/src/access/packet.js'
-import { codec } from '../../../../host/runtime/src/protocol.js'
+import { maxPlaintextBytes, publishPacketBytes } from '../support/access/packet.mjs'
+import { codec } from '../support/protocol.mjs'
 import {
   capturePublishes,
   collectMessages,
@@ -19,7 +19,7 @@ import {
   subscribe,
 } from './relay-fixture.mjs'
 
-const require = createRequire(new URL('../../../../host/runtime/package.json', import.meta.url))
+const require = createRequire(new URL('../../../../package.json', import.meta.url))
 const mqtt = require('mqtt')
 const MQTT_URL = process.env.WHALEREIN_TEST_MQTT_URL ?? 'mqtt://127.0.0.1:1884'
 const TOKEN = process.env.WHALEREIN_TEST_HOST_PASSWORD ?? 'host-pass'

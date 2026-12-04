@@ -6,8 +6,8 @@
 //! protocol and never handles real WhaleRein payloads.
 //!
 //! Usage:
-//!   noise-peer responder --prologue <string> --private-key <hex> [--channel-id <hex>]
-//!   noise-peer initiator --prologue <string> --private-key <hex> [--channel-id <hex>]
+//!   noise-peer responder --prologue <string> --identity-seed <hex> [--channel-id <hex>]
+//!   noise-peer initiator --prologue <string> --identity-seed <hex> [--channel-id <hex>]
 //!
 //! Line protocol:
 //!   msg <hex>                       handshake message (both roles)
@@ -20,7 +20,7 @@
 use std::io::{BufRead, Write};
 
 use anyhow::{anyhow, Context, Result};
-use whalerein_core::testing::{fingerprint, NoiseSession, SecureChannel, StaticIdentity};
+use whalerein_core::testing::{fingerprint, HandshakeSession, SecureChannel, StaticIdentity};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -41,12 +41,30 @@ impl Role {
 struct Options {
     role: Role,
     prologue: String,
-    private_key: [u8; 32],
+    identity_seed: [u8; 32],
     channel_id: String,
 }
 
+impl Drop for Options {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.identity_seed);
+    }
+}
+
+impl zeroize::ZeroizeOnDrop for Options {}
+
 fn main() -> Result<()> {
-    let options = parse_args(std::env::args().skip(1).collect())?;
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [action, path] = args.as_slice() {
+        if action == "--verify-vectors" {
+            if !whalerein_crypto::verify_v3_vectors(&std::fs::read_to_string(path)?)? {
+                anyhow::bail!("v1 fixture did not match");
+            }
+            println!("v1 fixture verified");
+            return Ok(());
+        }
+    }
+    let options = parse_args(args)?;
     run(options)
 }
 
@@ -54,7 +72,7 @@ fn parse_args(args: Vec<String>) -> Result<Options> {
     let mut iter = args.into_iter();
     let role = Role::parse(&iter.next().ok_or_else(|| anyhow!("missing role"))?)?;
     let mut prologue = None;
-    let mut private_key = None;
+    let mut identity_seed = None;
     let mut channel_id = None;
     while let Some(flag) = iter.next() {
         let value = iter
@@ -62,12 +80,12 @@ fn parse_args(args: Vec<String>) -> Result<Options> {
             .ok_or_else(|| anyhow!("missing value for {flag}"))?;
         match flag.as_str() {
             "--prologue" => prologue = Some(value),
-            "--private-key" => {
-                let bytes = hex::decode(&value).context("private key must be hex")?;
+            "--identity-seed" => {
+                let bytes = hex::decode(&value).context("identity seed must be hex")?;
                 let key: [u8; 32] = bytes
                     .try_into()
-                    .map_err(|_| anyhow!("private key must be 32 bytes"))?;
-                private_key = Some(key);
+                    .map_err(|_| anyhow!("identity seed must be 32 bytes"))?;
+                identity_seed = Some(key);
             }
             "--channel-id" => channel_id = Some(value),
             other => return Err(anyhow!("unknown flag {other}")),
@@ -77,7 +95,7 @@ fn parse_args(args: Vec<String>) -> Result<Options> {
     if prologue.is_empty() {
         return Err(anyhow!("--prologue must not be empty"));
     }
-    let private_key = private_key.ok_or_else(|| anyhow!("missing --private-key"))?;
+    let identity_seed = identity_seed.ok_or_else(|| anyhow!("missing --identity-seed"))?;
     let channel_id = channel_id.unwrap_or_else(|| hex::encode(random_bytes(16)));
     if channel_id.is_empty() {
         return Err(anyhow!("--channel-id must not be empty"));
@@ -85,7 +103,7 @@ fn parse_args(args: Vec<String>) -> Result<Options> {
     Ok(Options {
         role,
         prologue,
-        private_key,
+        identity_seed,
         channel_id,
     })
 }
@@ -103,11 +121,11 @@ fn run(options: Options) -> Result<()> {
 }
 
 fn run_with_io(options: Options, input: impl BufRead, mut stdout: impl Write) -> Result<()> {
-    let identity = StaticIdentity::from_private_key(&options.private_key)
-        .map_err(|_| anyhow!("invalid private key"))?;
+    let identity = StaticIdentity::from_private_key(&options.identity_seed)
+        .map_err(|_| anyhow!("invalid identity seed"))?;
     let mut session = match options.role {
-        Role::Initiator => NoiseSession::initiator(&identity, &options.prologue),
-        Role::Responder => NoiseSession::responder(&identity, &options.prologue),
+        Role::Initiator => HandshakeSession::initiator(&identity, &options.prologue),
+        Role::Responder => HandshakeSession::responder(&identity, &options.prologue),
     }
     .map_err(|_| anyhow!("noise init failed"))?;
     // Built once from the secret Split outputs after the handshake completes.
@@ -206,7 +224,7 @@ fn run_with_io(options: Options, input: impl BufRead, mut stdout: impl Write) ->
     Ok(())
 }
 
-fn establish(session: &mut NoiseSession, options: &Options) -> Result<SecureChannel> {
+fn establish(session: &mut HandshakeSession, options: &Options) -> Result<SecureChannel> {
     let split = session
         .split_keys()
         .map_err(|_| anyhow!("handshake not complete"))?;
@@ -227,7 +245,7 @@ fn establish(session: &mut NoiseSession, options: &Options) -> Result<SecureChan
 fn emit_ready(
     stdout: &mut impl Write,
     channel: &SecureChannel,
-    session: &mut NoiseSession,
+    session: &mut HandshakeSession,
     options: &Options,
 ) -> Result<()> {
     let hash = session
@@ -262,7 +280,7 @@ mod tests {
             "responder",
             "--prologue",
             "p",
-            "--private-key",
+            "--identity-seed",
             &"11".repeat(32),
             "--channel-id",
             "chan",
@@ -270,7 +288,7 @@ mod tests {
         .unwrap();
         assert_eq!(options.role, Role::Responder);
         assert_eq!(options.prologue, "p");
-        assert_eq!(options.private_key, [0x11; 32]);
+        assert_eq!(options.identity_seed, [0x11; 32]);
         assert_eq!(options.channel_id, "chan");
     }
 
@@ -280,7 +298,7 @@ mod tests {
             "initiator",
             "--prologue",
             "p",
-            "--private-key",
+            "--identity-seed",
             &"22".repeat(32),
         ]))
         .unwrap();
@@ -296,7 +314,7 @@ mod tests {
             "responder",
             "--prologue",
             "p",
-            "--private-key",
+            "--identity-seed",
             "00"
         ]))
         .is_err());
@@ -304,7 +322,7 @@ mod tests {
             "responder",
             "--prologue",
             "p",
-            "--private-key",
+            "--identity-seed",
             &"00".repeat(32),
             "--channel-id",
             ""
@@ -314,7 +332,7 @@ mod tests {
             "responder",
             "--prologue",
             "p",
-            "--private-key",
+            "--identity-seed",
             &"00".repeat(32),
             "--unknown",
             "x"
@@ -327,8 +345,8 @@ mod tests {
         let host = StaticIdentity::generate();
         let device = StaticIdentity::generate();
         let prologue = "whalerein/v1/channel|h|d|nego";
-        let mut initiator = NoiseSession::initiator(&device, prologue).unwrap();
-        let mut responder = NoiseSession::responder(&host, prologue).unwrap();
+        let mut initiator = HandshakeSession::initiator(&device, prologue).unwrap();
+        let mut responder = HandshakeSession::responder(&host, prologue).unwrap();
 
         let msg1 = initiator.write(b"hello").unwrap();
         assert_eq!(responder.read(&msg1).unwrap(), b"hello");
@@ -357,7 +375,7 @@ mod tests {
         Options {
             role,
             prologue: "whalerein-noise-unit-fixture".into(),
-            private_key: [0x11; 32],
+            identity_seed: [0x11; 32],
             channel_id: "fixture-channel".into(),
         }
     }
@@ -409,8 +427,8 @@ mod tests {
         )
         .is_err());
         let options = fixture_options(Role::Responder);
-        let identity = StaticIdentity::from_private_key(&options.private_key).unwrap();
-        let mut incomplete = NoiseSession::responder(&identity, &options.prologue).unwrap();
+        let identity = StaticIdentity::from_private_key(&options.identity_seed).unwrap();
+        let mut incomplete = HandshakeSession::responder(&identity, &options.prologue).unwrap();
         let channel = SecureChannel::from_split(([0u8; 32], [0u8; 32]), "c", "h", "d").unwrap();
         assert!(emit_ready(&mut Vec::new(), &channel, &mut incomplete, &options).is_err());
     }
@@ -445,10 +463,10 @@ mod tests {
     #[test]
     fn missing_empty_or_non_hex_required_options_are_rejected() {
         for values in [
-            vec!["responder", "--private-key", "11"],
+            vec!["responder", "--identity-seed", "11"],
             vec!["responder", "--prologue", ""],
             vec!["responder", "--prologue", "p"],
-            vec!["responder", "--prologue", "p", "--private-key", "zz"],
+            vec!["responder", "--prologue", "p", "--identity-seed", "zz"],
         ] {
             assert!(parse_args(args(&values)).is_err());
         }
@@ -484,8 +502,8 @@ mod tests {
         let identity = StaticIdentity::from_private_key(&[0x22; 32]).unwrap();
         let options = fixture_options(role);
         let mut session = match role {
-            Role::Initiator => NoiseSession::responder(&identity, &options.prologue).unwrap(),
-            Role::Responder => NoiseSession::initiator(&identity, &options.prologue).unwrap(),
+            Role::Initiator => HandshakeSession::responder(&identity, &options.prologue).unwrap(),
+            Role::Responder => HandshakeSession::initiator(&identity, &options.prologue).unwrap(),
         };
         match role {
             Role::Responder => {

@@ -29,7 +29,7 @@ func enrollCloudHost(t *testing.T, s *store.Store, workspace, hostID, revision, 
 	_, _, _, err := s.EnrollHost(ctx, operation, store.ExternalEnrollment{
 		HostID: hostID, WorkspaceID: workspace, EnrollmentRevision: revision,
 		State: "enrollment_pending", HostSigningPublicKey: bytes.Repeat([]byte{3}, 32),
-		HostNoisePublicKey: bytes.Repeat([]byte{1}, 32),
+		HostPqPublicKey: bytes.Repeat([]byte{1}, 32),
 	})
 	if err != nil {
 		t.Fatal(err)

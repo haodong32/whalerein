@@ -44,7 +44,7 @@ use crate::types::InstanceIdentity;
 pub(crate) mod presence;
 
 /// Latest schema understood by this build.
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 10;
 
 /// Failure of the operational store.
 #[derive(Debug, thiserror::Error)]
@@ -687,6 +687,29 @@ CREATE TABLE IF NOT EXISTS installed_grant_generations (
 ";
 
 /// Append a SQLite suffix without replacing the database extension.
+const SCHEMA_V9: &str = "
+CREATE TABLE retained_transport_peers (
+    authority TEXT NOT NULL,
+    grant_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    public_key BLOB NOT NULL CHECK (length(public_key) = 1984),
+    PRIMARY KEY (authority, grant_id)
+);
+CREATE TRIGGER retain_deleted_transport_peer
+BEFORE DELETE ON transport_peers WHEN length(OLD.public_key) = 1984
+BEGIN
+    INSERT OR IGNORE INTO retained_transport_peers VALUES
+        (OLD.authority, OLD.grant_id, OLD.device_id, OLD.public_key);
+END;
+CREATE TRIGGER retain_replaced_transport_peer
+BEFORE UPDATE OF grant_id ON transport_peers
+WHEN OLD.grant_id <> NEW.grant_id AND length(OLD.public_key) = 1984
+BEGIN
+    INSERT OR IGNORE INTO retained_transport_peers VALUES
+        (OLD.authority, OLD.grant_id, OLD.device_id, OLD.public_key);
+END;
+";
+
 const SCHEMA_V7: &str = r#"
 CREATE TABLE agents (
     authority_id TEXT NOT NULL,
@@ -943,6 +966,12 @@ impl Store {
             if found < 8 {
                 presence::migrate(&tx)?;
             }
+            if found < 9 {
+                tx.execute_batch(SCHEMA_V9)?;
+            }
+            if found < 10 {
+                presence::migrate_hybrid_claims(&tx)?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -1127,6 +1156,27 @@ impl Store {
                  WHERE authority = ?1 AND device_id = ?2",
                 params![authority, device_id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn self_status_peer(
+        &self,
+        authority: &str,
+        device_id: &str,
+        grant_id: &str,
+    ) -> StoreResult<Option<Vec<u8>>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT public_key FROM transport_peers
+             WHERE authority = ?1 AND device_id = ?2 AND grant_id = ?3
+             UNION ALL
+             SELECT public_key FROM retained_transport_peers
+             WHERE authority = ?1 AND device_id = ?2 AND grant_id = ?3
+             LIMIT 1",
+                params![authority, device_id, grant_id],
+                |row| row.get(0),
             )
             .optional()?)
     }

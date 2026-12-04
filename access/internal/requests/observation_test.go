@@ -92,7 +92,7 @@ func TestDurableCommandReconnectKeepsIdentityAndAttempt(t *testing.T) {
 	row.ForwardAttempts = 1
 	f.store.rows["req-1"] = row
 
-	result := &whalereinv1.HostResult{
+	result := &whalereinv1.HostResult{ProtocolVersion: 1,
 		RequestId: "req-1", HostId: "h1", DeviceId: "d1", CommandId: "cmd-1",
 		PayloadDigest: []byte("digest"), Status: whalereinv1.OnlineStatus_succeeded,
 		ResultBody: []byte("answer"), RelayVersion: RelayEpoch,
@@ -204,7 +204,7 @@ func TestDurableCommandLateResultStaysLate(t *testing.T) {
 	apply := false
 	f.store.applyResult = &apply
 	f.now = f.now.Add(6 * time.Minute)
-	result := &whalereinv1.HostResult{
+	result := &whalereinv1.HostResult{ProtocolVersion: 1,
 		RequestId: "req-1", HostId: "h1", DeviceId: "d1", CommandId: "cmd-1",
 		PayloadDigest: []byte("digest"), Status: whalereinv1.OnlineStatus_succeeded,
 		ResultBody: []byte("late answer"), RelayVersion: RelayEpoch,

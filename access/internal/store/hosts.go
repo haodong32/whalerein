@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"github.com/jackc/pgx/v5"
+	"github.com/whalerein/whalerein/crypto/identity"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/proto/v1/routeproof"
 	"google.golang.org/protobuf/proto"
@@ -137,15 +137,15 @@ func validHostDirectoryText(value string, maxBytes int) bool {
 	return true
 }
 
-// SetHostAuthorizationKey stores the host Ed25519 public key once.
-// A different key presented later is ignored. A missing host returns ErrNotFound.
+// SetHostAuthorizationKey stores the hybrid Host identity once.
+// A different key presented later is rejected. A missing host returns ErrNotFound.
 func (s *Store) SetHostAuthorizationKey(ctx context.Context, hostID string, publicKey []byte) error {
-	if hostID == "" || len(publicKey) != 32 {
+	if hostID == "" || len(publicKey) != identity.PublicKeySize {
 		return fmt.Errorf("set host authorization key: %w", ErrNotFound)
 	}
 	cmd, err := s.db.Exec(ctx, `
-		UPDATE hosts SET authorization_public_key = $2
-		WHERE host_id = $1 AND authorization_public_key IS NULL`, hostID, publicKey)
+		UPDATE hosts SET hybrid_authorization_public_key = $2
+		WHERE host_id = $1 AND hybrid_authorization_public_key IS NULL`, hostID, publicKey)
 	if err != nil {
 		return fmt.Errorf("set host authorization key: %w", err)
 	}
@@ -154,24 +154,27 @@ func (s *Store) SetHostAuthorizationKey(ctx context.Context, hostID string, publ
 	}
 	var existing []byte
 	err = s.db.QueryRow(ctx, `
-		SELECT authorization_public_key FROM hosts WHERE host_id = $1`, hostID).Scan(&existing)
+		SELECT hybrid_authorization_public_key FROM hosts WHERE host_id = $1`, hostID).Scan(&existing)
 	if err != nil {
 		if errors.Is(wrapRequestScan(err), ErrNotFound) {
 			return ErrNotFound
 		}
 		return fmt.Errorf("read host authorization key: %w", err)
 	}
+	if !bytes.Equal(existing, publicKey) {
+		return ErrConflict
+	}
 	return nil
 }
 
-// HostAuthorizationKey returns the registered Ed25519 public key.
+// HostAuthorizationKey returns the registered hybrid identity.
 // A missing host or a host that has not registered a key returns ErrNotFound.
 func (s *Store) HostAuthorizationKey(ctx context.Context, hostID string) ([]byte, error) {
 	var key []byte
 	// A removed or disabled enrollment must not keep acting through the legacy
 	// Host signature key. Standalone hosts have no external enrollment row.
 	err := s.db.QueryRow(ctx, `
-		SELECT h.authorization_public_key FROM hosts h
+		SELECT h.hybrid_authorization_public_key FROM hosts h
 		WHERE h.host_id = $1
 		  AND (
 			NOT EXISTS (SELECT 1 FROM external_enrollments e WHERE e.host_id = h.host_id)
@@ -187,7 +190,7 @@ func (s *Store) HostAuthorizationKey(ctx context.Context, hostID string) ([]byte
 		}
 		return nil, fmt.Errorf("read host authorization key: %w", err)
 	}
-	if len(key) != 32 {
+	if len(key) != identity.PublicKeySize {
 		return nil, ErrNotFound
 	}
 	return key, nil
@@ -673,15 +676,14 @@ func commitPairing(ctx context.Context, begin func(context.Context) (pgx.Tx, err
 		if notice == nil || proto.Unmarshal(operation.FinishResponse, &response) != nil || proto.Unmarshal(notice.Body, &claim) != nil ||
 			response.DeviceToken != "" || len(operation.FinishHash) != 32 || response.ClaimId != operation.ClaimID ||
 			claim.ClaimId != operation.ClaimID || response.HostId != hostID || response.DeviceId != deviceID ||
-			response.Phase != whalereinv1.PairingPhase_PAIRING_PHASE_FINISH || len(response.DevicePublicKey) != 32 ||
+			response.Phase != whalereinv1.PairingPhase_PAIRING_PHASE_FINISH || identity.PublicKey(response.DevicePublicKey, response.DevicePqPublicKey) == nil ||
 			claim.Phase != whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT || claim.DeviceId != deviceID ||
-			claim.TokenHash != "" || !bytes.Equal(claim.DevicePublicKey, response.DevicePublicKey) ||
+			claim.TokenHash != "" || !bytes.Equal(claim.DevicePublicKey, response.DevicePublicKey) || !bytes.Equal(claim.DevicePqPublicKey, response.DevicePqPublicKey) ||
 			notice.RequestId == "" || notice.ExpiresAtUnixMs <= at.UnixMilli() || claim.ExpiresAtUnixMs < notice.ExpiresAtUnixMs ||
 			notice.ProtocolVersion == 0 || notice.ProtocolVersion != response.ProtocolVersion {
 			return false, ErrConflict
 		}
-		keyHash := sha256.Sum256(response.DevicePublicKey)
-		if fingerprint != hex.EncodeToString(keyHash[:]) {
+		if fingerprint != identity.Fingerprint(identity.PublicKey(response.DevicePublicKey, response.DevicePqPublicKey)) {
 			return false, ErrConflict
 		}
 	}
@@ -767,7 +769,7 @@ func commitPairing(ctx context.Context, begin func(context.Context) (pgx.Tx, err
 			return false, ErrConflict
 		}
 		_, err = tx.Exec(ctx, `INSERT INTO pairing_outcomes(claim_id,token_hash,host_id,device_id,finish_hash,grant_generation,auth_hash,commit_request_id,device_public_key,protocol_version,commit_binding_verified)
-		  VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,true)`, op.ClaimID, tokenHash, hostID, deviceID, op.FinishHash, generation, authHash, notice.RequestId, response.DevicePublicKey, response.ProtocolVersion)
+		  VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,true)`, op.ClaimID, tokenHash, hostID, deviceID, op.FinishHash, generation, authHash, notice.RequestId, identity.PublicKey(response.DevicePublicKey, response.DevicePqPublicKey), response.ProtocolVersion)
 		if err != nil {
 			return false, err
 		}

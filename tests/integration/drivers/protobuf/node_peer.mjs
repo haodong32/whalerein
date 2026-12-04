@@ -16,10 +16,10 @@ import assert from 'node:assert'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, '../../../..')
-const require = createRequire(resolve(root, 'host/runtime/package.json'))
+const require = createRequire(resolve(root, 'package.json'))
 const protobuf = require('protobufjs')
 
-const descriptorPath = resolve(root, 'host/runtime/src/generated/whalerein.json')
+const descriptorPath = resolve(root, 'proto/v1/bindings/js/whalerein.json')
 const protoPath = resolve(root, 'proto/v1/whalerein.proto')
 
 function loadRoot() {

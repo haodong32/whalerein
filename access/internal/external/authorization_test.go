@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"github.com/whalerein/whalerein/crypto/identity"
 	"strings"
 	"testing"
 	"time"
@@ -167,7 +168,7 @@ func enrollmentFixtureWithKey(t *testing.T) (issuer, *whalereinv1.ExternalAuthor
 	if err != nil {
 		t.Fatal(err)
 	}
-	noisePublic := make([]byte, 32)
+	noisePublic := make([]byte, identity.PQPublicKeySize)
 	if _, err := rand.Read(noisePublic); err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +183,7 @@ func enrollmentFixtureWithKey(t *testing.T) (issuer, *whalereinv1.ExternalAuthor
 		OperationId:          "op-1",
 		HostId:               "host-1",
 		HostSigningPublicKey: signingPublic,
-		HostNoisePublicKey:   noisePublic,
+		HostPqPublicKey:      noisePublic,
 	}
 	request.ProofSignature = ed25519.Sign(signingPrivate, []byte(ProofInput(auth, "op-1", signingPublic)))
 	return signer, auth, request, signingPrivate
@@ -237,7 +238,7 @@ func TestHostProofRejectsMismatchedIdentifierAndKeySizes(t *testing.T) {
 			r.HostSigningPublicKey = r.HostSigningPublicKey[:16]
 		},
 		"short noise key": func(r *whalereinv1.HostEnrollmentRequest) {
-			r.HostNoisePublicKey = r.HostNoisePublicKey[:16]
+			r.HostPqPublicKey = r.HostPqPublicKey[:16]
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -253,12 +254,12 @@ func TestHostProofRejectsMismatchedIdentifierAndKeySizes(t *testing.T) {
 func TestDigestBindsBothKeys(t *testing.T) {
 	_, _, request := enrollmentFixture(t)
 	first := Digest(request)
-	original := append([]byte(nil), request.HostNoisePublicKey...)
-	request.HostNoisePublicKey[0] ^= 0xff
+	original := append([]byte(nil), request.HostPqPublicKey...)
+	request.HostPqPublicKey[0] ^= 0xff
 	if string(Digest(request)) == string(first) {
 		t.Fatal("changing the Noise key must change the digest")
 	}
-	request.HostNoisePublicKey = original
+	request.HostPqPublicKey = original
 	if string(Digest(request)) != string(first) {
 		t.Fatal("the digest must be stable for the same payload")
 	}
@@ -325,7 +326,7 @@ func TestProofInputIsStableAndBase64URL(t *testing.T) {
 // enrollmentKeyPair returns one X25519-sized Noise key for a replacement case.
 func enrollmentKeyPair(t *testing.T) ([]byte, ed25519.PrivateKey, error) {
 	t.Helper()
-	noise := make([]byte, 32)
+	noise := make([]byte, identity.PQPublicKeySize)
 	if _, err := rand.Read(noise); err != nil {
 		t.Fatal(err)
 	}

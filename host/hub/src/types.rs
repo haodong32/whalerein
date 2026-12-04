@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 /// Routed-source wire protocol shipped with this Hub.
-pub const CURRENT_PROTOCOL_VERSION: u32 = 2;
+pub const CURRENT_PROTOCOL_VERSION: u32 = whalerein_proto::PROTOCOL_VERSION;
 
 /// Approval digest domain for public approval/session identifiers.
 pub const APPROVAL_DIGEST_DOMAIN: &str = "whalerein/v2/approval";

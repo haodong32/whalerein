@@ -366,7 +366,7 @@ impl Core {
             || pending.finish.phase != PairingPhase::Finish as i32
             || !pending.finish.confirmed
             || pending.finish.device_token.is_empty()
-            || pending.device_public_key.len() != 32
+            || pending.device_public_key.len() != whalerein_crypto::HYBRID_PUBLIC_KEY_LEN
         {
             return Err(CoreError::Security(
                 "invalid pending pairing binding".into(),
@@ -591,7 +591,7 @@ impl Core {
             || reply.device_id != identity.device_id
             || reply.device_token != pending.finish.device_token
             || reply.protocol_version != whalerein_proto::PROTOCOL_VERSION
-            || reply.device_public_key != pending.device_public_key
+            || !crate::pairing::matches_device_key(&reply, &pending.device_public_key)
         {
             return Err(CoreError::Security(
                 "pairing recovery response mismatch".into(),
@@ -601,8 +601,7 @@ impl Core {
             return Err(crate::pairing::PairingError::InvalidGrantId.into());
         }
         self.record_pairing_confirmation_if_observed(&pending)?;
-        // An exact retry returns the same Host-owned grant identity; an empty
-        // answer from a legacy Host leaves the profile without one.
+        // An exact retry returns the same Host-owned grant identity.
         let mut persisted = pending.config;
         let host_id = persisted.host_id.clone();
         persisted.set_host_grant_id(&host_id, &reply.grant_id);

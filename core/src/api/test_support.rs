@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::pairing::{default_capabilities, PROTOCOL_VERSION};
 use crate::security::{
-    channel_prologue, pairing_prologue, NoiseSession, SecureChannel, StaticIdentity,
+    channel_prologue, pairing_prologue, HandshakeSession, SecureChannel, StaticIdentity,
 };
 use crate::util::{sha256, sha256_hex};
 use chacha20poly1305::aead::stream::EncryptorBE32;
@@ -589,8 +589,8 @@ pub struct FakeHost {
     pub settled_command_status: OnlineStatus,
     pub settled_error_code: Option<ErrorCode>,
     pub request_traces: Vec<String>,
-    pairing: Option<NoiseSession>,
-    pending_noise: Option<NoiseSession>,
+    pairing: Option<HandshakeSession>,
+    pending_noise: Option<HandshakeSession>,
     channel: Option<SecureChannel>,
     device_id: Option<String>,
     requests: HashMap<String, RequestState>,
@@ -911,7 +911,7 @@ impl FakeHost {
             attachment_open_error: None,
             attachment_open_calls: 0,
             attachment_open_delay_ms: 0,
-            attachment_streaming: false,
+            attachment_streaming: true,
             attachment_plaintext_sha256: None,
             attachment_truncate_ciphertext: None,
             attachment_relay_delay_ms: 0,
@@ -1013,7 +1013,9 @@ impl FakeHost {
                                 host_id: self.host_id.clone(),
                                 online: self.host_online,
                                 protocol_version: PROTOCOL_VERSION,
-                                fingerprint: sha256_hex(self.identity.public_key()),
+                                fingerprint: crate::security::fingerprint(
+                                    self.identity.public_key(),
+                                ),
                                 display_name: self.directory_display_name.clone(),
                                 agent_count: self
                                     .sources
@@ -1029,7 +1031,9 @@ impl FakeHost {
                                 host_id: "host-2".into(),
                                 online: self.extra_host_online,
                                 protocol_version: PROTOCOL_VERSION,
-                                fingerprint: sha256_hex(self.identity.public_key()),
+                                fingerprint: crate::security::fingerprint(
+                                    self.identity.public_key(),
+                                ),
                                 ..Default::default()
                             }))
                             .collect(),
@@ -1292,7 +1296,7 @@ impl FakeHost {
         match PairingPhase::try_from(claim.phase).unwrap_or_default() {
             PairingPhase::Hello => {
                 let prologue = pairing_prologue(&self.host_id, token_hash, &claim.claim_id);
-                let mut noise = match NoiseSession::responder(&self.identity, &prologue) {
+                let mut noise = match HandshakeSession::responder(&self.identity, &prologue) {
                     Ok(noise) => noise,
                     Err(_) => return error_response(500, ErrorCode::Internal, "noise failed"),
                 };
@@ -1323,8 +1327,9 @@ impl FakeHost {
                         host_id: self.host_id.clone(),
                         phase: PairingPhase::Hello as i32,
                         noise_message: message,
-                        host_public_key: self.identity.public_key().to_vec(),
-                        host_fingerprint: sha256_hex(self.identity.public_key()),
+                        host_public_key: self.identity.public_key()[..32].to_vec(),
+                        host_pq_public_key: self.identity.public_key()[32..].to_vec(),
+                        host_fingerprint: crate::security::fingerprint(self.identity.public_key()),
                         device_id: claim.device_id,
                         protocol_version: PROTOCOL_VERSION,
                         ..Default::default()
@@ -1353,7 +1358,8 @@ impl FakeHost {
                         phase: PairingPhase::Finish as i32,
                         device_id: claim.device_id,
                         device_token: claim.device_token.clone(),
-                        device_public_key: noise.remote_static().unwrap().to_vec(),
+                        device_public_key: noise.remote_static().unwrap()[..32].to_vec(),
+                        device_pq_public_key: noise.remote_static().unwrap()[32..].to_vec(),
                         protocol_version: PROTOCOL_VERSION,
                         grant_id: self.pair_grant_id.clone(),
                         status: whalerein_proto::PairingClaimStatus::Committed as i32,
@@ -1552,15 +1558,14 @@ impl FakeHost {
                 )
                 .map_err(|_| ErrorCode::Internal)?,
             );
-            #[cfg(test)]
             if let Some(channel) = self.channel.as_ref() {
                 channel.publish_state_for_test();
             }
             return Ok((OnlineStatus::Succeeded, Vec::new()));
         }
 
-        let mut noise =
-            NoiseSession::responder(&self.identity, &prologue).map_err(|_| ErrorCode::Internal)?;
+        let mut noise = HandshakeSession::responder(&self.identity, &prologue)
+            .map_err(|_| ErrorCode::Internal)?;
         let payload = noise
             .read(&request.body)
             .map_err(|_| ErrorCode::InvalidArgument)?;
@@ -3057,7 +3062,7 @@ impl FakeAccess {
 
     /// The fingerprint the pairing prompt shows for this Host.
     pub fn fingerprint(&self) -> String {
-        sha256_hex(self.host.lock().unwrap().identity.public_key())
+        crate::security::fingerprint(self.host.lock().unwrap().identity.public_key())
     }
 
     pub fn revoke(&self) {

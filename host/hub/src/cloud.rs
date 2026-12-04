@@ -137,12 +137,8 @@ impl CloudEnrollment {
         expected_workspace: &str,
     ) -> Result<BrokerCredential, CloudError> {
         let signing_key = self.identity.authorization_public_key();
-        let noise_key = self.identity.public_key();
-        let subject = format!(
-            "{}:{}",
-            self.config.host_id,
-            URL_SAFE_NO_PAD.encode(noise_key)
-        );
+        let pq_key = self.identity.pq_public_key();
+        let subject = format!("{}:{}", self.config.host_id, URL_SAFE_NO_PAD.encode(pq_key));
         let response = self
             .http
             .post(format!(
@@ -158,7 +154,7 @@ impl CloudEnrollment {
                 "hostId": self.config.host_id,
                 "displayName": self.config.display_name,
                 "hostSigningPublicKey": STANDARD.encode(signing_key),
-                "hostNoisePublicKey": STANDARD.encode(noise_key),
+                "hostPqPublicKey": STANDARD.encode(pq_key),
             }))
             .send()
             .await
@@ -205,7 +201,7 @@ impl CloudEnrollment {
             "whalerein/v1/host-proof-v1\n|{purpose}\n|{}\n|{subject}\n|{issued_at}\n|{nonce}",
             self.config.host_id
         );
-        let signature = URL_SAFE_NO_PAD.encode(self.identity.sign_authorization(text.as_bytes()));
+        let signature = URL_SAFE_NO_PAD.encode(self.identity.sign_external_proof(text.as_bytes()));
         let proof = json!({
             "hostId": self.config.host_id,
             "issuedAt": issued_at,
@@ -247,7 +243,7 @@ impl CloudEnrollment {
             ));
         }
         let signing_key = self.identity.authorization_public_key();
-        let noise_key = self.identity.public_key();
+        let pq_key = self.identity.pq_public_key();
         let keys = authorization["hostPublicKeys"].as_array().ok_or_else(|| {
             CloudError::Rejected("Host enrollment authorization is missing keys".into())
         })?;
@@ -256,7 +252,7 @@ impl CloudEnrollment {
             .filter_map(Value::as_str)
             .filter_map(|value| decode_base64(value).ok());
         let binds = |target: &[u8]| keys.clone().any(|value| value == target);
-        if !binds(&signing_key) || !binds(noise_key) {
+        if !binds(&signing_key) || !binds(pq_key) {
             return Err(CloudError::Rejected(
                 "Host enrollment authorization key mismatch".into(),
             ));
@@ -300,8 +296,8 @@ impl CloudEnrollment {
                     "operationId": operation_id,
                     "hostId": host_id,
                     "hostSigningPublicKey": STANDARD.encode(signing_key),
-                    "hostNoisePublicKey": STANDARD.encode(noise_key),
-                    "proofSignature": STANDARD.encode(self.identity.sign_authorization(proof.as_bytes())),
+                    "hostPqPublicKey": STANDARD.encode(pq_key),
+                    "proofSignature": STANDARD.encode(self.identity.sign_external_proof(proof.as_bytes())),
                 }))
         };
         let response = request.send().await.map_err(|_| CloudError::Network)?;
@@ -516,7 +512,7 @@ mod tests {
                 "expiresAtUnixMs": (now_unix_ms() + 60_000).to_string(),
                 "hostPublicKeys": [
                     STANDARD.encode(identity.authorization_public_key()),
-                    STANDARD.encode(identity.public_key()),
+                    STANDARD.encode(identity.pq_public_key()),
                 ],
                 "nonce": STANDARD.encode([251, 255]),
             },
@@ -554,7 +550,10 @@ mod tests {
                 request.line,
                 "POST /api/hosts/enroll-authorization HTTP/1.1\r\n"
             );
-            let subject = format!("{HOST}:{}", URL_SAFE_NO_PAD.encode(identity.public_key()));
+            let subject = format!(
+                "{HOST}:{}",
+                URL_SAFE_NO_PAD.encode(identity.pq_public_key())
+            );
             assert_eq!(request.headers["authorization"], format!("Bearer {BEARER}"));
             verify_proof(&request, &identity, "enroll_authorization", &subject);
             let body: Value = serde_json::from_slice(&request.body).unwrap();
@@ -564,7 +563,7 @@ mod tests {
                     "hostId": HOST,
                     "displayName": "Local desktop",
                     "hostSigningPublicKey": STANDARD.encode(identity.authorization_public_key()),
-                    "hostNoisePublicKey": STANDARD.encode(identity.public_key()),
+                    "hostPqPublicKey": STANDARD.encode(identity.pq_public_key()),
                 })
             );
             let authorization = authorization(&cloud_origin, &identity);
@@ -583,8 +582,8 @@ mod tests {
                 STANDARD.encode(identity.authorization_public_key())
             );
             assert_eq!(
-                body["hostNoisePublicKey"],
-                STANDARD.encode(identity.public_key())
+                body["hostPqPublicKey"],
+                STANDARD.encode(identity.pq_public_key())
             );
             let key = URL_SAFE_NO_PAD.encode(identity.authorization_public_key());
             let canonical =

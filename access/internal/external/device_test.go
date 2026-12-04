@@ -3,9 +3,8 @@ package external
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
+	"github.com/whalerein/whalerein/crypto/identity"
 	"testing"
 	"time"
 
@@ -102,7 +101,7 @@ func TestCloudDevicePairingValidatesScopeBeforeNoise(t *testing.T) {
 	a.OperationId = "device-pairing-operation"
 	a.EnrollmentRevision = "1"
 	a.DeviceId = "new-device"
-	a.DevicePublicKeys = [][]byte{bytes.Repeat([]byte{0x23}, 32)}
+	a.DevicePublicKeys = [][]byte{bytes.Repeat([]byte{0x23}, identity.PublicKeySize)}
 	claim := &whalereinv1.PairingClaimRequest{ClaimId: a.OperationId, DeviceId: a.DeviceId}
 	for _, tc := range []struct {
 		name string
@@ -138,7 +137,7 @@ func TestCloudDevicePairingValidatesScopeBeforeNoise(t *testing.T) {
 		t.Fatal(err)
 	}
 	scope := deviceClaim.scope
-	if scope == nil || scope.OperationID != a.OperationId || !bytes.Equal(scope.HostKey, req.HostNoisePublicKey) ||
+	if scope == nil || scope.OperationID != a.OperationId || !bytes.Equal(scope.HostKey, identity.PublicKey(req.HostSigningPublicKey, req.HostPqPublicKey)) ||
 		!bytes.Equal(scope.DeviceKey, a.DevicePublicKeys[0]) {
 		t.Fatal("Noise scope lost identity bindings")
 	}
@@ -278,14 +277,14 @@ func TestManagedPairingRequiresMatchingSessionPermission(t *testing.T) {
 	a := proto.Clone(req.Authorization).(*whalereinv1.ExternalAuthorization)
 	a.Purpose, a.AuthorizationId, a.OperationId = PurposeDevicePairing, "auth", "operation"
 	a.EnrollmentRevision, a.Precondition, a.DeviceId = "1", "original-session", "device"
-	a.DevicePublicKeys = [][]byte{make([]byte, 32)}
+	a.DevicePublicKeys = [][]byte{make([]byte, identity.PublicKeySize)}
 	claim := &whalereinv1.PairingClaimRequest{ClaimId: a.OperationId, DeviceId: a.DeviceId}
 	a = h.signer.authorize(t, a)
 	const token = "regional fixture token"
-	fingerprint := sha256.Sum256(a.DevicePublicKeys[0])
+	fingerprint := identity.Fingerprint(a.DevicePublicKeys[0])
 	permission := store.DeviceSession{
 		ID: a.Precondition, DeviceID: a.DeviceId, AuthorityRevision: "serving",
-		WorkspaceID: a.WorkspaceId, RegionID: a.RegionId, KeyFingerprint: hex.EncodeToString(fingerprint[:]),
+		WorkspaceID: a.WorkspaceId, RegionID: a.RegionId, KeyFingerprint: fingerprint,
 		CredentialHash: HashBytes([]byte(token)),
 	}
 	h.service.trust.SessionAuthorityRevision = "serving"

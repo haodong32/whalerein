@@ -236,9 +236,9 @@ impl HostRouter {
             }
             PairingPhase::Authorize => {
                 pending.token_hash == claim.token_hash
-                    && pending.public_key == claim.device_public_key
+                    && pending.public_key == super::claim_public_key(claim)
             }
-            PairingPhase::Commit => pending.public_key == claim.device_public_key,
+            PairingPhase::Commit => pending.public_key == super::claim_public_key(claim),
             _ => false,
         };
         if !bound || !proof {
@@ -326,10 +326,12 @@ impl HostRouter {
         );
         let mut result = self.reply_empty(request, OnlineStatus::Succeeded);
         result.result_body = PairingClaimResult {
-            host_public_key: self.identity.public_key().to_vec(),
+            host_public_key: self.identity.authorization_public_key().to_vec(),
+            host_pq_public_key: self.identity.pq_public_key().to_vec(),
             host_fingerprint: self.fingerprint(),
             device_id: claim.device_id.clone(),
-            device_public_key: claim.public_key.clone(),
+            device_public_key: claim.public_key.get(..32).unwrap_or_default().to_vec(),
+            device_pq_public_key: claim.public_key.get(32..).unwrap_or_default().to_vec(),
             device_auth_hash: claim.auth_hash.clone(),
             grant_id: if authorized {
                 claim.grant_id.clone()

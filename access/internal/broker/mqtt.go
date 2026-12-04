@@ -532,7 +532,8 @@ func (s *pahoSession) Close() error {
 
 func tlsConfigFor(caFile string, insecure bool, serverName string) (*tls.Config, error) {
 	cfg := &tls.Config{ // #nosec G402 -- insecure is an explicit local/test config switch.
-		MinVersion:         tls.VersionTLS12,
+		MinVersion:         tls.VersionTLS13,
+		CurvePreferences:   []tls.CurveID{tls.X25519MLKEM768},
 		ServerName:         serverName,
 		InsecureSkipVerify: insecure,
 	}

@@ -24,8 +24,8 @@ struct CloudPairing {
     #[serde(default)]
     session_id: Option<String>,
     device: String,
-    device_public_key: [u8; 32],
-    ephemeral: [u8; 32],
+    device_public_key: Vec<u8>,
+    ephemeral_seed: [u8; 32],
     device_nonce: String,
     device_token: String,
     marker: Option<String>,
@@ -46,7 +46,7 @@ struct PairingRoute {
 struct AuthorizePairing<'a> {
     operation_id: &'a str,
     device_id: &'a str,
-    device_noise_key: String,
+    device_identity_key: String,
 }
 
 #[derive(Deserialize)]
@@ -55,7 +55,7 @@ struct AuthorizedPairing {
     operation_id: String,
     authorization: ExternalAuthorization,
     route: AuthorizedRoute,
-    host_noise_public_key: String,
+    host_identity_key: String,
 }
 
 #[derive(Deserialize)]
@@ -284,8 +284,8 @@ impl Core {
             host: host_id.to_owned(),
             session_id: self.cloud_session_id()?,
             device: identity.device_id.clone(),
-            device_public_key: *identity.key.public_key(),
-            ephemeral: crate::util::random_bytes(32)
+            device_public_key: identity.key.public_key().to_vec(),
+            ephemeral_seed: crate::util::random_bytes(32)
                 .try_into()
                 .expect("32 random bytes"),
             device_nonce: crate::util::random_id(16),
@@ -563,7 +563,7 @@ impl Core {
         mut operation: CloudPairing,
     ) -> CoreResult<PairingOutcome> {
         if identity.device_id != operation.device
-            || identity.key.public_key() != &operation.device_public_key
+            || identity.key.public_key().as_slice() != operation.device_public_key.as_slice()
         {
             return Err(CoreError::Conflict(
                 "pairing operation belongs to a different Device".into(),
@@ -597,7 +597,7 @@ impl Core {
                 &AuthorizePairing {
                     operation_id: &operation.id,
                     device_id: &operation.device,
-                    device_noise_key: URL_SAFE_NO_PAD.encode(operation.device_public_key),
+                    device_identity_key: URL_SAFE_NO_PAD.encode(&operation.device_public_key),
                 },
                 operation.session_id.as_deref(),
             )
@@ -656,7 +656,7 @@ impl Core {
                 &identity.key,
                 PairingReplay {
                     claim_id: &operation.id,
-                    ephemeral: &operation.ephemeral,
+                    ephemeral_seed: &operation.ephemeral_seed,
                     device_nonce: &operation.device_nonce,
                     device_token: &operation.device_token,
                 },
@@ -690,14 +690,13 @@ impl Core {
             || reply.device_token != finish.device_token
             || reply.phase != PairingPhase::Finish as i32
             || reply.protocol_version != whalerein_proto::PROTOCOL_VERSION
-            || reply.device_public_key != operation.device_public_key
+            || !crate::pairing::matches_device_key(&reply, &operation.device_public_key)
         {
             return Err(CoreError::Security(
                 "Cloud pairing completion scope mismatch".into(),
             ));
         }
-        // An empty value is a legacy Host that owns no grant identity; a new
-        // Host always returns the committed opaque id.
+        // The Host must return its committed opaque grant identity.
         if !crate::pairing::is_valid_host_grant_id(&reply.grant_id) {
             return Err(crate::pairing::PairingError::InvalidGrantId.into());
         }
@@ -869,7 +868,7 @@ impl Core {
             .and_then(|manifest| manifest.account)
             .ok_or(CoreError::Unauthorized)?;
         let host_key = URL_SAFE_NO_PAD
-            .decode(&response.host_noise_public_key)
+            .decode(&response.host_identity_key)
             .map_err(|_| invalid())?;
         let url = &response.route.access_origin;
         if response.operation_id != operation.id
@@ -888,8 +887,16 @@ impl Core {
                     .and_then(|value| Url::parse(value).ok())
             || Url::parse(&auth.audience).ok().as_ref() != Some(url)
             || auth.device_public_keys.as_slice() != [operation.device_public_key.to_vec()]
-            || host_key.len() != 32
-            || !auth.host_public_keys.contains(&host_key)
+            || host_key.len() != whalerein_crypto::HYBRID_PUBLIC_KEY_LEN
+            || auth.host_public_keys.len() != 2
+            || !auth
+                .host_public_keys
+                .iter()
+                .any(|key| key.as_slice() == &host_key[..32])
+            || !auth
+                .host_public_keys
+                .iter()
+                .any(|key| key.as_slice() == &host_key[32..])
             || url.scheme() != "https"
             || url.host_str().is_none()
             || !url.username().is_empty()
@@ -909,7 +916,7 @@ impl Core {
             ));
         }
         let host_key_hex = hex::encode(&host_key);
-        let device_key_hex = hex::encode(operation.device_public_key);
+        let device_key_hex = hex::encode(&operation.device_public_key);
         let fields = [
             auth.issuer.as_str(),
             &auth.audience,
@@ -967,11 +974,11 @@ impl Core {
 }
 
 fn pending_pairing_secret(operation_id: &str) -> String {
-    format!("cloud-pairing-pending:{operation_id}")
+    format!("cloud-pairing-v1-pending:{operation_id}")
 }
 
 fn pairing_receipt(operation_id: &str) -> String {
-    format!("cloud-pairing-receipt:{operation_id}")
+    format!("cloud-pairing-v1-receipt:{operation_id}")
 }
 
 pub(super) fn valid_operation_id(operation_id: &str) -> bool {
@@ -1095,8 +1102,8 @@ mod tests {
                 host: "pending-fixture-host".into(),
                 session_id: None,
                 device: identity.device_id.clone(),
-                device_public_key: *identity.key.public_key(),
-                ephemeral: crate::util::random_bytes(32).try_into().unwrap(),
+                device_public_key: identity.key.public_key().to_vec(),
+                ephemeral_seed: crate::util::random_bytes(32).try_into().unwrap(),
                 device_nonce: crate::util::random_id(16),
                 device_token: URL_SAFE_NO_PAD.encode(crate::util::random_bytes(32)),
                 marker: None,
@@ -1185,8 +1192,8 @@ mod tests {
             host: "host-fixture".into(),
             session_id: None,
             device: identity.device_id.clone(),
-            device_public_key: *identity.key.public_key(),
-            ephemeral: crate::util::random_bytes(32).try_into().unwrap(),
+            device_public_key: identity.key.public_key().to_vec(),
+            ephemeral_seed: crate::util::random_bytes(32).try_into().unwrap(),
             device_nonce: crate::util::random_id(16),
             device_token: URL_SAFE_NO_PAD.encode(crate::util::random_bytes(32)),
             marker: None,
@@ -1216,7 +1223,7 @@ mod tests {
                 region: "region-fixture".into(),
                 access_origin: Url::parse("https://access.fixture.test").unwrap(),
             },
-            host_noise_public_key: URL_SAFE_NO_PAD.encode(host_key.public_key()),
+            host_identity_key: URL_SAFE_NO_PAD.encode(host_key.public_key()),
         };
         let route = core
             .validate_cloud_pairing(&operation, &authorized)
@@ -1239,7 +1246,7 @@ mod tests {
                 &identity.key,
                 PairingReplay {
                     claim_id: &operation.id,
-                    ephemeral: &operation.ephemeral,
+                    ephemeral_seed: &operation.ephemeral_seed,
                     device_nonce: &operation.device_nonce,
                     device_token: &operation.device_token,
                 },

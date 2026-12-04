@@ -1,6 +1,12 @@
 [[projects]]
-id = "core"
+id = "crypto"
 depends_on = ["proto"]
+path = "crates/whalerein-crypto"
+kind = "rust"
+
+[[projects]]
+id = "core"
+depends_on = ["proto", "crypto"]
 path = "core"
 kind = "rust"
 
@@ -25,7 +31,7 @@ role = "bindings"
 
 [[projects]]
 id = "noise-peer"
-depends_on = ["core"]
+depends_on = ["core", "crypto"]
 path = "tools/noise-peer"
 kind = "rust"
 role = "tool"
@@ -41,6 +47,7 @@ kind = "kotlin"
 
 [[projects]]
 id = "hub"
+depends_on = ["proto", "crypto"]
 path = "host/hub"
 kind = "rust"
 
@@ -81,19 +88,8 @@ kind = "node"
 id = "access"
 path = "."
 kind = "go"
-sources = ["access", "proto/v1/bindings/go"]
+sources = ["access", "proto/v1/bindings/go", "crypto/identity", "proto/v1/routeproof"]
 binary = "./access/cmd/server"
-
-[[projects]]
-id = "host"
-path = "host/runtime"
-kind = "node"
-
-[[projects]]
-id = "dsh"
-depends_on = ["host"]
-path = "host/dsh"
-kind = "node"
 
 [[projects]]
 id = "repo"

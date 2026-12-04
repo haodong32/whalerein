@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/whalerein/whalerein/crypto/identity"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 )
 
@@ -203,12 +204,12 @@ func VerifyHostProof(
 	}
 	approved := auth.GetHostPublicKeys()
 	signing := request.GetHostSigningPublicKey()
-	noise := request.GetHostNoisePublicKey()
+	noise := request.GetHostPqPublicKey()
 	if len(signing) != ed25519.PublicKeySize {
 		return fmt.Errorf("%w: the signing key is not an Ed25519 public key", ErrAuthorizationMismatch)
 	}
-	if len(noise) != 32 {
-		return fmt.Errorf("%w: the Noise key is not a 32-byte X25519 key", ErrAuthorizationMismatch)
+	if len(noise) != identity.PQPublicKeySize {
+		return fmt.Errorf("%w: invalid ML-DSA-65 public key", ErrAuthorizationMismatch)
 	}
 	if len(approved) != 2 || !contains(approved, signing) || !contains(approved, noise) {
 		return fmt.Errorf("%w: the asserted keys are not the approved pair", ErrAuthorizationMismatch)
@@ -226,7 +227,7 @@ func Digest(request *whalereinv1.HostEnrollmentRequest) []byte {
 	hasher := sha256.New()
 	for _, part := range [][]byte{
 		request.GetHostSigningPublicKey(),
-		request.GetHostNoisePublicKey(),
+		request.GetHostPqPublicKey(),
 	} {
 		var length [4]byte
 		binary.BigEndian.PutUint32(length[:], uint32(len(part)))

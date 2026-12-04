@@ -3,12 +3,12 @@ package store
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/whalerein/whalerein/access/internal/config"
+	"github.com/whalerein/whalerein/crypto/identity"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"google.golang.org/protobuf/proto"
 )
@@ -226,13 +226,12 @@ func verifyPersistedCommitTx(ctx context.Context, tx pgx.Tx, claimID, hostID, de
 		return false, err
 	}
 	var claim whalereinv1.PairingClaim
-	if proto.Unmarshal(body, &claim) != nil || len(publicKey) != 32 || protocol == 0 || requestProtocol != protocol || !requestExpires.After(requestCreated) {
+	if proto.Unmarshal(body, &claim) != nil || len(publicKey) != identity.PublicKeySize || protocol != config.MinSupportedProtocolVersion || requestProtocol != protocol || !requestExpires.After(requestCreated) {
 		return false, nil
 	}
-	keyHash := sha256.Sum256(publicKey)
 	return claim.Phase == whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT && claim.ClaimId == claimID &&
 		claim.DeviceId == deviceID && claim.TokenHash == "" && claim.GrantGeneration == generation && claim.ExpiresAtUnixMs >= requestExpires.UnixMilli() &&
-		bytes.Equal(claim.DevicePublicKey, publicKey) && fingerprint == hex.EncodeToString(keyHash[:]), nil
+		bytes.Equal(identity.PublicKey(claim.DevicePublicKey, claim.DevicePqPublicKey), publicKey) && fingerprint == identity.Fingerprint(publicKey), nil
 }
 
 // A legacy confirmation requires the matching stored Host acknowledgement; a
@@ -248,7 +247,7 @@ func storedPairingAckTx(ctx context.Context, tx pgx.Tx, hostID, deviceID, reques
 		return time.Time{}, "", false, err
 	}
 	var ack whalereinv1.PairingClaimResult
-	if proto.Unmarshal(body, &ack) != nil || !ack.Authorized || ack.DeviceId != deviceID {
+	if proto.Unmarshal(body, &ack) != nil || !ack.Authorized || ack.DeviceId != deviceID || ack.GetGrantId() == "" {
 		return time.Time{}, "", false, nil
 	}
 	return received, ack.GetGrantId(), true, nil
@@ -283,25 +282,8 @@ func pairingOutcome(ctx context.Context, begin func(context.Context) (pgx.Tx, er
 	if err = load(); err != nil {
 		return out, wrapRequestScan(err)
 	}
-	// Legacy outcomes may have a retained FINISH response but no stored key.
-	// Bind only the verified key and COMMIT here; this does not assert a Host
-	// acknowledgement and permits safe replay while the outbox is available.
-	if !bindingVerified && out.Active && len(out.DevicePublicKey) == 0 && out.ProtocolVersion == 0 {
-		var created time.Time
-		lookupErr := tx.QueryRow(ctx, `SELECT created_at FROM requests WHERE request_id=$1 AND host_id=$2 AND device_id=$3 AND kind=$4`, requestID, out.HostID, deviceID, int32(whalereinv1.RequestKind_REQUEST_KIND_PAIRING_AUTHORIZE)).Scan(&created)
-		if lookupErr == nil {
-			bound, bindErr := confirmPairingHostTx(ctx, tx, claimID, out.HostID, deviceID, requestID, "", created, false)
-			if bindErr != nil && !errors.Is(bindErr, ErrNotFound) && !errors.Is(bindErr, ErrConflict) {
-				return out, bindErr
-			}
-			if bound {
-				if err = load(); err != nil {
-					return out, wrapRequestScan(err)
-				}
-			}
-		} else if !errors.Is(lookupErr, pgx.ErrNoRows) {
-			return out, lookupErr
-		}
+	if out.ProtocolVersion != config.MinSupportedProtocolVersion || len(out.DevicePublicKey) != identity.PublicKeySize {
+		return out, ErrConflict
 	}
 	if !bindingVerified {
 		bindingVerified, err = verifyPersistedCommitTx(ctx, tx, claimID, out.HostID, deviceID, requestID, out.DevicePublicKey, out.ProtocolVersion)
@@ -361,7 +343,7 @@ func pairingOutcome(ctx context.Context, begin func(context.Context) (pgx.Tx, er
 	if !bindingVerified || !confirmationVerified {
 		out.HostConfirmed = false
 	}
-	// Legacy rows may predate durable confirmation. Recover only a still-stored,
+	// For an interrupted commit, recover only a still-stored,
 	// valid Host acknowledgement whose original recorded time met its deadline.
 	if out.Active && !out.HostConfirmed {
 		received, ackGrantID, validAck, ackErr := storedPairingAckTx(ctx, tx, out.HostID, deviceID, requestID)
@@ -387,7 +369,7 @@ func pairingOutcome(ctx context.Context, begin func(context.Context) (pgx.Tx, er
 	return out, nil
 }
 
-// reconcilePairingOutcomes preserves any verifiable legacy Host ACK before
+// reconcilePairingOutcomes preserves the verifiable Host acknowledgement before
 // request-body or operation retention cleanup destroys its evidence.
 func (s *Store) reconcilePairingOutcomes(ctx context.Context, cutoff time.Time, operationCleanup bool) error {
 	return reconcilePairingOutcomes(ctx, s.poolQuery, s.poolBegin, s.PairingOutcome, cutoff, operationCleanup)
@@ -485,30 +467,14 @@ func confirmPairingHostTx(ctx context.Context, tx pgx.Tx, claimID, hostID, devic
 	if !active {
 		return false, nil
 	}
-	if len(publicKey) == 0 && protocol == 0 {
-		var encoded []byte
-		err = tx.QueryRow(ctx, `SELECT p.finish_response FROM pairing_operations p JOIN pairing_outcomes o ON o.claim_id=p.claim_id
-          WHERE p.claim_id=$1 AND p.host_id=$2 AND p.device_id=$3 AND p.commit_request_id=$4
-          AND p.token_hash=o.token_hash AND p.finish_hash=o.finish_hash AND p.grant_generation=o.grant_generation AND p.auth_hash=o.auth_hash`, claimID, hostID, deviceID, requestID).Scan(&encoded)
-		if err != nil {
-			return false, wrapRequestScan(err)
-		}
-		var response whalereinv1.PairingClaimResponse
-		if proto.Unmarshal(encoded, &response) != nil || response.ClaimId != claimID || response.HostId != hostID || response.DeviceId != deviceID || response.Phase != whalereinv1.PairingPhase_PAIRING_PHASE_FINISH || response.DeviceToken != "" || len(response.DevicePublicKey) != 32 || response.ProtocolVersion == 0 {
-			return false, ErrConflict
-		}
-		publicKey = response.DevicePublicKey
-		protocol = response.ProtocolVersion
-	}
-	if len(publicKey) != 32 || protocol == 0 {
+	if len(publicKey) != identity.PublicKeySize || protocol != config.MinSupportedProtocolVersion {
 		return false, ErrConflict
 	}
 	var deviceFingerprint string
 	if err = tx.QueryRow(ctx, `SELECT public_key_fingerprint FROM devices WHERE device_id=$1`, deviceID).Scan(&deviceFingerprint); err != nil {
 		return false, wrapRequestScan(err)
 	}
-	fingerprint := sha256.Sum256(publicKey)
-	if deviceFingerprint != hex.EncodeToString(fingerprint[:]) {
+	if deviceFingerprint != identity.Fingerprint(publicKey) {
 		return false, ErrConflict
 	}
 	bound, err := verifyPersistedCommitTx(ctx, tx, claimID, hostID, deviceID, requestID, publicKey, protocol)

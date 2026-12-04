@@ -29,6 +29,7 @@ use tokio::sync::mpsc;
 
 use prost::Message as _;
 use sha2::Digest as _;
+use whalerein_crypto::{IncomingHello, Responder, HYBRID_PUBLIC_KEY_LEN};
 use whalerein_proto::{
     request_payload, response_payload, ChannelHello, ChannelReady, EncryptedFrame, ErrorCode,
     HostRequest, HostResult, ListSessions, OnlineStatus, PairingFinish, Ping, Pong, RequestKind,
@@ -39,8 +40,7 @@ use whalerein_proto::{
 use super::access::{AccessError, VerifyOutcome};
 use super::attachment_metrics::{AttachmentMetrics, UploadFailureReason};
 use super::crypto::{
-    channel_prologue, request_aad, CryptoError, HostIdentity, NoiseSession, RequestAad,
-    SecureChannel,
+    channel_prologue, request_aad, CryptoError, HostIdentity, RequestAad, SecureChannel,
 };
 use crate::observe::health::{HealthProbe, HealthServer};
 use crate::observe::logging::{self, LogFields};
@@ -130,15 +130,15 @@ struct Pending {
     device: String,
     connection_ref: String,
     grant_id: String,
-    device_key: [u8; 32],
-    noise: NoiseSession,
+    device_key: [u8; HYBRID_PUBLIC_KEY_LEN],
+    handshake: Responder,
     expires_at_unix_ms: i64,
 }
 
 struct PairingPending {
     device: String,
     device_public_key: Vec<u8>,
-    noise: NoiseSession,
+    handshake: Responder,
     display_name: String,
     platform: String,
     token_hash: String,
@@ -169,17 +169,6 @@ pub struct CloudRoute {
     pub issuer: String,
     /// Access service origin the permit was issued for.
     pub audience: String,
-}
-
-pub struct CloudRouteProof {
-    pub generation: u64,
-    pub challenge: String,
-    pub signed_at_unix_ms: i64,
-    pub signature: Vec<u8>,
-    pub service: String,
-    pub environment: String,
-    pub signing_public_key: Vec<u8>,
-    pub noise_public_key: Vec<u8>,
 }
 
 /// One effective attachment object lifetime.
@@ -342,6 +331,20 @@ fn attachment_open_response(metadata: whalerein_proto::AttachmentMetadata) -> Re
             },
         )),
         ..Default::default()
+    }
+}
+
+fn claim_public_key(claim: &whalerein_proto::PairingClaim) -> Vec<u8> {
+    if claim.device_public_key.len() == 32
+        && claim.device_pq_public_key.len() == HYBRID_PUBLIC_KEY_LEN - 32
+    {
+        [
+            claim.device_public_key.as_slice(),
+            claim.device_pq_public_key.as_slice(),
+        ]
+        .concat()
+    } else {
+        Vec::new()
     }
 }
 
@@ -1398,24 +1401,6 @@ impl HostRouter {
         )
     }
 
-    pub fn cloud_route_proof(&self) -> Option<CloudRouteProof> {
-        let mut ready = whalerein_proto::HostReady::default();
-        self.sign_readiness(&mut ready);
-        if ready.route_generation == 0 {
-            return None;
-        }
-        Some(CloudRouteProof {
-            generation: ready.route_generation,
-            challenge: ready.route_challenge,
-            signed_at_unix_ms: ready.route_signed_at_unix_ms,
-            signature: ready.route_signature,
-            service: ready.route_service,
-            environment: ready.route_environment,
-            signing_public_key: ready.route_signing_public_key,
-            noise_public_key: ready.route_noise_public_key,
-        })
-    }
-
     pub(crate) fn sign_readiness(&self, ready: &mut whalerein_proto::HostReady) {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 
@@ -1471,8 +1456,9 @@ impl HostRouter {
         };
         ready.summary_at_unix_ms = summary_at;
         ready.route_signed_at_unix_ms = now;
-        ready.route_signing_public_key = self.identity.authorization_public_key().to_vec();
-        ready.route_noise_public_key = self.identity.public_key().to_vec();
+        ready.connected_at_unix_ms = now;
+        ready.identity_ed25519_public_key = self.identity.authorization_public_key().to_vec();
+        ready.identity_pq_public_key = self.identity.pq_public_key().to_vec();
         let message = format!(
             "whalerein/v1/host-route|attach|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             ready.route_service,
@@ -1482,7 +1468,7 @@ impl HostRouter {
             incarnation,
             ready.route_challenge,
             ready.route_generation,
-            URL_SAFE_NO_PAD.encode(&ready.route_noise_public_key),
+            URL_SAFE_NO_PAD.encode(&ready.identity_pq_public_key),
             now,
             URL_SAFE_NO_PAD.encode(&ready.authority_id),
             URL_SAFE_NO_PAD.encode(&ready.display_name),
@@ -1490,10 +1476,14 @@ impl HostRouter {
             ready.connected_clients,
             ready.summary_at_unix_ms,
         );
-        ready.route_signature = self
-            .identity
-            .sign_authorization(message.as_bytes())
-            .to_vec();
+        let message = if ready.route_closing {
+            message + "|closing"
+        } else {
+            message
+        };
+        let signature = self.identity.dual_signature(message.as_bytes());
+        ready.route_signature = signature.ed25519().to_vec();
+        ready.route_pq_signature = signature.ml_dsa65().to_vec();
     }
 
     /// Attach the transport publisher. Called once before the broker loop.
@@ -1535,11 +1525,6 @@ impl HostRouter {
         self.identity.fingerprint()
     }
 
-    /// Ed25519 key Access registers for Host-origin HTTP signatures.
-    pub fn authorization_public_key(&self) -> [u8; 32] {
-        self.identity.authorization_public_key()
-    }
-
     /// Install the pinned Cloud authority verification key before MQTT starts.
     pub fn set_authority_public_key(&self, key: [u8; 32]) {
         *self
@@ -1559,6 +1544,14 @@ impl HostRouter {
         let kind = RequestKind::try_from(request.kind).ok()?;
         if kind == RequestKind::AccessReady {
             return None;
+        }
+        if request.protocol_version != APPLICATION_PROTOCOL {
+            return Some(self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::ProtocolVersionIncompatible,
+                "application protocol mismatch",
+            ));
         }
         if request.relay_version != relay_version() {
             return Some(self.reply(
@@ -1599,7 +1592,8 @@ impl HostRouter {
             RequestKind::PairingAuthorize => Some(self.pairing(request).await),
             RequestKind::Authority => Some(self.authority(request)),
             RequestKind::SessionProof => Some(self.session_proof(request)),
-            RequestKind::SelfStatus | RequestKind::AccessReady => None,
+            RequestKind::SelfStatus => Some(self.self_status(&request)),
+            RequestKind::AccessReady => None,
             RequestKind::Unspecified => Some(self.reply(
                 &request,
                 OnlineStatus::Rejected,
@@ -1819,19 +1813,8 @@ impl HostRouter {
                     &claim.token_hash,
                     &claim.claim_id,
                 );
-                let mut noise = match self.identity.begin(&prologue) {
-                    Ok(noise) => noise,
-                    Err(_) => {
-                        return self.reply(
-                            &request,
-                            OnlineStatus::Rejected,
-                            ErrorCode::Internal,
-                            "pairing unavailable",
-                        )
-                    }
-                };
-                let payload = match noise.read(&claim.noise_message) {
-                    Ok(payload) => payload,
+                let incoming = match IncomingHello::parse(&prologue, &claim.noise_message) {
+                    Ok(incoming) => incoming,
                     Err(_) => {
                         return self.reply(
                             &request,
@@ -1841,7 +1824,7 @@ impl HostRouter {
                         )
                     }
                 };
-                let hello = match PairingHello::decode(payload.as_slice()) {
+                let hello = match PairingHello::decode(incoming.payload()) {
                     Ok(hello) => hello,
                     Err(_) => {
                         return self.reply(
@@ -1870,17 +1853,18 @@ impl HostRouter {
                     capabilities: Some(host_capabilities()),
                     host_nonce: hex::encode(crate::util::random_bytes(16)),
                 };
-                let message = match noise.write(&reply.encode_to_vec()) {
-                    Ok(message) => message,
-                    Err(_) => {
-                        return self.reply(
-                            &request,
-                            OnlineStatus::Rejected,
-                            ErrorCode::Internal,
-                            "pairing reply failed",
-                        )
-                    }
-                };
+                let (handshake, message) =
+                    match incoming.respond(self.identity.signing(), &reply.encode_to_vec()) {
+                        Ok(response) => response,
+                        Err(_) => {
+                            return self.reply(
+                                &request,
+                                OnlineStatus::Rejected,
+                                ErrorCode::Internal,
+                                "pairing reply failed",
+                            )
+                        }
+                    };
                 self.pairing_pending
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1888,8 +1872,8 @@ impl HostRouter {
                         claim.claim_id.clone(),
                         PairingPending {
                             device: claim.device_id.clone(),
-                            device_public_key: claim.device_public_key.clone(),
-                            noise,
+                            device_public_key: claim_public_key(&claim),
+                            handshake,
                             display_name: hello.display_name,
                             platform: hello.os,
                             token_hash: claim.token_hash.clone(),
@@ -1902,10 +1886,12 @@ impl HostRouter {
                     );
                 let result = PairingClaimResult {
                     noise_message: message,
-                    host_public_key: self.identity.public_key().to_vec(),
+                    host_public_key: self.identity.authorization_public_key().to_vec(),
+                    host_pq_public_key: self.identity.pq_public_key().to_vec(),
                     host_fingerprint: self.fingerprint(),
                     device_id: claim.device_id,
                     device_public_key: claim.device_public_key,
+                    device_pq_public_key: claim.device_pq_public_key,
                     authorized: false,
                     device_auth_hash: Vec::new(),
                     grant_id: String::new(),
@@ -1948,9 +1934,8 @@ impl HostRouter {
                         "pairing claim changed",
                     );
                 }
-                let mut noise = pending.noise;
-                let payload = match noise.read(&claim.noise_message) {
-                    Ok(payload) => payload,
+                let (session, payload) = match pending.handshake.finish(&claim.noise_message) {
+                    Ok(finish) => finish,
                     Err(_) => {
                         return self.reply(
                             &request,
@@ -1987,9 +1972,8 @@ impl HostRouter {
                         "host fingerprint not confirmed",
                     );
                 }
-                if !claim.device_auth_hash.is_empty()
-                    && (claim.device_auth_hash.len() != 32
-                        || claim.device_auth_hash.as_slice() != finish.device_auth_hash.as_slice())
+                if claim.device_auth_hash.len() != 32
+                    || claim.device_auth_hash.as_slice() != finish.device_auth_hash.as_slice()
                 {
                     return self.reply(
                         &request,
@@ -1998,17 +1982,7 @@ impl HostRouter {
                         "pairing credential binding mismatch",
                     );
                 }
-                let remote = match noise.remote_static() {
-                    Some(remote) => remote,
-                    None => {
-                        return self.reply(
-                            &request,
-                            OnlineStatus::Rejected,
-                            ErrorCode::Unauthorized,
-                            "pairing key missing",
-                        )
-                    }
-                };
+                let remote = session.peer.as_bytes();
                 if !pending.device_public_key.is_empty()
                     && remote.as_slice() != pending.device_public_key.as_slice()
                 {
@@ -2122,10 +2096,12 @@ impl HostRouter {
                     );
                 let result = PairingClaimResult {
                     noise_message: Vec::new(),
-                    host_public_key: self.identity.public_key().to_vec(),
+                    host_public_key: self.identity.authorization_public_key().to_vec(),
+                    host_pq_public_key: self.identity.pq_public_key().to_vec(),
                     host_fingerprint: self.fingerprint(),
                     device_id: claim.device_id,
-                    device_public_key: remote.to_vec(),
+                    device_public_key: session.peer.ed25519().to_vec(),
+                    device_pq_public_key: session.peer.ml_dsa65().to_vec(),
                     authorized: false,
                     device_auth_hash: finish.device_auth_hash,
                     grant_id: String::new(),
@@ -2177,8 +2153,7 @@ impl HostRouter {
         if completed.device != claim.device_id
             || (!claim.token_hash.is_empty() && completed.token_hash != claim.token_hash)
             || (completed.expires_at_unix_ms != 0 && completed.expires_at_unix_ms < now)
-            || (!claim.device_public_key.is_empty()
-                && claim.device_public_key != completed.device_public_key)
+            || claim_public_key(claim) != completed.device_public_key
         {
             return self.reply(
                 request,
@@ -2189,7 +2164,8 @@ impl HostRouter {
         }
         let result = whalerein_proto::PairingClaimResult {
             device_id: completed.device,
-            device_public_key: completed.device_public_key,
+            device_public_key: completed.device_public_key[..32].to_vec(),
+            device_pq_public_key: completed.device_public_key[32..].to_vec(),
             authorized: true,
             ..Default::default()
         };
@@ -2229,8 +2205,7 @@ impl HostRouter {
         if completed.device != claim.device_id
             || (!claim.token_hash.is_empty() && completed.token_hash != claim.token_hash)
             || (completed.expires_at_unix_ms != 0 && completed.expires_at_unix_ms < now)
-            || (!claim.device_public_key.is_empty()
-                && claim.device_public_key != completed.device_public_key)
+            || claim_public_key(claim) != completed.device_public_key
         {
             return self.reply(
                 request,
@@ -2250,17 +2225,18 @@ impl HostRouter {
                 )
             }
         };
-        let key: [u8; 32] = match completed.device_public_key.as_slice().try_into() {
-            Ok(key) => key,
-            Err(_) => {
-                return self.reply(
-                    request,
-                    OnlineStatus::Rejected,
-                    ErrorCode::Unauthorized,
-                    "pairing key invalid",
-                )
-            }
-        };
+        let key: [u8; HYBRID_PUBLIC_KEY_LEN] =
+            match completed.device_public_key.as_slice().try_into() {
+                Ok(key) => key,
+                Err(_) => {
+                    return self.reply(
+                        request,
+                        OnlineStatus::Rejected,
+                        ErrorCode::Unauthorized,
+                        "pairing key invalid",
+                    )
+                }
+            };
         let cloud = self.hub.service_status().mode == Some(crate::ServiceMode::Cloud);
         let admitted = if cloud {
             self.hub.admit_cloud_paired(&device, &key)
@@ -2322,10 +2298,12 @@ impl HostRouter {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(&claim.claim_id);
         let result = whalerein_proto::PairingClaimResult {
-            host_public_key: self.identity.public_key().to_vec(),
+            host_public_key: self.identity.authorization_public_key().to_vec(),
+            host_pq_public_key: self.identity.pq_public_key().to_vec(),
             host_fingerprint: self.fingerprint(),
             device_id: completed.device,
-            device_public_key: completed.device_public_key,
+            device_public_key: completed.device_public_key[..32].to_vec(),
+            device_pq_public_key: completed.device_public_key[32..].to_vec(),
             authorized: true,
             device_auth_hash: completed.device_auth_hash,
             grant_id: grant.grant_id,
@@ -2335,6 +2313,148 @@ impl HostRouter {
         let mut host = self.reply_empty(request, OnlineStatus::Succeeded);
         host.result_body = result.encode_to_vec();
         host
+    }
+
+    fn self_status(&self, request: &HostRequest) -> HostResult {
+        use whalerein_proto::{SelfStatus, SelfStatusRequest};
+        let denied = || {
+            self.reply(
+                request,
+                OnlineStatus::Rejected,
+                ErrorCode::Forbidden,
+                "self-status proof rejected",
+            )
+        };
+        let Ok(frame) = SelfStatusRequest::decode(request.body.as_slice()) else {
+            return denied();
+        };
+        if frame.grant_id.is_empty()
+            || frame.grant_id.len() > 128
+            || !(16..=64).contains(&frame.challenge.len())
+            || DeviceId::parse(frame.device_id.clone()).is_err()
+        {
+            return denied();
+        }
+
+        let now = crate::util::now_unix_ms();
+        let challenge = hex::encode(&frame.challenge);
+        let pending_id = format!("self-status:{challenge}");
+        let key = self
+            .hub
+            .authority()
+            .and_then(|binding| {
+                self.hub
+                    .store()
+                    .self_status_peer(
+                        binding.authority.as_str(),
+                        &frame.device_id,
+                        &frame.grant_id,
+                    )
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|key| key.try_into().ok());
+
+        let answer = if frame.finish {
+            let pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .remove(&pending_id);
+            let Some(pending) = pending else {
+                return denied();
+            };
+            if pending.expires_at_unix_ms <= now
+                || pending.device != frame.device_id
+                || pending.grant_id != frame.grant_id
+            {
+                return denied();
+            }
+            let Ok((session, payload)) = pending.handshake.finish(&frame.handshake_frame) else {
+                return denied();
+            };
+            if !payload.is_empty()
+                || key.as_ref() != Some(session.peer.as_bytes())
+                || pending.device_key != *session.peer.as_bytes()
+            {
+                return denied();
+            }
+            let Some(binding) = self.hub.authority() else {
+                return denied();
+            };
+            let Ok(Some(grant)) = self
+                .hub
+                .store()
+                .grant_by_id(binding.authority.as_str(), &frame.grant_id)
+            else {
+                return denied();
+            };
+            if grant.device_id != frame.device_id {
+                return denied();
+            }
+            let plaintext = SelfStatus {
+                grant_id: frame.grant_id.clone(),
+                challenge: frame.challenge.clone(),
+                active: grant.revoked_at.is_none(),
+                revoked_at_unix_ms: grant.revoked_at.unwrap_or_default(),
+                ..Default::default()
+            };
+            let channel = SecureChannel::new(&challenge, session.keys);
+            let Ok(result) = channel.seal_response(
+                b"whalerein/v1/self-status/result",
+                &plaintext.encode_to_vec(),
+            ) else {
+                return denied();
+            };
+            result.encode_to_vec()
+        } else {
+            if frame.handshake_frame.len() > 4096 {
+                return denied();
+            }
+            let prologue = whalerein_crypto::self_status_prologue(
+                &self.host_id,
+                &frame.device_id,
+                &frame.grant_id,
+            );
+            let Ok(hello) = IncomingHello::parse(&prologue, &frame.handshake_frame) else {
+                return denied();
+            };
+            if hello.payload() != frame.challenge {
+                return denied();
+            }
+            let mut pending = self.pending.lock().unwrap_or_else(|err| err.into_inner());
+            pending.retain(|_, entry| entry.expires_at_unix_ms > now);
+            if pending.len() >= MAX_PENDING_HANDSHAKES || pending.contains_key(&pending_id) {
+                return denied();
+            }
+            let Ok((handshake, response)) =
+                hello.respond(self.identity.signing(), &frame.challenge)
+            else {
+                return denied();
+            };
+            pending.insert(
+                pending_id,
+                Pending {
+                    device: frame.device_id.clone(),
+                    grant_id: frame.grant_id.clone(),
+                    connection_ref: String::new(),
+                    device_key: key.unwrap_or([0; HYBRID_PUBLIC_KEY_LEN]),
+                    handshake,
+                    expires_at_unix_ms: now + 15_000,
+                },
+            );
+            response
+        };
+        let mut result = self.reply_empty(request, OnlineStatus::Succeeded);
+        result.result_body = SelfStatus {
+            grant_id: frame.grant_id,
+            challenge: frame.challenge,
+            handshake_frame: answer,
+            finish: frame.finish,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        result
     }
 
     async fn handshake(&self, request: HostRequest) -> HostResult {
@@ -2411,35 +2531,29 @@ impl HostRouter {
                 "handshake expired",
             );
         }
-        let mut noise = pending.noise;
-        if noise.read(&request.body).is_err() {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::Unauthorized,
-                "handshake finish rejected",
-            );
-        }
-        if noise.remote_static() != Some(pending.device_key) || pending.device_key != peer_key {
-            return self.reply(
-                &request,
-                OnlineStatus::Rejected,
-                ErrorCode::Unauthorized,
-                "device key mismatch",
-            );
-        }
-        let keys = match noise.finish() {
-            Ok(keys) => keys,
+        let (session, payload) = match pending.handshake.finish(&request.body) {
+            Ok(result) => result,
             Err(_) => {
                 return self.reply(
                     &request,
                     OnlineStatus::Rejected,
                     ErrorCode::Unauthorized,
-                    "handshake did not complete",
+                    "handshake finish rejected",
                 )
             }
         };
-        let channel = Arc::new(SecureChannel::new(request.channel_id.clone(), keys));
+        if !payload.is_empty()
+            || session.peer.as_bytes() != &pending.device_key
+            || pending.device_key != peer_key
+        {
+            return self.reply(
+                &request,
+                OnlineStatus::Rejected,
+                ErrorCode::Unauthorized,
+                "device key or payload mismatch",
+            );
+        }
+        let channel = Arc::new(SecureChannel::new(request.channel_id.clone(), session.keys));
         let now = crate::util::now_unix_ms();
         self.prune(now);
         // Persist the generation this channel is actually installing before it
@@ -2488,7 +2602,7 @@ impl HostRouter {
         &self,
         request: HostRequest,
         device: DeviceId,
-        peer_key: [u8; 32],
+        peer_key: [u8; HYBRID_PUBLIC_KEY_LEN],
         grant_id: String,
     ) -> HostResult {
         let now = crate::util::now_unix_ms();
@@ -2520,19 +2634,8 @@ impl HostRouter {
             request.device_id.as_str(),
             &request.channel_id,
         );
-        let mut noise = match self.identity.begin(&prologue) {
-            Ok(noise) => noise,
-            Err(_) => {
-                return self.reply(
-                    &request,
-                    OnlineStatus::Rejected,
-                    ErrorCode::Internal,
-                    "handshake unavailable",
-                )
-            }
-        };
-        let payload = match noise.read(&request.body) {
-            Ok(payload) => payload,
+        let incoming = match IncomingHello::parse(&prologue, &request.body) {
+            Ok(incoming) => incoming,
             Err(_) => {
                 return self.reply(
                     &request,
@@ -2542,7 +2645,7 @@ impl HostRouter {
                 )
             }
         };
-        let hello = match ChannelHello::decode(payload.as_slice()) {
+        let hello = match ChannelHello::decode(incoming.payload()) {
             Ok(hello) => hello,
             Err(_) => {
                 return self.reply(
@@ -2577,7 +2680,7 @@ impl HostRouter {
                 "routing version mismatch",
             );
         }
-        if !hello.grant_id.is_empty() && hello.grant_id != grant_id {
+        if hello.grant_id.is_empty() || hello.grant_id != grant_id {
             return self.reply(
                 &request,
                 OnlineStatus::Rejected,
@@ -2606,17 +2709,18 @@ impl HostRouter {
             grant_id: grant_id.clone(),
             routing_version: ROUTING_VERSION,
         };
-        let message = match noise.write(&ready.encode_to_vec()) {
-            Ok(message) => message,
-            Err(_) => {
-                return self.reply(
-                    &request,
-                    OnlineStatus::Rejected,
-                    ErrorCode::Internal,
-                    "handshake write failed",
-                )
-            }
-        };
+        let (handshake, message) =
+            match incoming.respond(self.identity.signing(), &ready.encode_to_vec()) {
+                Ok(response) => response,
+                Err(_) => {
+                    return self.reply(
+                        &request,
+                        OnlineStatus::Rejected,
+                        ErrorCode::Internal,
+                        "handshake write failed",
+                    )
+                }
+            };
         self.pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2627,7 +2731,7 @@ impl HostRouter {
                     connection_ref: request.connection_ref.clone(),
                     grant_id,
                     device_key: peer_key,
-                    noise,
+                    handshake,
                     expires_at_unix_ms: now + 60_000,
                 },
             );
@@ -2799,6 +2903,14 @@ impl HostRouter {
         });
         let plaintext = match channel.open_request(&frame, &aad) {
             Ok(plaintext) => plaintext,
+            Err(CryptoError::RotationRequired | CryptoError::NonceExhausted) => {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Rejected,
+                    ErrorCode::ChannelReplaced,
+                    "channel rotation required",
+                );
+            }
             Err(CryptoError::Replay | CryptoError::Stale) => {
                 return self.reply(
                     &request,
@@ -2839,6 +2951,14 @@ impl HostRouter {
         };
         let sealed = match channel.seal_response(&aad, &response.encode_to_vec()) {
             Ok(frame) => frame,
+            Err(CryptoError::RotationRequired | CryptoError::NonceExhausted) => {
+                return self.reply(
+                    &request,
+                    OnlineStatus::Failed,
+                    ErrorCode::ChannelReplaced,
+                    "channel rotation required",
+                );
+            }
             Err(_) => {
                 return self.reply(
                     &request,
@@ -6474,7 +6594,9 @@ mod cloud_route_tests {
         let hub = crate::Hub::open(crate::HubConfig::new(dir.path())).expect("open hub");
         let identity = crate::transport::crypto::HostIdentity::generate();
         let router = HostRouter::new(Arc::clone(&hub), "host-1", identity);
-        assert!(router.cloud_route_proof().is_none());
+        let mut unconfigured = whalerein_proto::HostReady::default();
+        router.sign_readiness(&mut unconfigured);
+        assert!(unconfigured.route_signature.is_empty());
         hub.set_authority(
             crate::AuthorityId::cloud("acct", "ws-1").unwrap(),
             ServiceMode::Cloud,
@@ -6490,34 +6612,36 @@ mod cloud_route_tests {
             issuer: "https://cloud.example".into(),
             audience: "https://access.example".into(),
         });
-        let proof = router.cloud_route_proof().expect("proof");
-        assert_eq!(proof.generation, 3);
-        assert_eq!(proof.service, "service");
-        assert_eq!(proof.environment, "local");
-        assert_eq!(proof.signature.len(), 64);
-        assert_eq!(proof.signing_public_key.len(), 32);
-        assert_eq!(proof.noise_public_key.len(), 32);
-        assert_eq!(proof.challenge.len(), 32);
-        assert!(proof.signed_at_unix_ms > 0);
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
         let mut ready = whalerein_proto::HostReady {
             display_name: "Studio | Mac".into(),
             ..Default::default()
         };
         router.sign_readiness(&mut ready);
+        assert_eq!(ready.route_generation, 3);
+        assert_eq!(ready.route_service, "service");
+        assert_eq!(ready.route_environment, "local");
+        assert_eq!(ready.route_challenge.len(), 32);
+        assert!(ready.route_signed_at_unix_ms > 0);
         let canonical = format!(
             "whalerein/v1/host-route|attach|service|local|host-1|node-1|inc-1|{}|3|{}|{}|{}|U3R1ZGlvIHwgTWFj|0|0|{}",
             ready.route_challenge,
-            URL_SAFE_NO_PAD.encode(&ready.route_noise_public_key),
+            URL_SAFE_NO_PAD.encode(&ready.identity_pq_public_key),
             ready.route_signed_at_unix_ms,
             URL_SAFE_NO_PAD.encode(&ready.authority_id),
             ready.summary_at_unix_ms,
         );
         assert_eq!(ready.authority_id.len(), 64);
         assert!(!ready.authority_id.contains("acct"));
-        let key = VerifyingKey::from_bytes(&router.authorization_public_key()).unwrap();
-        let signature = Signature::from_slice(&ready.route_signature).unwrap();
+        let key =
+            whalerein_crypto::HybridPublicKey::try_from(router.identity.public_key().as_slice())
+                .unwrap();
+        let signature = whalerein_crypto::HybridSignature::try_from(
+            [ready.route_signature, ready.route_pq_signature]
+                .concat()
+                .as_slice(),
+        )
+        .unwrap();
         key.verify(canonical.as_bytes(), &signature).unwrap();
         assert!(key
             .verify(canonical.replace("|0|0|", "|2|0|").as_bytes(), &signature)

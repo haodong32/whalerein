@@ -3,7 +3,7 @@ name = "noise-peer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-rust-version.workspace = true
+rust-version = "1.87"
 description = "WhaleRein Noise XX interop peer (stdin/stdout line protocol)"
 
 [[bin]]
@@ -11,6 +11,8 @@ name = "noise-peer"
 path = "src/main.rs"
 
 [dependencies]
+zeroize = "=1.9.1"
+whalerein-crypto = { workspace = true, features = ["protocol-testing"] }
 anyhow = { workspace = true }
 getrandom = { workspace = true }
 hex = { workspace = true }

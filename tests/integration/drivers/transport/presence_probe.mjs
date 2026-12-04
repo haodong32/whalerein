@@ -10,7 +10,7 @@
 import { createRequire } from 'node:module'
 
 const require = createRequire(
-  new URL('../../../../host/runtime/package.json', import.meta.url),
+  new URL('../../../../package.json', import.meta.url),
 )
 const mqtt = require('mqtt')
 

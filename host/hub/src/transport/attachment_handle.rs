@@ -46,11 +46,11 @@ struct Claims {
     native: NativeAttachmentRef,
 }
 
-fn key(identity: &HostIdentity) -> [u8; 32] {
+fn key(identity: &HostIdentity) -> zeroize::Zeroizing<[u8; 32]> {
     let mut hasher = sha2::Sha256::new();
     sha2::Digest::update(&mut hasher, DOMAIN);
-    sha2::Digest::update(&mut hasher, identity.private_key());
-    hasher.finalize().into()
+    sha2::Digest::update(&mut hasher, identity.local_seal_key());
+    zeroize::Zeroizing::new(hasher.finalize().into())
 }
 
 pub fn seal(
@@ -69,7 +69,7 @@ pub fn seal(
         native: native.clone(),
     };
     let plaintext = serde_json::to_vec(&claims).expect("attachment claims serialize");
-    let cipher = ChaCha20Poly1305::new((&key(identity)).into());
+    let cipher = ChaCha20Poly1305::new((&*key(identity)).into());
     let mut nonce = [0u8; NONCE_LEN];
     crate::util::fill_random(&mut nonce);
     let ciphertext = cipher
@@ -96,7 +96,7 @@ fn decode_claims(identity: &HostIdentity, handle: &str) -> Result<Claims, Attach
         return Err(AttachmentHandleError::Malformed);
     }
     let nonce = Nonce::from_slice(&bytes[1..1 + NONCE_LEN]);
-    let cipher = ChaCha20Poly1305::new((&key(identity)).into());
+    let cipher = ChaCha20Poly1305::new((&*key(identity)).into());
     let plaintext = cipher
         .decrypt(
             nonce,

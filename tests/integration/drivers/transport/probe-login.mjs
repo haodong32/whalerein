@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { probeMqtt } from '../../../../host/dsh/src/connection-test.js'
-const require = createRequire(new URL('../../../../host/dsh/package.json', import.meta.url))
+const require = createRequire(new URL('../../../../package.json', import.meta.url))
 const mqtt = require('mqtt')
 
 const url = 'mqtt://127.0.0.1:1883'

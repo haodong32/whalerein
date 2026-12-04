@@ -31,7 +31,7 @@ func TestRejectedHostResultsCannotMutateAnotherAuthority(t *testing.T) {
 			f := newFixture(t)
 			f.store.rows["r1"] = store.Request{RequestID: "r1", HostID: "h1", DeviceID: "d1", CommandID: "c1",
 				ChannelID: "channel-1", PayloadDigest: []byte{1}, Status: whalereinv1.OnlineStatus_received}
-			valid := &whalereinv1.HostResult{RequestId: "r1", DeviceId: "d1", CommandId: "c1",
+			valid := &whalereinv1.HostResult{ProtocolVersion: 1, RequestId: "r1", DeviceId: "d1", CommandId: "c1",
 				ChannelId: "channel-1", PayloadDigest: []byte{1}, Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: RelayEpoch}
 			forged := proto.Clone(valid).(*whalereinv1.HostResult)
 			tc.mutate(forged)

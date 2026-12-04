@@ -129,3 +129,19 @@ Rationale: Application protocol version 2 replaces source catalog instance ident
 - tag 3 of SourceInstance was reused from label to name
 - changed json_name of SourceInstance.label: 'label' -> 'name'
 
+## Breaking change accepted
+
+Rationale: Hard cut to whalerein/v1 post-quantum SIGMA-I hybrid cryptography
+
+- removed field HostReady.authorization_public_key (tag 3)
+- removed field HostReady.route_signing_public_key (tag 13)
+- removed field HostReady.route_noise_public_key (tag 14)
+
+## Breaking change accepted
+
+Rationale: Bind managed route attachment and enrollment to the hybrid v1 Host keys
+
+- removed field HostEnrollmentRequest.host_noise_public_key (tag 5)
+- removed field HostEnrollmentStatus.host_noise_public_key (tag 7)
+- removed field HostRouteAttach.host_noise_public_key (tag 12)
+

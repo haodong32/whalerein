@@ -134,7 +134,7 @@ func TestMQTTIntegrationRoutesRequestsResultsEventsAndPresenceThroughMosquitto(t
 			ConnectionGeneration: 1, RelayVersion: RelayEpoch,
 		},
 	})
-	publishProto(t, host, ResultTopic("h-e2e"), &whalereinv1.HostResult{
+	publishProto(t, host, ResultTopic("h-e2e"), &whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion,
 		HostId: "h-e2e", Status: whalereinv1.OnlineStatus_succeeded, ResultBody: readyBody, RelayVersion: RelayEpoch,
 	})
 	select {
@@ -164,7 +164,7 @@ func TestMQTTIntegrationRoutesRequestsResultsEventsAndPresenceThroughMosquitto(t
 	}
 
 	// Host -> Access result reaches the permanent result handler.
-	publishProto(t, host, ResultTopic("h-e2e"), &whalereinv1.HostResult{
+	publishProto(t, host, ResultTopic("h-e2e"), &whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion,
 		RequestId: "permanent-result", HostId: "h-e2e", DeviceId: "d-e2e", Status: whalereinv1.OnlineStatus_host_accepted, RelayVersion: RelayEpoch,
 	})
 	select {
@@ -204,7 +204,7 @@ func TestMQTTIntegrationRoutesRequestsResultsEventsAndPresenceThroughMosquitto(t
 				if sent.GetRequestId() != "transient-integration" {
 					continue
 				}
-				publishProto(t, host, ResultTopic("h-e2e"), &whalereinv1.HostResult{
+				publishProto(t, host, ResultTopic("h-e2e"), &whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion,
 					RequestId: sent.GetRequestId(), HostId: "h-e2e", Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: RelayEpoch,
 				})
 				return

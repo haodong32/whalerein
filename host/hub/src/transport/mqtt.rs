@@ -87,26 +87,38 @@ pub fn tls_with_ca(ca: Vec<u8>) -> Transport {
 /// TLS transport with an explicit ALPN protocol (the Cloud ingress routes
 /// `mqtt` ALPN to the regional broker).
 pub fn tls_with_ca_alpn(ca: Vec<u8>, alpn: Option<Vec<Vec<u8>>>) -> Transport {
-    Transport::Tls(rumqttc::TlsConfiguration::Simple {
-        ca,
-        alpn,
-        client_auth: None,
-    })
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add_parsable_certificates(rustls_pemfile::certs(&mut ca.as_slice()).flatten());
+    Transport::Tls(hybrid_tls(roots, alpn.unwrap_or_default()).into())
 }
 
 /// TLS for Cloud ingress using the platform trust store and MQTT ALPN.
 pub fn tls_with_native_roots_alpn() -> Result<Transport, String> {
-    use rumqttc::tokio_rustls::rustls::{ClientConfig, RootCertStore};
-    let mut roots = RootCertStore::empty();
-    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    let roots = native_tls_roots();
     if roots.is_empty() {
         return Err("No platform TLS root certificates are available for Cloud MQTT".into());
     }
-    let mut config = ClientConfig::builder()
+    Ok(Transport::Tls(
+        hybrid_tls(roots, vec![b"mqtt".to_vec()]).into(),
+    ))
+}
+
+pub(super) fn native_tls_roots() -> rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    roots
+}
+
+pub(super) fn hybrid_tls(roots: rustls::RootCertStore, alpn: Vec<Vec<u8>>) -> rustls::ClientConfig {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("the AWS-LC provider supports TLS 1.3")
         .with_root_certificates(roots)
         .with_no_client_auth();
-    config.alpn_protocols = vec![b"mqtt".to_vec()];
-    Ok(Transport::Tls(config.into()))
+    config.alpn_protocols = alpn;
+    config
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -385,7 +397,11 @@ pub async fn run(
                                 let router = Arc::clone(&router);
                                 let client = client.clone();
                                 let permits = Arc::clone(&permits);
-                                let result_topic = topics.result.clone();
+                                let result_topic = if publish.topic == topics.self_status_request {
+                                    topics.self_status_reply.clone()
+                                } else {
+                                    topics.result.clone()
+                                };
                                 requests.spawn(async move {
                                     let Some(result) =
                                         run_with_permit(permits, router.handle(request)).await
@@ -467,7 +483,6 @@ fn host_ready(router: &HostRouter, closing: bool, connection_generation: u64) ->
     let mut ready = HostReady {
         host_id: router.host_id().to_string(),
         connected_at_unix_ms: crate::util::now_unix_ms(),
-        authorization_public_key: router.authorization_public_key().to_vec(),
         receive: Some(whalerein_proto::ReceiveAdvertisement {
             profile: whalerein_proto::TransportProfile::Default as i32,
             budget: Some(whalerein_proto::TransportBudget {

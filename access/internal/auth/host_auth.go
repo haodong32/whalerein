@@ -2,7 +2,6 @@ package auth
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -11,11 +10,12 @@ import (
 
 	"github.com/whalerein/whalerein/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/access/internal/store"
+	"github.com/whalerein/whalerein/crypto/identity"
 )
 
 const (
 	// HostAuthInvitation and HostAuthRevoke are the purpose strings covered by
-	// a host Ed25519 signature. The message is
+	// both Host identity signatures. The message is
 	// whalerein/v1/host-auth|{purpose}|{host_id}|{device_id}|{signed_at_unix_ms}.
 	// Invitation leaves device_id empty.
 	HostAuthInvitation = "invitation"
@@ -23,8 +23,7 @@ const (
 
 	hostAuthPrefix = "whalerein/v1/host-auth"
 	// Host authorization accepts a signature two minutes in the past through
-	// one minute in the future. The Host runtime declares the identical window
-	// in host/runtime/src/contracts/time.js; the shared vector file pins both.
+	// one minute in the future.
 	hostAuthPast   = 2 * time.Minute
 	hostAuthFuture = time.Minute
 )
@@ -61,10 +60,10 @@ func hostAuthMessage(purpose, hostID, deviceID string, signedAt int64) []byte {
 	return []byte(fmt.Sprintf("%s|%s|%s|%s|%d", hostAuthPrefix, purpose, hostID, deviceID, signedAt))
 }
 
-// RememberHostAuthorizationKey stores the Ed25519 public key from an
+// RememberHostAuthorizationKey stores the hybrid public key from an
 // authenticated HostReady. The first key for a host is kept.
 func (s *Service) RememberHostAuthorizationKey(ctx context.Context, hostID string, publicKey []byte) error {
-	if hostID == "" || len(publicKey) != ed25519.PublicKeySize {
+	if hostID == "" || len(publicKey) != identity.PublicKeySize {
 		return ErrBadRequest
 	}
 	key := append([]byte(nil), publicKey...)
@@ -75,8 +74,7 @@ func (s *Service) RememberHostAuthorizationKey(ctx context.Context, hostID strin
 }
 
 // AuthenticateHostRequest checks a Host signature against its pinned key.
-// Invitations consume their signatures once. A signed, generation-fenced
-// grant revocation supports an idempotent retry during its acceptance window.
+// Both invitations and revocations consume their proofs once.
 func (s *Service) AuthenticateHostRequest(ctx context.Context, proof HostProof) error {
 	if proof.HostID == "" || (proof.Purpose != HostAuthInvitation && proof.Purpose != HostAuthRevoke) {
 		return ErrUnauthorized
@@ -93,7 +91,7 @@ func (s *Service) AuthenticateHostRequest(ctx context.Context, proof HostProof) 
 	if signedAt.Before(now.Add(-hostAuthPast)) || signedAt.After(now.Add(hostAuthFuture)) {
 		return ErrSignatureExpired
 	}
-	if len(proof.Signature) != ed25519.SignatureSize {
+	if len(proof.Signature) != identity.SignatureSize {
 		return ErrUnauthorized
 	}
 	publicKey, err := s.store.HostAuthorizationKey(ctx, proof.HostID)
@@ -107,18 +105,10 @@ func (s *Service) AuthenticateHostRequest(ctx context.Context, proof HostProof) 
 	if proof.Purpose == HostAuthRevoke {
 		message = hostGrantRevocationMessage(proof)
 	}
-	if len(publicKey) != ed25519.PublicKeySize || !ed25519.Verify(ed25519.PublicKey(publicKey), message, proof.Signature) {
+	if !identity.Verify(publicKey, message, proof.Signature) {
 		return ErrUnauthorized
 	}
-	// Revocation retries are safe against the signed generation and grant ID, so
-	// an identical request may recover a lost acknowledgement.
-	if proof.Purpose == HostAuthRevoke {
-		return nil
-	}
-	if err := s.rememberSignatureOnce(ctx, proof); err != nil {
-		return err
-	}
-	return nil
+	return s.rememberSignatureOnce(ctx, proof)
 }
 
 func hostGrantRevocationMessage(proof HostProof) []byte {
@@ -183,7 +173,7 @@ func (s *Service) rememberSignatureOnce(ctx context.Context, proof HostProof) er
 // when the operation provably produced no durable effect; the signature window
 // still bounds how long a released request is acceptable.
 func (s *Service) ReleaseHostSignature(ctx context.Context, proof HostProof) error {
-	if len(proof.Signature) != ed25519.SignatureSize {
+	if len(proof.Signature) != identity.SignatureSize {
 		return ErrUnauthorized
 	}
 	if guard, ok := s.store.(HostSignatureReleaseStore); ok {
@@ -215,4 +205,15 @@ func (s *Service) rememberSignature(proof HostProof) bool {
 	}
 	s.seen[key] = proof.SignedAtUnixMs
 	return true
+}
+
+// RememberVerifiedReadiness records a Host route proof after its enrolled
+// identity and canonical route tuple have been verified by the route service.
+func (s *Service) RememberVerifiedReadiness(ctx context.Context, hostID string, at int64, signature []byte) error {
+	if len(signature) != identity.SignatureSize {
+		return ErrUnauthorized
+	}
+	return s.rememberSignatureOnce(ctx, HostProof{
+		Purpose: "readiness", HostID: hostID, SignedAtUnixMs: at, Signature: signature,
+	})
 }

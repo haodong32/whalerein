@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import net from 'node:net'
 import { createInterface } from 'node:readline'
 import { monitorEventLoopDelay, PerformanceObserver, performance } from 'node:perf_hooks'
-import { DefinitiveExecutionError } from '../../../host/runtime/src/errors.js'
+import { DefinitiveExecutionError } from '../drivers/support/errors.mjs'
 import { FakeDshAdapter } from '../../../host/dsh/src/adapter/fake.js'
 import { encode,decode } from './adapter.mjs'
 const adapter=new FakeDshAdapter({hostId:process.env.WHALEREIN_HOST_ID||'',behavior:{modelOperations:true,pendingQueueEnabled:true,questions:process.env.WHALEREIN_QUESTIONS!=='false',questionsOpen:process.env.WHALEREIN_QUESTIONS!=='false'}})

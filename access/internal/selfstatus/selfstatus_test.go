@@ -78,6 +78,20 @@ func newTestService(t *testing.T, presence Presence, publisher Publisher, mutate
 	return service
 }
 
+var (
+	testHelloFrame = make([]byte, 1216)
+	testReplyFrame = []byte{1, 2, 3}
+)
+
+func waitPublished(t *testing.T, published <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-published:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SelfStatus publish")
+	}
+}
+
 func challenge(seed byte) []byte {
 	value := make([]byte, 24)
 	for index := range value {
@@ -95,10 +109,10 @@ func decodeRequest(t *testing.T, message broker.Message) *whalereinv1.HostReques
 	return &request
 }
 
-func successResult(t *testing.T, requestID, grantID string, value []byte, active bool, revokedAt int64) *whalereinv1.HostResult {
+func successResult(t *testing.T, requestID, grantID string, value []byte) *whalereinv1.HostResult {
 	t.Helper()
 	body, err := proto.Marshal(&whalereinv1.SelfStatus{
-		GrantId: grantID, Challenge: value, Active: active, RevokedAtUnixMs: revokedAt,
+		GrantId: grantID, Challenge: value, HandshakeFrame: testReplyFrame,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -118,7 +132,7 @@ func TestSubmitRelaysOneBoundedServiceFrameAndReturnsTheExactHostReply(t *testin
 	service := newTestService(t, fakePresence{online: true, known: true}, publisher, nil)
 	publisher.onPublish = func(message broker.Message) {
 		request := decodeRequest(t, message)
-		reply := successResult(t, request.GetRequestId(), "g1", value, false, 1_700_000_000_000)
+		reply := successResult(t, request.GetRequestId(), "g1", value)
 		if !service.Complete(context.Background(), "h1", reply) {
 			t.Error("exact tuple did not settle the waiter")
 		}
@@ -128,12 +142,12 @@ func TestSubmitRelaysOneBoundedServiceFrameAndReturnsTheExactHostReply(t *testin
 		}
 	}
 	status, err := service.Submit(context.Background(), Input{
-		HostID: "h1", GrantID: "g1", Challenge: value, Caller: "caller-1",
+		DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value, Caller: "caller-1",
 	})
 	if err != nil {
 		t.Fatalf("submit: %v", err)
 	}
-	if status.GetGrantId() != "g1" || status.GetActive() || status.GetRevokedAtUnixMs() != 1_700_000_000_000 {
+	if status.GetGrantId() != "g1" || status.GetActive() || status.GetRevokedAtUnixMs() != 0 || !bytes.Equal(status.GetHandshakeFrame(), testReplyFrame) {
 		t.Fatalf("status = %+v", status)
 	}
 
@@ -168,7 +182,8 @@ func TestSubmitRelaysOneBoundedServiceFrameAndReturnsTheExactHostReply(t *testin
 	if err := proto.Unmarshal(request.GetBody(), &frame); err != nil {
 		t.Fatal(err)
 	}
-	if frame.GetGrantId() != "g1" || !bytes.Equal(frame.GetChallenge(), value) {
+	if frame.GetGrantId() != "g1" || !bytes.Equal(frame.GetChallenge(), value) ||
+		frame.GetDeviceId() != "d1" || !bytes.Equal(frame.GetHandshakeFrame(), testHelloFrame) {
 		t.Fatalf("frame = %+v", &frame)
 	}
 }
@@ -182,27 +197,27 @@ func TestSubmitIgnoresForeignTupleRepliesUntilTheBoundedDeadline(t *testing.T) {
 	publisher.onPublish = func(message broker.Message) {
 		request := decodeRequest(t, message)
 		// Correct request id, wrong challenge.
-		foreign := successResult(t, request.GetRequestId(), "g1", challenge(99), true, 0)
+		foreign := successResult(t, request.GetRequestId(), "g1", challenge(99))
 		if service.Complete(context.Background(), "h1", foreign) {
 			t.Error("foreign challenge resolved the waiter")
 		}
 		// Correct request id, wrong grant.
-		foreign = successResult(t, request.GetRequestId(), "g2", value, true, 0)
+		foreign = successResult(t, request.GetRequestId(), "g2", value)
 		if service.Complete(context.Background(), "h1", foreign) {
 			t.Error("foreign grant resolved the waiter")
 		}
 		// Correct tuple on the wrong Host topic.
-		foreign = successResult(t, request.GetRequestId(), "g1", value, true, 0)
+		foreign = successResult(t, request.GetRequestId(), "g1", value)
 		if service.Complete(context.Background(), "h2", foreign) {
 			t.Error("foreign host resolved the waiter")
 		}
 	}
-	_, err := service.Submit(context.Background(), Input{HostID: "h1", GrantID: "g1", Challenge: value})
+	_, err := service.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value})
 	if !errors.Is(err, ErrTimeout) {
 		t.Fatalf("err = %v, want timeout", err)
 	}
 	// A stale late reply cannot settle an exchange that already ended.
-	if service.Complete(context.Background(), "h1", successResult(t, "stale", "g1", value, true, 0)) {
+	if service.Complete(context.Background(), "h1", successResult(t, "stale", "g1", value)) {
 		t.Fatal("stale reply resolved an ended exchange")
 	}
 }
@@ -218,7 +233,7 @@ func TestSubmitMapsHostRejectionToTheInaccessibleAnswer(t *testing.T) {
 			Status: whalereinv1.OnlineStatus_rejected, RelayVersion: broker.RelayEpoch,
 		})
 	}
-	_, err := service.Submit(context.Background(), Input{HostID: "h1", GrantID: "g1", Challenge: value})
+	_, err := service.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value})
 	if !errors.Is(err, ErrInaccessible) {
 		t.Fatalf("err = %v, want inaccessible", err)
 	}
@@ -228,11 +243,11 @@ func TestSubmitReturnsPendingWhenTheHostIsOfflineOrPresenceIsUnreconciled(t *tes
 	value := challenge(4)
 	publisher := &fakePublisher{}
 	offline := newTestService(t, fakePresence{known: true}, publisher, nil)
-	if _, err := offline.Submit(context.Background(), Input{HostID: "h1", GrantID: "g1", Challenge: value}); !errors.Is(err, ErrHostOffline) {
+	if _, err := offline.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value}); !errors.Is(err, ErrHostOffline) {
 		t.Fatalf("offline err = %v", err)
 	}
 	unreconciled := newTestService(t, fakePresence{}, publisher, nil)
-	if _, err := unreconciled.Submit(context.Background(), Input{HostID: "h1", GrantID: "g1", Challenge: value}); !errors.Is(err, ErrHostUnavailable) {
+	if _, err := unreconciled.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value}); !errors.Is(err, ErrHostUnavailable) {
 		t.Fatalf("unreconciled err = %v, want pending", err)
 	}
 	if publisher.count() != 0 {
@@ -246,12 +261,12 @@ func TestSubmitRejectsAReusedChallenge(t *testing.T) {
 	service := newTestService(t, fakePresence{online: true, known: true}, publisher, nil)
 	publisher.onPublish = func(message broker.Message) {
 		request := decodeRequest(t, message)
-		service.Complete(context.Background(), "h1", successResult(t, request.GetRequestId(), "g1", value, true, 0))
+		service.Complete(context.Background(), "h1", successResult(t, request.GetRequestId(), "g1", value))
 	}
-	if _, err := service.Submit(context.Background(), Input{HostID: "h1", GrantID: "g1", Challenge: value}); err != nil {
+	if _, err := service.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.Submit(context.Background(), Input{HostID: "h1", GrantID: "g1", Challenge: value}); !errors.Is(err, ErrReplay) {
+	if _, err := service.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value}); !errors.Is(err, ErrReplay) {
 		t.Fatalf("second submission err = %v, want replay refusal", err)
 	}
 	if publisher.count() != 1 {
@@ -262,11 +277,11 @@ func TestSubmitRejectsAReusedChallenge(t *testing.T) {
 	other := newTestService(t, fakePresence{online: true, known: true}, otherPublisher, nil)
 	otherPublisher.onPublish = func(message broker.Message) {
 		request := decodeRequest(t, message)
-		reply := successResult(t, request.GetRequestId(), "g1", value, true, 0)
+		reply := successResult(t, request.GetRequestId(), "g1", value)
 		reply.HostId = "h2"
 		other.Complete(context.Background(), "h2", reply)
 	}
-	if _, err := other.Submit(context.Background(), Input{HostID: "h2", GrantID: "g1", Challenge: value}); err != nil {
+	if _, err := other.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h2", GrantID: "g1", Challenge: value}); err != nil {
 		t.Fatalf("foreign host challenge err = %v", err)
 	}
 }
@@ -285,11 +300,11 @@ func TestSubmitBoundsPerHostAndPerCallerAdmission(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := service.Submit(ctx, Input{HostID: "h1", GrantID: "g1", Challenge: value, Caller: "caller-1"})
+		_, err := service.Submit(ctx, Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value, Caller: "caller-1"})
 		done <- err
 	}()
-	<-published
-	if _, err := service.Submit(context.Background(), Input{HostID: "h1", GrantID: "g2", Challenge: challenge(7), Caller: "caller-2"}); !errors.Is(err, ErrBusy) {
+	waitPublished(t, published)
+	if _, err := service.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g2", Challenge: challenge(7), Caller: "caller-2"}); !errors.Is(err, ErrBusy) {
 		t.Fatalf("per-host admission err = %v, want busy", err)
 	}
 	cancel()
@@ -303,11 +318,13 @@ func TestSubmitRejectsMalformedFramesAndIdentifiers(t *testing.T) {
 		name  string
 		input Input
 	}{
-		{"rejects a missing grant id", Input{HostID: "h1", Challenge: challenge(1)}},
-		{"rejects a wildcard grant id", Input{HostID: "h1", GrantID: "g/+", Challenge: challenge(1)}},
-		{"rejects a short challenge", Input{HostID: "h1", GrantID: "g1", Challenge: []byte("short")}},
-		{"rejects an oversized challenge", Input{HostID: "h1", GrantID: "g1", Challenge: make([]byte, MaxChallengeBytes+1)}},
-		{"rejects an invalid host id", Input{HostID: "h/+", GrantID: "g1", Challenge: challenge(1)}},
+		{"rejects a missing device id", Input{HostID: "h1", GrantID: "g1", Challenge: challenge(1), HandshakeFrame: testHelloFrame}},
+		{"rejects a missing handshake frame", Input{HostID: "h1", GrantID: "g1", Challenge: challenge(1), DeviceID: "d1"}},
+		{"rejects a missing grant id", Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", Challenge: challenge(1)}},
+		{"rejects a wildcard grant id", Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g/+", Challenge: challenge(1)}},
+		{"rejects a short challenge", Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: []byte("short")}},
+		{"rejects an oversized challenge", Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: make([]byte, MaxChallengeBytes+1)}},
+		{"rejects an invalid host id", Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h/+", GrantID: "g1", Challenge: challenge(1)}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -325,7 +342,7 @@ func TestSubmitSurfacesAPublishFailureAsPendingAndKeepsTheChallengeUsable(t *tes
 	publisher := &fakePublisher{err: broker.ErrUnavailable}
 	service := newTestService(t, fakePresence{online: true, known: true}, publisher, nil)
 	value := challenge(8)
-	_, err := service.Submit(context.Background(), Input{HostID: "h1", GrantID: "g1", Challenge: value})
+	_, err := service.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value})
 	if !errors.Is(err, ErrHostUnavailable) {
 		t.Fatalf("err = %v, want unavailable", err)
 	}
@@ -335,10 +352,10 @@ func TestSubmitSurfacesAPublishFailureAsPendingAndKeepsTheChallengeUsable(t *tes
 	publisher.onPublish = func(message broker.Message) {
 		request := decodeRequest(t, message)
 		service.Complete(context.Background(), "h1",
-			successResult(t, request.GetRequestId(), "g1", value, true, 0))
+			successResult(t, request.GetRequestId(), "g1", value))
 	}
 	publisher.mu.Unlock()
-	if _, err := service.Submit(context.Background(), Input{HostID: "h1", GrantID: "g1", Challenge: value}); err != nil {
+	if _, err := service.Submit(context.Background(), Input{DeviceID: "d1", HandshakeFrame: testHelloFrame, HostID: "h1", GrantID: "g1", Challenge: value}); err != nil {
 		t.Fatalf("retry after publish failure: %v", err)
 	}
 }

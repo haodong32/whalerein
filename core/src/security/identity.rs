@@ -2,59 +2,66 @@
 
 use std::sync::Arc;
 
-use x25519_dalek::{PublicKey, StaticSecret};
+use whalerein_crypto::{HybridIdentity, HybridPublicKey, IdentitySeed, HYBRID_PUBLIC_KEY_LEN};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 #[cfg(test)]
 use super::SecretError;
 use super::{keys, SecretStore, SecurityError};
 
-/// A long-lived X25519 identity keypair.
+/// A persisted v1 seed and its derived signing identity.
 pub struct StaticIdentity {
-    private_key: [u8; 32],
-    public_key: [u8; 32],
+    seed: IdentitySeed,
+    signing: Arc<HybridIdentity>,
+    public_key: HybridPublicKey,
 }
+
+impl ZeroizeOnDrop for StaticIdentity {}
 
 impl std::fmt::Debug for StaticIdentity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never render private key material.
         f.write_str("StaticIdentity(..)")
     }
 }
 
 impl StaticIdentity {
     pub fn generate() -> Self {
-        let bytes: [u8; 32] = crate::util::random_bytes(32)
-            .try_into()
-            .expect("32 random bytes");
-        Self::from_secret(StaticSecret::from(bytes))
+        Self::from_seed(IdentitySeed::generate().expect("operating system randomness"))
     }
 
-    pub fn from_private_key(private_key: &[u8]) -> Result<Self, SecurityError> {
-        let bytes: [u8; 32] = private_key
-            .try_into()
-            .map_err(|_| SecurityError::InvalidKey)?;
-        Ok(Self::from_secret(StaticSecret::from(bytes)))
+    pub fn from_private_key(seed: &[u8]) -> Result<Self, SecurityError> {
+        Ok(Self::from_seed(IdentitySeed::try_from(seed)?))
     }
 
-    fn from_secret(secret: StaticSecret) -> Self {
-        let public = PublicKey::from(&secret);
+    fn from_seed(seed: IdentitySeed) -> Self {
+        let signing = Arc::new(seed.signing_identity());
+        let public_key = signing.public_key();
         Self {
-            private_key: secret.to_bytes(),
-            public_key: public.to_bytes(),
+            seed,
+            signing,
+            public_key,
         }
     }
 
-    pub fn public_key(&self) -> &[u8; 32] {
-        &self.public_key
+    pub fn public_key(&self) -> &[u8; HYBRID_PUBLIC_KEY_LEN] {
+        self.public_key.as_bytes()
+    }
+
+    pub fn signing(&self) -> &HybridIdentity {
+        &self.signing
+    }
+
+    pub(crate) fn signing_handle(&self) -> Arc<HybridIdentity> {
+        Arc::clone(&self.signing)
     }
 
     #[cfg(test)]
     pub fn public_key_hex(&self) -> String {
-        hex::encode(self.public_key)
+        hex::encode(self.public_key())
     }
 
     pub fn private_key(&self) -> &[u8; 32] {
-        &self.private_key
+        self.seed.as_bytes()
     }
 }
 
@@ -64,7 +71,7 @@ pub fn load_device_identity(
     device_id: &str,
 ) -> Result<Option<StaticIdentity>, SecurityError> {
     match secrets.load(&keys::device_private_key(device_id))? {
-        Some(bytes) => StaticIdentity::from_private_key(&bytes).map(Some),
+        Some(bytes) => StaticIdentity::from_private_key(&Zeroizing::new(bytes)).map(Some),
         None => Ok(None),
     }
 }
@@ -158,7 +165,7 @@ mod tests {
         let identity = StaticIdentity::generate();
         let clone = StaticIdentity::from_private_key(identity.private_key()).unwrap();
         assert_eq!(identity.public_key(), clone.public_key());
-        assert_eq!(identity.public_key_hex().len(), 64);
+        assert_eq!(identity.public_key_hex().len(), 2 * HYBRID_PUBLIC_KEY_LEN);
         assert_eq!(format!("{:?}", identity), "StaticIdentity(..)");
     }
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/whalerein/whalerein/crypto/identity"
 	"io"
 	"log/slog"
 	"strings"
@@ -223,7 +224,7 @@ func (f *fakeStore) HostAuthorizationKey(_ context.Context, hostID string) ([]by
 		return nil, f.keyErr
 	}
 	key, ok := f.keys[hostID]
-	if !ok || len(key) != 32 {
+	if !ok || len(key) != identity.PublicKeySize {
 		return nil, store.ErrNotFound
 	}
 	return append([]byte(nil), key...), nil

@@ -3,8 +3,8 @@ package store
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
+	"github.com/whalerein/whalerein/crypto/identity"
 	"strings"
 	"testing"
 	"time"
@@ -100,7 +100,7 @@ func sha256Sum(value []byte) [32]byte { return sha256.Sum256(value) }
 // Missing durable identity is not proof, an absent outbox row is not proof, and
 // a storage failure must stay an error rather than silently downgrade.
 func TestPersistedCommitProofRequiresDurableOutboxIdentity(t *testing.T) {
-	key := make([]byte, 32)
+	key := make([]byte, identity.PublicKeySize)
 	key[0] = 1
 
 	t.Run("missing identity", func(t *testing.T) {
@@ -138,10 +138,9 @@ func TestPersistedCommitProofRequiresDurableOutboxIdentity(t *testing.T) {
 // binding must never be treated as proof.
 func TestConfirmPairingHostRequiresRetainedCommitProof(t *testing.T) {
 	at := time.Unix(100, 0).UTC()
-	key := make([]byte, 32)
+	key := make([]byte, identity.PublicKeySize)
 	key[0] = 1
-	pin := sha256Sum(key)
-	fingerprint := hex.EncodeToString(pin[:])
+	fingerprint := identity.Fingerprint(key)
 	bindingFailure := errors.New("synthetic binding failure")
 	cleanedFailure := errors.New("synthetic cleaned failure")
 

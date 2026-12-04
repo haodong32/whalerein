@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
+	"github.com/whalerein/whalerein/crypto/identity"
 	"path/filepath"
 	"testing"
 
@@ -143,7 +143,7 @@ func sqliteCommittedPairingFixture(t *testing.T, data *store.Store, ctx context.
 		t.Fatal(err)
 	}
 	publicKey := bytes.Repeat([]byte{3}, 32)
-	hash := sha256.Sum256(publicKey)
+	pq := make([]byte, identity.PQPublicKeySize)
 	tokenHash := sha256.Sum256([]byte("fixture invitation " + claimID))
 	operation := store.PairingOperation{
 		ClaimID: claimID, TokenHash: tokenHash[:],
@@ -160,7 +160,7 @@ func sqliteCommittedPairingFixture(t *testing.T, data *store.Store, ctx context.
 	}
 	operation.FinishResponse, _ = proto.Marshal(&whalereinv1.PairingClaimResponse{
 		ClaimId: claimID, HostId: hostID, DeviceId: deviceID, Phase: whalereinv1.PairingPhase_PAIRING_PHASE_FINISH,
-		DevicePublicKey: publicKey, ProtocolVersion: 1,
+		DevicePublicKey: publicKey, DevicePqPublicKey: pq, ProtocolVersion: 1,
 	})
 	notice := &whalereinv1.HostRequest{
 		RequestId: "fixture-" + claimID, HostId: hostID, DeviceId: deviceID,
@@ -168,10 +168,10 @@ func sqliteCommittedPairingFixture(t *testing.T, data *store.Store, ctx context.
 		ExpiresAtUnixMs: operation.ExpiresAt.UnixMilli(),
 	}
 	notice.Body, _ = proto.Marshal(&whalereinv1.PairingClaim{
-		ClaimId: claimID, DeviceId: deviceID, DevicePublicKey: publicKey,
+		ClaimId: claimID, DeviceId: deviceID, DevicePublicKey: publicKey, DevicePqPublicKey: pq,
 		Phase: whalereinv1.PairingPhase_PAIRING_PHASE_COMMIT, ExpiresAtUnixMs: notice.ExpiresAtUnixMs,
 	})
-	return hex.EncodeToString(hash[:]), operation, notice
+	return identity.Fingerprint(identity.PublicKey(publicKey, pq)), operation, notice
 }
 
 // The committed Host grant ID is durable pairing-outcome evidence on the

@@ -27,7 +27,7 @@ func TestAuthenticateBrokerUsesARealEnrollmentCredentialHash(t *testing.T) {
 		State: "operation_committed", EnrollmentRevision: "2",
 	}, store.ExternalEnrollment{
 		HostID: "host-admission-2", WorkspaceID: "ws-1", EnrollmentRevision: "2",
-		HostSigningPublicKey: make([]byte, 32), HostNoisePublicKey: make([]byte, 32),
+		HostSigningPublicKey: make([]byte, 32), HostPqPublicKey: make([]byte, 32),
 		State: "enrollment_pending",
 	})
 	if err != nil || !committed || credential == "" || enrollment.HostID != "host-admission-2" {

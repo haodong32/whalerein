@@ -3,6 +3,7 @@ resolver = "2"
 members = [
   "proto/v1/bindings/rust",
   "core",
+  "crates/whalerein-crypto",
   "apps/cli",
   "apps/mobile-bindings",
   "tools/noise-peer",
@@ -22,6 +23,7 @@ rust-version = "1.85"
 [workspace.dependencies]
 whalerein-proto = { path = "proto/v1/bindings/rust" }
 whalerein-core = { path = "core" }
+whalerein-crypto = { path = "crates/whalerein-crypto" }
 anyhow = "1"
 base64 = "0.22"
 bytes = "1"
@@ -37,7 +39,6 @@ prost = "0.14"
 rand = "0.9"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
-snow = { version = "0.9", features = ["default-resolver", "risky-raw-split"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 tempfile = "3"
 thiserror = "2"

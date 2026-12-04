@@ -53,6 +53,8 @@ func observedBroker(t *testing.T, sink *observation.Sink) *Service {
 	if err != nil {
 		t.Fatal(err)
 	}
+	service.SetReadyVerifier(func(context.Context, string, *whalereinv1.HostReady) error { return nil })
+	service.SetHostKeyHandler(func(context.Context, string, []byte) error { return nil })
 	return service
 }
 
@@ -81,17 +83,17 @@ func TestBrokerConnectionAndReadyNoticesCarryGenerationAndRole(t *testing.T) {
 	service := observedBroker(t, sink)
 
 	service.handleNotification(&Notification{Kind: "host", HostID: "host-1", ConnID: 1, Epoch: "epoch1", Event: "connected", Sequence: 1})
-	readyBody, _ := proto.Marshal(&whalereinv1.HostReady{HostId: "host-1", Receive: testAdvertisement(1), RelayVersion: RelayEpoch})
-	service.handleReady(&whalereinv1.HostResult{RequestId: "", HostId: "host-1", Status: whalereinv1.OnlineStatus_succeeded, ResultBody: readyBody, RelayVersion: RelayEpoch})
+	readyBody, _ := proto.Marshal(&whalereinv1.HostReady{HostId: "host-1", IdentityEd25519PublicKey: make([]byte, 32), IdentityPqPublicKey: make([]byte, 1952), Receive: testAdvertisement(1), RelayVersion: RelayEpoch})
+	service.handleReady(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, RequestId: "", HostId: "host-1", Status: whalereinv1.OnlineStatus_succeeded, ResultBody: readyBody, RelayVersion: RelayEpoch})
 
 	// A reconnect creates generation 2. A readiness proof still carrying the
 	// superseded connection time must be marked replaced.
 	service.handleNotification(&Notification{Kind: "host", HostID: "host-1", ConnID: 2, Epoch: "epoch1", Event: "connected", Sequence: 2})
 	stale, _ := proto.Marshal(&whalereinv1.HostReady{
-		HostId: "host-1", Receive: testAdvertisement(2), RelayVersion: RelayEpoch,
+		HostId: "host-1", IdentityEd25519PublicKey: make([]byte, 32), IdentityPqPublicKey: make([]byte, 1952), Receive: testAdvertisement(2), RelayVersion: RelayEpoch,
 		ConnectedAtUnixMs: 1,
 	})
-	service.handleReady(&whalereinv1.HostResult{RequestId: "", HostId: "host-1", Status: whalereinv1.OnlineStatus_succeeded, ResultBody: stale, RelayVersion: RelayEpoch})
+	service.handleReady(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, RequestId: "", HostId: "host-1", Status: whalereinv1.OnlineStatus_succeeded, ResultBody: stale, RelayVersion: RelayEpoch})
 	service.handleNotification(&Notification{Kind: "host", HostID: "host-1", ConnID: 2, Epoch: "epoch1", Event: "disconnected", Sequence: 3})
 
 	service.handleNotification(&Notification{Kind: "device", DeviceID: "device-1", ConnID: 3, Epoch: "epoch1", Event: "connected", Sequence: 4})

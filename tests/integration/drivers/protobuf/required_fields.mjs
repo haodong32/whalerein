@@ -14,11 +14,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const root = resolve(here, '../../../..')
-const require = createRequire(resolve(root, 'host/runtime/package.json'))
+const require = createRequire(resolve(root, 'package.json'))
 const protobuf = require('protobufjs')
 
 const descriptor = JSON.parse(
-  readFileSync(resolve(root, 'host/runtime/src/generated/whalerein.json'), 'utf8'),
+  readFileSync(resolve(root, 'proto/v1/bindings/js/whalerein.json'), 'utf8'),
 )
 const protoRoot = protobuf.Root.fromJSON(descriptor)
 const namespace = protoRoot.lookup('whalerein.v1')
@@ -144,7 +144,7 @@ function checkMatchingArtifacts() {
 
 async function checkMissingRequiredFields() {
   const source = await import(
-    pathToFileURL(resolve(root, 'host/runtime/src/contracts/source.js')).href
+    pathToFileURL(resolve(root, 'tests/integration/drivers/support/contracts/source.mjs')).href
   )
 
   // Missing WatchSession.interests stays distinguishable from an explicit

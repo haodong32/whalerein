@@ -1145,6 +1145,27 @@ impl AccessClient {
         Ok(url)
     }
 
+    pub(crate) async fn self_status_step(
+        &self,
+        host_id: &str,
+        step: &whalerein_proto::SelfStatusRequest,
+    ) -> Result<whalerein_proto::SelfStatus, AccessError> {
+        let url = self.endpoint(&["v1", "hosts", host_id, "self-status"])?;
+        let envelope = HostRequest {
+            host_id: host_id.to_owned(),
+            kind: whalerein_proto::RequestKind::SelfStatus as i32,
+            protocol_version: whalerein_proto::PROTOCOL_VERSION,
+            body: prost::Message::encode_to_vec(step),
+            ..Default::default()
+        };
+        self.send(
+            self.request_with_auth(reqwest::Method::POST, url, None, false)
+                .timeout(Duration::from_secs(6))
+                .json(&envelope),
+        )
+        .await
+    }
+
     pub async fn delete_device(&self, device_id: &str) -> Result<(), AccessError> {
         let url = self.endpoint(&["v1", "devices", device_id])?;
         let response = self

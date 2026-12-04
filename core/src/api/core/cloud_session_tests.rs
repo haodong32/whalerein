@@ -3,7 +3,6 @@ use crate::api::test_support::{FakeHost, MockRequest, MockResponse, MockServer};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
 use whalerein_proto::{ExternalAuthorization, PairingClaimRequest, PairingPhase};
-use x25519_dalek::{PublicKey, StaticSecret};
 
 struct RegionalFixture {
     host: FakeHost,
@@ -119,7 +118,7 @@ impl CloudFixture {
                 200,
                 &json!({
                     "challengeId": "fixture-challenge",
-                    "publicKey": URL_SAFE_NO_PAD.encode(PublicKey::from(&StaticSecret::from([61; 32])).as_bytes()),
+                    "nonce": URL_SAFE_NO_PAD.encode([61; 32]),
                     "expiresAt": now_seconds() + 60,
                 }),
             ),
@@ -142,7 +141,7 @@ impl CloudFixture {
                 let host = request.path.split('/').nth(5).unwrap();
                 let body: Value = serde_json::from_slice(&request.body).unwrap();
                 let key = URL_SAFE_NO_PAD
-                    .decode(body["deviceNoiseKey"].as_str().unwrap())
+                    .decode(body["deviceIdentityKey"].as_str().unwrap())
                     .unwrap();
                 let scope = ExternalAuthorization {
                     auth_version: "whalerein/v1/ext-auth-v1".into(),
@@ -155,7 +154,10 @@ impl CloudFixture {
                     device_id: body["deviceId"].as_str().unwrap().into(),
                     operation_id: body["operationId"].as_str().unwrap().into(),
                     enrollment_revision: "1".into(),
-                    host_public_keys: vec![self.host_key.clone()],
+                    host_public_keys: vec![
+                        self.host_key[..32].to_vec(),
+                        self.host_key[32..].to_vec(),
+                    ],
                     device_public_keys: vec![key],
                     ..Default::default()
                 };
@@ -165,7 +167,7 @@ impl CloudFixture {
                         "operationId": scope.operation_id,
                         "authorization": scope,
                         "route": {"region": "fixture-region", "accessOrigin": self.access_origin},
-                        "hostNoisePublicKey": URL_SAFE_NO_PAD.encode(&self.host_key),
+                        "hostIdentityKey": URL_SAFE_NO_PAD.encode(&self.host_key),
                     }),
                 )
             }

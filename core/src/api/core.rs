@@ -2437,7 +2437,7 @@ impl Core {
                 return Err(error);
             }
         };
-        if finish_response.device_public_key != pending.device_public_key
+        if !crate::pairing::matches_device_key(&finish_response, &pending.device_public_key)
             || finish_response.grant_id.is_empty()
         {
             return Err(CoreError::Security(
@@ -2456,8 +2456,7 @@ impl Core {
         }
 
         // Commit the Host-owned grant identity with the profile it belongs to.
-        // The value is opaque and copied from the authenticated FINISH reply;
-        // an empty legacy answer leaves it unset.
+        // The value is opaque and copied from the authenticated FINISH reply.
         persisted.set_host_grant_id(&parsed.host_id, &completion.grant_id);
         let host_grant_id = persisted
             .host_grant_id_for(&parsed.host_id)
@@ -4533,6 +4532,36 @@ impl Core {
             .record_stage("access", "authorization_check", "started", error.code());
         match access.list_hosts().await {
             Err(denied) if CoreError::from(denied.clone()).device_authorization_lost() => {
+                if let (Some(grant_id), Some(pin), Ok(Some(identity))) = (
+                    observed_config.host_grant_id_for(&observed_config.host_id),
+                    observed_config.host_fingerprint.as_deref(),
+                    crate::security::load_device_identity(
+                        &self.options.secrets,
+                        &observed_config.device_id,
+                    ),
+                ) {
+                    if let Ok(status) = crate::runtime::channel::self_status(
+                        &access,
+                        &identity,
+                        &observed_config.host_id,
+                        &observed_config.device_id,
+                        grant_id,
+                        pin,
+                    )
+                    .await
+                    {
+                        self.diagnostics.record_stage(
+                            "access",
+                            "self_status",
+                            if status.active {
+                                "grant_active"
+                            } else {
+                                "grant_revoked"
+                            },
+                            "none",
+                        );
+                    }
+                }
                 self.diagnostics.record_stage(
                     "access",
                     "authorization_check",

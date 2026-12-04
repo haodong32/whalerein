@@ -8,15 +8,15 @@ and [Hub architecture](architecture/hub.md)).
 
 | Boundary/material | Protection / authority |
 |---|---|
-| Core ↔ Host | Noise XX authenticates keys and encrypts application payloads. |
-| Public HTTPS/MQTT | TLS; deployment configures endpoints/trust. |
+| Core ↔ Host | Hybrid SIGMA-I authenticates both identities and derives application record keys. |
+| Public HTTPS/MQTT | TLS 1.3 with the `X25519MLKEM768` group. |
 | Device ↔ Access | Transport token and live host grant. |
 | Host ↔ broker | Deployment provisioning credential (outbound-only, no inbound listener). |
 | Hub ↔ `@whalerein/dsh-app-server` | Same-user `0700` non-symlink runtime dir, `0600` UDS + `peer_cred` UID check (Windows: Owner-DACL Named Pipe); opt-in loopback TCP requires `0600` bearer token and closes on auth failure. |
 | Hub ↔ Codex App Server | Same-user `0600` UDS or parent-child `stdio://` pipe. |
 | Local client presence (`OwnerSnapshot`) | Local Hub owner view only; remote snapshots, directory summaries and diagnostics expose counts only. |
-| Client private key, token, cache key | Core SecretStore; OS keyring by default. |
-| Host private key & SQLite store | Private Host state directory (`0600` files, `0600` pre-migration backup and logs). |
+| Client identity seed, token, cache key | Core SecretStore; OS keyring by default. |
+| Host identity seed & SQLite store | Private Host state directory (`0600` files, `0600` pre-migration backup and logs). |
 | Access device/invitation credentials | Hashes in PostgreSQL/SQLite. |
 | Deployment secrets | Configuration outside Git. |
 
@@ -68,7 +68,7 @@ keys, and a normal configuration open never reads them.
 
 ## Pairing and revocation
 
-Core confirms the Noise host fingerprint before FINISH. Invitations are
+Core confirms the authenticated Host hybrid fingerprint before FINISH. Invitations are
 host-bound, short-lived, single-use and failure-limited. The Host writes the
 grant at COMMIT and acknowledges its exact opaque grant ID; Access admits the
 Device only after that acknowledgement and keeps the ID on the durable outcome.
@@ -78,23 +78,24 @@ receipt. A confirmed pending FINISH is retained in SecretStore and can be
 resumed after restart within its validity window; changed keys, changed requests
 and revoked generations fail.
 
-The grant identity is bound into the secure channel. The Device names the grant
-it expects in `ChannelHello`; the Host snapshots the one active grant for the
-pinned device key at message 1 and installs the channel only for that same grant
-at message 3, echoing it in `ChannelReady`. A non-empty `ChannelHello.grant_id`
-that differs from the snapshot fails the handshake closed: no channel, no data
-and no action. An empty value is accepted only as a legacy-Client compatibility
-path and never relaxes the Host snapshot or the finish re-check. A retried
-FINISH replays the durable Host grant ID without a new Host round trip, and an
-old Host that reports no grant leaves the response field empty.
+The Device and Host each persist one 32-byte identity seed. HKDF derives
+separate Ed25519 and ML-DSA-65 signing seeds and a Host local-sealing key.
+Pairing pins SHA-256 over `whalerein/fingerprint/v1` followed by the two
+authenticated Host public keys. Core verifies the pin before sending Msg 3.
+The Host reuses those same signing identities for route readiness, invitations,
+grant revocation and relay object authorization.
 
-Core persists the confirmed Host fingerprint and checks it on each fresh channel
-before sending Noise message 3. A mismatched key preserves local authorization
-and pending recovery metadata but cannot open a channel. Existing paired profiles
-without a confirmed pin require explicit revocation and re-pairing; they are not
-silently trusted. Pending controls are bound to their original device, Access
-endpoint and confirmed Host identity, so later profile changes cannot recover a
-different principal's command.
+`ChannelHello.grant_id` is mandatory. At Msg 1 the Host snapshots the active
+grant and the Device's hybrid public key. At Msg 3 it verifies possession of
+both keys and checks that the same grant remains active. An empty or different
+grant fails at Msg 1. Resume of a committed pairing uses its durable grant ID.
+A pending pairing keeps the initiator's 32-byte ephemeral seed in SecretStore
+so it can reconstruct its original Msg 1.
+
+Each fresh handshake combines ephemeral X25519 and ML-KEM-768. Channels rotate
+at 24 hours or 1,048,576 records in either direction. Core establishes a
+replacement channel before reuse. Durable command outcomes can be recovered
+with the original command ID over the replacement channel.
 
 Global revocation affects all device grants and deletes all its credential hashes.
 Host settings revokes one grant; credentials remain usable for other live grants,
@@ -102,7 +103,7 @@ and are removed when the last grant is revoked. Later re-enrollment cannot reviv
 those deleted credentials.
 Access commits first, disconnects the device and delivers applicable notices.
 Hosts wait for replay completion before new channels. Reconnect uses fresh keys.
-In Standalone mode, a verified Noise `FINISH` creates a local `pending_approval`
+In Standalone mode, a verified hybrid `FINISH` creates a local `pending_approval`
 request; no grant is issued until the local Hub owner approves, and local
 revocation persists the tombstone before closing channels and notifies Access
 with a `(grant_id, grant_generation)`-signed `HostGrantRevocation` so delayed

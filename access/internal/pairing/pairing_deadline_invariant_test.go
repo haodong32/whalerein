@@ -96,7 +96,7 @@ func TestPairingFinishCannotCommitAfterHostRoundTripExpires(t *testing.T) {
 		{"invitation expires during FINISH", whalereinv1.PairingPhase_PAIRING_PHASE_FINISH, true, false, 31 * time.Second, ErrTokenExpired},
 		{"operation expires during FINISH", whalereinv1.PairingPhase_PAIRING_PHASE_FINISH, false, false, 61 * time.Second, ErrClaimRequired},
 		{"operation expires during AUTHORIZE", whalereinv1.PairingPhase_PAIRING_PHASE_AUTHORIZE, false, false, 61 * time.Second, ErrClaimRequired},
-		{"outbox deadline expires during AUTHORIZE", whalereinv1.PairingPhase_PAIRING_PHASE_AUTHORIZE, false, true, 61 * time.Second, ErrClaimRequired},
+		{"outbox deadline expires during AUTHORIZE", whalereinv1.PairingPhase_PAIRING_PHASE_AUTHORIZE, false, true, 301 * time.Second, ErrClaimRequired},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFixture(t)

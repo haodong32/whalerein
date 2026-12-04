@@ -50,11 +50,14 @@ func (s *Server) handleSelfStatus(w http.ResponseWriter, r *http.Request, params
 		}
 	}
 	status, err := s.deps.SelfStatus.Submit(r.Context(), selfstatus.Input{
-		HostID:    hostID,
-		GrantID:   frame.GetGrantId(),
-		Challenge: frame.GetChallenge(),
-		Caller:    caller,
-		TraceID:   trace,
+		HostID:         hostID,
+		GrantID:        frame.GetGrantId(),
+		Challenge:      frame.GetChallenge(),
+		DeviceID:       frame.GetDeviceId(),
+		HandshakeFrame: frame.GetHandshakeFrame(),
+		Finish:         frame.GetFinish(),
+		Caller:         caller,
+		TraceID:        trace,
 	})
 	if err != nil {
 		s.writeError(w, r, err)
@@ -98,7 +101,7 @@ func (s *Server) decodeSelfStatusFrame(w http.ResponseWriter, r *http.Request, h
 	if err := proto.Unmarshal(body, &frame); err != nil {
 		return nil, errInvalidBody
 	}
-	if err := selfstatus.ValidateFrame(frame.GetGrantId(), frame.GetChallenge()); err != nil {
+	if err := selfstatus.ValidateExchange(frame.GetGrantId(), frame.GetChallenge(), frame.GetDeviceId(), frame.GetHandshakeFrame(), frame.GetFinish()); err != nil {
 		return nil, err
 	}
 	return &frame, nil
@@ -118,7 +121,7 @@ func validateSelfStatusEnvelope(envelope *whalereinv1.HostRequest, hostID string
 		envelope.GetGrantGeneration() != 0 || envelope.GetEnrollmentGeneration() != 0 {
 		return fmt.Errorf("%w: ordinary request fields are not admitted", selfstatus.ErrInvalid)
 	}
-	if envelope.GetProtocolVersion() != 0 && envelope.GetProtocolVersion() != config.MinSupportedProtocolVersion {
+	if envelope.GetProtocolVersion() != config.MinSupportedProtocolVersion {
 		return fmt.Errorf("%w: protocol version", selfstatus.ErrInvalid)
 	}
 	if envelope.GetRelayVersion() != 0 && envelope.GetRelayVersion() != requests.RelayEpoch {
