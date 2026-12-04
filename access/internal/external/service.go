@@ -39,10 +39,13 @@ type HostEnforcer interface {
 // IssuedCredential is the one-time broker credential for a Host. It is never
 // persisted in plaintext and is returned only by a committing call.
 type IssuedCredential struct {
-	HostID   string
-	MQTTURL  string
-	Username string
-	Password string
+	HostID             string
+	MQTTURL            string
+	Username           string
+	Password           string
+	NodeID             string
+	Incarnation        string
+	AuthorityPublicKey []byte
 }
 
 // CredentialReplacement is the result of a scoped replacement. A committed
@@ -442,10 +445,13 @@ func (s *Service) RecoverCredential(ctx context.Context, hostID string, auth *wh
 	}
 	return &CredentialReplacement{
 		Credential: IssuedCredential{
-			HostID:   recording.HostID,
-			MQTTURL:  s.mqttURL,
-			Username: "host:" + recording.HostID,
-			Password: credential,
+			HostID:             recording.HostID,
+			MQTTURL:            s.mqttURL,
+			Username:           "host:" + recording.HostID,
+			Password:           credential,
+			NodeID:             s.nodeID,
+			Incarnation:        s.incarnation,
+			AuthorityPublicKey: append([]byte(nil), s.authorityPublicKey...),
 		},
 		OperationID:          recorded.OperationID,
 		CredentialGeneration: recording.CredentialGeneration,

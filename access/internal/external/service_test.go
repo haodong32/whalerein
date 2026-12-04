@@ -1,6 +1,7 @@
 package external
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -803,6 +804,9 @@ func TestEnrollmentStatusForHostRefusesDisabledEnrollments(t *testing.T) {
 
 func TestRecoverCredentialReplacesOnceAndRejectsReplays(t *testing.T) {
 	h := newHarness(t)
+	h.service.nodeID = "node-1"
+	h.service.incarnation = "incarnation-1"
+	h.service.authorityPublicKey = h.signer.public
 	request := h.data.request
 	created, err := h.service.EnrollHost(context.Background(), request)
 	if err != nil {
@@ -818,6 +822,11 @@ func TestRecoverCredentialReplacesOnceAndRejectsReplays(t *testing.T) {
 	}
 	if replacement.Credential.Password == "" || replacement.Credential.Username != "host:host-1" {
 		t.Fatalf("unexpected one-time credential %+v", replacement.Credential)
+	}
+	if replacement.Credential.NodeID != "node-1" ||
+		replacement.Credential.Incarnation != "incarnation-1" ||
+		!bytes.Equal(replacement.Credential.AuthorityPublicKey, h.service.authorityPublicKey) {
+		t.Fatal("replacement did not return the current node and authority metadata")
 	}
 	if replacement.Revision != created.GetStatus().GetEnrollmentRevision() {
 		t.Fatalf("unexpected revision %q", replacement.Revision)
