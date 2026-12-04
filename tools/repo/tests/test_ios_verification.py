@@ -159,6 +159,8 @@ class Xcode:
             Path(args[args.index("-resultBundlePath") + 1]).mkdir()
             return self.result()
         if args[:2] == ("xcrun", "xcresulttool"):
+            if self.fault == "result-read":
+                return self.result(code=124)
             return self.result(
                 {
                     "devices": [{"deviceId": "wrong-device" if self.fault == "device" else DEVICE}],
@@ -214,6 +216,7 @@ def checkout(tmp_path, monkeypatch):
         ("device", 1, "runtime-identity-mismatch"),
         ("cancel", 130, "interrupted"),
         ("missing", 1, "incomplete-xctest-result"),
+        ("result-read", 1, "xctest-result-read-failed"),
     ],
 )
 def test_ios_adapter_contract(checkout, tmp_path, fault, exit_code, error):

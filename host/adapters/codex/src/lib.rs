@@ -315,7 +315,7 @@ impl AgentAdapter for CodexAdapter {
 /// attach disarms it; dropping a `std::process::Child` never kills.
 enum Launched {
     Standard(std::process::Child),
-    Tokio(tokio::process::Child),
+    Tokio(Box<tokio::process::Child>),
 }
 
 struct LaunchGuard {
@@ -624,7 +624,7 @@ impl CodexAdapter {
                 }
                 let transport = crate::transport::spawn_stdio(binary, &endpoint.data_root)
                     .map_err(|error| AdapterError::Transport(error.to_string()))?;
-                guard.child = Some(Launched::Tokio(transport.child));
+                guard.child = Some(Launched::Tokio(Box::new(transport.child)));
                 transport.parts
             }
             EndpointKind::ManagedUnix(_) => {
@@ -1120,7 +1120,7 @@ mod tests {
         command.kill_on_drop(true);
         let child = command.spawn().unwrap();
         let mut guard = LaunchGuard::new();
-        guard.child = Some(Launched::Tokio(child));
+        guard.child = Some(Launched::Tokio(Box::new(child)));
         drop(guard);
 
         let empty = LaunchGuard::new();

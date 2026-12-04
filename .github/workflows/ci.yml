@@ -67,7 +67,7 @@ jobs:
         if: steps.selection.outputs.selected == 'true' && matrix.kind == 'node'
         run: pnpm install --frozen-lockfile
       - name: Install Playwright Chromium for UI tests
-        if: steps.selection.outputs.selected == 'true' && matrix.kind == 'node' && contains(steps.selection.outputs.projects, '"ui"')
+        if: steps.selection.outputs.selected == 'true' && matrix.kind == 'node' && (contains(steps.selection.outputs.projects, '"ui"') || contains(steps.selection.outputs.projects, '"hub-ui"'))
         run: pnpm --filter @whalerein/ui exec playwright install --with-deps chromium
       - name: Set up uv and Python
         if: steps.selection.outputs.selected == 'true'

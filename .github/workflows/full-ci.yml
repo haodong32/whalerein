@@ -127,13 +127,13 @@ jobs:
           cache-dependency-path: go.sum
 
       - name: Set up Node.js
-        if: matrix.kind == 'node'
+        if: matrix.kind == 'node' || contains(matrix.projects, 'hub-app')
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '26.13.1'
 
       - name: Set up pnpm
-        if: matrix.kind == 'node'
+        if: matrix.kind == 'node' || contains(matrix.projects, 'hub-app')
         run: npm install --global pnpm@12.21.0
 
       - name: Restore pnpm cache
@@ -189,9 +189,23 @@ jobs:
           bash tools/repo/protoc-linux.sh "$RUNNER_TEMP/protoc"
           echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
 
+      - name: Install Mosquitto for Hub tests
+        if: contains(matrix.projects, 'hub')
+        run: sudo apt-get install --yes mosquitto
+
       - name: Install JavaScript workspace
         if: matrix.kind == 'node'
         run: pnpm install --frozen-lockfile
+
+      - name: Install Playwright Chromium for UI tests
+        if: matrix.kind == 'node' && (contains(matrix.projects, 'ui') || contains(matrix.projects, 'hub-ui'))
+        run: pnpm --filter @whalerein/ui exec playwright install --with-deps chromium
+
+      - name: Build Hub frontend
+        if: contains(matrix.projects, 'hub-app')
+        run: |
+          pnpm --dir apps/hub/ui install --frozen-lockfile
+          pnpm --dir apps/hub/ui build
 
       - name: Check, build and test selected projects
         if: ${{ !contains(matrix.projects, 'cli') }}
@@ -565,6 +579,47 @@ jobs:
       - name: Verify Windows repository process handling
         if: runner.os == 'Windows'
         run: uv run --project tools/repo python -m repo test repo --only windows
+
+      - name: Set up Node.js for the Hub frontend
+        if: contains(matrix.projects, 'hub-app')
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '26.13.1'
+
+      - name: Build Hub frontend
+        if: contains(matrix.projects, 'hub-app')
+        run: |
+          npm install --global pnpm@12.21.0
+          pnpm --dir apps/hub/ui install --frozen-lockfile
+          pnpm --dir apps/hub/ui build
+
+      - name: Build the Windows Hub pipe resource
+        if: runner.os == 'Windows' && contains(matrix.projects, 'hub-app')
+        run: |
+          cargo build --locked --release -p dsh-app-server-pipe
+          mkdir -p packages/dsh-app-server/bin/win32-x64
+          cp target/release/dsh-app-server-pipe.exe packages/dsh-app-server/bin/win32-x64/
+
+      - name: Install Mosquitto for macOS Hub tests
+        if: runner.os == 'macOS' && contains(matrix.projects, 'hub')
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: |
+          brew install mosquitto
+          echo "$(brew --prefix)/sbin" >> "$GITHUB_PATH"
+
+      - name: Install Mosquitto for Windows Hub tests
+        if: runner.os == 'Windows' && contains(matrix.projects, 'hub')
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'mosquitto-2.1.4-install-windows-x64.exe'
+          Invoke-WebRequest -Uri 'https://mosquitto.org/files/binary/win64/mosquitto-2.1.4-install-windows-x64.exe' -OutFile $installer
+          if ((Get-FileHash -Path $installer -Algorithm SHA256).Hash -ne '034017c8f8e3b5b86bdbd971f6c5184370311058e4de7b96a0f10204bbb9e7c8') {
+            throw 'Unexpected Mosquitto installer checksum'
+          }
+          $install = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { exit $install.ExitCode }
+          Join-Path $env:ProgramFiles 'Mosquitto' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Check, build and test selected native projects
         env:

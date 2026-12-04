@@ -495,7 +495,8 @@ def _run_platform(ctx, runner, root, target, simulator, shard):
         )
         observed = {}
         if bundle.is_dir():
-            result = runner.run(
+            result = ctx.run(
+                runner,
                 [
                     "xcrun",
                     "xcresulttool",
@@ -506,23 +507,20 @@ def _run_platform(ctx, runner, root, target, simulator, shard):
                     str(bundle),
                 ],
                 source,
-                timeout=15,
-                quiet=True,
             )
-            if result.ok:
-                document = _json(result, "xctest-result-invalid")
-                actual_devices = sorted({device["deviceId"] for device in document["devices"]})
-                ctx.record_identity("xctest-simulator", [udid], actual_devices)
-                for node in _nodes(document.get("testNodes", [])):
-                    identifier = _test_id(node)
-                    # XCTest drops the trailing parentheses in result URLs;
-                    # Swift Testing keeps them. The enumeration defines the scope.
-                    if identifier not in inventory and identifier + "()" in inventory:
-                        identifier += "()"
-                    outcomes = {"Passed": "passed", "Skipped": "skipped"}
-                    status = outcomes.get(node.get("result"), "failed")
-                    observed[identifier] = status
-                    ctx.record_case(identifier, status)
+            document = _json(result, "xctest-result-read-failed")
+            actual_devices = sorted({device["deviceId"] for device in document["devices"]})
+            ctx.record_identity("xctest-simulator", [udid], actual_devices)
+            for node in _nodes(document.get("testNodes", [])):
+                identifier = _test_id(node)
+                # XCTest drops the trailing parentheses in result URLs;
+                # Swift Testing keeps them. The enumeration defines the scope.
+                if identifier not in inventory and identifier + "()" in inventory:
+                    identifier += "()"
+                outcomes = {"Passed": "passed", "Skipped": "skipped"}
+                status = outcomes.get(node.get("result"), "failed")
+                observed[identifier] = status
+                ctx.record_case(identifier, status)
         complete = set(observed) == set(selected)
         ctx.record_scope(
             {

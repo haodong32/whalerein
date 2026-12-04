@@ -72,6 +72,11 @@
       "wireAction": "refresh",
       "status": "mapped"
     },
+    "approval_rejected": {
+      "swiftCase": "Cancelled",
+      "wireAction": "restart_pairing",
+      "status": "mapped"
+    },
     "approval_unavailable": {
       "swiftCase": "Conflict",
       "wireAction": "retry",
