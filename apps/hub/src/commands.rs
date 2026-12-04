@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, HashSet};
 
 use serde::Serialize;
-use tauri::{Manager, State};
+use tauri::{Emitter, State};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use whalerein_hub::runtime::RuntimeSnapshot;
 use whalerein_hub::{CatalogInstance, DiscoveredSource, InstallState, Rights};
 
@@ -311,7 +312,7 @@ fn mark_needs_restart(
 /// use the latest local scan for presence while the runtime reconciles catalog
 /// availability. Cloud, channels, watches, errors and uptime come from the
 /// runtime snapshot.
-async fn source_views(state: &AppState) -> Result<Vec<SourceView>, String> {
+pub(crate) async fn source_views(state: &AppState) -> Result<Vec<SourceView>, String> {
     let hub = state.hub()?;
     let products = state.products();
     let discovered = hub.discover().await.map_err(|error| error.to_string())?;
@@ -366,15 +367,21 @@ pub fn runtime_snapshot(state: State<'_, AppState>) -> Result<RuntimeSnapshot, S
 /// Device and pairing details are available only to the local Hub windows.
 #[tauri::command]
 pub fn owner_snapshot(state: State<'_, AppState>) -> Result<whalerein_hub::OwnerSnapshot, String> {
-    let runtime = state.runtime()?;
-    let snapshot = runtime.snapshot();
-    Ok(match runtime.router() {
-        Ok(router) => router.owner_snapshot(snapshot),
-        Err(_) => whalerein_hub::OwnerSnapshot {
-            runtime: snapshot,
-            ..Default::default()
-        },
-    })
+    state.owner_view()
+}
+
+impl AppState {
+    pub(crate) fn owner_view(&self) -> Result<whalerein_hub::OwnerSnapshot, String> {
+        let runtime = self.runtime()?;
+        let snapshot = runtime.snapshot();
+        Ok(match runtime.router() {
+            Ok(router) => router.owner_snapshot(snapshot),
+            Err(_) => whalerein_hub::OwnerSnapshot {
+                runtime: snapshot,
+                ..Default::default()
+            },
+        })
+    }
 }
 
 #[tauri::command]
@@ -388,32 +395,75 @@ pub fn owner_agent_incarnation(
         .map_err(|error| error.to_string())
 }
 
+impl AppState {
+    pub(crate) fn disconnect_owner_device(&self, device_id: &str) -> Result<(), String> {
+        self.runtime()?.router()?.disconnect_device(device_id);
+        Ok(())
+    }
+
+    pub(crate) fn revoke_owner_device(&self, device_id: &str) -> Result<(), String> {
+        self.runtime()?
+            .router()?
+            .revoke_device(device_id)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn decide_owner_pairing(&self, claim_id: &str, approve: bool) -> Result<(), String> {
+        self.runtime()?
+            .router()?
+            .decide_pairing(claim_id, approve)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) async fn toggle_owner_agent(
+        &self,
+        id: &str,
+        enabled: bool,
+    ) -> Result<Vec<SourceView>, String> {
+        if enabled {
+            enable_source(self, id).await
+        } else {
+            disable_source(self, id).await
+        }
+    }
+}
+
+pub(crate) fn notify_changed(app: &tauri::AppHandle) {
+    let _ = app.emit("hub-state-changed", ());
+}
+
 #[tauri::command]
-pub fn disconnect_device(state: State<'_, AppState>, device_id: String) -> Result<(), String> {
-    state.runtime()?.router()?.disconnect_device(&device_id);
+pub fn disconnect_device(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    device_id: String,
+) -> Result<(), String> {
+    state.disconnect_owner_device(&device_id)?;
+    notify_changed(&app);
     Ok(())
 }
 
 #[tauri::command]
-pub fn revoke_device(state: State<'_, AppState>, device_id: String) -> Result<(), String> {
-    state
-        .runtime()?
-        .router()?
-        .revoke_device(&device_id)
-        .map_err(|error| error.to_string())
+pub fn revoke_device(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    device_id: String,
+) -> Result<(), String> {
+    state.revoke_owner_device(&device_id)?;
+    notify_changed(&app);
+    Ok(())
 }
 
 #[tauri::command]
 pub fn decide_pairing(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     claim_id: String,
     approve: bool,
 ) -> Result<(), String> {
-    state
-        .runtime()?
-        .router()?
-        .decide_pairing(&claim_id, approve)
-        .map_err(|error| error.to_string())
+    state.decide_owner_pairing(&claim_id, approve)?;
+    notify_changed(&app);
+    Ok(())
 }
 
 /// The loopback diagnostics endpoint. Advanced/diagnostics only: it is not part
@@ -432,12 +482,45 @@ pub fn diagnostics_endpoint(state: State<'_, AppState>) -> Result<DiagnosticsEnd
 }
 
 #[tauri::command]
-pub async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceView>, String> {
-    source_views(state.inner()).await
+pub async fn export_diagnostics(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_parent(&window)
+        .set_file_name("whalerein-hub-diagnostics.json")
+        .add_filter("JSON", &["json"])
+        .save_file(move |file| {
+            let _ = send.send(file);
+        });
+    let file = receive
+        .await
+        .map_err(|_| "Could not open the save dialog.".to_string())?;
+    let Some(file) = file else { return Ok(false) };
+    let path = file
+        .into_path()
+        .map_err(|_| "Choose a local file.".to_string())?;
+    let snapshot = state.runtime_snapshot()?;
+    let bytes = serde_json::to_vec_pretty(&snapshot)
+        .map_err(|_| "Could not prepare Hub diagnostics.".to_string())?;
+    std::fs::write(path, bytes).map_err(|_| "Could not save Hub diagnostics.".to_string())?;
+    Ok(true)
 }
 
 #[tauri::command]
-pub async fn refresh_sources(state: State<'_, AppState>) -> Result<Vec<SourceView>, String> {
+pub fn open_logs_folder(state: State<'_, AppState>) -> Result<(), String> {
+    let directory = state.hub()?.config().state_dir.join("logs");
+    if !directory.is_dir() {
+        return Err("The Hub logs folder is unavailable.".to_string());
+    }
+    open_with_system(directory.as_os_str())
+}
+
+#[tauri::command]
+pub async fn list_sources(state: State<'_, AppState>) -> Result<Vec<SourceView>, String> {
     source_views(state.inner()).await
 }
 
@@ -485,15 +568,14 @@ pub async fn apply_dsh_app_server(
 /// detaches or forgets the agent. Both paths return a freshly recomputed list.
 #[tauri::command]
 pub async fn set_source_remote_enabled(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     id: String,
     enabled: bool,
 ) -> Result<Vec<SourceView>, String> {
-    if enabled {
-        enable_source(state.inner(), &id).await
-    } else {
-        disable_source(state.inner(), &id).await
-    }
+    let result = state.toggle_owner_agent(&id, enabled).await;
+    notify_changed(&app);
+    result
 }
 
 #[derive(Serialize)]
@@ -723,98 +805,11 @@ async fn disable_source(state: &AppState, id: &str) -> Result<Vec<SourceView>, S
     source_views(state).await
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DshInstallView {
-    pub state: String,
-    pub detail: Option<String>,
-    pub restart_required: bool,
-}
-
-/// Install the bundled DSH App Server into one profile. This mutates only the
-/// user's DSH profile through its own plugin manager; it never starts or stops
-/// a DSH process. A running profile must be restarted by the owner afterward.
 #[tauri::command]
-pub async fn install_dsh_app_server(
+pub async fn begin_standalone_pairing(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
-    profile: String,
-) -> Result<DshInstallView, String> {
-    let dsh = state
-        .products()
-        .dsh()
-        .ok_or_else(|| "the DSH adapter is not available in this build".to_string())?;
-    if profile.trim().is_empty() {
-        return Err("a DSH profile is required".to_string());
-    }
-    let outcome = dsh.install_plugin(profile.trim()).await;
-    match outcome {
-        whalerein_hub_dsh::InstallOutcome::Installed { restart_required } => Ok(DshInstallView {
-            state: "installed".to_string(),
-            detail: Some(
-                if restart_required {
-                    "DSH App Server installed. Quit and reopen this DSH profile to finish setup."
-                } else {
-                    "DSH App Server installed. Open this profile to connect it."
-                }
-                .to_string(),
-            ),
-            restart_required,
-        }),
-        whalerein_hub_dsh::InstallOutcome::AlreadyInstalled => Ok(DshInstallView {
-            state: "installed".to_string(),
-            detail: Some("DSH App Server is already installed for this profile.".to_string()),
-            restart_required: false,
-        }),
-        whalerein_hub_dsh::InstallOutcome::Unsupported { detail } => Ok(DshInstallView {
-            state: "unsupported".to_string(),
-            detail: Some(detail),
-            restart_required: false,
-        }),
-        whalerein_hub_dsh::InstallOutcome::Failed { detail } => Err(detail),
-    }
-}
-
-/// Low-level registry flag. Kept for diagnostics; the primary UI uses
-/// [`set_source_remote_enabled`], which installs and registers as needed.
-#[tauri::command]
-pub fn set_checked(
-    state: State<'_, AppState>,
-    registration: String,
-    checked: bool,
-) -> Result<(), String> {
-    let hub = state.hub()?;
-    hub.set_checked(&registration, checked)
-        .map(|_| ())
-        .map_err(|error| error.to_string())
-}
-
-/// Low-level registration step without the install/check flow. Kept for
-/// diagnostics; the primary UI uses [`set_source_remote_enabled`].
-#[tauri::command]
-pub async fn attach_source(state: State<'_, AppState>, registration: String) -> Result<(), String> {
-    let hub = state.hub()?;
-    let candidate = {
-        let cache = state
-            .discovery
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cache
-            .iter()
-            .find(|entry| entry.source.candidate.registration_key == registration)
-            .map(|entry| entry.source.clone())
-    };
-    let Some(source) = candidate else {
-        // Already registered under a public id.
-        return Ok(());
-    };
-    hub.attach(&source)
-        .await
-        .map(|_| ())
-        .map_err(|error| error.to_string())
-}
-
-#[tauri::command]
-pub async fn begin_standalone_pairing(state: State<'_, AppState>) -> Result<PairingView, String> {
+) -> Result<PairingView, String> {
     let hub = state.hub()?;
     let status = hub.service_status();
     if status.mode != Some(whalerein_hub::ServiceMode::Standalone) {
@@ -836,6 +831,8 @@ pub async fn begin_standalone_pairing(state: State<'_, AppState>) -> Result<Pair
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *pending = Some(invitation.expires_at_unix_ms);
+        drop(pending);
+        notify_changed(&app);
         return Ok(PairingView {
             invitation: invitation.pairing_uri,
             fingerprint: identity.fingerprint(),
@@ -866,16 +863,22 @@ pub async fn begin_standalone_pairing(state: State<'_, AppState>) -> Result<Pair
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *pending = Some(invitation.expires_at_unix_ms);
     }
+    notify_changed(&app);
     Ok(view)
 }
 
 #[tauri::command]
-pub fn cancel_standalone_pairing(state: State<'_, AppState>) -> Result<(), String> {
+pub fn cancel_standalone_pairing(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     let mut pending = state
         .pairing_expiry
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     *pending = None;
+    drop(pending);
+    notify_changed(&app);
     Ok(())
 }
 
@@ -907,11 +910,6 @@ pub fn pairing_status(state: State<'_, AppState>) -> PairingStatus {
 }
 
 #[tauri::command]
-pub fn open_settings_window(app: tauri::AppHandle) -> Result<(), String> {
-    crate::windows::open(&app, crate::windows::WindowKind::Settings)
-}
-
-#[tauri::command]
 pub fn open_pairing_window(app: tauri::AppHandle) -> Result<(), String> {
     crate::windows::open(&app, crate::windows::WindowKind::Pairing)
 }
@@ -922,9 +920,22 @@ pub fn close_window(app: tauri::AppHandle, label: String) -> Result<(), String> 
 }
 
 #[tauri::command]
-pub fn quit_hub(app: tauri::AppHandle, state: State<'_, AppState>) {
-    state.shutdown();
-    app.exit(0);
+pub async fn quit_hub(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let count = state
+        .owner_view()
+        .map(|owner| owner.clients.len())
+        .unwrap_or_default();
+    if count == 0
+        || confirm(
+            &app,
+            "Quit WhaleRein Hub?".into(),
+            device_impact("Agent sharing will stop until Hub starts again.", count),
+        )
+        .await?
+    {
+        app.exit(0);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -933,74 +944,135 @@ pub fn service_settings(state: State<'_, AppState>) -> service::ServiceSettings 
 }
 
 #[tauri::command]
-pub fn set_service_mode(
+pub async fn switch_service_mode(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     mode: String,
     cloud_environment: String,
 ) -> Result<service::ServiceSettings, String> {
-    state.set_service_mode(&mode, &cloud_environment)
+    state
+        .switch_service_mode(app, &mode, &cloud_environment)
+        .await
 }
 
 #[tauri::command]
-pub async fn begin_cloud_enrollment(
+pub async fn set_standalone_relay(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
-    cloud_environment: String,
-) -> Result<service::EnrollmentView, String> {
-    let environment = service::CloudEnvironment::parse(&cloud_environment)?;
-    let identity = state
-        .identity()
-        .ok_or_else(|| "the Host identity is unavailable".to_string())?;
-    let (data_dir, installation_id) = state.service_location()?;
-    let client = service::enrollment_client(environment, &installation_id, (*identity).clone())?;
-    let intent = match client.create_intent().await {
-        Ok(intent) => intent,
-        Err(error) => {
-            let message = error.to_string();
-            state.fail_enrollment(message.clone());
-            return Err(message);
-        }
-    };
-    let generation = state.begin_enrollment(intent.clone());
-    let view = state.enrollment_status();
-    let handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let outcome = async {
-            let credential = service::poll_and_enroll(&client, &intent).await?;
-            if handle.state::<AppState>().enrollment_generation() != generation {
-                return Err("enrollment was superseded by a newer selection".to_string());
-            }
-            service::persist_enrollment(&data_dir, environment, &credential)
-        }
-        .await;
-        handle
-            .state::<AppState>()
-            .finish_enrollment(generation, environment, outcome);
-    });
-    Ok(view)
+    address: String,
+) -> Result<service::ServiceSettings, String> {
+    state.set_standalone_relay(app, &address).await?;
+    Ok(state.service_settings())
 }
 
 #[tauri::command]
-pub fn cloud_enrollment_status(state: State<'_, AppState>) -> service::EnrollmentView {
-    state.enrollment_status()
+pub async fn begin_cloud_sign_in(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<service::SignInView, String> {
+    state.begin_cloud_sign_in(app, true).await?;
+    Ok(state.sign_in_status())
 }
 
 #[tauri::command]
-pub fn restart_hub_app(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    state.shutdown();
-    let executable = std::env::current_exe()
-        .map_err(|error| format!("the Hub executable could not be located: {error}"))?;
-    std::process::Command::new(executable)
-        .env("WHALEREIN_HUB_OPEN_SETTINGS", "1")
-        .spawn()
-        .map_err(|error| format!("the Hub could not be restarted: {error}"))?;
-    app.exit(0);
+pub fn cancel_cloud_sign_in(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> service::SignInView {
+    state.cancel_cloud_sign_in();
+    notify_changed(&app);
+    state.sign_in_status()
+}
+
+#[tauri::command]
+pub fn sign_in_status(state: State<'_, AppState>) -> service::SignInView {
+    state.sign_in_status()
+}
+
+#[tauri::command]
+pub async fn sign_out_cloud(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    if !state.sign_out_cloud(app.clone()).await? {
+        app.dialog()
+            .message("You signed out on this computer. WhaleRein Cloud could not confirm that the Host was disabled.")
+            .title("Cloud Host status")
+            .kind(MessageDialogKind::Warning)
+            .show(|_| {});
+    }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn retry_cloud(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.retry_cloud(app).await
+}
+
+#[tauri::command]
+pub fn open_advanced_window(app: tauri::AppHandle) -> Result<(), String> {
+    crate::windows::open(&app, crate::windows::WindowKind::Advanced)
+}
+
+pub(crate) fn device_impact(message: &str, count: usize) -> String {
+    match count {
+        0 => message.into(),
+        1 => format!("{message}\n\n1 connected device will be disconnected."),
+        _ => format!("{message}\n\n{count} connected devices will be disconnected."),
+    }
+}
+
+pub(crate) async fn confirm(
+    app: &tauri::AppHandle,
+    title: String,
+    message: String,
+) -> Result<bool, String> {
+    confirm_dialog(app, None, title, message).await
+}
+
+async fn confirm_dialog(
+    app: &tauri::AppHandle,
+    parent: Option<&tauri::WebviewWindow>,
+    title: String,
+    message: String,
+) -> Result<bool, String> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let dialog = app
+        .dialog()
+        .message(message)
+        .title(title)
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancel);
+    let dialog = if let Some(window) = parent {
+        dialog.parent(window)
+    } else {
+        dialog
+    };
+    dialog.show(move |accepted| {
+        let _ = send.send(accepted);
+    });
+    receive
+        .await
+        .map_err(|_| "The confirmation could not be shown.".to_string())
+}
+
+#[tauri::command]
+pub async fn confirm_native(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    title: String,
+    message: String,
+) -> Result<bool, String> {
+    confirm_dialog(&app, Some(&window), title, message).await
 }
 
 #[tauri::command]
 pub fn open_external_url(url: String) -> Result<(), String> {
     let url = service::validate_external_url(&url)?;
+    open_with_system(std::ffi::OsStr::new(&url))
+}
+
+fn open_with_system(target: &std::ffi::OsStr) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let program = "open";
     #[cfg(target_os = "windows")]
@@ -1008,132 +1080,11 @@ pub fn open_external_url(url: String) -> Result<(), String> {
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     let program = "xdg-open";
     std::process::Command::new(program)
-        .arg(&url)
+        .arg(target)
         .spawn()
-        .map_err(|error| format!("the URL could not be opened: {error}"))?;
+        .map_err(|_| "The system could not open the requested item.".to_string())?;
     Ok(())
 }
-
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct RecoveryView {
-    pub approval_url: String,
-    pub status: String,
-    pub error: Option<String>,
-}
-
-static RECOVERY: std::sync::OnceLock<std::sync::Mutex<RecoveryView>> = std::sync::OnceLock::new();
-
-fn recovery_slot() -> &'static std::sync::Mutex<RecoveryView> {
-    RECOVERY.get_or_init(|| {
-        std::sync::Mutex::new(RecoveryView {
-            approval_url: String::new(),
-            status: "idle".to_string(),
-            error: None,
-        })
-    })
-}
-
-#[tauri::command]
-pub fn cloud_recovery_status() -> RecoveryView {
-    recovery_slot()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone()
-}
-
-#[tauri::command]
-pub async fn begin_cloud_recovery(state: State<'_, AppState>) -> Result<RecoveryView, String> {
-    let identity = state
-        .identity()
-        .ok_or_else(|| "the Host identity is unavailable".to_string())?;
-    let api = std::env::var("WHALEREIN_CLOUD_API")
-        .map_err(|_| "WHALEREIN_CLOUD_API is required for recovery".to_string())?;
-    let host_id = std::env::var("WHALEREIN_HUB_HOST_ID")
-        .map_err(|_| "WHALEREIN_HUB_HOST_ID is required for recovery".to_string())?;
-    let credential_path = std::env::var("WHALEREIN_CLOUD_CREDENTIAL")
-        .map_err(|_| "WHALEREIN_CLOUD_CREDENTIAL is required for recovery".to_string())?;
-    let issuer = std::env::var("WHALEREIN_CLOUD_ISSUER")
-        .map_err(|_| "WHALEREIN_CLOUD_ISSUER is required for recovery".to_string())?;
-    let client = whalerein_hub::cloud::CloudEnrollment::new(
-        whalerein_hub::cloud::CloudEnrollmentConfig {
-            api_origin: api,
-            issuer,
-            host_id,
-            display_name: "WhaleRein Hub".to_string(),
-            locale: "en".to_string(),
-            service: std::env::var("WHALEREIN_CLOUD_SERVICE")
-                .unwrap_or_else(|_| "official-local".to_string()),
-            environment: std::env::var("WHALEREIN_CLOUD_ENVIRONMENT")
-                .unwrap_or_else(|_| "local".to_string()),
-            allow_loopback: true,
-            ca_pem: std::env::var_os("WHALEREIN_CLOUD_CA")
-                .and_then(|path| std::fs::read(path).ok()),
-        },
-        (*identity).clone(),
-    )
-    .map_err(|error| error.to_string())?;
-    let intent = client
-        .create_recovery_intent()
-        .await
-        .map_err(|error| error.to_string())?;
-    let view = RecoveryView {
-        approval_url: intent.approval_url.clone(),
-        status: "waiting".to_string(),
-        error: None,
-    };
-    *recovery_slot()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = view.clone();
-    tauri::async_runtime::spawn(async move {
-        let outcome = async {
-            let recovered = client.poll_recovery(&intent).await?;
-            let credential = client.replace_credential(&recovered).await?;
-            let bytes = serde_json::to_vec_pretty(&credential)
-                .map_err(|error| whalerein_hub::cloud::CloudError::Invalid(error.to_string()))?;
-            std::fs::write(&credential_path, bytes)
-                .map_err(|error| whalerein_hub::cloud::CloudError::Invalid(error.to_string()))?;
-            Ok::<(), whalerein_hub::cloud::CloudError>(())
-        }
-        .await;
-        let mut slot = recovery_slot()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match outcome {
-            Ok(()) => slot.status = "recovered".to_string(),
-            Err(error) => {
-                slot.status = "failed".to_string();
-                slot.error = Some(error.to_string());
-            }
-        }
-    });
-    Ok(view)
-}
-
-#[cfg(test)]
-mod recovery_tests {
-    use super::*;
-
-    #[test]
-    fn recovery_status_is_idle_and_shared() {
-        let initial = cloud_recovery_status();
-        assert!(initial.approval_url.is_empty());
-        assert_eq!(initial.status, "idle");
-        {
-            let mut slot = recovery_slot()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            slot.approval_url = "https://console.test/recover".into();
-            slot.status = "waiting".into();
-        }
-        let current = cloud_recovery_status();
-        assert_eq!(current.approval_url, "https://console.test/recover");
-        assert_eq!(current.status, "waiting");
-    }
-}
-
-#[cfg(test)]
-mod source_profile_tests {}
 
 #[cfg(test)]
 mod source_view_tests {
@@ -1240,7 +1191,9 @@ mod source_view_tests {
         assert!(!dsh_restart.can_toggle);
         assert_eq!(
             dsh_restart.detail,
-            Some("Quit and reopen this DSH profile to finish setup. Restarting WhaleRein Hub is not enough.")
+            Some(
+                "Quit and reopen this DSH profile to finish setup. Restarting WhaleRein Hub is not enough."
+            )
         );
 
         let dsh_setup = candidate_state("dsh", &InstallState::InstalledWithoutPlugin, true);
@@ -1411,7 +1364,9 @@ mod source_view_tests {
         assert!(!kept[0].can_toggle);
         assert_eq!(
             kept[0].detail.as_deref(),
-            Some("Quit and reopen this DSH profile to finish setup. Restarting WhaleRein Hub is not enough.")
+            Some(
+                "Quit and reopen this DSH profile to finish setup. Restarting WhaleRein Hub is not enough."
+            )
         );
 
         let catalog = vec![catalog_instance("public-dsh", "dsh", label, true, true)];

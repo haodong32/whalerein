@@ -95,15 +95,15 @@
 @utility wr-button-secondary {
   --wr-button-rim: linear-gradient(
     to bottom right,
-    light-dark(rgb(255 255 255 / 90%), rgb(255 255 255 / 28%)),
-    light-dark(rgb(255 255 255 / 28%), rgb(255 255 255 / 5%)) 55%,
-    light-dark(rgb(255 255 255 / 68%), rgb(255 255 255 / 18%))
+    light-dark(transparent, rgb(255 255 255 / 28%)),
+    light-dark(transparent, rgb(255 255 255 / 5%)) 55%,
+    light-dark(transparent, rgb(255 255 255 / 18%))
   );
   color: light-dark(#202020, var(--wr-text));
   background: linear-gradient(
     to bottom right,
-    light-dark(rgb(255 255 255 / 66%), rgb(255 255 255 / 10%)),
-    light-dark(rgb(255 255 255 / 40%), rgb(255 255 255 / 4%))
+    light-dark(rgb(29 39 54 / 5%), rgb(255 255 255 / 10%)),
+    light-dark(rgb(29 39 54 / 8%), rgb(255 255 255 / 4%))
   );
   box-shadow: inset 0 1px 1px light-dark(rgb(255 255 255 / 55%), rgb(255 255 255 / 12%));
 

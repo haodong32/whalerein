@@ -10,7 +10,7 @@ windows consume the public `packages/ui` package.
 
 | Component | Owns |
 |---|---|
-| `apps/hub` | Native tray, on-demand settings and pairing windows, browser handoff, local owner view, and product UI extensions (`src/products.rs`). |
+| `apps/hub` | Native tray, on-demand Hub, Advanced and Pairing windows, Cloud sign-in, relay reconfiguration, local owner view, and product UI extensions (`src/products.rs`). |
 | `host/hub` | Authority-scoped checked set, instance registry, opaque session and approval identities, inventory reconciliation, durable command journal, per-instance isolation and dispatch. |
 | `host/adapters/codex` | Codex App Server transport, thread/turn/item mapping, approvals and questions. |
 | `host/adapters/dsh` | DSH App Server discovery, protocol client, Host operation mapping, and per-profile installation. |
@@ -112,6 +112,25 @@ Approvals are bound to one instance, incarnation, public session and native
 request. Devices verify the `whalerein/v2/approval` digest over public ids and
 reviewed facts; the adapter keeps and rechecks its private native guard.
 
+## Cloud sign-in and relay lifetime
+
+Hub starts with Cloud selected. It opens the system browser for an OIDC
+authorization-code request with PKCE. A temporary listener on an assigned
+IPv4 loopback port validates the callback state. Hub exchanges the code
+through the Account Service and stores the resulting Cloud App session in
+the OS credential store by installation and environment. Cloud enrollment and credential replacement use the
+[direct Hub contract](external-account-protocol.md#direct-hub-enrollment).
+The Account Service must implement that contract before this client can
+enroll against it.
+
+An authority change stops the previous MQTT task and fences it before
+starting another. The Hub process, local Agent adapters and SQLite registry
+survive the transition. Standalone uses the relay address configured in
+Advanced, with the process environment supplying its existing fallback.
+Sign-out stops Cloud transport before requesting Host disable. When
+disable cannot be confirmed, Hub clears its local credentials and shows
+a native warning.
+
 ## Tray lifetime
 
 Closing a window destroys its WebView. Quitting Hub stops remote admission,
@@ -133,13 +152,13 @@ a fallback. App Server must report the same local Codex profile on
 initialization. Existing Agent IDs and display names remain durable.
 
 In Hub Settings, **Connect Codex** checks the socket and shares the source
-if it is already available. For the standard socket on macOS, the confirmation
-dialog offers an owner-triggered Desktop restart or a new Codex CLI terminal.
+if it is already available. For the standard socket on macOS, inline
+setup offers an owner-triggered Desktop restart or a new Codex CLI terminal.
 The confirmed action prepares the daemon with Codex's idempotent native
 command. Desktop receives a normal quit request before reopening with the
 shared endpoint. An existing terminal CLI must be closed by the owner.
 Hub connects and shares only after the requested socket is available.
-For custom sockets, the dialog provides manual commands.
+For custom sockets, the inline setup provides manual commands.
 
 Start App Server independently of Hub, then open whichever Codex client you
 normally use. Both clients can use the same private socket:

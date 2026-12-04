@@ -4,31 +4,15 @@
 //! the Hub service and every independent agent process untouched.
 
 use tauri::image::Image;
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
-/// A valid 128x128 RGBA window icon. The bundled application icon is a
-/// compressed PNG and cannot be passed to the runtime as raw RGBA.
-fn window_icon() -> Image<'static> {
-    const SIZE: u32 = 128;
-    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let dx = x as i32 - (SIZE as i32 / 2);
-            let dy = y as i32 - (SIZE as i32 / 2);
-            let inside = dx * dx + dy * dy <= 3600;
-            let ring = (dx * dx + dy * dy) >= 2500;
-            let alpha = if inside { 255 } else { 0 };
-            let value = if ring { 255u8 } else { 120u8 };
-            rgba.extend_from_slice(&[value, value, value, alpha]);
-        }
-    }
-    Image::new_owned(rgba, SIZE, SIZE)
-}
+const WINDOW_ICON: &[u8] = include_bytes!("../../../assets/brand/png/whalerein-icon-192.png");
 
 #[derive(Clone, Copy)]
 pub enum WindowKind {
     Settings,
     Pairing,
+    Advanced,
 }
 
 impl WindowKind {
@@ -36,6 +20,7 @@ impl WindowKind {
         match self {
             Self::Settings => "settings",
             Self::Pairing => "pairing",
+            Self::Advanced => "advanced",
         }
     }
 
@@ -43,6 +28,7 @@ impl WindowKind {
         match self {
             Self::Settings => "WhaleRein Hub",
             Self::Pairing => "Pair a device",
+            Self::Advanced => "Advanced",
         }
     }
 
@@ -50,40 +36,62 @@ impl WindowKind {
         match self {
             Self::Settings => "#/settings",
             Self::Pairing => "#/pairing",
+            Self::Advanced => "#/advanced",
         }
     }
 
     fn size(self) -> (f64, f64) {
         match self {
-            Self::Settings => (760.0, 680.0),
+            Self::Settings => (520.0, 580.0),
             Self::Pairing => (460.0, 560.0),
+            Self::Advanced => (520.0, 580.0),
         }
     }
 }
 
 pub fn open(app: &AppHandle, kind: WindowKind) -> Result<(), String> {
+    open_route(app, kind, kind.hash())
+}
+
+pub(crate) fn open_codex_setup(app: &AppHandle, id: &str) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window(WindowKind::Settings.label()) {
+        open(app, WindowKind::Settings)?;
+        return window
+            .emit("hub-connect-codex", id)
+            .map_err(|error| error.to_string());
+    }
+    let mut encoded = tauri::Url::parse("https://localhost/").expect("static URL is valid");
+    encoded.query_pairs_mut().append_pair("connectCodex", id);
+    let route = format!(
+        "{}?{}",
+        WindowKind::Settings.hash(),
+        encoded.query().unwrap_or_default()
+    );
+    open_route(app, WindowKind::Settings, &route)
+}
+
+fn open_route(app: &AppHandle, kind: WindowKind, route: &str) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(kind.label()) {
         window.show().map_err(|error| error.to_string())?;
         window.set_focus().map_err(|error| error.to_string())?;
         return Ok(());
     }
     let (width, height) = kind.size();
-    let builder =
-        WebviewWindowBuilder::new(app, kind.label(), WebviewUrl::App("index.html".into()))
-            .title(kind.title())
-            .inner_size(width, height)
-            .min_inner_size(360.0, 480.0)
-            .resizable(true);
+    let builder = WebviewWindowBuilder::new(
+        app,
+        kind.label(),
+        WebviewUrl::App(format!("index.html{route}").into()),
+    )
+    .title(kind.title())
+    .inner_size(width, height)
+    .min_inner_size(360.0, 480.0)
+    .resizable(true);
     let builder = builder
-        .icon(window_icon())
+        .icon(Image::from_bytes(WINDOW_ICON).map_err(|error| error.to_string())?)
         .map_err(|error| error.to_string())?;
     let window = builder
         .visible(true)
         .build()
-        .map_err(|error| error.to_string())?;
-    // Route the shared SPA to the requested window without a second bundle.
-    window
-        .eval(format!("window.location.hash = '{}'", kind.hash()))
         .map_err(|error| error.to_string())?;
     window.set_focus().map_err(|error| error.to_string())?;
     Ok(())
@@ -94,4 +102,17 @@ pub fn close(app: &AppHandle, label: &str) -> Result<(), String> {
         window.destroy().map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn main_and_advanced_are_separate_compact_windows() {
+        assert_ne!(WindowKind::Settings.label(), WindowKind::Advanced.label());
+        assert_eq!(WindowKind::Settings.size(), (520.0, 580.0));
+        assert_eq!(WindowKind::Advanced.size(), (520.0, 580.0));
+        assert_eq!(WindowKind::Advanced.hash(), "#/advanced");
+    }
 }

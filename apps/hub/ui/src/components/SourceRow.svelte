@@ -1,274 +1,386 @@
 <script lang="ts">
-  import { Badge, Button, Switch, toast } from '@whalerein/ui';
-  import {
-    agentStatusLabel,
-    agentStatusTone,
-    formatErrorTime,
-    plainDetail,
-    type Agent
-  } from '../lib/format';
-  import { bridge, safeDetail, type AgentIncarnation } from '../lib/bridge';
+  import { Button, Switch } from '@whalerein/ui';
+  import { ContextMenu } from 'bits-ui';
+  import type { Snippet } from 'svelte';
+  import { bridge, type AgentIncarnation } from '../lib/bridge';
+  import { agentStatusLabel, formatUptime, plainDetail, type Agent } from '../lib/format';
+  import { copyText } from '../lib/desktop';
+  import deepseek from '../assets/deepseek.svg';
+  import codex from '../assets/codex.svg';
 
   let {
     agent,
+    paused = false,
     pending = false,
     busy = false,
     error = '',
     onToggle,
     onAppServerAction,
-    onConnectCodex
+    onConnectCodex,
+    children
   }: {
     agent: Agent;
+    paused?: boolean;
     pending?: boolean;
     busy?: boolean;
     error?: string;
     onToggle: (agent: Agent, enabled: boolean) => void;
     onAppServerAction: (agent: Agent) => void;
     onConnectCodex: (agent: Agent) => void;
+    children?: Snippet;
   } = $props();
 
-  let incarnation = $state<AgentIncarnation | null>(null);
-  let incarnationError = $state('');
-  let loadingDetails = $state(false);
-
-  async function showDetails(event: Event) {
-    if (!(event.currentTarget as HTMLDetailsElement).open || !agent.agentId) return;
-    loadingDetails = true;
-    incarnationError = '';
-    try {
-      incarnation = await bridge.ownerAgentIncarnation(agent.agentId);
-    } catch (error) {
-      incarnationError = safeDetail(error);
-    } finally {
-      loadingDetails = false;
-    }
-  }
-
-  async function copy(value: string, label: string) {
-    try {
-      await navigator.clipboard.writeText(value);
-      toast.success(`${label} copied`);
-    } catch {
-      toast.error(`Could not copy ${label.toLowerCase()}`);
-    }
-  }
-
-  const appServerPresentation = {
-    missing: {
-      badge: 'Plugin required',
-      tone: 'warning',
-      status: 'DSH App Server required',
-      action: 'Install DSH App Server'
-    },
-    update: {
-      badge: 'Update required',
-      tone: 'warning',
-      status: 'DSH App Server update required',
-      action: 'Update DSH App Server'
-    },
-    restart: {
-      badge: 'Not running',
-      tone: 'neutral',
-      status: 'Restart this DSH profile to load the App Server',
-      action: null
-    },
-    unhealthy: {
-      badge: 'Needs attention',
-      tone: 'danger',
-      status: 'DSH App Server is unavailable',
-      action: 'Repair DSH App Server'
-    },
-    conflict: {
-      badge: 'Conflict',
-      tone: 'danger',
-      status: 'Two DSH processes use this profile. Close one to continue.',
-      action: null
-    },
-    ready: { badge: 'Ready', tone: 'success', status: null, action: null }
+  const appServerStates = {
+    missing: { detail: 'Plugin not installed', action: 'Install' },
+    update: { detail: 'Plugin update required', action: 'Update' },
+    restart: { detail: 'Restart this DSH profile', action: null },
+    unhealthy: { detail: 'Plugin unavailable', action: 'Repair' },
+    conflict: { detail: 'Plugin conflict', action: 'Repair' },
+    ready: { detail: null, action: null }
   } as const;
-  const appServerState = $derived(
-    agent.appServer?.state === 'conflict' && agent.appServer.repairable
-      ? {
-          ...appServerPresentation.conflict,
-          status: 'Conflicting plugins in this DSH profile',
-          action: 'Repair DSH App Server'
-        }
-      : agent.appServer
-        ? appServerPresentation[agent.appServer.state]
-        : null
+  const appServer = $derived(agent.appServer && appServerStates[agent.appServer.state]);
+  const pluginAction = $derived(agent.appServer?.repairable ? appServer?.action : null);
+  const product = $derived(agent.product.toLowerCase());
+  const isCodex = $derived(product === 'codex');
+  const status = $derived(
+    pending
+      ? 'Working…'
+      : paused && agent.remoteEnabled
+        ? 'Paused until signed in'
+        : (appServer?.detail ?? agentStatusLabel(agent.status))
+  );
+  const issue = $derived(
+    error ||
+      (['conflict', 'identityUnstable', 'error'].includes(agent.status)
+        ? plainDetail(agent.appServer?.detail ?? agent.detail)
+        : '')
   );
 
-  const tone = $derived(appServerState?.tone ?? agentStatusTone(agent.status));
-  const statusLabel = $derived(
-    agent.appServer?.runningVersion
-      ? 'Running'
-      : (appServerState?.badge ?? agentStatusLabel(agent.status))
+  let expanded = $state(false);
+  let loadingDetails = $state(false);
+  let incarnation = $state<AgentIncarnation | null>(null);
+  let detailsRequest = 0;
+
+  const accessSummary = $derived(
+    agent.readOnly ? 'Read & live watch' : 'Sessions · Approvals · Live watch'
   );
-  const disabled = $derived(pending || busy || !agent.canToggle);
-  const key = $derived(agent.id.replace(/[^A-Za-z0-9_-]/g, '-'));
-  const helpId = $derived(`agent-help-${key}`);
-  const detailId = $derived(`agent-detail-${key}`);
-  const help = $derived(
-    agent.readOnly
-      ? 'Share Codex history and live output with paired devices.'
-      : agent.status === 'notConnected' && !pending
-        ? 'Turning this on sets up remote control for this agent.'
-        : ''
-  );
-  const detail = $derived.by(() => {
-    if (error) return error;
-    if (
-      agent.status === 'conflict' ||
-      agent.status === 'identityUnstable' ||
-      agent.status === 'notRunning' ||
-      agent.status === 'notAvailable' ||
-      agent.status === 'reconnecting' ||
-      agent.status === 'error' ||
-      agent.status === 'notConnected'
-    )
-      return plainDetail(agent.detail);
-    return '';
+  const endpointLabel = $derived(incarnation?.endpoint || agent.profile || 'Local endpoint');
+  const runtimeMeta = $derived.by(() => {
+    if (loadingDetails) return 'Loading runtime details…';
+    if (!incarnation) return agent.status === 'ready' ? 'Attached' : status;
+    const parts: string[] = [];
+    if (incarnation.startedAtUnixMs) {
+      const secs = Math.max(0, Math.floor((Date.now() - incarnation.startedAtUnixMs) / 1000));
+      parts.push(`Connected ${formatUptime(secs)}`);
+    }
+    if (incarnation.currentInstanceId) {
+      parts.push(`Incarnation ${incarnation.currentInstanceId.slice(0, 8)}`);
+    }
+    return parts.join(' · ') || 'Attached';
   });
-  const describedBy = $derived(
-    [help ? helpId : '', detail ? detailId : ''].filter(Boolean).join(' ') || undefined
-  );
+
+  async function toggleDetails() {
+    expanded = !expanded;
+    if (!expanded || !agent.agentId) return;
+    const req = ++detailsRequest;
+    loadingDetails = true;
+    try {
+      const result = await bridge.ownerAgentIncarnation(agent.agentId);
+      if (detailsRequest === req) incarnation = result;
+    } catch {
+      if (detailsRequest === req) incarnation = null;
+    } finally {
+      if (detailsRequest === req) loadingDetails = false;
+    }
+  }
 </script>
 
 <li class="agent" data-agent-id={agent.id} aria-busy={pending || undefined}>
-  <div class="agent-main">
-    <div class="agent-copy">
-      <h3 class="agent-label">{agent.label}</h3>
-      <div class="agent-meta">
-        <Badge {tone}>
-          <span class="agent-status">{statusLabel}</span>
-        </Badge>
-        {#if agent.profile}<span>Profile {agent.profile}</span>{/if}
-        {#if appServerState && agent.appServer}
-          <div class="agent-meta" aria-live="polite">
-            {#if appServerState.status}<span>{appServerState.status}</span>{/if}
-            {#if agent.appServer.detail}<span>{agent.appServer.detail}</span>{/if}
-            {#if appServerState.action}
-              <Button
-                size="sm"
-                variant="secondary"
-                disabled={busy}
-                onclick={() => onAppServerAction(agent)}
+  <ContextMenu.Root>
+    <ContextMenu.Trigger class="inset-row agent-main">
+      <button
+        type="button"
+        class="agent-disclosure"
+        aria-expanded={expanded}
+        onclick={() => void toggleDetails()}
+      >
+        <span class="agent-icon">
+          {#if isCodex}
+            <img class="codex-icon" src={codex} alt="OpenAI Codex" width="26" height="26" />
+          {:else if product === 'dsh'}
+            <img src={deepseek} alt="DeepSeek" width="26" height="22" />
+          {/if}
+          <span class="status-dot" data-ready={agent.status === 'ready' && !paused}></span>
+        </span>
+        <span class="row-copy agent-copy">
+          <span class="agent-title">
+            <h3>{agent.label}</h3>
+            <svg
+              class="disclosure-chevron"
+              data-open={expanded || undefined}
+              width="12"
+              height="12"
+              viewBox="0 0 12 12"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M4.5 2.75L7.75 6L4.5 9.25"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </span>
+          <small aria-live="polite">
+            {status}{agent.readOnly && agent.status === 'ready' && !paused ? ' · Read & watch' : ''}
+          </small>
+        </span>
+      </button>
+      {#if pluginAction}
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={busy}
+          aria-label={`${pluginAction} DSH App Server for ${agent.label}`}
+          onclick={() => onAppServerAction(agent)}
+        >
+          {pluginAction}
+        </Button>
+      {:else}
+        <div class="row-actions">
+          {#if agent.readOnly && (!agent.remoteEnabled || agent.status !== 'ready') && !['conflict', 'identityUnstable'].includes(agent.status)}
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy || paused}
+              onclick={() => onConnectCodex(agent)}
+            >
+              Connect Codex
+            </Button>
+          {/if}
+          {#if !agent.readOnly || agent.remoteEnabled}
+            <Switch
+              checked={agent.remoteEnabled}
+              disabled={busy || paused || !agent.canToggle}
+              onCheckedChange={(enabled) => onToggle(agent, enabled)}
+              aria-label={agent.readOnly
+                ? `Share sessions for ${agent.label}`
+                : `Remote control for ${agent.label}`}
+            />
+          {/if}
+        </div>
+      {/if}
+    </ContextMenu.Trigger>
+    {#if agent.agentId}
+      <ContextMenu.Portal>
+        <ContextMenu.Content class="wr-floating wr-menu">
+          <ContextMenu.Item
+            class="wr-menu-item"
+            onSelect={() => copyText(agent.agentId ?? '', 'Agent ID')}
+          >
+            Copy Agent ID
+          </ContextMenu.Item>
+          <ContextMenu.Item class="wr-menu-item" disabled>Forget Agent…</ContextMenu.Item>
+        </ContextMenu.Content>
+      </ContextMenu.Portal>
+    {/if}
+  </ContextMenu.Root>
+  {#if expanded}
+    <div class="agent-details-wrap">
+      <div class="agent-details">
+        {#if agent.agentId}
+          <div class="detail-row">
+            <span class="detail-key">Agent ID</span>
+            <span class="detail-val">
+              <span class="detail-id mono" title={agent.agentId}>{agent.agentId}</span>
+              <button
+                type="button"
+                class="copy-inline"
+                title="Copy Agent ID"
+                aria-label={`Copy Agent ID for ${agent.label}`}
+                onclick={() => copyText(agent.agentId ?? '', 'Agent ID')}
               >
-                {appServerState.action}
-              </Button>
-            {/if}
+                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <rect
+                    x="5.5"
+                    y="5.5"
+                    width="8"
+                    height="8"
+                    rx="1.5"
+                    stroke="currentColor"
+                    stroke-width="1.35"
+                  />
+                  <path
+                    d="M3.5 10.5H3a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v.5"
+                    stroke="currentColor"
+                    stroke-width="1.35"
+                    stroke-linecap="round"
+                  />
+                </svg>
+              </button>
+            </span>
           </div>
-          <details>
-            <summary>DSH App Server versions</summary>
-            <dl class="identity-details">
-              <dt>Bundled</dt>
-              <dd>{agent.appServer.bundledVersion}</dd>
-              <dt>Installed</dt>
-              <dd>{agent.appServer.installedVersion ?? 'Unavailable'}</dd>
-              <dt>Running</dt>
-              <dd>{agent.appServer.runningVersion ?? 'Unavailable'}</dd>
-            </dl>
-          </details>
         {/if}
-
-        {#if agent.agentId}<span>{agent.clients} clients</span>{/if}
-        {#if pending}
-          <span class="agent-pending" aria-live="polite">Working…</span>
-        {/if}
+        <div class="detail-row">
+          <span class="detail-key">Endpoint</span>
+          <span class="detail-val mono">{endpointLabel}</span>
+        </div>
+        <div class="detail-row">
+          <span class="detail-key">Access</span>
+          <span class="detail-val">{accessSummary}</span>
+        </div>
+        <div class="detail-footer">
+          <span class="detail-meta mono">{runtimeMeta}</span>
+          {#if agent.clients > 0}
+            <span class="detail-meta">
+              {agent.clients} active {agent.clients === 1 ? 'device' : 'devices'}
+            </span>
+          {/if}
+        </div>
       </div>
     </div>
-    <div class="agent-control">
-      {#if agent.readOnly && (!agent.remoteEnabled || agent.status !== 'ready')}
-        <Button variant="secondary" size="sm" disabled={busy} onclick={() => onConnectCodex(agent)}>
-          Connect Codex
-        </Button>
-      {/if}
-      {#if !agent.readOnly || agent.remoteEnabled}
-        <Switch
-          checked={agent.remoteEnabled}
-          {disabled}
-          onCheckedChange={(enabled) => onToggle(agent, enabled)}
-          aria-label={agent.readOnly
-            ? `Share sessions for ${agent.label}`
-            : `Remote control for ${agent.label}`}
-          aria-describedby={describedBy}
-        />
-      {/if}
-    </div>
-  </div>
-
-  {#if agent.agentId}
-    <details ontoggle={showDetails}>
-      <summary aria-label={`Agent details for ${agent.label}`}>Agent details</summary>
-      <dl class="identity-details">
-        <dt>Agent ID</dt>
-        <dd>
-          <code>{agent.agentId}</code>
-          <Button variant="ghost" size="sm" onclick={() => copy(agent.agentId!, 'Agent ID')}>
-            Copy Agent ID
-          </Button>
-        </dd>
-        {#if loadingDetails}
-          <dt>Current incarnation</dt>
-          <dd aria-live="polite">Loading…</dd>
-        {:else if incarnationError}
-          <dt>Current incarnation</dt>
-          <dd role="alert">{incarnationError}</dd>
-        {:else if incarnation}
-          <dt>Current incarnation</dt>
-          <dd>
-            <code>{incarnation.currentInstanceId}</code>
-            <Button
-              variant="ghost"
-              size="sm"
-              onclick={() => copy(incarnation!.currentInstanceId, 'Incarnation ID')}
-            >
-              Copy incarnation ID
-            </Button>
-          </dd>
-          <dt>Endpoint</dt>
-          <dd>{incarnation.endpoint || 'Unavailable'}</dd>
-          <dt>Started</dt>
-          <dd>{formatErrorTime(incarnation.startedAtUnixMs ?? 0)}</dd>
-        {:else}
-          <dt>Current incarnation</dt>
-          <dd>No running process</dd>
-        {/if}
-      </dl>
-    </details>
   {/if}
-
-  {#if help}
-    <p class="agent-help" id={helpId}>{help}</p>
-  {/if}
-
-  {#if detail}
-    <p
-      class="agent-detail"
-      id={detailId}
-      data-tone={error ? 'error' : agent.status}
-      role={error ? 'alert' : undefined}
-    >
-      {detail}
-    </p>
-  {/if}
+  {#if issue}<p class="agent-detail" role={error ? 'alert' : undefined}>{issue}</p>{/if}
+  {@render children?.()}
 </li>
 
 <style>
-  details {
-    margin-block-start: 0.5rem;
+  .agent > :global(.agent-main) {
+    min-height: 55px;
   }
-  summary {
+  .agent-disclosure {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex: 1;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
     cursor: pointer;
   }
-  .identity-details {
-    margin-block-end: 0;
+  .agent-disclosure:focus-visible {
+    outline: 2px solid var(--wr-focus-ring);
+    outline-offset: 2px;
+    border-radius: 6px;
   }
-  dt {
-    font-weight: 600;
+  .agent-icon {
+    display: grid;
+    place-items: center;
+    position: relative;
+    flex: none;
+    width: 30px;
+    height: 28px;
   }
-  dd {
-    margin: 0 0 0.5rem;
-    overflow-wrap: anywhere;
+  .agent-icon .status-dot {
+    position: absolute;
+    inset: auto 0 0 auto;
+    margin: 0;
+    box-shadow: 0 0 0 2px var(--wr-surface);
+  }
+  .agent-copy {
+    flex: 1;
+  }
+  .agent-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .disclosure-chevron {
+    flex: none;
+    color: var(--wr-text-muted);
+    opacity: 0.7;
+    transition: transform 140ms ease;
+  }
+  .disclosure-chevron[data-open] {
+    transform: rotate(90deg);
+  }
+  .agent-details-wrap {
+    padding: 0 0 12px;
+  }
+  .agent-details {
+    display: grid;
+    gap: 7px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--hub-recessed);
+    box-shadow: var(--hub-recessed-shadow);
+    font-size: 11.5px;
+  }
+  @media (prefers-color-scheme: dark) {
+    .codex-icon {
+      filter: brightness(0) invert(1);
+    }
+  }
+  .detail-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-width: 0;
+  }
+  .detail-key {
+    color: var(--wr-text-muted);
+    flex: none;
+  }
+  .detail-val {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    min-width: 0;
+    color: var(--wr-text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .detail-id {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .mono {
+    font-family: var(--hub-mono);
+    font-size: 11px;
+  }
+  .copy-inline {
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--wr-text-muted);
+    cursor: pointer;
+  }
+  .copy-inline:hover {
+    background: var(--hub-micro-fill);
+    color: var(--wr-text);
+  }
+  .detail-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-top: 1px;
+    padding-top: 7px;
+    border-top: 1px solid var(--hub-hairline);
+  }
+  .detail-meta {
+    color: var(--wr-text-muted);
+    font-size: 10.5px;
+  }
+  h3 {
+    margin: 0;
+    font: inherit;
+    font-weight: 650;
   }
 </style>

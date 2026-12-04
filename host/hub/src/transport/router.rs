@@ -1054,9 +1054,17 @@ impl HostRouter {
         }
     }
 
+    pub(super) fn requires_cloud_credentials(&self) -> bool {
+        self.cloud_route
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+    }
+
     /// The MQTT transport loop ended. Readiness reports `stopped` instead of a
     /// stale `ready` or an invented `connecting`.
     pub fn note_transport_stopped(&self) {
+        self.fence_connection();
         self.relay_link.store(LINK_STOPPED, Ordering::SeqCst);
         if let Some(metrics) = self.hub_metrics() {
             metrics.set_cloud_state(CloudState::Stopped);
@@ -5286,6 +5294,23 @@ impl HostRouter {
     /// broker connection that carried its handshake, so a replacement
     /// connection must never revive an old observation.
     pub(crate) fn reset_connection(&self) {
+        self.fence_connection();
+        // The first connection owns no earlier route; a later one is a
+        // reconnect for the same Cloud route, so count it once here. `run`
+        // calls this exactly once per reconnect, not per failed attempt.
+        let route_ready = self
+            .cloud_route
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some();
+        if route_ready {
+            if let Some(metrics) = self.hub_metrics() {
+                metrics.record_cloud_reconnect();
+            }
+        }
+    }
+
+    fn fence_connection(&self) {
         // A replacement broker connection must not accept a handshake until
         // Access replays the authoritative revocations for the new connection.
         self.revocation_gate.reset();
@@ -5301,19 +5326,6 @@ impl HostRouter {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
         self.channel_registry.reset();
-        // The first connection owns no earlier route; a later one is a
-        // reconnect for the same Cloud route, so count it once here. `run`
-        // calls this exactly once per reconnect, not per failed attempt.
-        let route_ready = self
-            .cloud_route
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_some();
-        if route_ready {
-            if let Some(metrics) = self.hub_metrics() {
-                metrics.record_cloud_reconnect();
-            }
-        }
     }
 
     /// Reap expired handshakes and channels (and their watches). The MQTT
