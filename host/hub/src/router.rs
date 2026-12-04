@@ -105,6 +105,9 @@ pub enum OperationPayload {
         limit: usize,
         exact: Option<String>,
     },
+    MessageReply {
+        submitted: String,
+    },
     SendText {
         text: String,
         images: Vec<crate::InputImage>,
@@ -1720,6 +1723,7 @@ impl Hub {
         };
         let instance = &resolved.instance;
         if operation.kind != OperationKind::ListInstances
+            && operation.kind != OperationKind::ReadMessageReply
             && !instance.capabilities.contains(&operation.kind)
         {
             return self.record_terminal(
@@ -2956,18 +2960,119 @@ impl Hub {
         };
         match &operation.kind {
             OperationKind::ReadHistory => {
-                let (cursor, limit) = match &operation.payload {
-                    OperationPayload::ReadHistory { cursor, limit, .. } => (cursor.clone(), *limit),
-                    _ => (None, 50),
+                let (cursor, limit, exact) = match &operation.payload {
+                    OperationPayload::ReadHistory {
+                        cursor,
+                        limit,
+                        exact,
+                    } => (cursor.clone(), *limit, exact.clone()),
+                    _ => (None, 50, None),
                 };
                 let limit = limit.clamp(1, 200);
                 let native = NativeSessionId(session.native_id.clone());
+                if let Some(exact) = exact {
+                    let call = attached.connection.read_history_exact(&native, &exact);
+                    match tokio::time::timeout(deadline, call).await {
+                        Err(_) => return NativeCallOutcome::Unknown("deadline exceeded".into()),
+                        Ok(Ok(message)) => {
+                            let page = crate::HistoryPage {
+                                messages: message.into_iter().collect(),
+                                next_cursor: None,
+                                complete: true,
+                            };
+                            return NativeCallOutcome::Value(
+                                ReceiptState::Confirmed,
+                                serde_json::to_value(page).unwrap_or(serde_json::Value::Null),
+                            );
+                        }
+                        Ok(Err(AdapterError::Unsupported)) => {}
+                        Ok(Err(error)) => return NativeCallOutcome::from_error(error),
+                    }
+                }
                 let call = attached.connection.read_history(&native, cursor, limit);
                 match tokio::time::timeout(deadline, call).await {
                     Err(_) => NativeCallOutcome::Unknown("deadline exceeded".into()),
                     Ok(Ok(page)) => NativeCallOutcome::Value(
                         ReceiptState::Confirmed,
                         serde_json::to_value(page).unwrap_or(serde_json::Value::Null),
+                    ),
+                    Ok(Err(error)) => NativeCallOutcome::from_error(error),
+                }
+            }
+            OperationKind::ReadMessageReply => {
+                let submitted = match &operation.payload {
+                    OperationPayload::MessageReply { submitted } => submitted.as_str(),
+                    _ => {
+                        return NativeCallOutcome::Rejected(
+                            RejectCode::InvalidRequest,
+                            "message reply requires a submitted id".into(),
+                        )
+                    }
+                };
+                // The send journal is the authoritative submission index. A
+                // confirmed send records its native identity; a row that never
+                // reached that point stays pending or uncertain.
+                if let Ok(Some(row)) =
+                    self.store
+                        .journal_for_session(authority, submitted, &session.public_id)
+                {
+                    match row.state {
+                        JournalState::Admitted => {
+                            return NativeCallOutcome::Value(
+                                ReceiptState::Confirmed,
+                                serde_json::json!({"state": "pending"}),
+                            )
+                        }
+                        JournalState::Confirmed => {
+                            if let Some(raw) = row.result.as_deref() {
+                                if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
+                                    let message_id =
+                                        value.get("message_id").and_then(|value| value.as_str());
+                                    let source_locator = value
+                                        .get("source_locator")
+                                        .and_then(|value| value.as_str());
+                                    let projection_id =
+                                        value.get("projection_id").and_then(|value| value.as_str());
+                                    if let (
+                                        Some(message_id),
+                                        Some(source_locator),
+                                        Some(projection_id),
+                                    ) = (message_id, source_locator, projection_id)
+                                    {
+                                        return NativeCallOutcome::Value(
+                                            ReceiptState::Confirmed,
+                                            serde_json::json!({
+                                                "state": "committed",
+                                                "message_id": message_id,
+                                                "source_locator": source_locator,
+                                                "projection_id": projection_id,
+                                            }),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            return NativeCallOutcome::Value(
+                                ReceiptState::Confirmed,
+                                serde_json::json!({"state": "uncertain"}),
+                            )
+                        }
+                    }
+                }
+                let native = NativeSessionId(session.native_id.clone());
+                let call = attached.connection.read_message_reply(&native, submitted);
+                match tokio::time::timeout(deadline, call).await {
+                    Err(_) => NativeCallOutcome::Unknown("deadline exceeded".into()),
+                    Ok(Ok(evidence)) => NativeCallOutcome::Value(
+                        ReceiptState::Confirmed,
+                        serde_json::to_value(evidence).unwrap_or(serde_json::Value::Null),
+                    ),
+                    // The Hub may still answer from its journal; a source that
+                    // cannot correlate the submission is honestly uncertain.
+                    Ok(Err(AdapterError::Unsupported)) => NativeCallOutcome::Value(
+                        ReceiptState::Confirmed,
+                        serde_json::json!({"state": "uncertain"}),
                     ),
                     Ok(Err(error)) => NativeCallOutcome::from_error(error),
                 }
@@ -3428,9 +3533,9 @@ enum NativeCallOutcome {
 impl NativeCallOutcome {
     fn from(outcome: crate::types::ExecutionOutcome) -> Self {
         match outcome {
-            crate::types::ExecutionOutcome::Confirmed(receipt) => {
-                Self::Confirmed(serde_json::json!({ "native_receipt": receipt.native_receipt }))
-            }
+            crate::types::ExecutionOutcome::Confirmed(receipt) => Self::Confirmed(
+                serde_json::to_value(receipt).unwrap_or_else(|_| serde_json::json!({})),
+            ),
             crate::types::ExecutionOutcome::Rejected { code, .. } => {
                 Self::Rejected(code, "source rejected the operation".into())
             }
@@ -3579,6 +3684,9 @@ fn payload_matches(kind: &OperationKind, payload: &OperationPayload) -> bool {
         (
             OperationKind::ReadHistory,
             OperationPayload::ReadHistory { .. }
+        ) | (
+            OperationKind::ReadMessageReply,
+            OperationPayload::MessageReply { .. }
         ) | (
             OperationKind::CreateSession,
             OperationPayload::Create { .. }

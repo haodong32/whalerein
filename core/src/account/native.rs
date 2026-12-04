@@ -1015,12 +1015,19 @@ impl AccountClient {
             .send()
             .await
             .map_err(request_error)?;
+        let status = response.status();
         let active: IOSSessionResponse = match decode_scoped(response).await {
             Ok(session) => session,
             Err(error @ (CoreError::Timeout | CoreError::Unavailable(_))) => {
                 // The exchange may have committed the App Session while its
                 // response was lost. Keep the pending material so recovery can
                 // use the original credential and never replay the code.
+                return Err(error);
+            }
+            Err(error) if status.is_success() => {
+                // A successful status with a body this client cannot decode is
+                // not an authoritative rejection; the region may already have
+                // committed the session. Keep the attempt for auth_recover.
                 return Err(error);
             }
             Err(error) => {
@@ -2886,6 +2893,80 @@ mod tests {
                 .as_deref(),
             Some("android-session")
         );
+    }
+
+    #[tokio::test]
+    async fn native_undecodable_exchange_response_preserves_the_pending_attempt() {
+        let recorded = Arc::new(std::sync::Mutex::new(IOSFixture::default()));
+        let fixture = recorded.clone();
+        let exchanges = Arc::new(AtomicUsize::new(0));
+        let counted = exchanges.clone();
+        let server = MockServer::start(Arc::new(move |request| {
+            let authority = format!("http://{}", request.headers["host"]);
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/api/v1/client/android/attempts") => {
+                    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                    let attempt_id = body["attemptId"].as_str().unwrap().to_owned();
+                    let state = format!("state-{attempt_id}");
+                    fixture.lock().unwrap().produced_state = Some(state.clone());
+                    fixture.lock().unwrap().begin = Some(body);
+                    MockResponse::json(
+                        201,
+                        &json!({
+                            "authorizationUrl": format!("{authority}/oidc/auth?state={state}"),
+                            "expiresAt": unix_now() + 600,
+                        }),
+                    )
+                }
+                // A successful status whose body this client cannot decode: the
+                // region may have committed the session, so the attempt must
+                // survive for auth_recover.
+                ("POST", "/api/v1/client/android/exchange") => {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    MockResponse::json(200, &json!({"unexpected": true}))
+                }
+                ("GET", "/api/v1/client/me") => MockResponse::json(
+                    200,
+                    &json!({
+                        "sessionId": "android-session",
+                        "expiresAt": unix_now() + 600,
+                        "account": {
+                            "id": "acct-android",
+                            "email": "user@example.test",
+                            "issuer": "https://login.whalerein.com/oidc",
+                            "subject": "subject-android",
+                        },
+                        "workspace": {"id": "ws-android"},
+                    }),
+                ),
+                _ => MockResponse::empty(404),
+            }
+        }))
+        .await;
+        let root = tempfile::tempdir().unwrap();
+        let (instance, secrets, _) = native_test_instance(root.path());
+        let client = native_test_client(&instance, &secrets, &server, true).await;
+        let attempt = client
+            .auth_start_platform(CloudAuthPlatform::Android)
+            .await
+            .unwrap();
+        let state = load_state(&secrets).unwrap().ios.unwrap().state;
+        let error = match client
+            .auth_complete(&android_callback_with_state(&state))
+            .await
+        {
+            Ok(_) => panic!("an undecodable exchange must not report success"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, CoreError::ProtocolIncompatible));
+        let pending = load_state(&secrets).unwrap().ios.expect("attempt retained");
+        assert_eq!(pending.attempt_id, attempt.attempt_id);
+        assert_eq!(exchanges.load(Ordering::SeqCst), 1);
+
+        let account = client.auth_recover().await.unwrap();
+        assert_eq!(account.account.id, "acct-android");
+        assert!(load_state(&secrets).unwrap().ios.is_none());
+        assert_eq!(exchanges.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

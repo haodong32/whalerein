@@ -212,3 +212,51 @@ func TestTrimAttachmentFencesRejectsAnEmptyHost(t *testing.T) {
 		t.Fatal("empty host id was accepted")
 	}
 }
+
+// TestAttachmentFenceCapKeepsFencesThatProtectLiveObjects keeps the per-Host
+// cap from resurrecting ciphertext: a fence row still referenced by a live
+// attachment object must survive eviction, while an unreferenced old row is
+// still evicted to bound the table.
+func TestAttachmentFenceCapKeepsFencesThatProtectLiveObjects(t *testing.T) {
+	data, ctx := openSQLite(t)
+	now := time.Now().UTC()
+	const maxPerHost = 1
+
+	// session-live is fenced, then an object reserved before that fence is
+	// still live. Evicting the row would make the object readable again.
+	if _, err := data.BumpAttachmentFence(ctx, "host-1", "session-live", now.Add(-time.Hour), maxPerHost); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := data.ReservePayload(ctx, store.PayloadReservation{
+		ObjectID: "00112233445566778899aabbccddeeff", NodeID: "node-1", OwnerID: "node-1",
+		HostID: "host-1", DeviceID: "device-1", ChannelID: "channel-1",
+		MessageID: "message-1", Purpose: "PAYLOAD_PURPOSE_ATTACHMENT_PART", PartID: "part-1",
+		Length: 4, ReservedBytes: 4, Digest: make([]byte, 32), ExpiresAt: now.Add(time.Hour),
+		AttachmentScope: "session-live", AttachmentFenceGeneration: 0,
+	}, store.PayloadLimits{
+		MaxObjectBytes: 1 << 20, MaxHostBytes: 1 << 20, MaxNodeBytes: 1 << 20,
+		MaxObjects: 8, MaxActiveUploads: 4,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := data.BumpAttachmentFence(ctx, "host-1", "session-new", now, maxPerHost); err != nil {
+		t.Fatal(err)
+	}
+	if generation, err := data.AttachmentFenceGeneration(ctx, "host-1", "session-live"); err != nil || generation != 1 {
+		t.Fatalf("fence protecting a live object = %d, %v; want 1", generation, err)
+	}
+
+	// An old fence with no live object is still evicted.
+	if _, err := data.BumpAttachmentFence(ctx, "host-2", "session-idle", now.Add(-time.Hour), maxPerHost); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := data.BumpAttachmentFence(ctx, "host-2", "session-newer", now, maxPerHost); err != nil {
+		t.Fatal(err)
+	}
+	if generation, err := data.AttachmentFenceGeneration(ctx, "host-2", "session-idle"); err != nil || generation != 0 {
+		t.Fatalf("unreferenced oldest fence = %d, %v; want evicted", generation, err)
+	}
+	if generation, err := data.AttachmentFenceGeneration(ctx, "host-2", "session-newer"); err != nil || generation != 1 {
+		t.Fatalf("newest unreferenced fence = %d, %v; want 1", generation, err)
+	}
+}

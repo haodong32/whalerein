@@ -515,23 +515,12 @@ impl Cache {
                 }
             } else if self.open_blob(&receipt_aad, &known)? != digest {
                 return Err(CacheError::Corrupt);
-            }
-            if known_projection == projection && page.snapshot && page.complete {
-                // The receipt proves this exact replacement batch already
-                // committed in this namespace, so a replay is a no-op even
-                // after newer pages advanced the view: re-applying it would
-                // delete their messages and move the cursor backwards. A batch
-                // still staged for its final page is not applied yet and keeps
-                // the completion path below.
-                let staged: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM conversation_stage_messages
-                     WHERE host_id=?1 AND session_id=?2)",
-                    params![key.host_id, key.session_id],
-                    |row| row.get(0),
-                )?;
-                if !staged {
-                    return Ok(false);
-                }
+            } else if page.snapshot {
+                // The receipt proves this exact snapshot batch already
+                // committed in this namespace, so every page of it is a
+                // replay. Re-applying would replace the committed view,
+                // including newer deltas, with whatever is staged now.
+                return Ok(false);
             }
         }
         let previous_generation: Option<i64> = tx
@@ -784,7 +773,7 @@ mod tests {
         // The receipt identifies this exact batch, so re-delivering it after a
         // lost acknowledgement must be a no-op. Re-applying it would erase the
         // delta committed after it and move the view cursor backwards.
-        assert!(!cache.apply_history_page(&snapshot).unwrap());
+        let replay = cache.apply_history_page(&snapshot).unwrap();
         let messages = cache.history_messages(&key("a")).unwrap();
         assert_eq!(
             messages
@@ -797,6 +786,40 @@ mod tests {
             cache.history_cursor(&key("a")).unwrap().as_deref(),
             Some("two")
         );
+        assert!(!replay, "an applied snapshot batch reported a second apply");
+    }
+
+    #[test]
+    fn replaying_an_applied_snapshot_during_an_unrelated_stage_keeps_newer_history() {
+        let cache = Cache::open_in_memory([1; 32]).unwrap();
+        let snapshot = page("a", "alpha", "one", "one", true, true, "first");
+        assert!(cache.apply_history_page(&snapshot).unwrap());
+        assert!(cache
+            .apply_history_page(&page("a", "one", "two", "two", true, false, "second"))
+            .unwrap());
+        // Re-deliver the earlier page of the same replacement snapshot (its
+        // acknowledgement was lost). It stages again without advancing the
+        // committed view.
+        assert!(!cache
+            .apply_history_page(&page("a", "start", "alpha", "one", false, true, "earlier"))
+            .unwrap());
+        // The already-applied final page is a replay: its receipt proves this
+        // batch committed, so it must not replace the newer view with the
+        // re-staged page.
+        let replay = cache.apply_history_page(&snapshot).unwrap();
+        let messages = cache.history_messages(&key("a")).unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .map(|m| m.message_id.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        assert_eq!(
+            cache.history_cursor(&key("a")).unwrap().as_deref(),
+            Some("two")
+        );
+        assert!(!replay, "an applied snapshot batch reported a second apply");
     }
 
     #[test]

@@ -88,6 +88,12 @@ func (s *Store) BumpAttachmentFence(ctx context.Context, hostID, scope string, a
 // maxPerHost remain. The newest generation always survives because rows are
 // ordered by updated_at (and scope as a deterministic tie-break), never by
 // generation.
+//
+// A row still referenced by a live reservation is never evicted: deleting it
+// would read back as generation zero and make ciphertext the Host explicitly
+// fenced readable again. The table may therefore exceed maxPerHost while a Host
+// keeps many live fenced scopes; the retention sweep removes those rows after
+// every object that could reference them has expired.
 func (s *Store) TrimAttachmentFences(ctx context.Context, hostID string, maxPerHost int) (int64, error) {
 	if hostID == "" {
 		return 0, errors.New("attachment fence: host id is required")
@@ -101,7 +107,13 @@ func (s *Store) TrimAttachmentFences(ctx context.Context, hostID string, maxPerH
 			SELECT scope FROM attachment_fences
 			WHERE host_id = $1
 			ORDER BY updated_at DESC, scope ASC
-			LIMIT $2)`, hostID, maxPerHost)
+			LIMIT $2)
+		  AND NOT EXISTS (
+			SELECT 1 FROM temporary_ciphertext_objects o
+			WHERE o.host_id = attachment_fences.host_id
+			  AND o.attachment_scope = attachment_fences.scope
+			  AND o.state IN ('reserved', 'ready')
+			  AND o.expires_at > $3)`, hostID, maxPerHost, time.Now().UTC())
 	if err != nil {
 		return 0, fmt.Errorf("trim attachment fences: %w", err)
 	}

@@ -827,6 +827,45 @@ test('cancel after an uncertain credential write retains recovery identity', asy
   }
 })
 
+test('disconnect during an uncertain enrollment retains recovery identity', async () => {
+  const f = fixture({ credentials: wrapCredentials(new MemoryHostCredentials(), { failTransport: true }) })
+  try {
+    await f.manager.startConnect()
+    await waitFor(() => f.manager.snapshot().state === 'action_required')
+    assert.equal(f.manager.snapshot().error.code, 'recovery_required')
+
+    const disconnected = await f.manager.disconnect()
+    assert.equal(disconnected.state, 'disconnected')
+    const registry = new HostProfileRegistry({ stateRoot: f.stateRoot }).read()
+    const active = registry.profiles.find((profile) => profile.id === registry.active)
+    assert.equal(active.pending.uncertain, true, 'disconnect erased the uncertain enrollment fence')
+    assert.equal(active.pending.phase, 'enrollment')
+    await f.manager.dispose()
+
+    const reopened = createConnectionManager({
+      stateRoot: f.stateRoot,
+      configFile: ensureConfig(f.stateRoot),
+      credentials: f.credentials,
+      source: {},
+      now: () => NOW,
+      hostName: HOST_NAME,
+      fetch: f.network.fetch,
+      mqtt: createMqtt([]),
+      runtimeFactory: createRuntimes().factory,
+      installationId: 'test-install',
+    })
+    await reopened.ready
+    // The profile no longer looks idle: the unresolved remote operation stays
+    // visible and actionable after restart.
+    assert.notEqual(reopened.snapshot().state, 'disconnected')
+    assert.equal(reopened.snapshot().error.code, 'recovery_required')
+    assert.equal(reopened.snapshot().pendingOperation, true)
+    await reopened.dispose()
+  } finally {
+    f.cleanup()
+  }
+})
+
 test('retry resume paths reconnect or start a new approval without fallback', async () => {
   const f = fixture()
   try {
