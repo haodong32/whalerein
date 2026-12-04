@@ -19,9 +19,9 @@ cover [Hub](docs/architecture/hub.md), [DSH App Server](packages/dsh-app-server/
 
 ```text
 Clients (CLI / iOS / Android) -> WhaleRein Core (Rust)
-  │  HTTPS (commands/recovery/objects) + MQTT 5 (Noise, queries, events, previews)
+  │  HTTPS (commands/recovery/objects) + MQTT 5 (SIGMA-I, queries, events, previews)
   ▼
-WhaleRein Access (Go) ── PostgreSQL
+WhaleRein Access (Go) ── SQLite (node-local)
   │  MQTT 5
   ▼
 Mosquitto 2.1.4 ── WhaleRein Hub (host/hub) ── DSH (@whalerein/dsh-app-server) / Codex App Server
@@ -29,11 +29,12 @@ Mosquitto 2.1.4 ── WhaleRein Hub (host/hub) ── DSH (@whalerein/dsh-app-s
 
 - `proto/v1/whalerein.proto` is the only wire contract: proto3 JSON over HTTPS,
   binary protobuf over MQTT.
-- After pairing, Noise handshakes and session queries use the MQTT 5 query lane;
+- After pairing, hybrid SIGMA-I handshakes and session queries use the MQTT 5 query lane;
   durable commands use `POST /v1/hosts/{host_id}/requests` with result reads by
   `request_id`.
-- Noise XX (X25519 / ChaCha20-Poly1305 / SHA-256) encrypts everything after
-  pairing. Access and the broker see routing and transport metadata only.
+- Hybrid post-quantum encryption (ephemeral X25519 + ML-KEM-768, Ed25519 + ML-DSA-65
+  authentication) protects all traffic after pairing. Access and the broker see
+  routing and transport metadata only.
 
 ## Repository layout
 
@@ -43,16 +44,15 @@ apps/hub/                # native multi-agent Hub tray app + Svelte 5 windows
 apps/cli/                # whalerein product CLI
 apps/ios/, apps/android/ # mobile clients (+ apps/mobile-bindings/)
 core/                    # Rust client core
-access/                  # Go Access service and PostgreSQL migrations
+access/                  # Go Access service and SQLite/PostgreSQL migrations
 host/
   hub/                   # Rust Hub Host service (identities, grants, journal, relay)
   adapters/              # Hub product adapters (dsh, codex)
-  runtime/, dsh/         # legacy direct Node.js Host runtime and DSH connector
 packages/
   dsh-app-server/        # standalone zero-dependency local DSH App Server plugin
   ui/                    # shared Soft Glass Svelte 5 UI package
 proto/v1/                # wire schema, Go/Rust bindings and fixtures
-deploy/                  # Docker Compose stack for Access, Mosquitto, and Postgres
+deploy/                  # Docker Compose stack for Access (SQLite) and Mosquitto
 tests/integration/       # isolated Docker/pytest suite and native protocol drivers
 tests/fixtures/          # fixed compatibility fixtures
 tools/repo/              # Python monorepo manager (uv)
@@ -65,7 +65,8 @@ and tests.
 ## Server stack
 
 [Docker Compose](deploy/README.md) runs Access with a node-local SQLite
-database and a Mosquitto broker. The DSH plugin runs separately on its host.
+database and a Mosquitto broker. WhaleRein Hub runs separately on the agent
+host.
 
 ```bash
 # Create deploy/.env from deploy/.env.example and set a private internal token.
@@ -73,33 +74,10 @@ docker compose --env-file deploy/.env -f deploy/compose/stack.yaml up -d --build
 docker compose --env-file deploy/.env -f deploy/compose/stack.yaml ps
 ```
 
-See the deployment guide for ports, development configuration, readiness probes
-and shutdown. Repository engineering commands do not start the server stack.
-
-## Plugin debug
-
-```bash
-cd host/dsh
-
-# FakeDSH + watch
-pnpm dev
-
-# Real DSH + plugin, foreground until Ctrl-C
-pnpm start
-```
-
-`pnpm dev` starts the standalone FakeDSH host and restarts it on source changes.
-`pnpm start` creates/uses the `whalerein-debug` DSH profile, installs the plugin
-with pnpm, and runs real DSH on port 3099. Neither command starts or checks
-Access; the plugin reconnects when the control plane appears. The normal 3080
-DSH instance is untouched.
-
-The same `whalerein-dsh` plugin also adds **Settings → WhaleRein** to the DSH
-Web UI. It edits the host plugin's `configForms` section; saved values override
-the profile defaults, and clearing a field inherits the environment/default
-again. The form takes a server host, an administrator token, and the host
-identity. **Generate pairing link** mints one `whalerein://pair` URI on demand.
-There is no second plugin to install.
+See [deploy/README.md](deploy/README.md) for ports, development configuration,
+readiness probes and shutdown, and [packages/dsh-app-server/README.md](packages/dsh-app-server/README.md)
+for local DSH plugin setup. Repository engineering commands do not start the
+server stack.
 
 ## Prerequisites
 
@@ -107,8 +85,9 @@ There is no second plugin to install.
   pnpm 12.21.0, Python 3.15.2, and uv 0.13.9.
 - Build tools: Git, Git LFS, Bash, a C/C++ compiler, protoc 36.2, and
   protoc-gen-go 1.36.12.
-- Local server stack: Docker with Compose. Integration tests: Docker with
-  buildx/BuildKit. PostgreSQL and Mosquitto run in containers.
+- Local server stack: Docker with Compose (Mosquitto runs in a container;
+  Access uses node-local SQLite). Integration tests: Docker with
+  buildx/BuildKit (PostgreSQL and Mosquitto run in containers for storage/migration fixtures).
 - Optional: cargo-llvm-cov and llvm-tools-preview for Rust coverage;
   DSH for real-host plugin development.
 
@@ -121,27 +100,24 @@ or `./repo doctor proto` for target-specific prerequisites.
 # 1. Toolchain report (never modifies the system)
 ./repo doctor
 
-# 2. Local stack: Mosquitto on 1883 and Access on 8080.
+# 2. Local stack: Mosquitto on 1883 and Access (node-local SQLite) on 8080.
 #    Docker checks image inputs and reuses cached layers.
 # Create deploy/.env from deploy/.env.example and set a private internal token.
 docker compose --env-file deploy/.env -f deploy/compose/stack.yaml up -d --build
 curl -sS http://127.0.0.1:8080/readyz
 
-# 3. Build the native CLI and install plugin workspace dependencies.
+# 3. Build the native CLI and install workspace dependencies.
 ./repo build cli
 pnpm install --frozen-lockfile
 
-# 4. In another terminal, start the plugin against real DSH.
-(cd host/dsh && pnpm start)
-
-# 5. Create the CLI's selected Standalone instance configuration.
+# 4. Create the CLI's selected Standalone instance configuration.
 cat > client.toml <<'TOML'
 version = 1
 service = "standalone"
 data_dir = "./client-instance"
 TOML
 
-# 6. Read a Host invitation from a private file, then send to a Session.
+# 5. Read a Host invitation from a private file, then send to a Session.
 ./target/debug/whalerein --config client.toml host connect --invite-stdin < invitation.txt
 ./target/debug/whalerein --config client.toml session list
 ./target/debug/whalerein --config client.toml session send <session-id> <text>

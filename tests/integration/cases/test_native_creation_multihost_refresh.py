@@ -220,7 +220,7 @@ def test_native_creation_history_refresh_failure_recovers_without_recreate(scena
     assert scenario.model.calls == 1
 
 
-def test_native_creation_unpaired_has_no_source_effect(scenario, paired_device):
+def test_native_creation_unpaired_has_no_source_effect(scenario):
     """An unpaired CLI cannot create or obtain a session identity from a native Host."""
     assert scenario.request("test-enable-create")["enabled"]
     before = scenario.request("session-count")["count"]

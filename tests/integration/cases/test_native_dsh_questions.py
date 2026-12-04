@@ -13,7 +13,7 @@ from environment import ROOT, wait
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
-def test_native_question_root_probe(scenario, paired_device):
+def test_native_question_root_probe(scenario):
     """A live root delegates to its scoped native provider and a stale caller cannot answer."""
     session = scenario.create()
     result = scenario.request("question-root-probe", sessionId=session)
@@ -21,7 +21,7 @@ def test_native_question_root_probe(scenario, paired_device):
                       "openEnabled": True, "claimed": 0}
 
 
-def test_native_question_owned_child_probe(scenario, paired_device):
+def test_native_question_owned_child_probe(scenario):
     """A live Agent owned by another Agent is delegated and cannot be remotely claimed."""
     session = scenario.create()
     result = scenario.request("question-owned-child-probe", sessionId=session)
@@ -29,14 +29,14 @@ def test_native_question_owned_child_probe(scenario, paired_device):
                       "readCode": "unsupported_capability"}
 
 
-def test_native_question_resumed_root_probe(scenario, paired_device):
+def test_native_question_resumed_root_probe(scenario):
     """A session with child lineage resumed as a runtime root may ask a question."""
     session = scenario.create()
     result = scenario.request("question-resumed-root-probe", sessionId=session)
     assert result == {"isRoot": True, "hasParent": True, "answered": True, "answerable": 1}
 
 
-def test_native_question_replaced_root_guard_probe(scenario, paired_device):
+def test_native_question_replaced_root_guard_probe(scenario):
     """Real native root replacement changes the guard for an isolated synthetic projection."""
     result = scenario.request("question-replaced-root-guard-probe")
     assert result == {"differentAgent": True, "stableRead": True, "changedGuard": True,
@@ -212,28 +212,28 @@ def test_native_question_abrupt_client_exit_releases_by_request_expiry(scenario,
     pytest.param("plan-review", marks=pytest.mark.description("A native plan review preserves its detail and exact selected option label.")),
     pytest.param("approval", marks=pytest.mark.description("A blocking native approval without a wait retains decision context and exact selected label.")),
 ])
-def test_native_question_context_probe(scenario, paired_device, kind):
+def test_native_question_context_probe(scenario, kind):
     session = scenario.create()
     result = scenario.request("question-context-probe", sessionId=session, config={"kind": kind})
     assert result == {"kind": kind, "detail": True, "description": True, "display": True,
                       "selected": "Deny", "phase": "QUESTION_SETTLED", "claimed": 0, "localAborted": 1}
 
 
-def test_native_question_stale_handle_cannot_capture_later_request(scenario, paired_device):
+def test_native_question_stale_handle_cannot_capture_later_request(scenario):
     """A released native handle cannot answer a later question even when the native call ID is reused."""
     session = scenario.create()
     result = scenario.request("question-future-request-probe", sessionId=session)
     assert result == {"distinct": True, "staleCode": "conflict", "selected": "No", "active": 0, "claimed": 0}
 
 
-def test_native_question_deadline_after_claim(scenario, paired_device):
+def test_native_question_deadline_after_claim(scenario):
     """A deadline reached during actual native attachWait prevents remote settlement and releases its claim."""
     session = scenario.create()
     result = scenario.request("question-deadline-probe", sessionId=session)
     assert result == {"code": "expired", "definitive": True, "selected": "No", "nativeClaims": 0, "claimed": 0}
 
 
-def test_native_question_claim_probe(scenario, paired_device):
+def test_native_question_claim_probe(scenario):
     """An actual timed wait claim is tracked by source scope and released to the next native provider."""
     session = scenario.create()
     result = scenario.request("question-claim-probe", sessionId=session)
@@ -249,7 +249,7 @@ def test_native_question_claim_probe(scenario, paired_device):
     pytest.param("disconnect", marks=pytest.mark.description("When the remote claimant disconnects before submitting, its native claim releases and the local provider can answer.")),
     pytest.param("simultaneous", marks=pytest.mark.description("When two remote submissions race a local provider, at most one native answer is accepted and all claims are released.")),
 ])
-def test_native_question_open_race_probe(scenario, paired_device, winner):
+def test_native_question_open_race_probe(scenario, winner):
     """The actual native waterfall lets the first of local and remote answer once without holding the local provider."""
     session = scenario.create()
     result = scenario.request("question-open-race-probe", sessionId=session, config={"winner": winner})
@@ -269,7 +269,7 @@ def test_native_question_open_race_probe(scenario, paired_device, winner):
 
 
 @pytest.mark.timed_questions
-def test_native_question_continued_probe(scenario, paired_device):
+def test_native_question_continued_probe(scenario):
     """A timed native question is discovered from the projection and a guarded answer is queued."""
     session = scenario.create()
     scenario.model.plan("question")
@@ -292,7 +292,7 @@ def test_native_question_continued_probe(scenario, paired_device):
     pytest.param("legacy-first", marks=pytest.mark.description("A live untimed question followed by a timed question retains native order.")),
     pytest.param("timed-first", marks=pytest.mark.description("A timed continued question followed by a live untimed question retains native order.")),
 ])
-def test_native_question_mixed_order(scenario, paired_device, order):
+def test_native_question_mixed_order(scenario, order):
     session = scenario.create()
     if order == "legacy-first":
         assert scenario.request("question-mixed-start", sessionId=session)["started"]
@@ -307,7 +307,7 @@ def test_native_question_mixed_order(scenario, paired_device, order):
 
 
 @pytest.mark.timed_questions
-def test_native_question_stale_open_after_continuation(scenario, paired_device):
+def test_native_question_stale_open_after_continuation(scenario):
     """An open answer captured before native timeout is definitively rejected after continuation."""
     session = scenario.create()
     assert scenario.request("question-enable-remote-fixture")["enabled"]
@@ -320,7 +320,7 @@ def test_native_question_stale_open_after_continuation(scenario, paired_device):
 
 
 @pytest.mark.timed_questions
-def test_native_question_continued_admission(scenario, paired_device):
+def test_native_question_continued_admission(scenario):
     """A continued reply remains queued before native admission and duplicate replies are refused."""
     session = scenario.create()
     scenario.model.plan("question", hold=True)
@@ -341,7 +341,7 @@ def test_native_question_continued_admission(scenario, paired_device):
     pytest.param("multiple", marks=pytest.mark.description("Native continued answer is probed with two labels in a single-select question.")),
     pytest.param("custom", marks=pytest.mark.description("Native continued answer is probed with a custom-only response.")),
 ])
-def test_native_question_answer_shape_probe(scenario, paired_device, shape):
+def test_native_question_answer_shape_probe(scenario, shape):
     session = scenario.create()
     scenario.model.plan("question", hold=True)
     scenario.request("start", sessionId=session)
@@ -358,7 +358,7 @@ def test_native_question_answer_shape_probe(scenario, paired_device, shape):
     pytest.param("multiple", 2, False, marks=pytest.mark.description("Native open answer accepts two labels from a single-select question.")),
     pytest.param("approval-custom", 0, True, marks=pytest.mark.description("Native blocking approval service accepts a provider's custom answer shape.")),
 ])
-def test_native_question_open_answer_shape_probe(scenario, paired_device, shape, count, custom):
+def test_native_question_open_answer_shape_probe(scenario, shape, count, custom):
     session = scenario.create()
     assert scenario.request("question-native-open-shape", sessionId=session, config={"shape": shape}) == {
         "accepted": True, "selectedCount": count, "customPresent": custom,

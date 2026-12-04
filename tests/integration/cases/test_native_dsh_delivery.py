@@ -127,7 +127,7 @@ def test_native_start_if_idle_after_local_start_race(scenario, paired_device):
     scenario.wait_idle(session, assistant_count=2)
 
 
-def test_native_pending_queue_source(scenario, paired_device):
+def test_native_pending_queue_source(scenario):
     """A live native inbox can be passively read, edited and withdrawn; cold state is unavailable."""
     session = scenario.create()
     scenario.model.plan(hold=True)
@@ -177,7 +177,7 @@ def test_native_pending_queue_remote(scenario, paired_device):
     scenario.model.release.set()
 
 
-def test_native_pending_queue_attachment_replacement(scenario, paired_device):
+def test_native_pending_queue_attachment_replacement(scenario):
     """A native queued image exposes metadata, and an explicit edit replaces the whole item."""
     session = scenario.create()
     scenario.model.plan(hold=True)

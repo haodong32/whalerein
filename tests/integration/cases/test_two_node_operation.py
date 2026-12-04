@@ -1,21 +1,15 @@
-"""One operation observed through two Access nodes sharing PostgreSQL and the broker.
-
-The first two cases drive the original Host chain through the native DSH
-fixture. The AC-09 relay cases below drive the same isolated two-node Access
-region over its public HTTP directory surface and a real Device bearer; they
-use the case fixture Host/Device identity rather than reading private tables.
-"""
+"""Operations and ciphertext routing through two Access nodes on a shared case database."""
 import base64
 import hashlib
 import json
-import subprocess
 import time
 import urllib.error
 import urllib.request
 import pytest
-from environment import Device, Process, RelayDirectory, http, wait
+from environment import Device, Process, RelayDirectory, wait
+from journey_helpers import rewrite_invitation
 
-native_dsh = pytest.mark.__getattr__('native-dsh')
+pytestmark = pytest.mark.chain
 
 NODE_B = 18082
 NODE_A_OWNER = "node-integration"
@@ -23,9 +17,9 @@ NODE_B_OWNER = "node-b-integration"
 
 
 def second_node(model, owner=None):
-    """Start a second Access node on the same schema and broker as the first.
+    """Start a second Access node on the same database and broker as the first.
 
-    Only the listeners and the broker client id change. The database URL, the
+    Only the listeners and the broker client id change. The database path, the
     admin and provisioning tokens and the broker credentials stay shared, so
     the two processes are front ends of one region rather than two regions.
 
@@ -62,13 +56,8 @@ def second_node(model, owner=None):
     return node
 
 
-def await_ready(node, model):
-    try:
-        wait(lambda: status_at(NODE_B, '/readyz') == 200, process=node)
-    except AssertionError:
-        for path in sorted((model.directory / 'node-b').glob('*.log')):
-            print('NODE-B LOG', path.name, path.read_text()[-2000:], flush=True)
-        raise
+def await_ready(node):
+    wait(lambda: status_at(NODE_B, '/readyz') == 200, process=node)
 
 
 def status_at(port, path):
@@ -86,18 +75,6 @@ def read_at(port, path, token):
         headers={'Authorization': 'Bearer ' + token})
     with urllib.request.urlopen(request, timeout=5) as response:
         return response.status, json.load(response)
-
-
-def latest_request(schema, device_id):
-    query = (f"SELECT request_id, kind FROM {schema}.requests "
-             f"WHERE device_id='{device_id}' ORDER BY created_at DESC LIMIT 1")
-    result = subprocess.run(
-        ['psql', '-h', '127.0.0.1', '-p', '55432', '-U', 'postgres',
-         '-d', 'whalerein_test', '-tAc', query],
-        check=True, capture_output=True, text=True, timeout=5)
-    line = result.stdout.strip()
-    request_id, _, kind = line.partition('|')
-    return request_id, kind
 
 
 def ciphertext(size, seed=0):
@@ -164,23 +141,18 @@ def assert_refused(status, body, payload):
     assert body != payload
 
 
-@native_dsh
 def test_second_node_serves_the_operation_recorded_by_the_first(scenario, paired_device):
     """A request admitted through one node reports the same status through the other."""
     device = paired_device
     node = second_node(scenario)
-    await_ready(node, scenario)
-    # Admit work through the first node, then read the same grant on the second.
-    device.sessions(scenario.host)
+    await_ready(node)
+    # A detached send creates a durable command through the first node.
+    session = scenario.dsh.create_session()
+    request_id = device.send_confirmed(session, 'synthetic two-node command')['request_id']
     with scenario.fixture_bearer(device) as token:
         status, hosts = read_at(NODE_B, '/v1/hosts', token)
     assert status == 200
     assert scenario.host in {row['hostId'] for row in hosts['hosts']}
-    request_id, kind = latest_request(scenario.schema, device.identity['device_id'])
-    assert request_id
-    # `kind` proves the record is the handshake/query just admitted, not an
-    # unrelated earlier row. The column stores the enum number (1 or 2).
-    assert kind in {'1', '2', 'HANDSHAKE', 'QUERY'}
     with scenario.fixture_bearer(device) as token:
         first_status, first_body = read_at(18080, f'/v1/requests/{request_id}', token)
         second_status, second_body = read_at(NODE_B, f'/v1/requests/{request_id}', token)
@@ -188,53 +160,35 @@ def test_second_node_serves_the_operation_recorded_by_the_first(scenario, paired
     assert first_body['status'] == second_body['status']
 
 
-@native_dsh
 def test_pairing_through_the_second_node_consumes_the_invitation_once(scenario):
     """An invitation created on one node is claimed and consumed on the other."""
     node = second_node(scenario)
-    await_ready(node, scenario)
+    await_ready(node)
     device = Device(scenario.directory)
     invitation = scenario.create_invitation()
-    uri = invitation['pairingUri'].replace('18080', str(NODE_B))
+    uri = rewrite_invitation(invitation['pairingUri'], f'http://127.0.0.1:{NODE_B}')
     device.identity = device.call('host', 'connect', '--invite-stdin', '--yes', stdin_text=uri)
     assert device.identity['host_id'] == scenario.host
     with scenario.fixture_bearer(device) as token:
         status, hosts = read_at(18080, '/v1/hosts', token)
     assert status == 200
     assert scenario.host in {row['hostId'] for row in hosts['hosts']}
-    # The used invitation cannot start another claim on either node.
+    # Replay a valid invitation through each listener with an independent Device.
     for port in (18080, NODE_B):
-        with pytest.raises(RuntimeError):
-            http_at(port, '/v1/pairing/claims', {
-                'phase': 'PAIRING_PHASE_HELLO',
-                'token': invitation['token'],
-                'claimId': 'replayed-claim',
-                'deviceId': 'replayed-device',
-                'noiseMessage': 'AAAA',
-                'protocolVersion': 2,
-            })
+        replay = Device(scenario.directory, f'replay-{port}')
+        code, envelopes = replay.invoke(
+            'host', 'connect', '--invite-stdin', '--yes', success=False,
+            stdin_text=rewrite_invitation(invitation['pairingUri'], f'http://127.0.0.1:{port}'),
+        )
+        assert code == 8 and envelopes[-1]['error']['code'] == 'conflict'
 
 
-def http_at(port, path, body, token=None):
-    request = urllib.request.Request(
-        f'http://127.0.0.1:{port}{path}',
-        data=json.dumps(body).encode(),
-        headers={'Content-Type': 'application/json',
-                 **({'Authorization': 'Bearer ' + token} if token else {})})
-    try:
-        with urllib.request.urlopen(request, timeout=5) as response:
-            return json.load(response)
-    except urllib.error.HTTPError as error:
-        raise RuntimeError(f'Access returned HTTP {error.code}') from None
-
-
-@native_dsh
 @pytest.mark.storage
 @pytest.mark.relay_directory
 def test_two_node_ac09_healthy_owner_upload_finish_fetch(scenario, paired_device):
     """A ciphertext object uploaded, finished and stored through node A is fetched byte-exactly through node B."""
     node = second_node(scenario)
-    await_ready(node, scenario)
+    await_ready(node)
     payload = ciphertext(64 * 1024, 3)
     device = paired_device
     first = directory_at(18080)
@@ -287,7 +241,7 @@ def test_two_node_ac09_healthy_owner_upload_finish_fetch(scenario, paired_device
 def test_two_node_ac09_peer_cleanup_keeps_owner_object(scenario, paired_device):
     """A distinct-owner node running cleanup and recovery must not fence the owner's finished object."""
     node = second_node(scenario, owner=NODE_B_OWNER)
-    await_ready(node, scenario)
+    await_ready(node)
     payload = ciphertext(8192, 19)
     device = paired_device
     first = directory_at(18080)
@@ -327,13 +281,12 @@ def test_two_node_ac09_peer_cleanup_keeps_owner_object(scenario, paired_device):
         assert json.loads(body)['cancelled'] is True
 
 
-@native_dsh
 @pytest.mark.storage
 @pytest.mark.relay_directory
 def test_two_node_ac09_owner_loss_history(scenario, paired_device):
     """After the owner Access stops, another node refuses the owner route and Host history stays readable."""
     node = second_node(scenario, owner=NODE_B_OWNER)
-    await_ready(node, scenario)
+    await_ready(node)
     payload = ciphertext(32 * 1024, 5)
     device = paired_device
     first = directory_at(18080)
@@ -357,9 +310,8 @@ def test_two_node_ac09_owner_loss_history(scenario, paired_device):
         assert_refused(status, body, payload)
 
         # Host authority and the admitted request stay readable through B.
-        device.sessions(scenario.host)
-        request_id, _ = latest_request(scenario.schema, device.identity['device_id'])
-        assert request_id
+        session = scenario.dsh.create_session()
+        request_id = device.send_confirmed(session, 'synthetic owner-loss command')['request_id']
         status, before = read_at(NODE_B, f'/v1/requests/{request_id}', token)
         assert status == 200
 
@@ -410,7 +362,7 @@ def test_two_node_ac09_owner_loss_history(scenario, paired_device):
 def test_two_node_ac09_attachment_part_round_trips(scenario, paired_device):
     """A 1 MiB attachment-part object crosses the two-node path with exact bytes and digest."""
     node = second_node(scenario)
-    await_ready(node, scenario)
+    await_ready(node)
     payload = ciphertext(1024 * 1024, 7)
     assert len(payload) > 64 * 1024
     device = paired_device
@@ -444,7 +396,7 @@ def test_two_node_ac09_attachment_part_round_trips(scenario, paired_device):
 def test_two_node_ac09_expired_object_is_terminal_and_reclaimed(scenario, paired_device):
     """An expired object is denied with 410, is never served by the wrong node, and cleanup frees its quota."""
     node = second_node(scenario, owner=NODE_B_OWNER)
-    await_ready(node, scenario)
+    await_ready(node)
     payload = ciphertext(1024, 11)
     device = paired_device
     first = directory_at(18080)
@@ -495,7 +447,7 @@ def test_two_node_ac09_expired_object_is_terminal_and_reclaimed(scenario, paired
 def test_two_node_ac09_unadmitted_and_admitted(scenario, paired_device):
     """An unpaired Device and an unfinished object are refused; a finished object is admitted and cleanable."""
     node = second_node(scenario, owner=NODE_B_OWNER)
-    await_ready(node, scenario)
+    await_ready(node)
     payload = ciphertext(8192, 13)
     device = paired_device
     first = directory_at(18080)
@@ -558,7 +510,7 @@ def test_two_node_ac09_unadmitted_and_admitted(scenario, paired_device):
 def test_two_node_ac09_source_gone_after_reserve_and_finish(scenario, paired_device):
     """Deleting the source after finish or before upload makes the object terminal and unservable elsewhere."""
     node = second_node(scenario, owner=NODE_B_OWNER)
-    await_ready(node, scenario)
+    await_ready(node)
     payload = ciphertext(4096, 17)
     device = paired_device
     first = directory_at(18080)

@@ -14,7 +14,6 @@ expanding scope or repeating a run.
 
 ```bash
 ./repo test protocol-vectors --only observation_artifact
-./repo test protocol-http
 ./repo test storage --parallel 2
 ./repo test chain --only test_send
 ./repo test native-dsh --only test_native_browser
@@ -25,8 +24,9 @@ expanding scope or repeating a run.
 
 The [Linux target catalog](../../tools/repo/src/repo/integration_targets.py)
 assigns every test module to one leaf and defines the product artifacts it needs.
-Pytest receives only the selected collection paths. `protocol` covers both vector
-and live HTTP cases. `protocol-vectors` does not start product services.
+Pytest receives only the selected collection paths. `protocol` selects
+`protocol-vectors`, which runs without starting product services. Access HTTP
+contract checks run with `./repo test access`.
 `integration` covers every leaf. A case filter applies within a specific leaf
 after collection. An unmatched filter stops before product services start.
 
@@ -46,8 +46,9 @@ so those configurations cannot mix. Access's service account authenticates
 locally against the plugin password file, so its startup never waits on its own
 HTTP callback. No case depends on a preceding case's pairing, session, or topic
 namespace.
-The default runner is sequential; `--parallel N` starts N independent containers
-with deterministic `--shard INDEX/COUNT` hash partitions. PostgreSQL, ports,
+Local runs default to one container. CI runs the full suite with two containers.
+`--parallel N` starts N independent containers with deterministic
+`--shard INDEX/COUNT` hash partitions. PostgreSQL, ports,
 processes and schemas stay container-local, so per-case isolation is unchanged
 and sharding excludes no case from the selected suite. With the default shared
 broker, each shard container starts and reuses its own warm broker.
@@ -136,10 +137,9 @@ PUBLISH boundary, one complete packet per message, a reference only after its
 object is readable, asymmetric hop budgets, retired-epoch rejection (epochs
 0/2/3/4/5), the QoS 0 Device live topic without a preview on the control event
 topic, and the absence of fragment, receipt or device-ACK traffic.
-`test_relay_cutover.py` proves Access rejects retired epochs with
-`protocol_version_incompatible`, admits only epoch 6 on the durable command
-route, rejects HTTP QUERY/HANDSHAKE with no durable row, and rejects mixed
-representations with no fallback. `test_relay_authorization.py` adds the
+`test_relay_cutover.py` exercises epoch 6 on the durable command route and
+coordinated cohort quiesce and release. Access unit tests cover the HTTP
+version and representation checks. `test_relay_authorization.py` adds the
 Broker-level reserved-property rule (a Device-supplied `whalerein-connection`
 is denied while the same query without it is accepted) and the directed-reply
 target rule (a reply targeted at a replaced same-ID connection is dropped while
@@ -153,9 +153,8 @@ list/history/watch traverse the four-hop MQTT query lane with Correlation Data,
 Response Topic and Message Expiry while creating no durable row, and that
 command submission and heartbeat stay on HTTPS. Existing same-Device watch+send
 and AC-18 wait/gap cases remain.
-`test_relay_authorization.py` and `test_relay_storage.py`
-exercise the real Access ciphertext directory, its scope checks and its quota
-limits. The real Host-to-Access reference and exact-bytes resolution case is
+Access unit tests exercise ciphertext directory authorization, quota, and
+expiry. The Host-to-Access reference and exact-bytes resolution case is
 `test_relay_chain.py` in the `chain` leaf. The quota subcase remains explicitly
 unsupported until a measurable Receive Maximum is available; it is reported as a
 skip, never as a pass.
@@ -212,6 +211,9 @@ own distinct containers and output directories. Release-only behaviors still
 require their actual environments; see the testing policy.
 
 ## Case descriptions
+
+Before adding a case, confirm it cannot be proven in unit tests or a lighter
+leaf; see [test layer placement](../../docs/testing.md#test-layer-placement).
 
 Write the condition and expected outcome in English beside the assertions. Use
 `pytest.mark.description` on each parameter when the decision, process, language,

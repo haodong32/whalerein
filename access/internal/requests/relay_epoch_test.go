@@ -44,7 +44,10 @@ func TestSubmitRejectsForeignEpochAndInvalidRepresentations(t *testing.T) {
 		mutate  func(*whalereinv1.HostRequest)
 		wantErr error
 	}{
-		{"foreign epoch", func(r *whalereinv1.HostRequest) { r.RelayVersion = 2 }, ErrProtocolVersion},
+		{"retired epoch 2", func(r *whalereinv1.HostRequest) { r.RelayVersion = 2 }, ErrProtocolVersion},
+		{"retired epoch 3", func(r *whalereinv1.HostRequest) { r.RelayVersion = 3 }, ErrProtocolVersion},
+		{"retired epoch 4", func(r *whalereinv1.HostRequest) { r.RelayVersion = 4 }, ErrProtocolVersion},
+		{"retired epoch 5", func(r *whalereinv1.HostRequest) { r.RelayVersion = 5 }, ErrProtocolVersion},
 		{"missing epoch", func(r *whalereinv1.HostRequest) { r.RelayVersion = 0 }, ErrProtocolVersion},
 		{"command both representations", func(r *whalereinv1.HostRequest) {
 			r.BodyReference = testReference(whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_REQUEST, r.Body)
@@ -56,6 +59,12 @@ func TestSubmitRejectsForeignEpochAndInvalidRepresentations(t *testing.T) {
 		}, ErrProtocolVersion},
 		{"retired handshake route", func(r *whalereinv1.HostRequest) {
 			r.Kind = whalereinv1.RequestKind_REQUEST_KIND_HANDSHAKE
+		}, ErrProtocolVersion},
+		{"retired handshake with reference", func(r *whalereinv1.HostRequest) {
+			r.Kind = whalereinv1.RequestKind_REQUEST_KIND_HANDSHAKE
+			r.Body = nil
+			r.BodyReference = testReference(whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_REQUEST, []byte("payload"))
+			r.PayloadDigest = r.BodyReference.Sha256
 		}, ErrProtocolVersion},
 		{"reference digest differs from payload_digest", func(r *whalereinv1.HostRequest) {
 			r.Body = nil

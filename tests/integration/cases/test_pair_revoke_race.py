@@ -1,6 +1,5 @@
 """Global device revoke interleaved with a secondary Host pairing."""
 import json
-import os
 import subprocess
 import threading
 import urllib.parse
@@ -10,9 +9,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import pytest
 from environment import Device, ROOT
-from native_environment import NativeScenario
+from journey_helpers import SecondHost
 
-pytestmark = pytest.mark.__getattr__('native-dsh')
+pytestmark = pytest.mark.chain
 
 
 def test_secondary_finish_cannot_reactivate_after_global_revoke(scenario):
@@ -46,15 +45,10 @@ def test_secondary_finish_cannot_reactivate_after_global_revoke(scenario):
     proxy = ThreadingHTTPServer(('127.0.0.1',0), Proxy)
     thread = threading.Thread(target=proxy.serve_forever,daemon=True)
     thread.start()
-    directory = scenario.directory / 'second-native'
-    directory.mkdir()
-    other = NativeScenario(directory, scenario.schema)
-    other.host = 'host-integration-2'
-    other.http_port = 3110
-    other.env = scenario.env.copy()
+    other = None
     process = None
     def invitation(host):
-        raw = (scenario if host == scenario.host else other).create_invitation()['pairingUri']
+        raw = scenario.create_invitation(host)['pairingUri']
         uri = urllib.parse.urlsplit(raw)
         query = dict(urllib.parse.parse_qsl(uri.query))
         query['access'] = f'http://127.0.0.1:{proxy.server_port}'
@@ -65,7 +59,7 @@ def test_secondary_finish_cannot_reactivate_after_global_revoke(scenario):
             for row in scenario.query("SELECT device_id FROM grants WHERE revoked_at IS NULL")
         )
     try:
-        other.start_native()
+        other = SecondHost(scenario)
         device = Device(scenario.directory)
         device.identity = device.call('host', 'connect', '--invite-stdin', '--yes', stdin_text=invitation(scenario.host))
         secondary_uri = invitation(other.host)
@@ -90,7 +84,8 @@ def test_secondary_finish_cannot_reactivate_after_global_revoke(scenario):
         if process and process.poll() is None:
             process.kill()
             process.communicate(timeout=5)
-        other.close()
+        if other is not None:
+            other.close()
         proxy.shutdown()
         proxy.server_close()
         thread.join(timeout=5)

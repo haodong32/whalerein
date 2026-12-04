@@ -24,6 +24,7 @@ from uuid import uuid4
 
 from ..diagnostics import sanitize
 from ..errors import RepoError, ToolMissingError, UsageError
+from ..integration_targets import CLI
 from ..reports.model import atomic_write
 from ..runners.integration import _container, prepare
 from ..sources import SourceError, SourceSelection, capture_sources
@@ -426,7 +427,7 @@ def _case_status(case):
 
 def _context(root, directory, purpose="benchmark"):
     return RunContext(
-        Invocation(purpose, "protocol-http", (SourceSelection("public", root),), timeout=3600),
+        Invocation(purpose, "benchmark", (SourceSelection("public", root),), timeout=3600),
         directory,
     )
 
@@ -436,7 +437,7 @@ def _prepare(context, runner):
         context.sources = capture_sources(
             context.invocation.sources, context.run_directory / "sources"
         )
-    return prepare(context, runner, "protocol-http")
+    return prepare(context, runner, CLI)
 
 
 def _run_in_directory(root, runner, request, directory, prepared):

@@ -116,13 +116,10 @@ docker compose --env-file deploy/.env -f deploy/compose/stack.yaml stop access
 - Deferred CONNECT validation against `POST /internal/broker/connect`.
 - Broker-local ACL enforcement for publish, subscribe, delivery and Will.
 
-Device clients connect with a 10s MQTT keepalive and a non-retained QoS 1 last
-will on `whalerein/v1/presence/device/<device_id>`. The broker validates the Will
-topic against the connection policy and denies a topic outside it. Access drains
-device offline events from ordered broker notifications and keeps the existing
-device last-will and HostReady fallbacks when a notification is lost. Hosts
-subscribe only to their exact presence topic; devices may publish only their own
-will topic, and neither gets a wildcard permission.
+Device clients connect over MQTT 5 without relying on a device Last Will as a
+presence or revocation fallback. Ordered broker lifecycle notifications plus
+snapshot reconciliation establish scoped disconnects; Hosts subscribe only to
+their exact presence topic and never receive wildcard permissions.
 
 The broker reads `WHALEREIN_BROKER_PASSWORD` and `WHALEREIN_INTERNAL_TOKEN` from
 its container environment; `deploy/docker/mosquitto-entrypoint.sh` materializes
@@ -204,21 +201,22 @@ durable, and superseded by the final committed message.
 whalerein/v1/h/{host_id}/request        control
 whalerein/v1/h/{host_id}/result         control
 whalerein/v1/h/{host_id}/event          control
-whalerein/v1/h/{host_id}/live           live
+whalerein/v1/h/{host_id}/d/{device_id}/query   control
+whalerein/v1/h/{host_id}/d/{device_id}/reply   control
 whalerein/v1/h/{host_id}/d/{device_id}/event   control
 whalerein/v1/h/{host_id}/d/{device_id}/notice  control
 whalerein/v1/h/{host_id}/d/{device_id}/ready   control
 whalerein/v1/h/{host_id}/d/{device_id}/live    live
 ```
 
-Access publishes `request`, the Device control topics (`event`, `notice`) and
-the Device `live` topic; a Host publishes its own `result`, `event` and `live`;
-a Device publishes its own `ready` `ReceiveAdvertisement` after each
-authenticated connect and budget change. Access registers each advertisement
-against the broker-derived connection generation. There is no acknowledgement
-topic. Access republishes a Host `live` preview unchanged to the authenticated
-Device `live` topic at QoS 0, with no durable row, outbox entry, receipt or
-retry; on local backpressure it drops the preview rather than delaying control.
+Access publishes `request` and the Device control topics (`event`, `notice`,
+`reply`); a Host publishes its own `result`, `event`, and direct QoS 0 previews
+to `.../d/{device_id}/live` (the retired `h/{host_id}/live` relay topic is not
+used); a Device publishes `query` and its own `ready` `ReceiveAdvertisement`
+after each authenticated connect and budget change. Access registers each
+advertisement against the broker-derived connection generation. There is no
+acknowledgement topic. Live previews are QoS 0, non-durable, and superseded by
+the final committed control message.
 
 Run `whalerein-access --check-config --config <file>` to print the resolved
 `transport:` and `storage:` lines. It fails before any listener opens for an
@@ -681,14 +679,14 @@ Run only against the restored Access database/schema, never an active installati
 
 ```sql
 BEGIN;
-UPDATE grants SET revoked_at = COALESCE(revoked_at, now()),
-                  replayed_at = NULL, updated_at = now();
+UPDATE grants SET revoked_at = COALESCE(revoked_at, (unixepoch() * 1000)),
+                  replayed_at = NULL, updated_at = (unixepoch() * 1000);
 DELETE FROM device_credentials;
 DELETE FROM pairing_operations;
-UPDATE pairing_tokens SET used_at = COALESCE(used_at, now()), updated_at = now();
+UPDATE pairing_tokens SET used_at = COALESCE(used_at, (unixepoch() * 1000)), updated_at = (unixepoch() * 1000);
 UPDATE requests SET forward_state = 'none',
     status = CASE WHEN status IN ('received', 'host_accepted') THEN 'unknown' ELSE status END,
-    updated_at = now();
+    updated_at = (unixepoch() * 1000);
 COMMIT;
 ```
 

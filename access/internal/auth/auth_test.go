@@ -838,7 +838,8 @@ func successAck(req *whalereinv1.HostRequest) (*whalereinv1.HostResult, error) {
 func TestRevokeDeviceDeniesAccessAndReplaysHostNotices(t *testing.T) {
 	service, fs, _, presence, transport, enforcer := newServiceWithFakes(t)
 	ctx := context.Background()
-	fs.devices["d1"] = store.Device{DeviceID: "d1"}
+	const credential = "fixture-device-credential"
+	fs.devices["d1"] = store.Device{DeviceID: "d1", AuthHash: HashToken(credential)}
 	fs.hosts["h1"] = store.Host{HostID: "h1"}
 	fs.hosts["h2"] = store.Host{HostID: "h2"}
 	fs.grants[grantKey("h1", "d1")] = true
@@ -846,6 +847,9 @@ func TestRevokeDeviceDeniesAccessAndReplaysHostNotices(t *testing.T) {
 	presence.online["h1"] = true
 	transport.awaitFn = successAck
 
+	if _, err := service.AuthenticateDeviceToken(ctx, credential); err != nil {
+		t.Fatalf("initial device authentication: %v", err)
+	}
 	if err := service.RevokeDevice(ctx, "d1"); err != nil {
 		t.Fatal(err)
 	}
@@ -867,6 +871,13 @@ func TestRevokeDeviceDeniesAccessAndReplaysHostNotices(t *testing.T) {
 	}
 	if notice.GetFinal() || len(notice.GetDeviceIds()) != 1 || notice.GetDeviceIds()[0] != "d1" {
 		t.Fatalf("notice = %+v", &notice)
+	}
+
+	if _, err := service.AuthenticateDeviceToken(ctx, credential); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("revoked device authentication: %v", err)
+	}
+	if err := service.RevokeDevice(ctx, "d1"); err != nil {
+		t.Fatalf("repeat revoke: %v", err)
 	}
 
 	if err := service.RevokeDevice(ctx, "missing"); !errors.Is(err, ErrNotFound) {

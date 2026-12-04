@@ -1,4 +1,4 @@
-"""Send validation, delivery-mode contracts and interrupt idempotence."""
+"""Delivery-mode contracts and interrupt idempotence."""
 
 import pytest
 
@@ -8,22 +8,6 @@ pytestmark = pytest.mark.chain
 
 def _event_count(scenario, session_id):
     return len(scenario.dsh.snapshot(session_id)["events"])
-
-
-@pytest.mark.description(
-    "Empty and whitespace-only sends are rejected as invalid_argument and commit no user message."
-)
-def test_blank_send_is_invalid_argument_and_submits_nothing(
-    scenario, paired_client, session_id
-):
-    before = _event_count(scenario, session_id)
-    for text in ("", "   ", "\t\n"):
-        code, value = paired_client.invoke("session", "send", session_id, text)
-        assert code == 2, f"blank send must be invalid_argument, got {value}"
-        assert value["error"]["code"] == "invalid_argument"
-    assert _event_count(scenario, session_id) == before, (
-        "a rejected blank send must not create a user message"
-    )
 
 
 @pytest.mark.description(

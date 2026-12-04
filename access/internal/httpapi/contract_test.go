@@ -89,6 +89,14 @@ func TestCrossVersionDecodeIgnoresAdditiveFieldsAndRejectsUnknownEnums(t *testin
 		t.Fatalf("error echoed the submitted enum name: %s", recorder.Body.String())
 	}
 
+	recorder = doRequest(t, handler, http.MethodPost, "/v1/pairing/claims", []byte(`{"token":`), nil)
+	assertError(t, recorder, http.StatusBadRequest, whalereinv1.ErrorCode_invalid_argument)
+	if !strings.Contains(errorMessage(t, recorder), "not valid JSON") {
+		t.Fatal("malformed claim did not return the JSON syntax message")
+	}
+	recorder = doRequest(t, handler, http.MethodPost, "/v1/pairing/claims", []byte(`{}`), map[string]string{"Content-Type": "text/plain"})
+	assertError(t, recorder, http.StatusUnsupportedMediaType, whalereinv1.ErrorCode_invalid_argument)
+
 	// Unknown numeric enum value is also an incompatibility, not a zero value.
 	recorder = doRequest(t, handler, http.MethodPost, "/v1/pairing/claims", []byte(
 		`{"token":"tok","claimId":"c1","phase":99,"noiseMessage":"bXNn","deviceId":"d1","protocolVersion":1}`), nil)
@@ -382,34 +390,50 @@ func TestTraceInjectionIsRegeneratedAndNeverLogged(t *testing.T) {
 	f := newAPIFixture(t)
 	var logs bytes.Buffer
 	f.server.deps.Logger = slog.New(slog.NewJSONHandler(&logs, nil))
-	injected := "safe\n{\"level\":\"ERROR\",\"msg\":\"forged\"}"
 	recorder := doRequest(t, f.server.PublicHandler(), http.MethodGet, "/healthz", nil,
-		map[string]string{TraceHeader: injected})
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d", recorder.Code)
+		map[string]string{TraceHeader: "trace-live-1"})
+	if recorder.Code != http.StatusOK || recorder.Header().Get(TraceHeader) != "trace-live-1" {
+		t.Fatal("health check did not echo the valid trace ID")
 	}
-	trace := recorder.Header().Get(TraceHeader)
-	if trace == injected || len(trace) != 32 {
-		t.Fatalf("trace header = %q", trace)
-	}
-	if strings.Contains(logs.String(), "forged") {
-		t.Fatalf("injected trace reached the log: %s", logs.String())
-	}
-	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
-		var record map[string]any
-		if err := json.Unmarshal([]byte(line), &record); err != nil {
-			t.Fatalf("log line is not one JSON record: %v", err)
-		}
-		if record["trace_id"] != trace {
-			t.Fatalf("log trace = %v, want %q", record["trace_id"], trace)
-		}
-	}
-	// The error body also carries only the regenerated id.
-	recorder = doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/hosts", nil,
-		map[string]string{TraceHeader: injected})
-	assertError(t, recorder, http.StatusUnauthorized, whalereinv1.ErrorCode_unauthorized)
-	if strings.Contains(recorder.Body.String(), "forged") {
-		t.Fatalf("error body echoed the injected trace: %s", recorder.Body.String())
+	for _, tc := range []struct {
+		name  string
+		value string
+	}{
+		{"newline", "safe\n{\"level\":\"ERROR\",\"msg\":\"forged\"}"},
+		{"printable ASCII", `safe {"level":"ERROR","msg":"forged"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			injected := tc.value
+			logs.Reset()
+			recorder := doRequest(t, f.server.PublicHandler(), http.MethodGet, "/healthz", nil,
+				map[string]string{TraceHeader: injected})
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("status = %d", recorder.Code)
+			}
+			trace := recorder.Header().Get(TraceHeader)
+			if trace == injected || len(trace) != 32 {
+				t.Fatalf("trace header = %q", trace)
+			}
+			if strings.Contains(logs.String(), "forged") {
+				t.Fatalf("injected trace reached the log: %s", logs.String())
+			}
+			for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+				var record map[string]any
+				if err := json.Unmarshal([]byte(line), &record); err != nil {
+					t.Fatalf("log line is not one JSON record: %v", err)
+				}
+				if record["trace_id"] != trace {
+					t.Fatalf("log trace = %v, want %q", record["trace_id"], trace)
+				}
+			}
+			// The error body also carries only the regenerated id.
+			recorder = doRequest(t, f.server.PublicHandler(), http.MethodGet, "/v1/hosts", nil,
+				map[string]string{TraceHeader: injected})
+			assertError(t, recorder, http.StatusUnauthorized, whalereinv1.ErrorCode_unauthorized)
+			if strings.Contains(recorder.Body.String(), "forged") {
+				t.Fatalf("error body echoed the injected trace: %s", recorder.Body.String())
+			}
+		})
 	}
 }
 
@@ -432,7 +456,8 @@ func TestBoundedResourceIdentifiersRejectUnsafePathAndBodyValues(t *testing.T) {
 		{"overlong request id", http.MethodGet, "/v1/requests/" + overlong, nil, device},
 		{"unsafe request id", http.MethodGet, "/v1/requests/bad$id", nil, device},
 		{"overlong heartbeat id", http.MethodPost, "/v1/requests/" + overlong + "/heartbeat", nil, device},
-		{"overlong device id", http.MethodDelete, "/v1/devices/" + overlong, nil, admin},
+		{"overlong device id from device", http.MethodDelete, "/v1/devices/" + overlong, nil, device},
+		{"overlong device id from admin", http.MethodDelete, "/v1/devices/" + overlong, nil, admin},
 		{"unsafe device id", http.MethodDelete, "/v1/devices/bad%20id", nil, admin},
 		{"overlong submit host id", http.MethodPost, "/v1/hosts/" + overlong + "/requests", submitBody(), device},
 		{"overlong revocation host id", http.MethodPost, "/v1/hosts/" + overlong + "/devices/d1/revocation", []byte(`{"signedAtUnixMs":"1","signature":"` + testEdSignature + `","pqSignature":"` + testPqSignature + `"}`), nil},

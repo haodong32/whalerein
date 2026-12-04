@@ -8,51 +8,6 @@ import pytest
 pytestmark = pytest.mark.chain
 
 
-@pytest.mark.parametrize(
-    "args",
-    [
-        pytest.param(
-            ["session", "create", "--host", "{host}", "--cwd", ""],
-            id="empty-cwd",
-            marks=pytest.mark.description(
-                "When session-create receives an empty working directory, the CLI rejects it with invalid input exit 2 and invokes no source creation."
-            ),
-        ),
-        pytest.param(
-            ["session", "create", "--host", "{host}", "--cwd", "relative/worktree"],
-            id="relative-cwd",
-            marks=pytest.mark.description(
-                "When session-create receives a relative working directory, the CLI rejects it with invalid input exit 2 before submission."
-            ),
-        ),
-        pytest.param(
-            ["session", "create", "--host", "{host}", "--preset", "   "],
-            id="blank-preset",
-            marks=pytest.mark.description(
-                "When session-create receives a blank agent preset, the CLI rejects it with invalid input exit 2 before submission."
-            ),
-        ),
-        pytest.param(
-            ["session", "create", "--host", "{host}", "--session-id", ""],
-            id="empty-session-id",
-            marks=pytest.mark.description(
-                "When session-create receives an empty preferred session id, the CLI rejects it with invalid input exit 2 before submission."
-            ),
-        ),
-    ],
-)
-def test_create_rejects_invalid_local_input(args, scenario, paired_device):
-    """Invalid create values never reach the Host or create a journal entry."""
-    before = scenario.dsh.process.control("gx_effect_counts")["executeHost"]
-    code, values = paired_device.invoke(
-        *[scenario.host if value == "{host}" else value for value in args], success=False
-    )
-    assert code == 2, f"expected invalid-input exit, got {code}: {values[-1:]}"
-    assert values[-1]["error"]["code"] == "invalid_argument"
-    assert scenario.dsh.process.control("gx_effect_counts")["executeHost"] == before
-    assert paired_device.invoke('operation', 'list')[1][-1]["data"]["pending_commands"] == []
-
-
 @pytest.mark.description(
     "When a completed turn is forked, the CLI reports the child working directory without a second silent lookup."
 )

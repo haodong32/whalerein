@@ -2,8 +2,8 @@
 
 [Access](access.md) · [Deployment](../../deploy/README.md) · [Wire contract](../../proto/v1/WIRE.md)
 
-The line runs one active Access and one pinned Mosquitto per line, with
-PostgreSQL external and authoritative. Mosquitto 2.1.4 owns MQTT connections,
+The line runs one active Access (backed by node-local SQLite) and one pinned
+Mosquitto per line. Mosquitto 2.1.4 owns MQTT connections,
 topic routing and local access enforcement. A narrow native plugin
 (`deploy/mosquitto/plugin`) owns the boundary that Mosquitto does not provide:
 deferred credential validation against Access, revision-fenced policy,
@@ -125,12 +125,12 @@ fallback.
 ## Bounds and failure behavior
 
 - Connection policy and presence state are session-bound and in memory. A
-  broker restart drops all of it; Access rebuilds policy from PostgreSQL before
+  broker restart drops all of it; Access rebuilds policy from its local store before
   external traffic is reopened.
 - The policy validity window (`policy_ttl_ms`, 15 s by default) is refreshed by
   Access `ping` messages. When Access cannot confirm freshness, affected ACL
   checks fail closed and new external connections are denied.
-- A revocation is complete only after PostgreSQL commits, the plugin
+- A revocation is complete only after the Access store commits, the plugin
   acknowledges the matching fence, and the superseded connection is closed or
   confirmed absent. Access keeps its own admission closed until then. A
   Host-scoped `deny` closes a device connection only when no other Host's grant
@@ -158,7 +158,7 @@ loop timeout each iteration but re-arms it only when a plugin tick callback is
 due, so a network event arriving between ticks can leave deferred CONNECT
 completion waiting for an unrelated event. The patch re-arms the loop for the
 earliest pending plugin tick. The listener keeps the existing address and TLS
-identity. External readiness requires PostgreSQL, the Access MQTT session, a
+identity. External readiness requires the Access store, the Access MQTT session, a
 completed policy reconciliation and a confirmed control ping. Epoch 5 changes
 the topic grammar (it adds the Device `query`/`reply` pair and retires the Host
 `.../live` relay); device credentials and URLs stay the same, so the cut is a

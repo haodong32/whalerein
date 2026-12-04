@@ -48,7 +48,7 @@ including transport envelope validation. `api/watch.rs` provides shared key
 and history helpers and the CLI-facing adapter. Observation tests live with the module and in `api/tail_tests.rs`. Facade tests are grouped by cache, command recovery, pairing,
 diagnostics and approval/revocation behavior, with shared setup in `test_support.rs`.
 
-### Client instance
+## Client instance
 
 CLI and mobile each select a configuration path and open Core with
 `Core::open(path, secret_store)`. CLI defaults to
@@ -89,7 +89,7 @@ instances. A directory containing pre-cutover state or incompatible authority
 requires a fresh `data_dir`. Settle outstanding operations with the preceding
 client before switching.
 
-### Cloud account and pairing
+## Cloud account and pairing
 
 Cloud owns native App sessions and the provider device authorization exchange.
 Core starts the exchange at the configured Cloud API, verifies that the browser
@@ -122,7 +122,7 @@ or repeat the exact FINISH. An operation begun under an earlier Cloud session
 is reconciled through Access using current authorization. Connecting to
 another Host remains available while an earlier operation is unresolved.
 
-### Routed source instances
+## Routed source instances
 
 A Host may share several source instances through one authority. Core advertises
 `routing_version = 1` in `ChannelHello` and stores the version the Host echoes in
@@ -168,7 +168,7 @@ the displayed facts. A forged, stale or legacy reviewed-facts digest is
 guard separate and checks it at native resolution; Core never treats the public
 digest as that guard. Legacy peers keep the previous approval path.
 
-### Session keys
+## Session keys
 
 A SessionKey is `(host_id, session_id)`. Resolve an unqualified session ID
 against the current authorized Host set. With multiple Hosts, every source
@@ -241,7 +241,7 @@ coexist on the same connection owner.
 Closing or replacing an observation stops its recovery,
 staging and scoped delivery while a separate answer command can continue.
 
-### Independent history reads
+## Independent history reads
 
 `history_page` reads one latest-first bounded page through the same `HistoryRead`
 request and validation used by synchronization. It creates no watch lease, MQTT
@@ -260,7 +260,7 @@ A stale reference, changed projection or unavailable message is an explicit
 failure. The same module owns both paths so live commits, pages and exact reads
 share authorization, identity checks and canonical decoding.
 
-### Confirmed send follow-up
+## Confirmed send follow-up
 
 `follow_send_operation` keeps the durable operation association, deadline and
 polling while returning only proof-backed state: `Pending`, `Committed` with a

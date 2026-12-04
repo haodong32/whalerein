@@ -2,7 +2,6 @@
 import json
 import os
 import subprocess
-from pathlib import Path
 
 import pytest
 from environment import ROOT, wait
@@ -199,29 +198,6 @@ def test_native_sigkill_after_remote_revoke_resumes_pending(scenario, paired_dev
             process.communicate(timeout=5)
 
 
-def test_native_sigkill_after_repair_commit_keeps_new_grant(scenario, paired_device):
-    """A killed re-pair after its config commit never replays old revocation onto the new grant."""
-    assert paired_device.invoke("device", "revoke", "--yes", success=False)[0] == 0
-    invitation = scenario.create_invitation()
-    barrier=paired_device.directory / "after-repair"
-    env=paired_device.env(WHALEREIN_TEST_PAIR_COMMITTED_BARRIER=str(barrier))
-    process=subprocess.Popen(paired_device.args("--yes", "host", "connect", "--invite-stdin"),cwd=ROOT,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
-    process.stdin.write(invitation["pairingUri"])
-    process.stdin.close()
-    process.stdin = None
-    try:
-        wait(barrier.exists,timeout=20)
-        process.kill()
-        process.communicate(timeout=5)
-        assert not (paired_device.data_dir / "admission-revoked").exists()
-        assert paired_device.call("host", "list")["hosts"]
-        assert (paired_device.data_dir / "regional.json").exists()
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.communicate(timeout=5)
-
-
 def test_native_service_denial_sigkill_retains_local_trust(scenario, paired_device):
     """A killed observer retains local trust; service denial never cleans up."""
     session=scenario.create()
@@ -354,39 +330,6 @@ def test_native_explicit_revoke_supersedes_observed_service_denial(scenario, pai
         if observer.poll() is None:
             observer.kill()
             observer.communicate(timeout=5)
-
-
-def test_native_read_only_startup_does_not_clear_new_grant(scenario, paired_device):
-    """Opening status preserves a newer pairing while its revocation is pending."""
-
-    paired_device.revoke()
-    invitation = scenario.create_invitation()
-    paired_device.pair(invitation["pairingUri"])
-    path = paired_device.data_dir
-    barrier = paired_device.directory / "new-revoke"
-    process = subprocess.Popen(
-        paired_device.args("device", "revoke", "--yes"),
-        cwd=ROOT,
-        env=paired_device.env(WHALEREIN_TEST_BEFORE_DELETE_BARRIER=str(barrier)),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        wait(barrier.exists, timeout=20)
-        before = revocation_marker(paired_device)
-        config = (path / "regional.json").read_bytes()
-        assert paired_device.has_secret("device-token")
-        outcome = paired_device.call("status")
-        assert outcome["device_access"] == "revocation_pending"
-        assert (path / "regional.json").read_bytes() == config
-        assert revocation_marker(paired_device) == before
-        assert paired_device.has_secret("device-token")
-    finally:
-        barrier.unlink(missing_ok=True)
-        if process.poll() is None:
-            process.kill()
-            process.communicate(timeout=5)
 
 
 def test_native_snapshot_inode_replacement_is_reported_and_not_deleted(scenario, paired_device):

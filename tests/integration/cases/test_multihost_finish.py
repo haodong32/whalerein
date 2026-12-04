@@ -1,4 +1,4 @@
-"""Secondary native Host FINISH response loss under real Access."""
+"""Recover a second Host pairing after Access loses its FINISH reply."""
 import json
 import socket
 import threading
@@ -7,11 +7,10 @@ from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
-from journey_helpers import committed_pairing_reply
 from environment import Device
-from native_environment import NativeScenario
+from journey_helpers import SecondHost, committed_pairing_reply
 
-pytestmark = pytest.mark.__getattr__('native-dsh')
+pytestmark = pytest.mark.chain
 
 
 def test_secondary_pair_finish_loss_preserves_original_grant_and_resumes(scenario):
@@ -48,20 +47,15 @@ def test_secondary_pair_finish_loss_preserves_original_grant_and_resumes(scenari
     proxy = ThreadingHTTPServer(('127.0.0.1',0), Proxy)
     thread = threading.Thread(target=proxy.serve_forever,daemon=True)
     thread.start()
-    directory = scenario.directory / 'second-native'
-    directory.mkdir()
-    other = NativeScenario(directory, scenario.schema)
-    other.host = 'host-integration-2'
-    other.http_port = 3110
-    other.env = scenario.env.copy()
+    other = None
     def invitation(host):
-        raw = (scenario if host == scenario.host else other).create_invitation()['pairingUri']
+        raw = scenario.create_invitation(host)['pairingUri']
         uri = urllib.parse.urlsplit(raw)
         query = dict(urllib.parse.parse_qsl(uri.query))
         query['access'] = f'http://127.0.0.1:{proxy.server_port}'
         return urllib.parse.urlunsplit(uri._replace(query=urllib.parse.urlencode(query)))
     try:
-        other.start_native()
+        other = SecondHost(scenario)
         device = Device(scenario.directory)
         device.identity = device.call('host', 'connect', '--invite-stdin', '--yes', stdin_text=invitation(scenario.host))
         allow_finish.clear()
@@ -77,7 +71,8 @@ def test_secondary_pair_finish_loss_preserves_original_grant_and_resumes(scenari
         assert device.sessions(scenario.host) == []
         assert device.sessions(other.host) == []
     finally:
-        other.close()
+        if other is not None:
+            other.close()
         proxy.shutdown()
         proxy.server_close()
         thread.join(timeout=5)

@@ -25,7 +25,6 @@ from journey_helpers import (
     assistant_texts,
     effects,
     host_online,
-    human_invoke,
     invitation,
     invoke_approval,
     live_grants,
@@ -824,25 +823,6 @@ def test_journey_frozen_host_clock_and_backoff(scenario, paired_device):
         timeout=15,
     )
     assert effects(scenario, "resolveApproval") == 1
-
-
-# --- JRNY-19 ----------------------------------------------------------------
-
-
-@pytest.mark.description(
-    "An empty client state names a concrete next command instead of ending with a generic pairing error."
-)
-def test_journey_empty_state_guidance(scenario):
-    """First-run guidance must tell the operator what to run next."""
-    device = Device(scenario.directory)
-    code, stdout, stderr = human_invoke(device, "host", "list")
-    text = stdout + stderr
-    assert code == 4 and "not_paired" in text
-    # The empty authorized-host projection already names the pair command; the
-    # reachable unpaired error must not be shorter than that projection.
-    assert "whalerein host connect" in text or "whalerein device forget" in text, (
-        "an unpaired empty state must name the next command, got: " + text.strip()
-    )
 
 
 # --- JRNY-20 ----------------------------------------------------------------

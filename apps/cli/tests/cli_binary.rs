@@ -352,6 +352,44 @@ fn removed_surfaces_are_usage_errors() {
 }
 
 #[test]
+fn repeated_host_scope_is_a_usage_error() {
+    let result = binary()
+        .args([
+            "--json", "session", "list", "--host", "host-a", "--host", "host-b",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(outcome(&result, 2)["error"]["code"], "invalid_argument");
+}
+
+#[test]
+fn zero_watch_or_wait_timeout_is_a_usage_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = selected(temp.path(), "standalone");
+    for action in ["watch", "wait"] {
+        let result = invocation(&config)
+            .args(["session", action, "session-1", "--timeout", "0"])
+            .output()
+            .unwrap();
+        assert_eq!(outcome(&result, 2)["error"]["code"], "invalid_argument");
+    }
+}
+
+#[test]
+fn unpaired_host_listing_names_the_next_command() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = selected(temp.path(), "standalone");
+    let result = human_invocation(&config)
+        .args(["host", "list"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(4));
+    let text = String::from_utf8(result.stderr).unwrap();
+    assert!(text.contains("not_paired"));
+    assert!(text.contains("whalerein host connect --invite-stdin"));
+}
+
+#[test]
 fn a_named_profile_can_be_selected_without_signing_in_again() {
     let temp = tempfile::tempdir().unwrap();
     let profile = temp.path().join(".whalerein/profiles/work");
@@ -1094,6 +1132,61 @@ fn paired_binary_with(
     let paired = pairing.wait_with_output().unwrap();
     assert_eq!(paired.status.code(), Some(0), "{paired:?}");
     (runtime, temp, config, access)
+}
+
+#[cfg(unix)]
+#[test]
+fn question_answers_consume_structured_stdin_before_submission() {
+    let (_runtime, temp, config, access) = paired_binary_with(|command, root| {
+        command.arg("--secrets-dir").arg(root.join("credentials"));
+    });
+    let directory = temp.path().join("credentials");
+
+    let answer = |input: &[u8]| {
+        let mut child = invocation(&config)
+            .arg("--secrets-dir")
+            .arg(&directory)
+            .args([
+                "session",
+                "question",
+                "answer",
+                "session-1",
+                "batch-1",
+                "--epoch",
+                "epoch",
+                "--version",
+                "1",
+                "--digest",
+                &"07".repeat(32),
+                "--phase",
+                "QUESTION_CONTINUED",
+                "--input",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    for input in [b"".as_slice(), b"{invalid json"] {
+        let result = outcome(&answer(input), 2);
+        assert_eq!(result["error"]["code"], "invalid_argument");
+        assert_eq!(
+            result["data"],
+            serde_json::json!({"target": {"host_id": "host-1", "session_id": "session-1"}}),
+        );
+        assert_eq!(access.host.lock().unwrap().commands_seen, 0);
+    }
+    let result = outcome(&answer(br#"{"answers":[{"id":"q","selected":["A"]}]}"#), 0);
+    assert_eq!(
+        result["data"]["question_receipt"]["phase"],
+        "QUESTION_REPLY_QUEUED"
+    );
+    assert_eq!(access.host.lock().unwrap().commands_seen, 1);
 }
 
 #[cfg(unix)]
