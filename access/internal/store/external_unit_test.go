@@ -79,7 +79,7 @@ func enrollmentRow(enrollment ExternalEnrollment) pgx.Row {
 	}
 	return externalRow{values: []any{
 		enrollment.HostID, enrollment.WorkspaceID, enrollment.EnrollmentRevision,
-		enrollment.HostSigningPublicKey, enrollment.HostNoisePublicKey,
+		enrollment.HostSigningPublicKey, enrollment.HostPqPublicKey,
 		enrollment.OperationID, enrollment.State, enrollment.DisabledAt,
 		enrollment.CurrentCredentialOperationID, enrollment.CredentialGeneration,
 	}}
@@ -184,7 +184,7 @@ func TestEnrollHostCommitsOperationEnrollmentAndCredential(t *testing.T) {
 	}
 	enrollment := ExternalEnrollment{
 		HostID: "host-1", WorkspaceID: "ws-1", EnrollmentRevision: "1",
-		HostSigningPublicKey: []byte("sign"), HostNoisePublicKey: []byte("noise"),
+		HostSigningPublicKey: []byte("sign"), HostPqPublicKey: []byte("noise"),
 	}
 	recorded, credential, committed, err := newStore(db).EnrollHost(context.Background(), operation, enrollment)
 	if err != nil {
@@ -413,7 +413,7 @@ func TestEnrollmentReturnsAStoredRowWithItsRemovalState(t *testing.T) {
 		}
 		return enrollmentRow(ExternalEnrollment{
 			HostID: "host-1", WorkspaceID: "ws-1", EnrollmentRevision: "3",
-			HostSigningPublicKey: []byte("sign"), HostNoisePublicKey: []byte("noise"),
+			HostSigningPublicKey: []byte("sign"), HostPqPublicKey: []byte("noise"),
 			OperationID: "op-1", State: "enrollment_disabled", DisabledAt: &disabled,
 			CurrentCredentialOperationID: "op-1", CredentialGeneration: 2,
 		})

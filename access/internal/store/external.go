@@ -80,7 +80,7 @@ type ExternalEnrollment struct {
 	EnrollmentRevision           string
 	Generation                   int64
 	HostSigningPublicKey         []byte
-	HostNoisePublicKey           []byte
+	HostPqPublicKey              []byte
 	OperationID                  string
 	State                        string
 	DisabledAt                   *time.Time
@@ -224,7 +224,7 @@ func (s *Store) EnrollHost(
 		ON CONFLICT (host_id) DO NOTHING
 		RETURNING `+enrollmentColumns,
 		enrollment.HostID, admitted.WorkspaceID, admitted.EnrollmentRevision,
-		revisionGeneration(admitted.EnrollmentRevision), enrollment.HostSigningPublicKey, enrollment.HostNoisePublicKey,
+		revisionGeneration(admitted.EnrollmentRevision), enrollment.HostSigningPublicKey, enrollment.HostPqPublicKey,
 		hashCredential(credential), admitted.OperationID), &recorded)
 	if errors.Is(err, pgx.ErrNoRows) {
 		existing, loadErr := loadEnrollment(ctx, tx, enrollment.HostID)
@@ -247,7 +247,7 @@ func (s *Store) EnrollHost(
 		// for a leaked host id is a takeover, not a re-enable.
 		if existing.WorkspaceID != admitted.WorkspaceID ||
 			!bytes.Equal(existing.HostSigningPublicKey, enrollment.HostSigningPublicKey) ||
-			!bytes.Equal(existing.HostNoisePublicKey, enrollment.HostNoisePublicKey) ||
+			!bytes.Equal(existing.HostPqPublicKey, enrollment.HostPqPublicKey) ||
 			!higherRevision(admitted.EnrollmentRevision, existing.EnrollmentRevision) {
 			if err := markOperationOutcome(ctx, tx, admitted.OperationID, OperationRefused, "enrollment_disabled"); err != nil {
 				return ExternalEnrollment{}, "", false, err
@@ -272,7 +272,7 @@ func (s *Store) EnrollHost(
 			WHERE host_id = $1
 			RETURNING `+enrollmentColumns,
 			enrollment.HostID, admitted.EnrollmentRevision, revisionGeneration(admitted.EnrollmentRevision),
-			enrollment.HostSigningPublicKey, enrollment.HostNoisePublicKey,
+			enrollment.HostSigningPublicKey, enrollment.HostPqPublicKey,
 			hashCredential(credential), admitted.OperationID), &recorded)
 		if err != nil {
 			return ExternalEnrollment{}, "", false, fmt.Errorf("re-enable enrollment: %w", err)
@@ -429,7 +429,7 @@ type querier interface {
 func scanEnrollment(row rowScanner, enrollment *ExternalEnrollment) error {
 	if err := row.Scan(
 		&enrollment.HostID, &enrollment.WorkspaceID, &enrollment.EnrollmentRevision,
-		&enrollment.HostSigningPublicKey, &enrollment.HostNoisePublicKey,
+		&enrollment.HostSigningPublicKey, &enrollment.HostPqPublicKey,
 		&enrollment.OperationID, &enrollment.State, &enrollment.DisabledAt,
 		&enrollment.CurrentCredentialOperationID, &enrollment.CredentialGeneration); err != nil {
 		return err

@@ -149,14 +149,15 @@ pub fn decode_capture_key(value: &str) -> Result<Vec<u8>, BenchViolation> {
     if value.is_empty() {
         return Err(BenchViolation::InvalidEnvelope("capture key is empty"));
     }
-    let bytes = if value.len() % 2 == 0 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        hex::decode(value).map_err(|_| BenchViolation::InvalidEnvelope("capture key hex"))?
-    } else {
-        use base64::Engine;
-        base64::engine::general_purpose::STANDARD
-            .decode(value)
-            .map_err(|_| BenchViolation::InvalidEnvelope("capture key base64"))?
-    };
+    let bytes =
+        if value.len().is_multiple_of(2) && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            hex::decode(value).map_err(|_| BenchViolation::InvalidEnvelope("capture key hex"))?
+        } else {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD
+                .decode(value)
+                .map_err(|_| BenchViolation::InvalidEnvelope("capture key base64"))?
+        };
     if bytes.is_empty() {
         return Err(BenchViolation::InvalidEnvelope("capture key is empty"));
     }

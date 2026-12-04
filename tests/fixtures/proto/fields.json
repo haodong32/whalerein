@@ -2611,16 +2611,16 @@
           "type": "TYPE_BYTES"
         },
         {
-          "json_name": "hostNoisePublicKey",
-          "name": "host_noise_public_key",
-          "number": 5,
+          "json_name": "proofSignature",
+          "name": "proof_signature",
+          "number": 6,
           "repeated": false,
           "type": "TYPE_BYTES"
         },
         {
-          "json_name": "proofSignature",
-          "name": "proof_signature",
-          "number": 6,
+          "json_name": "hostPqPublicKey",
+          "name": "host_pq_public_key",
+          "number": 7,
           "repeated": false,
           "type": "TYPE_BYTES"
         }
@@ -2692,13 +2692,6 @@
           "type": "TYPE_BYTES"
         },
         {
-          "json_name": "hostNoisePublicKey",
-          "name": "host_noise_public_key",
-          "number": 7,
-          "repeated": false,
-          "type": "TYPE_BYTES"
-        },
-        {
           "json_name": "currentCredentialOperationId",
           "name": "current_credential_operation_id",
           "number": 8,
@@ -2732,6 +2725,13 @@
           "number": 12,
           "repeated": false,
           "type": "TYPE_INT64"
+        },
+        {
+          "json_name": "hostPqPublicKey",
+          "name": "host_pq_public_key",
+          "number": 13,
+          "repeated": false,
+          "type": "TYPE_BYTES"
         }
       ]
     },
@@ -2764,6 +2764,13 @@
           "number": 4,
           "repeated": false,
           "type": "TYPE_UINT64"
+        },
+        {
+          "json_name": "pqSignature",
+          "name": "pq_signature",
+          "number": 5,
+          "repeated": false,
+          "type": "TYPE_BYTES"
         }
       ]
     },
@@ -2863,13 +2870,6 @@
           "type": "TYPE_INT64"
         },
         {
-          "json_name": "authorizationPublicKey",
-          "name": "authorization_public_key",
-          "number": 3,
-          "repeated": false,
-          "type": "TYPE_BYTES"
-        },
-        {
           "json_name": "receive",
           "name": "receive",
           "number": 5,
@@ -2927,20 +2927,6 @@
           "type": "TYPE_STRING"
         },
         {
-          "json_name": "routeSigningPublicKey",
-          "name": "route_signing_public_key",
-          "number": 13,
-          "repeated": false,
-          "type": "TYPE_BYTES"
-        },
-        {
-          "json_name": "routeNoisePublicKey",
-          "name": "route_noise_public_key",
-          "number": 14,
-          "repeated": false,
-          "type": "TYPE_BYTES"
-        },
-        {
           "json_name": "routeClosing",
           "name": "route_closing",
           "number": 15,
@@ -2988,6 +2974,27 @@
           "number": 21,
           "repeated": false,
           "type": "TYPE_INT64"
+        },
+        {
+          "json_name": "identityEd25519PublicKey",
+          "name": "identity_ed25519_public_key",
+          "number": 22,
+          "repeated": false,
+          "type": "TYPE_BYTES"
+        },
+        {
+          "json_name": "identityPqPublicKey",
+          "name": "identity_pq_public_key",
+          "number": 23,
+          "repeated": false,
+          "type": "TYPE_BYTES"
+        },
+        {
+          "json_name": "routePqSignature",
+          "name": "route_pq_signature",
+          "number": 24,
+          "repeated": false,
+          "type": "TYPE_BYTES"
         }
       ]
     },
@@ -3384,13 +3391,6 @@
           "type": "TYPE_BYTES"
         },
         {
-          "json_name": "hostNoisePublicKey",
-          "name": "host_noise_public_key",
-          "number": 12,
-          "repeated": false,
-          "type": "TYPE_BYTES"
-        },
-        {
           "json_name": "nodeObserved",
           "name": "node_observed",
           "number": 13,
@@ -3445,6 +3445,20 @@
           "number": 20,
           "repeated": false,
           "type": "TYPE_INT64"
+        },
+        {
+          "json_name": "hostPqPublicKey",
+          "name": "host_pq_public_key",
+          "number": 21,
+          "repeated": false,
+          "type": "TYPE_BYTES"
+        },
+        {
+          "json_name": "hostPqSignature",
+          "name": "host_pq_signature",
+          "number": 22,
+          "repeated": false,
+          "type": "TYPE_BYTES"
         }
       ]
     },
@@ -3554,6 +3568,20 @@
           "number": 10,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "hostPqPublicKey",
+          "name": "host_pq_public_key",
+          "number": 11,
+          "repeated": false,
+          "type": "TYPE_BYTES"
+        },
+        {
+          "json_name": "hostPqSignature",
+          "name": "host_pq_signature",
+          "number": 12,
+          "repeated": false,
+          "type": "TYPE_BYTES"
         }
       ]
     },
@@ -4635,6 +4663,13 @@
           "number": 11,
           "repeated": false,
           "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "devicePqPublicKey",
+          "name": "device_pq_public_key",
+          "number": 12,
+          "repeated": false,
+          "type": "TYPE_BYTES"
         }
       ]
     },
@@ -4793,6 +4828,20 @@
           "repeated": false,
           "type": "TYPE_ENUM",
           "type_name": "whalerein.v1.PairingClaimStatus"
+        },
+        {
+          "json_name": "hostPqPublicKey",
+          "name": "host_pq_public_key",
+          "number": 14,
+          "repeated": false,
+          "type": "TYPE_BYTES"
+        },
+        {
+          "json_name": "devicePqPublicKey",
+          "name": "device_pq_public_key",
+          "number": 15,
+          "repeated": false,
+          "type": "TYPE_BYTES"
         }
       ]
     },
@@ -4861,6 +4910,20 @@
           "repeated": false,
           "type": "TYPE_ENUM",
           "type_name": "whalerein.v1.PairingClaimStatus"
+        },
+        {
+          "json_name": "hostPqPublicKey",
+          "name": "host_pq_public_key",
+          "number": 10,
+          "repeated": false,
+          "type": "TYPE_BYTES"
+        },
+        {
+          "json_name": "devicePqPublicKey",
+          "name": "device_pq_public_key",
+          "number": 11,
+          "repeated": false,
+          "type": "TYPE_BYTES"
         }
       ]
     },
@@ -5042,6 +5105,13 @@
           "json_name": "signature",
           "name": "signature",
           "number": 3,
+          "repeated": false,
+          "type": "TYPE_BYTES"
+        },
+        {
+          "json_name": "pqSignature",
+          "name": "pq_signature",
+          "number": 4,
           "repeated": false,
           "type": "TYPE_BYTES"
         }
@@ -7317,6 +7387,20 @@
           "number": 4,
           "repeated": false,
           "type": "TYPE_INT64"
+        },
+        {
+          "json_name": "handshakeFrame",
+          "name": "handshake_frame",
+          "number": 5,
+          "repeated": false,
+          "type": "TYPE_BYTES"
+        },
+        {
+          "json_name": "finish",
+          "name": "finish",
+          "number": 6,
+          "repeated": false,
+          "type": "TYPE_BOOL"
         }
       ]
     },
@@ -7335,6 +7419,27 @@
           "number": 2,
           "repeated": false,
           "type": "TYPE_BYTES"
+        },
+        {
+          "json_name": "deviceId",
+          "name": "device_id",
+          "number": 3,
+          "repeated": false,
+          "type": "TYPE_STRING"
+        },
+        {
+          "json_name": "handshakeFrame",
+          "name": "handshake_frame",
+          "number": 4,
+          "repeated": false,
+          "type": "TYPE_BYTES"
+        },
+        {
+          "json_name": "finish",
+          "name": "finish",
+          "number": 5,
+          "repeated": false,
+          "type": "TYPE_BOOL"
         }
       ]
     },

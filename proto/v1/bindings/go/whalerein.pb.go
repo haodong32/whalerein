@@ -4378,12 +4378,11 @@ func (x *HostList) GetHosts() []*HostInfo {
 type PairingInvitationRequest struct {
 	state  protoimpl.MessageState `protogen:"open.v1"`
 	HostId string                 `protobuf:"bytes,1,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
-	// Host callers set these and send no bearer token. The signature is Ed25519
-	// over whalerein/v1/host-auth|invitation|{host_id}||{signed_at_unix_ms}.
-	// The seed is the host Noise private key. Administrators omit both fields
-	// and authenticate with the admin bearer instead.
+	// Host callers sign whalerein/v1/host-auth|invitation|{host_id}||{signed_at_unix_ms}
+	// with both identity keys. Administrators authenticate with the admin bearer.
 	SignedAtUnixMs int64  `protobuf:"varint,2,opt,name=signed_at_unix_ms,json=signedAtUnixMs,proto3" json:"signed_at_unix_ms,omitempty"`
 	Signature      []byte `protobuf:"bytes,3,opt,name=signature,proto3" json:"signature,omitempty"`
+	PqSignature    []byte `protobuf:"bytes,4,opt,name=pq_signature,json=pqSignature,proto3" json:"pq_signature,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -4435,6 +4434,13 @@ func (x *PairingInvitationRequest) GetSignedAtUnixMs() int64 {
 func (x *PairingInvitationRequest) GetSignature() []byte {
 	if x != nil {
 		return x.Signature
+	}
+	return nil
+}
+
+func (x *PairingInvitationRequest) GetPqSignature() []byte {
+	if x != nil {
+		return x.PqSignature
 	}
 	return nil
 }
@@ -4577,13 +4583,13 @@ type PairingClaimRequest struct {
 	// Client-generated, random, opaque. Correlates the two public steps.
 	ClaimId string       `protobuf:"bytes,2,opt,name=claim_id,json=claimId,proto3" json:"claim_id,omitempty"`
 	Phase   PairingPhase `protobuf:"varint,3,opt,name=phase,proto3,enum=whalerein.v1.PairingPhase" json:"phase,omitempty"`
-	// Raw Noise XX message (message 1 for HELLO, message 3 for FINISH).
+	// Raw hybrid SIGMA-I message (message 1 for HELLO, message 3 for FINISH).
 	NoiseMessage    []byte `protobuf:"bytes,4,opt,name=noise_message,json=noiseMessage,proto3" json:"noise_message,omitempty"`
 	DeviceId        string `protobuf:"bytes,5,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
 	ProtocolVersion uint32 `protobuf:"varint,6,opt,name=protocol_version,json=protocolVersion,proto3" json:"protocol_version,omitempty"`
 	// The user confirmed the host fingerprint shown after HELLO.
 	Confirmed bool `protobuf:"varint,7,opt,name=confirmed,proto3" json:"confirmed,omitempty"`
-	// Client-generated random credential; its hash is authenticated inside Noise FINISH.
+	// Client-generated random credential; its hash is authenticated inside SIGMA-I FINISH.
 	// Never logged or persisted by Access. Required for FINISH.
 	DeviceToken   string `protobuf:"bytes,8,opt,name=device_token,json=deviceToken,proto3" json:"device_token,omitempty"`
 	unknownFields protoimpl.UnknownFields
@@ -4681,7 +4687,7 @@ type PairingClaimResponse struct {
 	ClaimId string                 `protobuf:"bytes,1,opt,name=claim_id,json=claimId,proto3" json:"claim_id,omitempty"`
 	HostId  string                 `protobuf:"bytes,2,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
 	Phase   PairingPhase           `protobuf:"varint,3,opt,name=phase,proto3,enum=whalerein.v1.PairingPhase" json:"phase,omitempty"`
-	// Raw Noise XX message returned by the host for HELLO. Empty for FINISH.
+	// Raw hybrid SIGMA-I message returned by the host for HELLO. Empty for FINISH.
 	NoiseMessage    []byte `protobuf:"bytes,4,opt,name=noise_message,json=noiseMessage,proto3" json:"noise_message,omitempty"`
 	HostPublicKey   []byte `protobuf:"bytes,5,opt,name=host_public_key,json=hostPublicKey,proto3" json:"host_public_key,omitempty"`
 	HostFingerprint string `protobuf:"bytes,6,opt,name=host_fingerprint,json=hostFingerprint,proto3" json:"host_fingerprint,omitempty"`
@@ -4691,14 +4697,13 @@ type PairingClaimResponse struct {
 	DeviceToken     string `protobuf:"bytes,9,opt,name=device_token,json=deviceToken,proto3" json:"device_token,omitempty"`
 	ExpiresAtUnixMs int64  `protobuf:"varint,10,opt,name=expires_at_unix_ms,json=expiresAtUnixMs,proto3" json:"expires_at_unix_ms,omitempty"`
 	ProtocolVersion uint32 `protobuf:"varint,11,opt,name=protocol_version,json=protocolVersion,proto3" json:"protocol_version,omitempty"`
-	// Host-assigned opaque grant identity committed for this pairing. Empty for
-	// an old Host that predates Host-owned grants; a new Host always sets it on
-	// FINISH. It is opaque, stable for the life of the grant and never derived
-	// from a label.
-	GrantId       string             `protobuf:"bytes,12,opt,name=grant_id,json=grantId,proto3" json:"grant_id,omitempty"`
-	Status        PairingClaimStatus `protobuf:"varint,13,opt,name=status,proto3,enum=whalerein.v1.PairingClaimStatus" json:"status,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Opaque Host-issued grant committed on FINISH and stable for the grant lifetime.
+	GrantId           string             `protobuf:"bytes,12,opt,name=grant_id,json=grantId,proto3" json:"grant_id,omitempty"`
+	Status            PairingClaimStatus `protobuf:"varint,13,opt,name=status,proto3,enum=whalerein.v1.PairingClaimStatus" json:"status,omitempty"`
+	HostPqPublicKey   []byte             `protobuf:"bytes,14,opt,name=host_pq_public_key,json=hostPqPublicKey,proto3" json:"host_pq_public_key,omitempty"`
+	DevicePqPublicKey []byte             `protobuf:"bytes,15,opt,name=device_pq_public_key,json=devicePqPublicKey,proto3" json:"device_pq_public_key,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *PairingClaimResponse) Reset() {
@@ -4822,27 +4827,42 @@ func (x *PairingClaimResponse) GetStatus() PairingClaimStatus {
 	return PairingClaimStatus_PAIRING_CLAIM_STATUS_UNSPECIFIED
 }
 
+func (x *PairingClaimResponse) GetHostPqPublicKey() []byte {
+	if x != nil {
+		return x.HostPqPublicKey
+	}
+	return nil
+}
+
+func (x *PairingClaimResponse) GetDevicePqPublicKey() []byte {
+	if x != nil {
+		return x.DevicePqPublicKey
+	}
+	return nil
+}
+
 // Access -> host, carried as the body of a REQUEST_KIND_PAIRING_CLAIM request.
 type PairingClaim struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
 	ClaimId string                 `protobuf:"bytes,1,opt,name=claim_id,json=claimId,proto3" json:"claim_id,omitempty"`
-	// Hex SHA-256 of the one-time token. Bound into the Noise prologue.
+	// Hex SHA-256 of the one-time token. Bound into the SIGMA-I prologue.
 	TokenHash    string       `protobuf:"bytes,2,opt,name=token_hash,json=tokenHash,proto3" json:"token_hash,omitempty"`
 	Phase        PairingPhase `protobuf:"varint,3,opt,name=phase,proto3,enum=whalerein.v1.PairingPhase" json:"phase,omitempty"`
 	NoiseMessage []byte       `protobuf:"bytes,4,opt,name=noise_message,json=noiseMessage,proto3" json:"noise_message,omitempty"`
 	DeviceId     string       `protobuf:"bytes,5,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
 	// On AUTHORIZE and COMMIT, identifies the staged device key. On Cloud HELLO
-	// and FINISH, names the authorized Device Noise key for peer verification.
+	// and FINISH, names the authorized Device hybrid identity for peer verification.
 	DevicePublicKey []byte `protobuf:"bytes,6,opt,name=device_public_key,json=devicePublicKey,proto3" json:"device_public_key,omitempty"`
 	ExpiresAtUnixMs int64  `protobuf:"varint,7,opt,name=expires_at_unix_ms,json=expiresAtUnixMs,proto3" json:"expires_at_unix_ms,omitempty"`
 	// Access-assigned grant incarnation, populated on COMMIT.
 	GrantGeneration uint64 `protobuf:"varint,8,opt,name=grant_generation,json=grantGeneration,proto3" json:"grant_generation,omitempty"`
-	// SHA-256 of the client transport credential, verified against Noise FINISH.
-	DeviceAuthHash []byte `protobuf:"bytes,9,opt,name=device_auth_hash,json=deviceAuthHash,proto3" json:"device_auth_hash,omitempty"`
-	DisplayName    string `protobuf:"bytes,10,opt,name=display_name,json=displayName,proto3" json:"display_name,omitempty"`
-	Platform       string `protobuf:"bytes,11,opt,name=platform,proto3" json:"platform,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// SHA-256 of the client transport credential, verified against SIGMA-I FINISH.
+	DeviceAuthHash    []byte `protobuf:"bytes,9,opt,name=device_auth_hash,json=deviceAuthHash,proto3" json:"device_auth_hash,omitempty"`
+	DisplayName       string `protobuf:"bytes,10,opt,name=display_name,json=displayName,proto3" json:"display_name,omitempty"`
+	Platform          string `protobuf:"bytes,11,opt,name=platform,proto3" json:"platform,omitempty"`
+	DevicePqPublicKey []byte `protobuf:"bytes,12,opt,name=device_pq_public_key,json=devicePqPublicKey,proto3" json:"device_pq_public_key,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *PairingClaim) Reset() {
@@ -4952,6 +4972,13 @@ func (x *PairingClaim) GetPlatform() string {
 	return ""
 }
 
+func (x *PairingClaim) GetDevicePqPublicKey() []byte {
+	if x != nil {
+		return x.DevicePqPublicKey
+	}
+	return nil
+}
+
 // Host -> Access, carried as HostResult.result_body for a pairing claim.
 type PairingClaimResult struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
@@ -4964,10 +4991,12 @@ type PairingClaimResult struct {
 	DeviceAuthHash  []byte                 `protobuf:"bytes,7,opt,name=device_auth_hash,json=deviceAuthHash,proto3" json:"device_auth_hash,omitempty"`
 	// The committed Host-owned grant for this candidate. Returned on the COMMIT
 	// acknowledgement so Access can pass it to the Device.
-	GrantId       string             `protobuf:"bytes,8,opt,name=grant_id,json=grantId,proto3" json:"grant_id,omitempty"`
-	Status        PairingClaimStatus `protobuf:"varint,9,opt,name=status,proto3,enum=whalerein.v1.PairingClaimStatus" json:"status,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	GrantId           string             `protobuf:"bytes,8,opt,name=grant_id,json=grantId,proto3" json:"grant_id,omitempty"`
+	Status            PairingClaimStatus `protobuf:"varint,9,opt,name=status,proto3,enum=whalerein.v1.PairingClaimStatus" json:"status,omitempty"`
+	HostPqPublicKey   []byte             `protobuf:"bytes,10,opt,name=host_pq_public_key,json=hostPqPublicKey,proto3" json:"host_pq_public_key,omitempty"`
+	DevicePqPublicKey []byte             `protobuf:"bytes,11,opt,name=device_pq_public_key,json=devicePqPublicKey,proto3" json:"device_pq_public_key,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *PairingClaimResult) Reset() {
@@ -5061,6 +5090,20 @@ func (x *PairingClaimResult) GetStatus() PairingClaimStatus {
 		return x.Status
 	}
 	return PairingClaimStatus_PAIRING_CLAIM_STATUS_UNSPECIFIED
+}
+
+func (x *PairingClaimResult) GetHostPqPublicKey() []byte {
+	if x != nil {
+		return x.HostPqPublicKey
+	}
+	return nil
+}
+
+func (x *PairingClaimResult) GetDevicePqPublicKey() []byte {
+	if x != nil {
+		return x.DevicePqPublicKey
+	}
+	return nil
 }
 
 // Access -> host, carried as the body of a REQUEST_KIND_REVOCATION request.
@@ -5202,10 +5245,6 @@ type HostReady struct {
 	state             protoimpl.MessageState `protogen:"open.v1"`
 	HostId            string                 `protobuf:"bytes,1,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
 	ConnectedAtUnixMs int64                  `protobuf:"varint,2,opt,name=connected_at_unix_ms,json=connectedAtUnixMs,proto3" json:"connected_at_unix_ms,omitempty"`
-	// Ed25519 public key registered on the authenticated MQTT session.
-	// The first key for a host is kept. The same key signs Host-origin relay
-	// object HTTP requests.
-	AuthorizationPublicKey []byte `protobuf:"bytes,3,opt,name=authorization_public_key,json=authorizationPublicKey,proto3" json:"authorization_public_key,omitempty"`
 	// Host receive limits for the authenticated broker connection generation.
 	Receive *ReceiveAdvertisement `protobuf:"bytes,5,opt,name=receive,proto3" json:"receive,omitempty"`
 	// Required relay epoch; must equal RELAY_EPOCH_V6 (6). Access refuses to
@@ -5214,14 +5253,12 @@ type HostReady struct {
 	// Host route proof. Access forwards this tuple to Central after verifying it
 	// observed the authenticated Host transport. Central binds the signature to
 	// the serving node and incarnation filled by Access.
-	RouteGeneration       uint64 `protobuf:"varint,7,opt,name=route_generation,json=routeGeneration,proto3" json:"route_generation,omitempty"`
-	RouteChallenge        string `protobuf:"bytes,8,opt,name=route_challenge,json=routeChallenge,proto3" json:"route_challenge,omitempty"`
-	RouteSignedAtUnixMs   int64  `protobuf:"varint,9,opt,name=route_signed_at_unix_ms,json=routeSignedAtUnixMs,proto3" json:"route_signed_at_unix_ms,omitempty"`
-	RouteSignature        []byte `protobuf:"bytes,10,opt,name=route_signature,json=routeSignature,proto3" json:"route_signature,omitempty"`
-	RouteService          string `protobuf:"bytes,11,opt,name=route_service,json=routeService,proto3" json:"route_service,omitempty"`
-	RouteEnvironment      string `protobuf:"bytes,12,opt,name=route_environment,json=routeEnvironment,proto3" json:"route_environment,omitempty"`
-	RouteSigningPublicKey []byte `protobuf:"bytes,13,opt,name=route_signing_public_key,json=routeSigningPublicKey,proto3" json:"route_signing_public_key,omitempty"`
-	RouteNoisePublicKey   []byte `protobuf:"bytes,14,opt,name=route_noise_public_key,json=routeNoisePublicKey,proto3" json:"route_noise_public_key,omitempty"`
+	RouteGeneration     uint64 `protobuf:"varint,7,opt,name=route_generation,json=routeGeneration,proto3" json:"route_generation,omitempty"`
+	RouteChallenge      string `protobuf:"bytes,8,opt,name=route_challenge,json=routeChallenge,proto3" json:"route_challenge,omitempty"`
+	RouteSignedAtUnixMs int64  `protobuf:"varint,9,opt,name=route_signed_at_unix_ms,json=routeSignedAtUnixMs,proto3" json:"route_signed_at_unix_ms,omitempty"`
+	RouteSignature      []byte `protobuf:"bytes,10,opt,name=route_signature,json=routeSignature,proto3" json:"route_signature,omitempty"`
+	RouteService        string `protobuf:"bytes,11,opt,name=route_service,json=routeService,proto3" json:"route_service,omitempty"`
+	RouteEnvironment    string `protobuf:"bytes,12,opt,name=route_environment,json=routeEnvironment,proto3" json:"route_environment,omitempty"`
 	// Graceful shutdown marker. Access closes the exact open tuple; a transient
 	// disconnect leaves it open for the same process to reattach.
 	RouteClosing bool `protobuf:"varint,15,opt,name=route_closing,json=routeClosing,proto3" json:"route_closing,omitempty"`
@@ -5229,14 +5266,17 @@ type HostReady struct {
 	// are bounded display data and never derive the id or authority. Access may
 	// show them to the holder of a valid invitation for this Host before any
 	// device grant exists.
-	DisplayName      string `protobuf:"bytes,16,opt,name=display_name,json=displayName,proto3" json:"display_name,omitempty"`
-	OsFamily         string `protobuf:"bytes,17,opt,name=os_family,json=osFamily,proto3" json:"os_family,omitempty"`
-	AuthorityId      string `protobuf:"bytes,18,opt,name=authority_id,json=authorityId,proto3" json:"authority_id,omitempty"`
-	AgentCount       uint32 `protobuf:"varint,19,opt,name=agent_count,json=agentCount,proto3" json:"agent_count,omitempty"`
-	ConnectedClients uint32 `protobuf:"varint,20,opt,name=connected_clients,json=connectedClients,proto3" json:"connected_clients,omitempty"`
-	SummaryAtUnixMs  int64  `protobuf:"varint,21,opt,name=summary_at_unix_ms,json=summaryAtUnixMs,proto3" json:"summary_at_unix_ms,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	DisplayName              string `protobuf:"bytes,16,opt,name=display_name,json=displayName,proto3" json:"display_name,omitempty"`
+	OsFamily                 string `protobuf:"bytes,17,opt,name=os_family,json=osFamily,proto3" json:"os_family,omitempty"`
+	AuthorityId              string `protobuf:"bytes,18,opt,name=authority_id,json=authorityId,proto3" json:"authority_id,omitempty"`
+	AgentCount               uint32 `protobuf:"varint,19,opt,name=agent_count,json=agentCount,proto3" json:"agent_count,omitempty"`
+	ConnectedClients         uint32 `protobuf:"varint,20,opt,name=connected_clients,json=connectedClients,proto3" json:"connected_clients,omitempty"`
+	SummaryAtUnixMs          int64  `protobuf:"varint,21,opt,name=summary_at_unix_ms,json=summaryAtUnixMs,proto3" json:"summary_at_unix_ms,omitempty"`
+	IdentityEd25519PublicKey []byte `protobuf:"bytes,22,opt,name=identity_ed25519_public_key,json=identityEd25519PublicKey,proto3" json:"identity_ed25519_public_key,omitempty"`
+	IdentityPqPublicKey      []byte `protobuf:"bytes,23,opt,name=identity_pq_public_key,json=identityPqPublicKey,proto3" json:"identity_pq_public_key,omitempty"`
+	RoutePqSignature         []byte `protobuf:"bytes,24,opt,name=route_pq_signature,json=routePqSignature,proto3" json:"route_pq_signature,omitempty"`
+	unknownFields            protoimpl.UnknownFields
+	sizeCache                protoimpl.SizeCache
 }
 
 func (x *HostReady) Reset() {
@@ -5281,13 +5321,6 @@ func (x *HostReady) GetConnectedAtUnixMs() int64 {
 		return x.ConnectedAtUnixMs
 	}
 	return 0
-}
-
-func (x *HostReady) GetAuthorizationPublicKey() []byte {
-	if x != nil {
-		return x.AuthorizationPublicKey
-	}
-	return nil
 }
 
 func (x *HostReady) GetReceive() *ReceiveAdvertisement {
@@ -5346,20 +5379,6 @@ func (x *HostReady) GetRouteEnvironment() string {
 	return ""
 }
 
-func (x *HostReady) GetRouteSigningPublicKey() []byte {
-	if x != nil {
-		return x.RouteSigningPublicKey
-	}
-	return nil
-}
-
-func (x *HostReady) GetRouteNoisePublicKey() []byte {
-	if x != nil {
-		return x.RouteNoisePublicKey
-	}
-	return nil
-}
-
 func (x *HostReady) GetRouteClosing() bool {
 	if x != nil {
 		return x.RouteClosing
@@ -5409,14 +5428,36 @@ func (x *HostReady) GetSummaryAtUnixMs() int64 {
 	return 0
 }
 
+func (x *HostReady) GetIdentityEd25519PublicKey() []byte {
+	if x != nil {
+		return x.IdentityEd25519PublicKey
+	}
+	return nil
+}
+
+func (x *HostReady) GetIdentityPqPublicKey() []byte {
+	if x != nil {
+		return x.IdentityPqPublicKey
+	}
+	return nil
+}
+
+func (x *HostReady) GetRoutePqSignature() []byte {
+	if x != nil {
+		return x.RoutePqSignature
+	}
+	return nil
+}
+
 // Host-scoped grant revocation. The host id and device id come from the URL.
-// The signature covers whalerein/v1/host-auth|revoke|{host_id}|{device_id}|{grant_id}|{grant_generation}|{signed_at_unix_ms}.
+// Both signatures cover whalerein/v1/host-auth|revoke|{host_id}|{device_id}|{grant_id}|{grant_generation}|{signed_at_unix_ms}.
 type HostGrantRevocation struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	SignedAtUnixMs  int64                  `protobuf:"varint,1,opt,name=signed_at_unix_ms,json=signedAtUnixMs,proto3" json:"signed_at_unix_ms,omitempty"`
 	Signature       []byte                 `protobuf:"bytes,2,opt,name=signature,proto3" json:"signature,omitempty"`
 	GrantId         string                 `protobuf:"bytes,3,opt,name=grant_id,json=grantId,proto3" json:"grant_id,omitempty"`
 	GrantGeneration uint64                 `protobuf:"varint,4,opt,name=grant_generation,json=grantGeneration,proto3" json:"grant_generation,omitempty"`
+	PqSignature     []byte                 `protobuf:"bytes,5,opt,name=pq_signature,json=pqSignature,proto3" json:"pq_signature,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -5479,8 +5520,15 @@ func (x *HostGrantRevocation) GetGrantGeneration() uint64 {
 	return 0
 }
 
-// Authenticated encryption envelope used after the Noise XX handshake.
-// nonce is 12 random bytes; ciphertext is ChaCha20-Poly1305 output.
+func (x *HostGrantRevocation) GetPqSignature() []byte {
+	if x != nil {
+		return x.PqSignature
+	}
+	return nil
+}
+
+// Authenticated encryption envelope used after the hybrid SIGMA-I handshake.
+// Nonce encodes four zero bytes followed by a big-endian u64 record counter.
 type EncryptedFrame struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	ChannelId     string                 `protobuf:"bytes,1,opt,name=channel_id,json=channelId,proto3" json:"channel_id,omitempty"`
@@ -5541,7 +5589,7 @@ func (x *EncryptedFrame) GetCiphertext() []byte {
 	return nil
 }
 
-// Noise payload for handshake message 1 (initiator -> responder).
+// SIGMA-I payload for handshake message 1 (initiator -> responder).
 type ChannelHello struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	DeviceId        string                 `protobuf:"bytes,1,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
@@ -5556,9 +5604,8 @@ type ChannelHello struct {
 	RoutingVersion uint32 `protobuf:"varint,8,opt,name=routing_version,json=routingVersion,proto3" json:"routing_version,omitempty"`
 	// The exact Host-issued grant this channel expects. The Host snapshots the
 	// active (device key, grant) tuple at the first message and installs the
-	// channel only if that same tuple is still active at finish. A non-empty
-	// value must equal the snapshot; an empty value is only accepted from a
-	// legacy Device and never relaxes the Host's own snapshot re-check.
+	// channel only if that same tuple is still active at finish. The grant
+	// is required and must equal the snapshot.
 	GrantId       string `protobuf:"bytes,7,opt,name=grant_id,json=grantId,proto3" json:"grant_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -5650,7 +5697,7 @@ func (x *ChannelHello) GetGrantId() string {
 	return ""
 }
 
-// Noise payload for handshake message 2 (responder -> initiator).
+// SIGMA-I payload for handshake message 2 (responder -> initiator).
 type ChannelReady struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	HostId          string                 `protobuf:"bytes,1,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
@@ -5754,7 +5801,7 @@ func (x *ChannelReady) GetRoutingVersion() uint32 {
 	return 0
 }
 
-// Noise payload for pairing message 1.
+// SIGMA-I payload for pairing message 1.
 type PairingHello struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	DeviceId        string                 `protobuf:"bytes,1,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
@@ -5765,7 +5812,7 @@ type PairingHello struct {
 	DisplayName     string                 `protobuf:"bytes,6,opt,name=display_name,json=displayName,proto3" json:"display_name,omitempty"`
 	// OS token reported by the client: linux, macos, ios, windows, android,
 	// freebsd, dragonfly, netbsd, openbsd, or solaris. A label only. Access
-	// cannot see this Noise field.
+	// can observe this Msg 1 field.
 	Os            string `protobuf:"bytes,7,opt,name=os,proto3" json:"os,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -5850,7 +5897,7 @@ func (x *PairingHello) GetOs() string {
 	return ""
 }
 
-// Noise payload for pairing message 2.
+// SIGMA-I payload for pairing message 2.
 type PairingHelloReply struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	HostId          string                 `protobuf:"bytes,1,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
@@ -5927,7 +5974,7 @@ func (x *PairingHelloReply) GetHostNonce() string {
 	return ""
 }
 
-// Noise payload for pairing message 3. Confirms the user-visible fingerprint.
+// SIGMA-I payload for pairing message 3. Confirms the user-visible fingerprint.
 type PairingFinish struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	DeviceId        string                 `protobuf:"bytes,1,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
@@ -6002,10 +6049,13 @@ func (x *PairingFinish) GetDeviceAuthHash() []byte {
 type SelfStatusRequest struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
 	GrantId string                 `protobuf:"bytes,1,opt,name=grant_id,json=grantId,proto3" json:"grant_id,omitempty"`
-	// Fresh random challenge bound into the purpose-specific Noise exchange.
-	Challenge     []byte `protobuf:"bytes,2,opt,name=challenge,proto3" json:"challenge,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Fresh challenge that correlates both steps of the hybrid exchange.
+	Challenge      []byte `protobuf:"bytes,2,opt,name=challenge,proto3" json:"challenge,omitempty"`
+	DeviceId       string `protobuf:"bytes,3,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
+	HandshakeFrame []byte `protobuf:"bytes,4,opt,name=handshake_frame,json=handshakeFrame,proto3" json:"handshake_frame,omitempty"`
+	Finish         bool   `protobuf:"varint,5,opt,name=finish,proto3" json:"finish,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *SelfStatusRequest) Reset() {
@@ -6052,14 +6102,38 @@ func (x *SelfStatusRequest) GetChallenge() []byte {
 	return nil
 }
 
+func (x *SelfStatusRequest) GetDeviceId() string {
+	if x != nil {
+		return x.DeviceId
+	}
+	return ""
+}
+
+func (x *SelfStatusRequest) GetHandshakeFrame() []byte {
+	if x != nil {
+		return x.HandshakeFrame
+	}
+	return nil
+}
+
+func (x *SelfStatusRequest) GetFinish() bool {
+	if x != nil {
+		return x.Finish
+	}
+	return false
+}
+
 type SelfStatus struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	GrantId         string                 `protobuf:"bytes,1,opt,name=grant_id,json=grantId,proto3" json:"grant_id,omitempty"`
 	Challenge       []byte                 `protobuf:"bytes,2,opt,name=challenge,proto3" json:"challenge,omitempty"`
 	Active          bool                   `protobuf:"varint,3,opt,name=active,proto3" json:"active,omitempty"`
 	RevokedAtUnixMs int64                  `protobuf:"varint,4,opt,name=revoked_at_unix_ms,json=revokedAtUnixMs,proto3" json:"revoked_at_unix_ms,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Msg 2 at HELLO or an encoded EncryptedFrame after Msg 3.
+	HandshakeFrame []byte `protobuf:"bytes,5,opt,name=handshake_frame,json=handshakeFrame,proto3" json:"handshake_frame,omitempty"`
+	Finish         bool   `protobuf:"varint,6,opt,name=finish,proto3" json:"finish,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *SelfStatus) Reset() {
@@ -6118,6 +6192,20 @@ func (x *SelfStatus) GetRevokedAtUnixMs() int64 {
 		return x.RevokedAtUnixMs
 	}
 	return 0
+}
+
+func (x *SelfStatus) GetHandshakeFrame() []byte {
+	if x != nil {
+		return x.HandshakeFrame
+	}
+	return nil
+}
+
+func (x *SelfStatus) GetFinish() bool {
+	if x != nil {
+		return x.Finish
+	}
+	return false
 }
 
 type RequestPayload struct {
@@ -14833,7 +14921,6 @@ type HostRouteAttach struct {
 	SignedAtUnixMs       int64                  `protobuf:"varint,9,opt,name=signed_at_unix_ms,json=signedAtUnixMs,proto3" json:"signed_at_unix_ms,omitempty"`
 	HostSignature        []byte                 `protobuf:"bytes,10,opt,name=host_signature,json=hostSignature,proto3" json:"host_signature,omitempty"`
 	HostSigningPublicKey []byte                 `protobuf:"bytes,11,opt,name=host_signing_public_key,json=hostSigningPublicKey,proto3" json:"host_signing_public_key,omitempty"`
-	HostNoisePublicKey   []byte                 `protobuf:"bytes,12,opt,name=host_noise_public_key,json=hostNoisePublicKey,proto3" json:"host_noise_public_key,omitempty"`
 	// True only when the node observed an authenticated Host transport.
 	NodeObserved            bool   `protobuf:"varint,13,opt,name=node_observed,json=nodeObserved,proto3" json:"node_observed,omitempty"`
 	NodeIncarnation         string `protobuf:"bytes,14,opt,name=node_incarnation,json=nodeIncarnation,proto3" json:"node_incarnation,omitempty"`
@@ -14843,6 +14930,8 @@ type HostRouteAttach struct {
 	ConnectedClients        uint32 `protobuf:"varint,18,opt,name=connected_clients,json=connectedClients,proto3" json:"connected_clients,omitempty"`
 	SummaryAtUnixMs         int64  `protobuf:"varint,19,opt,name=summary_at_unix_ms,json=summaryAtUnixMs,proto3" json:"summary_at_unix_ms,omitempty"`
 	SummaryReceivedAtUnixMs int64  `protobuf:"varint,20,opt,name=summary_received_at_unix_ms,json=summaryReceivedAtUnixMs,proto3" json:"summary_received_at_unix_ms,omitempty"`
+	HostPqPublicKey         []byte `protobuf:"bytes,21,opt,name=host_pq_public_key,json=hostPqPublicKey,proto3" json:"host_pq_public_key,omitempty"`
+	HostPqSignature         []byte `protobuf:"bytes,22,opt,name=host_pq_signature,json=hostPqSignature,proto3" json:"host_pq_signature,omitempty"`
 	unknownFields           protoimpl.UnknownFields
 	sizeCache               protoimpl.SizeCache
 }
@@ -14954,13 +15043,6 @@ func (x *HostRouteAttach) GetHostSigningPublicKey() []byte {
 	return nil
 }
 
-func (x *HostRouteAttach) GetHostNoisePublicKey() []byte {
-	if x != nil {
-		return x.HostNoisePublicKey
-	}
-	return nil
-}
-
 func (x *HostRouteAttach) GetNodeObserved() bool {
 	if x != nil {
 		return x.NodeObserved
@@ -15015,6 +15097,20 @@ func (x *HostRouteAttach) GetSummaryReceivedAtUnixMs() int64 {
 		return x.SummaryReceivedAtUnixMs
 	}
 	return 0
+}
+
+func (x *HostRouteAttach) GetHostPqPublicKey() []byte {
+	if x != nil {
+		return x.HostPqPublicKey
+	}
+	return nil
+}
+
+func (x *HostRouteAttach) GetHostPqSignature() []byte {
+	if x != nil {
+		return x.HostPqSignature
+	}
+	return nil
 }
 
 type HostRoute struct {
@@ -15202,6 +15298,8 @@ type HostRouteClose struct {
 	Challenge            string                 `protobuf:"bytes,8,opt,name=challenge,proto3" json:"challenge,omitempty"`
 	Service              string                 `protobuf:"bytes,9,opt,name=service,proto3" json:"service,omitempty"`
 	Environment          string                 `protobuf:"bytes,10,opt,name=environment,proto3" json:"environment,omitempty"`
+	HostPqPublicKey      []byte                 `protobuf:"bytes,11,opt,name=host_pq_public_key,json=hostPqPublicKey,proto3" json:"host_pq_public_key,omitempty"`
+	HostPqSignature      []byte                 `protobuf:"bytes,12,opt,name=host_pq_signature,json=hostPqSignature,proto3" json:"host_pq_signature,omitempty"`
 	unknownFields        protoimpl.UnknownFields
 	sizeCache            protoimpl.SizeCache
 }
@@ -15304,6 +15402,20 @@ func (x *HostRouteClose) GetEnvironment() string {
 		return x.Environment
 	}
 	return ""
+}
+
+func (x *HostRouteClose) GetHostPqPublicKey() []byte {
+	if x != nil {
+		return x.HostPqPublicKey
+	}
+	return nil
+}
+
+func (x *HostRouteClose) GetHostPqSignature() []byte {
+	if x != nil {
+		return x.HostPqSignature
+	}
+	return nil
 }
 
 type HostRouteCloseReceipt struct {
@@ -16426,8 +16538,8 @@ type HostEnrollmentRequest struct {
 	OperationId          string                 `protobuf:"bytes,2,opt,name=operation_id,json=operationId,proto3" json:"operation_id,omitempty"`
 	HostId               string                 `protobuf:"bytes,3,opt,name=host_id,json=hostId,proto3" json:"host_id,omitempty"`
 	HostSigningPublicKey []byte                 `protobuf:"bytes,4,opt,name=host_signing_public_key,json=hostSigningPublicKey,proto3" json:"host_signing_public_key,omitempty"`
-	HostNoisePublicKey   []byte                 `protobuf:"bytes,5,opt,name=host_noise_public_key,json=hostNoisePublicKey,proto3" json:"host_noise_public_key,omitempty"`
 	ProofSignature       []byte                 `protobuf:"bytes,6,opt,name=proof_signature,json=proofSignature,proto3" json:"proof_signature,omitempty"`
+	HostPqPublicKey      []byte                 `protobuf:"bytes,7,opt,name=host_pq_public_key,json=hostPqPublicKey,proto3" json:"host_pq_public_key,omitempty"`
 	unknownFields        protoimpl.UnknownFields
 	sizeCache            protoimpl.SizeCache
 }
@@ -16490,16 +16602,16 @@ func (x *HostEnrollmentRequest) GetHostSigningPublicKey() []byte {
 	return nil
 }
 
-func (x *HostEnrollmentRequest) GetHostNoisePublicKey() []byte {
+func (x *HostEnrollmentRequest) GetProofSignature() []byte {
 	if x != nil {
-		return x.HostNoisePublicKey
+		return x.ProofSignature
 	}
 	return nil
 }
 
-func (x *HostEnrollmentRequest) GetProofSignature() []byte {
+func (x *HostEnrollmentRequest) GetHostPqPublicKey() []byte {
 	if x != nil {
-		return x.ProofSignature
+		return x.HostPqPublicKey
 	}
 	return nil
 }
@@ -16609,7 +16721,6 @@ type HostEnrollmentStatus struct {
 	State                EnrollmentState        `protobuf:"varint,4,opt,name=state,proto3,enum=whalerein.v1.EnrollmentState" json:"state,omitempty"`
 	OperationId          string                 `protobuf:"bytes,5,opt,name=operation_id,json=operationId,proto3" json:"operation_id,omitempty"`
 	HostSigningPublicKey []byte                 `protobuf:"bytes,6,opt,name=host_signing_public_key,json=hostSigningPublicKey,proto3" json:"host_signing_public_key,omitempty"`
-	HostNoisePublicKey   []byte                 `protobuf:"bytes,7,opt,name=host_noise_public_key,json=hostNoisePublicKey,proto3" json:"host_noise_public_key,omitempty"`
 	// The credential issuance recorded beside the broker credential hash. A
 	// legacy enrollment that never recorded one keeps both fields empty/zero.
 	CurrentCredentialOperationId string `protobuf:"bytes,8,opt,name=current_credential_operation_id,json=currentCredentialOperationId,proto3" json:"current_credential_operation_id,omitempty"`
@@ -16619,6 +16730,7 @@ type HostEnrollmentStatus struct {
 	RemovalState            string `protobuf:"bytes,10,opt,name=removal_state,json=removalState,proto3" json:"removal_state,omitempty"`
 	RemovalOperationId      string `protobuf:"bytes,11,opt,name=removal_operation_id,json=removalOperationId,proto3" json:"removal_operation_id,omitempty"`
 	RemovalEnforcedAtUnixMs int64  `protobuf:"varint,12,opt,name=removal_enforced_at_unix_ms,json=removalEnforcedAtUnixMs,proto3" json:"removal_enforced_at_unix_ms,omitempty"`
+	HostPqPublicKey         []byte `protobuf:"bytes,13,opt,name=host_pq_public_key,json=hostPqPublicKey,proto3" json:"host_pq_public_key,omitempty"`
 	unknownFields           protoimpl.UnknownFields
 	sizeCache               protoimpl.SizeCache
 }
@@ -16695,13 +16807,6 @@ func (x *HostEnrollmentStatus) GetHostSigningPublicKey() []byte {
 	return nil
 }
 
-func (x *HostEnrollmentStatus) GetHostNoisePublicKey() []byte {
-	if x != nil {
-		return x.HostNoisePublicKey
-	}
-	return nil
-}
-
 func (x *HostEnrollmentStatus) GetCurrentCredentialOperationId() string {
 	if x != nil {
 		return x.CurrentCredentialOperationId
@@ -16735,6 +16840,13 @@ func (x *HostEnrollmentStatus) GetRemovalEnforcedAtUnixMs() int64 {
 		return x.RemovalEnforcedAtUnixMs
 	}
 	return 0
+}
+
+func (x *HostEnrollmentStatus) GetHostPqPublicKey() []byte {
+	if x != nil {
+		return x.HostPqPublicKey
+	}
+	return nil
 }
 
 type HostEnrollmentResponse struct {
@@ -17311,11 +17423,12 @@ const file_whalerein_proto_rawDesc = "" +
 	"\x1bsummary_observed_at_unix_ms\x18\b \x01(\x03R\x17summaryObservedAtUnixMs\x12#\n" +
 	"\rsummary_stale\x18\t \x01(\bR\fsummaryStale\"8\n" +
 	"\bHostList\x12,\n" +
-	"\x05hosts\x18\x01 \x03(\v2\x16.whalerein.v1.HostInfoR\x05hosts\"|\n" +
+	"\x05hosts\x18\x01 \x03(\v2\x16.whalerein.v1.HostInfoR\x05hosts\"\x9f\x01\n" +
 	"\x18PairingInvitationRequest\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12)\n" +
 	"\x11signed_at_unix_ms\x18\x02 \x01(\x03R\x0esignedAtUnixMs\x12\x1c\n" +
-	"\tsignature\x18\x03 \x01(\fR\tsignature\"\x90\x01\n" +
+	"\tsignature\x18\x03 \x01(\fR\tsignature\x12!\n" +
+	"\fpq_signature\x18\x04 \x01(\fR\vpqSignature\"\x90\x01\n" +
 	"\x11PairingInvitation\x12\x14\n" +
 	"\x05token\x18\x01 \x01(\tR\x05token\x12\x17\n" +
 	"\ahost_id\x18\x02 \x01(\tR\x06hostId\x12+\n" +
@@ -17334,7 +17447,7 @@ const file_whalerein_proto_rawDesc = "" +
 	"\tdevice_id\x18\x05 \x01(\tR\bdeviceId\x12)\n" +
 	"\x10protocol_version\x18\x06 \x01(\rR\x0fprotocolVersion\x12\x1c\n" +
 	"\tconfirmed\x18\a \x01(\bR\tconfirmed\x12!\n" +
-	"\fdevice_token\x18\b \x01(\tR\vdeviceToken\"\x8d\x04\n" +
+	"\fdevice_token\x18\b \x01(\tR\vdeviceToken\"\xeb\x04\n" +
 	"\x14PairingClaimResponse\x12\x19\n" +
 	"\bclaim_id\x18\x01 \x01(\tR\aclaimId\x12\x17\n" +
 	"\ahost_id\x18\x02 \x01(\tR\x06hostId\x120\n" +
@@ -17349,7 +17462,9 @@ const file_whalerein_proto_rawDesc = "" +
 	" \x01(\x03R\x0fexpiresAtUnixMs\x12)\n" +
 	"\x10protocol_version\x18\v \x01(\rR\x0fprotocolVersion\x12\x19\n" +
 	"\bgrant_id\x18\f \x01(\tR\agrantId\x128\n" +
-	"\x06status\x18\r \x01(\x0e2 .whalerein.v1.PairingClaimStatusR\x06status\"\xa9\x03\n" +
+	"\x06status\x18\r \x01(\x0e2 .whalerein.v1.PairingClaimStatusR\x06status\x12+\n" +
+	"\x12host_pq_public_key\x18\x0e \x01(\fR\x0fhostPqPublicKey\x12/\n" +
+	"\x14device_pq_public_key\x18\x0f \x01(\fR\x11devicePqPublicKey\"\xda\x03\n" +
 	"\fPairingClaim\x12\x19\n" +
 	"\bclaim_id\x18\x01 \x01(\tR\aclaimId\x12\x1d\n" +
 	"\n" +
@@ -17363,7 +17478,8 @@ const file_whalerein_proto_rawDesc = "" +
 	"\x10device_auth_hash\x18\t \x01(\fR\x0edeviceAuthHash\x12!\n" +
 	"\fdisplay_name\x18\n" +
 	" \x01(\tR\vdisplayName\x12\x1a\n" +
-	"\bplatform\x18\v \x01(\tR\bplatform\"\xf4\x02\n" +
+	"\bplatform\x18\v \x01(\tR\bplatform\x12/\n" +
+	"\x14device_pq_public_key\x18\f \x01(\fR\x11devicePqPublicKey\"\xd2\x03\n" +
 	"\x12PairingClaimResult\x12#\n" +
 	"\rnoise_message\x18\x01 \x01(\fR\fnoiseMessage\x12&\n" +
 	"\x0fhost_public_key\x18\x02 \x01(\fR\rhostPublicKey\x12)\n" +
@@ -17375,7 +17491,10 @@ const file_whalerein_proto_rawDesc = "" +
 	"authorized\x12(\n" +
 	"\x10device_auth_hash\x18\a \x01(\fR\x0edeviceAuthHash\x12\x19\n" +
 	"\bgrant_id\x18\b \x01(\tR\agrantId\x128\n" +
-	"\x06status\x18\t \x01(\x0e2 .whalerein.v1.PairingClaimStatusR\x06status\"\xb9\x02\n" +
+	"\x06status\x18\t \x01(\x0e2 .whalerein.v1.PairingClaimStatusR\x06status\x12+\n" +
+	"\x12host_pq_public_key\x18\n" +
+	" \x01(\fR\x0fhostPqPublicKey\x12/\n" +
+	"\x14device_pq_public_key\x18\v \x01(\fR\x11devicePqPublicKey\"\xb9\x02\n" +
 	"\x10RevocationNotice\x12\x1b\n" +
 	"\treplay_id\x18\x01 \x01(\tR\breplayId\x12\x1d\n" +
 	"\n" +
@@ -17389,11 +17508,10 @@ const file_whalerein_proto_rawDesc = "" +
 	"\rRevocationAck\x12\x1b\n" +
 	"\treplay_id\x18\x01 \x01(\tR\breplayId\x12\x1d\n" +
 	"\n" +
-	"device_ids\x18\x02 \x03(\tR\tdeviceIds\"\x81\a\n" +
+	"device_ids\x18\x02 \x03(\tR\tdeviceIds\"\xd9\a\n" +
 	"\tHostReady\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12/\n" +
-	"\x14connected_at_unix_ms\x18\x02 \x01(\x03R\x11connectedAtUnixMs\x128\n" +
-	"\x18authorization_public_key\x18\x03 \x01(\fR\x16authorizationPublicKey\x12<\n" +
+	"\x14connected_at_unix_ms\x18\x02 \x01(\x03R\x11connectedAtUnixMs\x12<\n" +
 	"\areceive\x18\x05 \x01(\v2\".whalerein.v1.ReceiveAdvertisementR\areceive\x12#\n" +
 	"\rrelay_version\x18\x06 \x01(\rR\frelayVersion\x12)\n" +
 	"\x10route_generation\x18\a \x01(\x04R\x0frouteGeneration\x12'\n" +
@@ -17402,9 +17520,7 @@ const file_whalerein_proto_rawDesc = "" +
 	"\x0froute_signature\x18\n" +
 	" \x01(\fR\x0erouteSignature\x12#\n" +
 	"\rroute_service\x18\v \x01(\tR\frouteService\x12+\n" +
-	"\x11route_environment\x18\f \x01(\tR\x10routeEnvironment\x127\n" +
-	"\x18route_signing_public_key\x18\r \x01(\fR\x15routeSigningPublicKey\x123\n" +
-	"\x16route_noise_public_key\x18\x0e \x01(\fR\x13routeNoisePublicKey\x12#\n" +
+	"\x11route_environment\x18\f \x01(\tR\x10routeEnvironment\x12#\n" +
 	"\rroute_closing\x18\x0f \x01(\bR\frouteClosing\x12!\n" +
 	"\fdisplay_name\x18\x10 \x01(\tR\vdisplayName\x12\x1b\n" +
 	"\tos_family\x18\x11 \x01(\tR\bosFamily\x12!\n" +
@@ -17412,12 +17528,16 @@ const file_whalerein_proto_rawDesc = "" +
 	"\vagent_count\x18\x13 \x01(\rR\n" +
 	"agentCount\x12+\n" +
 	"\x11connected_clients\x18\x14 \x01(\rR\x10connectedClients\x12+\n" +
-	"\x12summary_at_unix_ms\x18\x15 \x01(\x03R\x0fsummaryAtUnixMsJ\x04\b\x04\x10\x05R\x11transport_version\"\xa4\x01\n" +
+	"\x12summary_at_unix_ms\x18\x15 \x01(\x03R\x0fsummaryAtUnixMs\x12=\n" +
+	"\x1bidentity_ed25519_public_key\x18\x16 \x01(\fR\x18identityEd25519PublicKey\x123\n" +
+	"\x16identity_pq_public_key\x18\x17 \x01(\fR\x13identityPqPublicKey\x12,\n" +
+	"\x12route_pq_signature\x18\x18 \x01(\fR\x10routePqSignatureJ\x04\b\x03\x10\x04J\x04\b\r\x10\x0eJ\x04\b\x0e\x10\x0fJ\x04\b\x04\x10\x05R\x18authorization_public_keyR\x18route_signing_public_keyR\x16route_noise_public_keyR\x11transport_version\"\xc7\x01\n" +
 	"\x13HostGrantRevocation\x12)\n" +
 	"\x11signed_at_unix_ms\x18\x01 \x01(\x03R\x0esignedAtUnixMs\x12\x1c\n" +
 	"\tsignature\x18\x02 \x01(\fR\tsignature\x12\x19\n" +
 	"\bgrant_id\x18\x03 \x01(\tR\agrantId\x12)\n" +
-	"\x10grant_generation\x18\x04 \x01(\x04R\x0fgrantGeneration\"e\n" +
+	"\x10grant_generation\x18\x04 \x01(\x04R\x0fgrantGeneration\x12!\n" +
+	"\fpq_signature\x18\x05 \x01(\fR\vpqSignature\"e\n" +
 	"\x0eEncryptedFrame\x12\x1d\n" +
 	"\n" +
 	"channel_id\x18\x01 \x01(\tR\tchannelId\x12\x14\n" +
@@ -17463,16 +17583,21 @@ const file_whalerein_proto_rawDesc = "" +
 	"\tdevice_id\x18\x01 \x01(\tR\bdeviceId\x12\x17\n" +
 	"\ahost_id\x18\x02 \x01(\tR\x06hostId\x12)\n" +
 	"\x10host_fingerprint\x18\x03 \x01(\tR\x0fhostFingerprint\x12(\n" +
-	"\x10device_auth_hash\x18\x04 \x01(\fR\x0edeviceAuthHash\"L\n" +
+	"\x10device_auth_hash\x18\x04 \x01(\fR\x0edeviceAuthHash\"\xaa\x01\n" +
 	"\x11SelfStatusRequest\x12\x19\n" +
 	"\bgrant_id\x18\x01 \x01(\tR\agrantId\x12\x1c\n" +
-	"\tchallenge\x18\x02 \x01(\fR\tchallenge\"\x8a\x01\n" +
+	"\tchallenge\x18\x02 \x01(\fR\tchallenge\x12\x1b\n" +
+	"\tdevice_id\x18\x03 \x01(\tR\bdeviceId\x12'\n" +
+	"\x0fhandshake_frame\x18\x04 \x01(\fR\x0ehandshakeFrame\x12\x16\n" +
+	"\x06finish\x18\x05 \x01(\bR\x06finish\"\xcb\x01\n" +
 	"\n" +
 	"SelfStatus\x12\x19\n" +
 	"\bgrant_id\x18\x01 \x01(\tR\agrantId\x12\x1c\n" +
 	"\tchallenge\x18\x02 \x01(\fR\tchallenge\x12\x16\n" +
 	"\x06active\x18\x03 \x01(\bR\x06active\x12+\n" +
-	"\x12revoked_at_unix_ms\x18\x04 \x01(\x03R\x0frevokedAtUnixMs\"\xa0\x12\n" +
+	"\x12revoked_at_unix_ms\x18\x04 \x01(\x03R\x0frevokedAtUnixMs\x12'\n" +
+	"\x0fhandshake_frame\x18\x05 \x01(\fR\x0ehandshakeFrame\x12\x16\n" +
+	"\x06finish\x18\x06 \x01(\bR\x06finish\"\xa0\x12\n" +
 	"\x0eRequestPayload\x12A\n" +
 	"\rlist_sessions\x18\x01 \x01(\v2\x1a.whalerein.v1.ListSessionsH\x00R\flistSessions\x12;\n" +
 	"\vget_session\x18\x02 \x01(\v2\x18.whalerein.v1.GetSessionH\x00R\n" +
@@ -18195,7 +18320,7 @@ const file_whalerein_proto_rawDesc = "" +
 	"\rNodeReportAck\x12-\n" +
 	"\x13received_at_unix_ms\x18\x01 \x01(\x03R\x10receivedAtUnixMs\x12-\n" +
 	"\x12placement_eligible\x18\x02 \x01(\bR\x11placementEligible\x12)\n" +
-	"\x10rejection_reason\x18\x03 \x01(\tR\x0frejectionReason\"\x8d\x06\n" +
+	"\x10rejection_reason\x18\x03 \x01(\tR\x0frejectionReason\"\xd0\x06\n" +
 	"\x0fHostRouteAttach\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12!\n" +
 	"\fworkspace_id\x18\x02 \x01(\tR\vworkspaceId\x12\x18\n" +
@@ -18210,8 +18335,7 @@ const file_whalerein_proto_rawDesc = "" +
 	"\x11signed_at_unix_ms\x18\t \x01(\x03R\x0esignedAtUnixMs\x12%\n" +
 	"\x0ehost_signature\x18\n" +
 	" \x01(\fR\rhostSignature\x125\n" +
-	"\x17host_signing_public_key\x18\v \x01(\fR\x14hostSigningPublicKey\x121\n" +
-	"\x15host_noise_public_key\x18\f \x01(\fR\x12hostNoisePublicKey\x12#\n" +
+	"\x17host_signing_public_key\x18\v \x01(\fR\x14hostSigningPublicKey\x12#\n" +
 	"\rnode_observed\x18\r \x01(\bR\fnodeObserved\x12)\n" +
 	"\x10node_incarnation\x18\x0e \x01(\tR\x0fnodeIncarnation\x12!\n" +
 	"\fauthority_id\x18\x0f \x01(\tR\vauthorityId\x12!\n" +
@@ -18220,7 +18344,9 @@ const file_whalerein_proto_rawDesc = "" +
 	"agentCount\x12+\n" +
 	"\x11connected_clients\x18\x12 \x01(\rR\x10connectedClients\x12+\n" +
 	"\x12summary_at_unix_ms\x18\x13 \x01(\x03R\x0fsummaryAtUnixMs\x12<\n" +
-	"\x1bsummary_received_at_unix_ms\x18\x14 \x01(\x03R\x17summaryReceivedAtUnixMs\"\x9d\x02\n" +
+	"\x1bsummary_received_at_unix_ms\x18\x14 \x01(\x03R\x17summaryReceivedAtUnixMs\x12+\n" +
+	"\x12host_pq_public_key\x18\x15 \x01(\fR\x0fhostPqPublicKey\x12*\n" +
+	"\x11host_pq_signature\x18\x16 \x01(\fR\x0fhostPqSignatureJ\x04\b\f\x10\rR\x15host_noise_public_key\"\x9d\x02\n" +
 	"\tHostRoute\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12!\n" +
 	"\fworkspace_id\x18\x02 \x01(\tR\vworkspaceId\x12\x17\n" +
@@ -18237,7 +18363,7 @@ const file_whalerein_proto_rawDesc = "" +
 	"\x05route\x18\x02 \x01(\v2\x17.whalerein.v1.HostRouteR\x05route\x126\n" +
 	"\n" +
 	"error_code\x18\x03 \x01(\x0e2\x17.whalerein.v1.ErrorCodeR\terrorCode\x12\x16\n" +
-	"\x06reason\x18\x04 \x01(\tR\x06reason\"\xe7\x02\n" +
+	"\x06reason\x18\x04 \x01(\tR\x06reason\"\xc0\x03\n" +
 	"\x0eHostRouteClose\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12\x17\n" +
 	"\anode_id\x18\x02 \x01(\tR\x06nodeId\x12 \n" +
@@ -18251,7 +18377,9 @@ const file_whalerein_proto_rawDesc = "" +
 	"\tchallenge\x18\b \x01(\tR\tchallenge\x12\x18\n" +
 	"\aservice\x18\t \x01(\tR\aservice\x12 \n" +
 	"\venvironment\x18\n" +
-	" \x01(\tR\venvironment\"\xcc\x01\n" +
+	" \x01(\tR\venvironment\x12+\n" +
+	"\x12host_pq_public_key\x18\v \x01(\fR\x0fhostPqPublicKey\x12*\n" +
+	"\x11host_pq_signature\x18\f \x01(\fR\x0fhostPqSignature\"\xcc\x01\n" +
 	"\x15HostRouteCloseReceipt\x124\n" +
 	"\aoutcome\x18\x01 \x01(\x0e2\x1a.whalerein.v1.RouteOutcomeR\aoutcome\x12-\n" +
 	"\x05route\x18\x02 \x01(\v2\x17.whalerein.v1.HostRouteR\x05route\x126\n" +
@@ -18356,14 +18484,14 @@ const file_whalerein_proto_rawDesc = "" +
 	"\x05nonce\x18\x12 \x01(\fR\x05nonce\x12\x15\n" +
 	"\x06key_id\x18\x13 \x01(\tR\x05keyId\x12\x1c\n" +
 	"\tsignature\x18\x14 \x01(\fR\tsignature\x127\n" +
-	"\x18session_proof_public_key\x18\x15 \x01(\fR\x15sessionProofPublicKey\"\xb1\x02\n" +
+	"\x18session_proof_public_key\x18\x15 \x01(\fR\x15sessionProofPublicKey\"\xc8\x02\n" +
 	"\x15HostEnrollmentRequest\x12I\n" +
 	"\rauthorization\x18\x01 \x01(\v2#.whalerein.v1.ExternalAuthorizationR\rauthorization\x12!\n" +
 	"\foperation_id\x18\x02 \x01(\tR\voperationId\x12\x17\n" +
 	"\ahost_id\x18\x03 \x01(\tR\x06hostId\x125\n" +
-	"\x17host_signing_public_key\x18\x04 \x01(\fR\x14hostSigningPublicKey\x121\n" +
-	"\x15host_noise_public_key\x18\x05 \x01(\fR\x12hostNoisePublicKey\x12'\n" +
-	"\x0fproof_signature\x18\x06 \x01(\fR\x0eproofSignature\"\xe9\x01\n" +
+	"\x17host_signing_public_key\x18\x04 \x01(\fR\x14hostSigningPublicKey\x12'\n" +
+	"\x0fproof_signature\x18\x06 \x01(\fR\x0eproofSignature\x12+\n" +
+	"\x12host_pq_public_key\x18\a \x01(\fR\x0fhostPqPublicKeyJ\x04\b\x05\x10\x06R\x15host_noise_public_key\"\xe9\x01\n" +
 	"\x0eHostCredential\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12\x19\n" +
 	"\bmqtt_url\x18\x02 \x01(\tR\amqttUrl\x12\x1a\n" +
@@ -18371,21 +18499,21 @@ const file_whalerein_proto_rawDesc = "" +
 	"\bpassword\x18\x04 \x01(\tR\bpassword\x12\x17\n" +
 	"\anode_id\x18\x05 \x01(\tR\x06nodeId\x12 \n" +
 	"\vincarnation\x18\x06 \x01(\tR\vincarnation\x120\n" +
-	"\x14authority_public_key\x18\a \x01(\fR\x12authorityPublicKey\"\xd6\x04\n" +
+	"\x14authority_public_key\x18\a \x01(\fR\x12authorityPublicKey\"\xed\x04\n" +
 	"\x14HostEnrollmentStatus\x12\x17\n" +
 	"\ahost_id\x18\x01 \x01(\tR\x06hostId\x12!\n" +
 	"\fworkspace_id\x18\x02 \x01(\tR\vworkspaceId\x12/\n" +
 	"\x13enrollment_revision\x18\x03 \x01(\tR\x12enrollmentRevision\x123\n" +
 	"\x05state\x18\x04 \x01(\x0e2\x1d.whalerein.v1.EnrollmentStateR\x05state\x12!\n" +
 	"\foperation_id\x18\x05 \x01(\tR\voperationId\x125\n" +
-	"\x17host_signing_public_key\x18\x06 \x01(\fR\x14hostSigningPublicKey\x121\n" +
-	"\x15host_noise_public_key\x18\a \x01(\fR\x12hostNoisePublicKey\x12E\n" +
+	"\x17host_signing_public_key\x18\x06 \x01(\fR\x14hostSigningPublicKey\x12E\n" +
 	"\x1fcurrent_credential_operation_id\x18\b \x01(\tR\x1ccurrentCredentialOperationId\x123\n" +
 	"\x15credential_generation\x18\t \x01(\x04R\x14credentialGeneration\x12#\n" +
 	"\rremoval_state\x18\n" +
 	" \x01(\tR\fremovalState\x120\n" +
 	"\x14removal_operation_id\x18\v \x01(\tR\x12removalOperationId\x12<\n" +
-	"\x1bremoval_enforced_at_unix_ms\x18\f \x01(\x03R\x17removalEnforcedAtUnixMs\"\x92\x01\n" +
+	"\x1bremoval_enforced_at_unix_ms\x18\f \x01(\x03R\x17removalEnforcedAtUnixMs\x12+\n" +
+	"\x12host_pq_public_key\x18\r \x01(\fR\x0fhostPqPublicKeyJ\x04\b\a\x10\bR\x15host_noise_public_key\"\x92\x01\n" +
 	"\x16HostEnrollmentResponse\x12:\n" +
 	"\x06status\x18\x01 \x01(\v2\".whalerein.v1.HostEnrollmentStatusR\x06status\x12<\n" +
 	"\n" +

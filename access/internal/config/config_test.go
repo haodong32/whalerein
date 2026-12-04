@@ -426,12 +426,12 @@ Q6JHSiYHnCFnvQ==
 `
 
 func TestProtocolVersionOutsideTheSupportedRangeFailsConfiguration(t *testing.T) {
-	for _, version := range []uint32{0, MinSupportedProtocolVersion - 1, MaxSupportedProtocolVersion + 1} {
+	for _, version := range []uint32{0, 2, 3} {
 		t.Run("rejects protocol version", func(t *testing.T) {
 			cfg := validConfig(t)
 			cfg.Protocol.Version = version
 			err := cfg.Validate()
-			if err == nil || !strings.Contains(err.Error(), "supported versions: 2-2") {
+			if err == nil || !strings.Contains(err.Error(), "supported versions: 1-1") {
 				t.Fatalf("version %d err = %v", version, err)
 			}
 		})

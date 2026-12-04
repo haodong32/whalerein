@@ -144,7 +144,7 @@ impl ChannelRegistry {
             .filter(|(id, channel)| {
                 id.as_str() != channel_id
                     && channel.device == device
-                    && channel.state == ChannelState::Idle
+                    && (channel.state == ChannelState::Idle || channel.secure.rotation_required())
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -707,7 +707,7 @@ mod tests {
     fn channel(id: &str) -> Arc<SecureChannel> {
         Arc::new(SecureChannel::new(
             id,
-            ChannelKeys::new([1u8; 32], [2u8; 32]),
+            ChannelKeys::from_split(([1u8; 32], [2u8; 32])),
         ))
     }
 

@@ -10,8 +10,9 @@ use whalerein_proto::{
     PairingHello, PairingHelloReply, PairingPhase,
 };
 
-use crate::security::{fingerprint, pairing_prologue, NoiseSession, SecurityError, StaticIdentity};
+use crate::security::{pairing_prologue, SecurityError, StaticIdentity};
 use crate::util::{format_fingerprint, normalize_fingerprint, random_id, sha256_hex};
+use whalerein_crypto::{AuthenticatedResponder, EphemeralSeed, HybridIdentity, Initiator};
 
 pub const PROTOCOL_VERSION: u32 = whalerein_proto::PROTOCOL_VERSION;
 pub const PAIRING_URI_VERSION: &str = "1";
@@ -55,17 +56,23 @@ pub enum PairingError {
     ProtocolIncompatible,
     #[error("pairing response does not match this claim")]
     ResponseMismatch,
-    #[error("noise handshake failed")]
-    Noise,
+    #[error("hybrid pairing handshake failed")]
+    Handshake,
     #[error("device key reported by Access does not match")]
     DeviceKeyMismatch,
     #[error("pairing Host grant identity is invalid")]
     InvalidGrantId,
 }
 
+impl From<whalerein_crypto::CryptoError> for PairingError {
+    fn from(error: whalerein_crypto::CryptoError) -> Self {
+        Self::from(SecurityError::from(error))
+    }
+}
+
 impl From<SecurityError> for PairingError {
     fn from(_: SecurityError) -> Self {
-        PairingError::Noise
+        PairingError::Handshake
     }
 }
 
@@ -83,10 +90,10 @@ pub const MAX_HOST_GRANT_ID_BYTES: usize = 128;
 /// A Host-owned grant identity is opaque, but it must stay one token: ASCII
 /// alphanumerics plus `_`, `.`, `:` and `-`, at most 128 bytes. That matches the
 /// cross-component resource-id contract and rejects separators, control
-/// characters and wildcards. An empty value means a legacy Host did not report
-/// a grant and is always accepted; callers treat it as absent.
+/// characters, wildcards and empty values.
 pub fn is_valid_host_grant_id(value: &str) -> bool {
-    value.len() <= MAX_HOST_GRANT_ID_BYTES
+    !value.is_empty()
+        && value.len() <= MAX_HOST_GRANT_ID_BYTES
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-'))
@@ -211,6 +218,7 @@ pub fn default_capabilities() -> CapabilitySet {
 pub enum PairingState {
     AwaitingHello,
     AwaitingConfirmation,
+    Confirmed,
     AwaitingFinish,
     Complete,
     Cancelled,
@@ -226,7 +234,7 @@ pub struct PairingConfirmation {
     pub fingerprint_display: String,
 }
 
-/// User decision. `expected_fingerprint` is compared against the Noise key.
+/// User decision bound to the authenticated hybrid fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairingDecision {
     pub approve: bool,
@@ -289,7 +297,9 @@ impl std::fmt::Debug for PairingCompletion {
 
 /// Client side of one pairing claim.
 pub struct PairingInitiator {
-    session: NoiseSession,
+    session: Option<Initiator>,
+    authenticated: Option<AuthenticatedResponder>,
+    identity: std::sync::Arc<HybridIdentity>,
     host_id: String,
     device_id: String,
     claim_id: String,
@@ -298,7 +308,7 @@ pub struct PairingInitiator {
     access_url: String,
     protocol_version: u32,
     fingerprint: Option<String>,
-    public_key: [u8; 32],
+    public_key: [u8; whalerein_crypto::HYBRID_PUBLIC_KEY_LEN],
     state: PairingState,
 }
 
@@ -311,6 +321,12 @@ impl std::fmt::Debug for PairingInitiator {
             .field("state", &self.state)
             .finish_non_exhaustive()
     }
+}
+
+pub(crate) fn matches_device_key(response: &PairingClaimResponse, expected: &[u8]) -> bool {
+    expected.len() == whalerein_crypto::HYBRID_PUBLIC_KEY_LEN
+        && response.device_public_key == expected[..32]
+        && response.device_pq_public_key == expected[32..]
 }
 
 const MAX_DISPLAY_NAME_CHARS: usize = 64;
@@ -345,7 +361,7 @@ fn sanitize_display_name(value: &str) -> String {
 
 pub(crate) struct PairingReplay<'a> {
     pub claim_id: &'a str,
-    pub ephemeral: &'a [u8; 32],
+    pub ephemeral_seed: &'a [u8; 32],
     pub device_nonce: &'a str,
     pub device_token: &'a str,
 }
@@ -409,10 +425,10 @@ impl PairingInitiator {
             .map(|value| value.claim_id.to_owned())
             .unwrap_or_else(|| random_id(16));
         let prologue = pairing_prologue(&uri.host_id, &uri.token_hash_hex, &claim_id);
-        let mut session = if let Some(replay) = &replay {
-            NoiseSession::pairing_initiator(identity, &prologue, replay.ephemeral)?
+        let ephemeral_seed = if let Some(replay) = &replay {
+            EphemeralSeed::try_from(replay.ephemeral_seed.as_slice())?
         } else {
-            NoiseSession::initiator(identity, &prologue)?
+            EphemeralSeed::generate()?
         };
 
         let hello = PairingHello {
@@ -427,7 +443,8 @@ impl PairingInitiator {
             display_name: sanitize_display_name(display_name),
             os: sanitize_os(std::env::consts::OS),
         };
-        let noise_message = session.write(&hello.encode_to_vec())?;
+        let (session, noise_message) =
+            Initiator::start(&prologue, &hello.encode_to_vec(), &ephemeral_seed)?;
 
         let request = PairingClaimRequest {
             token: uri.token.clone(),
@@ -442,7 +459,9 @@ impl PairingInitiator {
 
         Ok((
             Self {
-                session,
+                session: Some(session),
+                authenticated: None,
+                identity: identity.signing_handle(),
                 host_id: uri.host_id.clone(),
                 device_id,
                 claim_id,
@@ -473,8 +492,7 @@ impl PairingInitiator {
         &self.claim_id
     }
 
-    /// Consume the HELLO response, complete the XX read of msg2 and compute the
-    /// fingerprint from the Noise remote static key.
+    /// Verify Msg 2 and display the authenticated hybrid fingerprint.
     pub fn accept_hello(
         &mut self,
         response: &PairingClaimResponse,
@@ -482,17 +500,15 @@ impl PairingInitiator {
         if self.state != PairingState::AwaitingHello {
             return Err(PairingError::InvalidState);
         }
-        if !response.claim_id.is_empty() && response.claim_id != self.claim_id {
+        if response.claim_id != self.claim_id {
             self.state = PairingState::Failed;
             return Err(PairingError::ResponseMismatch);
         }
-        if !response.host_id.is_empty() && response.host_id != self.host_id {
+        if response.host_id != self.host_id {
             self.state = PairingState::Failed;
             return Err(PairingError::ResponseMismatch);
         }
-        if response.phase != PairingPhase::Unspecified as i32
-            && response.phase != PairingPhase::Hello as i32
-        {
+        if response.phase != PairingPhase::Hello as i32 {
             self.state = PairingState::Failed;
             return Err(PairingError::ResponseMismatch);
         }
@@ -501,26 +517,27 @@ impl PairingInitiator {
             return Err(PairingError::ResponseMismatch);
         }
 
-        let payload = self.session.read(&response.noise_message)?;
-        let reply = PairingHelloReply::decode_payload(&payload).ok_or(PairingError::Noise)?;
+        let session = self.session.take().ok_or(PairingError::InvalidState)?;
+        let authenticated = session.receive(&response.noise_message)?;
+        let reply = PairingHelloReply::decode_payload(authenticated.payload())
+            .ok_or(PairingError::Handshake)?;
         if reply.protocol_version != PROTOCOL_VERSION {
             self.state = PairingState::Failed;
             return Err(PairingError::ProtocolIncompatible);
         }
-        if !reply.host_id.is_empty() && reply.host_id != self.host_id {
+        if reply.host_id != self.host_id {
             self.state = PairingState::Failed;
             return Err(PairingError::ResponseMismatch);
         }
-        if !reply.device_id.is_empty() && reply.device_id != self.device_id {
+        if reply.device_id != self.device_id {
             self.state = PairingState::Failed;
             return Err(PairingError::ResponseMismatch);
         }
 
-        // The remote static key comes from Noise, never from Access.
-        let remote = self.session.remote_static().ok_or(PairingError::Noise)?;
-        let fingerprint = fingerprint(&remote);
+        // Only the authenticated transcript supplies the peer identity.
+        let fingerprint = authenticated.peer().fingerprint();
+        self.authenticated = Some(authenticated);
         self.fingerprint = Some(fingerprint.clone());
-        self.access_url = self.access_url.clone();
         self.state = PairingState::AwaitingConfirmation;
 
         Ok(PairingConfirmation {
@@ -548,12 +565,13 @@ impl PairingInitiator {
                 return Err(PairingError::FingerprintMismatch);
             }
         }
+        self.state = PairingState::Confirmed;
         Ok(())
     }
 
     /// Produce the FINISH claim. Only legal after a successful confirmation.
     pub fn write_finish(&mut self) -> Result<PairingClaimRequest, PairingError> {
-        if self.state != PairingState::AwaitingConfirmation {
+        if self.state != PairingState::Confirmed {
             return Err(PairingError::InvalidState);
         }
         let host_fingerprint = self.fingerprint.clone().ok_or(PairingError::InvalidState)?;
@@ -563,7 +581,15 @@ impl PairingInitiator {
             host_fingerprint,
             device_auth_hash: crate::util::sha256(self.device_token.as_bytes()).to_vec(),
         };
-        let noise_message = self.session.write(&finish.encode_to_vec())?;
+        let authenticated = self
+            .authenticated
+            .take()
+            .ok_or(PairingError::InvalidState)?;
+        let (_, noise_message) = authenticated.finish(
+            &finish.host_fingerprint,
+            &self.identity,
+            &finish.encode_to_vec(),
+        )?;
         self.state = PairingState::AwaitingFinish;
         Ok(PairingClaimRequest {
             token: self.token.clone(),
@@ -585,13 +611,13 @@ impl PairingInitiator {
         if self.state != PairingState::AwaitingFinish {
             return Err(PairingError::InvalidState);
         }
-        if !response.claim_id.is_empty() && response.claim_id != self.claim_id {
+        if response.claim_id != self.claim_id {
             return Err(PairingError::ResponseMismatch);
         }
-        if !response.host_id.is_empty() && response.host_id != self.host_id {
+        if response.host_id != self.host_id {
             return Err(PairingError::ResponseMismatch);
         }
-        if !response.device_id.is_empty() && response.device_id != self.device_id {
+        if response.device_id != self.device_id {
             return Err(PairingError::ResponseMismatch);
         }
         // WIRE treats 0/absent as an old peer that must upgrade, not as a
@@ -600,15 +626,12 @@ impl PairingInitiator {
         if response.protocol_version != PROTOCOL_VERSION {
             return Err(PairingError::ProtocolIncompatible);
         }
-        if !response.device_public_key.is_empty() && response.device_public_key != self.public_key {
+        if !matches_device_key(response, &self.public_key) {
             return Err(PairingError::DeviceKeyMismatch);
         }
         if response.device_token != self.device_token {
             return Err(PairingError::ResponseMismatch);
         }
-        // An empty value is the legacy Host that predates Host-owned grants.
-        // Anything else must be one bounded, topic-safe opaque token; a Host
-        // label or fingerprint is never substituted for it.
         if !is_valid_host_grant_id(&response.grant_id) {
             return Err(PairingError::InvalidGrantId);
         }
@@ -647,7 +670,7 @@ impl DecodePayload for PairingHelloReply {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security::{pairing_prologue, NoiseSession};
+    use crate::security::{fingerprint, pairing_prologue, HandshakeSession};
 
     const ACCESS: &str = "https://access.example.test";
     const TOKEN: &str = "one-time-token";
@@ -665,7 +688,7 @@ mod tests {
     }
 
     struct TestHost {
-        session: NoiseSession,
+        session: HandshakeSession,
         identity: StaticIdentity,
     }
 
@@ -674,7 +697,7 @@ mod tests {
             let identity = StaticIdentity::generate();
             let prologue = pairing_prologue(&uri.host_id, &uri.token_hash_hex, claim_id);
             Self {
-                session: NoiseSession::responder(&identity, &prologue).unwrap(),
+                session: HandshakeSession::responder(&identity, &prologue).unwrap(),
                 identity,
             }
         }
@@ -705,7 +728,8 @@ mod tests {
                 host_id: "host-1".into(),
                 phase: PairingPhase::Hello as i32,
                 noise_message,
-                host_public_key: self.identity.public_key().to_vec(),
+                host_public_key: self.identity.public_key()[..32].to_vec(),
+                host_pq_public_key: self.identity.public_key()[32..].to_vec(),
                 host_fingerprint: if lie_about_fingerprint {
                     "00".repeat(32)
                 } else {
@@ -726,8 +750,9 @@ mod tests {
                 host_id: "host-1".into(),
                 phase: PairingPhase::Finish as i32,
                 device_id: request.device_id.clone(),
-                // Empty means "not reported"; the client verifies only when present.
-                device_public_key: Vec::new(),
+                device_public_key: self.session.remote_static().unwrap()[..32].to_vec(),
+                device_pq_public_key: self.session.remote_static().unwrap()[32..].to_vec(),
+                grant_id: "fixture-grant".into(),
                 device_token: request.device_token.clone(),
                 protocol_version: PROTOCOL_VERSION,
                 ..Default::default()
@@ -838,7 +863,7 @@ mod tests {
     }
 
     #[test]
-    fn full_pairing_flow_uses_noise_fingerprint() {
+    fn full_pairing_flow_uses_authenticated_hybrid_fingerprint() {
         let uri = uri();
         let identity = StaticIdentity::generate();
         let (mut client, hello) =
@@ -1056,14 +1081,15 @@ mod tests {
     }
 
     #[test]
-    fn completion_treats_an_empty_legacy_grant_identity_as_absent() {
+    fn completion_rejects_an_empty_grant_identity() {
         let uri = uri();
         let (mut client, mut host, finish) = flow_until_finish(&uri);
-        let response = host.finish_response(&finish);
-        assert!(response.grant_id.is_empty());
-        let completion = client.complete(&response).unwrap();
-        assert!(completion.grant_id.is_empty());
-        assert!(format!("{completion:?}").contains("<absent>"));
+        let mut response = host.finish_response(&finish);
+        response.grant_id.clear();
+        assert!(matches!(
+            client.complete(&response),
+            Err(PairingError::InvalidGrantId)
+        ));
     }
 
     #[test]
@@ -1093,7 +1119,7 @@ mod tests {
 
     #[test]
     fn valid_grant_identity_is_bounded_and_token_safe() {
-        assert!(is_valid_host_grant_id(""));
+        assert!(!is_valid_host_grant_id(""));
         assert!(is_valid_host_grant_id("grant_01HZX:alpha-1.beta"));
         assert!(is_valid_host_grant_id(&"a".repeat(MAX_HOST_GRANT_ID_BYTES)));
         assert!(!is_valid_host_grant_id(

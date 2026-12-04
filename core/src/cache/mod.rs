@@ -12,8 +12,6 @@ mod windows;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use chacha20poly1305::aead::{Aead, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::api::{HostInfo, OnlineStatus, PendingCommand, SessionSummary};
@@ -197,7 +195,7 @@ pub struct Cache {
     provenance: Option<CacheProvenance>,
     #[cfg(any(unix, windows))]
     revocation_only: bool,
-    key: [u8; 32],
+    key: zeroize::Zeroizing<[u8; 32]>,
     history_budget_bytes: u64,
 }
 
@@ -225,7 +223,7 @@ impl Cache {
     }
 
     pub(crate) fn has_key(&self, key: &[u8]) -> bool {
-        self.key == key
+        *self.key == key
     }
 
     /// Open the cache, rebuilding a cache that cannot be read with `key`.
@@ -294,7 +292,7 @@ impl Cache {
             provenance: None,
             #[cfg(any(unix, windows))]
             revocation_only: false,
-            key,
+            key: zeroize::Zeroizing::new(key),
             history_budget_bytes: HISTORY_CACHE_BYTES,
         };
         cache.initialize_schema()?;
@@ -313,7 +311,7 @@ impl Cache {
             provenance: None,
             #[cfg(any(unix, windows))]
             revocation_only: false,
-            key,
+            key: zeroize::Zeroizing::new(key),
             history_budget_bytes: HISTORY_CACHE_BYTES,
         };
         cache.initialize_schema()?;
@@ -328,7 +326,7 @@ impl Cache {
     /// payload; a failure means the cache key was lost or replaced and the
     /// payloads are unreadable.
     fn verify_key(&self) -> Result<(), CacheError> {
-        let tag = hex::encode(&crate::util::sha256(&self.key)[..16]);
+        let tag = hex::encode(&crate::util::sha256(self.key.as_slice())[..16]);
         let conn = self.conn.lock().expect("cache mutex");
         let stored: Option<String> = conn
             .query_row(
@@ -507,21 +505,10 @@ impl Cache {
     }
 
     fn seal(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, CacheError> {
-        let cipher =
-            ChaCha20Poly1305::new_from_slice(&self.key).map_err(|_| CacheError::InvalidKey)?;
-        let nonce_bytes = crate::util::random_bytes(CACHE_NONCE_LEN);
-        let nonce = Nonce::from_slice(&nonce_bytes);
-        let ciphertext = cipher
-            .encrypt(
-                nonce,
-                Payload {
-                    msg: plaintext,
-                    aad,
-                },
-            )
+        let (nonce, ciphertext) = whalerein_crypto::seal_local(&self.key, aad, plaintext)
             .map_err(|_| CacheError::Encryption)?;
         let mut sealed = Vec::with_capacity(CACHE_NONCE_LEN + ciphertext.len());
-        sealed.extend_from_slice(&nonce_bytes);
+        sealed.extend_from_slice(&nonce);
         sealed.extend_from_slice(&ciphertext);
         Ok(sealed)
     }
@@ -530,17 +517,8 @@ impl Cache {
         if blob.len() <= CACHE_NONCE_LEN {
             return Err(CacheError::Corrupt);
         }
-        let cipher =
-            ChaCha20Poly1305::new_from_slice(&self.key).map_err(|_| CacheError::InvalidKey)?;
         let (nonce, ciphertext) = blob.split_at(CACHE_NONCE_LEN);
-        cipher
-            .decrypt(
-                Nonce::from_slice(nonce),
-                Payload {
-                    msg: ciphertext,
-                    aad,
-                },
-            )
+        whalerein_crypto::open_local(&self.key, aad, nonce, ciphertext)
             .map_err(|_| CacheError::Corrupt)
     }
 
@@ -868,7 +846,7 @@ impl Cache {
             conn: Mutex::new(conn),
             provenance: Some(provenance),
             revocation_only: true,
-            key,
+            key: zeroize::Zeroizing::new(key),
             history_budget_bytes: HISTORY_CACHE_BYTES,
         })
     }
@@ -922,7 +900,7 @@ impl Cache {
     /// Release the file handle without discarding the durable pending journal.
     #[cfg(windows)]
     pub(crate) fn release_for_revocation(&self) -> Result<(), CacheError> {
-        let replacement = Self::open_in_memory(self.key)?
+        let replacement = Self::open_in_memory(*self.key)?
             .conn
             .into_inner()
             .map_err(|_| CacheError::Database)?;
@@ -970,7 +948,7 @@ impl Cache {
             conn: Mutex::new(conn),
             provenance: None,
             revocation_only: true,
-            key,
+            key: zeroize::Zeroizing::new(key),
             history_budget_bytes: HISTORY_CACHE_BYTES,
         };
         let provenance = cache.capture_provenance(path).ok_or(CacheError::Corrupt)?;

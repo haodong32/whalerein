@@ -138,7 +138,7 @@ func TestCloudDevicePairingValidatesScopeBeforeNoise(t *testing.T) {
 		t.Fatal(err)
 	}
 	scope := deviceClaim.scope
-	if scope == nil || scope.OperationID != a.OperationId || !bytes.Equal(scope.HostKey, req.HostNoisePublicKey) ||
+	if scope == nil || scope.OperationID != a.OperationId || !bytes.Equal(scope.HostKey, req.HostPqPublicKey) ||
 		!bytes.Equal(scope.DeviceKey, a.DevicePublicKeys[0]) {
 		t.Fatal("Noise scope lost identity bindings")
 	}

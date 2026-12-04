@@ -74,14 +74,10 @@ async fn invitation_requests_are_signed_by_the_host_key() {
     let signature = STANDARD
         .decode(value["signature"].as_str().unwrap())
         .unwrap();
-    let key =
-        ed25519_dalek::VerifyingKey::from_bytes(&identity.authorization_public_key()).unwrap();
-    use ed25519_dalek::Verifier as _;
-    key.verify(
-        message.as_bytes(),
-        &ed25519_dalek::Signature::from_slice(&signature).unwrap(),
-    )
-    .unwrap();
+    let pq = STANDARD
+        .decode(value["pqSignature"].as_str().unwrap())
+        .unwrap();
+    verify_hybrid(&identity, message.as_bytes(), &[signature, pq].concat());
 }
 
 #[tokio::test]
@@ -161,16 +157,10 @@ async fn relay_objects_are_fetched_with_a_host_signature() {
     let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(signature)
         .unwrap();
-    let message =
-        format!("whalerein/v1/relay|object|6|0123456789abcdef0123456789abcdef|{signed_at}");
-    use ed25519_dalek::Verifier as _;
-    ed25519_dalek::VerifyingKey::from_bytes(&identity.authorization_public_key())
-        .unwrap()
-        .verify(
-            message.as_bytes(),
-            &ed25519_dalek::Signature::from_slice(&signature).unwrap(),
-        )
-        .unwrap();
+    let message = format!(
+        "whalerein/v1/host-auth|relay|object|6|0123456789abcdef0123456789abcdef|{signed_at}"
+    );
+    verify_hybrid(&identity, message.as_bytes(), &signature);
 }
 
 #[tokio::test]
@@ -223,16 +213,10 @@ async fn verify_attachment_object_uses_the_host_object_signature() {
     let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(signature)
         .unwrap();
-    let message =
-        format!("whalerein/v1/relay|object|6|0123456789abcdef0123456789abcdef|{signed_at}");
-    use ed25519_dalek::Verifier as _;
-    ed25519_dalek::VerifyingKey::from_bytes(&identity.authorization_public_key())
-        .unwrap()
-        .verify(
-            message.as_bytes(),
-            &ed25519_dalek::Signature::from_slice(&signature).unwrap(),
-        )
-        .unwrap();
+    let message = format!(
+        "whalerein/v1/host-auth|relay|object|6|0123456789abcdef0123456789abcdef|{signed_at}"
+    );
+    verify_hybrid(&identity, message.as_bytes(), &signature);
 }
 
 #[tokio::test]
@@ -343,15 +327,8 @@ async fn fence_request_carries_epoch_scope_and_a_host_signature() {
     let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(value["signature"].as_str().unwrap())
         .unwrap();
-    let message = format!("whalerein/v1/relay|fence|host-1|session-1|{signed_at}");
-    use ed25519_dalek::Verifier as _;
-    ed25519_dalek::VerifyingKey::from_bytes(&identity.authorization_public_key())
-        .unwrap()
-        .verify(
-            message.as_bytes(),
-            &ed25519_dalek::Signature::from_slice(&signature).unwrap(),
-        )
-        .unwrap();
+    let message = format!("whalerein/v1/host-auth|relay|fence|host-1|session-1|{signed_at}");
+    verify_hybrid(&identity, message.as_bytes(), &signature);
 }
 
 #[tokio::test]
@@ -829,4 +806,11 @@ async fn attachment_object_upload_rejects_a_short_part_manifest() {
         .await
         .unwrap_err();
     assert!(matches!(error, AccessError::InvalidBody));
+}
+
+fn verify_hybrid(identity: &HostIdentity, message: &[u8], proof: &[u8]) {
+    let public =
+        whalerein_crypto::HybridPublicKey::try_from(identity.public_key().as_slice()).unwrap();
+    let signature = whalerein_crypto::HybridSignature::try_from(proof).unwrap();
+    public.verify(message, &signature).unwrap();
 }

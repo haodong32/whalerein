@@ -37,7 +37,7 @@ pub(crate) fn client_config(
         None => system_verifier(provider.clone(), platform_roots)?,
     };
     let mut config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|_| AccessError::protocol("invalid TLS protocol versions"))?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
@@ -46,15 +46,11 @@ pub(crate) fn client_config(
     Ok(Arc::new(config))
 }
 
-/// Keep the process-wide ring provider shared with HTTPS; a host application
-/// may already have installed its own provider before Core opens.
+/// TLS peer agreement is limited to the v1 hybrid group.
 fn crypto_provider() -> Arc<CryptoProvider> {
-    if CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
-    CryptoProvider::get_default()
-        .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()))
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    Arc::new(provider)
 }
 
 /// Explicit CA mode: the bundle is the complete trust set.

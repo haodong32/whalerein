@@ -14,15 +14,13 @@
 //! envelope. Everything a cache hit needs (payload reference, nonce, frame
 //! sizes, plaintext digest and byte counts) travels in the metadata blob.
 
-use chacha20poly1305::aead::{Aead, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce};
 use prost::Message as _;
-use sha2::Digest as _;
+use whalerein_crypto::{open_local, seal_local};
+use zeroize::{Zeroize, Zeroizing};
 
 use super::crypto::HostIdentity;
 
 /// Domain separating the attachment object cache from every other identity use.
-const KEY_DOMAIN: &[u8] = b"whalerein/hub/attachment-object/v1";
 /// Domain and version of one sealed key envelope.
 const SEAL_AAD_PREFIX: &str = "whalerein/hub/attachment-object/v1";
 const SEAL_VERSION: u8 = 1;
@@ -40,14 +38,6 @@ pub enum ObjectCacheError {
     Authentication,
 }
 
-/// Derive the cache sealing key from the durable Host private key.
-fn sealing_key(identity: &HostIdentity) -> [u8; 32] {
-    let mut hasher = sha2::Sha256::new();
-    sha2::Digest::update(&mut hasher, KEY_DOMAIN);
-    sha2::Digest::update(&mut hasher, identity.private_key());
-    hasher.finalize().into()
-}
-
 /// Bind the sealed key to its exact cache key.
 fn seal_aad(cache_key: &str) -> Vec<u8> {
     format!("{SEAL_AAD_PREFIX}|{cache_key}").into_bytes()
@@ -55,17 +45,7 @@ fn seal_aad(cache_key: &str) -> Vec<u8> {
 
 /// Seal one 32-byte object key for durable storage.
 pub fn seal_key(identity: &HostIdentity, cache_key: &str, key: &[u8; 32]) -> Vec<u8> {
-    let cipher = ChaCha20Poly1305::new((&sealing_key(identity)).into());
-    let mut nonce = [0u8; NONCE_LEN];
-    crate::util::fill_random(&mut nonce);
-    let ciphertext = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: key,
-                aad: &seal_aad(cache_key),
-            },
-        )
+    let (nonce, ciphertext) = seal_local(identity.local_seal_key(), &seal_aad(cache_key), key)
         .expect("attachment key encrypt");
     let mut sealed = Vec::with_capacity(1 + NONCE_LEN + ciphertext.len());
     sealed.push(SEAL_VERSION);
@@ -83,17 +63,17 @@ pub fn open_key(
     if sealed.len() != 1 + NONCE_LEN + 32 + 16 || sealed[0] != SEAL_VERSION {
         return Err(ObjectCacheError::Malformed);
     }
-    let cipher = ChaCha20Poly1305::new((&sealing_key(identity)).into());
-    let plaintext = cipher
-        .decrypt(
-            Nonce::from_slice(&sealed[1..1 + NONCE_LEN]),
-            Payload {
-                msg: &sealed[1 + NONCE_LEN..],
-                aad: &seal_aad(cache_key),
-            },
+    let plaintext = Zeroizing::new(
+        open_local(
+            identity.local_seal_key(),
+            &seal_aad(cache_key),
+            &sealed[1..1 + NONCE_LEN],
+            &sealed[1 + NONCE_LEN..],
         )
-        .map_err(|_| ObjectCacheError::Authentication)?;
+        .map_err(|_| ObjectCacheError::Authentication)?,
+    );
     plaintext
+        .as_slice()
         .try_into()
         .map_err(|_| ObjectCacheError::Malformed)
 }
@@ -108,7 +88,7 @@ fn stored_plaintext(
     let mut stored = metadata.clone();
     stored.session = None;
     if let Some(object) = stored.object.as_mut() {
-        object.key.clear();
+        object.key.zeroize();
     } else {
         return Err(ObjectCacheError::Malformed);
     }
@@ -127,19 +107,13 @@ pub fn seal_metadata(
     object_id: &str,
     metadata: &whalerein_proto::AttachmentMetadata,
 ) -> Result<Vec<u8>, ObjectCacheError> {
-    let plaintext = stored_plaintext(metadata)?;
-    let cipher = ChaCha20Poly1305::new((&sealing_key(identity)).into());
-    let mut nonce = [0u8; NONCE_LEN];
-    crate::util::fill_random(&mut nonce);
-    let ciphertext = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce),
-            Payload {
-                msg: &plaintext,
-                aad: &metadata_aad(cache_key, object_id),
-            },
-        )
-        .map_err(|_| ObjectCacheError::Authentication)?;
+    let plaintext = Zeroizing::new(stored_plaintext(metadata)?);
+    let (nonce, ciphertext) = seal_local(
+        identity.local_seal_key(),
+        &metadata_aad(cache_key, object_id),
+        &plaintext,
+    )
+    .map_err(|_| ObjectCacheError::Authentication)?;
     let mut sealed = Vec::with_capacity(1 + NONCE_LEN + ciphertext.len());
     sealed.push(SEAL_VERSION);
     sealed.extend_from_slice(&nonce);
@@ -158,16 +132,15 @@ pub fn open_metadata(
     if sealed.len() <= 1 + NONCE_LEN || sealed[0] != SEAL_VERSION {
         return Err(ObjectCacheError::Malformed);
     }
-    let cipher = ChaCha20Poly1305::new((&sealing_key(identity)).into());
-    let plaintext = cipher
-        .decrypt(
-            Nonce::from_slice(&sealed[1..1 + NONCE_LEN]),
-            Payload {
-                msg: &sealed[1 + NONCE_LEN..],
-                aad: &metadata_aad(cache_key, object_id),
-            },
+    let plaintext = Zeroizing::new(
+        open_local(
+            identity.local_seal_key(),
+            &metadata_aad(cache_key, object_id),
+            &sealed[1..1 + NONCE_LEN],
+            &sealed[1 + NONCE_LEN..],
         )
-        .map_err(|_| ObjectCacheError::Authentication)?;
+        .map_err(|_| ObjectCacheError::Authentication)?,
+    );
     let mut metadata = whalerein_proto::AttachmentMetadata::decode(plaintext.as_slice())
         .map_err(|_| ObjectCacheError::Malformed)?;
     let object = metadata

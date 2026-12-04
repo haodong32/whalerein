@@ -3,7 +3,7 @@
 WhaleRein remotely operates local coding-agent sessions (DSH and Codex): session
 queries, live output, messages, tool approvals, interruption, and recovery.
 Clients (CLI, iOS, Android) share Rust Core and connect through Access and
-Mosquitto to a local Host (WhaleRein Hub or the direct DSH Host connector).
+Mosquitto to a local WhaleRein Hub Host.
 
 ## Components
 
@@ -28,7 +28,6 @@ flowchart LR
 | CLI | `apps/cli/` | [Arguments, dispatch, output](architecture/cli.md) |
 | Mobile | `apps/ios/`, `apps/android/`, `apps/mobile-bindings/` | [iOS guide](ios.md) |
 | Access | `access/` | [Authorization, persistence, relay](architecture/access.md) |
-| Direct DSH Host | `host/dsh/`, `host/runtime/` | [Direct DSH connector](architecture/dsh-plugin.md#direct-dsh-host-connector) |
 | Benchmark observation | `contracts/latency/` | [Boundaries, outlets, joins](architecture/latency-observation.md) |
 
 Core is self-contained Rust. Clients provide a `SecretStore` and can register
@@ -62,7 +61,7 @@ Event:   Host --MQTT--> Access --MQTT device topic--> Core
 Preview: Host --MQTT QoS 0 device live topic--> Core
 ```
 
-After pairing, Noise handshakes and session queries use the MQTT 5 query lane;
+After pairing, hybrid SIGMA-I handshakes and session queries use the MQTT 5 query lane;
 durable commands still use `POST /v1/hosts/{host_id}/requests` with the exact
 `POST /v1/requests/{request_id}/heartbeat` and an authoritative result read by
 `request_id`. Session operations have no separate HTTP routes, and the retired
@@ -93,10 +92,12 @@ unconfirmed outcome. `host_offline`, `rejected`, `succeeded`, and `failed` are f
 
 ## Security and recovery
 
-Core and the Host use Noise XX with X25519, ChaCha20-Poly1305, and SHA-256.
-Pairing confirms the host fingerprint from the Noise key. Each reconnect creates
-a fresh channel. Access and the broker see routing metadata, not application plaintext.
-Public HTTPS and MQTT require TLS.
+Core and Hub share `crates/whalerein-crypto` for hybrid identities,
+SIGMA-I, records, replay windows and attachment STREAM framing. Protocol v1
+uses ephemeral X25519 and ML-KEM-768, with Ed25519 and ML-DSA-65
+authentication. Pairing confirms the fingerprint of the authenticated hybrid
+Host identity. Access and the broker observe routing metadata. Public HTTPS
+and MQTT negotiate TLS 1.3 with `X25519MLKEM768`.
 
 Access commits revocation before disconnecting the device and notifying hosts.
 A reconnecting host waits for revocation replay before accepting new channels.
@@ -109,8 +110,7 @@ replaces the cache with a snapshot. Offline operation is read-only.
 ## Deployment
 
 The [Compose stack](../deploy/README.md) runs Access, PostgreSQL 18, and Mosquitto 2.1.4
-with loopback plaintext development ports. Hub (or the direct DSH Host) runs on
-the agent host. Production TLS must be configured separately; clients use advertised endpoints.
+with loopback plaintext development ports. Hub runs on the agent host. Production TLS must be configured separately; clients use advertised endpoints.
 
 ## Access operating modes
 

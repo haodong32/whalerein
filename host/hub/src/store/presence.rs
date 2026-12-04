@@ -52,6 +52,32 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> StoreResult<()> {
     Ok(())
 }
 
+pub(super) fn migrate_hybrid_claims(tx: &Transaction<'_>) -> StoreResult<()> {
+    tx.execute_batch(
+        "
+        CREATE TABLE standalone_claims_pq (
+            authority TEXT NOT NULL,
+            claim_id TEXT NOT NULL,
+            device_id TEXT NOT NULL,
+            public_key BLOB NOT NULL CHECK(length(public_key) = 1984),
+            auth_hash BLOB NOT NULL CHECK(length(auth_hash) = 32),
+            finish_hash BLOB NOT NULL CHECK(length(finish_hash) = 32),
+            token_hash TEXT NOT NULL,
+            display_name TEXT NOT NULL,
+            platform TEXT NOT NULL,
+            expires_at INTEGER NOT NULL,
+            state INTEGER NOT NULL,
+            grant_id TEXT NOT NULL DEFAULT '',
+            grant_generation INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (authority, claim_id),
+            UNIQUE (authority, token_hash)
+        );
+        CREATE INDEX standalone_claim_pq_expiry ON standalone_claims_pq(authority, expires_at);
+        ",
+    )?;
+    Ok(())
+}
+
 pub(crate) fn device_metadata(device_id: &str, name: &str, platform: &str) -> (String, String) {
     let platform = if platform.trim().is_empty() {
         "Device".into()
@@ -156,7 +182,7 @@ impl Store {
         claim: &StandaloneClaim,
     ) -> StoreResult<bool> {
         let changed = self.lock().execute(
-            "INSERT INTO standalone_claims
+            "INSERT INTO standalone_claims_pq
                 (authority, claim_id, device_id, public_key, auth_hash, finish_hash, token_hash,
                  display_name, platform, expires_at, state)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
@@ -184,7 +210,7 @@ impl Store {
         claim_id: &str,
     ) -> StoreResult<Option<StandaloneClaim>> {
         Ok(self.lock().query_row(
-            &format!("SELECT {CLAIM_COLUMNS} FROM standalone_claims WHERE authority = ?1 AND claim_id = ?2"),
+            &format!("SELECT {CLAIM_COLUMNS} FROM standalone_claims_pq WHERE authority = ?1 AND claim_id = ?2"),
             params![authority, claim_id],
             read_claim,
         ).optional()?)
@@ -197,7 +223,7 @@ impl Store {
     ) -> StoreResult<Vec<StandaloneClaim>> {
         let conn = self.lock();
         let mut query = conn.prepare(&format!(
-            "SELECT {CLAIM_COLUMNS} FROM standalone_claims WHERE authority = ?1 AND expires_at > ?2 AND state = ?3 ORDER BY expires_at, claim_id"))?;
+            "SELECT {CLAIM_COLUMNS} FROM standalone_claims_pq WHERE authority = ?1 AND expires_at > ?2 AND state = ?3 ORDER BY expires_at, claim_id"))?;
         let rows = query.query_map(
             params![authority, now, PairingClaimStatus::PendingApproval as i32],
             read_claim,
@@ -207,7 +233,7 @@ impl Store {
 
     pub(crate) fn prune_standalone_claims(&self, authority: &str, now: i64) -> StoreResult<()> {
         self.lock().execute(
-            "DELETE FROM standalone_claims WHERE authority = ?1 AND expires_at <= ?2",
+            "DELETE FROM standalone_claims_pq WHERE authority = ?1 AND expires_at <= ?2",
             params![authority, now],
         )?;
         Ok(())
@@ -231,15 +257,15 @@ impl Store {
             String::new()
         };
         let changed = self.lock().execute(
-            "UPDATE standalone_claims SET state = ?3, grant_id = ?4
+            "UPDATE standalone_claims_pq SET state = ?3, grant_id = ?4
              WHERE authority = ?1 AND claim_id = ?2 AND expires_at > ?5 AND state = ?6
                AND (?3 != ?7 OR (
                  NOT EXISTS (SELECT 1 FROM grants existing
-                   WHERE existing.authority = standalone_claims.authority
-                     AND existing.device_id = standalone_claims.device_id AND existing.revoked_at IS NULL)
-                 AND NOT EXISTS (SELECT 1 FROM standalone_claims other
-                   WHERE other.authority = standalone_claims.authority
-                     AND other.device_id = standalone_claims.device_id
+                   WHERE existing.authority = standalone_claims_pq.authority
+                     AND existing.device_id = standalone_claims_pq.device_id AND existing.revoked_at IS NULL)
+                 AND NOT EXISTS (SELECT 1 FROM standalone_claims_pq other
+                   WHERE other.authority = standalone_claims_pq.authority
+                     AND other.device_id = standalone_claims_pq.device_id
                      AND other.state = ?7 AND other.expires_at > ?5)
                ))",
             params![
@@ -275,7 +301,7 @@ impl Store {
         }
         let state = tx
             .query_row(
-                "SELECT state, grant_generation FROM standalone_claims
+                "SELECT state, grant_generation FROM standalone_claims_pq
              WHERE authority = ?1 AND claim_id = ?2 AND expires_at > ?3",
                 params![authority, claim.claim_id, now],
                 |row| Ok((row.get::<_, i32>(0)?, row.get::<_, i64>(1)?)),
@@ -332,7 +358,7 @@ impl Store {
             params![authority, claim.device_id, generation, now],
         ).map_err(StoreError::from)?;
         tx.execute(
-            "UPDATE standalone_claims SET state = ?3, grant_generation = ?4 WHERE authority = ?1 AND claim_id = ?2",
+            "UPDATE standalone_claims_pq SET state = ?3, grant_generation = ?4 WHERE authority = ?1 AND claim_id = ?2",
             params![
                 authority,
                 claim.claim_id,
@@ -482,7 +508,7 @@ mod tests {
         for (table, columns) in [
             ("grants", &["display_name", "platform", "last_activity"][..]),
             (
-                "standalone_claims",
+                "standalone_claims_pq",
                 &[
                     "state",
                     "grant_id",
@@ -536,7 +562,7 @@ mod tests {
         let claim = StandaloneClaim {
             claim_id: "fixture-claim".into(),
             device_id: "fixture-device".into(),
-            public_key: vec![1; 32],
+            public_key: vec![1; whalerein_crypto::HYBRID_PUBLIC_KEY_LEN],
             auth_hash: vec![2; 32],
             finish_hash: vec![3; 32],
             token_hash: "fixture-token-hash".into(),

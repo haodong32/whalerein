@@ -78,7 +78,7 @@ cli_error_code() {
 }
 
 local_claim_committed() {
-    [ "$(host_pairing_sql 'SELECT state FROM standalone_claims WHERE claim_id=?' "$1")" = 3 ]
+    [ "$(host_pairing_sql 'SELECT state FROM standalone_claims_pq WHERE claim_id=?' "$1")" = 3 ]
 }
 
 old_revocation_delivered() {
@@ -159,14 +159,14 @@ scenario_pairing() {
     wait_until 20 "recoverable proved claim" owner_pending_claim >/dev/null || die "missing recoverable claim"
     claim=$(owner_pending_claim)
     owner_command "{\"action\":\"disconnect_and_approve\",\"claim_id\":\"$claim\"}"
-    [ "$(host_pairing_sql 'SELECT state FROM standalone_claims WHERE claim_id=?' "$claim")" = 2 ] ||
+    [ "$(host_pairing_sql 'SELECT state FROM standalone_claims_pq WHERE claim_id=?' "$claim")" = 2 ] ||
         die "approval did not survive while the relay was disconnected"
     [ "$(access_sql 'SELECT count(*) FROM grants')" = 0 ] || die "Access committed while the relay was disconnected"
     owner_command '{"action":"resume_relay"}'
     expect_pair_exit a 2 0
     local_claim_committed "$claim" || die "the original claim did not commit"
     device=$(device_id a)
-    g1=$(host_pairing_sql 'SELECT grant_id FROM standalone_claims WHERE claim_id=?' "$claim")
+    g1=$(host_pairing_sql 'SELECT grant_id FROM standalone_claims_pq WHERE claim_id=?' "$claim")
     [ -n "$g1" ] && [ "$(access_sql 'SELECT grant_generation FROM grants WHERE revoked_at IS NULL')" = 1 ] ||
         die "generation one did not activate"
     record_pairing_check "PAIRING_RECOVERED exit=0 same_claim=1 generation=1"
@@ -188,7 +188,7 @@ scenario_pairing() {
     owner_command "{\"action\":\"decide\",\"claim_id\":\"$claim\",\"approve\":true}"
     expect_pair_exit a 3 0
     [ "$(device_id a)" = "$device" ] || die "re-pair changed the Device identity"
-    g2=$(host_pairing_sql 'SELECT grant_id FROM standalone_claims WHERE claim_id=?' "$claim")
+    g2=$(host_pairing_sql 'SELECT grant_id FROM standalone_claims_pq WHERE claim_id=?' "$claim")
     [ -n "$g2" ] && [ "$g1" != "$g2" ] || die "re-pair did not allocate a new grant"
     [ "$(access_sql 'SELECT grant_generation FROM grants WHERE revoked_at IS NULL')" = 2 ] ||
         die "generation two did not activate"

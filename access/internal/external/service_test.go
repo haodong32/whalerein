@@ -93,7 +93,7 @@ func (f *fakeStore) EnrollHost(_ context.Context, operation store.ExternalOperat
 		}
 		existing.EnrollmentRevision = operation.EnrollmentRevision
 		existing.HostSigningPublicKey = enrollment.HostSigningPublicKey
-		existing.HostNoisePublicKey = enrollment.HostNoisePublicKey
+		existing.HostPqPublicKey = enrollment.HostPqPublicKey
 		existing.OperationID = operation.OperationID
 		existing.State = "enrollment_pending"
 		existing.DisabledAt = nil
@@ -409,7 +409,7 @@ func TestEnrollHostRejectsAConflictingPayload(t *testing.T) {
 		OperationId:          request.GetOperationId(),
 		HostId:               request.GetHostId(),
 		HostSigningPublicKey: request.GetHostSigningPublicKey(),
-		HostNoisePublicKey:   replacement,
+		HostPqPublicKey:      replacement,
 	}
 	changed.ProofSignature = ed25519.Sign(h.data.signingKey,
 		[]byte(ProofInput(auth, changed.GetOperationId(), changed.GetHostSigningPublicKey())))

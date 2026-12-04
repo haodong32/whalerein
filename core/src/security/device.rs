@@ -6,12 +6,14 @@ use super::{
     keys, load_device_identity, store_device_identity, SecretStore, SecurityError, StaticIdentity,
 };
 use serde::{Deserialize, Serialize};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 struct StoredIdentity {
+    #[zeroize(skip)]
     device_id: String,
-    private_key: [u8; 32],
+    identity_seed: [u8; 32],
 }
 
 pub struct DeviceIdentity {
@@ -22,7 +24,7 @@ pub struct DeviceIdentity {
 fn storage_key(profile: &Path) -> Result<String, SecurityError> {
     let canonical = std::fs::canonicalize(profile).map_err(|_| SecurityError::InvalidState)?;
     Ok(format!(
-        "whalerein:v2:identity:{}",
+        "whalerein:pq-v1:identity:{}",
         crate::util::sha256_hex(canonical.to_string_lossy().as_bytes())
     ))
 }
@@ -33,12 +35,12 @@ pub(crate) fn existing_device_id(
 ) -> Result<Option<String>, SecurityError> {
     match secrets.load(&storage_key(profile)?)? {
         Some(bytes) => {
-            let stored: StoredIdentity =
-                serde_json::from_slice(&bytes).map_err(|_| SecurityError::InvalidKey)?;
+            let stored: StoredIdentity = serde_json::from_slice(&Zeroizing::new(bytes))
+                .map_err(|_| SecurityError::InvalidKey)?;
             if stored.device_id.is_empty() {
                 return Err(SecurityError::InvalidKey);
             }
-            Ok(Some(stored.device_id))
+            Ok(Some(stored.device_id.clone()))
         }
         None => Ok(None),
     }
@@ -51,14 +53,15 @@ pub fn load_or_create(
 ) -> Result<DeviceIdentity, SecurityError> {
     let slot = storage_key(profile)?;
     if let Some(bytes) = secrets.load(&slot)? {
-        let stored: StoredIdentity =
-            serde_json::from_slice(&bytes).map_err(|_| SecurityError::InvalidKey)?;
-        if stored.device_id.is_empty() || legacy_id.is_some_and(|id| id != stored.device_id) {
+        let stored: StoredIdentity = serde_json::from_slice(&Zeroizing::new(bytes))
+            .map_err(|_| SecurityError::InvalidKey)?;
+        if stored.device_id.is_empty() || legacy_id.is_some_and(|id| id != stored.device_id.clone())
+        {
             return Err(SecurityError::InvalidKey);
         }
         let identity = DeviceIdentity {
-            device_id: stored.device_id,
-            key: StaticIdentity::from_private_key(&stored.private_key)?,
+            device_id: stored.device_id.clone(),
+            key: StaticIdentity::from_private_key(&stored.identity_seed)?,
         };
         return Ok(identity);
     }
@@ -71,11 +74,11 @@ pub fn load_or_create(
     };
     let stored = StoredIdentity {
         device_id: device_id.clone(),
-        private_key: *key.private_key(),
+        identity_seed: *key.private_key(),
     };
     let bytes = serde_json::to_vec(&stored).map_err(|_| SecurityError::InvalidKey)?;
     // This one durable record is committed before any pairing request is sent.
-    secrets.save(&slot, &bytes)?;
+    secrets.save(&slot, &Zeroizing::new(bytes))?;
     store_device_identity(secrets, &device_id, &key)?;
     Ok(DeviceIdentity { device_id, key })
 }
@@ -90,19 +93,19 @@ pub fn replace_key(
     let slot = storage_key(profile)?;
     let bytes = secrets.load(&slot)?.ok_or(SecurityError::InvalidKey)?;
     let stored: StoredIdentity =
-        serde_json::from_slice(&bytes).map_err(|_| SecurityError::InvalidKey)?;
+        serde_json::from_slice(&Zeroizing::new(bytes)).map_err(|_| SecurityError::InvalidKey)?;
     if stored.device_id.is_empty() {
         return Err(SecurityError::InvalidKey);
     }
     let next = StoredIdentity {
         device_id: stored.device_id.clone(),
-        private_key: *key.private_key(),
+        identity_seed: *key.private_key(),
     };
     let encoded = serde_json::to_vec(&next).map_err(|_| SecurityError::InvalidKey)?;
-    secrets.save(&slot, &encoded)?;
+    secrets.save(&slot, &Zeroizing::new(encoded))?;
     store_device_identity(secrets, &next.device_id, key)?;
     Ok(DeviceIdentity {
-        device_id: next.device_id,
+        device_id: next.device_id.clone(),
         key: StaticIdentity::from_private_key(key.private_key())?,
     })
 }
@@ -111,10 +114,10 @@ pub fn forget(secrets: &Arc<dyn SecretStore>, profile: &Path) -> Result<(), Secu
     let slot = storage_key(profile)?;
     if let Some(bytes) = secrets.load(&slot)? {
         if let Ok(stored) = serde_json::from_slice::<StoredIdentity>(&bytes) {
-            secrets.delete(&keys::device_private_key(&stored.device_id))?;
-            secrets.delete(&keys::device_token(&stored.device_id))?;
-            secrets.delete(&keys::pending_pairing(&stored.device_id))?;
-            secrets.delete(&keys::pairing_history(&stored.device_id))?;
+            secrets.delete(&keys::device_private_key(&stored.device_id.clone()))?;
+            secrets.delete(&keys::device_token(&stored.device_id.clone()))?;
+            secrets.delete(&keys::pending_pairing(&stored.device_id.clone()))?;
+            secrets.delete(&keys::pairing_history(&stored.device_id.clone()))?;
         }
     }
     secrets.delete(&slot)?;

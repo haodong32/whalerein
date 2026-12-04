@@ -24,7 +24,7 @@ use crate::store::{GrantRow, InvitationRow, Store};
 use crate::types::{DeviceId, Rights, ServiceMode};
 use crate::util::{constant_time_eq, now_unix_ms, random_hex};
 
-const KEY_DOMAIN: &str = "whalerein/hub/device-key/v1";
+const KEY_DOMAIN: &str = "whalerein/fingerprint/v1";
 const PAIRING_DOMAIN: &str = "whalerein/hub/pairing/v1";
 
 /// A digest of a device public key. Private key material never enters the Hub.
@@ -36,7 +36,6 @@ impl PublicKeyRef {
     pub fn from_public_key(public_key: &[u8]) -> Self {
         let mut hasher = Sha256::new();
         hasher.update(KEY_DOMAIN.as_bytes());
-        hasher.update([0u8]);
         hasher.update(public_key);
         Self(hasher.finalize().into())
     }

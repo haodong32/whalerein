@@ -279,7 +279,7 @@ func (s *Service) EnrollHost(ctx context.Context, request *whalereinv1.HostEnrol
 		WorkspaceID:          auth.GetWorkspaceId(),
 		EnrollmentRevision:   revision,
 		HostSigningPublicKey: request.GetHostSigningPublicKey(),
-		HostNoisePublicKey:   request.GetHostNoisePublicKey(),
+		HostPqPublicKey:      request.GetHostPqPublicKey(),
 		State:                "enrollment_pending",
 	}
 	recording, credential, committed, err := s.store.EnrollHost(ctx, operation, enrollment)
@@ -319,7 +319,7 @@ func enrollmentStatus(enrollment store.ExternalEnrollment) *whalereinv1.HostEnro
 		State:                        enrollmentState(enrollment.State),
 		OperationId:                  enrollment.OperationID,
 		HostSigningPublicKey:         enrollment.HostSigningPublicKey,
-		HostNoisePublicKey:           enrollment.HostNoisePublicKey,
+		HostPqPublicKey:              enrollment.HostPqPublicKey,
 		CurrentCredentialOperationId: enrollment.CurrentCredentialOperationID,
 		CredentialGeneration:         enrollment.CredentialGeneration,
 		RemovalState:                 removalState(enrollment),

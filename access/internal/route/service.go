@@ -15,6 +15,7 @@ import (
 
 	"github.com/whalerein/whalerein/access/internal/control"
 	"github.com/whalerein/whalerein/access/internal/store"
+	"github.com/whalerein/whalerein/crypto/identity"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/proto/v1/routeproof"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -61,6 +62,57 @@ func readySummary(ready *whalereinv1.HostReady) routeproof.Summary {
 	}
 }
 
+func readySignature(ready *whalereinv1.HostReady) []byte {
+	return identity.Signature(ready.GetRouteSignature(), ready.GetRoutePqSignature())
+}
+
+// VerifyReady verifies the readiness proof before the broker changes presence
+// or records the identity. Managed hosts must use the enrolled identity pair.
+func (s *Service) VerifyReady(ctx context.Context, hostID string, ready *whalereinv1.HostReady) error {
+	if ready.GetHostId() != hostID {
+		return errors.New("route: HostReady host identity changed")
+	}
+	if ready.GetConnectedAtUnixMs() != ready.GetRouteSignedAtUnixMs() {
+		return errors.New("route: readiness publication time differs from signed time")
+	}
+	signedAt := time.UnixMilli(ready.GetRouteSignedAtUnixMs()).UTC()
+	now := s.clock()
+	if signedAt.Before(now.Add(-2*time.Minute)) || signedAt.After(now.Add(time.Minute)) {
+		return errors.New("route: readiness proof outside the accepted clock window")
+	}
+	ed, pq := ready.GetIdentityEd25519PublicKey(), ready.GetIdentityPqPublicKey()
+	service, environment := ready.GetRouteService(), ready.GetRouteEnvironment()
+	nodeID, incarnation := s.NodeID, s.Incarnation
+	if s.Control == nil {
+		if ready.GetRouteGeneration() != 0 || ready.GetRouteChallenge() != "" || service != "" || environment != "" {
+			return errors.New("route: invalid standalone readiness scope")
+		}
+		nodeID, incarnation = "", ""
+	} else {
+		if s.Enrollments == nil || ready.GetRouteGeneration() == 0 || service == "" || environment == "" {
+			return errors.New("route: incomplete managed readiness")
+		}
+		enrollment, err := s.Enrollments.Enrollment(ctx, hostID)
+		if err != nil {
+			return fmt.Errorf("route: enrollment: %w", err)
+		}
+		if enrollment.DisabledAt != nil ||
+			!bytes.Equal(enrollment.HostSigningPublicKey, ed) ||
+			!bytes.Equal(enrollment.HostPqPublicKey, pq) {
+			return errors.New("route: announced keys do not match an active enrollment")
+		}
+	}
+	verify := routeproof.Verify
+	if ready.GetRouteClosing() {
+		verify = routeproof.VerifyClosing
+	}
+	if !verify(ed, service, environment, hostID, nodeID, incarnation, ready.GetRouteChallenge(),
+		ready.GetRouteGeneration(), pq, signedAt, readySummary(ready), readySignature(ready)) {
+		return errors.New("route: readiness proof is invalid")
+	}
+	return nil
+}
+
 func (s *Service) clock() time.Time {
 	if s.Now != nil {
 		return s.Now().UTC()
@@ -92,8 +144,8 @@ func (s *Service) Attach(ctx context.Context, hostID string, ready *whalereinv1.
 	if enrollment.DisabledAt != nil {
 		return errors.New("route: enrollment is disabled")
 	}
-	if !bytes.Equal(enrollment.HostSigningPublicKey, ready.GetRouteSigningPublicKey()) ||
-		!bytes.Equal(enrollment.HostNoisePublicKey, ready.GetRouteNoisePublicKey()) {
+	if !bytes.Equal(enrollment.HostSigningPublicKey, ready.GetIdentityEd25519PublicKey()) ||
+		!bytes.Equal(enrollment.HostPqPublicKey, ready.GetIdentityPqPublicKey()) {
 		return errors.New("route: announced keys do not match the enrollment")
 	}
 	service, environment := ready.GetRouteService(), ready.GetRouteEnvironment()
@@ -109,7 +161,7 @@ func (s *Service) Attach(ctx context.Context, hostID string, ready *whalereinv1.
 	}
 	if !routeproof.Verify(enrollment.HostSigningPublicKey, service, environment, hostID,
 		s.NodeID, s.Incarnation, ready.GetRouteChallenge(), ready.GetRouteGeneration(),
-		enrollment.HostNoisePublicKey, signedAt, summary, ready.GetRouteSignature()) {
+		enrollment.HostPqPublicKey, signedAt, summary, readySignature(ready)) {
 		return errors.New("route: attach signature is invalid")
 	}
 	if s.Summary != nil {
@@ -125,7 +177,8 @@ func (s *Service) Attach(ctx context.Context, hostID string, ready *whalereinv1.
 		Generation: ready.GetRouteGeneration(), Challenge: ready.GetRouteChallenge(),
 		SignedAtUnixMs: signedAt.UnixMilli(), HostSignature: ready.GetRouteSignature(),
 		HostSigningPublicKey: enrollment.HostSigningPublicKey,
-		HostNoisePublicKey:   enrollment.HostNoisePublicKey,
+		HostPqPublicKey:      enrollment.HostPqPublicKey,
+		HostPqSignature:      ready.GetRoutePqSignature(),
 		NodeObserved:         true, NodeIncarnation: s.Incarnation,
 		AuthorityId: summary.AuthorityID, DisplayName: summary.DisplayName,
 		AgentCount: summary.AgentCount, ConnectedClients: summary.ConnectedClients,
@@ -174,8 +227,8 @@ func (s *Service) observeStandalone(ctx context.Context, hostID string, ready *w
 	now := s.clock()
 	summary := readySummary(ready)
 	if signedAt.After(now.Add(2*time.Minute)) || signedAt.Before(now.Add(-10*time.Minute)) ||
-		!bytes.Equal(key, ready.GetRouteSigningPublicKey()) ||
-		!routeproof.Verify(key, "", "", hostID, "", "", "", 0, ready.GetRouteNoisePublicKey(), signedAt, summary, ready.GetRouteSignature()) {
+		!bytes.Equal(key, identity.PublicKey(ready.GetIdentityEd25519PublicKey(), ready.GetIdentityPqPublicKey())) ||
+		!routeproof.Verify(ready.GetIdentityEd25519PublicKey(), "", "", hostID, "", "", "", 0, ready.GetIdentityPqPublicKey(), signedAt, summary, readySignature(ready)) {
 		return errors.New("route: invalid standalone readiness proof")
 	}
 	_, err = s.Summary(ctx, hostID, 0, summary, now)
@@ -260,14 +313,14 @@ func (s *Service) Close(ctx context.Context, hostID string, ready *whalereinv1.H
 	if err != nil {
 		return fmt.Errorf("route: enrollment: %w", err)
 	}
-	if !bytes.Equal(enrollment.HostSigningPublicKey, ready.GetRouteSigningPublicKey()) ||
-		!bytes.Equal(enrollment.HostNoisePublicKey, ready.GetRouteNoisePublicKey()) {
+	if !bytes.Equal(enrollment.HostSigningPublicKey, ready.GetIdentityEd25519PublicKey()) ||
+		!bytes.Equal(enrollment.HostPqPublicKey, ready.GetIdentityPqPublicKey()) {
 		return errors.New("route: announced keys do not match the enrollment")
 	}
 	signedAt := time.UnixMilli(ready.GetRouteSignedAtUnixMs()).UTC()
-	if !routeproof.Verify(enrollment.HostSigningPublicKey, ready.GetRouteService(), ready.GetRouteEnvironment(),
+	if !routeproof.VerifyClosing(enrollment.HostSigningPublicKey, ready.GetRouteService(), ready.GetRouteEnvironment(),
 		hostID, s.NodeID, s.Incarnation, ready.GetRouteChallenge(), ready.GetRouteGeneration(),
-		enrollment.HostNoisePublicKey, signedAt, readySummary(ready), ready.GetRouteSignature()) {
+		enrollment.HostPqPublicKey, signedAt, readySummary(ready), readySignature(ready)) {
 		return errors.New("route: attach signature is invalid")
 	}
 	close := &whalereinv1.HostRouteClose{

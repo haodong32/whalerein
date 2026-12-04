@@ -3,7 +3,7 @@ name = "whalerein-hub-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-rust-version.workspace = true
+rust-version = "1.87"
 description = "WhaleRein Hub native tray application"
 publish = false
 
@@ -14,6 +14,7 @@ tauri-build = { version = "2", features = [] }
 tempfile = { workspace = true }
 
 [dependencies]
+zeroize = "=1.9.1"
 async-trait = "0.1"
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 whalerein-hub = { path = "../../host/hub" }

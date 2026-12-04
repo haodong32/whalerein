@@ -1317,6 +1317,9 @@ func (s *Service) HandleHostResult(ctx context.Context, topicHost string, result
 	if result == nil || topicHost == "" || result.GetRequestId() == "" {
 		return ErrInvalidResult
 	}
+	if result.GetProtocolVersion() != s.cfg.ProtocolVersion {
+		return fmt.Errorf("%w: unsupported application protocol", ErrProtocolVersion)
+	}
 	if result.GetHostId() != "" && result.GetHostId() != topicHost {
 		return fmt.Errorf("%w: host id differs from topic", ErrResultMismatch)
 	}
@@ -1340,7 +1343,7 @@ func (s *Service) HandleHostResult(ctx context.Context, topicHost string, result
 		return fmt.Errorf("%w: payload digest differs", ErrResultMismatch)
 	}
 	// A non-empty result channel must match the channel recorded at submission.
-	// An empty channel is allowed for handshakes and older hosts; it is never
+	// An empty channel is allowed for control replies without a channel; it is never
 	// used to replace a different recorded channel.
 	if result.GetChannelId() != "" && row.ChannelID != "" && result.GetChannelId() != row.ChannelID {
 		return fmt.Errorf("%w: channel id differs", ErrResultMismatch)

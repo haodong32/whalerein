@@ -1,4 +1,4 @@
-//! Two-step Noise channel establishment over `HostRequest{kind=HANDSHAKE}`.
+//! Hybrid SIGMA-I channel establishment over `HostRequest{kind=HANDSHAKE}`.
 
 use prost::Message;
 use whalerein_proto::{
@@ -12,9 +12,10 @@ use crate::api::{Cancellation, CoreError, CoreResult, OnlineStatus};
 use crate::connection::HostConnection;
 use crate::diagnostics::journal::{DiagnosticKind, Diagnostics};
 use crate::pairing::{default_capabilities, PROTOCOL_VERSION};
-use crate::security::{channel_prologue, fingerprint, NoiseSession, SecureChannel, StaticIdentity};
+use crate::security::{channel_prologue, SecureChannel, StaticIdentity};
 use crate::sync::SyncState;
 use crate::util::{now_unix_ms, random_id};
+use whalerein_crypto::{EphemeralSeed, Initiator};
 
 pub const HANDSHAKE_TIMEOUT_MS: i64 = 30_000;
 
@@ -194,7 +195,10 @@ async fn ensure_channel_guarded(
         }
     }
     if !force_new {
-        if let Some(channel) = runtime.channel(host_id) {
+        if let Some(channel) = runtime
+            .channel(host_id)
+            .filter(|channel| !channel.rotation_required())
+        {
             return Ok(channel);
         }
     }
@@ -285,7 +289,12 @@ async fn handshake(
     // application channel id is different and is used for encrypted frames.
     let negotiation_id = random_id(16);
     let prologue = channel_prologue(host_id, device_id, &negotiation_id);
-    let mut noise = NoiseSession::initiator(identity, &prologue)?;
+    let grant_id = grant_id
+        .filter(|grant| !grant.is_empty())
+        .ok_or(CoreError::Unauthorized)?;
+    let expected_fingerprint = expected_fingerprint
+        .filter(|pin| !pin.is_empty())
+        .ok_or(CoreError::Unauthorized)?;
 
     let local_receive = access.transport_budget();
     let device_receive = local_receive
@@ -298,12 +307,14 @@ async fn handshake(
         capabilities: Some(default_capabilities()),
         client_nonce: random_id(16),
         receive: Some(device_receive),
-        // The caller supplies the current Host grant identity once known. An
-        // unset/legacy profile sends an empty field and fabricates nothing.
-        grant_id: grant_id.unwrap_or_default().to_owned(),
+        grant_id: grant_id.to_owned(),
         routing_version: super::ROUTING_VERSION,
     };
-    let msg1 = noise.write(&hello.encode_to_vec())?;
+    let (initiator, msg1) = Initiator::start(
+        &prologue,
+        &hello.encode_to_vec(),
+        &EphemeralSeed::generate()?,
+    )?;
     let msg2 = send_handshake(
         access,
         connection,
@@ -314,34 +325,23 @@ async fn handshake(
     )
     .await?;
 
-    let ready_payload = noise.read(&msg2)?;
-    let ready = ChannelReady::decode(ready_payload.as_slice())
+    let authenticated = initiator.receive(&msg2)?;
+    let ready = ChannelReady::decode(authenticated.payload())
         .map_err(|_| CoreError::Security("invalid ChannelReady payload".into()))?;
     if ready.protocol_version != PROTOCOL_VERSION {
         return Err(CoreError::ProtocolIncompatible);
     }
-    // Routing is negotiated separately. A peer that advertises zero keeps the
-    // legacy base contract; a peer that advertises a newer routed contract
-    // than this client understands must not be dispatched to.
     if ready.routing_version > super::ROUTING_VERSION {
         return Err(CoreError::ProtocolIncompatible);
     }
-    if !ready.host_id.is_empty() && ready.host_id != host_id {
+    if ready.host_id != host_id {
         return Err(CoreError::Unauthorized);
     }
-    if !ready.device_id.is_empty() && ready.device_id != device_id {
+    if ready.device_id != device_id {
         return Err(CoreError::Unauthorized);
     }
-    // The Host echoes the grant it bound into the prepared channel. A
-    // non-empty expectation must match exactly; an empty legacy expectation is
-    // not silently upgraded, and an unexpected echo is ignored because the
-    // Host remains the authority for the grant it installed.
-    if let Some(expected) = grant_id {
-        if !expected.is_empty() && ready.grant_id != expected {
-            return Err(CoreError::Security(
-                "channel grant identity does not match the authenticated handshake".into(),
-            ));
-        }
+    if ready.grant_id != grant_id {
+        return Err(CoreError::Unauthorized);
     }
     let capabilities = ready.capabilities.unwrap_or_default();
     let (host_receive, host_receive_generation) = ready
@@ -353,21 +353,15 @@ async fn handshake(
                 .map_err(|_| CoreError::ProtocolIncompatible)
         })?;
 
-    // XX message 2 authenticates the responder static key. Check its pairing
-    // pin before message 3 discloses the device identity to the responder.
-    let host_public_key = noise.remote_static().ok_or(CoreError::Unauthorized)?;
-    if let Some(expected) = expected_fingerprint {
-        let actual = fingerprint(&host_public_key);
-        if !expected.eq_ignore_ascii_case(&actual) {
-            return Err(CoreError::FingerprintMismatch {
-                expected: expected.to_owned(),
-                actual,
-            });
-        }
+    let pin = expected_fingerprint.to_ascii_lowercase();
+    let actual = authenticated.peer().fingerprint();
+    if pin != actual {
+        return Err(CoreError::FingerprintMismatch {
+            expected: expected_fingerprint.to_owned(),
+            actual,
+        });
     }
-
-    // The plugin rejects a non-empty msg3 payload.
-    let msg3 = noise.write(&[])?;
+    let (session, msg3) = authenticated.finish(&pin, identity.signing(), &[])?;
     let result = send_handshake(
         access,
         connection,
@@ -383,7 +377,7 @@ async fn handshake(
         ));
     }
 
-    let hash = noise.handshake_hash()?;
+    let hash = session.handshake_hash;
     // The handshake hash stays the public binding for the managed App-session
     // proof. It is never an application-key input.
     // Proof failure must not tear down an otherwise authenticated channel:
@@ -391,8 +385,7 @@ async fn handshake(
     let _ = access
         .submit_session_proof(host_id, device_id, &negotiation_id, &hash)
         .await;
-    let split = noise.split_keys()?;
-    let channel = SecureChannel::from_split(split, &negotiation_id, host_id, device_id)?;
+    let channel = SecureChannel::from_keys(session.keys, &negotiation_id, host_id, device_id)?;
     access
         .diagnostics
         .record(DiagnosticKind::SecureChannelEstablished);
@@ -403,6 +396,61 @@ async fn handshake(
         receive: host_receive,
         receive_generation: host_receive_generation,
     })
+}
+
+/// Authenticate the exact retained grant over the service-only HTTPS lane.
+pub(crate) async fn self_status(
+    access: &AccessClient,
+    identity: &StaticIdentity,
+    host_id: &str,
+    device_id: &str,
+    grant_id: &str,
+    fingerprint: &str,
+) -> CoreResult<whalerein_proto::SelfStatus> {
+    use whalerein_proto::{EncryptedFrame, SelfStatus, SelfStatusRequest};
+    let challenge = crate::util::random_bytes(32);
+    let prologue = whalerein_crypto::self_status_prologue(host_id, device_id, grant_id);
+    let (initiator, msg1) = Initiator::start(&prologue, &challenge, &EphemeralSeed::generate()?)?;
+    let mut request = SelfStatusRequest {
+        grant_id: grant_id.to_owned(),
+        challenge: challenge.clone(),
+        device_id: device_id.to_owned(),
+        handshake_frame: msg1,
+        finish: false,
+    };
+
+    let msg2 = access.self_status_step(host_id, &request).await?;
+    if msg2.finish || msg2.grant_id != grant_id || msg2.challenge != challenge {
+        return Err(CoreError::Unauthorized);
+    }
+    let authenticated = initiator.receive(&msg2.handshake_frame)?;
+    if authenticated.payload() != challenge {
+        return Err(CoreError::Unauthorized);
+    }
+    let (session, msg3) =
+        authenticated.finish(&fingerprint.to_ascii_lowercase(), identity.signing(), &[])?;
+    request.handshake_frame = msg3;
+    request.finish = true;
+    let response = access.self_status_step(host_id, &request).await?;
+    if !response.finish || response.grant_id != grant_id || response.challenge != challenge {
+        return Err(CoreError::Unauthorized);
+    }
+    let frame = EncryptedFrame::decode(response.handshake_frame.as_slice())
+        .map_err(|_| CoreError::Unauthorized)?;
+    let secure = whalerein_crypto::SecureChannel::new(
+        whalerein_crypto::ChannelRole::Device,
+        hex::encode(&challenge),
+        session.keys,
+    );
+    let bytes = secure.open(b"whalerein/v1/self-status/result", &frame)?;
+    let status = SelfStatus::decode(bytes.as_slice()).map_err(|_| CoreError::Unauthorized)?;
+    if status.grant_id != grant_id
+        || status.challenge != challenge
+        || status.active == (status.revoked_at_unix_ms > 0)
+    {
+        return Err(CoreError::Unauthorized);
+    }
+    Ok(status)
 }
 
 /// The capability a request payload requires on the negotiated channel.

@@ -258,10 +258,10 @@ pub mod keys {
         format!("whalerein:v1:pairing-history:{device_id}")
     }
     pub fn pending_pairing(device_id: &str) -> String {
-        format!("whalerein:v1:pending-pairing:{device_id}")
+        format!("whalerein:pq-v1:pending-pairing:{device_id}")
     }
     pub fn device_private_key(device_id: &str) -> String {
-        format!("whalerein:v1:device-key:{device_id}")
+        format!("whalerein:pq-v1:identity-seed:{device_id}")
     }
 
     pub fn device_token(device_id: &str) -> String {
@@ -373,7 +373,7 @@ mod tests {
     fn secret_key_names_are_derived_from_device_id() {
         assert_eq!(
             keys::device_private_key("dev"),
-            "whalerein:v1:device-key:dev"
+            "whalerein:pq-v1:identity-seed:dev"
         );
         assert_eq!(keys::device_token("dev"), "whalerein:v1:device-token:dev");
         assert_eq!(keys::cache_key("dev"), "whalerein:v1:cache-key:dev");

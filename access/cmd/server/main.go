@@ -45,6 +45,7 @@ import (
 	"github.com/whalerein/whalerein/access/internal/selfstatus"
 	"github.com/whalerein/whalerein/access/internal/serverready"
 	"github.com/whalerein/whalerein/access/internal/store"
+	"github.com/whalerein/whalerein/crypto/identity"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 )
 
@@ -649,6 +650,13 @@ func runServerWithStore(ctx context.Context, cfg config.Config, logger *slog.Log
 	if err := routeService.Restore(ctx); err != nil {
 		logger.Warn("restore pending route operations failed", "error", err.Error())
 	}
+	service.SetReadyVerifier(func(ctx context.Context, hostID string, ready *whalereinv1.HostReady) error {
+		if err := routeService.VerifyReady(ctx, hostID, ready); err != nil {
+			return err
+		}
+		return authService.RememberVerifiedReadiness(ctx, hostID, ready.GetRouteSignedAtUnixMs(),
+			identity.Signature(ready.GetRouteSignature(), ready.GetRoutePqSignature()))
+	})
 	service.SetReadyHandler(func(ctx context.Context, hostID string, ready *whalereinv1.HostReady) error {
 		return processHostReady(ctx, hostID, ready, routeService, db.SetHostDirectory,
 			authService.ReplayPendingRevocations,

@@ -11,7 +11,7 @@ The application protocol version is carried as `protocol_version` on
 `HostRequest`, `HostResult`, `CapabilitySet`, `ChannelHello`, `ChannelReady`,
 `PairingHello`, `PairingHelloReply`, `PairingClaimRequest` and
 `PairingClaimResponse`. This build supports the closed window
-**2..=2** (`MIN_SUPPORTED_PROTOCOL_VERSION`..`MAX_SUPPORTED_PROTOCOL_VERSION`).
+**1..=1** (`MIN_SUPPORTED_PROTOCOL_VERSION`..`MAX_SUPPORTED_PROTOCOL_VERSION`).
 A zero or absent version is not a wildcard; it is an old peer that must
 upgrade. `proto/v1/error_codes.json` and `proto/v1/compat/` are checked-in
 golden artifacts and `tests/integration/drivers/protobuf/proto_compat.py`
@@ -20,7 +20,7 @@ JSON name, changes oneof membership, or reuses an enum number.
 
 The MQTT relay carries a separate, required `relay_version` whose only
 supported value is **6** (`RELAY_EPOCH_V6`). It is independent of the
-application protocol version. This release requires application protocol 2. `relay_version` appears on
+application protocol version. This release requires application protocol 1. `relay_version` appears on
 `HostRequest`, `HostResult`, `EventEnvelope`, `HostReady`,
 `ReceiveAdvertisement`, `RelayObjectReserveRequest`,
 `RelayObjectFinishRequest`, `RequestStateNotice` and the relay
@@ -31,40 +31,14 @@ Epochs 3, 4 and 5 are retired: their values stay named for historical rows,
 they are never accepted and no compatibility value or fallback exists for any
 of them.
 
-This revision is the single revised conversation and transport contract inside
-version 1. It intentionally replaces the earlier text-only live frame, flattened
-tool/notice blocks, flattened send reply, cursor-only history read, compiled
-transport ceilings, MQTT fragmentation and application receipts.
-`WatchSession.interests` is required, `WatchReady.questions`,
-`SessionState.questions`, `SessionUpdate.questions` and the `QuestionDescriptor`
-and `QuestionStamp` payloads remain part of the only supported contract, and the
-expanded content, attachment and budget families below are now mandatory where
-their capability is advertised. There is no old-contract reader, compatibility
-fallback, dual projection or hidden second version. A matching
-Access/Host/Core/CLI/mobile artifact set is deployed together. The unchanged
-numeric version is not evidence that arbitrary older version-1 builds remain
-compatible; installed iOS builds on the prior contract cannot use the upgraded
-endpoints and must be stopped rather than handed uninterpreted queued or signed
-material.
+Protocol v1 is a coordinated update of Access, Hub, Core, CLI and mobile.
+It retires the classical Noise contract and requires fresh hybrid v1
+pairing. The `proto/v1` path, public API paths, MQTT topic grammar and relay
+epoch are independent of the application protocol version.
 
-The immutable protobuf baseline records this hard cut through the repository
-compatibility path (`--update-baseline --rationale`) because fields and message
-shapes are replaced, not added. The same cut removes `TransportFrame`, the
-`WRMQTT2` prefix, fragment geometry and every receipt/acknowledgement topic and
-replaces them with one inline-or-reference relay epoch. Epoch 6 keeps the epoch-5
-MQTT 5 query lane and replaces its single HTTP-only object directory with one
-deployment-selected backend (`access-http` or `s3`). Epoch 5 hard-cut epoch
-4 and keeps the inline-or-reference control relay. It moves post-pairing Noise
-establishment and session queries onto the MQTT 5 request/reply query lane,
-routes previews directly from the Host as QoS 0, retires the Host `.../live`
-relay topic, and replaces watch renewal with a read-only version check. The
-durable command lane keeps its HTTPS admission, exact heartbeat and result
-read. Keys, pins, grants,
-Source sessions, pager keys and durable command recovery identities are
-retained. Content positions,
-cursors and receipt namespaces are bound to a projection identity: Core fences
-old projected rows from readable history and atomically installs a rebuilt
-snapshot over a fixed Source cut before it serves the new projection.
+Use `./repo proto --update-baseline --rationale "…"` for the explicit schema
+baseline update. The durable command lane keeps HTTPS admission, request
+leases and authoritative result reads.
 
 Readers follow one policy:
 
@@ -179,7 +153,7 @@ never by a second connection or a second publish path:
 | Class | Topics | QoS | Semantics |
 |---|---|---|---|
 | control | `.../request`, `.../result`, `.../event`, `.../d/{device_id}/event`, `.../d/{device_id}/notice`, `.../d/{device_id}/ready` | 1 | Ordered, acknowledged and durable intent. Every control message is submitted in order and retried from the same complete-message identity. |
-| query | `.../d/{device_id}/query`, `.../d/{device_id}/reply`, and the existing `.../request` / `.../result` topics while a query is admitted | 1 | Deadline-bound MQTT 5 request/reply for post-pairing Noise and session queries. Access holds one transient waiter; there is no durable request row, outbox or application acknowledgement. |
+| query | `.../d/{device_id}/query`, `.../d/{device_id}/reply`, and the existing `.../request` / `.../result` topics while a query is admitted | 1 | Deadline-bound MQTT 5 request/reply for post-pairing SIGMA-I and session queries. Access holds one transient waiter; there is no durable request row, outbox or application acknowledgement. |
 | live | `.../d/{device_id}/live` | 0 | Fire-and-forget derived state published by the Host directly to the granted Device. A live preview may drop, coalesce or be repaired; it never enters an outbox or receipt, never uses the HTTPS reference carrier, and the final committed message supersedes it. |
 
 Live is never used for control or query intent. Control and query are never
@@ -224,7 +198,7 @@ and whenever its effective budget changes. Access registers it against the
 broker-derived connection generation for that authenticated Device connection.
 An old generation never refreshes a newer one, and Access never treats a
 Device-supplied value as authority to raise a limit. The Host learns the Device
-receive budget through the authenticated Noise `ChannelHello.receive`, and
+receive budget through the authenticated SIGMA-I `ChannelHello.receive`, and
 learns Access's own Host-to-Access budget through the Access
 `REQUEST_KIND_ACCESS_READY` reply described below.
 
@@ -248,16 +222,11 @@ computed from the live grants row; a revoked grant denies both HTTP and MQTT.
 
 The local owner asks the Host to send `POST /v1/pairing/invitations`. The Host sends no bearer token.
 It signs `whalerein/v1/host-auth|invitation|{host_id}||{signed_at_unix_ms}`
-with Ed25519, using its Noise X25519 private key as the seed, and puts
-`signedAtUnixMs` and `signature` on `PairingInvitationRequest`. Access checks
-that signature against the Ed25519 public key from the host's latest
-`HostReady` (`authorization_public_key`) on the already-authenticated MQTT
-session. The first key is kept. Access requires the Host proof for this route.
-A missing Host or key is unauthorized.
-The signature time must fall between two minutes in the past and one minute
-in the future. Reuse inside that window is unauthorized. An Access restart
-can accept a signature that is still inside the window. The database has no
-user table. The invitation token is random (32 bytes, base64url), stored only
+with Ed25519 and ML-DSA-65, and puts `signedAtUnixMs`, `signature` and
+`pqSignature` on `PairingInvitationRequest`. Access verifies the exact
+registered identity from authenticated `HostReady`. Proofs expire outside
+the two-minute past and one-minute future window. Access durably rejects
+a repeated proof. The invitation token is random (32 bytes, base64url), stored only
 as `SHA-256(token)`, bound to one `host_id`, expires after a few minutes, and
 is rejected after a bounded number of failed claims.
 
@@ -292,7 +261,7 @@ client derives `mqtts` on the Access URL host with the Access port and ALPN
 `mqtt`; self-hosted deployments should always advertise it explicitly.
 
 The client generates its device id and X25519 identity key once, then runs
-Noise XX with prologue:
+hybrid SIGMA-I with prologue:
 
 ```text
 whalerein/v1/pairing|{host_id}|{token_hash_hex}|{claim_id}
@@ -312,7 +281,7 @@ it will create a grant. Access persists the public reply and request digest in
 `pairing_operations`; no device or grant is activated yet.
 
 The client completes the XX read of msg2, obtains the host static public key
-from Noise (not from Access), computes the fingerprint, and asks the user to
+from the authenticated hybrid transcript, computes the fingerprint, and asks the user to
 confirm. A mismatch or cancellation ends the flow. No `grants` row exists and
 the host has not saved the peer key.
 
@@ -376,75 +345,68 @@ Access, Core/CLI and Host together. Missing or mismatched hashes fail pairing.
 
 ## Secure channel
 
-After pairing, both sides run Noise XX with prologue:
+After pairing, both sides run hybrid SIGMA-I with prologue
+`whalerein/v1/channel|{host_id}|{device_id}|{channel_id}`.
+Pairing uses `whalerein/v1/pairing|{host_id}|{token_hash_hex}|{claim_id}`.
+Self-status uses `whalerein/v1/self-status|{host_id}|{device_id}|{grant_id}`.
 
-```text
-whalerein/v2/channel|{host_id}|{device_id}|{channel_id}
-```
+The channel uses two MQTT 5 query-lane calls of kind `HANDSHAKE`. The first
+carries Msg 1 and returns Msg 2. The second carries Msg 3 and returns an empty
+successful result after admission. The Host rejects empty or mismatching
+`ChannelHello.grant_id` at Msg 1 and snapshots the authorized Device identity.
+Msg 3 proves possession of both keys and the Host rechecks the same grant
+before installing the channel.
 
-`whalerein/v2` is the application-channel suite epoch. It marks the Split-key
-key schedule, the monotonic record counters and the v2 AAD domains below. A
-retired `whalerein/v1` peer mixes a different prologue into the transcript and
-fails the handshake itself; a v1 frame cannot authenticate under a v2 key or
-AAD. Both sides must upgrade together. Pairing keeps its
-`whalerein/v1/pairing|...` prologue.
+The protocol label is
+`WhaleRein_SIGMA_I_X25519_MLKEM768_Ed25519_MLDSA65_ChaChaPoly_SHA256`.
+Initialize the transcript hash to SHA-256 of the label. Mix the prologue
+as `SHA-256(h || uint32_be(len(data)) || data)` and mix each following
+component in its listed order. X25519 shared secrets must be nonzero.
 
-A channel handshake is two `HostRequest{kind=HANDSHAKE}` calls on the MQTT query
-lane, after the authorized subscription and readiness exist on the admitted
-Broker connection:
+1. **Msg 1** carries the 32-byte Device ephemeral X25519 public key,
+   1,184-byte ML-KEM-768 encapsulation key and `ChannelHello` in that order.
+   Mix all three fields. HKDF-SHA256 expands the 32-byte ephemeral seed
+   under salt `whalerein/v1/ephemeral` with info
+   `whalerein/v1/ephemeral/x25519` (32 bytes) and
+   `whalerein/v1/ephemeral/mlkem768` (64 bytes).
+2. **Msg 2** begins with the 32-byte Host ephemeral X25519 public key and
+   1,088-byte ML-KEM-768 ciphertext. Mix both fields to obtain `h_ke`.
+   HKDF-Extract uses `h_ke` as salt and `ss_x25519 || ss_mlkem768` as input.
+   Expand the resulting PRK under `whalerein/v1/hs/r2i` and
+   `whalerein/v1/hs/i2r` for the two 32-byte handshake keys. The remainder
+   of Msg 2 is one ChaCha20-Poly1305 ciphertext using the responder key,
+   zero nonce and `h_ke` as AAD. Mix this ciphertext to obtain `h_msg2`.
+3. **Msg 3** is one ChaCha20-Poly1305 ciphertext using the initiator key,
+   zero nonce and `h_msg2` as AAD. Mix this ciphertext to obtain `h_final`.
+   Expand the PRK with `whalerein/v1/split || h_final` to 64 bytes
+   (`c2h || h2c`). The public handshake binding is `h_final`.
 
-1. `body = msg1`. Host replies `HostResult{status=succeeded,
-   result_body=msg2}` after checking the device has an active grant and has
-   persisted peer key and no revocation replay is pending.
-2. `body = msg3`. Host returns `HostResult{status=succeeded, result_body empty}`.
-   Both sides now derive keys.
+The encrypted Msg 2 and Msg 3 plaintexts concatenate the Ed25519 public key
+(32 bytes), ML-DSA-65 public key (1,952 bytes), Ed25519 signature (64 bytes),
+ML-DSA-65 signature (3,309 bytes) and payload. Both signatures cover the role
+label (`whalerein/v1/sig/responder` or `whalerein/v1/sig/initiator`), the
+corresponding pre-ciphertext transcript hash, both public keys, and
+`uint32_be(payload_length) || payload`. Core verifies the Host fingerprint
+before sending Msg 3. `ChannelReady` is the Msg 2 payload and Msg 3 has an
+empty application payload for channel establishment.
 
-Noise payloads are `ChannelHello` / `ChannelReady`; they carry the negotiated
-application protocol version, capabilities and the endpoint's
-`ReceiveAdvertisement` (including its own `relay_version`, which must be 6).
-`ChannelHello.receive` is the Device receive budget the Host uses for preview
-splitting; `ChannelReady.receive` is the Host budget the Device uses. A
-version or relay-epoch mismatch rejects the handshake with
-`protocol_version_incompatible` before any command executes.
+The Device picks a fresh random channel ID and binds it through the
+prologue. A channel must rotate at 24 hours or at 1,048,576 records in either
+direction, whichever comes first. After rotation the Device uses a new channel
+and retains command recovery through the original `command_id`.
 
-`ChannelHello.grant_id` names the exact Host-owned grant the Device expects.
-The Host snapshots the one active `(host public key, device public key)` grant
-at msg1 and installs the channel only if that same grant is still active and
-matches the Noise static key at msg3. A non-empty `grant_id` that differs from
-the snapshot fails the handshake at msg1 with `forbidden` and leaves no pending
-handshake, channel or execution. `ChannelReady.grant_id` echoes the snapshot
-grant inside the encrypted msg2. An empty value is accepted only from a legacy
-Device; it never relaxes the Host's snapshot or msg3 re-check. An old Host that
-has no Host-owned grant returns an empty `PairingClaimResponse.grant_id`, and a
-Device with an empty local value sends an empty hello.
+### Self-status after grant closure
 
-Key schedule:
-
-```text
-(k1, k2) = Noise XX Split(ck)         # secret chaining key after msg3
-c2h      = k1   device -> host
-h2c      = k2   host -> device
-handshake_hash = Noise XX handshake hash after msg3   # public; proof only
-```
-
-Application traffic keys are the secret Split outputs. `k1` protects
-initiator-to-responder records and `k2` protects responder-to-initiator
-records; the Device is always the Noise initiator, so it seals requests with
-`c2h` and opens responses/events with `h2c`, and the Host does the reverse.
-The Split computation is the Noise-defined
-`HKDF-SHA256(salt=ck, ikm=empty, info=empty, L=64)` producing `k1 || k2`.
-Nothing in this schedule hashes the observable transcript into a key.
-
-`handshake_hash` stays public and is retained only as the App-session proof and
-channel binding (`submit_session_proof` and its Host verification). It is never
-an application-key input and must not be logged as key material. No diagnostic
-surface emits `c2h`, `h2c` or `ck`; a non-reversible split fingerprint is the
-only key-derived value an interop diagnostic may compare.
-
-`channel_id` is the client-chosen random secure-channel id from the handshake
-request. Both sides bind it through the Noise prologue, so a successful
-handshake authenticates it; no second derived id is used. Every frame and event
-for this channel carries that same `channel_id`.
+The service-only route `POST /v1/hosts/{host_id}/self-status` accepts an
+inline v1 `HostRequest` of kind `SELF_STATUS`. Its `SelfStatusRequest`
+contains the grant, Device ID, one random challenge, an opaque handshake frame
+and the `finish` bit. The first call carries Msg 1 and returns Msg 2. The
+second call carries Msg 3 and returns a ChaCha20-Poly1305 record with AAD
+`whalerein/v1/self-status/result` under the Host-to-Device key. The challenge
+hex is the channel ID for this record. Its plaintext is a `SelfStatus`
+message with the verified grant, challenge and revocation state. The outer
+reply carries correlation metadata and opaque bytes. Access does not inspect or
+assert the grant state.
 
 Application messages use `EncryptedFrame{channel_id, nonce, ciphertext}` where
 `ciphertext` is ChaCha20-Poly1305 and `nonce` is a per-channel, per-direction
@@ -461,8 +423,8 @@ reaches `2^64 - 1` fails closed with `nonce counter exhausted`; reuse requires
 a fresh handshake with fresh ephemeral keys. AAD is:
 
 ```text
-request: whalerein/v2/request|{request_id}|{host_id}|{device_id}|{kind}|{command_id}|{expires_at_unix_ms}
-event:   whalerein/v2/event|{host_id}|{device_id}|{channel_id}|{created_at_unix_ms}
+request: whalerein/v1/request|{request_id}|{host_id}|{device_id}|{kind}|{command_id}|{expires_at_unix_ms}
+event:   whalerein/v1/event|{host_id}|{device_id}|{channel_id}|{created_at_unix_ms}
 ```
 
 The receiver keeps an authenticated 128-record window per direction. A record
@@ -485,7 +447,7 @@ and reclaims channels after an idle interval. An authenticated in-flight
 request retains its channel through the response. Revoking a grant closes all
 channels for that grant. A wrong or closed channel, a bad nonce encoding, a
 failed MAC or a failed AAD rejects the message without side effects. The
-retired `whalerein/v1` transcript-derived suite and its random nonces are not
+retired classical transcript-derived suite and its random nonces are not
 accepted on this epoch.
 
 ## Requests and results
@@ -588,12 +550,12 @@ at enrollment (`node_id`, `incarnation`). It keeps a durable monotonic
 `route_generation`, increments it before each runtime start, and adds a proof to
 `HostReady`: `route_generation`, `route_challenge`, `route_signed_at_unix_ms`,
 `route_signature`, `route_service`, `route_environment`,
-`route_signing_public_key` and `route_noise_public_key`.
+`identity_ed25519_public_key`, `identity_pq_public_key` and `route_pq_signature`.
 
-The signature is Ed25519 over the UTF-8 canonical string
-`whalerein/v1/host-route|attach|service|environment|host_id|node_id|incarnation|challenge|generation|base64url(noise_public_key)|signed_at_unix_ms|base64url(authority_id)|base64url(display_name)|agent_count|connected_clients|summary_at_unix_ms`.
+Both signatures cover the UTF-8 canonical string
+`whalerein/v1/host-route|attach|service|environment|host_id|node_id|incarnation|challenge|generation|base64url(identity_pq_public_key)|signed_at_unix_ms|base64url(authority_id)|base64url(display_name)|agent_count|connected_clients|summary_at_unix_ms`.
 
-Base64url values omit padding. The wire authority ID is an opaque scope
+Base64url values omit padding. A closing proof appends `|closing` to the canonical input. The wire authority ID is an opaque scope
 digest. Standalone proofs use an empty managed route tuple and generation
 zero. Agents are counted per enabled logical Agent and clients per distinct
 connected device. The Host coalesces changed counts and refreshes them on the
@@ -904,7 +866,7 @@ POST   /v1/requests/{request_id}/heartbeat  device bearer token
 DELETE /v1/devices/{device_id}          device bearer token (self) or admin
 POST   /v1/hosts/{host_id}/devices/{device_id}/revocation  host signature
 POST   /v1/enrollments/hosts           portable authorization + Host proof
-POST   /v1/enrollments/devices/pairing  Cloud authorization and Noise proof
+POST   /v1/enrollments/devices/pairing  Cloud authorization and SIGMA-I proof
 GET    /v1/enrollments/hosts/{host_id}/devices/{device_id}  admin bearer
 POST   /v1/enrollments/hosts/{host_id}/devices/{device_id}/revocation  admin bearer
 GET    /v1/enrollments/hosts/{host_id} admin bearer (device/Host proof pending)
@@ -953,10 +915,10 @@ Authentication is one of:
   (base64url). The signed text forms are fixed:
 
   ```text
-  whalerein/v1/relay|reserve|{relay_version}|{host_id}|{device_id}|{session_id}|{channel_id}|{purpose}|{part_id}|{ciphertext_bytes}|{hex(sha256)}|{expires_at_unix_ms}|{signed_at_unix_ms}
-  whalerein/v1/relay|upload|{relay_version}|{object_id}|{ciphertext_bytes}|{hex(sha256)}|{signed_at_unix_ms}
-  whalerein/v1/relay|finish|{relay_version}|{object_id}|{ciphertext_bytes}|{hex(sha256)}|{signed_at_unix_ms}
-  whalerein/v1/relay|object|{relay_version}|{object_id}|{signed_at_unix_ms}
+  whalerein/v1/host-auth|relay|reserve|{relay_version}|{host_id}|{device_id}|{session_id}|{channel_id}|{purpose}|{part_id}|{ciphertext_bytes}|{hex(sha256)}|{expires_at_unix_ms}|{signed_at_unix_ms}
+  whalerein/v1/host-auth|relay|upload|{relay_version}|{object_id}|{ciphertext_bytes}|{hex(sha256)}|{signed_at_unix_ms}
+  whalerein/v1/host-auth|relay|finish|{relay_version}|{object_id}|{ciphertext_bytes}|{hex(sha256)}|{signed_at_unix_ms}
+  whalerein/v1/host-auth|relay|object|{relay_version}|{object_id}|{signed_at_unix_ms}
   ```
 
   `hex(sha256)` is 64 lowercase hexadecimal characters. Every component is
@@ -1695,7 +1657,7 @@ newer connection, and a peer cannot raise another peer's limit.
 | Access -> Host request hop | `HostReady.receive` | Host's authenticated broker connection generation |
 | Host -> Access result/event hop | `REQUEST_KIND_ACCESS_READY` body | Access's advertised generation for that Host connection |
 | Access -> Device event/notice hop | Device `ReceiveAdvertisement` on `.../d/{device_id}/ready` | Device's authenticated broker connection generation |
-| Host <-> Device end-to-end | `ChannelHello.receive` / `ChannelReady.receive` | That authenticated Noise channel generation |
+| Host <-> Device end-to-end | `ChannelHello.receive` / `ChannelReady.receive` | That authenticated SIGMA-I channel generation |
 
 A shared event route uses the minimum eligible receiver budget for its hop. For
 preview splitting, the Host uses the smallest usable payload budget across:
@@ -1774,7 +1736,7 @@ The cutover is one coordinated hard cut to epoch 6:
   compatibility bridge. `TransportFrame`, fragment fields, transfer receipts
   and every acknowledgement topic are removed from the contract.
 - **One delivery contract.** Epoch 6 keeps the QoS 1 control topics, adds the
-  `query`/`reply` request-reply pair for post-pairing Noise and session queries,
+  `query`/`reply` request-reply pair for post-pairing SIGMA-I and session queries,
   and moves previews to direct QoS 0 Host-to-Device publication. The Host
   `.../live` relay topic is retired. A preview is never published on the
   control `event` topic or through Access; a query is never admitted on the

@@ -27,7 +27,7 @@ func TestExternalLifecycleReadinessAdvancesAtomically(t *testing.T) {
 	}
 	if _, _, _, err := s.EnrollHost(ctx, operation, store.ExternalEnrollment{
 		HostID: "host-ready", WorkspaceID: "ws-1", EnrollmentRevision: "1",
-		HostSigningPublicKey: make([]byte, 32), HostNoisePublicKey: make([]byte, 32),
+		HostSigningPublicKey: make([]byte, 32), HostPqPublicKey: make([]byte, 32),
 		State: "enrollment_pending",
 	}); err != nil {
 		t.Fatal(err)
@@ -73,7 +73,7 @@ func TestExternalLifecycleDisableRevokesGrantsIdempotently(t *testing.T) {
 	}
 	if _, _, _, err := s.EnrollHost(ctx, operation, store.ExternalEnrollment{
 		HostID: "host-disable", WorkspaceID: "ws-1", EnrollmentRevision: "1",
-		HostSigningPublicKey: make([]byte, 32), HostNoisePublicKey: make([]byte, 32),
+		HostSigningPublicKey: make([]byte, 32), HostPqPublicKey: make([]byte, 32),
 		State: "enrollment_pending",
 	}); err != nil {
 		t.Fatal(err)
@@ -113,7 +113,7 @@ func TestExternalLifecycleCredentialReplacementIsOneTime(t *testing.T) {
 	}
 	_, initial, _, err := s.EnrollHost(ctx, operation, store.ExternalEnrollment{
 		HostID: "host-recover", WorkspaceID: "ws-1", EnrollmentRevision: "1",
-		HostSigningPublicKey: make([]byte, 32), HostNoisePublicKey: make([]byte, 32),
+		HostSigningPublicKey: make([]byte, 32), HostPqPublicKey: make([]byte, 32),
 		State: "enrollment_pending",
 	})
 	if err != nil {

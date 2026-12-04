@@ -2,9 +2,9 @@
 package routeproof
 
 import (
-	"crypto/ed25519"
 	"encoding/base64"
 	"fmt"
+	"github.com/whalerein/whalerein/crypto/identity"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -38,17 +38,23 @@ func (s Summary) Valid() bool {
 
 // Canonical renders one readiness proof. Field order and separators are fixed.
 // Standalone Hosts use a zero generation and an empty managed route tuple.
-func Canonical(service, environment, hostID, nodeID, incarnation, challenge string, generation uint64, noiseKey []byte, signedAt time.Time, summary Summary) string {
+func Canonical(service, environment, hostID, nodeID, incarnation, challenge string, generation uint64, pqKey []byte, signedAt time.Time, summary Summary) string {
 	encode := base64.RawURLEncoding.EncodeToString
 	return fmt.Sprintf("whalerein/v1/host-route|attach|%s|%s|%s|%s|%s|%s|%d|%s|%d|%s|%s|%d|%d|%d",
-		service, environment, hostID, nodeID, incarnation, challenge, generation, encode(noiseKey), signedAt.UnixMilli(),
+		service, environment, hostID, nodeID, incarnation, challenge, generation, encode(pqKey), signedAt.UnixMilli(),
 		encode([]byte(summary.AuthorityID)), encode([]byte(summary.DisplayName)), summary.AgentCount, summary.ConnectedClients, summary.AtUnixMs)
 }
 
-// Verify checks one Host signature over the exact tuple.
-func Verify(signingKey []byte, service, environment, hostID, nodeID, incarnation, challenge string, generation uint64, noiseKey []byte, signedAt time.Time, summary Summary, signature []byte) bool {
-	return len(signingKey) == ed25519.PublicKeySize && len(noiseKey) == 32 && summary.Valid() &&
-		ed25519.Verify(ed25519.PublicKey(signingKey), []byte(Canonical(service, environment, hostID, nodeID, incarnation, challenge, generation, noiseKey, signedAt, summary)), signature)
+// Verify checks both signatures over the exact readiness tuple.
+func Verify(signingKey []byte, service, environment, hostID, nodeID, incarnation, challenge string, generation uint64, pqKey []byte, signedAt time.Time, summary Summary, signature []byte) bool {
+	return summary.Valid() && identity.Verify(identity.PublicKey(signingKey, pqKey),
+		[]byte(Canonical(service, environment, hostID, nodeID, incarnation, challenge, generation, pqKey, signedAt, summary)), signature)
+}
+
+// VerifyClosing authenticates a readiness proof's graceful-close intent.
+func VerifyClosing(signingKey []byte, service, environment, hostID, nodeID, incarnation, challenge string, generation uint64, pqKey []byte, signedAt time.Time, summary Summary, signature []byte) bool {
+	message := Canonical(service, environment, hostID, nodeID, incarnation, challenge, generation, pqKey, signedAt, summary) + "|closing"
+	return summary.Valid() && identity.Verify(identity.PublicKey(signingKey, pqKey), []byte(message), signature)
 }
 
 // Stale computes freshness using the observer's clock.

@@ -3,7 +3,6 @@ package external
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/whalerein/whalerein/access/internal/pairing"
 	"github.com/whalerein/whalerein/access/internal/store"
+	"github.com/whalerein/whalerein/crypto/identity"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 )
 
@@ -61,7 +61,7 @@ func (s *Service) PairDevice(ctx context.Context, authorization *whalereinv1.Ext
 	if a.AuthVersion != AuthVersion || a.IssuedAtUnixMs <= 0 ||
 		time.UnixMilli(a.IssuedAtUnixMs).After(now.Add(s.trust.ClockSkew)) ||
 		a.ExpiresAtUnixMs <= a.IssuedAtUnixMs || len(a.Nonce) < 16 || len(a.DevicePublicKeys) != 1 ||
-		len(a.DevicePublicKeys[0]) != 32 || len(a.HostPublicKeys) != 2 ||
+		len(a.DevicePublicKeys[0]) != identity.PublicKeySize || len(a.HostPublicKeys) != 2 ||
 		a.DeviceId != claim.GetDeviceId() || a.OperationId != claim.GetClaimId() {
 		return nil, ErrAuthorizationMismatch
 	}
@@ -72,10 +72,10 @@ func (s *Service) PairDevice(ctx context.Context, authorization *whalereinv1.Ext
 		}
 	}
 	if permission.ID != "" {
-		fingerprint := sha256.Sum256(a.DevicePublicKeys[0])
+		fingerprint := identity.Fingerprint(a.DevicePublicKeys[0])
 		if permission.ID != a.Precondition || permission.DeviceID != a.DeviceId ||
 			permission.WorkspaceID != a.WorkspaceId || permission.RegionID != a.RegionId ||
-			permission.KeyFingerprint != hex.EncodeToString(fingerprint[:]) ||
+			permission.KeyFingerprint != fingerprint ||
 			permission.AuthorityRevision != s.trust.SessionAuthorityRevision {
 			return nil, ErrAuthorizationMismatch
 		}
@@ -91,7 +91,7 @@ func (s *Service) PairDevice(ctx context.Context, authorization *whalereinv1.Ext
 		return nil, ErrEnrollmentDisabled
 	}
 	if host.WorkspaceID != a.WorkspaceId || !contains(a.HostPublicKeys, host.HostSigningPublicKey) ||
-		!contains(a.HostPublicKeys, host.HostNoisePublicKey) {
+		!contains(a.HostPublicKeys, host.HostPqPublicKey) {
 		return nil, ErrAuthorizationMismatch
 	}
 	if host.EnrollmentRevision != a.EnrollmentRevision {
@@ -103,7 +103,7 @@ func (s *Service) PairDevice(ctx context.Context, authorization *whalereinv1.Ext
 	return s.devicePairing.ClaimCloud(ctx, claim, pairing.CloudScope{
 		Issuer: a.Issuer, Audience: a.Audience, WorkspaceID: a.WorkspaceId, RegionID: a.RegionId,
 		Revision: a.EnrollmentRevision, HostID: a.HostId, DeviceID: a.DeviceId,
-		OperationID: a.OperationId, SessionID: permission.ID, HostKey: host.HostNoisePublicKey, DeviceKey: a.DevicePublicKeys[0],
+		OperationID: a.OperationId, SessionID: permission.ID, HostKey: identity.PublicKey(host.HostSigningPublicKey, host.HostPqPublicKey), DeviceKey: a.DevicePublicKeys[0],
 		ExpiresAt: time.UnixMilli(a.ExpiresAtUnixMs),
 	})
 }

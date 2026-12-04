@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"errors"
+	"github.com/whalerein/whalerein/crypto/identity/testfixture"
 	"strings"
 	"testing"
 	"time"
@@ -40,7 +41,7 @@ func TestRelaySignedTextVectors(t *testing.T) {
 				CiphertextBytes: 12, SHA256: digest,
 				ExpiresAtUnixMs: 1_700_000_060_000, SignedAtUnixMs: 1_700_000_000_000,
 			},
-			want: "whalerein/v1/relay|reserve|5|host-1|device-1|session-1|channel-1|PAYLOAD_PURPOSE_ATTACHMENT_PART|part-1|12|" + digestHex + "|1700000060000|1700000000000",
+			want: "whalerein/v1/host-auth|relay|reserve|5|host-1|device-1|session-1|channel-1|PAYLOAD_PURPOSE_ATTACHMENT_PART|part-1|12|" + digestHex + "|1700000060000|1700000000000",
 		},
 		{
 			name:    "reserve with empty session channel and part",
@@ -51,7 +52,7 @@ func TestRelaySignedTextVectors(t *testing.T) {
 				CiphertextBytes: 7, SHA256: digest,
 				ExpiresAtUnixMs: 2, SignedAtUnixMs: 1,
 			},
-			want: "whalerein/v1/relay|reserve|5|h|d|||PAYLOAD_PURPOSE_RESULT||7|" + digestHex + "|2|1",
+			want: "whalerein/v1/host-auth|relay|reserve|5|h|d|||PAYLOAD_PURPOSE_RESULT||7|" + digestHex + "|2|1",
 		},
 		{
 			name:    "upload",
@@ -60,7 +61,7 @@ func TestRelaySignedTextVectors(t *testing.T) {
 				RelayVersion: 5, HostID: "h", ObjectID: objectID,
 				CiphertextBytes: 42, SHA256: digest, SignedAtUnixMs: 9,
 			},
-			want: "whalerein/v1/relay|upload|5|" + objectID + "|42|" + digestHex + "|9",
+			want: "whalerein/v1/host-auth|relay|upload|5|" + objectID + "|42|" + digestHex + "|9",
 		},
 		{
 			name:    "finish",
@@ -69,19 +70,19 @@ func TestRelaySignedTextVectors(t *testing.T) {
 				RelayVersion: 5, HostID: "h", ObjectID: objectID,
 				CiphertextBytes: 42, SHA256: digest, SignedAtUnixMs: 9,
 			},
-			want: "whalerein/v1/relay|finish|5|" + objectID + "|42|" + digestHex + "|9",
+			want: "whalerein/v1/host-auth|relay|finish|5|" + objectID + "|42|" + digestHex + "|9",
 		},
 		{
 			name:    "object",
 			purpose: RelayAuthObject,
 			fields:  RelayFields{RelayVersion: 5, HostID: "h", ObjectID: objectID, SignedAtUnixMs: 5},
-			want:    "whalerein/v1/relay|object|5|" + objectID + "|5",
+			want:    "whalerein/v1/host-auth|relay|object|5|" + objectID + "|5",
 		},
 		{
 			name:    "attachment fence",
 			purpose: RelayAuthFence,
 			fields:  RelayFields{HostID: "h", AttachmentScope: "session-a", SignedAtUnixMs: 5},
-			want:    "whalerein/v1/relay|fence|h|session-a|5",
+			want:    "whalerein/v1/host-auth|relay|fence|h|session-a|5",
 		},
 	}
 	for _, test := range tests {
@@ -148,7 +149,7 @@ func TestAuthenticateRelayRequestVerifiesWindowAndReplay(t *testing.T) {
 	}
 	fs.hosts["h1"] = store.Host{HostID: "h1"}
 	ctx := context.Background()
-	if err := service.RememberHostAuthorizationKey(ctx, "h1", publicKey); err != nil {
+	if err := service.RememberHostAuthorizationKey(ctx, "h1", testfixture.PublicKey(publicKey)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -162,7 +163,7 @@ func TestAuthenticateRelayRequestVerifiesWindowAndReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	signature := ed25519.Sign(privateKey, message)
+	signature := testfixture.Sign(privateKey, message)
 	if err := service.AuthenticateRelayRequest(ctx, RelayAuthObject, fields, signature); err != nil {
 		t.Fatal(err)
 	}
@@ -181,17 +182,17 @@ func TestAuthenticateRelayRequestVerifiesWindowAndReplay(t *testing.T) {
 	fresh := fields
 	fresh.SignedAtUnixMs = now.Add(-3 * time.Minute).UnixMilli()
 	freshMessage, _ := RelaySignedText(RelayAuthObject, fresh)
-	if err := service.AuthenticateRelayRequest(ctx, RelayAuthObject, fresh, ed25519.Sign(privateKey, freshMessage)); !errors.Is(err, ErrSignatureExpired) {
+	if err := service.AuthenticateRelayRequest(ctx, RelayAuthObject, fresh, testfixture.Sign(privateKey, freshMessage)); !errors.Is(err, ErrSignatureExpired) {
 		t.Fatalf("past window: %v", err)
 	}
 	fresh.SignedAtUnixMs = now.Add(2 * time.Minute).UnixMilli()
 	freshMessage, _ = RelaySignedText(RelayAuthObject, fresh)
-	if err := service.AuthenticateRelayRequest(ctx, RelayAuthObject, fresh, ed25519.Sign(privateKey, freshMessage)); !errors.Is(err, ErrSignatureExpired) {
+	if err := service.AuthenticateRelayRequest(ctx, RelayAuthObject, fresh, testfixture.Sign(privateKey, freshMessage)); !errors.Is(err, ErrSignatureExpired) {
 		t.Fatalf("future window: %v", err)
 	}
 	fresh.SignedAtUnixMs = now.Add(30 * time.Second).UnixMilli()
 	freshMessage, _ = RelaySignedText(RelayAuthObject, fresh)
-	if err := service.AuthenticateRelayRequest(ctx, RelayAuthObject, fresh, ed25519.Sign(privateKey, freshMessage)); err != nil {
+	if err := service.AuthenticateRelayRequest(ctx, RelayAuthObject, fresh, testfixture.Sign(privateKey, freshMessage)); err != nil {
 		t.Fatalf("inside future window: %v", err)
 	}
 }
@@ -206,7 +207,7 @@ func TestAuthenticateRelayRequestRejectsBadKeysAndShapes(t *testing.T) {
 	}
 	fs.hosts["h1"] = store.Host{HostID: "h1"}
 	ctx := context.Background()
-	if err := service.RememberHostAuthorizationKey(ctx, "h1", publicKey); err != nil {
+	if err := service.RememberHostAuthorizationKey(ctx, "h1", testfixture.PublicKey(publicKey)); err != nil {
 		t.Fatal(err)
 	}
 	fields := RelayFields{
@@ -214,7 +215,7 @@ func TestAuthenticateRelayRequestRejectsBadKeysAndShapes(t *testing.T) {
 		SignedAtUnixMs: now.UnixMilli(),
 	}
 	message, _ := RelaySignedText(RelayAuthObject, fields)
-	good := ed25519.Sign(privateKey, message)
+	good := testfixture.Sign(privateKey, message)
 
 	if err := service.AuthenticateRelayRequest(ctx, RelayAuthObject, fields, nil); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("nil signature: %v", err)

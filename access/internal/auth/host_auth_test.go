@@ -5,18 +5,17 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
-	"os"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/whalerein/whalerein/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/access/internal/store"
+	"github.com/whalerein/whalerein/crypto/identity"
+	"github.com/whalerein/whalerein/crypto/identity/testfixture"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"google.golang.org/protobuf/proto"
 )
@@ -50,20 +49,20 @@ func TestHostAuthorizationKeySignsAndVerifiesRequests(t *testing.T) {
 	}
 	fs.hosts["h1"] = store.Host{HostID: "h1"}
 	ctx := context.Background()
-	if err := service.RememberHostAuthorizationKey(ctx, "h1", publicKey); err != nil {
+	if err := service.RememberHostAuthorizationKey(ctx, "h1", testfixture.PublicKey(publicKey)); err != nil {
 		t.Fatal(err)
 	}
 	otherPublic, _, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := service.RememberHostAuthorizationKey(ctx, "h1", otherPublic); err != nil {
+	if err := service.RememberHostAuthorizationKey(ctx, "h1", testfixture.PublicKey(otherPublic)); err != nil {
 		t.Fatal(err)
 	}
-	if got := fs.keys["h1"]; string(got) != string(publicKey) {
+	if got := fs.keys["h1"]; string(got) != string(testfixture.PublicKey(publicKey)) {
 		t.Fatal("first authorization key was replaced")
 	}
-	if err := service.RememberHostAuthorizationKey(ctx, "missing", publicKey); !errors.Is(err, store.ErrNotFound) {
+	if err := service.RememberHostAuthorizationKey(ctx, "missing", testfixture.PublicKey(publicKey)); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("missing host: %v", err)
 	}
 	if err := service.RememberHostAuthorizationKey(ctx, "h1", []byte("short")); err != ErrBadRequest {
@@ -72,7 +71,7 @@ func TestHostAuthorizationKeySignsAndVerifiesRequests(t *testing.T) {
 
 	signedAt := now.UnixMilli()
 	message := hostAuthMessage(HostAuthInvitation, "h1", "", signedAt)
-	signature := ed25519.Sign(privateKey, message)
+	signature := testfixture.Sign(privateKey, message)
 	proof := HostProof{Purpose: HostAuthInvitation, HostID: "h1", SignedAtUnixMs: signedAt, Signature: signature}
 	if err := service.AuthenticateHostRequest(ctx, proof); err != nil {
 		t.Fatal(err)
@@ -82,7 +81,7 @@ func TestHostAuthorizationKeySignsAndVerifiesRequests(t *testing.T) {
 	}
 	proof.HostID = "h2"
 	proof.SignedAtUnixMs = signedAt + 1
-	proof.Signature = ed25519.Sign(privateKey, hostAuthMessage(HostAuthInvitation, "h2", "", proof.SignedAtUnixMs))
+	proof.Signature = testfixture.Sign(privateKey, hostAuthMessage(HostAuthInvitation, "h2", "", proof.SignedAtUnixMs))
 	if err := service.AuthenticateHostRequest(ctx, proof); err != ErrUnauthorized {
 		t.Fatalf("other host: %v", err)
 	}
@@ -104,12 +103,12 @@ func TestHostAuthorizationKeySignsAndVerifiesRequests(t *testing.T) {
 	fs.grants[grantKey("h1", "d1")] = true
 	revoke := HostProof{Purpose: HostAuthRevoke, HostID: "h1", DeviceID: "d1",
 		GrantID: "g1", GrantGeneration: 1, SignedAtUnixMs: signedAt + 3}
-	revoke.Signature = ed25519.Sign(privateKey, hostGrantRevocationMessage(revoke))
+	revoke.Signature = testfixture.Sign(privateKey, hostGrantRevocationMessage(revoke))
 	if err := service.AuthenticateHostRequest(ctx, revoke); err != nil {
 		t.Fatal(err)
 	}
-	if err := service.AuthenticateHostRequest(ctx, revoke); err != nil {
-		t.Fatalf("exact fenced retry = %v", err)
+	if err := service.AuthenticateHostRequest(ctx, revoke); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("replayed proof = %v", err)
 	}
 	tampered := revoke
 	tampered.GrantGeneration++
@@ -155,78 +154,16 @@ func TestHostScopedRevocationPublishesTheCommittedGrantIncarnation(t *testing.T)
 	}
 }
 
-// --- ACC-02: shared Go/JavaScript signing vectors -------------------------
-
-type hostAuthVectorFile struct {
-	SeedHex      string `json:"seed_hex"`
-	PublicKeyHex string `json:"public_key_hex"`
-	Window       struct {
-		PastMs   int64 `json:"past_ms"`
-		FutureMs int64 `json:"future_ms"`
-	} `json:"window"`
-	Cases []struct {
-		Purpose        string `json:"purpose"`
-		HostID         string `json:"host_id"`
-		DeviceID       string `json:"device_id"`
-		SignedAtUnixMs int64  `json:"signed_at_unix_ms"`
-		Message        string `json:"message"`
-		SignatureHex   string `json:"signature_hex"`
-	} `json:"cases"`
-}
-
-func loadHostAuthVectors(t *testing.T) hostAuthVectorFile {
-	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("testdata", "host_auth_vectors.json"))
-	if err != nil {
-		t.Fatal(err)
+func TestCanonicalHybridInvitationAndRevocation(t *testing.T) {
+	if got := string(hostAuthMessage(HostAuthInvitation, "fixture-host", "", 123)); got !=
+		"whalerein/v1/host-auth|invitation|fixture-host||123" {
+		t.Fatal("invitation proof domain changed")
 	}
-	var vectors hostAuthVectorFile
-	if err := json.Unmarshal(raw, &vectors); err != nil {
-		t.Fatal(err)
-	}
-	if len(vectors.Cases) == 0 {
-		t.Fatal("empty vector file")
-	}
-	return vectors
-}
-
-// TestHostAuthMessageMatchesTheSharedCrossLanguageVectors pins the exact bytes
-// the Host runtime signs (host/runtime/src/security/host-auth.js). A change to
-// the prefix, purpose, host id, device id or timestamp encoding fails here
-// before it can become a silent pairing outage.
-func TestHostAuthMessageMatchesTheSharedCrossLanguageVectors(t *testing.T) {
-	vectors := loadHostAuthVectors(t)
-	seed, err := hex.DecodeString(vectors.SeedHex)
-	if err != nil || len(seed) != ed25519.SeedSize {
-		t.Fatalf("seed = %x err=%v", seed, err)
-	}
-	private := ed25519.NewKeyFromSeed(seed)
-	if hex.EncodeToString(private.Public().(ed25519.PublicKey)) != vectors.PublicKeyHex {
-		t.Fatal("vector public key does not match the seed")
-	}
-	if vectors.Window.PastMs != hostAuthPast.Milliseconds() || vectors.Window.FutureMs != hostAuthFuture.Milliseconds() {
-		t.Fatalf("clock window drift: Go=%d/%d vectors=%d/%d",
-			hostAuthPast.Milliseconds(), hostAuthFuture.Milliseconds(), vectors.Window.PastMs, vectors.Window.FutureMs)
-	}
-	for _, item := range vectors.Cases {
-		t.Run(item.Purpose+"_"+item.HostID, func(t *testing.T) {
-			message := hostAuthMessage(item.Purpose, item.HostID, item.DeviceID, item.SignedAtUnixMs)
-			if string(message) != item.Message {
-				t.Fatalf("message = %q, want %q", message, item.Message)
-			}
-			signature, err := hex.DecodeString(item.SignatureHex)
-			if err != nil || len(signature) != ed25519.SignatureSize {
-				t.Fatalf("signature = %x err=%v", signature, err)
-			}
-			if !ed25519.Verify(private.Public().(ed25519.PublicKey), message, signature) {
-				t.Fatal("vector signature does not verify over the Go message")
-			}
-			// The message the Host signs and the message Access verifies must be
-			// byte-identical; a re-sign proves the shared seed/signature pair.
-			if !bytes.Equal(ed25519.Sign(private, message), signature) {
-				t.Fatal("shared-seed signature differs from the vector")
-			}
-		})
+	if got := string(hostGrantRevocationMessage(HostProof{
+		HostID: "fixture-host", DeviceID: "fixture-device", GrantID: "fixture-grant",
+		GrantGeneration: 2, SignedAtUnixMs: 123,
+	})); got != "whalerein/v1/host-auth|revoke|fixture-host|fixture-device|fixture-grant|2|123" {
+		t.Fatal("grant revocation proof domain changed")
 	}
 }
 
@@ -238,7 +175,7 @@ func TestHostAuthClockWindowBoundariesAreInclusive(t *testing.T) {
 	service.now = func() time.Time { return now }
 	private, public := mustGenerateHostKey(t)
 	fs.hosts["h1"] = store.Host{HostID: "h1"}
-	if err := service.RememberHostAuthorizationKey(context.Background(), "h1", public); err != nil {
+	if err := service.RememberHostAuthorizationKey(context.Background(), "h1", testfixture.PublicKey(public)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -258,7 +195,7 @@ func TestHostAuthClockWindowBoundariesAreInclusive(t *testing.T) {
 			signedAt := tc.timestamp
 			proof := HostProof{
 				Purpose: HostAuthInvitation, HostID: "h1", SignedAtUnixMs: signedAt,
-				Signature: ed25519.Sign(private, hostAuthMessage(HostAuthInvitation, "h1", "", signedAt)),
+				Signature: testfixture.Sign(private, hostAuthMessage(HostAuthInvitation, "h1", "", signedAt)),
 			}
 			err := service.AuthenticateHostRequest(context.Background(), proof)
 			if tc.wantErr == nil {
@@ -319,14 +256,14 @@ func TestHostSignatureReplayIsRejectedAcrossReplicasSharingOneGuard(t *testing.T
 	second := newReplica(guard)
 	private, public := mustGenerateHostKey(t)
 	for _, service := range []*Service{first, second} {
-		if err := service.RememberHostAuthorizationKey(context.Background(), "h1", public); err != nil {
+		if err := service.RememberHostAuthorizationKey(context.Background(), "h1", testfixture.PublicKey(public)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	signedAt := int64(1_700_000_000_000)
 	proof := HostProof{
 		Purpose: HostAuthInvitation, HostID: "h1", SignedAtUnixMs: signedAt,
-		Signature: ed25519.Sign(private, hostAuthMessage(HostAuthInvitation, "h1", "", signedAt)),
+		Signature: testfixture.Sign(private, hostAuthMessage(HostAuthInvitation, "h1", "", signedAt)),
 	}
 	if err := first.AuthenticateHostRequest(context.Background(), proof); err != nil {
 		t.Fatalf("first replica rejected a fresh signature: %v", err)
@@ -339,7 +276,7 @@ func TestHostSignatureReplayIsRejectedAcrossReplicasSharingOneGuard(t *testing.T
 	// A freshly signed proof is still accepted by the second replica.
 	next := signedAt + 1
 	proof.SignedAtUnixMs = next
-	proof.Signature = ed25519.Sign(private, hostAuthMessage(HostAuthInvitation, "h1", "", next))
+	proof.Signature = testfixture.Sign(private, hostAuthMessage(HostAuthInvitation, "h1", "", next))
 	if err := second.AuthenticateHostRequest(context.Background(), proof); err != nil {
 		t.Fatalf("fresh signature rejected after replay: %v", err)
 	}
@@ -361,12 +298,12 @@ func TestHostSignatureReplayGuardFailureFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	private, public := mustGenerateHostKey(t)
-	if err := service.RememberHostAuthorizationKey(context.Background(), "h1", public); err != nil {
+	if err := service.RememberHostAuthorizationKey(context.Background(), "h1", testfixture.PublicKey(public)); err != nil {
 		t.Fatal(err)
 	}
 	proof := HostProof{
 		Purpose: HostAuthInvitation, HostID: "h1", SignedAtUnixMs: service.now().UnixMilli(),
-		Signature: ed25519.Sign(private, hostAuthMessage(HostAuthInvitation, "h1", "", service.now().UnixMilli())),
+		Signature: testfixture.Sign(private, hostAuthMessage(HostAuthInvitation, "h1", "", service.now().UnixMilli())),
 	}
 	// A guard outage must not silently fall back to the per-process map.
 	if err := service.AuthenticateHostRequest(context.Background(), proof); err == nil {
@@ -443,7 +380,7 @@ func TestHostGrantRevocationFailsClosedWhenAuthorityReadFails(t *testing.T) {
 
 	proof.Purpose = HostAuthRevoke
 	proof.SignedAtUnixMs = service.now().UnixMilli()
-	proof.Signature = make([]byte, ed25519.SignatureSize)
+	proof.Signature = make([]byte, identity.SignatureSize)
 	if err := service.AuthenticateHostRequest(ctx, proof); !errors.Is(err, failure) {
 		t.Fatalf("pinned key read error = %v", err)
 	}
@@ -461,11 +398,11 @@ func TestReleasedInvitationProofAllowsOneRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	data.hosts["host"] = store.Host{HostID: "host"}
-	if err := service.RememberHostAuthorizationKey(ctx, "host", public); err != nil {
+	if err := service.RememberHostAuthorizationKey(ctx, "host", testfixture.PublicKey(public)); err != nil {
 		t.Fatal(err)
 	}
 	proof := HostProof{Purpose: HostAuthInvitation, HostID: "host", SignedAtUnixMs: service.now().UnixMilli()}
-	proof.Signature = ed25519.Sign(private, hostAuthMessage(proof.Purpose, proof.HostID, "", proof.SignedAtUnixMs))
+	proof.Signature = testfixture.Sign(private, hostAuthMessage(proof.Purpose, proof.HostID, "", proof.SignedAtUnixMs))
 	if err := service.AuthenticateHostRequest(ctx, proof); err != nil {
 		t.Fatal(err)
 	}

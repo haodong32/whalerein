@@ -809,7 +809,7 @@ mod tests {
         let server_origin = origin.clone();
         let identity = HostIdentity::generate();
         let signing = standard_base64(&identity.authorization_public_key());
-        let noise = standard_base64(identity.public_key());
+        let noise = standard_base64(identity.pq_public_key());
         let host_id = "installation-test";
         let authorization = json!({
             "authVersion": "whalerein/v1/ext-auth-v1",

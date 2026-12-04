@@ -69,7 +69,13 @@ impl AccessClient {
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .use_preconfigured_tls(super::mqtt::hybrid_tls(
+                    super::mqtt::native_tls_roots(),
+                    Vec::new(),
+                ))
+                .build()
+                .expect("valid hybrid TLS client configuration"),
         }
     }
 
@@ -83,7 +89,7 @@ impl AccessClient {
     ) -> Result<(), AccessError> {
         let signed_at = crate::util::now_unix_ms();
         let message = format!("whalerein/v1/host-auth|revoke|{host_id}|{device_id}|{grant_id}|{generation}|{signed_at}");
-        let signature = identity.sign_authorization(message.as_bytes());
+        let signature = identity.dual_signature(message.as_bytes());
         let response = self
             .http
             .post(format!(
@@ -93,7 +99,8 @@ impl AccessClient {
             .timeout(std::time::Duration::from_secs(10))
             .json(&serde_json::json!({
                 "signedAtUnixMs": signed_at.to_string(),
-                "signature": STANDARD.encode(signature),
+                "signature": STANDARD.encode(signature.ed25519()),
+                "pqSignature": STANDARD.encode(signature.ml_dsa65()),
                 "grantId": grant_id,
                 "grantGeneration": generation.to_string(),
             }))
@@ -116,11 +123,12 @@ impl AccessClient {
     ) -> Result<Invitation, AccessError> {
         let signed_at = crate::util::now_unix_ms();
         let message = format!("whalerein/v1/host-auth|invitation|{host_id}||{signed_at}");
-        let signature = identity.sign_authorization(message.as_bytes());
+        let signature = identity.dual_signature(message.as_bytes());
         let body = serde_json::json!({
             "hostId": host_id,
             "signedAtUnixMs": signed_at,
-            "signature": STANDARD.encode(signature),
+            "signature": STANDARD.encode(signature.ed25519()),
+                "pqSignature": STANDARD.encode(signature.ml_dsa65()),
         });
         let request = self
             .http
@@ -175,7 +183,7 @@ impl AccessClient {
         let expires_at = expires_at_unix_ms;
         let signature_message = |signed_at: i64| {
             format!(
-                "whalerein/v1/relay|reserve|6|{host_id}|{device_id}|{session_id}|{channel_id}|{ATTACHMENT_OBJECT_PURPOSE}|{attachment_object_key}|{bytes_len}|{}|{expires_at}|{signed_at}",
+                "whalerein/v1/host-auth|relay|reserve|6|{host_id}|{device_id}|{session_id}|{channel_id}|{ATTACHMENT_OBJECT_PURPOSE}|{attachment_object_key}|{bytes_len}|{}|{expires_at}|{signed_at}",
                 hex::encode(sha256)
             )
         };
@@ -360,7 +368,7 @@ impl AccessClient {
             };
             let upload_signed_at = crate::util::now_unix_ms();
             let message = format!(
-                "whalerein/v1/relay|upload|6|{object_id}|{bytes_len}|{}|{upload_signed_at}",
+                "whalerein/v1/host-auth|relay|upload|6|{object_id}|{bytes_len}|{}|{upload_signed_at}",
                 hex::encode(sha256)
             );
             let signature = URL_SAFE_NO_PAD.encode(identity.sign_authorization(message.as_bytes()));
@@ -400,7 +408,7 @@ impl AccessClient {
         }
         let finish_signed_at = crate::util::now_unix_ms();
         let finish_message = format!(
-            "whalerein/v1/relay|finish|6|{object_id}|{bytes_len}|{}|{finish_signed_at}",
+            "whalerein/v1/host-auth|relay|finish|6|{object_id}|{bytes_len}|{}|{finish_signed_at}",
             hex::encode(sha256)
         );
         let finish_signature =
@@ -470,7 +478,7 @@ impl AccessClient {
         let expires_at = expires_at_unix_ms;
         let signature_message = |signed_at: i64| {
             format!(
-                "whalerein/v1/relay|reserve|6|{host_id}|{device_id}|{session_id}|{channel_id}|{ATTACHMENT_OBJECT_PURPOSE}|{attachment_object_key}|{}|{}|{expires_at}|{signed_at}",
+                "whalerein/v1/host-auth|relay|reserve|6|{host_id}|{device_id}|{session_id}|{channel_id}|{ATTACHMENT_OBJECT_PURPOSE}|{attachment_object_key}|{}|{}|{expires_at}|{signed_at}",
                 bytes.len(),
                 hex::encode(&sha256)
             )
@@ -617,7 +625,7 @@ impl AccessClient {
             };
             let upload_signed_at = crate::util::now_unix_ms();
             let upload_message = format!(
-                "whalerein/v1/relay|upload|6|{object_id}|{}|{}|{upload_signed_at}",
+                "whalerein/v1/host-auth|relay|upload|6|{object_id}|{}|{}|{upload_signed_at}",
                 bytes.len(),
                 hex::encode(&sha256)
             );
@@ -644,7 +652,7 @@ impl AccessClient {
         }
         let finish_signed_at = crate::util::now_unix_ms();
         let finish_message = format!(
-            "whalerein/v1/relay|finish|6|{object_id}|{}|{}|{finish_signed_at}",
+            "whalerein/v1/host-auth|relay|finish|6|{object_id}|{}|{}|{finish_signed_at}",
             bytes.len(),
             hex::encode(&sha256)
         );
@@ -705,7 +713,7 @@ impl AccessClient {
         let signed_at = crate::util::now_unix_ms();
         let expires_at = expires_at_unix_ms.min(signed_at + 300_000);
         let message = format!(
-            "whalerein/v1/relay|reserve|6|{host_id}|{device_id}|{session_id}|{channel_id}|PAYLOAD_PURPOSE_RESULT||{}|{}|{expires_at}|{signed_at}",
+            "whalerein/v1/host-auth|relay|reserve|6|{host_id}|{device_id}|{session_id}|{channel_id}|PAYLOAD_PURPOSE_RESULT||{}|{}|{expires_at}|{signed_at}",
             bytes.len(),
             hex::encode(&sha256)
         );
@@ -764,7 +772,7 @@ impl AccessClient {
         };
         let upload_signed_at = crate::util::now_unix_ms();
         let upload_message = format!(
-            "whalerein/v1/relay|upload|6|{object_id}|{}|{}|{upload_signed_at}",
+            "whalerein/v1/host-auth|relay|upload|6|{object_id}|{}|{}|{upload_signed_at}",
             bytes.len(),
             hex::encode(&sha256)
         );
@@ -790,7 +798,7 @@ impl AccessClient {
         }
         let finish_signed_at = crate::util::now_unix_ms();
         let finish_message = format!(
-            "whalerein/v1/relay|finish|6|{object_id}|{}|{}|{finish_signed_at}",
+            "whalerein/v1/host-auth|relay|finish|6|{object_id}|{}|{}|{finish_signed_at}",
             bytes.len(),
             hex::encode(&sha256)
         );
@@ -843,7 +851,7 @@ impl AccessClient {
         identity: &HostIdentity,
     ) -> Result<VerifyOutcome, AccessError> {
         let signed_at = crate::util::now_unix_ms();
-        let message = format!("whalerein/v1/relay|object|6|{object_id}|{signed_at}");
+        let message = format!("whalerein/v1/host-auth|relay|object|6|{object_id}|{signed_at}");
         let signature = URL_SAFE_NO_PAD.encode(identity.sign_authorization(message.as_bytes()));
         let mut request = self
             .http
@@ -899,7 +907,7 @@ impl AccessClient {
         identity: &HostIdentity,
     ) -> Result<(), AccessError> {
         let signed_at = crate::util::now_unix_ms();
-        let message = format!("whalerein/v1/relay|fence|{host_id}|{scope}|{signed_at}");
+        let message = format!("whalerein/v1/host-auth|relay|fence|{host_id}|{scope}|{signed_at}");
         let signature = URL_SAFE_NO_PAD.encode(identity.sign_authorization(message.as_bytes()));
         let response = self
             .http
@@ -939,7 +947,7 @@ impl AccessClient {
         identity: &HostIdentity,
     ) -> Result<(), AccessError> {
         let signed_at = crate::util::now_unix_ms();
-        let message = format!("whalerein/v1/relay|object|6|{object_id}|{signed_at}");
+        let message = format!("whalerein/v1/host-auth|relay|object|6|{object_id}|{signed_at}");
         let signature = URL_SAFE_NO_PAD.encode(identity.sign_authorization(message.as_bytes()));
         let mut request = self
             .http
@@ -971,7 +979,7 @@ impl AccessClient {
         identity: &HostIdentity,
     ) -> Result<Vec<u8>, AccessError> {
         let signed_at = crate::util::now_unix_ms();
-        let message = format!("whalerein/v1/relay|object|6|{object_id}|{signed_at}");
+        let message = format!("whalerein/v1/host-auth|relay|object|6|{object_id}|{signed_at}");
         let signature = URL_SAFE_NO_PAD.encode(identity.sign_authorization(message.as_bytes()));
         let response = self
             .http

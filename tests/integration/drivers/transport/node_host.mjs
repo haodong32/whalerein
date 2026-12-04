@@ -1,6 +1,6 @@
 // Synthetic host for the opt-in Go/JS MQTT transport interoperability test.
 import { MqttAccess } from '../../../../host/runtime/src/access/mqtt.js'
-import { codec } from '../../../../host/runtime/src/protocol.js'
+import { codec } from '../support/protocol.mjs'
 const proto=codec()
 const access=new MqttAccess({url:process.env.WHALEREIN_TEST_MQTT_URL,hostId:'h-e2e',token:'host-pass'})
 const keepAlive=setInterval(()=>{},1000)

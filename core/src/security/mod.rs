@@ -2,18 +2,26 @@
 
 pub mod channel;
 pub(crate) mod device;
+#[cfg(any(test, feature = "test-support", feature = "protocol-testing"))]
+mod handshake_fixture;
 pub mod identity;
-pub mod noise;
 pub mod secrets;
 
 pub use channel::{
     approval_digest, decode_frame, encode_frame, EventAad, RequestAad, SecureChannel,
 };
+#[cfg(any(test, feature = "test-support", feature = "protocol-testing"))]
+pub use handshake_fixture::HandshakeSession;
 pub use identity::{
     load_device_identity, load_device_token, load_or_create_cache_key, store_device_identity,
     store_device_token, StaticIdentity,
 };
-pub use noise::{fingerprint, NoiseSession};
+
+pub fn fingerprint(public_key: &[u8]) -> String {
+    whalerein_crypto::HybridPublicKey::try_from(public_key)
+        .map(|key| key.fingerprint())
+        .unwrap_or_default()
+}
 #[cfg(unix)]
 pub use secrets::FileSecretStore;
 pub use secrets::{keys, MemorySecretStore, SecretError, SecretStore};
@@ -21,18 +29,25 @@ pub use secrets::{keys, MemorySecretStore, SecretError, SecretStore};
 #[cfg(feature = "keyring")]
 pub use secrets::KeyringSecretStore;
 
-/// Pairing prologue bound to the host, the token hash and the claim id.
-pub fn pairing_prologue(host_id: &str, token_hash_hex: &str, claim_id: &str) -> String {
-    format!("whalerein/v1/pairing|{host_id}|{token_hash_hex}|{claim_id}")
-}
+pub use whalerein_crypto::{channel_prologue, pairing_prologue};
 
-/// Secure-channel prologue bound to both peers and the negotiation channel id.
-///
-/// The `whalerein/v2` suite epoch separates Split-key application traffic from
-/// the retired transcript-derived `whalerein/v1` suite: the prologue is mixed
-/// into the Noise transcript, so a v1 peer fails the handshake itself.
-pub fn channel_prologue(host_id: &str, device_id: &str, channel_id: &str) -> String {
-    format!("whalerein/v2/channel|{host_id}|{device_id}|{channel_id}")
+impl From<whalerein_crypto::CryptoError> for SecurityError {
+    fn from(error: whalerein_crypto::CryptoError) -> Self {
+        use whalerein_crypto::CryptoError;
+        match error {
+            CryptoError::InvalidKey => Self::InvalidKey,
+            CryptoError::InvalidNonce => Self::InvalidNonce,
+            CryptoError::NonceExhausted => Self::NonceExhausted,
+            CryptoError::Replay => Self::ReplayDetected,
+            CryptoError::Stale => Self::StaleCounter,
+            CryptoError::RotationRequired => Self::ChannelMismatch,
+            CryptoError::InvalidHandshake => Self::InvalidMessage,
+            CryptoError::Authentication | CryptoError::FingerprintMismatch => {
+                Self::AuthenticationFailed
+            }
+            CryptoError::Randomness => Self::Crypto,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -77,7 +92,7 @@ mod tests {
         );
         assert_eq!(
             channel_prologue("host", "device", "nego"),
-            "whalerein/v2/channel|host|device|nego"
+            "whalerein/v1/channel|host|device|nego"
         );
     }
 }

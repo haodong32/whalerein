@@ -2890,8 +2890,18 @@ mod host_tests {
     use crate::security::StaticIdentity;
 
     #[tokio::test]
-    async fn query_control_and_recovery_through_fake_host() {
+    async fn frame_rotation_recovers_durable_command() {
+        verify_channel_rotation(SecureChannel::reach_send_ceiling_for_test).await;
+    }
+
+    #[tokio::test]
+    async fn age_rotation_recovers_durable_command() {
+        verify_channel_rotation(SecureChannel::reach_age_ceiling_for_test).await;
+    }
+
+    async fn verify_channel_rotation(reach_ceiling: fn(&SecureChannel)) {
         let access = FakeAccess::start().await;
+        access.host.lock().unwrap().routing_version = crate::runtime::ROUTING_VERSION;
         let access_client =
             Arc::new(AccessClient::new(access.url(), Some("device-token".into())).unwrap());
         let runtime = Runtime::new();
@@ -2903,13 +2913,13 @@ mod host_tests {
             "host-1",
             "d-1",
             false,
-            None,
-            None,
+            Some(&access.fingerprint()),
+            Some("grant-1"),
         )
         .await
         .unwrap();
         let cache = Arc::new(Cache::open_in_memory([7u8; 32]).unwrap());
-        let service = CommandService::new(access_client, cache.clone());
+        let service = CommandService::new(access_client.clone(), cache.clone());
 
         let response = service
             .query(
@@ -2956,20 +2966,41 @@ mod host_tests {
         assert_eq!(handle.message_id.as_deref(), Some("message-1"));
         assert_eq!(cache.command_counts().unwrap(), (1, 0));
 
+        let old_aad = RequestAad {
+            request_id: "old-frame",
+            host_id: "host-1",
+            device_id: "d-1",
+            kind: RequestKind::Query,
+            command_id: "",
+            expires_at_unix_ms: 100,
+        };
+        let mut old_frame = channel.seal_request(&old_aad, b"fixture").unwrap();
+        reach_ceiling(&channel);
+        let replacement = ensure_channel(
+            &runtime,
+            &access_client,
+            &identity,
+            "host-1",
+            "d-1",
+            false,
+            Some(&access.fingerprint()),
+            Some("grant-1"),
+        )
+        .await
+        .unwrap();
+        assert_ne!(replacement.channel_id(), channel.channel_id());
+        old_frame.channel_id = replacement.channel_id().to_owned();
+        assert!(replacement
+            .peer_view()
+            .open_request(&old_aad, &old_frame)
+            .is_err());
         let result = service
-            .get_command_result("host-1", "d-1", &channel, &handle.command_id)
+            .get_command_result("host-1", "d-1", &replacement, &handle.command_id)
             .await
             .unwrap();
         assert!(result.found);
         let confirmed = service
-            .await_command_result(
-                "host-1",
-                "d-1",
-                &channel,
-                &handle.request_id,
-                &handle.command_id,
-            )
-            .await
+            .handle_from_command_result(&handle.request_id, &handle.command_id, &result)
             .unwrap();
         assert_eq!(confirmed.status, DomainStatus::Succeeded);
         assert_eq!(confirmed.message_id.as_deref(), Some("message-1"));

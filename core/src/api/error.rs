@@ -415,6 +415,12 @@ impl From<CacheError> for CoreError {
     }
 }
 
+impl From<whalerein_crypto::CryptoError> for CoreError {
+    fn from(error: whalerein_crypto::CryptoError) -> Self {
+        Self::from(SecurityError::from(error))
+    }
+}
+
 impl From<SecurityError> for CoreError {
     fn from(error: SecurityError) -> Self {
         match error {
@@ -439,7 +445,7 @@ impl From<PairingError> for CoreError {
             PairingError::InvalidUri | PairingError::UnsupportedVersion => {
                 Self::InvalidInput("invalid pairing URI".into())
             }
-            PairingError::InvalidState | PairingError::Noise => {
+            PairingError::InvalidState | PairingError::Handshake => {
                 Self::Internal("pairing failed".into())
             }
         }
@@ -901,7 +907,7 @@ mod exhaustive_tests {
             (PairingError::InvalidUri, "invalid_argument", 2),
             (PairingError::UnsupportedVersion, "invalid_argument", 2),
             (PairingError::InvalidState, "internal", 1),
-            (PairingError::Noise, "internal", 1),
+            (PairingError::Handshake, "internal", 1),
         ] {
             let core = CoreError::from(error);
             assert_eq!(core.code(), code);

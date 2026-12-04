@@ -2,7 +2,6 @@ package auth
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/whalerein/whalerein/access/internal/store"
+	"github.com/whalerein/whalerein/crypto/identity"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 )
 
@@ -30,7 +30,7 @@ const (
 	// conversation scope (and vice versa).
 	RelayAuthFence = "fence"
 
-	relayAuthPrefix = "whalerein/v1/relay"
+	relayAuthPrefix = "whalerein/v1/host-auth|relay"
 )
 
 // relayReplayPurpose namespaces a relay signature in the durable replay guard
@@ -166,7 +166,7 @@ func safeRelayComponent(name, value string, max int) error {
 	return nil
 }
 
-// AuthenticateRelayRequest verifies an Ed25519 relay signature against the key
+// AuthenticateRelayRequest verifies both relay signatures against the key
 // registered for the owning Host, enforces the pairing clock window (two
 // minutes past through one minute future) and consumes the signature exactly
 // once through the same durable replay guard as pairing and revocation.
@@ -183,7 +183,7 @@ func (s *Service) AuthenticateRelayRequest(ctx context.Context, purpose string, 
 	if signedAt.Before(now.Add(-hostAuthPast)) || signedAt.After(now.Add(hostAuthFuture)) {
 		return ErrSignatureExpired
 	}
-	if len(signature) != ed25519.SignatureSize {
+	if len(signature) != identity.SignatureSize {
 		return ErrUnauthorized
 	}
 	publicKey, err := s.store.HostAuthorizationKey(ctx, fields.HostID)
@@ -193,7 +193,7 @@ func (s *Service) AuthenticateRelayRequest(ctx context.Context, purpose string, 
 		}
 		return fmt.Errorf("authenticate relay request: %w", err)
 	}
-	if !ed25519.Verify(ed25519.PublicKey(publicKey), message, signature) {
+	if !identity.Verify(publicKey, message, signature) {
 		return ErrUnauthorized
 	}
 	return s.rememberSignatureOnce(ctx, HostProof{

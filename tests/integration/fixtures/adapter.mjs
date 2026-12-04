@@ -5,7 +5,7 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { createInterface } from 'node:readline'
 import { DshAdapter } from '../../../host/dsh/src/adapter/base.js'
-import { AdapterError, DefinitiveExecutionError } from '../../../host/runtime/src/errors.js'
+import { AdapterError, DefinitiveExecutionError } from '../drivers/support/errors.mjs'
 export const encode = value => JSON.stringify(value, (_, v) => v instanceof Uint8Array ? { $bytes: Array.from(v) } : v?.type === 'Buffer' && Array.isArray(v.data) ? { $bytes: v.data } : v)
 export const decode = value => JSON.parse(value, (_, v) => v?.$bytes ? Uint8Array.from(v.$bytes) : v)
 const RPC_ID = Symbol('fixture-rpc-id')

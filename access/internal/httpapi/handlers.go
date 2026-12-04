@@ -20,6 +20,7 @@ import (
 	"github.com/whalerein/whalerein/access/internal/policy"
 	"github.com/whalerein/whalerein/access/internal/requests"
 	"github.com/whalerein/whalerein/access/internal/store"
+	"github.com/whalerein/whalerein/crypto/identity"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/proto/v1/routeproof"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -65,7 +66,7 @@ func (s *Server) handleInvitation(w http.ResponseWriter, r *http.Request, _ map[
 		Purpose:        auth.HostAuthInvitation,
 		HostID:         hostID,
 		SignedAtUnixMs: request.GetSignedAtUnixMs(),
-		Signature:      request.GetSignature(),
+		Signature:      identity.Signature(request.GetSignature(), request.GetPqSignature()),
 	}); authErr != nil {
 		s.writeError(w, r, authErr)
 		return
@@ -101,7 +102,7 @@ func (s *Server) handleHostRevocation(w http.ResponseWriter, r *http.Request, pa
 		GrantID:         request.GetGrantId(),
 		GrantGeneration: request.GetGrantGeneration(),
 		SignedAtUnixMs:  request.GetSignedAtUnixMs(),
-		Signature:       request.GetSignature(),
+		Signature:       identity.Signature(request.GetSignature(), request.GetPqSignature()),
 	}
 	if err := s.deps.Auth.AuthenticateHostRequest(r.Context(), proof); err != nil {
 		s.writeError(w, r, err)

@@ -16,9 +16,9 @@
 
 import { randomBytes } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { codec } from '../../../../host/runtime/src/protocol.js'
+import { codec } from '../support/protocol.mjs'
 
-const require = createRequire(new URL('../../../../host/runtime/package.json', import.meta.url))
+const require = createRequire(new URL('../../../../package.json', import.meta.url))
 const mqtt = require('mqtt')
 
 const url = process.env.WHALEREIN_TEST_MQTT_URL ?? 'mqtt://127.0.0.1:1883'

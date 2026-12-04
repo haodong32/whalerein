@@ -134,7 +134,7 @@ func TestCloudDevicePairingActivationRecoveryAndRevocation(t *testing.T) {
 	signingKey := bytes.Repeat([]byte{3}, 32)
 	_, _, _, err = database.EnrollHost(ctx, operation, store.ExternalEnrollment{
 		HostID: "host", WorkspaceID: "workspace", EnrollmentRevision: "1", State: "enrollment_pending",
-		HostSigningPublicKey: signingKey, HostNoisePublicKey: peer.hostKey,
+		HostSigningPublicKey: signingKey, HostPqPublicKey: peer.hostKey,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -230,7 +230,7 @@ func TestCloudDevicePairingActivationRecoveryAndRevocation(t *testing.T) {
 	secondOperation.HostID, secondOperation.EnrollmentRevision = "another-host", "2"
 	_, _, _, err = database.EnrollHost(ctx, secondOperation, store.ExternalEnrollment{
 		HostID: "another-host", WorkspaceID: "workspace", EnrollmentRevision: "2", State: "enrollment_pending",
-		HostSigningPublicKey: signingKey, HostNoisePublicKey: peer.hostKey,
+		HostSigningPublicKey: signingKey, HostPqPublicKey: peer.hostKey,
 	})
 	if err != nil {
 		t.Fatal(err)

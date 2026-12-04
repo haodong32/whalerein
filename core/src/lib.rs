@@ -41,5 +41,5 @@ pub mod testing {
     pub use crate::security::channel::{
         decode_nonce, encode_nonce, open_with_key, seal_with_key, ChannelKeys, SecureChannel,
     };
-    pub use crate::security::{fingerprint, NoiseSession, StaticIdentity};
+    pub use crate::security::{fingerprint, HandshakeSession, StaticIdentity};
 }

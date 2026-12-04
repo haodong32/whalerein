@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url'
 import { createHash } from 'node:crypto'
 import { collectProvenance } from './provenance.mjs'
 import { createRequire } from 'node:module'
-import { codec } from '../../../host/runtime/src/protocol.js'
+import { codec } from '../drivers/support/protocol.mjs'
 const installed = createRequire('/opt/native/node_modules/@deepseek-ai/dsh/package.json')
 const { defineTool } = await import(installed.resolve('@deepseek-ai/dsh-tools'))
 const { installModelSelection } = await import(installed.resolve('@deepseek-ai/dsh-agent'))

@@ -308,12 +308,12 @@ func hostReceiverRoute(hostID string) receiverRoute {
 func hostReadyResult(t *testing.T, hostID string, at time.Time, advertisement *whalereinv1.ReceiveAdvertisement) *whalereinv1.HostResult {
 	t.Helper()
 	body, err := proto.Marshal(&whalereinv1.HostReady{
-		HostId: hostID, ConnectedAtUnixMs: at.UnixMilli(), Receive: advertisement, RelayVersion: RelayEpoch,
+		HostId: hostID, IdentityEd25519PublicKey: make([]byte, 32), IdentityPqPublicKey: make([]byte, 1952), ConnectedAtUnixMs: at.UnixMilli(), Receive: advertisement, RelayVersion: RelayEpoch,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &whalereinv1.HostResult{HostId: hostID, Status: whalereinv1.OnlineStatus_succeeded, ResultBody: body, RelayVersion: RelayEpoch}
+	return &whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, HostId: hostID, Status: whalereinv1.OnlineStatus_succeeded, ResultBody: body, RelayVersion: RelayEpoch}
 }
 
 func TestHostReadyValidatesIdentityAdvertisementAndAuthorizationKey(t *testing.T) {
@@ -336,7 +336,7 @@ func TestHostReadyValidatesIdentityAdvertisementAndAuthorizationKey(t *testing.T
 	if err := proto.Unmarshal(keyResult.ResultBody, &ready); err != nil {
 		t.Fatal(err)
 	}
-	ready.AuthorizationPublicKey = []byte("short")
+	ready.IdentityEd25519PublicKey = []byte("short")
 	keyResult.ResultBody, _ = proto.Marshal(&ready)
 	service.handleReady(keyResult)
 
@@ -344,13 +344,13 @@ func TestHostReadyValidatesIdentityAdvertisementAndAuthorizationKey(t *testing.T
 	if err := proto.Unmarshal(keyResult.ResultBody, &ready); err != nil {
 		t.Fatal(err)
 	}
-	ready.AuthorizationPublicKey = ed25519.PublicKey(make([]byte, ed25519.PublicKeySize))
+	ready.IdentityEd25519PublicKey = ed25519.PublicKey(make([]byte, ed25519.PublicKeySize))
 	keyResult.ResultBody, _ = proto.Marshal(&ready)
 	service.handleReady(keyResult)
 
 	// The result handler error path is counted without changing the outcome.
 	service.SetResultHandler(func(context.Context, string, *whalereinv1.HostResult) error { return keyErr })
-	result := &whalereinv1.HostResult{HostId: "h1", RequestId: "r1", Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: RelayEpoch}
+	result := &whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, HostId: "h1", RequestId: "r1", Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: RelayEpoch}
 	payload, err := proto.Marshal(result)
 	if err != nil {
 		t.Fatal(err)

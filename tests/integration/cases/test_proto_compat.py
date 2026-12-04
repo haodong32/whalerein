@@ -198,7 +198,7 @@ def test_contract_surface_snapshot():
     assert surface["protocolWindow"] == {"min": 1, "max": 1}
 
     descriptor = json.loads(
-        (ROOT / "host/runtime/src/generated/whalerein.json").read_text(encoding="utf-8")
+        (ROOT / "proto/v1/bindings/js/whalerein.json").read_text(encoding="utf-8")
     )
     messages = descriptor["nested"]["whalerein"]["nested"]["v1"]["nested"]
     schema_messages = sorted(

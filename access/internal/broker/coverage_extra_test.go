@@ -114,7 +114,7 @@ func TestRewriteToReferenceCoversEveryCarrier(t *testing.T) {
 		t.Fatal("request body was not replaced by a reference")
 	}
 
-	result, _ := proto.Marshal(&whalereinv1.HostResult{RequestId: "r1", HostId: "h1", ResultBody: []byte("body")})
+	result, _ := proto.Marshal(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, RequestId: "r1", HostId: "h1", ResultBody: []byte("body")})
 	rewritten, referenced, err = rewriteToReference(context.Background(), ResultTopic("h1"), result, stager)
 	if err != nil || !referenced {
 		t.Fatalf("result rewrite = %v/%v", referenced, err)
@@ -172,7 +172,7 @@ func TestAlreadyReferencedRequestAndResultAreNotRestaged(t *testing.T) {
 			return data
 		}(),
 		"result": func() []byte {
-			data, _ := proto.Marshal(&whalereinv1.HostResult{RequestId: "r1", HostId: "h1", ResultReference: reference})
+			data, _ := proto.Marshal(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, RequestId: "r1", HostId: "h1", ResultReference: reference})
 			return data
 		}(),
 		"event": func() []byte {
@@ -264,7 +264,7 @@ func TestConnectorDeliverNeedsCurrentApplicationAndRelayVersions(t *testing.T) {
 		t.Fatal("foreign epoch established capability")
 	}
 	readyBody, _ := proto.Marshal(&whalereinv1.HostReady{HostId: "h3", RelayVersion: RelayEpoch})
-	ready, _ := proto.Marshal(&whalereinv1.HostResult{HostId: "h3", Status: whalereinv1.OnlineStatus_succeeded, ResultBody: readyBody, RelayVersion: RelayEpoch})
+	ready, _ := proto.Marshal(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, HostId: "h3", Status: whalereinv1.OnlineStatus_succeeded, ResultBody: readyBody, RelayVersion: RelayEpoch})
 	connector.deliver(Message{Topic: ResultTopic("h3"), Payload: ready})
 	if _, ok := connector.peers.Load(RequestTopic("h3")); ok {
 		t.Fatal("HostReady alone established pairing capability")

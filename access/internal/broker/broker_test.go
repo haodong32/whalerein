@@ -217,6 +217,8 @@ func testService(t *testing.T, connector Connector) *Service {
 	if err != nil {
 		t.Fatal(err)
 	}
+	service.SetReadyVerifier(func(context.Context, string, *whalereinv1.HostReady) error { return nil })
+	service.SetHostKeyHandler(func(context.Context, string, []byte) error { return nil })
 	return service
 }
 
@@ -370,7 +372,7 @@ func TestPublishAndAwaitReturnsMatchingHostResult(t *testing.T) {
 			t.Errorf("decode: %v", err)
 			return
 		}
-		result, _ := proto.Marshal(&whalereinv1.HostResult{RequestId: sent.GetRequestId(), HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: RelayEpoch})
+		result, _ := proto.Marshal(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, RequestId: sent.GetRequestId(), HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: RelayEpoch})
 		service.HandleMessage(Message{Topic: ResultTopic("h1"), Payload: result})
 	}
 	service.SetResultHandler(func(context.Context, string, *whalereinv1.HostResult) error { return nil })
@@ -414,16 +416,16 @@ func TestHandleMessageRoutesResultsAndEvents(t *testing.T) {
 	})
 	service.HandleMessage(Message{Topic: "bogus/topic", Payload: nil})
 	service.HandleMessage(Message{Topic: RequestTopic("h1"), Payload: nil})
-	result, _ := proto.Marshal(&whalereinv1.HostResult{RequestId: "r1", HostId: "h1", RelayVersion: RelayEpoch})
+	result, _ := proto.Marshal(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, RequestId: "r1", HostId: "h1", RelayVersion: RelayEpoch})
 	service.HandleMessage(Message{Topic: ResultTopic("h1"), Payload: result})
 	// A missing or foreign relay epoch is rejected before business handling.
-	foreign, _ := proto.Marshal(&whalereinv1.HostResult{RequestId: "foreign", HostId: "h1"})
+	foreign, _ := proto.Marshal(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, RequestId: "foreign", HostId: "h1"})
 	service.HandleMessage(Message{Topic: ResultTopic("h1"), Payload: foreign})
 	if len(results) != 1 || results[0] != "h1:r1" {
 		t.Fatalf("results = %v", results)
 	}
 	service.HandleMessage(Message{Topic: ResultTopic("h1"), Payload: []byte("bad")})
-	mismatch, _ := proto.Marshal(&whalereinv1.HostResult{RequestId: "r2", HostId: "h2", RelayVersion: RelayEpoch})
+	mismatch, _ := proto.Marshal(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, RequestId: "r2", HostId: "h2", RelayVersion: RelayEpoch})
 	service.HandleMessage(Message{Topic: ResultTopic("h1"), Payload: mismatch})
 	eventPayload := mustMarshalEvent(t, "h1", "d1")
 	service.HandleMessage(Message{Topic: EventTopic("h1"), Payload: eventPayload})
@@ -440,7 +442,7 @@ func TestHandleMessageRoutesResultsAndEvents(t *testing.T) {
 	// Transient results take precedence over the permanent handler.
 	channel := make(chan *whalereinv1.HostResult, 1)
 	service.transient["transient"] = channel
-	transient, _ := proto.Marshal(&whalereinv1.HostResult{RequestId: "transient", HostId: "h1", RelayVersion: RelayEpoch})
+	transient, _ := proto.Marshal(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, RequestId: "transient", HostId: "h1", RelayVersion: RelayEpoch})
 	service.HandleMessage(Message{Topic: ResultTopic("h1"), Payload: transient})
 	select {
 	case result := <-channel:
@@ -475,10 +477,10 @@ func TestHostReadyRegistersHostAndUpdatesPresence(t *testing.T) {
 		storedKey = append([]byte(nil), publicKey...)
 		return nil
 	})
-	key := bytes.Repeat([]byte{7}, 32)
+	key := bytes.Repeat([]byte{7}, 1984)
 	body := mustMarshalHostReady(t, "h1")
-	body, _ = proto.Marshal(&whalereinv1.HostReady{HostId: "h1", AuthorizationPublicKey: key, Receive: testAdvertisement(1), RelayVersion: RelayEpoch})
-	result, _ := proto.Marshal(&whalereinv1.HostResult{RequestId: "", HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded, ResultBody: body, RelayVersion: RelayEpoch})
+	body, _ = proto.Marshal(&whalereinv1.HostReady{HostId: "h1", IdentityEd25519PublicKey: key[:32], IdentityPqPublicKey: key[32:], Receive: testAdvertisement(1), RelayVersion: RelayEpoch})
+	result, _ := proto.Marshal(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, RequestId: "", HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded, ResultBody: body, RelayVersion: RelayEpoch})
 	service.HandleMessage(Message{Topic: ResultTopic("h1"), Payload: result})
 	select {
 	case host := <-ready:
@@ -495,24 +497,24 @@ func TestHostReadyRegistersHostAndUpdatesPresence(t *testing.T) {
 		t.Fatal("authorization key was not stored")
 	}
 	// Non-succeeded ready is rejected.
-	failed, _ := proto.Marshal(&whalereinv1.HostResult{RequestId: "", HostId: "h1", Status: whalereinv1.OnlineStatus_failed, ResultBody: body, RelayVersion: RelayEpoch})
+	failed, _ := proto.Marshal(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, RequestId: "", HostId: "h1", Status: whalereinv1.OnlineStatus_failed, ResultBody: body, RelayVersion: RelayEpoch})
 	service.HandleMessage(Message{Topic: ResultTopic("h1"), Payload: failed})
 	// Malformed ready body is rejected.
-	bad, _ := proto.Marshal(&whalereinv1.HostResult{RequestId: "", HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded, ResultBody: []byte("bad"), RelayVersion: RelayEpoch})
+	bad, _ := proto.Marshal(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, RequestId: "", HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded, ResultBody: []byte("bad"), RelayVersion: RelayEpoch})
 	service.HandleMessage(Message{Topic: ResultTopic("h1"), Payload: bad})
 	// A foreign relay epoch is rejected before presence.
 	foreignBody := mustMarshalHostReadyVersion(t, "h1", 2)
-	foreign, _ := proto.Marshal(&whalereinv1.HostResult{RequestId: "", HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded, ResultBody: foreignBody, RelayVersion: 2})
+	foreign, _ := proto.Marshal(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, RequestId: "", HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded, ResultBody: foreignBody, RelayVersion: 2})
 	service.HandleMessage(Message{Topic: ResultTopic("h1"), Payload: foreign})
 	// Ready host id must match the topic.
 	mismatchBody := mustMarshalHostReady(t, "h2")
-	mismatch, _ := proto.Marshal(&whalereinv1.HostResult{RequestId: "", HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded, ResultBody: mismatchBody, RelayVersion: RelayEpoch})
+	mismatch, _ := proto.Marshal(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, RequestId: "", HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded, ResultBody: mismatchBody, RelayVersion: RelayEpoch})
 	service.HandleMessage(Message{Topic: ResultTopic("h1"), Payload: mismatch})
 }
 
 func mustMarshalHostReady(t *testing.T, hostID string) []byte {
 	t.Helper()
-	data, err := proto.Marshal(&whalereinv1.HostReady{HostId: hostID, Receive: testAdvertisement(1), RelayVersion: RelayEpoch})
+	data, err := proto.Marshal(&whalereinv1.HostReady{HostId: hostID, IdentityEd25519PublicKey: make([]byte, 32), IdentityPqPublicKey: make([]byte, 1952), Receive: testAdvertisement(1), RelayVersion: RelayEpoch})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -521,7 +523,7 @@ func mustMarshalHostReady(t *testing.T, hostID string) []byte {
 
 func mustMarshalHostReadyVersion(t *testing.T, hostID string, version uint32) []byte {
 	t.Helper()
-	data, err := proto.Marshal(&whalereinv1.HostReady{HostId: hostID, Receive: testAdvertisement(1), RelayVersion: version})
+	data, err := proto.Marshal(&whalereinv1.HostReady{HostId: hostID, IdentityEd25519PublicKey: make([]byte, 32), IdentityPqPublicKey: make([]byte, 1952), Receive: testAdvertisement(1), RelayVersion: version})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -633,7 +635,7 @@ func TestPahoConnectorDistinguishesDialAndHandshakeFailures(t *testing.T) {
 
 func TestHandleReadyIgnoresMissingResultHandler(t *testing.T) {
 	service := testService(t, &fakeConnector{sessions: []*fakeSession{newFakeSession()}})
-	result, _ := proto.Marshal(&whalereinv1.HostResult{RequestId: "", HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded, ResultBody: mustMarshalHostReady(t, "h1"), RelayVersion: RelayEpoch})
+	result, _ := proto.Marshal(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, RequestId: "", HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded, ResultBody: mustMarshalHostReady(t, "h1"), RelayVersion: RelayEpoch})
 	service.HandleMessage(Message{Topic: ResultTopic("h1"), Payload: result})
 }
 
@@ -671,7 +673,7 @@ func TestPublishAndAwaitUsesDefaultTimeoutAndRejectsDuplicateOutstandingRequestI
 	service := testService(t, &fakeConnector{sessions: []*fakeSession{session}})
 	service.setSession(session, true)
 	session.onPublish = func(string, []byte) {
-		result, _ := proto.Marshal(&whalereinv1.HostResult{RequestId: "r1", HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: RelayEpoch})
+		result, _ := proto.Marshal(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, RequestId: "r1", HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded, RelayVersion: RelayEpoch})
 		service.HandleMessage(Message{Topic: ResultTopic("h1"), Payload: result})
 	}
 	if _, err := service.PublishAndAwait(context.Background(), "h1", &whalereinv1.HostRequest{RequestId: "r1", HostId: "h1"}, 0); err != nil {
@@ -693,7 +695,7 @@ func TestHandleResultFillsMissingHostIDFromTopic(t *testing.T) {
 		}
 		return nil
 	})
-	data, _ := proto.Marshal(&whalereinv1.HostResult{RequestId: "r1", RelayVersion: RelayEpoch})
+	data, _ := proto.Marshal(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, RequestId: "r1", RelayVersion: RelayEpoch})
 	service.HandleMessage(Message{Topic: ResultTopic("h1"), Payload: data})
 	if gotHost != "h1" {
 		t.Fatalf("host = %q", gotHost)
@@ -717,7 +719,7 @@ func TestReadyUsesBaseContextWhenRequestContextIsNil(t *testing.T) {
 		ready <- struct{}{}
 		return nil
 	})
-	result, _ := proto.Marshal(&whalereinv1.HostResult{RequestId: "", HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded, ResultBody: mustMarshalHostReady(t, "h1"), RelayVersion: RelayEpoch})
+	result, _ := proto.Marshal(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion, RequestId: "", HostId: "h1", Status: whalereinv1.OnlineStatus_succeeded, ResultBody: mustMarshalHostReady(t, "h1"), RelayVersion: RelayEpoch})
 	service.HandleMessage(Message{Topic: ResultTopic("h1"), Payload: result})
 	select {
 	case <-ready:
@@ -870,7 +872,7 @@ func TestReadyHandlerRunsOnlyForAnEmptyRequestIDHostReady(t *testing.T) {
 	// A normal request result carries a request id and is never readiness,
 	// even when its body happens to be a HostReady message.
 	body, _ := proto.Marshal(&whalereinv1.HostReady{HostId: "h1"})
-	normal, _ := proto.Marshal(&whalereinv1.HostResult{
+	normal, _ := proto.Marshal(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion,
 		RequestId: "request-1", HostId: "h1",
 		Status: whalereinv1.OnlineStatus_succeeded, ResultBody: body, RelayVersion: RelayEpoch,
 	})
@@ -894,11 +896,11 @@ func TestReadyHandlerRunsOnlyForAnEmptyRequestIDHostReady(t *testing.T) {
 
 func mustHostReadyResult(t *testing.T, hostID string) []byte {
 	t.Helper()
-	body, err := proto.Marshal(&whalereinv1.HostReady{HostId: hostID, Receive: testAdvertisement(1), RelayVersion: RelayEpoch})
+	body, err := proto.Marshal(&whalereinv1.HostReady{HostId: hostID, IdentityEd25519PublicKey: make([]byte, 32), IdentityPqPublicKey: make([]byte, 1952), Receive: testAdvertisement(1), RelayVersion: RelayEpoch})
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := proto.Marshal(&whalereinv1.HostResult{
+	result, err := proto.Marshal(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion,
 		RequestId: "", HostId: hostID,
 		Status: whalereinv1.OnlineStatus_succeeded, ResultBody: body, RelayVersion: RelayEpoch,
 	})
@@ -999,7 +1001,7 @@ func TestBrokerRoutesQueryAndCompletesOnlyThroughTheQueryHandler(t *testing.T) {
 		durable++
 		return nil
 	})
-	result, _ := proto.Marshal(&whalereinv1.HostResult{
+	result, _ := proto.Marshal(&whalereinv1.HostResult{ProtocolVersion: config.MinSupportedProtocolVersion,
 		RequestId: "request-1", HostId: "h1", DeviceId: "d1", RelayVersion: RelayEpoch,
 	})
 	handler.handled = true

@@ -147,6 +147,13 @@ Full reference: tools/repo/README.md""",
         )
         if name in ("fmt", "check", "build", "test", "doctor"):
             sub.add_argument("target", nargs="?", metavar="TARGET", help="scope to select")
+        if name == "proto":
+            sub.add_argument(
+                "--update-baseline",
+                action="store_true",
+                help="approve protobuf compatibility baseline changes",
+            )
+            sub.add_argument("--rationale", help="required justification for a baseline update")
         if name == "generate":
             sub.add_argument("target", choices=("ios",), help="local project to generate")
         if name == "test":
@@ -489,7 +496,16 @@ def dispatch(args, root, runner):
             "errors": [sanitize(entry) for entry in result.errors],
         }, result.exit_code
     if args.command == "proto" or (args.command == "check" and args.target == "proto"):
-        return proto.run(runner, runner.out, root, check=args.command == "check"), 0
+        rationale = None
+        if args.command == "proto":
+            if args.update_baseline and not (args.rationale or "").strip():
+                raise UsageError("--update-baseline requires a non-empty --rationale")
+            if not args.update_baseline and args.rationale is not None:
+                raise UsageError("--rationale requires --update-baseline")
+            rationale = args.rationale
+        return proto.run(
+            runner, runner.out, root, check=args.command == "check", rationale=rationale
+        ), 0
     projects = load_projects(root)
     if args.command == "projects":
         data = [p.as_dict() for p in projects]

@@ -15,6 +15,8 @@ import (
 
 	"github.com/whalerein/whalerein/access/internal/control"
 	"github.com/whalerein/whalerein/access/internal/store"
+	"github.com/whalerein/whalerein/crypto/identity"
+	"github.com/whalerein/whalerein/crypto/identity/testfixture"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"github.com/whalerein/whalerein/proto/v1/routeproof"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -36,13 +38,10 @@ func fixture(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey, []byte, store
 	if err != nil {
 		t.Fatal(err)
 	}
-	noise := make([]byte, 32)
-	if _, err := rand.Read(noise); err != nil {
-		t.Fatal(err)
-	}
+	noise := testfixture.PQKey(signing)
 	return signing, private, noise, store.ExternalEnrollment{
 		HostID: "host", WorkspaceID: "workspace", State: "enrollment_ready",
-		HostSigningPublicKey: signing, HostNoisePublicKey: noise,
+		HostSigningPublicKey: signing, HostPqPublicKey: noise,
 	}
 }
 
@@ -50,15 +49,26 @@ func readyProof(signing ed25519.PrivateKey, noise []byte, now time.Time) *whaler
 	const service, environment, hostID, nodeID, incarnation, challenge = "svc", "env", "host", "node-a", "inc-1", "challenge"
 	generation := uint64(3)
 	summary := routeproof.Summary{AuthorityID: "authority", DisplayName: "Test Studio", AgentCount: 2, ConnectedClients: 1, AtUnixMs: now.UnixMilli()}
-	signature := ed25519.Sign(signing, []byte(routeproof.Canonical(service, environment, hostID, nodeID, incarnation, challenge, generation, noise, now, summary)))
+	message := []byte(routeproof.Canonical(service, environment, hostID, nodeID, incarnation, challenge, generation, noise, now, summary))
+	signature := testfixture.Sign(signing, message)
 	return &whalereinv1.HostReady{
 		AuthorityId: summary.AuthorityID, DisplayName: summary.DisplayName,
 		AgentCount: summary.AgentCount, ConnectedClients: summary.ConnectedClients, SummaryAtUnixMs: summary.AtUnixMs,
 		HostId: hostID, RouteGeneration: generation, RouteChallenge: challenge,
-		RouteSignedAtUnixMs: now.UnixMilli(), RouteSignature: signature,
+		RouteSignedAtUnixMs: now.UnixMilli(), RouteSignature: signature[:ed25519.SignatureSize], RoutePqSignature: signature[ed25519.SignatureSize:],
 		RouteService: service, RouteEnvironment: environment,
-		RouteSigningPublicKey: signing.Public().(ed25519.PublicKey), RouteNoisePublicKey: noise,
+		IdentityEd25519PublicKey: signing.Public().(ed25519.PublicKey), IdentityPqPublicKey: noise,
 	}
+}
+
+func markClosing(ready *whalereinv1.HostReady, private ed25519.PrivateKey) {
+	ready.RouteClosing = true
+	message := routeproof.Canonical(ready.RouteService, ready.RouteEnvironment, ready.HostId, "node-a",
+		"inc-1", ready.RouteChallenge, ready.RouteGeneration, ready.IdentityPqPublicKey,
+		time.UnixMilli(ready.RouteSignedAtUnixMs), readySummary(ready)) + "|closing"
+	signature := testfixture.Sign(private, []byte(message))
+	ready.RouteSignature = signature[:ed25519.SignatureSize]
+	ready.RoutePqSignature = signature[ed25519.SignatureSize:]
 }
 
 func writeControlFixtureResponse(w http.ResponseWriter, r *http.Request) {
@@ -105,7 +115,7 @@ func TestAttachVerifiesAndForwardsTheExactTuple(t *testing.T) {
 		attach.GetSummaryAtUnixMs() != now.UnixMilli() || attach.GetSummaryReceivedAtUnixMs() != now.UnixMilli() {
 		t.Fatalf("forwarded summary = %#v", attach)
 	}
-	if string(attach.GetHostNoisePublicKey()) != string(noise) || string(attach.GetHostSigningPublicKey()) != string(signing) {
+	if string(attach.GetHostPqPublicKey()) != string(noise) || string(attach.GetHostSigningPublicKey()) != string(signing) {
 		t.Fatal("forwarded keys changed")
 	}
 }
@@ -117,7 +127,7 @@ func TestAttachRefusesWrongKeysClockAndDisabledEnrollment(t *testing.T) {
 	base := Service{Enrollments: enrollmentFake{enrollment: enrollment}, Control: client, NodeID: "node-a", Incarnation: "inc-1", Now: func() time.Time { return now }}
 	proof := readyProof(private, noise, now)
 	tampered := proto.Clone(proof).(*whalereinv1.HostReady)
-	tampered.RouteNoisePublicKey = make([]byte, 32)
+	tampered.IdentityPqPublicKey = make([]byte, 32)
 	if err := base.Attach(context.Background(), "host", tampered); err == nil {
 		t.Fatal("wrong noise key accepted")
 	}
@@ -236,7 +246,7 @@ func TestCloseForwardsTheExactOpenTuple(t *testing.T) {
 	client, captured := controlFixture(t)
 	service := &Service{Enrollments: enrollmentFake{enrollment: enrollment}, Control: client, NodeID: "node-a", Incarnation: "inc-1", Now: func() time.Time { return now }}
 	proof := readyProof(private, noise, now)
-	proof.RouteClosing = true
+	markClosing(proof, private)
 	if err := service.Close(context.Background(), "host", proof); err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +268,7 @@ func TestCloseValidationBranches(t *testing.T) {
 	client, _ := controlFixture(t)
 	service := &Service{Enrollments: enrollmentFake{enrollment: enrollment}, Control: client, NodeID: "node-a", Incarnation: "inc-1", Now: func() time.Time { return now }}
 	proof := readyProof(private, noise, now)
-	proof.RouteClosing = true
+	markClosing(proof, private)
 	if err := (&Service{}).Close(context.Background(), "host", proof); err != nil {
 		t.Fatalf("no control: %v", err)
 	}
@@ -277,7 +287,7 @@ func TestCloseValidationBranches(t *testing.T) {
 	}
 	service.Enrollments = enrollmentFake{enrollment: enrollment}
 	wrong := proto.Clone(proof).(*whalereinv1.HostReady)
-	wrong.RouteNoisePublicKey = make([]byte, 32)
+	wrong.IdentityPqPublicKey = make([]byte, 32)
 	if err := service.Close(context.Background(), "host", wrong); err == nil {
 		t.Fatal("wrong key closed")
 	}
@@ -304,7 +314,7 @@ func TestRouteAttemptsAreObserved(t *testing.T) {
 		t.Fatal(err)
 	}
 	proof := readyProof(private, noise, now)
-	proof.RouteClosing = true
+	markClosing(proof, private)
 	if err := service.Close(context.Background(), "host", proof); err != nil {
 		t.Fatal(err)
 	}
@@ -346,7 +356,7 @@ func TestCloseQueuesAndReconcilesThroughInventory(t *testing.T) {
 	pending := &pendingFake{}
 	service := &Service{Enrollments: enrollmentFake{enrollment: enrollment}, Control: client, NodeID: "node-a", Incarnation: "inc-1", Now: func() time.Time { return now }, Pending: pending}
 	ready := readyProof(private, noise, now)
-	ready.RouteClosing = true
+	markClosing(ready, private)
 	if err := service.Close(context.Background(), "host", ready); err == nil {
 		t.Fatal("close unexpectedly succeeded")
 	}
@@ -390,7 +400,7 @@ func TestReconcileHandlesEmptyAndFailedInventory(t *testing.T) {
 	}
 	service := &Service{Enrollments: enrollmentFake{enrollment: enrollment}, Control: client, NodeID: "node-a", Incarnation: "inc-1", Now: func() time.Time { return now }}
 	ready := readyProof(private, noise, now)
-	ready.RouteClosing = true
+	markClosing(ready, private)
 	if err := service.Close(context.Background(), "host", ready); err == nil {
 		t.Fatal("close unexpectedly succeeded")
 	}
@@ -558,7 +568,7 @@ func TestSuccessfulCloseClearsAnEarlierPendingRetry(t *testing.T) {
 		pendingAttaches: map[string]*whalereinv1.HostRouteAttach{"host": {HostId: "host", Generation: 3}},
 	}
 	ready := readyProof(private, noise, now)
-	ready.RouteClosing = true
+	markClosing(ready, private)
 	if err := service.Close(context.Background(), "host", ready); err != nil {
 		t.Fatal(err)
 	}
@@ -580,7 +590,7 @@ func TestOpenRouteIsRememberedAndRemovedOnClose(t *testing.T) {
 		t.Fatalf("open route = %#v %v", route, ok)
 	}
 	ready := readyProof(private, noise, now)
-	ready.RouteClosing = true
+	markClosing(ready, private)
 	if err := service.Close(context.Background(), "host", ready); err != nil {
 		t.Fatal(err)
 	}
@@ -597,12 +607,14 @@ func TestStandaloneHostSummaryUsesPinnedKeyAndServerClock(t *testing.T) {
 	proof := &whalereinv1.HostReady{
 		HostId: "host", AuthorityId: "authority", DisplayName: "Test Studio",
 		AgentCount: 2, ConnectedClients: 1, SummaryAtUnixMs: hostTime.UnixMilli(),
-		RouteSigningPublicKey: signing, RouteNoisePublicKey: noise, RouteSignedAtUnixMs: hostTime.UnixMilli(),
+		IdentityEd25519PublicKey: signing, IdentityPqPublicKey: noise, RouteSignedAtUnixMs: hostTime.UnixMilli(),
 	}
-	proof.RouteSignature = ed25519.Sign(private, []byte(routeproof.Canonical("", "", "host", "", "", "", 0, noise, hostTime, readySummary(proof))))
+	signature := testfixture.Sign(private, []byte(routeproof.Canonical("", "", "host", "", "", "", 0, noise, hostTime, readySummary(proof))))
+	proof.RouteSignature = signature[:ed25519.SignatureSize]
+	proof.RoutePqSignature = signature[ed25519.SignatureSize:]
 	saved := false
 	service := &Service{
-		StandaloneKey: func(context.Context, string) ([]byte, error) { return signing, nil },
+		StandaloneKey: func(context.Context, string) ([]byte, error) { return identity.PublicKey(signing, noise), nil },
 		Summary: func(_ context.Context, hostID string, generation uint64, summary routeproof.Summary, observedAt time.Time) (bool, error) {
 			saved = true
 			if hostID != "host" || generation != 0 || observedAt != receivedAt ||
@@ -622,7 +634,7 @@ func TestStandaloneHostSummaryUsesPinnedKeyAndServerClock(t *testing.T) {
 	if err := service.Attach(context.Background(), "host", proof); !errors.Is(err, store.ErrNotFound) || saved {
 		t.Fatalf("unavailable pinned key reached the directory: %v", err)
 	}
-	service.StandaloneKey = func(context.Context, string) ([]byte, error) { return signing, nil }
+	service.StandaloneKey = func(context.Context, string) ([]byte, error) { return identity.PublicKey(signing, noise), nil }
 	tampered := proto.Clone(proof).(*whalereinv1.HostReady)
 	tampered.AgentCount++
 	if err := service.Attach(context.Background(), "host", tampered); err == nil || saved {

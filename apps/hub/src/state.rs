@@ -560,31 +560,32 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String
 }
 
 fn load_host_identity(data_dir: &std::path::Path) -> Result<HostIdentity, String> {
-    let path = data_dir.join("host-noise-key");
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        let bytes =
-            hex::decode(text.trim()).map_err(|_| "stored Host key is invalid".to_string())?;
-        let key: [u8; 32] = bytes
-            .try_into()
-            .map_err(|_| "stored Host key has the wrong length".to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-                .map_err(|_| "stored Host key permissions could not be secured".to_string())?;
+    let path = data_dir.join("host-identity-seed-v1");
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let bytes = zeroize::Zeroizing::new(bytes);
+            let key: [u8; 32] = bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| "stored Host identity seed has the wrong length".to_string())?;
+            let key = zeroize::Zeroizing::new(key);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(
+                    |_| "stored Host identity permissions could not be secured".to_string(),
+                )?;
+            }
+            HostIdentity::from_private(*key)
+                .map_err(|_| "stored Host identity seed is unusable".to_string())
         }
-        return HostIdentity::from_private(key)
-            .map_err(|_| "stored Host key is unusable".to_string());
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let identity = HostIdentity::generate();
+            write_private_file(&path, identity.private_key())?;
+            Ok(identity)
+        }
+        Err(_) => Err("Host identity seed could not be read".into()),
     }
-    let identity = HostIdentity::generate();
-    let private = identity_private(&identity);
-    write_private_file(&path, format!("{}\n", hex::encode(private)).as_bytes())
-        .map_err(|_| "Host key could not be stored".to_string())?;
-    Ok(identity)
-}
-
-fn identity_private(identity: &HostIdentity) -> &[u8; 32] {
-    identity.private_key()
 }
 
 #[cfg(test)]
@@ -607,7 +608,7 @@ mod tests {
             0o700
         );
 
-        let secret = dir.join("host-noise-key");
+        let secret = dir.join("host-identity-seed-v1");
         write_private_file(&secret, b"secret\n").unwrap();
         assert_eq!(
             std::fs::metadata(&secret).unwrap().permissions().mode() & 0o777,

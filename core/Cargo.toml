@@ -3,18 +3,20 @@ name = "whalerein-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-rust-version.workspace = true
+rust-version = "1.87"
 description = "WhaleRein client core"
 
 [features]
 default = ["keyring"]
 keyring = ["dep:keyring"]
 # Test-only fake Access/host fixture for the CLI and Core integration tests.
-test-support = []
+test-support = ["whalerein-crypto/protocol-testing"]
 # Low-level drivers used by repository protocol and transport tests.
-protocol-testing = []
+protocol-testing = ["whalerein-crypto/protocol-testing"]
 
 [dependencies]
+whalerein-crypto.workspace = true
+zeroize = { version = "=1.9.1", features = ["derive"] }
 whalerein-proto = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
@@ -33,17 +35,15 @@ rusqlite = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-snow = { workspace = true }
 toml_edit = { version = "0.25", features = ["serde"] }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 url = { version = "2", features = ["serde"] }
-x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 # MQTT 5 is built directly on the rustls version used by rumqttc.
-# Share reqwest's ring provider instead of also compiling aws-lc-rs.
+# Use the same explicitly selected hybrid TLS provider for HTTPS and MQTT.
 rumqttc = { version = "0.25", default-features = false, features = ["use-rustls-no-provider"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 rustls-pemfile = "2"
 webpki-roots = "1"
@@ -64,6 +64,7 @@ keyring = { version = "3.6", features = ["windows-native"], optional = true }
 keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust"], optional = true }
 
 [dev-dependencies]
+whalerein-crypto = { workspace = true, features = ["protocol-testing"] }
 hkdf = { workspace = true }
 rcgen = "0.14"
 tempfile = { workspace = true }

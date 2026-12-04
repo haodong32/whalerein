@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// Generate the protobufjs static JSON descriptor packaged with whalerein-host.
+// Generate the protobufjs static JSON descriptor for protocol tooling.
 //
 // Usage:
 //   node protobufjs-json.mjs <proto-file> <output-json> [<resolve-from-dir>]
 //
-// protobufjs is resolved from the Host package (its runtime dependency) so
+// protobufjs is resolved from the repository root so
 // regeneration works offline without a global install.
 
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'

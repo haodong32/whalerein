@@ -12,7 +12,7 @@ async fn peer_key_follows_the_active_grant() {
     )
     .unwrap();
     let device = DeviceId::parse("phone").unwrap();
-    let public = [7u8; 32];
+    let public = [7u8; whalerein_crypto::HYBRID_PUBLIC_KEY_LEN];
     let grant = hub
         .admit_cloud_device(
             &device,
@@ -29,7 +29,11 @@ async fn peer_key_follows_the_active_grant() {
 
     // A different key cannot be attached to this grant.
     assert!(hub
-        .register_transport_peer(&device, &[8u8; 32], &grant.grant_id)
+        .register_transport_peer(
+            &device,
+            &[8u8; whalerein_crypto::HYBRID_PUBLIC_KEY_LEN],
+            &grant.grant_id
+        )
         .is_err());
 
     assert!(hub.revoke_grant(&grant.grant_id, "owner").unwrap());
@@ -40,5 +44,7 @@ async fn peer_key_follows_the_active_grant() {
     let paired = hub.admit_paired_device(&device, &public).unwrap();
     let again = hub.admit_paired_device(&device, &public).unwrap();
     assert_eq!(paired.grant_id, again.grant_id);
-    assert!(hub.admit_paired_device(&device, &[9u8; 32]).is_err());
+    assert!(hub
+        .admit_paired_device(&device, &[9u8; whalerein_crypto::HYBRID_PUBLIC_KEY_LEN])
+        .is_err());
 }

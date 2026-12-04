@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use hmac::{Hmac, Mac};
 use reqwest::{Client, Method, Response, StatusCode};
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -14,7 +13,6 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::time::{sleep, timeout_at, Instant};
 use url::Url;
-use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::api::instance::{AccountScope, Instance};
 use crate::api::{CoreError, CoreResult, SecretStore};
@@ -568,14 +566,14 @@ impl AccountClient {
         #[serde(rename_all = "camelCase")]
         struct Device<'a> {
             device_id: &'a str,
-            device_noise_key: String,
+            device_identity_key: String,
             credential_digest: String,
         }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Challenge {
             challenge_id: String,
-            public_key: String,
+            nonce: String,
             expires_at: u64,
         }
         let response = self
@@ -584,7 +582,7 @@ impl AccountClient {
             .bearer_auth(credential)
             .json(&Device {
                 device_id: &identity.device_id,
-                device_noise_key: URL_SAFE_NO_PAD.encode(identity.key.public_key()),
+                device_identity_key: URL_SAFE_NO_PAD.encode(identity.key.public_key()),
                 credential_digest: token_digest(regional_token),
             })
             .send()
@@ -592,24 +590,23 @@ impl AccountClient {
             .map_err(request_error)?;
         let challenge: Challenge =
             decode_scoped(self.check_active(response, credential).await?).await?;
-        let key: [u8; 32] = URL_SAFE_NO_PAD
-            .decode(challenge.public_key)
+        let nonce: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(challenge.nonce)
             .map_err(|_| CoreError::ProtocolIncompatible)?
             .try_into()
             .map_err(|_| CoreError::ProtocolIncompatible)?;
         if challenge.expires_at <= unix_now() || challenge.challenge_id.is_empty() {
             return Err(CoreError::ProtocolIncompatible);
         }
-        let shared =
-            StaticSecret::from(*identity.key.private_key()).diffie_hellman(&PublicKey::from(key));
-        if !shared.was_contributory() {
-            return Err(CoreError::ProtocolIncompatible);
-        }
-        let mut mac = Hmac::<Sha256>::new_from_slice(shared.as_bytes())
-            .map_err(|_| CoreError::ProtocolIncompatible)?;
-        mac.update(b"whalerein/device-session/v1:");
-        mac.update(challenge.challenge_id.as_bytes());
-        let proof = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        let signed = format!(
+            "whalerein/v1/device-session|{}|{}|{}|{}",
+            challenge.challenge_id,
+            identity.device_id,
+            hex::encode(nonce),
+            hex::encode(Sha256::digest(regional_token.as_bytes())),
+        );
+        let proof =
+            URL_SAFE_NO_PAD.encode(identity.key.signing().sign(signed.as_bytes()).as_bytes());
         let response = self
             .http
             .post(self.endpoint("session/permission")?)
@@ -1230,7 +1227,7 @@ impl AccountClient {
         &self,
         client_id: &str,
         operation_id: &str,
-        public_key: &[u8; 32],
+        public_key: &[u8; whalerein_crypto::HYBRID_PUBLIC_KEY_LEN],
     ) -> CoreResult<String> {
         #[derive(Deserialize)]
         struct Status {
@@ -1242,7 +1239,7 @@ impl AccountClient {
             .bearer_auth(self.access().await?)
             .json(&serde_json::json!({
                 "operationId": operation_id,
-                "deviceNoiseKey": URL_SAFE_NO_PAD.encode(public_key),
+                "deviceIdentityKey": URL_SAFE_NO_PAD.encode(public_key),
             }))
             .send()
             .await
@@ -2009,12 +2006,9 @@ mod tests {
             key: crate::security::StaticIdentity::generate(),
         };
         let device_key = *device.key.public_key();
-        let server_secret = StaticSecret::from([41u8; 32]);
-        let server_key = URL_SAFE_NO_PAD.encode(PublicKey::from(&server_secret).as_bytes());
-        let secret = server_secret.diffie_hellman(&PublicKey::from(device_key));
-        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
-        mac.update(b"whalerein/device-session/v1:fixture-challenge");
-        let expected_proof = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        let nonce = [41u8; 32];
+        let verification_key =
+            whalerein_crypto::HybridPublicKey::try_from(device_key.as_slice()).unwrap();
         let digests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let sent = digests.clone();
         let server = MockServer::start(Arc::new(move |request| {
@@ -2022,20 +2016,36 @@ mod tests {
             match request.path.as_str() {
                 "/api/v1/client/session/permission/challenge" => {
                     assert_eq!(body["deviceId"], "fixture-device");
-                    assert_eq!(body["deviceNoiseKey"], URL_SAFE_NO_PAD.encode(device_key));
+                    assert_eq!(
+                        body["deviceIdentityKey"],
+                        URL_SAFE_NO_PAD.encode(device_key)
+                    );
                     sent.lock().unwrap().push(body["credentialDigest"].clone());
                     MockResponse::json(
                         200,
                         &json!({
                             "challengeId":"fixture-challenge",
-                            "publicKey":server_key,
+                            "nonce":URL_SAFE_NO_PAD.encode(nonce),
                             "expiresAt":unix_now() + 60,
                         }),
                     )
                 }
                 "/api/v1/client/session/permission" => {
                     assert_eq!(body["challengeId"], "fixture-challenge");
-                    assert!(body["proof"] == expected_proof);
+                    let digest = URL_SAFE_NO_PAD
+                        .decode(sent.lock().unwrap().last().unwrap().as_str().unwrap())
+                        .unwrap();
+                    let message = format!(
+                        "whalerein/v1/device-session|fixture-challenge|fixture-device|{}|{}",
+                        hex::encode(nonce),
+                        hex::encode(digest)
+                    );
+                    let proof = URL_SAFE_NO_PAD
+                        .decode(body["proof"].as_str().unwrap())
+                        .unwrap();
+                    let proof =
+                        whalerein_crypto::HybridSignature::try_from(proof.as_slice()).unwrap();
+                    verification_key.verify(message.as_bytes(), &proof).unwrap();
                     MockResponse::json(
                         200,
                         &json!({
@@ -2087,14 +2097,10 @@ mod tests {
             match request.path.as_str() {
                 "/api/v1/client/session/permission/challenge" if kind == 0 => MockResponse::empty(503),
                 "/api/v1/client/session/permission/challenge" => {
-                    let key = if kind == 3 {
-                        [0; 32]
-                    } else {
-                        PublicKey::from(&StaticSecret::from([62; 32])).to_bytes()
-                    };
+                    let nonce = if kind == 3 { vec![0; 31] } else { vec![62; 32] };
                     MockResponse::json(200, &json!({
                         "challengeId":"fixture-challenge",
-                        "publicKey": URL_SAFE_NO_PAD.encode(key),
+                        "nonce": URL_SAFE_NO_PAD.encode(nonce),
                         "expiresAt": unix_now() + 60,
                     }))
                 }

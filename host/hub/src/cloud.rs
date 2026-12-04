@@ -193,7 +193,7 @@ impl CloudEnrollment {
             intent_id,
             &self.config.host_id,
             &URL_SAFE_NO_PAD.encode(self.identity.authorization_public_key()),
-            &URL_SAFE_NO_PAD.encode(self.identity.public_key()),
+            &URL_SAFE_NO_PAD.encode(self.identity.pq_public_key()),
             &self.config.service,
             &self.config.environment,
             &self.config.display_name,
@@ -212,7 +212,7 @@ impl CloudEnrollment {
             "intentId": intent_id,
             "hostId": self.config.host_id,
             "signingKey": URL_SAFE_NO_PAD.encode(self.identity.authorization_public_key()),
-            "noiseKey": URL_SAFE_NO_PAD.encode(self.identity.public_key()),
+            "pqKey": URL_SAFE_NO_PAD.encode(self.identity.pq_public_key()),
             "displayName": self.config.display_name,
             "locale": self.config.locale,
             "service": self.config.service,
@@ -220,7 +220,7 @@ impl CloudEnrollment {
             "proof": {
                 "nonce": nonce,
                 "issuedAt": issued_at,
-                "signature": URL_SAFE_NO_PAD.encode(self.identity.sign_authorization(signature.as_bytes())),
+                "signature": URL_SAFE_NO_PAD.encode(self.identity.sign_external_proof(signature.as_bytes())),
             },
         });
         let response = self
@@ -418,7 +418,7 @@ impl CloudEnrollment {
             .cloned()
             .unwrap_or_default();
         let signing = STANDARD.encode(self.identity.authorization_public_key());
-        let noise = STANDARD.encode(self.identity.public_key());
+        let noise = STANDARD.encode(self.identity.pq_public_key());
         let binds = |target: &str| {
             keys.iter().filter_map(Value::as_str).any(|key| {
                 key == target
@@ -477,8 +477,8 @@ impl CloudEnrollment {
             "operationId": approved.operation_id,
             "hostId": self.config.host_id,
             "hostSigningPublicKey": STANDARD.encode(self.identity.authorization_public_key()),
-            "hostNoisePublicKey": STANDARD.encode(self.identity.public_key()),
-            "proofSignature": STANDARD.encode(self.identity.sign_authorization(proof.as_bytes())),
+            "hostPqPublicKey": STANDARD.encode(self.identity.pq_public_key()),
+            "proofSignature": STANDARD.encode(self.identity.sign_external_proof(proof.as_bytes())),
         });
         let response = self
             .http
@@ -622,7 +622,7 @@ impl CloudEnrollment {
             "whalerein/v1/host-proof-v1\n|{purpose}\n|{}\n|{subject}\n|{issued_at}\n|{nonce}",
             self.config.host_id
         );
-        let signature = URL_SAFE_NO_PAD.encode(self.identity.sign_authorization(text.as_bytes()));
+        let signature = URL_SAFE_NO_PAD.encode(self.identity.sign_external_proof(text.as_bytes()));
         let proof = json!({
             "hostId": self.config.host_id,
             "issuedAt": issued_at,
@@ -970,7 +970,7 @@ mod tests {
         let origin = format!("http://{address}");
         let identity = HostIdentity::generate();
         let signing = STANDARD.encode(identity.authorization_public_key());
-        let noise = STANDARD.encode(identity.public_key());
+        let noise = STANDARD.encode(identity.pq_public_key());
         let authorization = json!({
             "authVersion": AUTHORIZATION_PREFIX,
             "purpose": "host_enrollment",
@@ -1030,7 +1030,7 @@ mod tests {
                                 "hostId": "host-cloud-1",
                                 "enrollmentRevision": "1",
                                 "hostSigningPublicKey": signing,
-                                "hostNoisePublicKey": noise,
+                                "hostPqPublicKey": noise,
                             },
                             "credential": {
                                 "mqttUrl": "mqtt://127.0.0.1:1883",

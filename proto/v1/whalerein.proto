@@ -624,12 +624,11 @@ message HostList {
 
 message PairingInvitationRequest {
   string host_id = 1;
-  // Host callers set these and send no bearer token. The signature is Ed25519
-  // over whalerein/v1/host-auth|invitation|{host_id}||{signed_at_unix_ms}.
-  // The seed is the host Noise private key. Administrators omit both fields
-  // and authenticate with the admin bearer instead.
+  // Host callers sign whalerein/v1/host-auth|invitation|{host_id}||{signed_at_unix_ms}
+  // with both identity keys. Administrators authenticate with the admin bearer.
   int64 signed_at_unix_ms = 2;
   bytes signature = 3;
+  bytes pq_signature = 4;
 }
 
 message PairingInvitation {
@@ -654,13 +653,13 @@ message PairingClaimRequest {
   // Client-generated, random, opaque. Correlates the two public steps.
   string claim_id = 2;
   PairingPhase phase = 3;
-  // Raw Noise XX message (message 1 for HELLO, message 3 for FINISH).
+  // Raw hybrid SIGMA-I message (message 1 for HELLO, message 3 for FINISH).
   bytes noise_message = 4;
   string device_id = 5;
   uint32 protocol_version = 6;
   // The user confirmed the host fingerprint shown after HELLO.
   bool confirmed = 7;
-  // Client-generated random credential; its hash is authenticated inside Noise FINISH.
+  // Client-generated random credential; its hash is authenticated inside SIGMA-I FINISH.
   // Never logged or persisted by Access. Required for FINISH.
   string device_token = 8;
 }
@@ -669,7 +668,7 @@ message PairingClaimResponse {
   string claim_id = 1;
   string host_id = 2;
   PairingPhase phase = 3;
-  // Raw Noise XX message returned by the host for HELLO. Empty for FINISH.
+  // Raw hybrid SIGMA-I message returned by the host for HELLO. Empty for FINISH.
   bytes noise_message = 4;
   bytes host_public_key = 5;
   string host_fingerprint = 6;
@@ -679,32 +678,32 @@ message PairingClaimResponse {
   string device_token = 9;
   int64 expires_at_unix_ms = 10;
   uint32 protocol_version = 11;
-  // Host-assigned opaque grant identity committed for this pairing. Empty for
-  // an old Host that predates Host-owned grants; a new Host always sets it on
-  // FINISH. It is opaque, stable for the life of the grant and never derived
-  // from a label.
+  // Opaque Host-issued grant committed on FINISH and stable for the grant lifetime.
   string grant_id = 12;
   PairingClaimStatus status = 13;
+  bytes host_pq_public_key = 14;
+  bytes device_pq_public_key = 15;
 }
 
 // Access -> host, carried as the body of a REQUEST_KIND_PAIRING_CLAIM request.
 message PairingClaim {
   string claim_id = 1;
-  // Hex SHA-256 of the one-time token. Bound into the Noise prologue.
+  // Hex SHA-256 of the one-time token. Bound into the SIGMA-I prologue.
   string token_hash = 2;
   PairingPhase phase = 3;
   bytes noise_message = 4;
   string device_id = 5;
   // On AUTHORIZE and COMMIT, identifies the staged device key. On Cloud HELLO
-  // and FINISH, names the authorized Device Noise key for peer verification.
+  // and FINISH, names the authorized Device hybrid identity for peer verification.
   bytes device_public_key = 6;
   int64 expires_at_unix_ms = 7;
   // Access-assigned grant incarnation, populated on COMMIT.
   uint64 grant_generation = 8;
-  // SHA-256 of the client transport credential, verified against Noise FINISH.
+  // SHA-256 of the client transport credential, verified against SIGMA-I FINISH.
   bytes device_auth_hash = 9;
   string display_name = 10;
   string platform = 11;
+  bytes device_pq_public_key = 12;
 }
 
 // Host -> Access, carried as HostResult.result_body for a pairing claim.
@@ -720,6 +719,8 @@ message PairingClaimResult {
   // acknowledgement so Access can pass it to the Device.
   string grant_id = 8;
   PairingClaimStatus status = 9;
+  bytes host_pq_public_key = 10;
+  bytes device_pq_public_key = 11;
 }
 
 // Access -> host, carried as the body of a REQUEST_KIND_REVOCATION request.
@@ -745,10 +746,8 @@ message RevocationAck {
 message HostReady {
   string host_id = 1;
   int64 connected_at_unix_ms = 2;
-  // Ed25519 public key registered on the authenticated MQTT session.
-  // The first key for a host is kept. The same key signs Host-origin relay
-  // object HTTP requests.
-  bytes authorization_public_key = 3;
+  reserved 3, 13, 14;
+  reserved "authorization_public_key", "route_signing_public_key", "route_noise_public_key";
   // Retired transport version; the relay epoch replaces it.
   reserved 4;
   reserved "transport_version";
@@ -766,8 +765,6 @@ message HostReady {
   bytes route_signature = 10;
   string route_service = 11;
   string route_environment = 12;
-  bytes route_signing_public_key = 13;
-  bytes route_noise_public_key = 14;
   // Graceful shutdown marker. Access closes the exact open tuple; a transient
   // disconnect leaves it open for the same process to reattach.
   bool route_closing = 15;
@@ -781,30 +778,34 @@ message HostReady {
   uint32 agent_count = 19;
   uint32 connected_clients = 20;
   int64 summary_at_unix_ms = 21;
+  bytes identity_ed25519_public_key = 22;
+  bytes identity_pq_public_key = 23;
+  bytes route_pq_signature = 24;
 }
 
 // Host-scoped grant revocation. The host id and device id come from the URL.
-// The signature covers whalerein/v1/host-auth|revoke|{host_id}|{device_id}|{grant_id}|{grant_generation}|{signed_at_unix_ms}.
+// Both signatures cover whalerein/v1/host-auth|revoke|{host_id}|{device_id}|{grant_id}|{grant_generation}|{signed_at_unix_ms}.
 message HostGrantRevocation {
   int64 signed_at_unix_ms = 1;
   bytes signature = 2;
   string grant_id = 3;
   uint64 grant_generation = 4;
+  bytes pq_signature = 5;
 }
 
 // ---------------------------------------------------------------------------
 // Secure channel
 // ---------------------------------------------------------------------------
 
-// Authenticated encryption envelope used after the Noise XX handshake.
-// nonce is 12 random bytes; ciphertext is ChaCha20-Poly1305 output.
+// Authenticated encryption envelope used after the hybrid SIGMA-I handshake.
+// Nonce encodes four zero bytes followed by a big-endian u64 record counter.
 message EncryptedFrame {
   string channel_id = 1;
   bytes nonce = 2;
   bytes ciphertext = 3;
 }
 
-// Noise payload for handshake message 1 (initiator -> responder).
+// SIGMA-I payload for handshake message 1 (initiator -> responder).
 message ChannelHello {
   string device_id = 1;
   string host_id = 2;
@@ -818,13 +819,12 @@ message ChannelHello {
   uint32 routing_version = 8;
   // The exact Host-issued grant this channel expects. The Host snapshots the
   // active (device key, grant) tuple at the first message and installs the
-  // channel only if that same tuple is still active at finish. A non-empty
-  // value must equal the snapshot; an empty value is only accepted from a
-  // legacy Device and never relaxes the Host's own snapshot re-check.
+  // channel only if that same tuple is still active at finish. The grant
+  // is required and must equal the snapshot.
   string grant_id = 7;
 }
 
-// Noise payload for handshake message 2 (responder -> initiator).
+// SIGMA-I payload for handshake message 2 (responder -> initiator).
 message ChannelReady {
   string host_id = 1;
   string device_id = 2;
@@ -839,7 +839,7 @@ message ChannelReady {
   uint32 routing_version = 8;
 }
 
-// Noise payload for pairing message 1.
+// SIGMA-I payload for pairing message 1.
 message PairingHello {
   string device_id = 1;
   string host_id = 2;
@@ -849,11 +849,11 @@ message PairingHello {
   string display_name = 6;
   // OS token reported by the client: linux, macos, ios, windows, android,
   // freebsd, dragonfly, netbsd, openbsd, or solaris. A label only. Access
-  // cannot see this Noise field.
+  // can observe this Msg 1 field.
   string os = 7;
 }
 
-// Noise payload for pairing message 2.
+// SIGMA-I payload for pairing message 2.
 message PairingHelloReply {
   string host_id = 1;
   string device_id = 2;
@@ -862,7 +862,7 @@ message PairingHelloReply {
   string host_nonce = 5;
 }
 
-// Noise payload for pairing message 3. Confirms the user-visible fingerprint.
+// SIGMA-I payload for pairing message 3. Confirms the user-visible fingerprint.
 message PairingFinish {
   string device_id = 1;
   string host_id = 2;
@@ -875,8 +875,11 @@ message PairingFinish {
 // and claimed grant against its retained row and answers only that tuple.
 message SelfStatusRequest {
   string grant_id = 1;
-  // Fresh random challenge bound into the purpose-specific Noise exchange.
+  // Fresh challenge that correlates both steps of the hybrid exchange.
   bytes challenge = 2;
+  string device_id = 3;
+  bytes handshake_frame = 4;
+  bool finish = 5;
 }
 
 message SelfStatus {
@@ -884,6 +887,9 @@ message SelfStatus {
   bytes challenge = 2;
   bool active = 3;
   int64 revoked_at_unix_ms = 4;
+  // Msg 2 at HELLO or an encoded EncryptedFrame after Msg 3.
+  bytes handshake_frame = 5;
+  bool finish = 6;
 }
 
 // ---------------------------------------------------------------------------
@@ -1804,7 +1810,8 @@ message HostRouteAttach {
   int64 signed_at_unix_ms = 9;
   bytes host_signature = 10;
   bytes host_signing_public_key = 11;
-  bytes host_noise_public_key = 12;
+  reserved 12;
+  reserved "host_noise_public_key";
   // True only when the node observed an authenticated Host transport.
   bool node_observed = 13;
   string node_incarnation = 14;
@@ -1814,6 +1821,8 @@ message HostRouteAttach {
   uint32 connected_clients = 18;
   int64 summary_at_unix_ms = 19;
   int64 summary_received_at_unix_ms = 20;
+  bytes host_pq_public_key = 21;
+  bytes host_pq_signature = 22;
 }
 
 message HostRoute {
@@ -1859,6 +1868,8 @@ message HostRouteClose {
   string challenge = 8;
   string service = 9;
   string environment = 10;
+  bytes host_pq_public_key = 11;
+  bytes host_pq_signature = 12;
 }
 
 message HostRouteCloseReceipt {
@@ -2029,8 +2040,10 @@ message HostEnrollmentRequest {
   string operation_id = 2;
   string host_id = 3;
   bytes host_signing_public_key = 4;
-  bytes host_noise_public_key = 5;
+  reserved 5;
+  reserved "host_noise_public_key";
   bytes proof_signature = 6;
+  bytes host_pq_public_key = 7;
 }
 
 // Broker credentials are issued once, on the call that commits the enrollment.
@@ -2063,7 +2076,8 @@ message HostEnrollmentStatus {
   EnrollmentState state = 4;
   string operation_id = 5;
   bytes host_signing_public_key = 6;
-  bytes host_noise_public_key = 7;
+  reserved 7;
+  reserved "host_noise_public_key";
   // The credential issuance recorded beside the broker credential hash. A
   // legacy enrollment that never recorded one keeps both fields empty/zero.
   string current_credential_operation_id = 8;
@@ -2073,6 +2087,7 @@ message HostEnrollmentStatus {
   string removal_state = 10;
   string removal_operation_id = 11;
   int64 removal_enforced_at_unix_ms = 12;
+  bytes host_pq_public_key = 13;
 }
 
 message HostEnrollmentResponse {

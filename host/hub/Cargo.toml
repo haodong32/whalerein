@@ -3,11 +3,13 @@ name = "whalerein-hub"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-rust-version.workspace = true
+rust-version = "1.87"
 description = "WhaleRein Hub host: instance routing, grants, durable outcomes and agent adapters"
 publish = false
 
 [dependencies]
+whalerein-crypto.workspace = true
+zeroize = "=1.9.1"
 async-trait = "0.1"
 chacha20poly1305 = { workspace = true }
 md-5 = { workspace = true }
@@ -19,10 +21,10 @@ reqwest = { workspace = true, features = ["rustls-tls-native-roots"] }
 base64 = { workspace = true }
 rumqttc = "0.25"
 rustls-native-certs = "0.8"
-snow = { workspace = true }
+rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
+rustls-pemfile = "2"
 ed25519-dalek = { workspace = true }
 whalerein-proto = { workspace = true }
-x25519-dalek = { version = "2", features = ["static_secrets"] }
 rusqlite = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -46,4 +48,5 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+whalerein-crypto = { workspace = true, features = ["protocol-testing"] }
 tempfile = { workspace = true }

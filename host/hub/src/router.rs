@@ -1327,7 +1327,11 @@ impl Hub {
     }
 
     /// Admit a Cloud device proved by an Access-authorized pairing claim.
-    pub fn admit_cloud_paired(&self, device: &DeviceId, public_key: &[u8; 32]) -> HubResult<Grant> {
+    pub fn admit_cloud_paired(
+        &self,
+        device: &DeviceId,
+        public_key: &[u8; whalerein_crypto::HYBRID_PUBLIC_KEY_LEN],
+    ) -> HubResult<Grant> {
         self.ensure_open()?;
         let binding = self.authority.require()?;
         let grant = self.grants.admit_cloud(
@@ -1351,7 +1355,7 @@ impl Hub {
     pub fn admit_paired_device(
         &self,
         device: &DeviceId,
-        public_key: &[u8; 32],
+        public_key: &[u8; whalerein_crypto::HYBRID_PUBLIC_KEY_LEN],
     ) -> HubResult<Grant> {
         self.ensure_open()?;
         let binding = self.authority.require()?;
@@ -1542,12 +1546,12 @@ impl Hub {
         self.grants.resume(&binding, device, key)
     }
 
-    /// Register the exact Noise public key for an active device grant. The
+    /// Register the exact hybrid public key for an active device grant. The
     /// key must hash to the grant's stored reference; a mismatch fails closed.
     pub fn register_transport_peer(
         &self,
         device: &DeviceId,
-        public_key: &[u8; 32],
+        public_key: &[u8; whalerein_crypto::HYBRID_PUBLIC_KEY_LEN],
         grant_id: &str,
     ) -> HubResult<()> {
         self.ensure_open()?;
@@ -1572,8 +1576,11 @@ impl Hub {
         Ok(())
     }
 
-    /// Resolve the Noise key and grant bound to one device, if both are live.
-    pub fn transport_peer(&self, device: &DeviceId) -> HubResult<Option<([u8; 32], String)>> {
+    /// Resolve the hybrid key and grant bound to one device, if both are live.
+    pub fn transport_peer(
+        &self,
+        device: &DeviceId,
+    ) -> HubResult<Option<([u8; whalerein_crypto::HYBRID_PUBLIC_KEY_LEN], String)>> {
         self.ensure_open()?;
         let binding = self.authority.require()?;
         let Some((bytes, grant_id)) = self
@@ -1588,9 +1595,10 @@ impl Hub {
         if grant.revoked || grant.grant_id != grant_id {
             return Ok(None);
         }
-        let key: [u8; 32] = bytes.try_into().map_err(|_| {
-            HubError::InvalidRequest("stored transport key has the wrong length".into())
-        })?;
+        let key: [u8; whalerein_crypto::HYBRID_PUBLIC_KEY_LEN] =
+            bytes.try_into().map_err(|_| {
+                HubError::InvalidRequest("stored transport key has the wrong length".into())
+            })?;
         Ok(Some((key, grant_id)))
     }
 
@@ -4158,7 +4166,7 @@ mod tests {
         )
         .expect("authority");
         let device = DeviceId::parse("phone").expect("device");
-        let key = [7u8; 32];
+        let key = [7u8; whalerein_crypto::HYBRID_PUBLIC_KEY_LEN];
         let grant = hub.admit_cloud_paired(&device, &key).expect("admit");
         let peer = hub
             .transport_peer(&device)

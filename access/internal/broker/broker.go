@@ -8,7 +8,6 @@ package broker
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -22,6 +21,7 @@ import (
 	"github.com/whalerein/whalerein/access/internal/diagnostics"
 	"github.com/whalerein/whalerein/access/internal/observation"
 	"github.com/whalerein/whalerein/access/internal/store"
+	"github.com/whalerein/whalerein/crypto/identity"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
 	"google.golang.org/protobuf/proto"
 )
@@ -101,6 +101,7 @@ type Service struct {
 	resultHandler ResultHandler
 	eventHandler  EventHandler
 	readyHandler  ReadyHandler
+	readyVerifier ReadyHandler
 	keyHandler    HostKeyHandler
 	queryHandler  QueryHandler
 	selfStatus    SelfStatusHandler
@@ -501,7 +502,7 @@ func (s *Service) handleSelfStatusReply(topicHost string, message Message) {
 		s.logger.Warn("self-status result decode failed", "error", err.Error())
 		return
 	}
-	if !s.requireRelayEpoch("self-status", result.GetHostId(), result.GetRelayVersion()) {
+	if result.GetProtocolVersion() != config.MinSupportedProtocolVersion || !s.requireRelayEpoch("self-status", result.GetHostId(), result.GetRelayVersion()) {
 		return
 	}
 	if result.GetHostId() == "" {
@@ -568,26 +569,27 @@ func (s *Service) handleResult(topicHost string, message Message) {
 	}
 }
 
-func (s *Service) rememberHostKey(hostID string, publicKey []byte) {
-	if len(publicKey) == 0 {
-		return
-	}
+// SetReadyVerifier installs the proof admission gate.
+func (s *Service) SetReadyVerifier(verifier ReadyHandler) {
+	s.handlersMu.Lock()
+	defer s.handlersMu.Unlock()
+	s.readyVerifier = verifier
+}
+
+func (s *Service) verifyAndRememberReady(hostID string, ready *whalereinv1.HostReady) error {
 	s.handlersMu.RLock()
-	handler := s.keyHandler
+	verify, remember := s.readyVerifier, s.keyHandler
 	s.handlersMu.RUnlock()
-	if handler == nil {
-		return
-	}
-	if len(publicKey) != ed25519.PublicKeySize {
-		s.logger.Warn("host authorization key rejected", "host", s.masker.Host(hostID))
-		return
+	key := identity.PublicKey(ready.GetIdentityEd25519PublicKey(), ready.GetIdentityPqPublicKey())
+	if key == nil || verify == nil || remember == nil {
+		return errors.New("host readiness verification unavailable")
 	}
 	ctx, cancel := context.WithTimeout(s.baseContext(), 5*time.Second)
 	defer cancel()
-	if err := handler(ctx, hostID, publicKey); err != nil {
-		s.metrics.RouteError()
-		s.logger.Warn("host authorization key was not stored", "host", s.masker.Host(hostID), "error", err.Error())
+	if err := verify(ctx, hostID, ready); err != nil {
+		return err
 	}
+	return remember(ctx, hostID, key)
 }
 
 // registerHostAdvertisement binds one HostReady receive advertisement to the
@@ -654,7 +656,7 @@ func (s *Service) handleDeviceReady(hostID, deviceID string, payload []byte) {
 }
 
 func (s *Service) handleReady(result *whalereinv1.HostResult) {
-	if result.GetStatus() != whalereinv1.OnlineStatus_succeeded {
+	if result.GetStatus() != whalereinv1.OnlineStatus_succeeded || result.GetProtocolVersion() != config.MinSupportedProtocolVersion {
 		s.metrics.RouteError()
 		return
 	}
@@ -683,6 +685,11 @@ func (s *Service) handleReady(result *whalereinv1.HostResult) {
 		s.metrics.RouteError()
 		return
 	}
+	if err := s.verifyAndRememberReady(hostID, &ready); err != nil {
+		s.metrics.RouteError()
+		s.logger.Warn("host readiness proof rejected", "host", s.masker.Host(hostID))
+		return
+	}
 	// HostReady carries the publication time. A delayed readiness proof from a
 	// superseded connection must not confirm the replacement connection that
 	// the broker already reported, so presence compares this timestamp with the
@@ -694,7 +701,6 @@ func (s *Service) handleReady(result *whalereinv1.HostResult) {
 	accepted := s.presence.MarkHostReady(hostID, readyAt)
 	s.observeReadyNotice(hostID, accepted)
 	s.logger.Info("host ready", "host", s.masker.Host(hostID))
-	s.rememberHostKey(hostID, ready.GetAuthorizationPublicKey())
 	if accepted {
 		s.registerHostAdvertisement(hostID, ready.GetReceive())
 		connID, _, _, _ := s.presence.HostConnection(hostID)

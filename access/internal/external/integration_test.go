@@ -195,7 +195,7 @@ func (h harness) enroll(t *testing.T, hostID, workspace, operationID string, iss
 		OperationId:          operationID,
 		HostId:               hostID,
 		HostSigningPublicKey: signingPublic,
-		HostNoisePublicKey:   noisePublic,
+		HostPqPublicKey:      noisePublic,
 	}
 	request.ProofSignature = ed25519.Sign(signingPrivate,
 		[]byte(external.ProofInput(authorization, operationID, signingPublic)))
@@ -488,7 +488,7 @@ func TestEnrollmentRejectsAMismatchedApproval(t *testing.T) {
 		OperationId:          "op-mismatch",
 		HostId:               "host-mismatch",
 		HostSigningPublicKey: other,
-		HostNoisePublicKey:   make([]byte, 32),
+		HostPqPublicKey:      make([]byte, 32),
 	}
 	request.ProofSignature = ed25519.Sign(otherPrivate,
 		[]byte(external.ProofInput(authorization, "op-mismatch", other)))
@@ -560,7 +560,7 @@ func TestConflictingPayloadIsRefused(t *testing.T) {
 		OperationId:          "op-1",
 		HostId:               "host-1",
 		HostSigningPublicKey: signingPublic,
-		HostNoisePublicKey:   noise,
+		HostPqPublicKey:      noise,
 	}
 	changed.ProofSignature = ed25519.Sign(signingPrivate,
 		[]byte(external.ProofInput(authorization, "op-1", signingPublic)))

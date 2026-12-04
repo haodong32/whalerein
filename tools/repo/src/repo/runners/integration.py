@@ -531,14 +531,7 @@ def prepare(context, runner, target):
         _merge_tree(source.root, workspace)
         _merge_tree(products, workspace)
         if "node-dependencies" in requirements:
-            for path in (
-                Path("node_modules"),
-                Path("host/dsh/node_modules"),
-                Path("host/runtime/node_modules"),
-            ):
-                link = workspace / path
-                link.parent.mkdir(parents=True, exist_ok=True)
-                link.symlink_to(Path("/opt/whalerein-node") / path)
+            (workspace / "node_modules").symlink_to(Path("/opt/whalerein-node/node_modules"))
     return image, workspace
 
 

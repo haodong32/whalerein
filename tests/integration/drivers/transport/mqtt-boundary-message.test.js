@@ -96,7 +96,7 @@ async function hostAccess(hostId, relay) {
   return access
 }
 
-const require = createRequire(new URL('../../../../host/runtime/package.json', import.meta.url))
+const require = createRequire(new URL('../../../../package.json', import.meta.url))
 const mqtt = require('mqtt')
 function mqttConnect(target, options) {
   return mqtt.connect(target, options)

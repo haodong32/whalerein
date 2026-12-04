@@ -66,7 +66,7 @@ func enrollDB(t *testing.T, recorded ExternalOperation, tx *externalTx) *fakeDB 
 func enrollRequest() ExternalEnrollment {
 	return ExternalEnrollment{
 		HostID: "host-1", WorkspaceID: "ws-1", EnrollmentRevision: "1",
-		HostSigningPublicKey: []byte("sign"), HostNoisePublicKey: []byte("noise"),
+		HostSigningPublicKey: []byte("sign"), HostPqPublicKey: []byte("noise"),
 	}
 }
 
