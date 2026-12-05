@@ -869,7 +869,7 @@ async fn session_observation_cancellation_interrupts_a_stalled_referenced_fetch(
         owner_node_id: "node-1".into(),
         ciphertext_bytes: ciphertext.len() as u64,
         sha256: crate::util::sha256(&ciphertext).to_vec(),
-        expires_at_unix_ms: 1,
+        expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
         purpose: PayloadPurpose::Result as i32,
     });
     // The fake Access holds the object read open for longer than the whole

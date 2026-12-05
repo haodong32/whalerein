@@ -11,7 +11,7 @@ use whalerein_proto::{
     RelayObjectReservation, RelayObjectReserveRequest,
 };
 
-fn reference(bytes: &[u8]) -> PayloadReference {
+fn expired_reference(bytes: &[u8]) -> PayloadReference {
     PayloadReference {
         object_id: "b".repeat(32),
         owner_node_id: "node-1".into(),
@@ -23,7 +23,7 @@ fn reference(bytes: &[u8]) -> PayloadReference {
 }
 
 fn live_reference(bytes: &[u8]) -> PayloadReference {
-    let mut reference = reference(bytes);
+    let mut reference = expired_reference(bytes);
     reference.expires_at_unix_ms = now_unix_ms() + 60_000;
     reference
 }
@@ -434,7 +434,7 @@ async fn a_json_download_plan_fetches_the_signed_url_and_verifies_the_bytes() {
     .await;
     *base.lock().unwrap() = Some(server.url().to_string());
     let client = AccessClient::new(server.url(), Some("device-token".into())).unwrap();
-    let bytes = resolve_reference(&client, &reference(b"payload"), 1024)
+    let bytes = resolve_reference(&client, &live_reference(b"payload"), 1024)
         .await
         .unwrap();
     assert_eq!(bytes, body);
@@ -486,12 +486,39 @@ async fn a_mismatched_or_expired_download_plan_is_rejected_before_the_signed_url
         *base.lock().unwrap() = Some(server.url().to_string());
         let client = AccessClient::new(server.url(), Some("device-token".into())).unwrap();
         let error = client
-            .fetch_relay_object(&reference(b"payload"))
+            .fetch_relay_object(&live_reference(b"payload"))
             .await
             .unwrap_err();
         assert_eq!(error.kind, AccessErrorKind::Protocol, "{mutate}");
         assert_eq!(*signed_calls.lock().unwrap(), 0, "{mutate}");
     }
+}
+
+#[tokio::test]
+async fn fetching_an_expired_reference_fails_before_any_request() {
+    let calls = Arc::new(Mutex::new(0u32));
+    let observed = calls.clone();
+    let server = RawServer::start(move |_| {
+        *observed.lock().unwrap() += 1;
+        RawResponse {
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/octet-stream".into())],
+            body: b"payload".to_vec(),
+        }
+    })
+    .await;
+    let client = AccessClient::new(server.url(), Some("device-token".into())).unwrap();
+    let error = client
+        .fetch_relay_object(&expired_reference(b"payload"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, Some(whalerein_proto::ErrorCode::Expired));
+    assert_eq!(
+        *calls.lock().unwrap(),
+        0,
+        "an expired reference must not reach Access"
+    );
+    server.task.abort();
 }
 
 #[tokio::test]
@@ -514,7 +541,7 @@ async fn rejects_unexpected_response_shapes_and_unverified_stream_bytes() {
         .await;
         let client = AccessClient::new(server.url(), Some("device-token".into())).unwrap();
         let error = client
-            .fetch_relay_object(&reference(b"payload"))
+            .fetch_relay_object(&live_reference(b"payload"))
             .await
             .unwrap_err();
         assert_eq!(error.kind, AccessErrorKind::Protocol);
@@ -594,7 +621,7 @@ async fn resolves_an_exact_stream_and_rejects_truncation_and_corruption() {
         }))
         .await;
         let client = AccessClient::new(server.url(), Some("device-token".into())).unwrap();
-        let resolved = resolve_reference(&client, &reference(b"payload"), 1024).await;
+        let resolved = resolve_reference(&client, &live_reference(b"payload"), 1024).await;
         assert_eq!(resolved.is_ok(), expected, "{body:?}");
     }
 
@@ -607,9 +634,11 @@ async fn resolves_an_exact_stream_and_rejects_truncation_and_corruption() {
     }))
     .await;
     let client = AccessClient::new(server.url(), Some("device-token".into())).unwrap();
-    assert!(resolve_reference(&client, &reference(b"payload"), 1024)
-        .await
-        .is_err());
+    assert!(
+        resolve_reference(&client, &live_reference(b"payload"), 1024)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -837,7 +866,7 @@ async fn a_failed_fetch_is_terminal_and_never_a_completed_message() {
     }))
     .await;
     let client = AccessClient::new(server.url(), Some("device-token".into())).unwrap();
-    let error = resolve_reference(&client, &reference(b"payload"), 1024)
+    let error = resolve_reference(&client, &live_reference(b"payload"), 1024)
         .await
         .unwrap_err();
     assert_eq!(error.code, Some(ErrorCode::Expired));
