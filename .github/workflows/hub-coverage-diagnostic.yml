@@ -1,0 +1,78 @@
+name: Windows Hub coverage diagnostic
+on:
+  push:
+    branches: [codex/diagnose-windows-hub-coverage-114]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  coverage:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          lfs: true
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        with:
+          version: '0.13.9'
+          python-version: '3.15.2'
+      - uses: actions/setup-node@949feb4313d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '26.13.1'
+      - name: Install pinned prerequisites
+        run: |
+          uv run --project tools/repo python -m repo.native_ci protoc .data/native-protoc
+          echo "$GITHUB_WORKSPACE/.data/native-protoc" >> "$GITHUB_PATH"
+          cargo install cargo-llvm-cov --version 0.9.1 --locked
+          npm install --global pnpm@12.21.0
+          pnpm install --frozen-lockfile
+          pnpm --dir apps/hub/ui build
+          cargo build --locked --release -p dsh-app-server-pipe
+          mkdir -p host/plugins/dsh-app-server/bin/win32-x64
+          cp target/release/dsh-app-server-pipe.exe host/plugins/dsh-app-server/bin/win32-x64/
+      - name: Install pinned Mosquitto
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'mosquitto-2.1.4-install-windows-x64.exe'
+          Invoke-WebRequest -Uri 'https://mosquitto.org/files/binary/win64/mosquitto-2.1.4-install-windows-x64.exe' -OutFile $installer
+          if ((Get-FileHash -Path $installer -Algorithm SHA256).Hash -ne '034017c8f8e3b5b86bdbd971f6c5184370311058e4de7b96a0f10204bbb9e7c8') {
+            throw 'Unexpected Mosquitto installer checksum'
+          }
+          $install = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { exit $install.ExitCode }
+          Join-Path $env:ProgramFiles 'Mosquitto' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Compare the coverage exports
+        shell: pwsh
+        run: |
+          $output = New-Item -ItemType Directory -Force .data/coverage-diagnostic
+          foreach ($project in @("whalerein-hub-app", "whalerein-hub")) {
+            $target = Join-Path $env:RUNNER_TEMP "diagnostic-$project"
+            $env:CARGO_LLVM_COV_TARGET_DIR = $target
+            $env:CARGO_LLVM_COV_BUILD_DIR = $target
+            $runLog = Join-Path $env:RUNNER_TEMP "diagnostic-$project.log"
+            cargo llvm-cov --package $project --no-report -- --test-threads=1 *> $runLog
+            if ($LASTEXITCODE -ne 0) { throw "Instrumented tests failed for $project" }
+            cargo llvm-cov report --package $project --json --summary-only --output-path (Join-Path $output "$project.json")
+            if ($LASTEXITCODE -ne 0) { throw "Default coverage export failed for $project" }
+            cargo llvm-cov report --package $project --no-default-ignore-filename-regex --json --summary-only --output-path (Join-Path $output "$project-unfiltered.json")
+            if ($LASTEXITCODE -ne 0) { throw "Unfiltered coverage export failed for $project" }
+            cargo llvm-cov report --package $project --lcov --output-path (Join-Path $output "$project.lcov")
+            if ($LASTEXITCODE -ne 0) { throw "LCOV export failed for $project" }
+          }
+      - name: Upload filename and coverage facts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: native-coverage-diagnostic
+          path: .data/coverage-diagnostic
+          include-hidden-files: true
+          retention-days: 1
