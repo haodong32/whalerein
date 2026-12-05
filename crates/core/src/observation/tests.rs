@@ -1478,6 +1478,104 @@ async fn session_observation_rejects_a_previous_relay_epoch_on_each_inbound_lane
     }
 }
 
+#[tokio::test]
+async fn mqtt_query_replies_require_valid_metadata_and_a_live_deadline() {
+    use crate::access::mqtt::{DeviceMqttClient, MqttSettings, TARGET_PROPERTY};
+    use crate::access::transport::RELAY_EPOCH_V6;
+    use crate::access::AccessErrorKind;
+    use rumqttc::v5::mqttbytes::v5::PublishProperties;
+
+    for (properties, refusal) in [
+        (
+            PublishProperties {
+                correlation_data: Some(bytes::Bytes::from_static(b"wrong")),
+                ..Default::default()
+            },
+            Some("MQTT query reply correlation does not match its request"),
+        ),
+        (
+            PublishProperties {
+                correlation_data: Some(bytes::Bytes::from_static(b"query-1")),
+                response_topic: Some("unexpected-response".into()),
+                ..Default::default()
+            },
+            Some("MQTT query reply must not carry a response topic"),
+        ),
+        (
+            PublishProperties {
+                correlation_data: Some(bytes::Bytes::from_static(b"query-1")),
+                message_expiry_interval: Some(0),
+                ..Default::default()
+            },
+            None,
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let settings =
+            MqttSettings::parse(&format!("mqtt://{}", listener.local_addr().unwrap())).unwrap();
+        let client = DeviceMqttClient::new(settings, "host", "device", "fixture");
+        let topic = client.reply_topic();
+        let peer = tokio::spawn(async move {
+            let mut socket = subscribe(&listener).await;
+            let reply = whalerein_proto::HostResult {
+                request_id: "query-1".into(),
+                relay_version: RELAY_EPOCH_V6,
+                ..Default::default()
+            };
+            let mut bytes = BytesMut::new();
+            Publish::new(
+                &topic,
+                QoS::AtMostOnce,
+                reply.encode_to_vec(),
+                Some(properties),
+            )
+            .write(&mut bytes)
+            .unwrap();
+            if refusal.is_none() {
+                let current = PublishProperties {
+                    correlation_data: Some(bytes::Bytes::from_static(b"query-1")),
+                    message_expiry_interval: Some(1),
+                    user_properties: vec![(TARGET_PROPERTY.into(), "current".into())],
+                    ..Default::default()
+                };
+                Publish::new(topic, QoS::AtMostOnce, reply.encode_to_vec(), Some(current))
+                    .write(&mut bytes)
+                    .unwrap();
+            }
+            socket.write_all(&bytes).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.run(
+                || false,
+                |_| panic!("unexpected control event"),
+                |_| panic!("unexpected live event"),
+                |_| panic!("unexpected request notice"),
+                |reply| {
+                    assert!(refusal.is_none(), "malformed reply reached the caller");
+                    assert_eq!(reply.result.request_id, "query-1");
+                    assert_eq!(reply.target.as_deref(), Some("current"));
+                    false
+                },
+                |_| {},
+                None,
+            ),
+        )
+        .await
+        .expect("MQTT test peer did not complete");
+
+        if let Some(message) = refusal {
+            let error = result.expect_err("malformed reply must end the connection");
+            assert_eq!(error.kind, AccessErrorKind::Protocol);
+            assert_eq!(error.message, message);
+        } else {
+            result.expect("only the unexpired reply should reach the caller");
+        }
+        peer.abort();
+    }
+}
+
 #[test]
 fn a_scope_denial_ends_a_watch_instead_of_reconnecting() {
     // Access answers 401/403 when the grant or enrollment is gone. Retrying
