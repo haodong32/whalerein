@@ -5,6 +5,7 @@ package acceptance
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
@@ -367,19 +368,9 @@ func (r *restoredRuntime) publishHostResult(t *testing.T, host *mqttClient, host
 // reconnectReplay drives the documented HostReady → revocation replay → final
 // notice handshake from the restored runtime. It asserts that the restored
 // pending revocation is only recorded after the Host acknowledges it.
-func (r *restoredRuntime) reconnectReplay(t *testing.T, restored *sql.DB, host *mqttClient, hostID, oldDevice string) {
+func (r *restoredRuntime) reconnectReplay(t *testing.T, restored *sql.DB, host *mqttClient, hostID, oldDevice string, signingKey ed25519.PrivateKey) {
 	t.Helper()
-	ready, err := proto.Marshal(&whalereinv1.HostReady{HostId: hostID, Receive: acceptanceAdvertisement(1), RelayVersion: relayEpochV6})
-	if err != nil {
-		t.Fatalf("encode HostReady: %v", err)
-	}
-	r.publishHostResult(t, host, hostID, &whalereinv1.HostResult{
-		Status:            whalereinv1.OnlineStatus_succeeded,
-		ResultBody:        ready,
-		CompletedAtUnixMs: time.Now().UnixMilli(),
-		ProtocolVersion:   1,
-		RelayVersion:      relayEpochV6,
-	})
+	r.publishHostResult(t, host, hostID, hostReadyResult(t, hostID, signingKey))
 
 	deadline := time.Now().Add(30 * time.Second)
 	sawPending, sawFinal := false, false
@@ -466,6 +457,7 @@ func TestHistoricalRestoreRunsRestoredInstallation(t *testing.T) {
 	ctx := context.Background()
 
 	oldHost := uniqueID("restore-host")
+	signingKey := newHostSigningKey(t)
 	oldDevice := uniqueID("restore-old-device")
 	oldToken := uniqueID("restore-old-token")
 	oldInvitation := uniqueID("restore-invitation")
@@ -573,7 +565,7 @@ func TestHistoricalRestoreRunsRestoredInstallation(t *testing.T) {
 			t.Fatalf("fresh device token status = %d, want 200 (%s)", status, body)
 		}
 
-		runtime.reconnectReplay(t, restored, host, oldHost, oldDevice)
+		runtime.reconnectReplay(t, restored, host, oldHost, oldDevice, signingKey)
 
 		eventTopic := "whalerein/v1/h/" + oldHost + "/d/" + freshDevice + "/event"
 		if err := fresh.subscribe(t, eventTopic); err != nil {
