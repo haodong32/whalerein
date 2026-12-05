@@ -7,6 +7,11 @@ rust-version = "1.87"
 description = "WhaleRein Hub native tray application"
 publish = false
 
+[[bin]]
+name = "whalerein-hub-app"
+path = "src/main.rs"
+test = false
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

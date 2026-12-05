@@ -54,7 +54,7 @@ jobs:
         shell: pwsh
         run: |
           $output = New-Item -ItemType Directory -Force .data/coverage-diagnostic
-          foreach ($project in @("whalerein-hub-app", "whalerein-hub")) {
+          foreach ($project in @("whalerein-hub-app")) {
             $target = Join-Path $env:RUNNER_TEMP "diagnostic-$project"
             $env:CARGO_LLVM_COV_TARGET_DIR = $target
             $env:CARGO_LLVM_COV_BUILD_DIR = $target
@@ -67,6 +67,20 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Unfiltered coverage export failed for $project" }
             cargo llvm-cov report --package $project --lcov --output-path (Join-Path $output "$project.lcov")
             if ($LASTEXITCODE -ne 0) { throw "LCOV export failed for $project" }
+            $llvm = Join-Path (rustc --print sysroot) "lib/rustlib/x86_64-pc-windows-msvc/bin"
+            $profile = Get-ChildItem -Path $target -Filter "*.profdata" -Recurse | Select-Object -First 1
+            $line = Select-String -Path $runLog -Pattern 'Running unittests.*\((.+\.exe)\)' | Select-Object -First 1
+            if ($line -and $profile) {
+              $object = $line.Matches[0].Groups[1].Value
+              "$object" | Out-File (Join-Path $output "object.txt")
+              & (Join-Path $llvm "llvm-cov.exe") export -summary-only "-instr-profile=$($profile.FullName)" $object |
+                Out-File (Join-Path $output "direct.json")
+              $objdump = Join-Path $llvm "llvm-objdump.exe"
+              if (Test-Path $objdump) {
+                & $objdump -h $object | Select-String -Pattern 'cov|prf' | Out-File (Join-Path $output "sections.txt")
+              }
+            }
+
           }
       - name: Upload filename and coverage facts
         if: always()
