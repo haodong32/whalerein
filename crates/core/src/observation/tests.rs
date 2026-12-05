@@ -1408,34 +1408,74 @@ async fn session_observation_committed_message_repairs_a_gapped_preview() {
 }
 
 #[tokio::test]
-async fn session_observation_rejects_an_epoch_three_event() {
-    let (_dir, core, _access, listener) = setup(true).await;
-    let key = core.session_key("session-1").await.unwrap();
-    let peer_core = core.clone();
-    let peer = tokio::spawn(async move {
-        let mut stream = subscribe(&listener).await;
-        let mut event = delta_event(&peer_core, "session-1", "watch-1", 1, "old");
-        event.relay_version = crate::access::transport::RELAY_EPOCH_V6 - 1;
-        // The one-shot event can race the observer's subscription on a loaded
-        // host. Repeating the same protocol violation keeps the fixture
-        // deterministic; the first received copy still ends the observation.
-        for _ in 0..20 {
-            publish_control(&mut stream, event.clone()).await;
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    });
-    let mut observation = core
-        .observe_session(
-            &key,
-            ObservationInterests::conversation(),
-            Cancellation::new(),
-        )
+async fn session_observation_rejects_a_previous_relay_epoch_on_each_inbound_lane() {
+    use whalerein_proto::RequestStateNotice;
+
+    for lane in ["event", "live", "notice", "reply"] {
+        let (_dir, core, _access, listener) = setup(true).await;
+        let key = core.session_key("session-1").await.unwrap();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let mut stream = subscribe(&listener).await;
+            let (topic, payload): (String, Vec<u8>) = receive.await.unwrap();
+            let packet = Publish::new(topic, QoS::AtMostOnce, payload, None);
+            let mut bytes = BytesMut::new();
+            packet.write(&mut bytes).unwrap();
+            stream.write_all(&bytes).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let mut observation = core
+            .observe_session(
+                &key,
+                ObservationInterests::conversation(),
+                Cancellation::new(),
+            )
+            .await
+            .unwrap();
+        // Bootstrap queries need the socket. Wait for the watch baseline
+        // before sending a frame that deliberately closes the transport.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = observation.next_event().await {
+                if matches!(
+                    event.payload,
+                    SessionEventPayload::Conversation(ViewUpdate::State(_))
+                ) {
+                    return;
+                }
+            }
+            panic!("observation ended before its baseline");
+        })
         .await
+        .expect("observation baseline");
+        let mut event = state_event(&core, "session-1", "watch-1", 2);
+        let previous = crate::access::transport::RELAY_EPOCH_V6 - 1;
+        event.relay_version = previous;
+        let payload = match lane {
+            "notice" => RequestStateNotice {
+                relay_version: previous,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            "reply" => whalerein_proto::HostResult {
+                relay_version: previous,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            _ => event.encode_to_vec(),
+        };
+        send.send((
+            format!(
+                "whalerein/v1/h/{}/d/{}/{lane}",
+                event.host_id, event.device_id
+            ),
+            payload,
+        ))
         .unwrap();
-    let error = drain_terminal_error(&mut observation).await;
-    assert_eq!(error.code(), "protocol_version_incompatible");
-    peer.abort();
+
+        let error = drain_terminal_error(&mut observation).await;
+        assert_eq!(error.code(), "protocol_version_incompatible", "{lane} lane");
+        peer.abort();
+    }
 }
 
 #[test]

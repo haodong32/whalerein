@@ -45,3 +45,27 @@ async fn disconnect_updates_runtime_during_connect_and_reconnect() {
     assert_eq!(connection.snapshot().state, ConnectionState::Disconnected);
     assert_eq!(runtime.state("host"), ConnectionState::Disconnected);
 }
+
+#[tokio::test]
+async fn terminal_interruption_preserves_the_reason_for_queries_and_observers() {
+    let (global, _) = broadcast::channel(8);
+    let connection = HostConnection::start(input(Arc::new(Runtime::new())), global);
+    let (subscription, _detach) = connection.subscribe();
+    let request = HostRequest {
+        request_id: "query-1".into(),
+        ..Default::default()
+    };
+    let (_registration, pending) = connection.queries.register("host", "device", 1, &request);
+
+    connection.interrupt_subscribers(|| terminal_error(Some("protocol_version_incompatible")));
+
+    assert!(matches!(
+        pending.await.unwrap(),
+        Err(CoreError::ProtocolIncompatible)
+    ));
+    assert!(subscription.interrupted.load(Ordering::SeqCst));
+    assert!(matches!(
+        subscription.error.lock().unwrap().take(),
+        Some(CoreError::ProtocolIncompatible)
+    ));
+}
