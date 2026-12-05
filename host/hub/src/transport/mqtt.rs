@@ -286,10 +286,17 @@ pub async fn run(
         let mut presence = tokio::time::interval(Duration::from_millis(1500));
         let mut last_presence = None;
         let mut last_counts = (0, 0);
+        let mut graceful_shutdown = false;
         presence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = requests.join_next(), if !requests.is_empty() => {}
+                // `EventLoop::poll` is not cancellation-safe while it is still
+                // establishing the connection: the partially built connection
+                // lives in that future, so dropping it aborts the TCP session.
+                // Keep every other branch disabled until this connection is
+                // authenticated; otherwise a presence tick or a finishing
+                // request handler can cancel the handshake mid-connect.
+                _ = requests.join_next(), if ready && !requests.is_empty() => {}
                 _ = outbound_overflow.notified() => {
                     router.note_cloud_lost();
                     break;
@@ -305,30 +312,17 @@ pub async fn run(
                 }
                 _ = shutdown.changed() => {
                     if *shutdown.borrow() {
-                        let closing = HostResult {
-                            request_id: String::new(),
-                            host_id: router.host_id().to_string(),
-                            status: OnlineStatus::Succeeded as i32,
-                            result_body: host_ready(&router, true, connection_generation).encode_to_vec(),
-                            protocol_version: super::router::APPLICATION_PROTOCOL,
-                            relay_version: outgoing_epoch(),
-                            completed_at_unix_ms: crate::util::now_unix_ms(),
-                            ..Default::default()
-                        };
-                        let _ = client
-                            .publish(&topics.result, QoS::AtLeastOnce, false, closing.encode_to_vec())
-                            .await;
-                        let _ = client.disconnect().await;
-                        return Ok(());
+                        graceful_shutdown = true;
+                        break;
                     }
                 }
-                _ = presence.tick() => {
+                _ = presence.tick(), if ready => {
                     // Release channels (and their watches) once a disconnected
                     // Device's channel expires, even if no new handshake arrives.
                     router.prune_expired();
                     let now = tokio::time::Instant::now();
                     let counts = router.presence_counts();
-                    if ready && last_presence.is_none_or(|last| {
+                    if last_presence.is_none_or(|last| {
                         summary_due(now.duration_since(last), counts != last_counts)
                     }) {
                         let ready_body = host_ready(&router, false, connection_generation);
@@ -528,8 +522,48 @@ pub async fn run(
                 }
             }
         }
-        let _ = ready;
+        if graceful_shutdown {
+            if ready {
+                let closing = HostResult {
+                    request_id: String::new(),
+                    host_id: router.host_id().to_string(),
+                    status: OnlineStatus::Succeeded as i32,
+                    result_body: host_ready(&router, true, connection_generation).encode_to_vec(),
+                    protocol_version: super::router::APPLICATION_PROTOCOL,
+                    relay_version: outgoing_epoch(),
+                    completed_at_unix_ms: crate::util::now_unix_ms(),
+                    ..Default::default()
+                };
+                let _ = client
+                    .publish(
+                        &topics.result,
+                        QoS::AtLeastOnce,
+                        false,
+                        closing.encode_to_vec(),
+                    )
+                    .await;
+                let _ = client.disconnect().await;
+                // Every write is owned by the event loop. Returning here would
+                // drop the queued route close and DISCONNECT unflushed, so the
+                // documented HostRouteClose would never reach Access.
+                drain_shutdown(&mut eventloop).await;
+            }
+            return Ok(());
+        }
         tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// Let the event loop write the queued closing publish and DISCONNECT. Bounded
+/// so a dead broker cannot hold process shutdown open.
+async fn drain_shutdown(eventloop: &mut rumqttc::v5::EventLoop) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match tokio::time::timeout_at(deadline, eventloop.poll()).await {
+            Ok(Ok(Event::Outgoing(rumqttc::Outgoing::Disconnect))) => return,
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => return,
+        }
     }
 }
 
@@ -577,6 +611,45 @@ fn host_ready(router: &HostRouter, closing: bool, connection_generation: u64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prost::bytes::BytesMut;
+    use rumqttc::v5::mqttbytes::{v5::Packet, Error};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn read_packet(socket: &mut TcpStream, buffer: &mut BytesMut) -> Packet {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match Packet::read(buffer, None) {
+                    Ok(packet) => return packet,
+                    Err(Error::InsufficientBytes(_)) => {
+                        assert_ne!(socket.read_buf(buffer).await.unwrap(), 0);
+                    }
+                    Err(error) => panic!("fixture MQTT decode failed: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("fixture packet arrived")
+    }
+
+    async fn try_read_packet(socket: &mut TcpStream, buffer: &mut BytesMut) -> Option<Packet> {
+        loop {
+            match Packet::read(buffer, None) {
+                Ok(packet) => return Some(packet),
+                Err(Error::InsufficientBytes(_)) => match socket.read_buf(buffer).await {
+                    Ok(0) | Err(_) => return None,
+                    Ok(_) => {}
+                },
+                Err(_) => return None,
+            }
+        }
+    }
+
+    async fn write_packet(socket: &mut TcpStream, packet: Packet) {
+        let mut bytes = BytesMut::new();
+        packet.write(&mut bytes, None).unwrap();
+        socket.write_all(&bytes).await.unwrap();
+    }
 
     #[test]
     fn presence_only_accepts_a_connection_close_with_its_exact_scope() {
@@ -642,37 +715,9 @@ mod tests {
 
     #[tokio::test]
     async fn mqtt_result_lane_sends_query_properties_and_plain_control_results() {
-        use prost::bytes::BytesMut;
-        use rumqttc::v5::mqttbytes::{
-            v5::{
-                ConnAck, ConnectReturnCode, Packet, PubAck, Publish, SubAck, SubscribeReasonCode,
-            },
-            Error,
+        use rumqttc::v5::mqttbytes::v5::{
+            ConnAck, ConnectReturnCode, PubAck, Publish, SubAck, SubscribeReasonCode,
         };
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::{TcpListener, TcpStream};
-
-        async fn read_packet(socket: &mut TcpStream, buffer: &mut BytesMut) -> Packet {
-            tokio::time::timeout(Duration::from_secs(10), async {
-                loop {
-                    match Packet::read(buffer, None) {
-                        Ok(packet) => return packet,
-                        Err(Error::InsufficientBytes(_)) => {
-                            assert_ne!(socket.read_buf(buffer).await.unwrap(), 0);
-                        }
-                        Err(error) => panic!("fixture MQTT decode failed: {error}"),
-                    }
-                }
-            })
-            .await
-            .expect("fixture packet arrived")
-        }
-
-        async fn write_packet(socket: &mut TcpStream, packet: Packet) {
-            let mut bytes = BytesMut::new();
-            packet.write(&mut bytes, None).unwrap();
-            socket.write_all(&bytes).await.unwrap();
-        }
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -808,6 +853,183 @@ mod tests {
             }
         }
         shutdown.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), transport)
+            .await
+            .expect("transport shutdown")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn transport_keeps_the_initial_connection_while_the_connack_is_delayed() {
+        use rumqttc::v5::mqttbytes::v5::{ConnAck, ConnectReturnCode};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let hub = crate::Hub::open(crate::HubConfig::new(dir.path())).unwrap();
+        hub.set_authority(
+            crate::AuthorityId::standalone("fixture").unwrap(),
+            crate::ServiceMode::Standalone,
+        )
+        .unwrap();
+        let router = Arc::new(HostRouter::new(
+            hub,
+            "host-1",
+            super::super::crypto::HostIdentity::generate(),
+        ));
+        let (shutdown, receiver) = watch::channel(false);
+        let config = MqttConfig {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            client_id: "fixture-host".into(),
+            username: String::new(),
+            password: String::new(),
+            keep_alive: Duration::from_secs(30),
+            tls: None,
+        };
+        let transport = tokio::spawn(run(router, config, receiver));
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buffer = BytesMut::new();
+        assert!(matches!(
+            read_packet(&mut socket, &mut buffer).await,
+            Packet::Connect(..)
+        ));
+
+        // Hold the ConnAck past the 1.5 s presence interval. The transport must
+        // keep this connection alive and keep waiting for the ConnAck. A
+        // select branch that completes while the event loop is still building
+        // the connection cancels that future and aborts the TCP session.
+        tokio::time::sleep(Duration::from_millis(1700)).await;
+        write_packet(
+            &mut socket,
+            Packet::ConnAck(ConnAck {
+                session_present: false,
+                code: ConnectReturnCode::Success,
+                properties: None,
+            }),
+        )
+        .await;
+        assert!(matches!(
+            read_packet(&mut socket, &mut buffer).await,
+            Packet::Subscribe(..)
+        ));
+
+        shutdown.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), transport)
+            .await
+            .expect("transport shutdown")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_publishes_the_route_close_and_disconnects() {
+        use rumqttc::v5::mqttbytes::v5::{
+            ConnAck, ConnectReturnCode, PubAck, SubAck, SubscribeReasonCode,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let hub = crate::Hub::open(crate::HubConfig::new(dir.path())).unwrap();
+        hub.set_authority(
+            crate::AuthorityId::standalone("fixture").unwrap(),
+            crate::ServiceMode::Standalone,
+        )
+        .unwrap();
+        let router = Arc::new(HostRouter::new(
+            hub,
+            "host-1",
+            super::super::crypto::HostIdentity::generate(),
+        ));
+        let (shutdown, receiver) = watch::channel(false);
+        let config = MqttConfig {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            client_id: "fixture-host".into(),
+            username: String::new(),
+            password: String::new(),
+            keep_alive: Duration::from_secs(30),
+            tls: None,
+        };
+        let transport = tokio::spawn(run(router, config, receiver));
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buffer = BytesMut::new();
+        assert!(matches!(
+            read_packet(&mut socket, &mut buffer).await,
+            Packet::Connect(..)
+        ));
+        write_packet(
+            &mut socket,
+            Packet::ConnAck(ConnAck {
+                session_present: false,
+                code: ConnectReturnCode::Success,
+                properties: None,
+            }),
+        )
+        .await;
+
+        // Finish the handshake: ack subscriptions until the HostReady publish.
+        loop {
+            match read_packet(&mut socket, &mut buffer).await {
+                Packet::Subscribe(subscription) => {
+                    write_packet(
+                        &mut socket,
+                        Packet::SubAck(SubAck {
+                            pkid: subscription.pkid,
+                            return_codes: vec![
+                                SubscribeReasonCode::Success(QoS::AtLeastOnce);
+                                subscription.filters.len()
+                            ],
+                            properties: None,
+                        }),
+                    )
+                    .await;
+                }
+                Packet::Publish(ready) => {
+                    write_packet(&mut socket, Packet::PubAck(PubAck::new(ready.pkid, None))).await;
+                    break;
+                }
+                packet => panic!("unexpected handshake packet: {packet:?}"),
+            }
+        }
+
+        shutdown.send(true).unwrap();
+
+        // The documented graceful-shutdown contract publishes
+        // HostReady{route_closing=true} and then closes the MQTT session.
+        let mut closing = false;
+        for _ in 0..8 {
+            let Some(packet) = tokio::time::timeout(
+                Duration::from_secs(3),
+                try_read_packet(&mut socket, &mut buffer),
+            )
+            .await
+            .ok()
+            .flatten() else {
+                break;
+            };
+            match packet {
+                Packet::Publish(publish) => {
+                    let result = HostResult::decode(publish.payload).unwrap();
+                    if !result.request_id.is_empty() {
+                        continue;
+                    }
+                    let ready = HostReady::decode(result.result_body.as_slice()).unwrap();
+                    if ready.route_closing {
+                        closing = true;
+                    }
+                }
+                Packet::Disconnect(..) => break,
+                _ => {}
+            }
+        }
+        assert!(closing, "graceful shutdown did not publish route_closing");
         tokio::time::timeout(Duration::from_secs(10), transport)
             .await
             .expect("transport shutdown")
