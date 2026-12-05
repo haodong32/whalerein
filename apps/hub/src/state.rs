@@ -462,15 +462,26 @@ impl AppState {
     /// Stop remote admission and release the Host lock. Local agent processes
     /// are not ours to stop.
     pub fn shutdown(&self) {
+        if let Some(runtime) = self.take_runtime() {
+            runtime.shutdown();
+        }
+    }
+
+    /// Quit-path variant that awaits the bounded transport close before the
+    /// process exits. The synchronous `shutdown` remains for non-interactive
+    /// process exit and tests, where blocking on the runtime is unsafe.
+    pub async fn shutdown_gracefully(&self) {
+        if let Some(runtime) = self.take_runtime() {
+            runtime.shutdown_gracefully().await;
+        }
+    }
+
+    fn take_runtime(&self) -> Option<Arc<Runtime>> {
         self.cancel_cloud_sign_in();
-        if let Some(runtime) = self
-            .runtime
+        self.runtime
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
-        {
-            runtime.shutdown();
-        }
     }
 }
 

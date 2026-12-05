@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 use tokio::sync::watch;
 use whalerein_hub::cloud::BrokerCredential;
@@ -444,12 +445,35 @@ impl Runtime {
 
     /// Stop transport, supervisor and diagnostics, then close the Hub.
     pub(crate) fn shutdown(&self) {
+        let _ = self.begin_shutdown();
+        self.finish_shutdown();
+    }
+
+    /// Graceful variant used by the interactive quit path.
+    ///
+    /// The MQTT task publishes the route-closing advertisement and the MQTT
+    /// `DISCONNECT` before it returns. Waiting for that task (bounded) keeps
+    /// the Hub open long enough for the event loop to flush those writes, then
+    /// closes the Hub and the loopback diagnostics listener.
+    pub(crate) async fn shutdown_gracefully(&self) {
+        if let Some(task) = self.begin_shutdown() {
+            let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+        }
+        self.finish_shutdown();
+    }
+
+    fn begin_shutdown(&self) -> Option<tokio::task::JoinHandle<()>> {
         self.supervisor.stop();
         self.stopped.store(true, Ordering::Release);
-        self.relay
+        let mut relay = self
+            .relay
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .stop();
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        relay.stop();
+        relay.task.take()
+    }
+
+    fn finish_shutdown(&self) {
         if let Some(server) = self
             .health
             .lock()
@@ -635,6 +659,124 @@ mod tests {
             }
         });
         (address, task)
+    }
+
+    /// Minimal MQTT packet reader for the graceful-close fixture. It only
+    /// needs the fixed header type and the remaining bytes, not a decoder.
+    async fn read_mqtt_packet(stream: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+        let mut first = [0u8; 1];
+        stream.read_exact(&mut first).await.ok()?;
+        let mut remaining = 0usize;
+        let mut shift = 0usize;
+        loop {
+            let mut byte = [0u8; 1];
+            stream.read_exact(&mut byte).await.ok()?;
+            remaining |= usize::from(byte[0] & 0x7f) << shift;
+            if byte[0] & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+            if shift > 21 {
+                return None;
+            }
+        }
+        let mut payload = vec![0u8; remaining];
+        stream.read_exact(&mut payload).await.ok()?;
+        Some((first[0] >> 4, payload))
+    }
+
+    /// A broker that only completes CONNECT/CONNACK and reports the first
+    /// PUBLISH after the gate opens. That publish is the graceful route close.
+    async fn closing_broker() -> (
+        SocketAddr,
+        tokio::task::JoinHandle<()>,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::watch::Sender<bool>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a loopback broker listener");
+        let address = listener.local_addr().unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let mut ready_tx = Some(ready_tx);
+        let (closing_tx, closing_rx) = tokio::sync::oneshot::channel();
+        let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let Some((kind, _)) = read_mqtt_packet(&mut socket).await else {
+                return;
+            };
+            if kind != 1 {
+                return;
+            }
+            if socket
+                .write_all(&[0x20, 0x03, 0x00, 0x00, 0x00])
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let mut ready = false;
+            loop {
+                let Some((kind, _)) = read_mqtt_packet(&mut socket).await else {
+                    return;
+                };
+                match kind {
+                    3 => {
+                        if !ready {
+                            ready = true;
+                            if let Some(tx) = ready_tx.take() {
+                                let _ = tx.send(());
+                            }
+                        } else if *gate_rx.borrow() {
+                            let _ = closing_tx.send(());
+                            return;
+                        }
+                    }
+                    14 => return,
+                    _ => {}
+                }
+            }
+        });
+        (address, task, ready_rx, closing_rx, gate_tx)
+    }
+
+    #[tokio::test]
+    async fn graceful_quit_is_bounded_when_the_broker_never_answers_connect() {
+        let state = TempState::new();
+        let (broker, server) = stalled_broker().await;
+        let runtime = test_cloud_runtime(&state, broker).await;
+        tokio::time::timeout(Duration::from_secs(5), runtime.shutdown_gracefully())
+            .await
+            .expect("quit must not hang on a broker that never completes CONNECT");
+        assert!(runtime.hub().is_closed());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn graceful_quit_path_flushes_route_close_before_hub_close() {
+        let state = TempState::new();
+        let (broker, broker_task, ready, closing, gate) = closing_broker().await;
+        let runtime = test_cloud_runtime(&state, broker).await;
+        tokio::time::timeout(Duration::from_secs(5), ready)
+            .await
+            .expect("the Host must publish its initial readiness")
+            .expect("the broker fixture stays alive");
+        // Let the immediate post-connect presence summary arrive while the
+        // gate is still closed; the only publish after the gate is the
+        // graceful route close.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        gate.send(true).unwrap();
+        runtime.shutdown_gracefully().await;
+        assert!(runtime.hub().is_closed());
+        tokio::time::timeout(Duration::from_secs(2), closing)
+            .await
+            .expect("graceful quit must flush the route close")
+            .expect("the broker fixture stays alive");
+        broker_task.abort();
     }
 
     #[tokio::test]
