@@ -168,9 +168,9 @@ impl AppState {
         pending.view = SignInView::failure(SignInState::Idle, "Sign-in cancelled.");
     }
 
-    pub async fn begin_cloud_sign_in(
+    pub async fn begin_cloud_sign_in<R: tauri::Runtime>(
         &self,
-        app: AppHandle,
+        app: AppHandle<R>,
         focus_on_completion: bool,
     ) -> Result<(), String> {
         let _guard = self.service_ops.lock().await;
@@ -199,7 +199,10 @@ impl AppState {
         Ok(())
     }
 
-    pub async fn sign_out_cloud(&self, app: AppHandle) -> Result<bool, String> {
+    pub async fn sign_out_cloud<R: tauri::Runtime>(
+        &self,
+        app: AppHandle<R>,
+    ) -> Result<bool, String> {
         self.sign_out_cloud_with(&|| changed(&app)).await
     }
 
@@ -250,9 +253,9 @@ impl AppState {
         Ok(remote)
     }
 
-    pub async fn switch_service_mode(
+    pub async fn switch_service_mode<R: tauri::Runtime>(
         &self,
-        app: AppHandle,
+        app: AppHandle<R>,
         mode: &str,
         environment: &str,
     ) -> Result<service::ServiceSettings, String> {
@@ -296,7 +299,11 @@ impl AppState {
         Ok(self.service_settings())
     }
 
-    pub async fn set_standalone_relay(&self, app: AppHandle, address: &str) -> Result<(), String> {
+    pub async fn set_standalone_relay<R: tauri::Runtime>(
+        &self,
+        app: AppHandle<R>,
+        address: &str,
+    ) -> Result<(), String> {
         let address = address.trim();
         if !address.is_empty() {
             service::split_relay(address)?;
@@ -322,7 +329,7 @@ impl AppState {
         result
     }
 
-    pub async fn retry_cloud(&self, app: AppHandle) -> Result<(), String> {
+    pub async fn retry_cloud<R: tauri::Runtime>(&self, app: AppHandle<R>) -> Result<(), String> {
         let _guard = self.service_ops.lock().await;
         self.sync_cloud(&|| changed(&app), true, true).await
     }
@@ -485,12 +492,12 @@ impl AppState {
     }
 }
 
-fn changed(app: &AppHandle) {
+fn changed<R: tauri::Runtime>(app: &AppHandle<R>) {
     let _ = app.emit("hub-state-changed", ());
 }
 
-async fn complete_login(
-    app: AppHandle,
+async fn complete_login<R: tauri::Runtime>(
+    app: AppHandle<R>,
     selection: Selection,
     generation: u64,
     focus_on_completion: bool,
@@ -570,7 +577,7 @@ fn load_account(selection: &Selection) -> (Option<Account>, SignInView) {
 }
 
 /// Open the Hub in its own state namespace, without blocking startup on Cloud.
-pub fn initialize(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+pub fn initialize<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), Box<dyn std::error::Error>> {
     let data_dir = match std::env::var_os("WHALEREIN_HUB_STATE_DIR") {
         Some(path) => std::path::PathBuf::from(path),
         None => app.path().app_data_dir()?,
@@ -672,7 +679,7 @@ pub fn initialize(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn monitor_cloud(app: AppHandle) {
+async fn monitor_cloud<R: tauri::Runtime>(app: AppHandle<R>) {
     let mut last_refresh = None;
     loop {
         let state = app.state::<AppState>();
@@ -699,9 +706,9 @@ async fn monitor_cloud(app: AppHandle) {
 ///
 /// Production connectors register here. No dynamic loading and no branch on a
 /// product key exists outside this composition point.
-fn register_builtin_adapters(
+fn register_builtin_adapters<R: tauri::Runtime>(
     hub: &Arc<Hub>,
-    app: &tauri::AppHandle,
+    app: &tauri::AppHandle<R>,
 ) -> Option<Arc<whalerein_hub_dsh::DshAdapter>> {
     let state_dir = hub.config().state_dir.clone();
 
@@ -743,7 +750,7 @@ fn installation_id(dir: &std::path::Path) -> Result<String, Box<dyn std::error::
 }
 /// Resolve the packaged DSH App Server, an explicit override, or the
 /// development checkout.
-fn dsh_bundle_dir(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+fn dsh_bundle_dir<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<std::path::PathBuf> {
     use tauri::Manager;
     if let Ok(path) = app
         .path()
@@ -859,9 +866,24 @@ fn load_host_identity(data_dir: &std::path::Path) -> Result<HostIdentity, String
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_os = "macos", feature = "cloud-e2e"))]
 #[path = "cloud_journey.rs"]
 mod cloud_journey;
+
+#[cfg(test)]
+impl AppState {
+    /// Replace the persisted service selection for a test.
+    pub(crate) fn set_service_runtime(&self, runtime: ServiceRuntime) {
+        *self.service() = runtime;
+    }
+
+    /// Drive the in-memory sign-in attempt into an exact state.
+    pub(crate) fn set_sign_in_view(&self, view: SignInView, generation: u64) {
+        let mut pending = self.sign_in();
+        pending.view = view;
+        pending.generation = generation;
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -926,5 +948,690 @@ mod tests {
         assert_eq!(std::fs::read(&secret).unwrap(), b"next\n");
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod harness_tests {
+    use super::*;
+    use crate::test_support::{env_lock, standalone_app, MockApp};
+
+    #[test]
+    fn runtime_accessors_explain_a_missing_service() {
+        let state = AppState::new();
+        assert_eq!(
+            state.runtime().err().expect("no runtime"),
+            "the Hub service is not available"
+        );
+        assert_eq!(
+            state.hub().expect_err("no hub"),
+            "the Hub service is not available"
+        );
+        assert!(state.identity().is_none());
+        assert!(state.runtime_snapshot().is_err());
+        assert!(state.diagnostics_endpoint().is_err());
+        // Waking a missing supervisor is a no-op, never a panic.
+        state.wake_supervisor();
+
+        state.set_startup_error("the Hub service could not start: disk");
+        assert_eq!(
+            state.runtime().err().expect("startup error"),
+            "the Hub service could not start: disk"
+        );
+        assert_eq!(state.service_settings().mode, "cloud");
+        assert_eq!(state.sign_in_status().state, SignInState::Idle);
+    }
+
+    #[test]
+    fn initialize_opens_the_hub_and_persists_private_state() {
+        let _guard = env_lock();
+        let app = MockApp::new();
+        let dir = app.state_dir();
+        std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
+        initialize(&app.handle()).expect("Hub initialization");
+        std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
+
+        let state = app.app.state::<AppState>();
+        assert!(state.runtime().is_ok());
+        assert!(state.hub().is_ok());
+        assert!(dir.join("host").is_dir());
+        assert!(dir.join("service.json").is_file());
+        assert!(dir.join("installation-id").is_file());
+        assert!(dir.join("host-identity-seed-v1").is_file());
+        let settings = state.service_settings();
+        assert_eq!(settings.mode, "cloud");
+        assert_eq!(settings.cloud_environment, "production");
+        assert!(settings.host_id.is_some());
+        assert!(settings.host_name.is_some());
+        assert!(settings.fingerprint.is_some());
+        assert!(state.products().get("codex").is_some());
+        assert_eq!(
+            state.products().dsh().is_some(),
+            dsh_bundle_available(&app.handle())
+        );
+        let view = state.sign_in_status();
+        assert!(
+            matches!(view.state, SignInState::Idle | SignInState::Error),
+            "{:?}",
+            view.state
+        );
+        let snapshot = state.runtime_snapshot().expect("runtime snapshot");
+        assert!(snapshot.schema_version > 0);
+        assert_eq!(snapshot.build.name, "whalerein-hub");
+        if let Some(endpoint) = state.diagnostics_endpoint().expect("diagnostics") {
+            let address: std::net::SocketAddr = endpoint.parse().expect("socket address");
+            assert!(address.ip().is_loopback());
+        }
+        tauri::async_runtime::block_on(state.shutdown_gracefully());
+        assert!(state.runtime().is_err());
+        // A second shutdown has nothing left to release.
+        state.shutdown();
+        tauri::async_runtime::block_on(state.shutdown_gracefully());
+    }
+
+    fn dsh_bundle_available(app: &tauri::AppHandle<tauri::test::MockRuntime>) -> bool {
+        dsh_bundle_dir(app).is_some()
+    }
+
+    #[test]
+    fn initialize_adopts_a_legacy_standalone_installation() {
+        let _guard = env_lock();
+        let app = MockApp::new();
+        let dir = app.state_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("installation-id"), b"legacy-installation\n").unwrap();
+        {
+            let hub = Hub::open(HubConfig::new(dir.join("host"))).unwrap();
+            hub.set_authority(
+                AuthorityId::standalone("legacy-installation").unwrap(),
+                ServiceMode::Standalone,
+            )
+            .unwrap();
+        }
+        std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
+        initialize(&app.handle()).expect("Hub initialization");
+        std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
+
+        let state = app.app.state::<AppState>();
+        assert_eq!(state.service_settings().mode, "standalone");
+        assert_eq!(
+            state.service_settings().host_id.as_deref(),
+            Some("legacy-installation")
+        );
+        assert_eq!(state.sign_in_status().state, SignInState::Idle);
+        tauri::async_runtime::block_on(state.shutdown_gracefully());
+    }
+
+    #[test]
+    fn initialize_reports_a_corrupt_service_selection() {
+        let _guard = env_lock();
+        let app = MockApp::new();
+        let dir = app.state_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(service::SERVICE_FILE), b"{not json").unwrap();
+        std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
+        initialize(&app.handle()).expect("Hub initialization");
+        std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
+
+        let state = app.app.state::<AppState>();
+        assert_eq!(state.service_settings().mode, "cloud");
+        assert!(state
+            .service_settings()
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("service settings are invalid"));
+        tauri::async_runtime::block_on(state.shutdown_gracefully());
+    }
+
+    #[test]
+    fn route_generations_are_monotonic_and_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(next_route_generation(dir.path()).unwrap(), 1);
+        assert_eq!(next_route_generation(dir.path()).unwrap(), 2);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("cloud-route-generation")).unwrap(),
+            "2\n"
+        );
+        // A corrupt counter restarts at one instead of failing closed.
+        std::fs::write(dir.path().join("cloud-route-generation"), b"not-a-number").unwrap();
+        assert_eq!(next_route_generation(dir.path()).unwrap(), 1);
+        // A file where the directory must be is reported.
+        let blocked = tempfile::tempdir().unwrap();
+        std::fs::write(blocked.path().join("state"), b"file").unwrap();
+        assert!(next_route_generation(&blocked.path().join("state")).is_err());
+    }
+
+    #[test]
+    fn private_directories_and_files_report_io_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"occupied").unwrap();
+        assert!(create_private_directory(&file).is_err());
+        assert!(write_private_file(&file.join("child"), b"value").is_err());
+    }
+
+    #[test]
+    fn installation_ids_are_reused_and_regenerated() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = installation_id(dir.path()).unwrap();
+        assert_eq!(first.len(), 32);
+        assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(installation_id(dir.path()).unwrap(), first);
+
+        std::fs::write(dir.path().join("installation-id"), b"  fixed-id  \n").unwrap();
+        assert_eq!(installation_id(dir.path()).unwrap(), "fixed-id");
+        // An empty file is treated as missing.
+        std::fs::write(dir.path().join("installation-id"), b"   \n").unwrap();
+        let regenerated = installation_id(dir.path()).unwrap();
+        assert_ne!(regenerated, "fixed-id");
+        assert_eq!(regenerated.len(), 32);
+    }
+
+    #[test]
+    fn builtin_dsh_registration_degrades_without_a_resolvable_home() {
+        let _guard = env_lock();
+        let app = MockApp::new();
+        let hub = Hub::open(HubConfig::new(app.state_dir().join("host"))).unwrap();
+        hub.set_authority(
+            AuthorityId::standalone("no-home-test").unwrap(),
+            ServiceMode::Standalone,
+        )
+        .unwrap();
+        let saved = ["HOME", "USERPROFILE", "DSH_HOME"].map(|name| (name, std::env::var_os(name)));
+        for name in ["HOME", "USERPROFILE", "DSH_HOME"] {
+            std::env::set_var(name, "");
+        }
+        let dsh = register_builtin_adapters(&hub, &app.handle());
+        for (name, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+        assert!(dsh.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_cloud_monitor_refreshes_an_expired_signed_in_account() {
+        let (app, _runtime) = standalone_app().await;
+        let state = app.state();
+        state.set_service_runtime(ServiceRuntime {
+            data_dir: app.state_dir(),
+            installation_id: crate::test_support::INSTALLATION.to_string(),
+            configured: ServiceConfig {
+                mode: Mode::Cloud,
+                ..ServiceConfig::default()
+            },
+            account: Some(crate::auth::expired_test_account("owner@example.test")),
+            enrolled: true,
+            ..ServiceRuntime::default()
+        });
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            monitor_cloud(app.handle()),
+        )
+        .await;
+        assert_eq!(state.sign_in_status().state, SignInState::Expired);
+    }
+
+    #[test]
+    fn host_identities_are_generated_persisted_and_validated() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = load_host_identity(dir.path()).unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("host-identity-seed-v1")).unwrap(),
+            first.private_key().to_vec()
+        );
+        let second = load_host_identity(dir.path()).unwrap();
+        assert_eq!(first.fingerprint(), second.fingerprint());
+
+        std::fs::write(dir.path().join("host-identity-seed-v1"), b"short").unwrap();
+        assert_eq!(
+            load_host_identity(dir.path()).map(|_| ()).unwrap_err(),
+            "stored Host identity seed has the wrong length"
+        );
+        std::fs::remove_file(dir.path().join("host-identity-seed-v1")).unwrap();
+        std::fs::create_dir(dir.path().join("host-identity-seed-v1")).unwrap();
+        assert_eq!(
+            load_host_identity(dir.path()).map(|_| ()).unwrap_err(),
+            "Host identity seed could not be read"
+        );
+    }
+
+    #[test]
+    fn dsh_bundle_resolution_prefers_a_packaged_or_overridden_checkout() {
+        let _guard = env_lock();
+        let app = MockApp::new();
+        let handle = app.handle();
+        let override_dir = tempfile::tempdir().unwrap();
+        std::fs::write(override_dir.path().join("package.json"), b"{}").unwrap();
+        std::env::set_var("WHALEREIN_DSH_BUNDLE", override_dir.path());
+        assert_eq!(
+            dsh_bundle_dir(&handle).as_deref(),
+            Some(override_dir.path())
+        );
+        // A directory without the bundle manifest falls through to the
+        // development checkout.
+        let empty = tempfile::tempdir().unwrap();
+        std::env::set_var("WHALEREIN_DSH_BUNDLE", empty.path());
+        let development = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packages/dsh-app-server");
+        assert_eq!(
+            dsh_bundle_dir(&handle),
+            development
+                .join("package.json")
+                .exists()
+                .then_some(development)
+        );
+        std::env::remove_var("WHALEREIN_DSH_BUNDLE");
+    }
+
+    #[test]
+    fn builtin_adapters_register_codex_and_the_packaged_dsh_bundle() {
+        let app = MockApp::new();
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(HubConfig::new(dir.path().join("host"))).unwrap();
+        let dsh = register_builtin_adapters(&hub, &app.handle());
+        assert_eq!(dsh.is_some(), dsh_bundle_dir(&app.handle()).is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn initialize_reports_an_unreadable_keychain_session() {
+        let _guard = env_lock();
+        let app = MockApp::new();
+        let dir = app.state_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("installation-id"), b"corrupt-installation\n").unwrap();
+        let entry = keyring::Entry::new(
+            "com.whalerein.hub",
+            "account:production:corrupt-installation",
+        )
+        .unwrap();
+        entry.set_secret(b"not-json").unwrap();
+
+        std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
+        initialize(&app.handle()).expect("Hub initialization");
+        std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
+
+        let state = app.app.state::<AppState>();
+        assert_eq!(state.sign_in_status().state, SignInState::Error);
+        assert!(state.sign_in_status().error.is_some());
+        assert!(state.service_settings().account_email.is_none());
+        entry.delete_credential().unwrap();
+        tauri::async_runtime::block_on(state.shutdown_gracefully());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn initialize_restores_a_keychain_account() {
+        let _guard = env_lock();
+        let app = MockApp::new();
+        let dir = app.state_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("installation-id"), b"keychain-installation\n").unwrap();
+        let client = AccountClient::new(CloudEnvironment::Production, "keychain-installation");
+        let _ = client.clear();
+        client
+            .save(&crate::auth::test_account("restored@example.test"))
+            .expect("seed keychain");
+
+        std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
+        initialize(&app.handle()).expect("Hub initialization");
+        std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
+
+        let state = app.app.state::<AppState>();
+        assert_eq!(state.sign_in_status().state, SignInState::SignedIn);
+        assert_eq!(
+            state.service_settings().account_email.as_deref(),
+            Some("restored@example.test")
+        );
+        tauri::async_runtime::block_on(state.shutdown_gracefully());
+        client.clear().expect("clear keychain");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn initialize_discards_an_expired_keychain_session() {
+        let _guard = env_lock();
+        let app = MockApp::new();
+        let dir = app.state_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("installation-id"), b"expired-installation\n").unwrap();
+        let client = AccountClient::new(CloudEnvironment::Production, "expired-installation");
+        let _ = client.clear();
+        client
+            .save(&crate::auth::expired_test_account("expired@example.test"))
+            .expect("seed expired keychain session");
+
+        std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
+        initialize(&app.handle()).expect("Hub initialization");
+        std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
+
+        let state = app.app.state::<AppState>();
+        assert_eq!(state.sign_in_status().state, SignInState::Expired);
+        assert!(state.sign_in_status().error.is_some());
+        assert!(state.service_settings().account_email.is_none());
+        assert!(client.load().expect("keychain cleared").is_none());
+        tauri::async_runtime::block_on(state.shutdown_gracefully());
+    }
+
+    #[test]
+    fn initialize_reuses_an_existing_selection() {
+        let _guard = env_lock();
+        let app = MockApp::new();
+        let dir = app.state_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        service::save_config(
+            &dir,
+            &ServiceConfig {
+                mode: Mode::Standalone,
+                standalone_relay: Some("relay.example:1883".to_string()),
+                ..ServiceConfig::default()
+            },
+        )
+        .unwrap();
+        std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
+        initialize(&app.handle()).expect("Hub initialization");
+        std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
+
+        let state = app.app.state::<AppState>();
+        let settings = state.service_settings();
+        assert_eq!(settings.mode, "standalone");
+        assert_eq!(
+            settings.standalone_relay.as_deref(),
+            Some("relay.example:1883")
+        );
+        tauri::async_runtime::block_on(state.shutdown_gracefully());
+    }
+
+    #[test]
+    fn initialize_migrates_legacy_credentials_into_cloud_mode() {
+        let _guard = env_lock();
+        let app = MockApp::new();
+        let dir = app.state_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("cloud-credential-production.json");
+        std::fs::write(&legacy, b"legacy").unwrap();
+        std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
+        initialize(&app.handle()).expect("Hub initialization");
+        std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
+
+        let state = app.app.state::<AppState>();
+        assert_eq!(state.service_settings().mode, "cloud");
+        assert!(!legacy.exists());
+        assert!(dir.join(service::SERVICE_FILE).is_file());
+        tauri::async_runtime::block_on(state.shutdown_gracefully());
+    }
+
+    #[test]
+    fn initialize_reports_a_legacy_credential_it_cannot_remove() {
+        let _guard = env_lock();
+        let app = MockApp::new();
+        let dir = app.state_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir(dir.join("cloud-credential-local.json")).unwrap();
+        std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
+        initialize(&app.handle()).expect("Hub initialization");
+        std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
+
+        let state = app.app.state::<AppState>();
+        assert!(state
+            .service_settings()
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("could not be removed"));
+        tauri::async_runtime::block_on(state.shutdown_gracefully());
+    }
+
+    #[test]
+    fn initialize_reports_a_hub_that_cannot_open() {
+        let _guard = env_lock();
+        let app = MockApp::new();
+        let dir = app.state_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        // A file where the Hub's state directory must be.
+        std::fs::write(dir.join("host"), b"occupied").unwrap();
+        std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
+        initialize(&app.handle()).expect("initialization reports the failure");
+        std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
+
+        let state = app.app.state::<AppState>();
+        assert!(state
+            .runtime()
+            .err()
+            .expect("no runtime")
+            .starts_with("the Hub service could not start:"));
+        assert!(state.hub().is_err());
+    }
+
+    #[test]
+    fn installation_id_reports_an_unwritable_state_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("installation-id")).unwrap();
+        assert!(installation_id(dir.path()).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_cloud_monitor_skips_a_busy_service_transition() {
+        let (app, _runtime) = standalone_app().await;
+        let state = app.state();
+        let busy = state.service_ops.lock().await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            monitor_cloud(app.handle()),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "the monitor keeps waiting for its next turn"
+        );
+        drop(busy);
+        assert_eq!(state.sign_in_status().state, SignInState::Idle);
+    }
+
+    #[tokio::test]
+    async fn the_cloud_monitor_observes_the_runtime_until_cancelled() {
+        let (app, _runtime) = standalone_app().await;
+        let handle = app.handle();
+        let state = app.state();
+        state.set_sign_in_view(SignInView::new(SignInState::Idle), 1);
+        // The monitor loop never exits on its own; one bounded turn proves it
+        // reads the managed state and waits for a wake-up without panicking.
+        let result =
+            tokio::time::timeout(std::time::Duration::from_millis(100), monitor_cloud(handle))
+                .await;
+        assert!(result.is_err(), "the monitor loop keeps running");
+        assert_eq!(state.sign_in_status().state, SignInState::Idle);
+    }
+
+    #[tokio::test]
+    async fn cloud_sign_in_requires_a_signed_out_cloud_hub() {
+        let state = AppState::new();
+        let app = MockApp::new();
+        assert_eq!(
+            state
+                .begin_cloud_sign_in(app.handle(), false)
+                .await
+                .unwrap_err(),
+            "the Hub service is not available"
+        );
+
+        let (app, _runtime) = standalone_app().await;
+        let state = app.state();
+        assert_eq!(
+            state
+                .begin_cloud_sign_in(app.handle(), false)
+                .await
+                .unwrap_err(),
+            "Sign-in requires a signed-out Cloud Hub."
+        );
+
+        let app = MockApp::new();
+        app.configure(Mode::Cloud, None);
+        let _runtime = crate::test_support::start_runtime(&app).await;
+        let state = app.state();
+        state.set_sign_in_view(SignInView::new(SignInState::Waiting), 7);
+        // An attempt that is already waiting is not restarted.
+        state
+            .begin_cloud_sign_in(app.handle(), false)
+            .await
+            .unwrap();
+        assert_eq!(state.sign_in_status().state, SignInState::Waiting);
+    }
+
+    #[tokio::test]
+    async fn sign_out_requires_cloud_and_clears_local_state() {
+        let (app, _runtime) = standalone_app().await;
+        let state = app.state();
+        assert_eq!(
+            state.sign_out_cloud(app.handle()).await.unwrap_err(),
+            "The Hub is not using Cloud."
+        );
+
+        let app = MockApp::new();
+        app.configure(Mode::Cloud, None);
+        let _runtime = crate::test_support::start_runtime(&app).await;
+        let state = app.state();
+        let signed_out = state.sign_out_cloud_with(&|| {}).await;
+        assert_eq!(signed_out, Ok(true), "{signed_out:?}");
+        assert_eq!(state.sign_in_status().state, SignInState::Idle);
+        assert!(state.service_settings().account_email.is_none());
+    }
+
+    #[tokio::test]
+    async fn switching_modes_persists_and_reconfigures_the_runtime() {
+        let (app, _runtime) = standalone_app().await;
+        let state = app.state();
+        assert_eq!(
+            state
+                .switch_service_mode(app.handle(), "hybrid", "production")
+                .await
+                .unwrap_err(),
+            "unknown service mode: hybrid"
+        );
+        assert_eq!(
+            state
+                .switch_service_mode(app.handle(), "standalone", "qa")
+                .await
+                .unwrap_err(),
+            "unknown Cloud environment: qa"
+        );
+        // An unchanged selection short-circuits.
+        let unchanged = state
+            .switch_service_mode(app.handle(), "standalone", "production")
+            .await
+            .unwrap();
+        assert_eq!(unchanged.mode, "standalone");
+        let cloud = state
+            .switch_service_mode(app.handle(), "cloud", "production")
+            .await
+            .unwrap();
+        assert_eq!(cloud.mode, "cloud");
+        assert_eq!(cloud.cloud_environment, "production");
+        let persisted = service::load_config(&app.state_dir()).unwrap().unwrap();
+        assert_eq!(persisted.mode, Mode::Cloud);
+        let standalone = state
+            .switch_service_mode(app.handle(), "standalone", "production")
+            .await
+            .unwrap();
+        assert_eq!(standalone.mode, "standalone");
+    }
+
+    #[tokio::test]
+    async fn relay_updates_require_standalone_mode() {
+        let app = MockApp::new();
+        app.configure(Mode::Cloud, None);
+        let _runtime = crate::test_support::start_runtime(&app).await;
+        let state = app.state();
+        assert_eq!(
+            state
+                .set_standalone_relay(app.handle(), "not-an-address")
+                .await
+                .unwrap_err(),
+            "Enter a relay address as hostname:port."
+        );
+        assert_eq!(
+            state
+                .set_standalone_relay(app.handle(), "relay.example:1883")
+                .await
+                .unwrap_err(),
+            "Switch to Standalone before changing the relay."
+        );
+
+        let (app, _runtime) = standalone_app().await;
+        let state = app.state();
+        state
+            .set_standalone_relay(app.handle(), " relay.example:1883 ")
+            .await
+            .unwrap();
+        assert_eq!(
+            state.service_settings().standalone_relay.as_deref(),
+            Some("relay.example:1883")
+        );
+        state.set_standalone_relay(app.handle(), "").await.unwrap();
+        assert_eq!(state.service_settings().standalone_relay, None);
+    }
+
+    #[tokio::test]
+    async fn retry_without_an_account_is_a_no_op() {
+        let app = MockApp::new();
+        app.configure(Mode::Cloud, None);
+        let _runtime = crate::test_support::start_runtime(&app).await;
+        let state = app.state();
+        state.retry_cloud(app.handle()).await.unwrap();
+        assert_eq!(state.sign_in_status().state, SignInState::Idle);
+        assert!(state.service_settings().error.is_none());
+    }
+
+    #[tokio::test]
+    async fn expired_sessions_clear_credentials_and_require_a_new_sign_in() {
+        let app = MockApp::new();
+        app.configure(Mode::Cloud, None);
+        let _runtime = crate::test_support::start_runtime(&app).await;
+        let state = app.state();
+        state.set_service_runtime(ServiceRuntime {
+            data_dir: app.state_dir(),
+            installation_id: crate::test_support::INSTALLATION.to_string(),
+            configured: ServiceConfig {
+                mode: Mode::Cloud,
+                ..ServiceConfig::default()
+            },
+            account: Some(crate::auth::expired_test_account("owner@example.test")),
+            ..ServiceRuntime::default()
+        });
+        state.retry_cloud(app.handle()).await.unwrap();
+        let view = state.sign_in_status();
+        assert_eq!(view.state, SignInState::Expired);
+        assert!(view.error.is_some());
+        assert!(state.service_settings().account_email.is_none());
+        assert!(!state.service_settings().enrolled);
+    }
+
+    #[test]
+    fn shutdown_takes_the_runtime_exactly_once() {
+        let app = MockApp::new();
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(HubConfig::new(dir.path().join("host"))).unwrap();
+        hub.set_authority(
+            AuthorityId::standalone("test-installation").unwrap(),
+            ServiceMode::Standalone,
+        )
+        .unwrap();
+        let runtime = tauri::async_runtime::block_on(Runtime::start_async(
+            hub,
+            Arc::new(HostIdentity::generate()),
+            None,
+            "test-installation",
+            None,
+        ));
+        let state = app.state();
+        state.set_runtime(runtime);
+        assert!(state.runtime().is_ok());
+        state.shutdown();
+        assert!(state.runtime().is_err());
+        state.shutdown();
     }
 }

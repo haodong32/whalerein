@@ -4,7 +4,7 @@
 //! the Hub service and every independent agent process untouched.
 
 use tauri::image::Image;
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
 
 const WINDOW_ICON: &[u8] = include_bytes!("../../../assets/brand/png/whalerein-icon-192.png");
 
@@ -49,11 +49,11 @@ impl WindowKind {
     }
 }
 
-pub fn open(app: &AppHandle, kind: WindowKind) -> Result<(), String> {
+pub fn open<R: Runtime>(app: &AppHandle<R>, kind: WindowKind) -> Result<(), String> {
     open_route(app, kind, kind.hash())
 }
 
-pub(crate) fn open_codex_setup(app: &AppHandle, id: &str) -> Result<(), String> {
+pub(crate) fn open_codex_setup<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(WindowKind::Settings.label()) {
         open(app, WindowKind::Settings)?;
         return window
@@ -70,7 +70,7 @@ pub(crate) fn open_codex_setup(app: &AppHandle, id: &str) -> Result<(), String> 
     open_route(app, WindowKind::Settings, &route)
 }
 
-fn open_route(app: &AppHandle, kind: WindowKind, route: &str) -> Result<(), String> {
+fn open_route<R: Runtime>(app: &AppHandle<R>, kind: WindowKind, route: &str) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(kind.label()) {
         window.show().map_err(|error| error.to_string())?;
         window.set_focus().map_err(|error| error.to_string())?;
@@ -97,7 +97,7 @@ fn open_route(app: &AppHandle, kind: WindowKind, route: &str) -> Result<(), Stri
     Ok(())
 }
 
-pub fn close(app: &AppHandle, label: &str) -> Result<(), String> {
+pub fn close<R: Runtime>(app: &AppHandle<R>, label: &str) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(label) {
         window.destroy().map_err(|error| error.to_string())?;
     }
@@ -114,5 +114,76 @@ mod tests {
         assert_eq!(WindowKind::Settings.size(), (520.0, 580.0));
         assert_eq!(WindowKind::Advanced.size(), (520.0, 580.0));
         assert_eq!(WindowKind::Advanced.hash(), "#/advanced");
+    }
+}
+
+#[cfg(test)]
+mod mock_window_tests {
+    use super::*;
+    use crate::test_support::MockApp;
+
+    #[test]
+    fn every_window_kind_has_a_stable_label_title_route_and_size() {
+        for (kind, label, title, hash, size) in [
+            (
+                WindowKind::Settings,
+                "settings",
+                "WhaleRein Hub",
+                "#/settings",
+                (520.0, 580.0),
+            ),
+            (
+                WindowKind::Pairing,
+                "pairing",
+                "Pair a device",
+                "#/pairing",
+                (460.0, 560.0),
+            ),
+            (
+                WindowKind::Advanced,
+                "advanced",
+                "Advanced",
+                "#/advanced",
+                (520.0, 580.0),
+            ),
+        ] {
+            assert_eq!(kind.label(), label);
+            assert_eq!(kind.title(), title);
+            assert_eq!(kind.hash(), hash);
+            assert_eq!(kind.size(), size);
+        }
+    }
+
+    #[test]
+    fn windows_open_once_focus_on_repeat_and_close_idempotently() {
+        let app = MockApp::new();
+        let handle = app.handle();
+
+        open(&handle, WindowKind::Settings).expect("settings window");
+        assert!(handle.get_webview_window("settings").is_some());
+        // A second open reuses and focuses the existing window.
+        open(&handle, WindowKind::Settings).expect("focus settings");
+        open(&handle, WindowKind::Advanced).expect("advanced window");
+        assert!(handle.get_webview_window("advanced").is_some());
+
+        close(&handle, "advanced").expect("close advanced");
+        // Closing again and closing a label that never existed both succeed so
+        // a stale menu command is harmless.
+        close(&handle, "advanced").expect("close again");
+        close(&handle, "never-opened").expect("close unknown");
+    }
+
+    #[test]
+    fn codex_setup_forwarding_prefers_the_open_settings_window() {
+        let app = MockApp::new();
+        let handle = app.handle();
+        open(&handle, WindowKind::Settings).expect("settings window");
+        open_codex_setup(&handle, "public-codex").expect("forwarded request");
+
+        // Without a settings window the same request opens one on the setup route.
+        let fresh = MockApp::new();
+        let handle = fresh.handle();
+        open_codex_setup(&handle, "public-codex").expect("setup window");
+        assert!(handle.get_webview_window("settings").is_some());
     }
 }
