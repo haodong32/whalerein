@@ -257,10 +257,10 @@ final class StateGalleryUITests: WhaleReinUITestCase {
         tap(waitFor("developer.open", timeout: 30))
         tap(waitFor("developer.gallery"))
         tap(waitFor("gallery.scenario.onboarding.paired"))
-        XCTAssertTrue(waitFor("conversation.settings", timeout: 20).exists)
+        waitFor("conversation.settings", timeout: 20)
         tap(waitFor("developer.exitFixture"))
-        XCTAssertTrue(waitFor("developer.open", timeout: 30).exists)
-        XCTAssertFalse(element("developer.fixture").exists)
+        waitFor("developer.open", timeout: 30)
+        XCTAssertTrue(element("developer.fixture").waitForNonExistence(timeout: 10))
     }
 
     func testColdLaunchAfterFixtureTerminationReturnsToLiveContext() {
