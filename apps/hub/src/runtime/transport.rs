@@ -191,7 +191,195 @@ fn resolve_host_id(env_host_id: Option<String>, installation_id: &str) -> Option
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_host_id;
+    use super::{resolve_host_id, TransportStart};
+    use std::sync::Arc;
+
+    use whalerein_hub::cloud::BrokerCredential;
+    use whalerein_hub::observe::metrics::HubMetrics;
+    use whalerein_hub::observe::Diagnostics;
+    use whalerein_hub::transport::crypto::HostIdentity;
+    use whalerein_hub::{AuthorityId, Hub, HubConfig, ServiceMode};
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        hub: Arc<Hub>,
+        identity: HostIdentity,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let hub = Hub::open(HubConfig::new(dir.path().join("host"))).unwrap();
+            hub.set_authority(
+                AuthorityId::standalone("transport-test").unwrap(),
+                ServiceMode::Standalone,
+            )
+            .unwrap();
+            Self {
+                _dir: dir,
+                hub,
+                identity: HostIdentity::generate(),
+            }
+        }
+
+        fn start(
+            &self,
+            cloud: Option<&BrokerCredential>,
+            relay: Option<&str>,
+            installation: &str,
+        ) -> TransportStart {
+            super::start(
+                &self.hub,
+                &self.identity,
+                cloud,
+                relay,
+                installation,
+                &Arc::new(Diagnostics::new()),
+                &Arc::new(HubMetrics::new()),
+            )
+        }
+    }
+
+    /// Thirty-two zero bytes in standard base64.
+    const VALID_AUTHORITY_KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    fn credential() -> BrokerCredential {
+        BrokerCredential {
+            mqtt_url: "mqtt://127.0.0.1:1883".to_string(),
+            username: "host".to_string(),
+            password: "secret".to_string(),
+            node_id: "node".to_string(),
+            incarnation: "inc-1".to_string(),
+            authority_public_key: VALID_AUTHORITY_KEY.to_string(),
+            access_origin: "https://access.example.test".to_string(),
+            issuer: "https://login.example.test/oidc".to_string(),
+            workspace_id: "workspace".to_string(),
+            region: "test".to_string(),
+            service: "official-production".to_string(),
+            environment: "production".to_string(),
+            enrollment_revision: "1".to_string(),
+            operation_id: "operation".to_string(),
+        }
+    }
+
+    #[test]
+    fn standalone_transport_is_idle_without_a_relay() {
+        let fixture = Fixture::new();
+        let start = fixture.start(None, None, "transport-test");
+        assert!(start.router.is_none());
+        assert!(start.config.is_none());
+        assert!(start.error.is_none());
+        // No host id and no installation id also stays idle.
+        let start = fixture.start(None, None, "   ");
+        assert!(start.router.is_none());
+    }
+
+    #[test]
+    fn invalid_relay_and_mqtt_values_are_reported() {
+        let fixture = Fixture::new();
+        let start = fixture.start(None, Some("not-an-address"), "transport-test");
+        assert_eq!(
+            start.error.as_deref(),
+            Some("Enter a relay address as hostname:port.")
+        );
+
+        let mut bad_scheme = credential();
+        bad_scheme.mqtt_url = "http://broker".to_string();
+        let start = fixture.start(Some(&bad_scheme), None, "transport-test");
+        assert_eq!(
+            start.error.as_deref(),
+            Some("Cloud MQTT URL must be mqtt:// or mqtts://")
+        );
+
+        let mut bad_port = credential();
+        bad_port.mqtt_url = "mqtt://broker:not-a-port".to_string();
+        let start = fixture.start(Some(&bad_port), None, "transport-test");
+        assert_eq!(start.error.as_deref(), Some("Cloud MQTT port is invalid"));
+
+        let mut bad_key = credential();
+        bad_key.authority_public_key = "short".to_string();
+        let start = fixture.start(Some(&bad_key), None, "transport-test");
+        assert_eq!(
+            start.error.as_deref(),
+            Some("Cloud enrollment did not contain a valid authority key")
+        );
+    }
+
+    #[test]
+    fn standalone_transport_reads_environment_credentials() {
+        let _guard = crate::test_support::env_lock();
+        std::env::set_var("WHALEREIN_HUB_MQTT_USER", "env-user");
+        std::env::set_var("WHALEREIN_HUB_MQTT_PASSWORD", "env-password");
+        std::env::set_var("WHALEREIN_HUB_ACCESS", "https://access.example.test");
+        std::env::set_var("WHALEREIN_HUB_HOST_ID", "  pinned-host  ");
+        let fixture = Fixture::new();
+        let start = fixture.start(None, Some("127.0.0.1:1883"), "transport-test");
+        std::env::remove_var("WHALEREIN_HUB_MQTT_USER");
+        std::env::remove_var("WHALEREIN_HUB_MQTT_PASSWORD");
+        std::env::remove_var("WHALEREIN_HUB_ACCESS");
+        std::env::remove_var("WHALEREIN_HUB_HOST_ID");
+        let config = start.config.expect("configured relay");
+        assert_eq!(config.username, "env-user");
+        assert_eq!(config.password, "env-password");
+        assert_eq!(config.host, "127.0.0.1");
+        assert_eq!(config.port, 1883);
+        assert_eq!(config.client_id, "whalerein-host-pinned-host");
+        assert!(config.tls.is_none());
+    }
+
+    #[test]
+    fn cloud_transport_records_route_generation_and_secure_defaults() {
+        let fixture = Fixture::new();
+        let start = fixture.start(Some(&credential()), None, "transport-test");
+        let config = start.config.expect("configured cloud relay");
+        assert_eq!(config.host, "127.0.0.1");
+        assert_eq!(config.port, 1883);
+        assert!(start.router.is_some());
+        let generation = std::fs::read_to_string(
+            fixture
+                ._dir
+                .path()
+                .join("host")
+                .join("cloud-route-generation"),
+        )
+        .unwrap();
+        assert_eq!(generation, "1\n");
+        let _ = fixture.start(Some(&credential()), None, "transport-test");
+        let generation = std::fs::read_to_string(
+            fixture
+                ._dir
+                .path()
+                .join("host")
+                .join("cloud-route-generation"),
+        )
+        .unwrap();
+        assert_eq!(generation, "2\n");
+
+        // A secure URL without an explicit port uses 8883 and native roots.
+        let mut secure = credential();
+        secure.mqtt_url = "mqtts://127.0.0.1".to_string();
+        let start = fixture.start(Some(&secure), None, "transport-test");
+        let config = start.config.expect("secure relay");
+        assert_eq!(config.port, 8883);
+        assert!(config.tls.is_some());
+    }
+
+    #[test]
+    fn a_missing_cloud_ca_is_reported_before_any_connection() {
+        let _guard = crate::test_support::env_lock();
+        let missing = std::env::temp_dir().join("whalerein-missing-mqtt-ca.pem");
+        let _ = std::fs::remove_file(&missing);
+        std::env::set_var("WHALEREIN_HUB_MQTT_CA", &missing);
+        let fixture = Fixture::new();
+        let mut secure = credential();
+        secure.mqtt_url = "mqtts://127.0.0.1:8883".to_string();
+        let start = fixture.start(Some(&secure), None, "transport-test");
+        std::env::remove_var("WHALEREIN_HUB_MQTT_CA");
+        assert_eq!(
+            start.error.as_deref(),
+            Some("Could not read the configured MQTT CA")
+        );
+    }
 
     #[test]
     fn transport_host_id_falls_back_to_installation_id() {

@@ -1364,3 +1364,206 @@ fn verbose_send_reports_confirmed_input_and_read_stages_without_changing_stdout(
     }
     assert!(!stderr.contains("Hello again"));
 }
+
+#[test]
+fn managed_profiles_reject_conflicting_selection_and_invalid_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = selected(temp.path(), "standalone");
+    let managed = |args: &[&str]| {
+        let mut command = binary();
+        command
+            .env("HOME", temp.path())
+            .env("USERPROFILE", temp.path())
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Selecting a profile twice (subcommand plus `--config`) is a usage error.
+    let twice = managed(&[
+        "--config",
+        config.to_str().unwrap(),
+        "profile",
+        "use",
+        "work",
+    ]);
+    assert_eq!(outcome(&twice, 2)["error"]["code"], "invalid_argument");
+
+    // `--environment` names a managed profile, never an existing file.
+    let environment = managed(&[
+        "--config",
+        config.to_str().unwrap(),
+        "login",
+        "--environment",
+        "local",
+    ]);
+    assert_eq!(
+        outcome(&environment, 2)["error"]["code"],
+        "invalid_argument"
+    );
+
+    // A name that is not a managed profile identifier never reaches a client.
+    let invalid = managed(&["--profile", "Bad_Name", "status"]);
+    assert_eq!(outcome(&invalid, 2)["error"]["code"], "invalid_argument");
+
+    // A fresh named profile is composed before the sign-in attempt. The built-in
+    // local environment then rejects this machine's missing mkcert root, which
+    // still proves the managed profile path was created rather than reused.
+    let login = managed(&["login", "--environment", "local"]);
+    let value = outcome(&login, 2);
+    assert_eq!(value["error"]["code"], "invalid_configuration");
+    assert!(value["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("profiles/local/config.toml"));
+}
+
+#[test]
+fn a_missing_named_profile_reports_the_required_sign_in() {
+    let temp = tempfile::tempdir().unwrap();
+    let managed = |args: &[&str]| {
+        let mut command = binary();
+        command
+            .env("HOME", temp.path())
+            .env("USERPROFILE", temp.path())
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // A command that needs a Host cannot run without a signed-in profile.
+    let blocked = managed(&["--profile", "work", "session", "list"]);
+    let value = outcome(&blocked, 4);
+    assert_eq!(value["error"]["code"], "authentication_required");
+    assert!(value["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("whalerein login"));
+    assert!(!temp
+        .path()
+        .join(".whalerein/profiles/work/config.toml")
+        .exists());
+
+    // `status` is readable without signing in and names the same next step.
+    let status = managed(&["--profile", "work", "status"]);
+    let value = outcome(&status, 0);
+    assert_eq!(value["data"]["account_state"], "signed_out");
+}
+
+#[test]
+fn an_unreadable_active_profile_pointer_is_a_configuration_error() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(temp.path().join(".whalerein/active-profile")).unwrap();
+    let mut command = binary();
+    let result = command
+        .env("HOME", temp.path())
+        .env("USERPROFILE", temp.path())
+        .arg("--json")
+        .arg("status")
+        .output()
+        .unwrap();
+    assert_eq!(
+        outcome(&result, 2)["error"]["code"],
+        "invalid_configuration"
+    );
+}
+
+#[test]
+fn usage_errors_name_the_grammar_without_echoing_arguments() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = selected(temp.path(), "standalone");
+    let usage = |args: &[&str]| {
+        let mut command = binary();
+        command
+            .arg("--config")
+            .arg(&config)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // A bare invocation prints help instead of an error message.
+    let bare = usage(&[]);
+    assert_eq!(bare.status.code(), Some(2), "{bare:?}");
+    assert!(String::from_utf8_lossy(&bare.stderr).contains("Usage:"));
+
+    let missing = usage(&["session", "send"]);
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("Missing required arguments"));
+
+    let invalid = usage(&["session", "list", "--limit", "0"]);
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("Invalid argument value."));
+
+    let unknown = usage(&["session", "list", "--nope"]);
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("Unknown argument."));
+
+    let suggestion = usage(&["sesion", "list"]);
+    let stderr = String::from_utf8_lossy(&suggestion.stderr).to_string();
+    assert!(stderr.contains("Unknown command."), "{stderr}");
+    assert!(stderr.contains("Did you mean"), "{stderr}");
+}
+
+#[test]
+fn selecting_a_profile_that_does_not_exist_names_the_login_command() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut command = binary();
+    let result = command
+        .env("HOME", temp.path())
+        .env("USERPROFILE", temp.path())
+        .arg("--json")
+        .args(["profile", "use", "missing"])
+        .output()
+        .unwrap();
+    let value = outcome(&result, 3);
+    assert_eq!(value["error"]["code"], "not_found");
+    assert!(value["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Create it with `whalerein login --profile NAME --environment ENV`."));
+    assert!(!temp
+        .path()
+        .join(".whalerein/profiles/missing/config.toml")
+        .exists());
+}
+
+#[test]
+fn an_invitation_from_stdin_is_bounded_and_never_empty() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = selected(temp.path(), "standalone");
+    let connect = || {
+        let mut command = invocation(&config);
+        command.args(["--yes", "host", "connect", "--invite-stdin"]);
+        command
+    };
+
+    // Empty standard input is a usage error, not a pairing attempt.
+    let empty = connect().stdin(Stdio::null()).output().unwrap();
+    let value = outcome(&empty, 2);
+    assert_eq!(value["error"]["code"], "invalid_argument");
+    assert!(value["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("standard input did not contain a pairing URI"));
+
+    // An oversized invitation is rejected before parsing.
+    let oversized = connect()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut oversized = oversized;
+    oversized
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&vec![b'a'; 16 * 1024 + 1])
+        .unwrap();
+    let result = oversized.wait_with_output().unwrap();
+    let value = outcome(&result, 2);
+    assert_eq!(value["error"]["code"], "invalid_argument");
+    assert!(value["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("invitation exceeds the input limit"));
+}

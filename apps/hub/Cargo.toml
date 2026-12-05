@@ -11,9 +11,15 @@ publish = false
 tauri-build = { version = "2", features = [] }
 
 [dev-dependencies]
+tauri = { version = "2", features = ["test"] }
 whalerein-hub = { path = "../../host/hub", features = ["test-support"] }
 tokio = { workspace = true, features = ["io-util", "net"] }
 tempfile = { workspace = true }
+
+[features]
+default = []
+# Local-only browser/Keychain/Access acceptance probe (`#[ignore]` by default).
+cloud-e2e = []
 
 [dependencies]
 zeroize = "=1.9.1"

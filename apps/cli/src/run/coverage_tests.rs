@@ -46,6 +46,17 @@ impl Fixture {
         self.run_with_interrupt(args, std::future::pending()).await
     }
 
+    /// Run without `--json` so human-only rendering paths are exercised.
+    pub(super) async fn run_text(&self, args: &[&str]) -> CliOutcome {
+        let cli = Cli::try_parse_from(
+            ["whalerein", "--config", self.config.to_str().unwrap()]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+        .unwrap();
+        run_test_cli(cli, self.secrets.clone(), std::future::pending()).await
+    }
+
     pub(super) async fn run_with_interrupt(
         &self,
         args: &[&str],

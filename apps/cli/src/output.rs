@@ -2516,3 +2516,6 @@ mod block_preview_tests;
 
 #[cfg(test)]
 mod history_output_tests;
+
+#[cfg(test)]
+mod coverage_tests;

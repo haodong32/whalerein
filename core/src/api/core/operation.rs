@@ -726,6 +726,89 @@ mod tests {
         (directory, path, core, access, secrets)
     }
 
+    #[test]
+    fn operation_directory_failures_are_reported_not_treated_as_empty() {
+        let directory = tempfile::tempdir().unwrap();
+        let (core, _) = crate::api::core::test_support::core(directory.path());
+        std::fs::write(core.operation_dir(), b"not a directory").unwrap();
+        assert!(matches!(
+            core.send_operations(),
+            Err(CoreError::Config(message)) if message.contains("could not list send operations")
+        ));
+    }
+
+    #[tokio::test]
+    async fn default_host_record_rejects_malformed_or_unreadable_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let (core, _) = crate::api::core::test_support::core(directory.path());
+        assert_eq!(core.default_host().unwrap(), None);
+        let path = directory.path().join(DEFAULT_HOST);
+        std::fs::write(&path, b"{not a host").unwrap();
+        assert!(matches!(
+            core.default_host(),
+            Err(CoreError::Config(message)) if message.contains("invalid")
+        ));
+        std::fs::write(&path, b"\"\"").unwrap();
+        assert!(matches!(
+            core.default_host(),
+            Err(CoreError::Config(message)) if message.contains("invalid")
+        ));
+        std::fs::write(&path, b"\"host-1\"").unwrap();
+        assert_eq!(core.default_host().unwrap().as_deref(), Some("host-1"));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(
+            core.default_host(),
+            Err(CoreError::Config(message)) if message.contains("could not read")
+        ));
+    }
+
+    #[tokio::test]
+    async fn send_operation_records_validate_identity_and_content() {
+        let (_directory, _path, core, _access, _secrets) = paired_instance().await;
+        let target = core.operation_session_key(None, "session-1").await.unwrap();
+        let id = Core::new_command_id();
+        assert!(matches!(
+            core.send_record_path("short"),
+            Err(CoreError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            core.send_operation(&id),
+            Err(CoreError::NotFound(_))
+        ));
+        let path = core.send_record_path(&id).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"{not json").unwrap();
+        assert!(matches!(
+            core.send_operation(&id),
+            Err(CoreError::Config(message)) if message.contains("invalid operation record")
+        ));
+
+        let record = SendRecord {
+            outcome: SendOperation {
+                operation_id: Core::new_command_id(),
+                target,
+                receipt: None,
+            },
+            device_id: "device".into(),
+            access_url: "https://access.test".into(),
+            host_fingerprint: "fingerprint".into(),
+            intent: "intent".into(),
+        };
+        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert!(matches!(
+            core.send_operation(&id),
+            Err(CoreError::Conflict(message)) if message.contains("identity")
+        ));
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(core.operation_dir().join("not-an-operation.json"), b"{}").unwrap();
+        assert!(matches!(
+            core.send_operations(),
+            Err(CoreError::InvalidInput(_))
+        ));
+    }
+
     #[tokio::test]
     async fn operation_recovers_original_send_after_lost_receipt() {
         let (_directory, path, core, access, secrets) = paired_instance().await;

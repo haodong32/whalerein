@@ -202,3 +202,130 @@ pub(crate) fn validate_message(message: &whalerein_proto::ConversationMessage) -
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use whalerein_proto::{ContentBlock, MessageRole, TextContent};
+
+    fn message(id: &str) -> whalerein_proto::ConversationMessage {
+        whalerein_proto::ConversationMessage {
+            message_id: id.into(),
+            role: MessageRole::Assistant as i32,
+            blocks: vec![ContentBlock {
+                block_id: "text".into(),
+                content: Some(whalerein_proto::content_block::Content::Text(TextContent {
+                    text: "fixture".into(),
+                })),
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn batch() -> HistoryBatch {
+        HistoryBatch {
+            from_cursor: "1".into(),
+            to_cursor: "2".into(),
+            batch_id: "batch".into(),
+            projection_id: "projection".into(),
+            changes: vec![MessageUpsert {
+                message: Some(message("message")),
+                ..Default::default()
+            }],
+        }
+    }
+
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn history_batch_validation_rejects_each_invalid_interval_field() {
+        validate_batch(&batch()).unwrap();
+        let cases: Vec<(&str, Box<dyn Fn(&mut HistoryBatch)>)> = vec![
+            (
+                "invalid history interval",
+                Box::new(|b| b.from_cursor.clear()),
+            ),
+            (
+                "invalid history interval",
+                Box::new(|b| b.to_cursor.clear()),
+            ),
+            (
+                "invalid history interval",
+                Box::new(|b| b.from_cursor = "x".repeat(4097)),
+            ),
+            (
+                "invalid history interval",
+                Box::new(|b| b.to_cursor = "x".repeat(4097)),
+            ),
+            ("invalid history interval", Box::new(|b| b.batch_id.clear())),
+            (
+                "invalid history interval",
+                Box::new(|b| b.batch_id = "x".repeat(129)),
+            ),
+            (
+                "invalid history interval",
+                Box::new(|b| b.projection_id.clear()),
+            ),
+            (
+                "invalid history interval",
+                Box::new(|b| b.projection_id = "x".repeat(129)),
+            ),
+            (
+                "invalid history interval",
+                Box::new(|b| b.to_cursor = b.from_cursor.clone()),
+            ),
+            ("missing message", Box::new(|b| b.changes[0].message = None)),
+        ];
+        for (expected, mutate) in cases {
+            let mut batch = batch();
+            mutate(&mut batch);
+            let error = validate_batch(&batch).unwrap_err();
+            assert!(
+                matches!(&error, CoreError::Security(message) if message.contains(expected)),
+                "{expected}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn canonical_message_validation_rejects_identity_and_block_errors() {
+        validate_message(&message("message")).unwrap();
+        let cases: Vec<(&str, Box<dyn Fn(&mut whalerein_proto::ConversationMessage)>)> = vec![
+            (
+                "invalid normalized message",
+                Box::new(|m| m.message_id.clear()),
+            ),
+            (
+                "invalid normalized message",
+                Box::new(|m| m.message_id = "x".repeat(513)),
+            ),
+            ("invalid normalized message", Box::new(|m| m.role = 0)),
+            (
+                "invalid normalized message",
+                Box::new(|m| m.blocks[0].block_id.clear()),
+            ),
+            (
+                "invalid normalized message",
+                Box::new(|m| m.blocks[0].content = None),
+            ),
+            (
+                "invalid tool activity identity",
+                Box::new(|m| {
+                    m.blocks[0].content =
+                        Some(whalerein_proto::content_block::Content::ToolActivity(
+                            whalerein_proto::ToolActivity::default(),
+                        ));
+                }),
+            ),
+        ];
+        for (expected, mutate) in cases {
+            let mut message = message("message");
+            mutate(&mut message);
+            let error = validate_message(&message).unwrap_err();
+            assert!(
+                matches!(&error, CoreError::Security(text) if text.contains(expected)),
+                "{expected}: {error:?}"
+            );
+        }
+    }
+}

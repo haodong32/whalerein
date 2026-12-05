@@ -354,3 +354,327 @@ impl Default for ProductRegistry {
         Self::new()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use whalerein_hub::{AgentCandidate, EndpointRef};
+
+    fn source(
+        product: &str,
+        store: StoreKind,
+        install: InstallState,
+        live: bool,
+    ) -> DiscoveredSource {
+        DiscoveredSource {
+            product_key: product.to_string(),
+            can_start: false,
+            candidate: AgentCandidate {
+                product: product.to_string(),
+                agent_key: format!("{product}-agent"),
+                profile: "web".to_string(),
+                locator: None,
+                display_hint: "Web".to_string(),
+                instance_id: None,
+                registration_key: format!("{product}-registration"),
+                label: format!("{product} · web"),
+                endpoint: EndpointRef {
+                    fingerprint: "fingerprint".to_string(),
+                    descriptor: String::new(),
+                },
+                store,
+                install,
+                live,
+            },
+        }
+    }
+
+    fn row() -> SourceView {
+        SourceView {
+            id: "row".to_string(),
+            product: "dsh".to_string(),
+            label: "DSH".to_string(),
+            agent_id: None,
+            profile: None,
+            clients: 0,
+            conflict: false,
+            status: "off".to_string(),
+            remote_enabled: false,
+            can_toggle: false,
+            read_only: false,
+            detail: None,
+            capabilities: Vec::new(),
+            app_server: None,
+        }
+    }
+
+    fn dsh_adapter() -> Arc<whalerein_hub_dsh::DshAdapter> {
+        let home = tempfile::tempdir().unwrap().keep();
+        let bundle = tempfile::tempdir().unwrap().keep();
+        Arc::new(
+            whalerein_hub_dsh::DshAdapter::new(
+                whalerein_hub_dsh::DshConfig::new(bundle).with_dsh_home(home),
+            )
+            .expect("dsh adapter"),
+        )
+    }
+
+    #[test]
+    fn dsh_states_cover_every_install_shape() {
+        let dsh = DshProduct::new(None);
+        let ready = dsh.candidate_state(&InstallState::Installed, true);
+        assert_eq!(ready.status, SourceStatus::Off);
+        assert!(ready.can_toggle);
+        let restart = dsh.candidate_state(&InstallState::Installed, false);
+        assert_eq!(restart.status, SourceStatus::NeedsRestart);
+        assert_eq!(restart.detail, Some(dsh.restart_detail()));
+        assert!(dsh.restart_detail().contains("DSH profile"));
+        assert!(dsh.requires_live_discovery());
+        assert_eq!(dsh.product_key(), "dsh");
+        assert_eq!(dsh.setup_menu(), ("share", "Install plugin…"));
+        for (install, status, toggle) in [
+            (
+                InstallState::InstalledWithoutPlugin,
+                SourceStatus::NeedsSetup,
+                true,
+            ),
+            (InstallState::Unsupported, SourceStatus::Unsupported, false),
+            (InstallState::NotInstalled, SourceStatus::Unsupported, false),
+        ] {
+            let state = dsh.candidate_state(&install, false);
+            assert_eq!(state.status, status, "{install:?}");
+            assert_eq!(state.can_toggle, toggle, "{install:?}");
+            assert!(!state.remote_enabled);
+        }
+    }
+
+    #[test]
+    fn dsh_owner_rows_prefer_the_durable_agent_key() {
+        let dsh = DshProduct::new(None);
+        let mut candidate = source("dsh", StoreKind::Isolated, InstallState::Installed, true);
+        assert_eq!(dsh.owner_row_id(&candidate), "dsh-profile:dsh-agent");
+        candidate.candidate.agent_key.clear();
+        assert_eq!(dsh.owner_row_id(&candidate), "dsh-registration");
+        assert!(!dsh.is_read_only(&candidate));
+        assert!(dsh.detail_override(&off_state(), &candidate).is_none());
+    }
+
+    #[test]
+    fn codex_states_and_read_only_shared_profiles() {
+        let codex = CodexProduct;
+        assert_eq!(codex.product_key(), "codex");
+        assert_eq!(codex.setup_menu(), ("connect", "Connect…"));
+        let isolated = source("codex", StoreKind::Isolated, InstallState::Installed, true);
+        let shared = source(
+            "codex",
+            StoreKind::Shared {
+                store_id: "store".to_string(),
+                opt_in: true,
+            },
+            InstallState::Installed,
+            false,
+        );
+        assert!(!codex.is_read_only(&isolated));
+        assert!(codex.is_read_only(&shared));
+
+        let running = codex.candidate_state(&InstallState::Installed, true);
+        assert_eq!(running.status, SourceStatus::Off);
+        assert!(running.can_toggle);
+        let dormant = codex.candidate_state(&InstallState::Installed, false);
+        assert_eq!(dormant.status, SourceStatus::NotRunning);
+        assert_eq!(
+            codex.detail_override(&dormant, &shared).as_deref(),
+            Some("Select Connect Codex to set up a shared App Server.")
+        );
+        assert_eq!(codex.detail_override(&dormant, &isolated), None);
+        assert_eq!(codex.detail_override(&running, &shared), None);
+        for install in [InstallState::NotInstalled, InstallState::Unsupported] {
+            let state = codex.candidate_state(&install, false);
+            assert_eq!(state.status, SourceStatus::NeedsSetup);
+            assert!(!state.can_toggle);
+        }
+        let plugin_missing = codex.candidate_state(&InstallState::InstalledWithoutPlugin, true);
+        assert_eq!(plugin_missing.status, SourceStatus::Unsupported);
+        assert_eq!(
+            plugin_missing.detail,
+            Some("This Codex installation is not supported.")
+        );
+        assert!(!codex.requires_live_discovery());
+        assert!(!codex.is_read_only(&isolated));
+    }
+
+    #[test]
+    fn registry_projects_known_and_unknown_products() {
+        let registry = ProductRegistry::new();
+        let codex = source("codex", StoreKind::Isolated, InstallState::Installed, true);
+        let unknown = source("other", StoreKind::Isolated, InstallState::Installed, true);
+        assert_eq!(registry.get("codex").unwrap().product_key(), "codex");
+        assert!(registry.get("missing").is_none());
+        assert!(registry.requires_live_discovery("dsh"));
+        assert!(!registry.requires_live_discovery("codex"));
+        assert!(!registry.requires_live_discovery("missing"));
+        assert_eq!(registry.owner_row_id(&codex), "codex-registration");
+        assert_eq!(registry.owner_row_id(&unknown), "other-registration");
+        assert!(!registry.is_read_only(&codex));
+        assert!(!registry.is_read_only(&unknown));
+        assert_eq!(
+            registry
+                .candidate_state("missing", &InstallState::Installed, true)
+                .detail,
+            Some("This agent type is not supported yet.")
+        );
+        assert_eq!(
+            registry.restart_detail("missing"),
+            "Quit and reopen this agent to finish setup. Restarting WhaleRein Hub is not enough."
+        );
+        assert!(registry.restart_detail("dsh").contains("DSH profile"));
+
+        let state = registered_state_for_test(SourceStatus::NotRunning, false);
+        assert_eq!(
+            registry.detail_for(&state, None),
+            Some("Start this agent first.".to_string())
+        );
+        assert_eq!(
+            registry.detail_for(&state, Some(&codex)),
+            Some("Start this agent first.".to_string())
+        );
+        let shared = source(
+            "codex",
+            StoreKind::Shared {
+                store_id: "store".to_string(),
+                opt_in: true,
+            },
+            InstallState::Installed,
+            false,
+        );
+        assert_eq!(
+            registry.detail_for(&state, Some(&shared)),
+            Some("Select Connect Codex to set up a shared App Server.".to_string())
+        );
+        assert_eq!(
+            registry.detail_for(&state, Some(&unknown)),
+            Some("Start this agent first.".to_string())
+        );
+    }
+
+    fn registered_state_for_test(status: SourceStatus, remote_enabled: bool) -> SourceState {
+        SourceState {
+            status,
+            remote_enabled,
+            can_toggle: false,
+            detail: Some("Start this agent first."),
+        }
+    }
+
+    #[test]
+    fn registry_installs_and_clears_the_dsh_adapter() {
+        let registry = ProductRegistry::new();
+        assert!(registry.dsh().is_none());
+        let adapter = dsh_adapter();
+        registry.set_dsh(Some(Arc::clone(&adapter)));
+        assert!(registry.dsh().is_some());
+        registry.set_dsh(None);
+        assert!(registry.dsh().is_none());
+        assert_eq!(
+            ProductRegistry::default().get("dsh").unwrap().product_key(),
+            "dsh"
+        );
+    }
+
+    #[tokio::test]
+    async fn dsh_adapter_paths_degrade_without_a_bundle() {
+        let dsh = DshProduct::new(None);
+        let candidate = source("dsh", StoreKind::Isolated, InstallState::Installed, true);
+        assert!(dsh.check_ready_to_enable(&candidate).await.is_ok());
+        assert!(matches!(
+            dsh.prepare_for_enable(&candidate).await,
+            SetupPreparation::Ready
+        ));
+        let not_installed = source(
+            "dsh",
+            StoreKind::Isolated,
+            InstallState::InstalledWithoutPlugin,
+            true,
+        );
+        assert!(matches!(
+            dsh.prepare_for_enable(&not_installed).await,
+            SetupPreparation::Failed(detail) if detail.contains("not available in this build")
+        ));
+
+        let dsh = DshProduct::new(Some(dsh_adapter()));
+        let mut row = row();
+        let mut rows: Vec<(&DiscoveredSource, &mut SourceView)> = vec![(&candidate, &mut row)];
+        dsh.enrich_rows(&mut rows).await;
+        assert_eq!(row.app_server, None);
+        assert!(!row.can_toggle);
+        assert!(dsh.check_ready_to_enable(&candidate).await.is_ok());
+        assert!(matches!(
+            dsh.prepare_for_enable(&not_installed).await,
+            SetupPreparation::Failed(detail) if detail.contains("profile is unavailable")
+        ));
+        let mut rows: Vec<(&DiscoveredSource, &mut SourceView)> = Vec::new();
+        dsh.enrich_rows(&mut rows).await;
+    }
+}
+
+#[cfg(test)]
+mod default_extension_tests {
+    use super::*;
+    use whalerein_hub::{AgentCandidate, EndpointRef};
+
+    struct Minimal;
+
+    #[async_trait]
+    impl ProductExtension for Minimal {
+        fn product_key(&self) -> &'static str {
+            "minimal"
+        }
+
+        fn candidate_state(&self, _install: &InstallState, _live: bool) -> SourceState {
+            off_state()
+        }
+    }
+
+    fn source() -> DiscoveredSource {
+        DiscoveredSource {
+            product_key: "minimal".to_string(),
+            can_start: false,
+            candidate: AgentCandidate {
+                product: "minimal".to_string(),
+                agent_key: "agent".to_string(),
+                profile: "web".to_string(),
+                locator: None,
+                display_hint: "Web".to_string(),
+                instance_id: None,
+                registration_key: "registration".to_string(),
+                label: "Minimal".to_string(),
+                endpoint: EndpointRef {
+                    fingerprint: "fingerprint".to_string(),
+                    descriptor: String::new(),
+                },
+                store: StoreKind::Isolated,
+                install: InstallState::Installed,
+                live: true,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn extension_defaults_are_conservative() {
+        let extension = Minimal;
+        let source = source();
+        assert_eq!(extension.setup_menu(), ("share", "Install plugin…"));
+        assert_eq!(extension.owner_row_id(&source), "registration");
+        assert!(!extension.is_read_only(&source));
+        assert!(extension.detail_override(&off_state(), &source).is_none());
+        assert!(extension.restart_detail().contains("Quit and reopen"));
+        assert!(!extension.requires_live_discovery());
+        let mut rows: Vec<(&DiscoveredSource, &mut SourceView)> = Vec::new();
+        extension.enrich_rows(&mut rows).await;
+        assert!(extension.check_ready_to_enable(&source).await.is_ok());
+        assert!(matches!(
+            extension.prepare_for_enable(&source).await,
+            SetupPreparation::Ready
+        ));
+    }
+}

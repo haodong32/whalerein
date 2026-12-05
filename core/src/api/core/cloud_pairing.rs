@@ -990,6 +990,145 @@ mod tests {
     use super::*;
     use crate::api::instance::AccountScope;
 
+    fn pairing_operation(core: &Core, host: &str) -> CloudPairing {
+        let lock = core.identity_lock().unwrap();
+        let identity = core.device_identity_locked(&lock).unwrap();
+        CloudPairing {
+            id: Core::new_command_id(),
+            host: host.into(),
+            session_id: None,
+            device: identity.device_id.clone(),
+            device_public_key: identity.key.public_key().to_vec(),
+            ephemeral_seed: crate::util::random_bytes(32).try_into().unwrap(),
+            device_nonce: crate::util::random_id(16),
+            device_token: URL_SAFE_NO_PAD.encode(crate::util::random_bytes(32)),
+            marker: None,
+            epoch: None,
+            route: None,
+            finish: None,
+        }
+    }
+
+    fn cloud_core(directory: &tempfile::TempDir) -> Core {
+        let path = directory.path().join("client.toml");
+        Core::write_config(
+            &path,
+            &ClientConfig::new(ClientService::WhaleReinCloud, "instance"),
+        )
+        .unwrap();
+        let core = Core::open(&path, Arc::new(crate::api::MemorySecretStore::new())).unwrap();
+        core.ensure_instance_state().unwrap();
+        core
+    }
+
+    #[test]
+    fn pending_pairing_index_round_trips_fences_and_rejects_corruption() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = cloud_core(&directory);
+        assert_eq!(core.pending_cloud_pairings().unwrap(), Vec::new());
+        assert!(core.pending_cloud_pairing().unwrap().is_none());
+
+        let first = pairing_operation(&core, "host-a");
+        core.save_pending_cloud_pairing(&first).unwrap();
+        assert_eq!(
+            core.pending_cloud_pairings().unwrap(),
+            vec![(first.id.clone(), "host-a".into())]
+        );
+        assert_eq!(
+            core.pending_cloud_pairing().unwrap(),
+            Some((first.id.clone(), "host-a".into()))
+        );
+        assert!(core.has_cloud_pairing_operation(&first.id).unwrap());
+        assert!(!core.has_cloud_pairing_operation("bad-id").unwrap());
+
+        let duplicate = pairing_operation(&core, "host-a");
+        assert!(matches!(
+            core.save_pending_cloud_pairing(&duplicate),
+            Err(CoreError::Conflict(_))
+        ));
+        let mut moved = first.clone();
+        moved.host = "host-b".into();
+        assert!(matches!(
+            core.update_pending_cloud_pairing(&moved),
+            Err(CoreError::PairingFenced)
+        ));
+        core.update_pending_cloud_pairing(&first).unwrap();
+
+        let second = pairing_operation(&core, "host-b");
+        core.save_pending_cloud_pairing(&second).unwrap();
+        core.clear_pending_cloud_pairing("host-missing").unwrap();
+        assert_eq!(
+            core.pending_cloud_pairings().unwrap(),
+            vec![
+                (first.id.clone(), "host-a".into()),
+                (second.id.clone(), "host-b".into())
+            ]
+        );
+        core.clear_pending_cloud_pairing("host-a").unwrap();
+        assert_eq!(
+            core.pending_cloud_pairings().unwrap(),
+            vec![(second.id, "host-b".into())]
+        );
+
+        let index = core.data_dir().join(HOST_PAIRING_INDEX);
+        for corrupt in [b"{".as_slice(), b"[]".as_slice()] {
+            std::fs::write(&index, corrupt).unwrap();
+            assert!(matches!(
+                core.pending_cloud_pairings(),
+                Err(CoreError::Security(message)) if message.contains("index is invalid")
+            ));
+        }
+    }
+
+    #[test]
+    fn legacy_pairing_material_migrates_into_the_index() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = cloud_core(&directory);
+        let legacy = pairing_operation(&core, "legacy-host");
+        core.save_cloud_pairing(ACTIVE_PAIRING, &legacy).unwrap();
+        assert_eq!(
+            core.pending_cloud_pairings().unwrap(),
+            vec![(legacy.id.clone(), "legacy-host".into())]
+        );
+
+        let fresh = pairing_operation(&core, "fresh-host");
+        core.save_pending_cloud_pairing(&fresh).unwrap();
+        assert!(core.data_dir().join(HOST_PAIRING_INDEX).is_file());
+        assert_eq!(core.options.secrets.load(ACTIVE_PAIRING).unwrap(), None);
+        assert_eq!(
+            core.pending_cloud_pairings().unwrap(),
+            vec![
+                (fresh.id.clone(), "fresh-host".into()),
+                (legacy.id, "legacy-host".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn pending_pairing_index_write_failure_is_reported() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = cloud_core(&directory);
+        let index = core.data_dir().join(HOST_PAIRING_INDEX);
+        std::fs::create_dir(&index).unwrap();
+        let operation = pairing_operation(&core, "host-a");
+        let error = core.save_pending_cloud_pairing(&operation).unwrap_err();
+        assert!(matches!(
+            &error,
+            CoreError::Config(message) if message.contains("index is unavailable")
+        ));
+        std::fs::remove_dir(&index).unwrap();
+        let error = {
+            crate::configuration::writer::FAULT.with(|fault| {
+                fault.set(1);
+                let result = core.save_pending_cloud_pairing(&operation);
+                fault.set(0);
+                result
+            })
+        }
+        .unwrap_err();
+        assert!(matches!(error, CoreError::Configuration(_)));
+    }
+
     #[tokio::test]
     async fn cloud_ready_grant_reuse_checks_scope_without_new_pairing() {
         use crate::api::{test_support::FakeAccess, MemorySecretStore};

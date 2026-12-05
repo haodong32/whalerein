@@ -247,3 +247,34 @@ impl Core {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_state_projects_each_pending_input_kind() {
+        let state = wait_state(SessionWaitState {
+            active: true,
+            running: true,
+            queue_available: true,
+            pending_input: vec![
+                InputKind::InputApproval as i32,
+                InputKind::InputQuestion as i32,
+                InputKind::InputOther as i32,
+            ],
+        })
+        .unwrap();
+        assert!(state.active && state.running && state.queue_available);
+        assert_eq!(
+            state.pending_input,
+            vec![WaitInput::Approval, WaitInput::Question, WaitInput::Other]
+        );
+        let invalid = wait_state(SessionWaitState {
+            pending_input: vec![99],
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(matches!(invalid, CoreError::Internal(_)));
+    }
+}

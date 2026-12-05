@@ -159,6 +159,44 @@ fn is_client_command(executable: &str, command: &str) -> bool {
     !command.contains(" --version") && !command.contains(" --help")
 }
 
+/// Reasons a restart must not run. The order matches the historical checks:
+/// socket, Desktop installation, then a busy Terminal client.
+#[cfg(any(target_os = "macos", test))]
+fn restart_preflight(
+    client: Client,
+    custom_socket: bool,
+    desktop_installed: bool,
+    cli_running: bool,
+) -> Option<&'static str> {
+    if custom_socket {
+        return Some("Start your custom App Server socket in Terminal first.");
+    }
+    if matches!(client, Client::Desktop) && !desktop_installed {
+        return Some("Codex Desktop is not installed at the standard application path.");
+    }
+    if matches!(client, Client::Cli) && cli_running {
+        return Some("Finish the current task and exit Codex in its terminal, then confirm again.");
+    }
+    None
+}
+
+/// The shell script opened in Terminal for a confirmed CLI restart.
+#[cfg(any(target_os = "macos", test))]
+fn terminal_command_script(
+    binary: &Path,
+    profile: &Path,
+    socket: &Path,
+    command_file: &Path,
+) -> String {
+    format!(
+        "#!/bin/sh\n/bin/rm -f -- {}\nexec env CODEX_HOME={} {} --remote {}",
+        quote(&command_file.to_string_lossy()),
+        quote(&profile.to_string_lossy()),
+        quote(&binary.to_string_lossy()),
+        quote(&format!("unix://{}", socket.display())),
+    )
+}
+
 /// Execute only an owner-confirmed launch, using the native CLI's own
 /// idempotent daemon command. Hub's background discovery never calls this.
 pub(crate) async fn restart(
@@ -168,21 +206,20 @@ pub(crate) async fn restart(
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        if socket != default_socket(&profile) {
-            return Err("Start your custom App Server socket in Terminal first.".into());
-        }
-        if matches!(client, Client::Desktop) && !Path::new(DESKTOP_BINARY).is_file() {
-            return Err("Codex Desktop is not installed at the standard application path.".into());
-        }
-        if matches!(client, Client::Cli)
-            && tokio::task::spawn_blocking(|| has_codex_client(true))
+        let cli_running = if matches!(client, Client::Cli) {
+            tokio::task::spawn_blocking(|| has_codex_client(true))
                 .await
                 .map_err(|_| "Could not check running Codex terminals.")?
-        {
-            return Err(
-                "Finish the current task and exit Codex in its terminal, then confirm again."
-                    .into(),
-            );
+        } else {
+            false
+        };
+        if let Some(error) = restart_preflight(
+            client,
+            socket != default_socket(&profile),
+            Path::new(DESKTOP_BINARY).is_file(),
+            cli_running,
+        ) {
+            return Err(error.into());
         }
         let binary = codex_binary();
         // Prepare the shared service before asking Desktop to exit.
@@ -299,16 +336,8 @@ async fn open_cli_in_terminal(binary: &Path, profile: &Path, socket: &Path) -> R
         .suffix(".command")
         .tempfile()
         .map_err(|_| "Could not prepare the Codex Terminal launch.")?;
-    let command_file = quote(&file.path().to_string_lossy());
-    writeln!(
-        file,
-        "#!/bin/sh\n/bin/rm -f -- {}\nexec env CODEX_HOME={} {} --remote {}",
-        command_file,
-        quote(&profile.to_string_lossy()),
-        quote(&binary.to_string_lossy()),
-        quote(&format!("unix://{}", socket.display())),
-    )
-    .map_err(|_| "Could not write the Codex Terminal launch.")?;
+    let script = terminal_command_script(binary, profile, socket, file.path());
+    writeln!(file, "{script}").map_err(|_| "Could not write the Codex Terminal launch.")?;
     file.as_file()
         .set_permissions(std::fs::Permissions::from_mode(0o700))
         .map_err(|_| "Could not secure the Codex Terminal launch.")?;
@@ -373,5 +402,333 @@ mod tests {
             "/usr/local/bin/codex",
             "codex --version"
         ));
+    }
+}
+
+#[cfg(test)]
+mod deeper_tests {
+    use super::*;
+
+    #[test]
+    fn instructions_use_the_configured_binary_when_it_is_an_absolute_file() {
+        let _guard = crate::test_support::env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("codex");
+        std::fs::write(&binary, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::env::set_var("WHALEREIN_CODEX_BINARY", &binary);
+        let profile = Path::new("/tmp/profile");
+        let socket = default_socket(profile);
+        let rendered = instructions(profile, &socket);
+        assert!(rendered
+            .cli_command
+            .contains(&format!("'{}'", binary.display())));
+        assert!(rendered.cli_command.contains("app-server daemon start &&"));
+        assert_eq!(rendered.server_command, None);
+        assert_eq!(
+            rendered.desktop_command.is_some(),
+            cfg!(target_os = "macos") && Path::new(DESKTOP_BINARY).is_file()
+        );
+
+        // A relative path is never trusted as an executable override.
+        std::env::set_var("WHALEREIN_CODEX_BINARY", "codex-relative");
+        let fallback = instructions(profile, &socket);
+        assert!(!fallback.cli_command.contains("codex-relative"));
+        // A missing absolute path is ignored as well.
+        std::env::set_var("WHALEREIN_CODEX_BINARY", dir.path().join("absent"));
+        let fallback = instructions(profile, &socket);
+        assert!(!fallback.cli_command.contains("absent"));
+        std::env::remove_var("WHALEREIN_CODEX_BINARY");
+    }
+
+    #[test]
+    fn instructions_fall_back_to_a_discovered_or_bare_binary() {
+        let _guard = crate::test_support::env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("WHALEREIN_CODEX_BINARY", dir.path().join("missing-codex"));
+        let profile = Path::new("/tmp/profile");
+        let rendered = instructions(profile, &default_socket(profile));
+        std::env::remove_var("WHALEREIN_CODEX_BINARY");
+        assert!(rendered.cli_command.contains("env CODEX_HOME="));
+        // The fallback resolves an installed CLI or the bare command name.
+        assert!(
+            rendered.cli_command.contains("'codex'") || rendered.cli_command.contains("/codex'"),
+            "{}",
+            rendered.cli_command
+        );
+    }
+
+    #[test]
+    fn client_detection_ignores_servers_versions_and_help() {
+        let desktop = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex";
+        assert!(!is_client_command(desktop, ""));
+        assert!(!is_client_command(desktop, "codex app-server daemon start"));
+        assert!(!is_client_command(
+            desktop,
+            "codex app-server --listen ws://127.0.0.1:1"
+        ));
+        assert!(is_client_command(
+            "/usr/local/bin/codex",
+            "codex exec \"hello\""
+        ));
+        assert!(!is_client_command("/usr/local/bin/codex", "codex --help"));
+        assert!(!is_client_command(
+            "/usr/local/bin/codex",
+            "codex --version"
+        ));
+        // Non-Desktop clients attached to a shared server are not restarted.
+        assert!(!is_client_command(
+            "/usr/local/bin/codex",
+            "codex app-server --listen stdio://"
+        ));
+    }
+
+    #[test]
+    fn running_client_detection_returns_a_boolean_without_panicking() {
+        let _ = user_codex_is_running();
+        let _ = has_codex_client(true);
+    }
+
+    #[test]
+    fn restart_preflight_orders_socket_desktop_and_busy_terminal_checks() {
+        assert_eq!(
+            restart_preflight(Client::Cli, true, true, true),
+            Some("Start your custom App Server socket in Terminal first.")
+        );
+        assert_eq!(
+            restart_preflight(Client::Desktop, false, false, false),
+            Some("Codex Desktop is not installed at the standard application path.")
+        );
+        assert_eq!(
+            restart_preflight(Client::Cli, false, true, true),
+            Some("Finish the current task and exit Codex in its terminal, then confirm again.")
+        );
+        assert_eq!(restart_preflight(Client::Cli, false, true, false), None);
+        // A running terminal client does not block a Desktop restart.
+        assert_eq!(restart_preflight(Client::Desktop, false, true, true), None);
+    }
+
+    #[test]
+    fn terminal_launch_script_quotes_every_path() {
+        let script = terminal_command_script(
+            Path::new("/bin/codex"),
+            Path::new("/tmp/profile's"),
+            Path::new("/tmp/socket"),
+            Path::new("/tmp/launch.command"),
+        );
+        assert_eq!(
+            script,
+            "#!/bin/sh\n/bin/rm -f -- '/tmp/launch.command'\nexec env CODEX_HOME='/tmp/profile'\\''s' '/bin/codex' --remote 'unix:///tmp/socket'"
+        );
+        assert!(!script.ends_with('\n'));
+    }
+
+    #[cfg(unix)]
+    mod process_table {
+        use super::*;
+
+        struct PathGuard(Option<std::ffi::OsString>);
+
+        impl PathGuard {
+            fn set(path: &std::path::Path) -> Self {
+                let previous = std::env::var_os("PATH");
+                std::env::set_var("PATH", path);
+                Self(previous)
+            }
+        }
+
+        impl Drop for PathGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(path) => std::env::set_var("PATH", path),
+                    None => std::env::remove_var("PATH"),
+                }
+            }
+        }
+
+        const DESKTOP: &str = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex";
+
+        fn install(name: &str, script: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(name);
+            std::fs::write(&path, script).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            (dir, path)
+        }
+
+        #[test]
+        fn process_table_detection_distinguishes_clients_from_shared_servers() {
+            let _guard = crate::test_support::env_lock();
+            let script = format!(
+                r#"#!/bin/sh
+case "$*" in
+  *-xww*) printf '1 /usr/local/bin/codex\n2 /bin/bash\nnotapid /usr/local/bin/codex\n3 /usr/local/bin/codex\n4 {DESKTOP}\n5 /usr/local/bin/codex\n6 /usr/local/bin/codex.exe\ngarbage\n' ;;
+  *"-p 1"*) echo '/usr/local/bin/codex app-server --listen stdio://' ;;
+  *"-p 3"*) echo '/usr/local/bin/codex resume' ;;
+  *"-p 4"*) echo '{DESKTOP} app-server --listen stdio://' ;;
+  *"-p 5"*) printf '' ;;
+  *"-p 6"*) echo '/usr/local/bin/codex.exe --help' ;;
+  *) exit 1 ;;
+esac
+"#
+            );
+            let (dir, _ps) = install("ps", &script);
+            let _path = PathGuard::set(dir.path());
+            assert!(has_codex_client(false));
+            // A Desktop-owned stdio server is a client, while the terminal
+            // filter excludes anything that is an App Server.
+            assert!(has_codex_client(true));
+            assert!(user_codex_is_running());
+        }
+
+        #[test]
+        fn a_failing_or_missing_process_listing_is_not_client_evidence() {
+            let _guard = crate::test_support::env_lock();
+            let (failing, _ps) = install("ps", "#!/bin/sh\nexit 2\n");
+            let _path = PathGuard::set(failing.path());
+            assert!(!has_codex_client(false));
+
+            let empty = tempfile::tempdir().unwrap();
+            std::env::set_var("PATH", empty.path());
+            assert!(!has_codex_client(false));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    mod macos {
+        use super::*;
+
+        fn fake_binary(script: &str) -> (tempfile::TempDir, PathBuf) {
+            let dir = tempfile::tempdir().unwrap();
+            let binary = dir.path().join("codex");
+            std::fs::write(&binary, script).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            (dir, binary)
+        }
+
+        #[tokio::test]
+        async fn restart_refuses_a_custom_socket_before_running_anything() {
+            let profile = tempfile::tempdir().unwrap();
+            let error = restart(
+                profile.path().to_path_buf(),
+                profile.path().join("custom.sock"),
+                Client::Cli,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error,
+                "Start your custom App Server socket in Terminal first."
+            );
+        }
+
+        #[tokio::test]
+        async fn restart_requires_the_desktop_app_at_the_standard_path() {
+            if Path::new(DESKTOP_BINARY).is_file() {
+                return;
+            }
+            let profile = tempfile::tempdir().unwrap();
+            let error = restart(
+                profile.path().to_path_buf(),
+                default_socket(profile.path()),
+                Client::Desktop,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error,
+                "Codex Desktop is not installed at the standard application path."
+            );
+        }
+
+        #[tokio::test]
+        async fn restart_reports_a_failed_server_start() {
+            let (dir, binary) = fake_binary("#!/bin/sh\nexit 1\n");
+            {
+                let _guard = crate::test_support::env_lock();
+                std::env::set_var("WHALEREIN_CODEX_BINARY", &binary);
+            }
+            let profile = tempfile::tempdir().unwrap();
+            let error = restart(
+                profile.path().to_path_buf(),
+                default_socket(profile.path()),
+                Client::Cli,
+            )
+            .await
+            .unwrap_err();
+            std::env::remove_var("WHALEREIN_CODEX_BINARY");
+            drop(dir);
+            assert!(
+                error.contains("App Server") || error.contains("Finish the current task"),
+                "{error}"
+            );
+        }
+
+        #[tokio::test]
+        async fn restart_reports_a_missing_app_server_socket() {
+            let (dir, binary) = fake_binary("#!/bin/sh\nexit 0\n");
+            {
+                let _guard = crate::test_support::env_lock();
+                std::env::set_var("WHALEREIN_CODEX_BINARY", &binary);
+            }
+            let profile = tempfile::tempdir().unwrap();
+            let error = restart(
+                profile.path().to_path_buf(),
+                default_socket(profile.path()),
+                Client::Cli,
+            )
+            .await
+            .unwrap_err();
+            std::env::remove_var("WHALEREIN_CODEX_BINARY");
+            drop(dir);
+            assert!(
+                error.contains("did not open the configured App Server socket")
+                    || error.contains("Finish the current task"),
+                "{error}"
+            );
+        }
+
+        #[tokio::test]
+        async fn run_command_reports_exit_status_and_failure() {
+            let (dir, binary) = fake_binary("#!/bin/sh\nexit 3\n");
+            let mut command = tokio::process::Command::new(&binary);
+            let error = run_command(&mut command, "The command failed.")
+                .await
+                .unwrap_err();
+            assert_eq!(error, "The command failed.");
+            // A successful no-op command is accepted.
+            let script = dir.path().join("ok.sh");
+            std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut command = tokio::process::Command::new(&script);
+            run_command(&mut command, "The command failed.")
+                .await
+                .unwrap();
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn restart_is_unavailable_outside_macos() {
+        let dir = tempfile::tempdir().unwrap();
+        let error = restart(
+            dir.path().to_path_buf(),
+            dir.path()
+                .join("app-server-control/app-server-control.sock"),
+            Client::Cli,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "Use the Terminal command to connect Codex on this platform."
+        );
     }
 }
