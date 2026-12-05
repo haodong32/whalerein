@@ -1,6 +1,6 @@
-//! Pairing: `whalerein://pair` URI parsing and the Noise XX state machine.
+//! Pairing: `whalerein://pair` URI parsing and the SIGMA-I state machine.
 //!
-//! The fingerprint shown to the user is always computed from the Noise remote
+//! The fingerprint shown to the user is always computed from the hybrid remote
 //! static key. Values reported by Access are deliberately ignored.
 
 use base64::Engine;

@@ -3,7 +3,7 @@
 Internal design: [Core architecture](../docs/architecture/core.md).
 
 Self-contained Rust client core for WhaleRein. It owns HTTPS, MQTT 5, SQLite,
-Noise XX, command projection, event sync and diagnostics. `SecretStore` is the
+SIGMA-I, command projection, event sync and diagnostics. `SecretStore` is the
 only injected capability.
 
 The supported public modules are `api` and `conversation`. Secret stores,
@@ -16,8 +16,8 @@ implementation modules are private.
 |---|---|
 | `api` | Stable snapshot/command API used by CLI and future bindings |
 | `runtime` | Lifecycle, in-memory connection state, channel establishment, reconnect backoff |
-| `pairing` | Pairing URI parsing and the Noise XX pairing state machine |
-| `security` | SecretStore, device identity, Noise XX, channel keys, frames and AAD |
+| `pairing` | Pairing URI parsing and the SIGMA-I pairing state machine |
+| `security` | SecretStore, device identity, SIGMA-I, channel keys, frames and AAD |
 | `commands` | Request submission, polling, command projection |
 | `sync` | Event cursor, gaps, snapshots, the only session/event cache writer |
 | `cache` | SQLite with encrypted payload columns |
@@ -33,8 +33,8 @@ implementation modules are private.
 - A reconnect always creates a new random `channel_id`; old ciphertext is
   rejected because it does not match the active channel.
 - Pairing never trusts Access for the host fingerprint. The fingerprint is
-  SHA-256 of the Noise remote static key, and a cancellation or mismatch never
-  sends msg3.
+  SHA-256 of the hybrid remote static key under the v1 domain label, and a
+  cancellation or mismatch never sends msg3.
 
 ## Local data
 

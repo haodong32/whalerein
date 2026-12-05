@@ -1,4 +1,4 @@
-//! Cryptography: device identity, Noise XX, secure channels and secrets.
+//! Cryptography: device identity, SIGMA-I handshakes, secure channels and secrets.
 
 pub mod channel;
 pub(crate) mod device;
