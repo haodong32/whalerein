@@ -134,3 +134,108 @@ async fn query_replies_are_fenced_by_generation_identity_target_and_deadline() {
         Err(CoreError::Timeout)
     ));
 }
+
+#[test]
+fn command_notices_keep_their_scope_when_one_waiter_is_full() {
+    use tokio::sync::mpsc::error::TryRecvError;
+
+    let notices = Arc::new(NoticeWaiters::default());
+    let (blocked, _blocked_guard) = notices.register("h", "d", "r", "c");
+    let (mut current, current_guard) = notices.register("h", "d", "r", "c");
+    let (mut other, _other_guard) = notices.register("h", "d", "r", "other");
+    let mut notice = RequestStateNotice {
+        host_id: "h".into(),
+        device_id: "d".into(),
+        request_id: "r".into(),
+        command_id: "c".into(),
+        ..Default::default()
+    };
+    for _ in 0..=blocked.max_capacity() {
+        notices.dispatch(&notice);
+        assert!(matches!(current.try_recv(), Ok(NoticeEvent::Notice(value)) if *value == notice));
+        assert!(matches!(other.try_recv(), Err(TryRecvError::Empty)));
+    }
+    assert_eq!(blocked.len(), blocked.max_capacity());
+
+    drop(current_guard);
+    notices.dispatch(&notice);
+    assert!(matches!(
+        current.try_recv(),
+        Err(TryRecvError::Disconnected)
+    ));
+
+    notice.command_id = "other".into();
+    notices.dispatch(&notice);
+    assert!(matches!(other.try_recv(), Ok(NoticeEvent::Notice(value)) if *value == notice));
+    notices.reconnected();
+    assert!(matches!(other.try_recv(), Ok(NoticeEvent::Reconnected)));
+}
+
+#[tokio::test]
+async fn observation_queue_reports_pressure_without_blocking_the_live_lane() {
+    use crate::diagnostics::journal::{DiagnosticContext, DiagnosticEvent, DiagnosticSink};
+    use crate::observation::bench::{BenchMode, CapturingSink, ManualClock, Producer};
+
+    struct IgnoreDiagnostics;
+    impl DiagnosticSink for IgnoreDiagnostics {
+        fn on_event(&self, _: &DiagnosticEvent) {}
+    }
+
+    let sink = Arc::new(CapturingSink::new());
+    let bench = BenchContext::with_clock(
+        "test-run",
+        "test-lifetime",
+        Producer::Core,
+        BenchMode::Trace,
+        b"fixture",
+        sink.clone(),
+        Arc::new(ManualClock::new(10)),
+    );
+    let mut connection_input = input(Arc::new(Runtime::new()));
+    connection_input.diagnostics = DiagnosticContext::new(Arc::new(IgnoreDiagnostics))
+        .with_bench(bench)
+        .0;
+    let (global, _) = broadcast::channel(8);
+    let connection = HostConnection::start(connection_input, global);
+    let (mut subscriber, _guard) = connection.subscribe();
+    let frame = EventEnvelope {
+        ciphertext: vec![1],
+        ..Default::default()
+    };
+
+    let capacity = subscriber.control.max_capacity();
+    for _ in 0..=capacity {
+        connection.fan_out(DeliveryClass::Control, &frame);
+    }
+    assert!(subscriber.overflow.load(Ordering::SeqCst));
+    assert_eq!(subscriber.depth.load(Ordering::SeqCst), capacity);
+    assert_eq!(
+        subscriber.queued.load(Ordering::SeqCst),
+        capacity * frame.encoded_len()
+    );
+
+    let oversized = EventEnvelope {
+        ciphertext: vec![1; connection.queue_bytes],
+        ..Default::default()
+    };
+    connection.fan_out(DeliveryClass::Live, &oversized);
+    assert!(subscriber.live_overflow.load(Ordering::SeqCst));
+    assert!(subscriber.live.try_recv().is_err());
+    connection.fan_out(DeliveryClass::Live, &frame);
+    assert_eq!(subscriber.live.try_recv().unwrap().envelope, frame);
+    assert_eq!(subscriber.control.try_recv().unwrap().envelope, frame);
+
+    let records = sink.records();
+    let rejections: Vec<_> = records
+        .iter()
+        .filter_map(|record| match &record.event {
+            BenchEvent::CoreEnqueue {
+                accepted: false,
+                reason: Some(reason),
+                ..
+            } => Some(reason.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rejections, ["queue_full", "byte_budget"]);
+}
