@@ -102,11 +102,12 @@ final class StateGalleryUITests: WhaleReinUITestCase {
         tap(scrollTo("settings.developer"))
         tap(scrollTo("developer.resetFixture"))
         tap(waitFor("developer.resetFixture.confirm"))
-        XCTAssertTrue(waitFor("conversation.settings", timeout: 20).exists)
+        XCTAssertTrue(waitForDisappearance("developer.resetFixture.confirm", timeout: 20))
         // The rebuilt runtime shields the screen while it restores; the debug
         // chip only returns after the shield clears.
         XCTAssertTrue(waitForDisappearance("privacy.shield", timeout: 20))
-        XCTAssertTrue(waitFor("developer.fixture").exists)
+        waitFor("conversation.settings", timeout: 20)
+        waitFor("developer.fixture")
     }
 
     func testStagingCanBeSelectedBeforeSignIn() {
