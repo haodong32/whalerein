@@ -322,7 +322,7 @@ pub async fn run(
                     router.prune_expired();
                     let now = tokio::time::Instant::now();
                     let counts = router.presence_counts();
-                    if ready && last_presence.is_none_or(|last| {
+                    if last_presence.is_none_or(|last| {
                         summary_due(now.duration_since(last), counts != last_counts)
                     }) {
                         let ready_body = host_ready(&router, false, connection_generation);
@@ -550,7 +550,6 @@ pub async fn run(
             }
             return Ok(());
         }
-        let _ = ready;
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
