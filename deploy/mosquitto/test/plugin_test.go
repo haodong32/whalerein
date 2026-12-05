@@ -49,48 +49,17 @@ func (c *client) close() {
 
 func dial(t *testing.T, address, id, username, password string) (*client, *paho.Connack, error) {
 	t.Helper()
-	conn, err := net.DialTimeout("tcp", address, 5*time.Second)
-	if err != nil {
-		return nil, nil, err
-	}
-	c := &client{id: id, conn: conn, msgs: make(chan paho.PublishReceived, 64), closed: make(chan struct{})}
-	c.paho = paho.NewClient(paho.ClientConfig{
-		ClientID: id,
-		Conn:     packets.NewThreadSafeConn(conn),
-		OnPublishReceived: []func(paho.PublishReceived) (bool, error){
-			func(received paho.PublishReceived) (bool, error) {
-				select {
-				case c.msgs <- received:
-				default:
-				}
-				return true, nil
-			},
-		},
-		OnClientError: func(err error) { close(c.closed) },
-	})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	connack, err := c.paho.Connect(ctx, &paho.Connect{
-		ClientID:     id,
-		CleanStart:   true,
-		KeepAlive:    30,
-		UsernameFlag: username != "",
-		Username:     username,
-		PasswordFlag: password != "",
-		Password:     []byte(password),
-	})
-	if err != nil {
-		c.close()
-		return c, connack, err
-	}
-	if connack.ReasonCode != 0 {
-		c.close()
-		return c, connack, fmt.Errorf("connack reason %d", connack.ReasonCode)
-	}
-	return c, connack, nil
+	return dialWith(t, address, id, username, password, nil)
 }
 
 func dialWithRetainedWill(t *testing.T, address, id, username, password, willTopic string, willPayload []byte, retain bool) (*client, *paho.Connack, error) {
+	t.Helper()
+	return dialWith(t, address, id, username, password, &paho.WillMessage{
+		Retain: retain, QoS: 1, Topic: willTopic, Payload: willPayload,
+	})
+}
+
+func dialWith(t *testing.T, address, id, username, password string, will *paho.WillMessage) (*client, *paho.Connack, error) {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp", address, 5*time.Second)
 	if err != nil {
@@ -121,12 +90,7 @@ func dialWithRetainedWill(t *testing.T, address, id, username, password, willTop
 		Username:     username,
 		PasswordFlag: password != "",
 		Password:     []byte(password),
-		WillMessage: &paho.WillMessage{
-			Retain:  retain,
-			QoS:     1,
-			Topic:   willTopic,
-			Payload: willPayload,
-		},
+		WillMessage:  will,
 	})
 	if err != nil {
 		c.close()
@@ -141,23 +105,19 @@ func dialWithRetainedWill(t *testing.T, address, id, username, password, willTop
 
 func (c *client) publish(t *testing.T, topic string, payload []byte) error {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	response, err := c.paho.Publish(ctx, &paho.Publish{Topic: topic, QoS: 1, Payload: payload})
-	if err != nil {
-		return err
-	}
-	if response != nil && response.ReasonCode >= 0x80 {
-		return fmt.Errorf("publish rejected with reason %d", response.ReasonCode)
-	}
-	return nil
+	return c.publishPacket(t, topic, payload, false)
 }
 
 func (c *client) publishRetained(t *testing.T, topic string, payload []byte) error {
 	t.Helper()
+	return c.publishPacket(t, topic, payload, true)
+}
+
+func (c *client) publishPacket(t *testing.T, topic string, payload []byte, retain bool) error {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	response, err := c.paho.Publish(ctx, &paho.Publish{Topic: topic, QoS: 1, Payload: payload, Retain: true})
+	response, err := c.paho.Publish(ctx, &paho.Publish{Topic: topic, QoS: 1, Payload: payload, Retain: retain})
 	if err != nil {
 		return err
 	}
@@ -994,46 +954,9 @@ func TestNativeBrokerCapabilities(t *testing.T) {
 // a clean DISCONNECT must not publish and an abrupt socket close must.
 func dialWithWill(t *testing.T, address, id, username, password, willTopic string) (*client, *paho.Connack, error) {
 	t.Helper()
-	conn, err := net.DialTimeout("tcp", address, 5*time.Second)
-	if err != nil {
-		return nil, nil, err
-	}
-	c := &client{id: id, conn: conn, msgs: make(chan paho.PublishReceived, 64), closed: make(chan struct{})}
-	c.paho = paho.NewClient(paho.ClientConfig{
-		ClientID: id,
-		Conn:     packets.NewThreadSafeConn(conn),
-		OnPublishReceived: []func(paho.PublishReceived) (bool, error){
-			func(received paho.PublishReceived) (bool, error) {
-				select {
-				case c.msgs <- received:
-				default:
-				}
-				return true, nil
-			},
-		},
-		OnClientError: func(err error) { close(c.closed) },
+	return dialWith(t, address, id, username, password, &paho.WillMessage{
+		Topic: willTopic, Payload: []byte(`{"event":"device_offline","device_id":"dev1"}`), QoS: 1,
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	connack, err := c.paho.Connect(ctx, &paho.Connect{
-		ClientID:     id,
-		CleanStart:   true,
-		KeepAlive:    30,
-		UsernameFlag: true,
-		Username:     username,
-		PasswordFlag: password != "",
-		Password:     []byte(password),
-		WillMessage:  &paho.WillMessage{Topic: willTopic, Payload: []byte(`{"event":"device_offline","device_id":"dev1"}`), QoS: 1},
-	})
-	if err != nil {
-		c.close()
-		return c, connack, err
-	}
-	if connack.ReasonCode != 0 {
-		c.close()
-		return c, connack, fmt.Errorf("connack reason %d", connack.ReasonCode)
-	}
-	return c, connack, nil
 }
 
 // nextEventContaining consumes control events until one carries every marker.
