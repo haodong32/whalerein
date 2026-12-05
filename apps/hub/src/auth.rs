@@ -469,6 +469,34 @@ impl SignInView {
     }
 }
 
+/// Production-shaped account fixture for tests outside this module.
+#[cfg(test)]
+pub(crate) fn test_account(email: &str) -> Account {
+    serde_json::from_value(serde_json::json!({
+        "bearer": "test-bearer",
+        "revocation": "test-revocation",
+        "session": {
+            "sessionId": "session-test",
+            "expiresAt": now() + 3600,
+            "account": {
+                "email": email,
+                "subject": "subject-test",
+                "issuer": CloudEnvironment::Production.catalog().issuer,
+            },
+            "workspace": {"id": "workspace-test"},
+        },
+    }))
+    .expect("account fixture")
+}
+
+/// Expired session fixture used to drive recovery paths without the network.
+#[cfg(test)]
+pub(crate) fn expired_test_account(email: &str) -> Account {
+    let mut value = serde_json::to_value(test_account(email)).expect("account fixture");
+    value["session"]["expiresAt"] = serde_json::json!(1);
+    serde_json::from_value(value).expect("expired account fixture")
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{json, Value};
@@ -616,5 +644,414 @@ mod tests {
             Err(Error::Protocol)
         ));
         fixture.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    use super::tests_support::*;
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn errors_carry_display_safe_user_messages() {
+        for (error, expected) in [
+            (
+                Error::Keychain,
+                "The OS Keychain is unavailable. Unlock it and try again.",
+            ),
+            (
+                Error::Network,
+                "Could not reach WhaleRein Cloud. Check your connection and try again.",
+            ),
+            (
+                Error::Protocol,
+                "Cloud sign-in is unavailable for this Hub version.",
+            ),
+            (Error::Expired, "Your Cloud session expired. Sign in again."),
+            (
+                Error::Denied,
+                "Sign-in was cancelled. Try again when you are ready.",
+            ),
+            (Error::Timeout, "Sign-in timed out. Try signing in again."),
+        ] {
+            assert_eq!(error.message(), expected);
+        }
+    }
+
+    #[test]
+    fn accounts_report_accessors_changes_and_expiry() {
+        let account = test_account("owner@example.test");
+        assert_eq!(account.email(), "owner@example.test");
+        assert_eq!(account.workspace(), "workspace-test");
+        assert_eq!(account.bearer(), "test-bearer");
+        assert!(!account.expired());
+        assert!(!account.changed(&test_account("owner@example.test")));
+        assert!(account.changed(&test_account("other@example.test")));
+
+        let mut later: Account = serde_json::from_value(serde_json::json!({
+            "bearer": "test-bearer",
+            "revocation": "test-revocation",
+            "session": {
+                "sessionId": "session-test",
+                "expiresAt": 1,
+                "account": {
+                    "email": "owner@example.test",
+                    "subject": "subject-test",
+                    "issuer": CloudEnvironment::Production.catalog().issuer,
+                },
+                "workspace": {"id": "workspace-test"},
+            },
+        }))
+        .unwrap();
+        assert!(later.expired());
+        assert!(account.changed(&later));
+        later.session.expires_at = now() + 3600;
+        assert!(!later.expired());
+        assert!(!account.changed(&later));
+    }
+
+    #[test]
+    fn session_verification_rejects_every_untrusted_field() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let client = AccountClient::new(CloudEnvironment::Production, "host-test");
+        let valid = session_value();
+        let session =
+            |value: serde_json::Value| -> Session { serde_json::from_value(value).unwrap() };
+        assert!(client.verify_session(&session(valid.clone())).is_ok());
+
+        let mut expired = valid.clone();
+        expired["expiresAt"] = serde_json::json!(1);
+        assert_eq!(
+            client.verify_session(&session(expired)).unwrap_err(),
+            Error::Expired
+        );
+        let mut cases = Vec::new();
+        for id in ["", &"x".repeat(129), "bad/id"] {
+            let mut value = valid.clone();
+            value["sessionId"] = serde_json::json!(id);
+            cases.push(value);
+        }
+        let mut issuer = valid.clone();
+        issuer["account"]["issuer"] = serde_json::json!("https://other.example.test/oidc");
+        cases.push(issuer);
+        let mut subject = valid.clone();
+        subject["account"]["subject"] = serde_json::json!("");
+        cases.push(subject);
+        let mut email = valid.clone();
+        email["account"]["email"] = serde_json::json!("");
+        cases.push(email);
+        let mut workspace = valid.clone();
+        workspace["workspace"]["id"] = serde_json::json!("");
+        cases.push(workspace);
+        for value in cases {
+            assert_eq!(
+                client.verify_session(&session(value)).unwrap_err(),
+                Error::Protocol
+            );
+        }
+    }
+
+    #[test]
+    fn query_values_require_exactly_one_occurrence() {
+        let url = Url::parse("https://example.test/?a=1&b=2").unwrap();
+        assert_eq!(query_value(&url, "a").as_deref(), Some("1"));
+        assert_eq!(query_value(&url, "missing"), None);
+        let duplicated = Url::parse("https://example.test/?a=1&a=2").unwrap();
+        assert_eq!(query_value(&duplicated, "a"), None);
+    }
+
+    #[tokio::test]
+    async fn decode_maps_every_http_status_to_a_safe_error() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        assert_eq!(
+            decode::<serde_json::Value>(response("401 Unauthorized", "{}").await).await,
+            Err(Error::Expired)
+        );
+        assert_eq!(
+            decode::<serde_json::Value>(response("410 Gone", "{}").await).await,
+            Err(Error::Timeout)
+        );
+        assert_eq!(
+            decode::<serde_json::Value>(response("503 Service Unavailable", "{}").await).await,
+            Err(Error::Network)
+        );
+        assert_eq!(
+            decode::<serde_json::Value>(response("400 Bad Request", "{}").await).await,
+            Err(Error::Protocol)
+        );
+        assert_eq!(
+            decode::<serde_json::Value>(response("200 OK", "not json").await).await,
+            Err(Error::Protocol)
+        );
+        let oversized = format!("{{\"value\":\"{}\"}}", "x".repeat(MAX_RESPONSE));
+        assert_eq!(
+            decode::<serde_json::Value>(response("200 OK", &oversized).await).await,
+            Err(Error::Protocol)
+        );
+        let value: serde_json::Value = decode(response("200 OK", "{\"ok\":true}").await)
+            .await
+            .unwrap();
+        assert_eq!(value, serde_json::json!({"ok": true}));
+    }
+
+    #[tokio::test]
+    async fn loopback_callback_ignores_invalid_responses_and_returns_the_code() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let authority = listener.local_addr().unwrap().to_string();
+        let state = "expected-state";
+        let task_authority = authority.clone();
+        let task = tokio::spawn(async move { callback(listener, &task_authority, state).await });
+
+        for request in [
+            format!("POST /callback?code=c&state={state} HTTP/1.1\r\nHost: {authority}\r\nContent-Length: 0\r\n\r\n"),
+            format!("GET /other?code=c&state={state} HTTP/1.1\r\nHost: {authority}\r\n\r\n"),
+            format!("GET /callback?code=c&state={state} HTTP/1.1\r\nHost: wrong.example\r\n\r\n"),
+            format!("GET /callback?code=c&state=wrong HTTP/1.1\r\nHost: {authority}\r\n\r\n"),
+        ] {
+            assert_eq!(raw_request(&authority, &request).await, 400, "{request}");
+        }
+        let denied = format!(
+            "GET /callback?error=access_denied&state={state} HTTP/1.1\r\nHost: {authority}\r\n\r\n"
+        );
+        assert_eq!(raw_request(&authority, &denied).await, 200);
+        assert_eq!(task.await.unwrap(), Err(Error::Denied));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let authority = listener.local_addr().unwrap().to_string();
+        let task_authority = authority.clone();
+        let task =
+            tokio::spawn(
+                async move { callback(listener, &task_authority, "expected-state").await },
+            );
+        let accepted = format!(
+            "GET /callback?code=authorization-code&state=expected-state HTTP/1.1\r\nHost: {authority}\r\n\r\n"
+        );
+        assert_eq!(raw_request(&authority, &accepted).await, 200);
+        assert_eq!(task.await.unwrap(), Ok("authorization-code".to_string()));
+    }
+
+    /// A loopback Account Service that answers one attempt request with a
+    /// signed-in prompt whose expiry the caller controls.
+    async fn prompt_fixture(expires_at: u64) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::AsyncBufReadExt as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut reader = tokio::io::BufReader::new(&mut stream);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.strip_prefix("content-length: ") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut payload = vec![0; length];
+            tokio::io::AsyncReadExt::read_exact(&mut reader, &mut payload)
+                .await
+                .unwrap();
+            let request: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            let mut browser = Url::parse("https://login.whalerein.com/oidc/auth").unwrap();
+            browser
+                .query_pairs_mut()
+                .append_pair("redirect_uri", request["redirectUri"].as_str().unwrap())
+                .append_pair("state", "state-1");
+            let response =
+                serde_json::json!({"authorizationUrl": browser, "expiresAt": expires_at})
+                    .to_string();
+            tokio::io::AsyncWriteExt::write_all(
+                &mut stream,
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}",
+                    response.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        });
+        (format!("http://{address}"), task)
+    }
+
+    #[tokio::test]
+    async fn login_times_out_when_the_prompt_is_already_expired() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (origin, fixture) = prompt_fixture(1).await;
+        let mut client = AccountClient::new(CloudEnvironment::Production, "host-test");
+        client.api_origin = origin.into();
+        assert_eq!(
+            client
+                .login(|_| panic!("an expired prompt must not open a browser"))
+                .await
+                .err(),
+            Some(Error::Timeout)
+        );
+        fixture.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn login_reports_an_unreachable_account_service() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let mut client = AccountClient::new(CloudEnvironment::Production, "host-test");
+        client.api_origin = "http://127.0.0.1:1".into();
+        assert_eq!(
+            client
+                .login(|_| panic!("no prompt without a service"))
+                .await
+                .err(),
+            Some(Error::Network)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_account_credentials_round_trip_through_the_os_keychain() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let client = AccountClient::new(CloudEnvironment::Production, "host-keychain-test");
+        // Start from a clean entry so the test is repeatable.
+        client.clear().expect("clear");
+        assert!(client.load().expect("load").is_none());
+
+        let account = test_account("keychain@example.test");
+        client.save(&account).expect("save");
+        let loaded = client.load().expect("load").expect("stored account");
+        assert_eq!(loaded.email(), "keychain@example.test");
+        assert_eq!(loaded.workspace(), "workspace-test");
+        assert_eq!(loaded.bearer(), account.bearer());
+
+        client.clear().expect("clear");
+        assert!(client.load().expect("load after clear").is_none());
+        // Deleting an absent entry is idempotent.
+        client.clear().expect("clear again");
+    }
+
+    #[tokio::test]
+    async fn login_surfaces_a_broken_local_ca_before_any_request() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        {
+            let _guard = crate::test_support::env_lock();
+            std::env::set_var(CA_ENV, std::env::temp_dir().join("missing-auth-ca.pem"));
+        }
+        let client = AccountClient::new(CloudEnvironment::Local, "host-test");
+        assert_eq!(
+            client
+                .login(|_| panic!("no prompt without a usable CA"))
+                .await
+                .err(),
+            Some(Error::Protocol)
+        );
+        std::env::remove_var(CA_ENV);
+    }
+
+    #[tokio::test]
+    async fn local_ca_configuration_is_validated_before_it_is_used() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let _guard = crate::test_support::env_lock();
+        let client = AccountClient::new(CloudEnvironment::Production, "host-test");
+        assert!(client.http.is_ok());
+
+        let missing = std::env::temp_dir().join("whalerein-missing-ca-auth.pem");
+        let _ = std::fs::remove_file(&missing);
+        std::env::set_var(CA_ENV, &missing);
+        assert_eq!(
+            AccountClient::http_client(CloudEnvironment::Local).err(),
+            Some(Error::Protocol)
+        );
+        let empty = tempfile::NamedTempFile::new().unwrap();
+        std::env::set_var(CA_ENV, empty.path());
+        assert_eq!(
+            AccountClient::http_client(CloudEnvironment::Local).err(),
+            Some(Error::Protocol)
+        );
+        std::env::remove_var(CA_ENV);
+        assert!(AccountClient::http_client(CloudEnvironment::Local).is_ok());
+        assert_eq!(
+            AccountClient::new(CloudEnvironment::Local, "host").endpoint("hub/attempts"),
+            "https://app.whalerein.test/api/v1/client/hub/attempts"
+        );
+    }
+
+    #[test]
+    fn sign_in_views_serialize_without_empty_optional_fields() {
+        assert_eq!(
+            serde_json::to_value(SignInView::new(SignInState::Waiting)).unwrap(),
+            serde_json::json!({"state": "waiting"})
+        );
+        assert_eq!(
+            serde_json::to_value(SignInView::failure(SignInState::Error, "nope")).unwrap(),
+            serde_json::json!({"state": "error", "error": "nope"})
+        );
+        assert_eq!(SignInState::default(), SignInState::Idle);
+    }
+}
+
+#[cfg(test)]
+mod tests_support {
+    use super::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpStream;
+
+    pub(super) fn session_value() -> serde_json::Value {
+        serde_json::json!({
+            "sessionId": "session-test",
+            "expiresAt": now() + 3600,
+            "account": {
+                "email": "owner@example.test",
+                "subject": "subject-test",
+                "issuer": CloudEnvironment::Production.catalog().issuer,
+            },
+            "workspace": {"id": "workspace-test"},
+        })
+    }
+
+    /// One HTTP response from a throwaway loopback server.
+    pub(super) async fn response(status: &str, body: &str) -> Response {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let status = status.to_string();
+        let body = body.to_string();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 1024];
+            let _ = stream.read(&mut buffer).await;
+            let reply = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+        });
+        reqwest::get(format!("http://{address}/")).await.unwrap()
+    }
+
+    /// Send one raw request and return the response status code.
+    ///
+    /// The status line is enough for these assertions, and reading only up to
+    /// it keeps the client from racing the server's connection teardown.
+    pub(super) async fn raw_request(authority: &str, request: &str) -> u16 {
+        let mut stream = TcpStream::connect(authority).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut reply = Vec::new();
+        let mut buffer = [0u8; 256];
+        loop {
+            let read = stream.read(&mut buffer).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            reply.extend_from_slice(&buffer[..read]);
+            if reply.windows(2).any(|window| window == b"\r\n") {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&reply)
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0)
     }
 }

@@ -44,7 +44,7 @@ struct TrayState {
 }
 
 impl TrayState {
-    async fn read(app: &AppHandle) -> Self {
+    async fn read<R: tauri::Runtime>(app: &AppHandle<R>) -> Self {
         let state = app.state::<AppState>();
         let settings = state.service_settings();
         let login = state.sign_in_status();
@@ -374,8 +374,8 @@ fn menu(app: &AppHandle, view: &TrayState) -> tauri::Result<Menu<tauri::Wry>> {
     Ok(menu)
 }
 
-async fn confirm_impact(
-    app: &AppHandle,
+async fn confirm_impact<R: tauri::Runtime>(
+    app: &AppHandle<R>,
     title: &str,
     message: &str,
     count: usize,
@@ -383,7 +383,11 @@ async fn confirm_impact(
     commands::confirm(app, title.into(), commands::device_impact(message, count)).await
 }
 
-async fn act(app: &AppHandle, state: State<'_, AppState>, id: &str) -> Result<(), String> {
+async fn act<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: State<'_, AppState>,
+    id: &str,
+) -> Result<(), String> {
     let live_count = || {
         state
             .owner_view()
@@ -682,5 +686,302 @@ mod tests {
             AgentEntry::Item { id, label, enabled: true }
             if id == "connect:p4" && label.ends_with("Connect…")
         ));
+    }
+}
+
+#[cfg(test)]
+mod harness_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::test_support::standalone_app;
+
+    fn sample_source(id: &str, product: &str, status: &str, remote_enabled: bool) -> SourceView {
+        SourceView {
+            id: id.to_owned(),
+            product: product.to_owned(),
+            label: format!("{product} · {id}"),
+            agent_id: None,
+            profile: Some(id.to_owned()),
+            clients: 0,
+            conflict: false,
+            status: status.to_owned(),
+            remote_enabled,
+            can_toggle: true,
+            read_only: false,
+            detail: None,
+            capabilities: Vec::new(),
+            app_server: None,
+        }
+    }
+
+    fn view() -> TrayState {
+        TrayState {
+            standalone: false,
+            signed_in: false,
+            waiting: false,
+            can_reopen_browser: false,
+            email: None,
+            cloud_status: "disabled".to_string(),
+            debug_environment: None,
+            launch_at_login: false,
+            sources: Vec::new(),
+            devices: Vec::new(),
+            requests: Vec::new(),
+        }
+    }
+
+    fn device(id: &str, connected: bool) -> Device {
+        Device {
+            id: id.to_string(),
+            name: format!("Device {id}"),
+            connected,
+            paired: true,
+        }
+    }
+
+    #[test]
+    fn live_count_counts_only_connected_devices() {
+        let mut state = view();
+        assert_eq!(state.live_count(), 0);
+        state.devices = vec![device("a", true), device("b", false), device("c", true)];
+        assert_eq!(state.live_count(), 2);
+    }
+
+    #[test]
+    fn tooltip_reports_mode_sign_in_and_sharing_status() {
+        let mut state = view();
+        state.standalone = true;
+        assert!(state.tooltip().starts_with("WhaleRein Hub · Standalone"));
+        assert!(state.tooltip().ends_with("0 shared · 0 connected"));
+
+        let mut state = view();
+        state.waiting = true;
+        assert!(state.tooltip().contains("Signing in"));
+        state.waiting = false;
+        state.signed_in = false;
+        assert!(state.tooltip().contains("Signed out"));
+
+        state.signed_in = true;
+        state.cloud_status = "ready".to_string();
+        assert!(state.tooltip().contains("Connected"));
+        state.cloud_status = "connecting".to_string();
+        assert!(state.tooltip().contains("Connecting"));
+    }
+
+    #[test]
+    fn tooltip_counts_shared_sources() {
+        let mut state = view();
+        state.sources = vec![
+            sample_source("a", "dsh", "ready", true),
+            sample_source("b", "codex", "off", false),
+            sample_source("c", "dsh", "ready", true),
+        ];
+        state.devices = vec![device("one", true), device("two", false)];
+        assert!(state.tooltip().ends_with("2 shared · 1 connected"));
+    }
+
+    #[test]
+    fn agent_entries_warn_conflicts_and_route_setup_menus() {
+        let conflict = sample_source("conflict", "dsh", "ready", false);
+        let mut conflict = conflict;
+        conflict.conflict = true;
+        let unstable = sample_source("unstable", "dsh", "identityUnstable", false);
+        let setup = sample_source("setup", "codex", "needsSetup", false);
+        let mut setup = setup;
+        setup.can_toggle = true;
+        let enabled = sample_source("enabled", "dsh", "ready", true);
+        let disabled = sample_source("disabled", "dsh", "off", false);
+        let entries = agent_entries(&[conflict, unstable, setup, enabled, disabled]);
+        assert_eq!(
+            entries[0],
+            AgentEntry::Item {
+                id: "warning:conflict".to_string(),
+                label: "dsh · conflict (profile conflict)".to_string(),
+                enabled: false,
+            }
+        );
+        assert_eq!(
+            entries[1],
+            AgentEntry::Item {
+                id: "warning:unstable".to_string(),
+                label: "dsh · unstable (profile identity unavailable)".to_string(),
+                enabled: false,
+            }
+        );
+        assert_eq!(
+            entries[2],
+            AgentEntry::Item {
+                id: "connect:setup".to_string(),
+                label: "codex · setup · Connect…".to_string(),
+                enabled: true,
+            }
+        );
+        assert_eq!(
+            entries[3],
+            AgentEntry::Check {
+                id: "unshare:enabled".to_string(),
+                label: "dsh · enabled".to_string(),
+                enabled: true,
+                checked: true,
+            }
+        );
+        assert_eq!(
+            entries[4],
+            AgentEntry::Check {
+                id: "share:disabled".to_string(),
+                label: "dsh · disabled".to_string(),
+                enabled: true,
+                checked: false,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn tray_read_projects_settings_sign_in_and_sources() {
+        let (app, _runtime) = standalone_app().await;
+        let read = TrayState::read(&app.handle()).await;
+        assert!(read.standalone);
+        assert!(!read.signed_in);
+        assert!(!read.waiting);
+        assert!(read.sources.is_empty());
+        assert!(read.requests.is_empty());
+        assert!(read.devices.is_empty());
+        assert_eq!(read.debug_environment.is_some(), cfg!(debug_assertions));
+        assert!(read.tooltip().starts_with("WhaleRein Hub · Standalone"));
+
+        let cloud = crate::test_support::MockApp::new();
+        cloud.configure(crate::service::Mode::Cloud, None);
+        let _cloud_runtime = crate::test_support::start_runtime(&cloud).await;
+        cloud.state().set_sign_in_view(
+            crate::auth::SignInView {
+                state: SignInState::Waiting,
+                url: Some("https://login.whalerein.com/oidc".to_string()),
+                error: None,
+            },
+            3,
+        );
+        assert_eq!(
+            cloud.state().sign_in_status().state,
+            SignInState::Waiting,
+            "sign-in view was not stored"
+        );
+        let waiting = TrayState::read(&cloud.handle()).await;
+        assert!(!waiting.standalone);
+        assert!(waiting.waiting);
+        assert!(waiting.can_reopen_browser);
+        assert!(waiting.tooltip().contains("Signing in"));
+    }
+
+    #[tokio::test]
+    async fn tray_actions_refresh_ignore_unknown_ids_and_open_codex_setup() {
+        let (app, _runtime) = standalone_app().await;
+        let state = app.state();
+        act(&app.handle(), state.clone(), "refresh").await.unwrap();
+        act(&app.handle(), state.clone(), "not-an-action")
+            .await
+            .unwrap();
+        act(&app.handle(), state.clone(), "unknown:target")
+            .await
+            .unwrap();
+        act(&app.handle(), state.clone(), "connect:public-codex")
+            .await
+            .unwrap();
+        assert!(app.handle().get_webview_window("settings").is_some());
+        // Without a relay the owner view is unavailable, and the action says so.
+        let error = act(&app.handle(), state.clone(), "disconnect:missing")
+            .await
+            .unwrap_err();
+        assert_eq!(error, "The Host relay is unavailable.");
+    }
+
+    #[tokio::test]
+    async fn tray_share_and_unshare_toggle_the_discovered_source() {
+        use whalerein_hub::synthetic::{SyntheticAdapter, SyntheticInstanceSpec};
+        let (app, _runtime) = standalone_app().await;
+        let state = app.state();
+        state
+            .hub()
+            .unwrap()
+            .register_adapter(Arc::new(SyntheticAdapter::new(vec![
+                SyntheticInstanceSpec::new(
+                    "synthetic-registration",
+                    "Synthetic · web",
+                    "synthetic-fingerprint",
+                    whalerein_hub::StoreKind::Isolated,
+                ),
+            ])))
+            .unwrap();
+        commands::source_views(state.inner()).await.unwrap();
+        act(&app.handle(), state.clone(), "share:synthetic-registration")
+            .await
+            .unwrap();
+        assert!(state
+            .hub()
+            .unwrap()
+            .owner_catalog()
+            .unwrap()
+            .iter()
+            .any(|instance| instance.checked));
+        act(
+            &app.handle(),
+            state.clone(),
+            "unshare:synthetic-registration",
+        )
+        .await
+        .unwrap();
+        assert!(!state
+            .hub()
+            .unwrap()
+            .owner_catalog()
+            .unwrap()
+            .iter()
+            .any(|instance| instance.checked));
+    }
+
+    #[tokio::test]
+    async fn tray_reopen_browser_without_a_url_is_a_no_op() {
+        let (app, _runtime) = standalone_app().await;
+        act(&app.handle(), app.state(), "reopen-browser")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tray_read_reports_a_signed_in_account() {
+        let app = crate::test_support::MockApp::new();
+        app.configure(
+            crate::service::Mode::Cloud,
+            Some(crate::auth::test_account("owner@example.test")),
+        );
+        let _runtime = crate::test_support::start_runtime(&app).await;
+        let read = TrayState::read(&app.handle()).await;
+        assert!(read.signed_in);
+        assert_eq!(read.email.as_deref(), Some("owner@example.test"));
+        assert_eq!(read.cloud_status, "disabled");
+        assert!(!read.standalone);
+        assert!(read.tooltip().contains("Connecting"));
+    }
+
+    #[test]
+    fn agent_entries_show_disabled_setup_rows() {
+        let mut setup = sample_source("setup", "dsh", "needsSetup", false);
+        setup.can_toggle = false;
+        assert_eq!(
+            agent_entries(&[setup]),
+            vec![AgentEntry::Item {
+                id: "share:setup".to_string(),
+                label: "dsh · setup · Install plugin…".to_string(),
+                enabled: false,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn tray_retry_without_an_account_is_a_no_op() {
+        let app = crate::test_support::MockApp::new();
+        app.configure(crate::service::Mode::Cloud, None);
+        let _runtime = crate::test_support::start_runtime(&app).await;
+        act(&app.handle(), app.state(), "retry").await.unwrap();
     }
 }

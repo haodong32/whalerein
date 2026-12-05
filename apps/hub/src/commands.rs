@@ -511,13 +511,13 @@ impl AppState {
     }
 }
 
-pub(crate) fn notify_changed(app: &tauri::AppHandle) {
+pub(crate) fn notify_changed<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let _ = app.emit("hub-state-changed", ());
 }
 
 #[tauri::command]
-pub fn disconnect_device(
-    app: tauri::AppHandle,
+pub fn disconnect_device<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
     device_id: String,
 ) -> Result<(), CommandError> {
@@ -527,8 +527,8 @@ pub fn disconnect_device(
 }
 
 #[tauri::command]
-pub fn revoke_device(
-    app: tauri::AppHandle,
+pub fn revoke_device<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
     device_id: String,
 ) -> Result<(), CommandError> {
@@ -538,8 +538,8 @@ pub fn revoke_device(
 }
 
 #[tauri::command]
-pub fn decide_pairing(
-    app: tauri::AppHandle,
+pub fn decide_pairing<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
     claim_id: String,
     approve: bool,
@@ -567,9 +567,9 @@ pub fn diagnostics_endpoint(
 }
 
 #[tauri::command]
-pub async fn export_diagnostics(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
+pub async fn export_diagnostics<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    window: tauri::WebviewWindow<R>,
     state: State<'_, AppState>,
 ) -> Result<bool, CommandError> {
     let (send, receive) = tokio::sync::oneshot::channel();
@@ -651,8 +651,8 @@ pub async fn apply_dsh_app_server(
 /// only then marks it checked. Disabling clears only the sharing flag; it never
 /// detaches or forgets the agent. Both paths return a freshly recomputed list.
 #[tauri::command]
-pub async fn set_source_remote_enabled(
-    app: tauri::AppHandle,
+pub async fn set_source_remote_enabled<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
     id: String,
     enabled: bool,
@@ -887,8 +887,8 @@ async fn disable_source(state: &AppState, id: &str) -> Result<Vec<SourceView>, C
 }
 
 #[tauri::command]
-pub async fn begin_standalone_pairing(
-    app: tauri::AppHandle,
+pub async fn begin_standalone_pairing<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
 ) -> Result<PairingView, CommandError> {
     let hub = state.hub()?;
@@ -951,8 +951,8 @@ pub async fn begin_standalone_pairing(
 }
 
 #[tauri::command]
-pub fn cancel_standalone_pairing(
-    app: tauri::AppHandle,
+pub fn cancel_standalone_pairing<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
 ) -> Result<(), CommandError> {
     let mut pending = state
@@ -993,18 +993,23 @@ pub fn pairing_status(state: State<'_, AppState>) -> PairingStatus {
 }
 
 #[tauri::command]
-pub fn open_pairing_window(app: tauri::AppHandle) -> Result<(), CommandError> {
+pub fn open_pairing_window<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+) -> Result<(), CommandError> {
     crate::windows::open(&app, crate::windows::WindowKind::Pairing).map_err(CommandError::from)
 }
 
 #[tauri::command]
-pub fn close_window(app: tauri::AppHandle, label: String) -> Result<(), CommandError> {
+pub fn close_window<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    label: String,
+) -> Result<(), CommandError> {
     crate::windows::close(&app, &label).map_err(CommandError::from)
 }
 
 #[tauri::command]
-pub async fn quit_hub(
-    app: tauri::AppHandle,
+pub async fn quit_hub<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
 ) -> Result<(), CommandError> {
     let count = state
@@ -1031,8 +1036,8 @@ pub fn service_settings(state: State<'_, AppState>) -> service::ServiceSettings 
 }
 
 #[tauri::command]
-pub async fn switch_service_mode(
-    app: tauri::AppHandle,
+pub async fn switch_service_mode<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
     mode: String,
     cloud_environment: String,
@@ -1044,8 +1049,8 @@ pub async fn switch_service_mode(
 }
 
 #[tauri::command]
-pub async fn set_standalone_relay(
-    app: tauri::AppHandle,
+pub async fn set_standalone_relay<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
     address: String,
 ) -> Result<service::ServiceSettings, CommandError> {
@@ -1054,8 +1059,8 @@ pub async fn set_standalone_relay(
 }
 
 #[tauri::command]
-pub async fn begin_cloud_sign_in(
-    app: tauri::AppHandle,
+pub async fn begin_cloud_sign_in<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
 ) -> Result<service::SignInView, CommandError> {
     state.begin_cloud_sign_in(app, true).await?;
@@ -1063,8 +1068,8 @@ pub async fn begin_cloud_sign_in(
 }
 
 #[tauri::command]
-pub fn cancel_cloud_sign_in(
-    app: tauri::AppHandle,
+pub fn cancel_cloud_sign_in<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
 ) -> service::SignInView {
     state.cancel_cloud_sign_in();
@@ -1078,8 +1083,8 @@ pub fn sign_in_status(state: State<'_, AppState>) -> service::SignInView {
 }
 
 #[tauri::command]
-pub async fn sign_out_cloud(
-    app: tauri::AppHandle,
+pub async fn sign_out_cloud<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
 ) -> Result<(), CommandError> {
     if !state.sign_out_cloud(app.clone()).await? {
@@ -1093,15 +1098,17 @@ pub async fn sign_out_cloud(
 }
 
 #[tauri::command]
-pub async fn retry_cloud(
-    app: tauri::AppHandle,
+pub async fn retry_cloud<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
 ) -> Result<(), CommandError> {
     state.retry_cloud(app).await.map_err(CommandError::from)
 }
 
 #[tauri::command]
-pub fn open_advanced_window(app: tauri::AppHandle) -> Result<(), CommandError> {
+pub fn open_advanced_window<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+) -> Result<(), CommandError> {
     crate::windows::open(&app, crate::windows::WindowKind::Advanced).map_err(CommandError::from)
 }
 
@@ -1113,17 +1120,17 @@ pub(crate) fn device_impact(message: &str, count: usize) -> String {
     }
 }
 
-pub(crate) async fn confirm(
-    app: &tauri::AppHandle,
+pub(crate) async fn confirm<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     title: String,
     message: String,
 ) -> Result<bool, String> {
     confirm_dialog(app, None, title, message).await
 }
 
-async fn confirm_dialog(
-    app: &tauri::AppHandle,
-    parent: Option<&tauri::WebviewWindow>,
+async fn confirm_dialog<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    parent: Option<&tauri::WebviewWindow<R>>,
     title: String,
     message: String,
 ) -> Result<bool, String> {
@@ -1148,9 +1155,9 @@ async fn confirm_dialog(
 }
 
 #[tauri::command]
-pub async fn confirm_native(
-    app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
+pub async fn confirm_native<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    window: tauri::WebviewWindow<R>,
     title: String,
     message: String,
 ) -> Result<bool, CommandError> {
@@ -1197,7 +1204,7 @@ mod source_view_tests {
         assert_eq!(command.message, "The Hub could not complete the request.");
     }
 
-    fn discovered(
+    pub(super) fn discovered(
         product: &str,
         label: &str,
         install: InstallState,
@@ -1226,7 +1233,7 @@ mod source_view_tests {
         }
     }
 
-    fn catalog_instance(
+    pub(super) fn catalog_instance(
         public_id: &str,
         product: &str,
         label: &str,
@@ -1518,5 +1525,698 @@ mod source_view_tests {
             None
         );
         assert_eq!(registered_agent_id(&[], "unknown", None), None);
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::source_view_tests::{catalog_instance, discovered};
+    use super::*;
+    use std::sync::Arc;
+
+    use crate::service::Mode;
+    use crate::test_support::{start_runtime_without_authority, MockApp};
+    use tauri::Manager;
+    use whalerein_hub::synthetic::{SyntheticAdapter, SyntheticInstanceSpec};
+    use whalerein_hub::StoreKind;
+
+    fn synthetic_hub(state: &AppState) -> Arc<whalerein_hub::Hub> {
+        let hub = state.hub().expect("hub");
+        hub.register_adapter(Arc::new(SyntheticAdapter::new(vec![
+            SyntheticInstanceSpec::new(
+                "synthetic-registration",
+                "Synthetic · web",
+                "synthetic-fingerprint",
+                StoreKind::Isolated,
+            ),
+        ])))
+        .expect("adapter registration");
+        hub
+    }
+
+    #[test]
+    fn every_hub_failure_maps_to_a_display_safe_code() {
+        use whalerein_hub::{StoreError, ValueError};
+        let cases: Vec<(HubError, &str)> = vec![
+            (HubError::StateLocked, "busy"),
+            (HubError::Busy, "busy"),
+            (HubError::Closed, "unavailable"),
+            (HubError::NoAuthority, "unavailable"),
+            (HubError::Offline, "unavailable"),
+            (HubError::InstanceUnavailable, "unavailable"),
+            (HubError::Unauthorized, "forbidden"),
+            (HubError::RightDenied, "forbidden"),
+            (HubError::UnclassifiedOperation, "forbidden"),
+            (HubError::ScopeDenied, "forbidden"),
+            (HubError::Revoked, "revoked"),
+            (HubError::RecoveryRequired, "pairing_required"),
+            (HubError::PairingRequired, "pairing_required"),
+            (HubError::InvitationInvalid, "pairing_required"),
+            (
+                HubError::ProtocolMismatch {
+                    offered: 1,
+                    expected: 2,
+                },
+                "version_incompatible",
+            ),
+            (HubError::UnsupportedSchema, "version_incompatible"),
+            (
+                HubError::OperationConflict("request".to_string()),
+                "conflict",
+            ),
+            (HubError::AgentConflict, "conflict"),
+            (HubError::StaleTarget, "conflict"),
+            (HubError::ApprovalGuardMismatch, "conflict"),
+            (HubError::AlreadyDecided, "conflict"),
+            (HubError::InstanceNotFound, "not_found"),
+            (HubError::SessionNotFound, "not_found"),
+            (HubError::AttachmentNotFound, "not_found"),
+            (HubError::ApprovalNotFound, "not_found"),
+            (HubError::QuestionNotFound, "not_found"),
+            (HubError::Unsupported, "unsupported"),
+            (HubError::Expired, "expired"),
+            (HubError::AuthorityModeMismatch, "invalid_argument"),
+            (HubError::NotChecked, "invalid_argument"),
+            (HubError::IdentityUnstable, "invalid_argument"),
+            (HubError::SelectionRequired, "invalid_argument"),
+            (
+                HubError::InvalidRequest("request".to_string()),
+                "invalid_argument",
+            ),
+            (
+                HubError::ValueError(ValueError::new("value")),
+                "invalid_argument",
+            ),
+            (
+                HubError::AttachmentRejected("rejected".to_string()),
+                "invalid_argument",
+            ),
+            (
+                HubError::Store(StoreError::Corrupt("private details".to_string())),
+                "internal",
+            ),
+            (HubError::Adapter("private details".to_string()), "internal"),
+            (
+                HubError::Io(std::io::Error::other("private details")),
+                "internal",
+            ),
+        ];
+        for (error, code) in cases {
+            let view = CommandError::from(error);
+            assert_eq!(view.code, code, "{}", view.message);
+            assert!(!view.message.is_empty());
+        }
+        let busy = CommandError::from(HubError::Store(StoreError::Corrupt("private".into())));
+        assert_eq!(busy.message, "The Hub could not complete the request.");
+        assert_eq!(
+            CommandError::from("plain failure".to_string()).code,
+            "operation_failed"
+        );
+        assert_eq!(
+            String::from(CommandError::from("plain failure")),
+            "plain failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_commands_project_the_runtime() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        let snapshot = super::runtime_snapshot(state.clone()).expect("snapshot");
+        assert!(snapshot.schema_version >= 1);
+        assert!(snapshot.generated_at_unix_ms > 0);
+        let owner = super::owner_snapshot(state.clone()).expect("owner snapshot");
+        assert_eq!(owner.runtime.schema_version, snapshot.schema_version);
+        assert!(owner.clients.is_empty());
+        let error = super::owner_agent_incarnation(state.clone(), "missing".to_string())
+            .expect_err("unknown incarnation");
+        assert_eq!(error.code, "not_found");
+        let hub = synthetic_hub(state.inner());
+        let source = hub.discover().await.unwrap().remove(0);
+        let registered = hub.attach(&source).await.unwrap();
+        let incarnation =
+            super::owner_agent_incarnation(state.clone(), registered.public_id.clone())
+                .expect("incarnation lookup")
+                .expect("attached incarnation");
+        assert!(!incarnation.current_instance_id.is_empty());
+        let endpoint = super::diagnostics_endpoint(state.clone()).expect("endpoint");
+        if let Some(endpoint) = endpoint.endpoint {
+            let address: std::net::SocketAddr = endpoint.parse().expect("address");
+            assert!(address.ip().is_loopback());
+        }
+        assert_eq!(super::service_settings(state.clone()).mode, "standalone");
+        assert_eq!(
+            super::sign_in_status(state.clone()).state,
+            crate::auth::SignInState::Idle
+        );
+        let _ = super::cancel_cloud_sign_in(app.handle(), state.clone());
+        let rows = super::list_sources(state.clone()).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].product, "synthetic");
+        assert_eq!(rows[0].status, "off");
+        assert_eq!(
+            super::open_logs_folder(state.clone()).unwrap_err().message,
+            "The Hub logs folder is unavailable."
+        );
+        std::fs::create_dir_all(app.state_dir().join("logs")).unwrap();
+        // The folder exists; opening it is delegated to the OS and not asserted.
+        assert!(super::open_external_url("not a url".to_string()).is_err());
+    }
+
+    #[tokio::test]
+    async fn source_listing_and_toggling_use_real_discovery_and_attachment() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        let hub = synthetic_hub(state.inner());
+        let rows = super::list_sources(state.clone()).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "synthetic-registration");
+        assert_eq!(rows[0].product, "synthetic");
+        assert_eq!(rows[0].status, "unsupported");
+        assert_eq!(
+            rows[0].detail.as_deref(),
+            Some("This agent type is not supported yet.")
+        );
+        assert!(!hub
+            .owner_catalog()
+            .unwrap()
+            .iter()
+            .any(|instance| instance.checked));
+
+        let enabled = super::set_source_remote_enabled(
+            app.handle(),
+            state.clone(),
+            "synthetic-registration".to_string(),
+            true,
+        )
+        .await
+        .expect("enable");
+        assert_eq!(enabled.len(), 1);
+        let registered = hub.owner_catalog().unwrap();
+        assert_eq!(registered.len(), 1);
+        assert_eq!(enabled[0].id, registered[0].public_id);
+        assert_eq!(
+            enabled[0].agent_id.as_deref(),
+            Some(registered[0].public_id.as_str())
+        );
+        assert!(hub
+            .owner_catalog()
+            .unwrap()
+            .iter()
+            .any(|instance| instance.checked));
+
+        let disabled = super::set_source_remote_enabled(
+            app.handle(),
+            state.clone(),
+            "synthetic-registration".to_string(),
+            false,
+        )
+        .await
+        .expect("disable");
+        assert_eq!(disabled.len(), 1);
+        assert!(!hub
+            .owner_catalog()
+            .unwrap()
+            .iter()
+            .any(|instance| instance.checked));
+
+        // An unknown id cannot be enabled, but disabling it is idempotent.
+        let error = super::set_source_remote_enabled(
+            app.handle(),
+            state.clone(),
+            "missing".to_string(),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.message,
+            "This agent is not available. Refresh and try again."
+        );
+        super::set_source_remote_enabled(app.handle(), state.clone(), "missing".to_string(), false)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pairing_lifecycle_moves_from_idle_to_waiting_and_cancelled() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        assert_eq!(super::pairing_status(state.clone()).state, "idle");
+
+        let view = super::begin_standalone_pairing(app.handle(), state.clone())
+            .await
+            .expect("pairing invitation");
+        assert!(view.invitation.starts_with("whalerein://pair?invitation="));
+        assert_eq!(view.fingerprint, "standalone:test-installation");
+        assert!(view.expires_at_unix_ms.unwrap() > whalerein_hub::util::now_unix_ms());
+        assert_eq!(super::pairing_status(state.clone()).state, "waiting");
+
+        super::cancel_standalone_pairing(app.handle(), state.clone()).unwrap();
+        assert_eq!(super::pairing_status(state.clone()).state, "idle");
+
+        *state
+            .pairing_expiry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(1);
+        let expired = super::pairing_status(state.clone());
+        assert_eq!(expired.state, "expired");
+        assert_eq!(
+            expired.detail.as_deref(),
+            Some("The invitation expired; create a new one.")
+        );
+    }
+
+    #[tokio::test]
+    async fn window_commands_open_and_close_real_mock_windows() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        super::open_pairing_window(app.handle()).unwrap();
+        assert!(app.handle().get_webview_window("pairing").is_some());
+        super::open_advanced_window(app.handle()).unwrap();
+        assert!(app.handle().get_webview_window("advanced").is_some());
+        super::close_window(app.handle(), "pairing".to_string()).unwrap();
+        super::close_window(app.handle(), "missing".to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn codex_commands_explain_missing_profiles() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        let error = super::connect_codex(state.clone(), "missing".to_string())
+            .await
+            .err()
+            .expect("missing Codex profile");
+        assert_eq!(
+            error.message,
+            "This Codex profile is no longer available. Refresh agents and try again."
+        );
+        let error = super::restart_codex_client(
+            state.clone(),
+            "missing".to_string(),
+            crate::codex_setup::Client::Cli,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.message, "This Codex profile is no longer available.");
+    }
+
+    #[tokio::test]
+    async fn dsh_setup_reports_unavailable_profiles() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        let error = super::apply_dsh_app_server(state.clone(), "missing".to_string())
+            .await
+            .err()
+            .expect("DSH adapter unavailable");
+        assert_eq!(error.message, "The DSH App Server is unavailable.");
+
+        let bundle = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let adapter = Arc::new(
+            whalerein_hub_dsh::DshAdapter::new(
+                whalerein_hub_dsh::DshConfig::new(bundle.path()).with_dsh_home(home.path()),
+            )
+            .unwrap(),
+        );
+        state.products().set_dsh(Some(adapter));
+        let error = super::apply_dsh_app_server(state.clone(), "missing".to_string())
+            .await
+            .err()
+            .expect("DSH profile unavailable");
+        assert_eq!(error.message, "This DSH profile is no longer available.");
+    }
+
+    #[tokio::test]
+    async fn device_commands_fail_cleanly_without_a_relay_and_run_with_one() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        // No relay means no router, so owner device commands are unavailable.
+        for error in [
+            super::disconnect_device(app.handle(), state.clone(), "device".to_string())
+                .unwrap_err()
+                .message,
+            super::revoke_device(app.handle(), state.clone(), "device".to_string())
+                .unwrap_err()
+                .message,
+            super::decide_pairing(app.handle(), state.clone(), "claim".to_string(), true)
+                .unwrap_err()
+                .message,
+        ] {
+            assert_eq!(error, "The Host relay is unavailable.");
+        }
+
+        state
+            .runtime()
+            .unwrap()
+            .reconfigure(crate::test_support::INSTALLATION, None, Some("127.0.0.1:1"))
+            .await
+            .unwrap();
+        super::disconnect_device(app.handle(), state.clone(), "device".to_string())
+            .expect("disconnect unknown device");
+        super::revoke_device(app.handle(), state.clone(), "device".to_string())
+            .expect("revoking an unknown device is idempotent");
+        let decided = super::decide_pairing(app.handle(), state.clone(), "claim".to_string(), true);
+        assert!(decided.is_err());
+        let owner = super::owner_snapshot(state.clone()).unwrap();
+        assert!(owner.clients.is_empty());
+    }
+
+    #[test]
+    fn build_views_marks_unstable_identity_conflicts_and_read_only_rows() {
+        let mut unstable = discovered("dsh", "DSH · web · :3080", InstallState::Installed, true);
+        unstable.candidate.agent_key.clear();
+        let rows = build_views(&[unstable], &[], |_| None);
+        assert_eq!(rows[0].status, "identityUnstable");
+        assert!(!rows[0].can_toggle);
+        assert_eq!(
+            rows[0].detail.as_deref(),
+            Some("Open the Agent with a durable profile before enabling remote control.")
+        );
+
+        // Codex does not require live discovery, so a conflict on a connected
+        // registration is surfaced verbatim.
+        let label = "Codex · shared";
+        let mut catalog = catalog_instance("public-codex", "codex", label, true, true);
+        catalog.conflict = true;
+        let rows = build_views(&[], &[catalog], |_| None);
+        assert!(rows[0].conflict);
+        assert_eq!(rows[0].status, "ready");
+
+        // A shared opt-in Codex profile is read-only; when it is down the tray
+        // explains how to connect it instead of offering a dead switch.
+        let mut shared = discovered("codex", label, InstallState::Installed, false);
+        shared.candidate.store = whalerein_hub::StoreKind::Shared {
+            store_id: "store".to_string(),
+            opt_in: true,
+        };
+        let offline = catalog_instance("public-codex", "codex", label, false, false);
+        let rows = build_views(&[shared.clone()], &[offline], |_| {
+            Some("public-codex".into())
+        });
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].read_only);
+        assert_eq!(rows[0].status, "notRunning");
+        assert_eq!(
+            rows[0].detail.as_deref(),
+            Some("Select Connect Codex to set up a shared App Server.")
+        );
+    }
+
+    #[tokio::test]
+    async fn configuration_commands_round_trip_through_the_service_state() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        assert_eq!(super::service_settings(state.clone()).mode, "standalone");
+        let relay = super::set_standalone_relay(
+            app.handle(),
+            state.clone(),
+            "relay.example:1883".to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            relay.standalone_relay.as_deref(),
+            Some("relay.example:1883")
+        );
+        let cloud = super::switch_service_mode(
+            app.handle(),
+            state.clone(),
+            "cloud".to_string(),
+            "production".to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cloud.mode, "cloud");
+        assert_eq!(super::service_settings(state.clone()).mode, "cloud");
+
+        // A waiting attempt is not restarted and can be cancelled.
+        state.set_sign_in_view(
+            crate::auth::SignInView::new(crate::auth::SignInState::Waiting),
+            5,
+        );
+        let waiting = super::begin_cloud_sign_in(app.handle(), state.clone())
+            .await
+            .unwrap();
+        assert_eq!(waiting.state, crate::auth::SignInState::Waiting);
+        let idle = super::cancel_cloud_sign_in(app.handle(), state.clone());
+        assert_eq!(idle.state, crate::auth::SignInState::Idle);
+
+        // A signed-out account makes retry and sign-out purely local.
+        super::retry_cloud(app.handle(), state.clone())
+            .await
+            .unwrap();
+        super::sign_out_cloud(app.handle(), state.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            super::sign_in_status(state.clone()).state,
+            crate::auth::SignInState::Idle
+        );
+    }
+
+    /// Discovery-only adapter fixture for product-specific command branches.
+    struct FixtureAdapter {
+        product: &'static str,
+        live: bool,
+        locator: Option<std::path::PathBuf>,
+        descriptor: String,
+        store: whalerein_hub::StoreKind,
+    }
+
+    #[async_trait::async_trait]
+    impl whalerein_hub::AgentAdapter for FixtureAdapter {
+        fn product_key(&self) -> &'static str {
+            self.product
+        }
+
+        async fn discover(
+            &self,
+        ) -> Result<Vec<whalerein_hub::AgentCandidate>, whalerein_hub::AdapterError> {
+            Ok(vec![whalerein_hub::AgentCandidate {
+                product: self.product.to_string(),
+                agent_key: format!("{}-agent", self.product),
+                profile: "web".to_string(),
+                locator: self
+                    .locator
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned()),
+                display_hint: self.product.to_string(),
+                instance_id: None,
+                registration_key: format!("{}-registration", self.product),
+                label: format!("{} · web", self.product),
+                endpoint: whalerein_hub::EndpointRef {
+                    fingerprint: format!("{}-fingerprint", self.product),
+                    descriptor: self.descriptor.clone(),
+                },
+                store: self.store.clone(),
+                install: InstallState::Installed,
+                live: self.live,
+            }])
+        }
+
+        async fn attach(
+            &self,
+            _candidate: &whalerein_hub::AgentCandidate,
+        ) -> Result<whalerein_hub::AttachedInstance, whalerein_hub::AdapterError> {
+            panic!("attachment is not used by these command branches");
+        }
+    }
+
+    fn register_fixture(
+        state: &AppState,
+        product: &'static str,
+        live: bool,
+        locator: Option<std::path::PathBuf>,
+        descriptor: &str,
+    ) {
+        state
+            .hub()
+            .unwrap()
+            .register_adapter(Arc::new(FixtureAdapter {
+                product,
+                live,
+                locator,
+                descriptor: descriptor.to_string(),
+                store: whalerein_hub::StoreKind::Shared {
+                    store_id: "store".to_string(),
+                    opt_in: true,
+                },
+            }))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_codex_builds_instructions_for_a_dormant_profile() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        let profile = tempfile::tempdir().unwrap();
+        register_fixture(
+            state.inner(),
+            "codex",
+            false,
+            Some(profile.path().to_path_buf()),
+            "unix:/tmp/custom-codex.sock",
+        );
+        let view = super::connect_codex(state.clone(), "codex-registration".to_string())
+            .await
+            .expect("setup instructions");
+        let super::CodexConnectionView::Setup { instructions } = view else {
+            panic!("a dormant profile returns setup instructions");
+        };
+        assert!(!instructions.automatic);
+        assert!(instructions
+            .server_command
+            .as_deref()
+            .unwrap_or_default()
+            .contains("unix:///tmp/custom-codex.sock"));
+        assert!(instructions.cli_command.contains("--remote"));
+
+        // The restart command rejects a custom socket before launching anything.
+        assert!(super::restart_codex_client(
+            state.clone(),
+            "codex-registration".to_string(),
+            crate::codex_setup::Client::Cli,
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn connect_codex_explains_missing_profile_paths() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        register_fixture(state.inner(), "codex", false, None, "unix:/tmp/codex.sock");
+        let error = super::connect_codex(state.clone(), "codex-registration".to_string())
+            .await
+            .err()
+            .expect("profile without a locator");
+        assert_eq!(error.message, "The Codex profile is unavailable.");
+
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        let profile = tempfile::tempdir().unwrap();
+        register_fixture(
+            state.inner(),
+            "codex",
+            false,
+            Some(profile.path().to_path_buf()),
+            "tcp:127.0.0.1:9999",
+        );
+        let error = super::connect_codex(state.clone(), "codex-registration".to_string())
+            .await
+            .err()
+            .expect("profile without a socket");
+        assert_eq!(
+            error.message,
+            "Hub needs a local App Server socket to connect Codex."
+        );
+    }
+
+    #[tokio::test]
+    async fn dsh_setup_runs_against_the_discovered_profile() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        let bundle = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        state.products().set_dsh(Some(Arc::new(
+            whalerein_hub_dsh::DshAdapter::new(
+                whalerein_hub_dsh::DshConfig::new(bundle.path()).with_dsh_home(home.path()),
+            )
+            .unwrap(),
+        )));
+        register_fixture(state.inner(), "dsh", false, None, "dsh:endpoint");
+        let error = super::apply_dsh_app_server(state.clone(), "dsh-profile:dsh-agent".to_string())
+            .await
+            .err()
+            .expect("profile without a locator");
+        assert_eq!(error.message, "The DSH profile is unavailable.");
+    }
+
+    #[test]
+    fn external_opener_only_reports_spawn_failures() {
+        // The OS opener is spawned with one argument; a missing target is the
+        // opener's error, not a spawn failure here.
+        assert!(
+            super::open_with_system(std::ffi::OsStr::new("/definitely/not/a/whalerein-path"))
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn commands_report_an_uninitialized_service_selection() {
+        let app = MockApp::new();
+        let _runtime = crate::test_support::start_runtime(&app).await;
+        let state = app.state();
+        assert_eq!(
+            super::switch_service_mode(
+                app.handle(),
+                state.clone(),
+                "cloud".to_string(),
+                "production".to_string(),
+            )
+            .await
+            .unwrap_err()
+            .message,
+            "The Hub service is not initialized."
+        );
+        assert_eq!(
+            super::set_standalone_relay(
+                app.handle(),
+                state.clone(),
+                "relay.example:1883".to_string(),
+            )
+            .await
+            .unwrap_err()
+            .message,
+            "The Hub service is not initialized."
+        );
+        assert_eq!(
+            super::retry_cloud(app.handle(), state.clone())
+                .await
+                .unwrap_err()
+                .message,
+            "The Hub service is not initialized."
+        );
+        assert_eq!(
+            super::sign_out_cloud(app.handle(), state.clone())
+                .await
+                .unwrap_err()
+                .message,
+            "The Hub service is not initialized."
+        );
+    }
+
+    #[tokio::test]
+    async fn enabling_an_already_registered_source_skips_attachment() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        let hub = synthetic_hub(state.inner());
+        let source = hub.discover().await.unwrap().remove(0);
+        let registered = hub.attach(&source).await.unwrap();
+        let rows = super::set_source_remote_enabled(
+            app.handle(),
+            state.clone(),
+            registered.public_id.clone(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, registered.public_id);
+        assert!(rows[0].remote_enabled);
+    }
+
+    #[tokio::test]
+    async fn standalone_pairing_requires_a_bound_standalone_authority() {
+        // A Hub without a bound authority cannot issue local invitations.
+        let app = MockApp::new();
+        app.configure(Mode::Cloud, None);
+        let _runtime = start_runtime_without_authority(&app).await;
+        let state = app.state();
+        let error = super::begin_standalone_pairing(app.handle(), state)
+            .await
+            .err()
+            .expect("no standalone authority");
+        assert_eq!(error.message, "Standalone pairing requires Standalone mode");
     }
 }

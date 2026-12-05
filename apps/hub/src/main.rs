@@ -16,6 +16,9 @@ mod state;
 mod tray;
 mod windows;
 
+#[cfg(test)]
+mod test_support;
+
 use tauri::Manager;
 
 fn main() {

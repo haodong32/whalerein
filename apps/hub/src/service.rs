@@ -429,6 +429,420 @@ fn write_and_rename(temporary: &Path, path: &Path, bytes: &[u8]) -> Result<(), S
 mod tests {
     use super::*;
 
+    fn credential(environment: CloudEnvironment, workspace: &str) -> BrokerCredential {
+        BrokerCredential {
+            mqtt_url: "mqtts://broker.example.test:8883".to_string(),
+            username: "host".to_string(),
+            password: "secret".to_string(),
+            node_id: "node".to_string(),
+            incarnation: "inc-1".to_string(),
+            authority_public_key: "key".to_string(),
+            access_origin: "https://access.example.test".to_string(),
+            issuer: "https://login.example.test/oidc".to_string(),
+            workspace_id: workspace.to_string(),
+            region: "test".to_string(),
+            service: environment.catalog().service.to_string(),
+            environment: environment.as_str().to_string(),
+            enrollment_revision: "1".to_string(),
+            operation_id: "operation".to_string(),
+        }
+    }
+
+    #[test]
+    fn service_selectors_round_trip_and_reject_unknown_values() {
+        for mode in [Mode::Standalone, Mode::Cloud] {
+            assert_eq!(Mode::parse(mode.as_str()), Ok(mode));
+        }
+        assert_eq!(
+            Mode::parse("hybrid").unwrap_err(),
+            "unknown service mode: hybrid"
+        );
+        for environment in [
+            CloudEnvironment::Local,
+            CloudEnvironment::Staging,
+            CloudEnvironment::Production,
+        ] {
+            assert_eq!(
+                CloudEnvironment::parse(environment.as_str()),
+                Ok(environment)
+            );
+        }
+        assert_eq!(
+            CloudEnvironment::parse("qa").unwrap_err(),
+            "unknown Cloud environment: qa"
+        );
+        assert_eq!(CloudEnvironment::default(), CloudEnvironment::Production);
+        assert_eq!(
+            serde_json::to_string(&Mode::Standalone).unwrap(),
+            "\"standalone\""
+        );
+        assert_eq!(
+            serde_json::to_string(&CloudEnvironment::Staging).unwrap(),
+            "\"staging\""
+        );
+    }
+
+    #[test]
+    fn each_environment_bakes_its_own_control_plane() {
+        let local = CloudEnvironment::Local.catalog();
+        assert_eq!(local.api_origin, "https://app.whalerein.test");
+        assert_eq!(local.issuer, "https://auth.whalerein.test/oidc");
+        assert_eq!(local.service, "official-local");
+        let staging = CloudEnvironment::Staging.catalog();
+        assert_eq!(staging.api_origin, "https://app.staging.whalerein.com");
+        assert_eq!(staging.service, "official-staging");
+        let production = CloudEnvironment::Production.catalog();
+        assert_eq!(production.issuer, "https://login.whalerein.com/oidc");
+        assert_eq!(production.service, "official-production");
+    }
+
+    #[test]
+    fn relay_uses_the_persisted_value_before_the_environment() {
+        let _guard = crate::test_support::env_lock();
+        // Serialized by the test-only environment lock.
+        std::env::set_var("WHALEREIN_HUB_MQTT", " relay.example:1883 ");
+        let config = ServiceConfig {
+            standalone_relay: Some("chosen.example:1883".to_string()),
+            ..ServiceConfig::default()
+        };
+        assert_eq!(config.relay().as_deref(), Some("chosen.example:1883"));
+        let empty = ServiceConfig::default();
+        assert_eq!(empty.relay().as_deref(), Some(" relay.example:1883 "));
+        // Serialized by the test-only environment lock.
+        std::env::set_var("WHALEREIN_HUB_MQTT", "   ");
+        assert_eq!(ServiceConfig::default().relay(), None);
+        std::env::remove_var("WHALEREIN_HUB_MQTT");
+        assert_eq!(ServiceConfig::default().relay(), None);
+    }
+
+    #[test]
+    fn service_settings_refuse_a_state_path_that_is_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("state");
+        std::fs::write(&file, b"occupied").unwrap();
+        let error = save_config(&file, &ServiceConfig::default()).unwrap_err();
+        assert!(!error.is_empty());
+    }
+
+    #[test]
+    fn relay_parser_rejects_malformed_ipv6_and_ports() {
+        for invalid in [
+            "host:port",
+            "[::1:1883",
+            "host:-1",
+            "host: 1",
+            "2001:db8::1:1883",
+        ] {
+            assert!(split_relay(invalid).is_err(), "{invalid}");
+        }
+        assert_eq!(
+            split_relay("[2001:db8::1]:1883").unwrap(),
+            ("2001:db8::1", 1883)
+        );
+    }
+
+    #[test]
+    fn credentials_reject_a_mismatched_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = credential(CloudEnvironment::Staging, "workspace-a");
+        save_credential(dir.path(), CloudEnvironment::Production, &staging).unwrap();
+        assert!(read_credential(dir.path(), CloudEnvironment::Production, "workspace-a").is_none());
+    }
+
+    #[test]
+    fn malformed_service_settings_are_reported_not_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(SERVICE_FILE), b"{not json").unwrap();
+        let error = load_config(dir.path()).unwrap_err();
+        assert!(error.starts_with("service settings are invalid"), "{error}");
+
+        let unreadable = tempfile::tempdir().unwrap();
+        std::fs::create_dir(unreadable.path().join(SERVICE_FILE)).unwrap();
+        let error = load_config(unreadable.path()).unwrap_err();
+        assert!(
+            error.starts_with("service settings could not be read"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn saving_settings_reports_a_failed_atomic_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(SERVICE_FILE)).unwrap();
+        let error = save_config(dir.path(), &ServiceConfig::default()).unwrap_err();
+        assert!(error.contains("could not be replaced"), "{error}");
+        // The temporary file never survives a failed replace.
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn credentials_are_environment_and_workspace_scoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let production = credential(CloudEnvironment::Production, "workspace-a");
+        assert!(read_credential(dir.path(), CloudEnvironment::Production, "workspace-a").is_none());
+        save_credential(dir.path(), CloudEnvironment::Production, &production).unwrap();
+        let restored = read_credential(dir.path(), CloudEnvironment::Production, "workspace-a")
+            .expect("stored credential");
+        assert_eq!(restored.workspace_id, "workspace-a");
+        // A different environment, workspace or service never reuses it.
+        assert!(read_credential(dir.path(), CloudEnvironment::Staging, "workspace-a").is_none());
+        assert!(read_credential(dir.path(), CloudEnvironment::Production, "workspace-b").is_none());
+        let mut foreign_service = production.clone();
+        foreign_service.service = "another-service".to_string();
+        save_credential(dir.path(), CloudEnvironment::Production, &foreign_service).unwrap();
+        assert!(read_credential(dir.path(), CloudEnvironment::Production, "workspace-a").is_none());
+        remove_credential(dir.path(), CloudEnvironment::Production).unwrap();
+        assert!(read_credential(dir.path(), CloudEnvironment::Production, "workspace-a").is_none());
+        // Removing an absent credential is idempotent.
+        remove_credential(dir.path(), CloudEnvironment::Production).unwrap();
+    }
+
+    #[test]
+    fn unreadable_credentials_are_discarded_instead_of_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("broker-credential-production.json"),
+            b"not a credential",
+        )
+        .unwrap();
+        assert!(read_credential(dir.path(), CloudEnvironment::Production, "w").is_none());
+    }
+
+    #[test]
+    fn unremovable_credentials_surface_a_safe_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("broker-credential-production.json")).unwrap();
+        assert_eq!(
+            remove_credential(dir.path(), CloudEnvironment::Production),
+            Err("A local Cloud credential could not be removed.".to_string())
+        );
+    }
+
+    #[test]
+    fn legacy_credentials_are_removed_for_every_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        for environment in ENVIRONMENTS {
+            std::fs::write(
+                dir.path()
+                    .join(format!("cloud-credential-{}.json", environment.as_str())),
+                b"legacy",
+            )
+            .unwrap();
+        }
+        assert!(remove_legacy_credentials(dir.path()).unwrap());
+        for environment in ENVIRONMENTS {
+            assert!(!dir
+                .path()
+                .join(format!("cloud-credential-{}.json", environment.as_str()))
+                .exists());
+        }
+        assert!(!remove_legacy_credentials(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn enrollment_clients_cover_every_environment() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let identity = || HostIdentity::generate();
+        for environment in [
+            CloudEnvironment::Production,
+            CloudEnvironment::Staging,
+            CloudEnvironment::Local,
+        ] {
+            enrollment_client(environment, "host-test", identity())
+                .unwrap_or_else(|error| panic!("{environment:?}: {error}"));
+        }
+        let _guard = crate::test_support::env_lock();
+        let missing = std::env::temp_dir().join("whalerein-missing-ca-test.pem");
+        let _ = std::fs::remove_file(&missing);
+        // Serialized by the test-only environment lock.
+        std::env::set_var(CA_ENV, &missing);
+        assert_eq!(
+            enrollment_client(CloudEnvironment::Local, "host-test", identity())
+                .map(|_| ())
+                .unwrap_err(),
+            "Could not read the configured Cloud CA."
+        );
+        let invalid = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            invalid.path(),
+            b"-----BEGIN CERTIFICATE-----\nnot-base64!!!\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        // Serialized by the test-only environment lock.
+        std::env::set_var(CA_ENV, invalid.path());
+        let error = enrollment_client(CloudEnvironment::Local, "host-test", identity())
+            .map(|_| ())
+            .unwrap_err();
+        assert!(
+            error.contains("Cloud CA certificate is invalid")
+                || error.contains("Cloud HTTP client configuration is invalid"),
+            "{error}"
+        );
+        // Serialized by the test-only environment lock.
+        std::env::remove_var(CA_ENV);
+    }
+
+    #[test]
+    fn host_name_is_a_display_safe_non_empty_string() {
+        let name = host_name();
+        assert!(!name.is_empty());
+        assert!(name.chars().count() <= 120);
+        assert!(!name.chars().any(char::is_control));
+    }
+
+    #[test]
+    fn service_settings_project_the_runtime_selection() {
+        let runtime = ServiceRuntime {
+            data_dir: PathBuf::from("/tmp/hub"),
+            installation_id: "installation-1".to_string(),
+            host_name: Some("Studio".to_string()),
+            fingerprint: Some("fingerprint-1".to_string()),
+            configured: ServiceConfig {
+                mode: Mode::Standalone,
+                environment: CloudEnvironment::Staging,
+                standalone_relay: Some("relay.example:1883".to_string()),
+            },
+            account: Some(crate::auth::test_account("owner@example.test")),
+            enrolled: true,
+            error: Some("reconnecting".to_string()),
+        };
+        let settings = runtime.settings();
+        assert_eq!(settings.mode, "standalone");
+        assert_eq!(settings.cloud_environment, "staging");
+        assert_eq!(
+            settings.account_email.as_deref(),
+            Some("owner@example.test")
+        );
+        assert_eq!(
+            settings.standalone_relay.as_deref(),
+            Some("relay.example:1883")
+        );
+        assert_eq!(settings.host_name.as_deref(), Some("Studio"));
+        assert_eq!(settings.host_id.as_deref(), Some("installation-1"));
+        assert_eq!(settings.fingerprint.as_deref(), Some("fingerprint-1"));
+        assert!(settings.enrolled);
+        assert_eq!(settings.error.as_deref(), Some("reconnecting"));
+        assert_eq!(
+            settings.allow_environment_selection,
+            allow_environment_selection()
+        );
+
+        let empty = ServiceRuntime::default().settings();
+        assert_eq!(empty.mode, "cloud");
+        assert_eq!(empty.host_id, None);
+        assert_eq!(empty.account_email, None);
+    }
+
+    #[test]
+    fn standalone_settings_prefer_the_access_host_id_override() {
+        let _guard = crate::test_support::env_lock();
+        let runtime = ServiceRuntime {
+            installation_id: "installation-1".to_string(),
+            configured: ServiceConfig {
+                mode: Mode::Standalone,
+                ..ServiceConfig::default()
+            },
+            ..ServiceRuntime::default()
+        };
+        // Serialized by the test-only environment lock.
+        std::env::set_var("WHALEREIN_HUB_HOST_ID", "  access-host  ");
+        assert_eq!(
+            runtime.settings().host_id.as_deref(),
+            Some("access-host"),
+            "the trimmed Access host id wins in Standalone mode"
+        );
+        // Serialized by the test-only environment lock.
+        std::env::set_var("WHALEREIN_HUB_HOST_ID", "   ");
+        assert_eq!(
+            runtime.settings().host_id.as_deref(),
+            Some("installation-1")
+        );
+        // Serialized by the test-only environment lock.
+        std::env::remove_var("WHALEREIN_HUB_HOST_ID");
+        let cloud = ServiceRuntime {
+            installation_id: "installation-1".to_string(),
+            ..ServiceRuntime::default()
+        };
+        // Serialized by the test-only environment lock.
+        std::env::set_var("WHALEREIN_HUB_HOST_ID", "ignored-host");
+        assert_eq!(cloud.settings().host_id.as_deref(), Some("installation-1"));
+        // Serialized by the test-only environment lock.
+        std::env::remove_var("WHALEREIN_HUB_HOST_ID");
+    }
+
+    #[test]
+    fn external_url_validation_rejects_every_unsafe_shape() {
+        assert_eq!(
+            validate_external_url("   ").unwrap_err(),
+            "the URL is empty or too long"
+        );
+        let long = format!("https://example.test/{}", "a".repeat(2048));
+        assert_eq!(
+            validate_external_url(&long).unwrap_err(),
+            "the URL is empty or too long"
+        );
+        assert_eq!(
+            validate_external_url("https://example.test/a\nb").unwrap_err(),
+            "the URL contains whitespace or control characters"
+        );
+        assert_eq!(
+            validate_external_url("https:///path").unwrap_err(),
+            "the URL has no host"
+        );
+        assert_eq!(
+            validate_external_url("https://:443/path").unwrap_err(),
+            "the URL has no host"
+        );
+        assert_eq!(
+            validate_external_url("http://localhost:8080").unwrap_err(),
+            "plain HTTP is only allowed for 127.0.0.1"
+        );
+        assert_eq!(
+            validate_external_url("ftp://example.test").unwrap_err(),
+            "only HTTPS URLs can be opened"
+        );
+        assert_eq!(
+            validate_external_url("https://example.test/path?x=1#frag").unwrap(),
+            "https://example.test/path?x=1#frag"
+        );
+        assert_eq!(
+            validate_external_url(" http://127.0.0.1:18090/status ").unwrap(),
+            "http://127.0.0.1:18090/status"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_files_are_private_to_the_current_user() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("nested");
+        save_credential(
+            &nested,
+            CloudEnvironment::Production,
+            &credential(CloudEnvironment::Production, "w"),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(nested.join("broker-credential-production.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
     #[test]
     fn fresh_install_uses_cloud_and_persists_standalone_relay() {
         let dir = tempfile::tempdir().unwrap();

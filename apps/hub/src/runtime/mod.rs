@@ -1157,4 +1157,153 @@ mod tests {
         .await
         .expect("request completes")
     }
+
+    #[tokio::test]
+    async fn a_failed_diagnostics_listener_is_reported_without_stopping_the_runtime() {
+        {
+            let _guard = crate::test_support::env_lock();
+            std::env::set_var("WHALEREIN_HUB_METRICS_ADDR", "0.0.0.0:0");
+        }
+        let state = TempState::new();
+        let runtime = test_runtime(&state).await;
+        std::env::remove_var("WHALEREIN_HUB_METRICS_ADDR");
+        assert!(runtime.diagnostics_endpoint().is_none());
+        let snapshot = runtime.snapshot();
+        assert!(snapshot
+            .recent_errors
+            .iter()
+            .any(|recent| recent.code == "diagnostics_server_failed"));
+        // The rest of the runtime still works.
+        assert!(runtime.hub().service_status().mode.is_some());
+        runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn snapshot_projects_registered_sources() {
+        use whalerein_hub::synthetic::{SyntheticAdapter, SyntheticInstanceSpec};
+        use whalerein_hub::StoreKind;
+
+        let state = TempState::new();
+        let runtime = test_runtime(&state).await;
+        let hub = runtime.hub();
+        hub.register_adapter(Arc::new(SyntheticAdapter::new(vec![
+            SyntheticInstanceSpec::new(
+                "synthetic-registration",
+                "Synthetic · web",
+                "synthetic-fingerprint",
+                StoreKind::Isolated,
+            ),
+        ])))
+        .unwrap();
+        let source = hub.discover().await.unwrap().remove(0);
+        let registered = hub.attach(&source).await.unwrap();
+        hub.set_checked(&registered.public_id, true).unwrap();
+        let snapshot = runtime.snapshot();
+        assert_eq!(snapshot.sources.len(), 1);
+        assert_eq!(snapshot.sources[0].label, "synthetic · Synthetic · web");
+        runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn reconfigure_rejects_an_invalid_cloud_authority() {
+        let state = TempState::new();
+        let runtime = test_runtime(&state).await;
+        let mut credential = test_credential(SocketAddr::from(([127, 0, 0, 1], 1)));
+        credential.workspace_id = "bad authority".to_string();
+        let error = runtime
+            .reconfigure("runtime-test", Some(&credential), None)
+            .await
+            .unwrap_err();
+        assert!(error.contains("authority id"), "{error}");
+        runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn reconfigure_after_shutdown_is_refused() {
+        let state = TempState::new();
+        let runtime = test_runtime(&state).await;
+        runtime.shutdown();
+        let error = runtime
+            .reconfigure("runtime-test", None, Some("relay.example:1883"))
+            .await
+            .unwrap_err();
+        assert_eq!(error, "The Hub is shutting down.");
+        // Both shutdown paths are idempotent once the runtime is stopped.
+        runtime.shutdown();
+        runtime.shutdown_gracefully().await;
+        assert!(runtime.hub().is_closed());
+    }
+
+    #[tokio::test]
+    async fn transport_configuration_failure_is_reported_in_the_cloud_status() {
+        let state = TempState::new();
+        let (broker, server) = stalled_broker().await;
+        let runtime = test_cloud_runtime(&state, broker).await;
+        let mut credential = test_credential(broker);
+        credential.mqtt_url = "http://not-mqtt".to_string();
+        let error = runtime
+            .reconfigure("runtime-test", Some(&credential), None)
+            .await
+            .unwrap_err();
+        assert!(error.contains("Cloud MQTT URL"), "{error}");
+        let snapshot = runtime.snapshot();
+        assert_eq!(snapshot.cloud.state, CloudState::Stopped);
+        assert!(snapshot
+            .recent_errors
+            .iter()
+            .any(|recent| recent.code == "transport_configuration_failed"));
+        let cloud_error = snapshot.cloud.last_error.expect("cloud error");
+        assert!(cloud_error.message.contains("Cloud MQTT URL"));
+        server.abort();
+        runtime.shutdown_gracefully().await;
+    }
+
+    #[tokio::test]
+    async fn a_cloud_hub_without_a_router_reports_stopped_and_the_last_error() {
+        let state = TempState::new();
+        let hub = Hub::open(HubConfig::new(state.path().join("host"))).unwrap();
+        hub.set_authority(
+            AuthorityId::cloud("ws", "local").unwrap(),
+            ServiceMode::Cloud,
+        )
+        .unwrap();
+        let runtime = Runtime::start_async(
+            hub,
+            Arc::new(HostIdentity::generate()),
+            None,
+            "runtime-test",
+            None,
+        )
+        .await;
+        runtime.record_error(
+            "transport_stopped",
+            ErrorLayer::Transport,
+            "the relay transport stopped",
+        );
+        let snapshot = runtime.snapshot();
+        assert_eq!(snapshot.cloud.state, CloudState::Stopped);
+        let error = snapshot.cloud.last_error.expect("recorded error");
+        assert_eq!(error.code, "transport_stopped");
+        assert_eq!(error.layer, ErrorLayer::Transport);
+        runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_standalone_hub_does_not_report_a_cloud_error() {
+        let state = TempState::new();
+        let runtime = test_runtime(&state).await;
+        runtime.record_error(
+            "transport_stopped",
+            ErrorLayer::Transport,
+            "the relay transport stopped",
+        );
+        let snapshot = runtime.snapshot();
+        assert_eq!(snapshot.cloud.state, CloudState::Disabled);
+        assert!(snapshot.cloud.last_error.is_none());
+        assert!(snapshot
+            .recent_errors
+            .iter()
+            .any(|recent| recent.code == "transport_stopped"));
+        runtime.shutdown();
+    }
 }
