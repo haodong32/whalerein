@@ -5,8 +5,6 @@ use whalerein_crypto::{event_aad, request_aad, ChannelRole};
 use whalerein_proto::EncryptedFrame;
 
 use super::SecurityError;
-#[cfg(feature = "protocol-testing")]
-pub use whalerein_crypto::{decode_nonce, encode_nonce};
 pub use whalerein_crypto::{ChannelKeys, EventAad, RequestAad};
 
 #[derive(Clone)]
@@ -14,7 +12,7 @@ pub struct SecureChannel {
     inner: whalerein_crypto::SecureChannel,
     host_id: String,
     device_id: String,
-    #[cfg(any(test, feature = "test-support", feature = "protocol-testing"))]
+    #[cfg(any(test, feature = "test-support"))]
     opposite: std::sync::Arc<std::sync::OnceLock<whalerein_crypto::SecureChannel>>,
 }
 
@@ -49,12 +47,12 @@ impl SecureChannel {
             inner: whalerein_crypto::SecureChannel::new(ChannelRole::Device, channel_id, keys),
             host_id: host_id.into(),
             device_id: device_id.into(),
-            #[cfg(any(test, feature = "test-support", feature = "protocol-testing"))]
+            #[cfg(any(test, feature = "test-support"))]
             opposite: Default::default(),
         })
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "protocol-testing"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_split(
         keys: ([u8; 32], [u8; 32]),
         channel_id: impl Into<String>,
@@ -145,7 +143,7 @@ impl SecureChannel {
         channels.insert(self.channel_id().to_owned(), self.clone());
     }
 
-    #[cfg(any(test, feature = "test-support", feature = "protocol-testing"))]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn peer_view(&self) -> Self {
         Self {
             inner: self
@@ -156,38 +154,6 @@ impl SecureChannel {
             device_id: self.device_id.clone(),
             opposite: std::sync::Arc::new(std::sync::OnceLock::from(self.inner.clone())),
         }
-    }
-
-    #[cfg(feature = "protocol-testing")]
-    pub fn key_fingerprint(&self) -> String {
-        self.inner.key_fingerprint()
-    }
-
-    #[cfg(feature = "protocol-testing")]
-    pub fn seal_raw(&self, aad: &[u8], plaintext: &[u8]) -> Result<EncryptedFrame, SecurityError> {
-        Ok(self.inner.seal(aad, plaintext)?)
-    }
-
-    #[cfg(feature = "protocol-testing")]
-    pub fn open_raw(&self, aad: &[u8], frame: &EncryptedFrame) -> Result<Vec<u8>, SecurityError> {
-        self.open(aad, frame)
-    }
-
-    #[cfg(feature = "protocol-testing")]
-    pub fn open_raw_parts(
-        &self,
-        aad: &[u8],
-        nonce: &[u8],
-        ciphertext: &[u8],
-    ) -> Result<Vec<u8>, SecurityError> {
-        self.open(
-            aad,
-            &EncryptedFrame {
-                channel_id: self.channel_id().to_owned(),
-                nonce: nonce.to_vec(),
-                ciphertext: ciphertext.to_vec(),
-            },
-        )
     }
 }
 
@@ -201,9 +167,8 @@ fn fixture_channels() -> &'static std::sync::Mutex<std::collections::HashMap<Str
 }
 
 /// Escape one canonical approval field so the `|` separator cannot be forged
-/// by content. The mapping is injective (`\` -> `\\`, `|` -> `\|`), matching
-/// `host/runtime/src/security/digest.js`; values without those bytes keep
-/// their historical digest.
+/// by content. The mapping is injective (`\` -> `\\`, `|` -> `\|`) and keeps
+/// values unchanged for content without those bytes.
 fn escape_approval_field(value: &str) -> String {
     value.replace('\\', "\\\\").replace('|', "\\|")
 }

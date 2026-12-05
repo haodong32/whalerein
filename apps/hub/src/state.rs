@@ -808,9 +808,9 @@ fn create_private_directory(dir: &std::path::Path) -> Result<(), String> {
 /// any secret byte is written; an existing file is truncated only after the
 /// mode is tightened. A failed `chmod` is an error, never ignored.
 fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    use std::io::Write;
     #[cfg(unix)]
     {
+        use std::io::Write;
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         if path.exists() {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))

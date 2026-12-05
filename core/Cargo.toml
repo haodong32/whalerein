@@ -69,7 +69,6 @@ fs4 = { workspace = true }
 directories = { workspace = true }
 hmac = "0.12"
 whalerein-crypto = { workspace = true, features = ["protocol-testing"] }
-hkdf = { workspace = true }
 rcgen = "0.14"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "rt-multi-thread"] }

@@ -1,6 +1,9 @@
 # Local plans and acceptance records are temporary workspace material.
 .local-docs/
 
+# Personal OpenSpec workspace; see openspec/README.md.
+openspec/
+
 
 # Build output and dependency trees.
 target/
