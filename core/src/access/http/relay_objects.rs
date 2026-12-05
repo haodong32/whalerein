@@ -268,6 +268,11 @@ impl AccessClient {
         &self,
         reference: &PayloadReference,
     ) -> Result<Vec<u8>, AccessError> {
+        // The buffered and streaming variants read the same short-lived
+        // capability. Enforce its shape and deadline before either path can
+        // contact Access, so an expired reference is a terminal error rather
+        // than an HTTP failure or (if the node still serves it) a usable read.
+        validate_stream_reference(reference)?;
         let request = self.relay_object_request(reference, self.transfer_timeout())?;
         let response = request
             .send()

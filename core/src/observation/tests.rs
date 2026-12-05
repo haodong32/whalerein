@@ -869,7 +869,7 @@ async fn session_observation_cancellation_interrupts_a_stalled_referenced_fetch(
         owner_node_id: "node-1".into(),
         ciphertext_bytes: ciphertext.len() as u64,
         sha256: crate::util::sha256(&ciphertext).to_vec(),
-        expires_at_unix_ms: 1,
+        expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
         purpose: PayloadPurpose::Result as i32,
     });
     // The fake Access holds the object read open for longer than the whole
@@ -1408,7 +1408,6 @@ async fn session_observation_committed_message_repairs_a_gapped_preview() {
 }
 
 #[tokio::test]
-#[ignore = "pre-existing MQTT harness startup race; flaky on loaded hosts"]
 async fn session_observation_rejects_an_epoch_three_event() {
     let (_dir, core, _access, listener) = setup(true).await;
     let key = core.session_key("session-1").await.unwrap();
