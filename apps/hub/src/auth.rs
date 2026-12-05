@@ -831,31 +831,48 @@ mod protocol_tests {
         assert_eq!(task.await.unwrap(), Ok("authorization-code".to_string()));
     }
 
+    async fn read_json_request(stream: &mut tokio::net::TcpStream) -> serde_json::Value {
+        use tokio::io::AsyncBufReadExt as _;
+
+        let mut reader = tokio::io::BufReader::new(stream);
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("content-length: ") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut payload = vec![0; length];
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut payload)
+            .await
+            .unwrap();
+        serde_json::from_slice(&payload).unwrap()
+    }
+
+    async fn write_reply(stream: &mut tokio::net::TcpStream, status: &str, body: &str) {
+        tokio::io::AsyncWriteExt::write_all(
+            stream,
+            format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    }
+
     /// A loopback Account Service that answers one attempt request with a
     /// signed-in prompt whose expiry the caller controls.
     async fn prompt_fixture(expires_at: u64) -> (String, tokio::task::JoinHandle<()>) {
-        use tokio::io::AsyncBufReadExt as _;
-
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut reader = tokio::io::BufReader::new(&mut stream);
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
-                    break;
-                }
-                if let Some(value) = line.strip_prefix("content-length: ") {
-                    length = value.trim().parse().unwrap();
-                }
-            }
-            let mut payload = vec![0; length];
-            tokio::io::AsyncReadExt::read_exact(&mut reader, &mut payload)
-                .await
-                .unwrap();
-            let request: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+            let request = read_json_request(&mut stream).await;
             let mut browser = Url::parse("https://login.whalerein.com/oidc/auth").unwrap();
             browser
                 .query_pairs_mut()
@@ -864,16 +881,31 @@ mod protocol_tests {
             let response =
                 serde_json::json!({"authorizationUrl": browser, "expiresAt": expires_at})
                     .to_string();
-            tokio::io::AsyncWriteExt::write_all(
-                &mut stream,
-                format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}",
-                    response.len()
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
+            write_reply(&mut stream, "200 OK", &response).await;
+        });
+        (format!("http://{address}"), task)
+    }
+
+    /// A loopback Account Service that prompts, then answers the token exchange
+    /// with a fixed status.
+    async fn exchange_fixture(status: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_json_request(&mut stream).await;
+            let mut browser = Url::parse("https://login.whalerein.com/oidc/auth").unwrap();
+            browser
+                .query_pairs_mut()
+                .append_pair("redirect_uri", request["redirectUri"].as_str().unwrap())
+                .append_pair("state", "state-1");
+            let prompt = serde_json::json!({"authorizationUrl": browser, "expiresAt": now() + 60})
+                .to_string();
+            write_reply(&mut stream, "200 OK", &prompt).await;
+
+            let (mut exchange, _) = listener.accept().await.unwrap();
+            let _ = read_json_request(&mut exchange).await;
+            write_reply(&mut exchange, status, "{}").await;
         });
         (format!("http://{address}"), task)
     }
@@ -946,6 +978,95 @@ mod protocol_tests {
             Some(Error::Protocol)
         );
         std::env::remove_var(CA_ENV);
+    }
+
+    #[tokio::test]
+    async fn login_propagates_a_denied_callback_and_a_failed_presentation() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (origin, fixture) = prompt_fixture(now() + 60).await;
+        let mut client = AccountClient::new(CloudEnvironment::Production, "host-test");
+        client.api_origin = origin.into();
+        let error = client
+            .login(|url| {
+                let redirect = query_value(&Url::parse(&url).unwrap(), "redirect_uri").unwrap();
+                tokio::spawn(async move {
+                    let _ =
+                        reqwest::get(format!("{redirect}?error=access_denied&state=state-1")).await;
+                });
+                Ok(())
+            })
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(error, Error::Denied);
+        fixture.await.unwrap();
+
+        let (origin, fixture) = prompt_fixture(now() + 60).await;
+        let mut client = AccountClient::new(CloudEnvironment::Production, "host-test");
+        client.api_origin = origin.into();
+        let error = client
+            .login(|_| Err(Error::Denied))
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(error, Error::Denied);
+        fixture.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn login_maps_a_refused_exchange_to_an_expired_session() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let (origin, fixture) = exchange_fixture("401 Unauthorized").await;
+        let mut client = AccountClient::new(CloudEnvironment::Production, "host-test");
+        client.api_origin = origin.into();
+        let error = client
+            .login(|url| {
+                let redirect = query_value(&Url::parse(&url).unwrap(), "redirect_uri").unwrap();
+                tokio::spawn(async move {
+                    let _ = reqwest::get(format!("{redirect}?code=test-code&state=state-1")).await;
+                });
+                Ok(())
+            })
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(error, Error::Expired);
+        fixture.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_truncated_token_response_is_a_network_error() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buffer).await;
+            tokio::io::AsyncWriteExt::write_all(
+                &mut stream,
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 4096\r\nconnection: close\r\n\r\n{}",
+            )
+            .await
+            .unwrap();
+        });
+        let response = reqwest::get(format!("http://{address}/")).await.unwrap();
+        assert_eq!(
+            decode::<serde_json::Value>(response).await.unwrap_err(),
+            Error::Network
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn corrupt_keychain_entries_are_keychain_errors() {
+        let entry =
+            keyring::Entry::new("com.whalerein.hub", "account:production:host-corrupt-entry")
+                .unwrap();
+        entry.set_secret(b"not-json").unwrap();
+        let client = AccountClient::new(CloudEnvironment::Production, "host-corrupt-entry");
+        assert_eq!(client.load().err(), Some(Error::Keychain));
+        entry.delete_credential().unwrap();
     }
 
     #[tokio::test]

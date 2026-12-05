@@ -237,141 +237,258 @@ fn should_inline_agents(sources: &[SourceView]) -> bool {
     sources.len() <= INLINE_AGENT_LIMIT
 }
 
-fn menu(app: &AppHandle, view: &TrayState) -> tauri::Result<Menu<tauri::Wry>> {
-    let menu = Menu::new(app)?;
-    menu.append(&item(app, "settings", "Open Hub…", true)?)?;
-    menu.append(&item(app, "advanced", "Advanced…", true)?)?;
-    menu.append(&PredefinedMenuItem::separator(app)?)?;
+/// One renderable tray menu row, independent of native menu handles.
+///
+/// The plan is pure data: it carries the same ids, labels, enabled state and
+/// check state the native menu renders. Tests assert it directly on every
+/// platform, while [`menu`] remains a thin Wry renderer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MenuNode {
+    Item {
+        id: String,
+        label: String,
+        enabled: bool,
+    },
+    Check {
+        id: String,
+        label: String,
+        enabled: bool,
+        selected: bool,
+    },
+    Separator,
+    Submenu {
+        label: String,
+        enabled: bool,
+        children: Vec<MenuNode>,
+    },
+}
+
+fn item_node(id: impl Into<String>, label: impl Into<String>, enabled: bool) -> MenuNode {
+    MenuNode::Item {
+        id: id.into(),
+        label: label.into(),
+        enabled,
+    }
+}
+
+fn check_node(
+    id: impl Into<String>,
+    label: impl Into<String>,
+    enabled: bool,
+    selected: bool,
+) -> MenuNode {
+    MenuNode::Check {
+        id: id.into(),
+        label: label.into(),
+        enabled,
+        selected,
+    }
+}
+
+fn agent_node(entry: AgentEntry) -> MenuNode {
+    match entry {
+        AgentEntry::Item { id, label, enabled } => item_node(id, label, enabled),
+        AgentEntry::Check {
+            id,
+            label,
+            enabled,
+            checked,
+        } => check_node(id, label, enabled, checked),
+    }
+}
+
+/// Build the complete tray menu as pure data in render order.
+fn menu_plan(view: &TrayState) -> Vec<MenuNode> {
+    let mut rows = vec![
+        item_node("settings", "Open Hub…", true),
+        item_node("advanced", "Advanced…", true),
+        MenuNode::Separator,
+    ];
     if view.standalone {
-        menu.append(&item(app, "pairing", "Pair a device…", true)?)?;
+        rows.push(item_node("pairing", "Pair a device…", true));
         for (id, name) in &view.requests {
-            let request = Submenu::new(app, format!("Pair {}", name.replace('&', "&&")), true)?;
-            request.append(&item(app, format!("approve:{id}"), "Approve…", true)?)?;
-            request.append(&item(app, format!("reject:{id}"), "Reject…", true)?)?;
-            menu.append(&request)?;
+            rows.push(MenuNode::Submenu {
+                label: format!("Pair {name}"),
+                enabled: true,
+                children: vec![
+                    item_node(format!("approve:{id}"), "Approve…", true),
+                    item_node(format!("reject:{id}"), "Reject…", true),
+                ],
+            });
         }
     } else if view.waiting {
-        menu.append(&item(app, "waiting", "Waiting for browser…", false)?)?;
-        menu.append(&item(
-            app,
+        rows.push(item_node("waiting", "Waiting for browser…", false));
+        rows.push(item_node(
             "reopen-browser",
             "Reopen browser…",
             view.can_reopen_browser,
-        )?)?;
-        menu.append(&item(app, "cancel-sign-in", "Cancel sign-in", true)?)?;
+        ));
+        rows.push(item_node("cancel-sign-in", "Cancel sign-in", true));
     } else if view.signed_in {
-        menu.append(&item(
-            app,
+        rows.push(item_node(
             "account",
             view.email.as_deref().unwrap_or("Signed in"),
             false,
-        )?)?;
-        menu.append(&item(app, "sign-out", "Sign out…", true)?)?;
+        ));
+        rows.push(item_node("sign-out", "Sign out…", true));
         if matches!(
             view.cloud_status.as_str(),
             "connecting" | "degraded" | "disabled" | "stopped"
         ) {
-            menu.append(&item(app, "connection", "Reconnecting…", false)?)?;
-            menu.append(&item(app, "retry", "Retry now", true)?)?;
+            rows.push(item_node("connection", "Reconnecting…", false));
+            rows.push(item_node("retry", "Retry now", true));
         }
     } else {
-        menu.append(&item(app, "sign-in", "Sign in with browser…", true)?)?;
+        rows.push(item_node("sign-in", "Sign in with browser…", true));
     }
 
-    menu.append(&PredefinedMenuItem::separator(app)?)?;
-    let entries = agent_entries(&view.sources);
+    rows.push(MenuNode::Separator);
+    let entries: Vec<MenuNode> = agent_entries(&view.sources)
+        .into_iter()
+        .map(agent_node)
+        .collect();
     if should_inline_agents(&view.sources) {
-        menu.append(&item(app, "agents-header", "Agents", false)?)?;
-        for entry in entries {
-            match entry {
-                AgentEntry::Item { id, label, enabled } => {
-                    menu.append(&item(app, id, label, enabled)?)?;
-                }
-                AgentEntry::Check {
-                    id,
-                    label,
-                    enabled,
-                    checked: selected,
-                } => {
-                    menu.append(&checked(app, id, label, enabled, selected)?)?;
-                }
-            }
-        }
-        menu.append(&PredefinedMenuItem::separator(app)?)?;
+        rows.push(item_node("agents-header", "Agents", false));
+        rows.extend(entries);
+        rows.push(MenuNode::Separator);
     } else {
-        let agents = Submenu::new(app, "Agents", true)?;
-        for entry in entries {
-            match entry {
-                AgentEntry::Item { id, label, enabled } => {
-                    agents.append(&item(app, id, label, enabled)?)?;
-                }
-                AgentEntry::Check {
-                    id,
-                    label,
-                    enabled,
-                    checked: selected,
-                } => {
-                    agents.append(&checked(app, id, label, enabled, selected)?)?;
-                }
-            }
-        }
-        menu.append(&agents)?;
+        rows.push(MenuNode::Submenu {
+            label: "Agents".to_string(),
+            enabled: true,
+            children: entries,
+        });
     }
 
-    let devices = Submenu::new(
-        app,
-        format!("Devices ({})", view.live_count()),
-        !view.devices.is_empty(),
-    )?;
+    let mut devices = Vec::new();
     for device in &view.devices {
-        let row = Submenu::new(app, device.name.replace('&', "&&"), true)?;
-        row.append(&item(
-            app,
+        let mut row = vec![item_node(
             format!("disconnect:{}", device.id),
             "Disconnect",
             device.connected,
-        )?)?;
+        )];
         if view.standalone && device.paired {
-            row.append(&item(
-                app,
-                format!("revoke:{}", device.id),
-                "Revoke…",
-                true,
-            )?)?;
+            row.push(item_node(format!("revoke:{}", device.id), "Revoke…", true));
         }
-        devices.append(&row)?;
+        devices.push(MenuNode::Submenu {
+            label: device.name.clone(),
+            enabled: true,
+            children: row,
+        });
     }
     if view.live_count() > 0 {
-        devices.append(&item(app, "disconnect-all", "Disconnect all…", true)?)?;
+        devices.push(item_node("disconnect-all", "Disconnect all…", true));
     }
-    menu.append(&devices)?;
+    rows.push(MenuNode::Submenu {
+        label: format!("Devices ({})", view.live_count()),
+        enabled: !view.devices.is_empty(),
+        children: devices,
+    });
+
     if let Some(current) = &view.debug_environment {
-        let environments = Submenu::new(app, "DEBUG · Cloud environment", !view.standalone)?;
-        for (id, label) in [
-            ("production", "Production"),
-            ("staging", "Staging"),
-            ("local", "Local"),
-        ] {
-            environments.append(&checked(
-                app,
-                format!("environment:{id}"),
-                label,
-                true,
-                current == id,
-            )?)?;
-        }
-        menu.append(&environments)?;
+        let environments = ["production", "staging", "local"]
+            .into_iter()
+            .map(|id| {
+                let label = match id {
+                    "production" => "Production",
+                    "staging" => "Staging",
+                    _ => "Local",
+                };
+                check_node(format!("environment:{id}"), label, true, current == id)
+            })
+            .collect();
+        rows.push(MenuNode::Submenu {
+            label: "DEBUG · Cloud environment".to_string(),
+            enabled: !view.standalone,
+            children: environments,
+        });
     }
-    menu.append(&checked(
-        app,
+    rows.push(check_node(
         "autostart",
         "Launch at login",
         true,
         view.launch_at_login,
-    )?)?;
-    menu.append(&PredefinedMenuItem::separator(app)?)?;
-    menu.append(&item(app, "quit", "Quit WhaleRein Hub", true)?)?;
+    ));
+    rows.push(MenuNode::Separator);
+    rows.push(item_node("quit", "Quit WhaleRein Hub", true));
+    rows
+}
+
+/// Initial native menu shown before the first state projection arrives.
+fn initial_menu_plan() -> Vec<MenuNode> {
+    vec![
+        item_node("settings", "Open Hub…", true),
+        item_node("quit", "Quit WhaleRein Hub", true),
+    ]
+}
+
+/// The tray tooltip before state is known.
+fn tray_tooltip() -> &'static str {
+    "WhaleRein Hub"
+}
+
+/// The bundled tray mark for this platform.
+fn tray_mark() -> &'static [u8] {
+    MARK
+}
+
+/// Map a menu event id onto the window it opens, if any.
+fn menu_window(id: &str) -> Option<WindowKind> {
+    match id {
+        "settings" => Some(WindowKind::Settings),
+        "advanced" => Some(WindowKind::Advanced),
+        "pairing" => Some(WindowKind::Pairing),
+        _ => None,
+    }
+}
+
+fn escape_label(label: &str) -> String {
+    label.replace('&', "&&")
+}
+
+fn menu(app: &AppHandle, view: &TrayState) -> tauri::Result<Menu<tauri::Wry>> {
+    render_menu(app, &menu_plan(view))
+}
+
+fn render_menu(app: &AppHandle, nodes: &[MenuNode]) -> tauri::Result<Menu<tauri::Wry>> {
+    let menu = Menu::new(app)?;
+    for node in render_nodes(app, nodes)? {
+        menu.append(node.as_ref())?;
+    }
     Ok(menu)
+}
+
+fn render_nodes(
+    app: &AppHandle,
+    nodes: &[MenuNode],
+) -> tauri::Result<Vec<Box<dyn tauri::menu::IsMenuItem<tauri::Wry>>>> {
+    let mut rendered: Vec<Box<dyn tauri::menu::IsMenuItem<tauri::Wry>>> =
+        Vec::with_capacity(nodes.len());
+    for node in nodes {
+        rendered.push(match node {
+            MenuNode::Item { id, label, enabled } => {
+                Box::new(item(app, id.as_str(), label, *enabled)?)
+            }
+            MenuNode::Check {
+                id,
+                label,
+                enabled,
+                selected,
+            } => Box::new(checked(app, id.as_str(), label, *enabled, *selected)?),
+            MenuNode::Separator => Box::new(PredefinedMenuItem::separator(app)?),
+            MenuNode::Submenu {
+                label,
+                enabled,
+                children,
+            } => {
+                let submenu = Submenu::new(app, escape_label(label), *enabled)?;
+                for child in render_nodes(app, children)? {
+                    submenu.append(child.as_ref())?;
+                }
+                Box::new(submenu)
+            }
+        });
+    }
+    Ok(rendered)
 }
 
 async fn confirm_impact<R: tauri::Runtime>(
@@ -515,21 +632,15 @@ async fn act<R: tauri::Runtime>(
 }
 
 pub fn install(app: &AppHandle) -> tauri::Result<()> {
-    let initial = Menu::with_items(
-        app,
-        &[
-            &item(app, "settings", "Open Hub…", true)?,
-            &item(app, "quit", "Quit WhaleRein Hub", true)?,
-        ],
-    )?;
+    let initial = render_menu(app, &initial_menu_plan())?;
     let builder = TrayIconBuilder::with_id(TRAY_ID);
-    let icon = Image::from_bytes(MARK)?;
+    let icon = Image::from_bytes(tray_mark())?;
     #[cfg(target_os = "macos")]
     let builder = builder.icon_templated(icon);
     #[cfg(not(target_os = "macos"))]
     let builder = builder.icon(icon);
     builder
-        .tooltip("WhaleRein Hub")
+        .tooltip(tray_tooltip())
         .menu(&initial)
         .show_menu_on_left_click(!cfg!(target_os = "windows"))
         .show_menu_on_right_click(true)
@@ -549,13 +660,7 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
         })
         .on_menu_event(|app, event| {
             let id = event.id().as_ref().to_owned();
-            let window = match id.as_str() {
-                "settings" => Some(WindowKind::Settings),
-                "advanced" => Some(WindowKind::Advanced),
-                "pairing" => Some(WindowKind::Pairing),
-                _ => None,
-            };
-            if let Some(window) = window {
+            if let Some(window) = menu_window(&id) {
                 let _ = windows::open(app, window);
             } else {
                 let app = app.clone();
@@ -983,5 +1088,258 @@ mod harness_tests {
         app.configure(crate::service::Mode::Cloud, None);
         let _runtime = crate::test_support::start_runtime(&app).await;
         act(&app.handle(), app.state(), "retry").await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod menu_plan_tests {
+    use super::*;
+
+    fn plan_lines(nodes: &[MenuNode], depth: usize) -> Vec<String> {
+        let mut lines = Vec::new();
+        for node in nodes {
+            let pad = "  ".repeat(depth);
+            match node {
+                MenuNode::Item { id, label, enabled } => {
+                    lines.push(format!("{pad}item {id} | {label} | {enabled}"))
+                }
+                MenuNode::Check {
+                    id,
+                    label,
+                    enabled,
+                    selected,
+                } => lines.push(format!(
+                    "{pad}check {id} | {label} | {enabled} | {selected}"
+                )),
+                MenuNode::Separator => lines.push(format!("{pad}separator")),
+                MenuNode::Submenu {
+                    label,
+                    enabled,
+                    children,
+                } => {
+                    lines.push(format!("{pad}submenu {label} | {enabled}"));
+                    lines.extend(plan_lines(children, depth + 1));
+                }
+            }
+        }
+        lines
+    }
+
+    fn source(id: &str, product: &str, status: &str, remote: bool) -> SourceView {
+        SourceView {
+            id: id.to_string(),
+            product: product.to_string(),
+            label: format!("{product} · {id}"),
+            agent_id: None,
+            profile: Some(id.to_string()),
+            clients: 0,
+            conflict: false,
+            status: status.to_string(),
+            remote_enabled: remote,
+            can_toggle: true,
+            read_only: false,
+            detail: None,
+            capabilities: Vec::new(),
+            app_server: None,
+        }
+    }
+
+    fn view() -> TrayState {
+        TrayState {
+            standalone: false,
+            signed_in: false,
+            waiting: false,
+            can_reopen_browser: false,
+            email: None,
+            cloud_status: "disabled".to_string(),
+            debug_environment: None,
+            launch_at_login: false,
+            sources: Vec::new(),
+            devices: Vec::new(),
+            requests: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn standalone_plan_has_pairing_devices_debug_and_autostart() {
+        let mut state = view();
+        state.standalone = true;
+        state.requests = vec![("claim-1".to_string(), "Laptop".to_string())];
+        state.devices = vec![
+            Device {
+                id: "d1".to_string(),
+                name: "Laptop".to_string(),
+                connected: true,
+                paired: true,
+            },
+            Device {
+                id: "d2".to_string(),
+                name: "Old & slow".to_string(),
+                connected: false,
+                paired: false,
+            },
+        ];
+        state.debug_environment = Some("staging".to_string());
+        state.launch_at_login = true;
+        let lines = plan_lines(&menu_plan(&state), 0);
+        assert_eq!(
+            lines,
+            vec![
+                "item settings | Open Hub… | true",
+                "item advanced | Advanced… | true",
+                "separator",
+                "item pairing | Pair a device… | true",
+                "submenu Pair Laptop | true",
+                "  item approve:claim-1 | Approve… | true",
+                "  item reject:claim-1 | Reject… | true",
+                "separator",
+                "item agents-header | Agents | false",
+                "item agents-empty | No local agents found | false",
+                "item refresh | Refresh agents | true",
+                "separator",
+                "submenu Devices (1) | true",
+                "  submenu Laptop | true",
+                "    item disconnect:d1 | Disconnect | true",
+                "    item revoke:d1 | Revoke… | true",
+                "  submenu Old & slow | true",
+                "    item disconnect:d2 | Disconnect | false",
+                "  item disconnect-all | Disconnect all… | true",
+                "submenu DEBUG · Cloud environment | false",
+                "  check environment:production | Production | true | false",
+                "  check environment:staging | Staging | true | true",
+                "  check environment:local | Local | true | false",
+                "check autostart | Launch at login | true | true",
+                "separator",
+                "item quit | Quit WhaleRein Hub | true",
+            ]
+        );
+    }
+
+    #[test]
+    fn waiting_and_signed_in_plans_follow_the_session_state() {
+        let mut waiting = view();
+        waiting.waiting = true;
+        waiting.can_reopen_browser = true;
+        let lines = plan_lines(&menu_plan(&waiting), 0);
+        assert_eq!(
+            lines[3..6],
+            [
+                "item waiting | Waiting for browser… | false",
+                "item reopen-browser | Reopen browser… | true",
+                "item cancel-sign-in | Cancel sign-in | true",
+            ]
+        );
+
+        let mut signed_in = view();
+        signed_in.signed_in = true;
+        signed_in.email = Some("owner@example.test".to_string());
+        signed_in.cloud_status = "connecting".to_string();
+        let lines = plan_lines(&menu_plan(&signed_in), 0);
+        assert_eq!(
+            lines[3..7],
+            [
+                "item account | owner@example.test | false",
+                "item sign-out | Sign out… | true",
+                "item connection | Reconnecting… | false",
+                "item retry | Retry now | true",
+            ]
+        );
+
+        signed_in.cloud_status = "ready".to_string();
+        let lines = plan_lines(&menu_plan(&signed_in), 0);
+        assert_eq!(
+            lines[3..5],
+            [
+                "item account | owner@example.test | false",
+                "item sign-out | Sign out… | true",
+            ]
+        );
+
+        let mut anonymous = view();
+        anonymous.signed_in = true;
+        anonymous.cloud_status = "ready".to_string();
+        let lines = plan_lines(&menu_plan(&anonymous), 0);
+        assert_eq!(lines[3], "item account | Signed in | false");
+    }
+
+    #[test]
+    fn signed_out_plan_and_many_agents_use_a_submenu() {
+        let mut state = view();
+        state.sources = vec![
+            source("a", "dsh", "ready", true),
+            source("b", "dsh", "off", false),
+            source("c", "codex", "needsSetup", false),
+            source("d", "dsh", "notRunning", false),
+            source("e", "other", "unsupported", false),
+        ];
+        let lines = plan_lines(&menu_plan(&state), 0);
+        assert_eq!(lines[3], "item sign-in | Sign in with browser… | true");
+        let agents = lines
+            .iter()
+            .position(|line| line == "submenu Agents | true")
+            .expect("agents submenu");
+        assert_eq!(
+            lines[agents + 1..agents + 6],
+            [
+                "  check unshare:a | dsh · a | true | true",
+                "  check share:b | dsh · b | true | false",
+                "  item connect:c | codex · c · Connect… | true",
+                "  check share:d | dsh · d | true | false",
+                "  check share:e | other · e | true | false",
+            ]
+        );
+        assert!(lines
+            .iter()
+            .any(|line| line == "submenu Devices (0) | false"));
+    }
+
+    #[test]
+    fn plan_marks_conflicts_unstable_identity_and_disabled_switches() {
+        let mut conflict = source("conflict", "dsh", "ready", false);
+        conflict.conflict = true;
+        let unstable = source("unstable", "dsh", "identityUnstable", false);
+        let mut setup = source("setup", "codex", "needsSetup", false);
+        setup.can_toggle = false;
+        let mut state = view();
+        state.sources = vec![conflict, unstable, setup];
+        let lines = plan_lines(&menu_plan(&state), 0);
+        let agents = lines
+            .iter()
+            .position(|line| line == "item agents-header | Agents | false")
+            .expect("inline agents");
+        assert_eq!(
+            lines[agents + 1..agents + 4],
+            [
+                "item warning:conflict | dsh · conflict (profile conflict) | false",
+                "item warning:unstable | dsh · unstable (profile identity unavailable) | false",
+                "item connect:setup | codex · setup · Connect… | false",
+            ]
+        );
+    }
+
+    #[test]
+    fn initial_menu_tooltip_mark_and_window_routing_are_stable() {
+        assert_eq!(
+            plan_lines(&initial_menu_plan(), 0),
+            [
+                "item settings | Open Hub… | true",
+                "item quit | Quit WhaleRein Hub | true",
+            ]
+        );
+        assert_eq!(tray_tooltip(), "WhaleRein Hub");
+        let mark = Image::from_bytes(tray_mark()).unwrap();
+        assert!(mark.width() > 0);
+        assert_eq!(mark.width(), mark.height());
+        assert!(matches!(
+            menu_window("settings"),
+            Some(WindowKind::Settings)
+        ));
+        assert!(matches!(
+            menu_window("advanced"),
+            Some(WindowKind::Advanced)
+        ));
+        assert!(matches!(menu_window("pairing"), Some(WindowKind::Pairing)));
+        assert!(menu_window("share:x").is_none());
+        assert_eq!(escape_label("Pair A & B"), "Pair A && B");
     }
 }

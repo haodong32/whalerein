@@ -1129,6 +1129,53 @@ mod harness_tests {
     }
 
     #[test]
+    fn builtin_dsh_registration_degrades_without_a_resolvable_home() {
+        let _guard = env_lock();
+        let app = MockApp::new();
+        let hub = Hub::open(HubConfig::new(app.state_dir().join("host"))).unwrap();
+        hub.set_authority(
+            AuthorityId::standalone("no-home-test").unwrap(),
+            ServiceMode::Standalone,
+        )
+        .unwrap();
+        let saved = ["HOME", "USERPROFILE", "DSH_HOME"].map(|name| (name, std::env::var_os(name)));
+        for name in ["HOME", "USERPROFILE", "DSH_HOME"] {
+            std::env::set_var(name, "");
+        }
+        let dsh = register_builtin_adapters(&hub, &app.handle());
+        for (name, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+        assert!(dsh.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_cloud_monitor_refreshes_an_expired_signed_in_account() {
+        let (app, _runtime) = standalone_app().await;
+        let state = app.state();
+        state.set_service_runtime(ServiceRuntime {
+            data_dir: app.state_dir(),
+            installation_id: crate::test_support::INSTALLATION.to_string(),
+            configured: ServiceConfig {
+                mode: Mode::Cloud,
+                ..ServiceConfig::default()
+            },
+            account: Some(crate::auth::expired_test_account("owner@example.test")),
+            enrolled: true,
+            ..ServiceRuntime::default()
+        });
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            monitor_cloud(app.handle()),
+        )
+        .await;
+        assert_eq!(state.sign_in_status().state, SignInState::Expired);
+    }
+
+    #[test]
     fn host_identities_are_generated_persisted_and_validated() {
         let dir = tempfile::tempdir().unwrap();
         let first = load_host_identity(dir.path()).unwrap();
@@ -1187,6 +1234,33 @@ mod harness_tests {
         let hub = Hub::open(HubConfig::new(dir.path().join("host"))).unwrap();
         let dsh = register_builtin_adapters(&hub, &app.handle());
         assert_eq!(dsh.is_some(), dsh_bundle_dir(&app.handle()).is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn initialize_reports_an_unreadable_keychain_session() {
+        let _guard = env_lock();
+        let app = MockApp::new();
+        let dir = app.state_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("installation-id"), b"corrupt-installation\n").unwrap();
+        let entry = keyring::Entry::new(
+            "com.whalerein.hub",
+            "account:production:corrupt-installation",
+        )
+        .unwrap();
+        entry.set_secret(b"not-json").unwrap();
+
+        std::env::set_var("WHALEREIN_HUB_STATE_DIR", &dir);
+        initialize(&app.handle()).expect("Hub initialization");
+        std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
+
+        let state = app.app.state::<AppState>();
+        assert_eq!(state.sign_in_status().state, SignInState::Error);
+        assert!(state.sign_in_status().error.is_some());
+        assert!(state.service_settings().account_email.is_none());
+        entry.delete_credential().unwrap();
+        tauri::async_runtime::block_on(state.shutdown_gracefully());
     }
 
     #[cfg(target_os = "macos")]
@@ -1338,6 +1412,24 @@ mod harness_tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("installation-id")).unwrap();
         assert!(installation_id(dir.path()).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_cloud_monitor_skips_a_busy_service_transition() {
+        let (app, _runtime) = standalone_app().await;
+        let state = app.state();
+        let busy = state.service_ops.lock().await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            monitor_cloud(app.handle()),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "the monitor keeps waiting for its next turn"
+        );
+        drop(busy);
+        assert_eq!(state.sign_in_status().state, SignInState::Idle);
     }
 
     #[tokio::test]

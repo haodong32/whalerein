@@ -566,6 +566,20 @@ pub fn diagnostics_endpoint(
     })
 }
 
+const DIAGNOSTICS_FILE_NAME: &str = "whalerein-hub-diagnostics.json";
+
+/// Render the diagnostics document the save dialog writes.
+fn diagnostics_document(state: &AppState) -> Result<Vec<u8>, CommandError> {
+    let snapshot = state.runtime_snapshot()?;
+    serde_json::to_vec_pretty(&snapshot)
+        .map_err(|_| "Could not prepare Hub diagnostics.".to_string().into())
+}
+
+/// Persist a prepared diagnostics document.
+fn save_diagnostics(path: &std::path::Path, bytes: &[u8]) -> Result<(), CommandError> {
+    std::fs::write(path, bytes).map_err(|_| "Could not save Hub diagnostics.".to_string().into())
+}
+
 #[tauri::command]
 pub async fn export_diagnostics<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
@@ -576,7 +590,7 @@ pub async fn export_diagnostics<R: tauri::Runtime>(
     app.dialog()
         .file()
         .set_parent(&window)
-        .set_file_name("whalerein-hub-diagnostics.json")
+        .set_file_name(DIAGNOSTICS_FILE_NAME)
         .add_filter("JSON", &["json"])
         .save_file(move |file| {
             let _ = send.send(file);
@@ -588,19 +602,22 @@ pub async fn export_diagnostics<R: tauri::Runtime>(
     let path = file
         .into_path()
         .map_err(|_| "Choose a local file.".to_string())?;
-    let snapshot = state.runtime_snapshot()?;
-    let bytes = serde_json::to_vec_pretty(&snapshot)
-        .map_err(|_| "Could not prepare Hub diagnostics.".to_string())?;
-    std::fs::write(path, bytes).map_err(|_| "Could not save Hub diagnostics.".to_string())?;
+    let bytes = diagnostics_document(state.inner())?;
+    save_diagnostics(&path, &bytes)?;
     Ok(true)
 }
 
-#[tauri::command]
-pub fn open_logs_folder(state: State<'_, AppState>) -> Result<(), CommandError> {
+fn logs_directory(state: &AppState) -> Result<std::path::PathBuf, CommandError> {
     let directory = state.hub()?.config().state_dir.join("logs");
     if !directory.is_dir() {
         return Err("The Hub logs folder is unavailable.".into());
     }
+    Ok(directory)
+}
+
+#[tauri::command]
+pub fn open_logs_folder(state: State<'_, AppState>) -> Result<(), CommandError> {
+    let directory = logs_directory(state.inner())?;
     open_with_system(directory.as_os_str()).map_err(CommandError::from)
 }
 
@@ -627,15 +644,7 @@ pub async fn apply_dsh_app_server(
         .products()
         .dsh()
         .ok_or("The DSH App Server is unavailable.")?;
-    let source = hub
-        .discover()
-        .await?
-        .into_iter()
-        .find(|source| {
-            source.product_key == "dsh"
-                && (source_owner_id(source) == id
-                    || hub.agent_for_source(source).as_deref() == Some(id.as_str()))
-        })
+    let source = dsh_source(&hub, hub.discover().await?, &id)
         .ok_or("This DSH profile is no longer available.")?;
     let restart_required = dsh.apply_bundled_app_server(&source.candidate).await?;
     state.wake_supervisor();
@@ -643,6 +652,37 @@ pub async fn apply_dsh_app_server(
         sources: source_views(state.inner()).await?,
         restart_required,
     })
+}
+
+/// Find the discovered DSH profile a setup action targets.
+fn dsh_source(
+    hub: &whalerein_hub::Hub,
+    discovered: Vec<DiscoveredSource>,
+    id: &str,
+) -> Option<DiscoveredSource> {
+    discovered.into_iter().find(|source| {
+        source.product_key == "dsh"
+            && (source_owner_id(source) == id
+                || hub.agent_for_source(source).as_deref() == Some(id))
+    })
+}
+
+/// Find the discovered Codex profile a connection action targets.
+fn codex_source(
+    products: &ProductRegistry,
+    hub: &whalerein_hub::Hub,
+    discovered: &[DiscoveredSource],
+    id: &str,
+) -> Option<DiscoveredSource> {
+    discovered
+        .iter()
+        .find(|source| {
+            source.product_key == "codex"
+                && products.is_read_only(source)
+                && (source_owner_id(source) == id
+                    || hub.agent_for_source(source).as_deref() == Some(id))
+        })
+        .cloned()
 }
 
 /// Flip one agent's remote-control switch.
@@ -683,19 +723,11 @@ pub async fn connect_codex(
 ) -> Result<CodexConnectionView, CommandError> {
     let hub = state.hub()?;
     let discovered = hub.discover().await?;
-    let source = discovered
-        .iter()
-        .find(|source| {
-            source.product_key == "codex"
-                && state.products().is_read_only(source)
-                && (source_owner_id(source) == id
-                    || hub.agent_for_source(source).as_deref() == Some(id.as_str()))
-        })
-        .ok_or_else(|| {
-            "This Codex profile is no longer available. Refresh agents and try again.".to_owned()
-        })?;
+    let source = codex_source(state.products(), &hub, &discovered, &id).ok_or_else(|| {
+        "This Codex profile is no longer available. Refresh agents and try again.".to_owned()
+    })?;
     if source.candidate.live {
-        let source_id = source_owner_id(source);
+        let source_id = source_owner_id(&source);
         cache_sources(state.inner(), &discovered);
         return enable_source(state.inner(), &source_id)
             .await
@@ -734,14 +766,7 @@ pub async fn restart_codex_client(
         .map_err(|_| "Codex is already being opened.")?;
     let hub = state.hub()?;
     let discovered = hub.discover().await?;
-    let source = discovered
-        .iter()
-        .find(|source| {
-            source.product_key == "codex"
-                && state.products().is_read_only(source)
-                && (source_owner_id(source) == id
-                    || hub.agent_for_source(source).as_deref() == Some(id.as_str()))
-        })
+    let source = codex_source(state.products(), &hub, &discovered, &id)
         .ok_or("This Codex profile is no longer available.")?;
     let profile = source
         .candidate
@@ -1012,22 +1037,41 @@ pub async fn quit_hub<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
 ) -> Result<(), CommandError> {
+    quit_hub_with(app.clone(), state, |app| app.exit(0)).await
+}
+
+/// Shared quit path with an injectable process-exit step so the bounded
+/// shutdown can be tested without tearing down the test runtime.
+async fn quit_hub_with<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: State<'_, AppState>,
+    exit: impl FnOnce(&tauri::AppHandle<R>),
+) -> Result<(), CommandError> {
     let count = state
         .owner_view()
         .map(|owner| owner.clients.len())
         .unwrap_or_default();
-    if count == 0
-        || confirm(
-            &app,
-            "Quit WhaleRein Hub?".into(),
-            device_impact("Agent sharing will stop until Hub starts again.", count),
-        )
-        .await?
-    {
-        state.shutdown_gracefully().await;
-        app.exit(0);
+    if let Some((title, message)) = quit_confirmation(count) {
+        if !confirm(&app, title.into(), message).await? {
+            return Ok(());
+        }
     }
+    state.shutdown_gracefully().await;
+    exit(&app);
     Ok(())
+}
+
+/// Prompt text for an interactive quit, or `None` when no device is attached.
+fn quit_confirmation(connected_devices: usize) -> Option<(&'static str, String)> {
+    (connected_devices > 0).then(|| {
+        (
+            "Quit WhaleRein Hub?",
+            device_impact(
+                "Agent sharing will stop until Hub starts again.",
+                connected_devices,
+            ),
+        )
+    })
 }
 
 #[tauri::command]
@@ -1087,14 +1131,22 @@ pub async fn sign_out_cloud<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: State<'_, AppState>,
 ) -> Result<(), CommandError> {
-    if !state.sign_out_cloud(app.clone()).await? {
+    if let Some((message, title)) = sign_out_notice(state.sign_out_cloud(app.clone()).await?) {
         app.dialog()
-            .message("You signed out on this computer. WhaleRein Cloud could not confirm that the Host was disabled.")
-            .title("Cloud Host status")
+            .message(message)
+            .title(title)
             .kind(MessageDialogKind::Warning)
             .show(|_| {});
     }
     Ok(())
+}
+
+/// Warning shown when the local sign-out could not be confirmed remotely.
+fn sign_out_notice(remote_disabled: bool) -> Option<(&'static str, &'static str)> {
+    (!remote_disabled).then_some((
+        "You signed out on this computer. WhaleRein Cloud could not confirm that the Host was disabled.",
+        "Cloud Host status",
+    ))
 }
 
 #[tauri::command]
@@ -1758,6 +1810,105 @@ mod command_tests {
             .unwrap();
     }
 
+    async fn access_server(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer).await;
+            let response = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        (format!("http://{address}"), task)
+    }
+
+    #[tokio::test]
+    async fn access_pairing_uses_the_configured_access_service() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        state
+            .runtime()
+            .unwrap()
+            .reconfigure(crate::test_support::INSTALLATION, None, Some("127.0.0.1:1"))
+            .await
+            .unwrap();
+        let (origin, server) = access_server(
+            "200 OK",
+            r#"{"token":"t","hostId":"access-host","pairingUri":"whalerein://pair?invitation=abc","expiresAtUnixMs":9999999999999}"#,
+        )
+        .await;
+        {
+            let _guard = crate::test_support::env_lock();
+            std::env::set_var("WHALEREIN_HUB_ACCESS", &origin);
+            std::env::set_var("WHALEREIN_HUB_HOST_ID", "access-host");
+        }
+        let view = super::begin_standalone_pairing(app.handle(), state.clone())
+            .await
+            .expect("access invitation");
+        std::env::remove_var("WHALEREIN_HUB_ACCESS");
+        std::env::remove_var("WHALEREIN_HUB_HOST_ID");
+        assert_eq!(view.invitation, "whalerein://pair?invitation=abc");
+        assert_eq!(view.expires_at_unix_ms, Some(9999999999999));
+        assert_eq!(
+            Some(view.fingerprint),
+            state.identity().map(|identity| identity.fingerprint())
+        );
+        assert_eq!(super::pairing_status(state.clone()).state, "waiting");
+        server.await.unwrap();
+        super::cancel_standalone_pairing(app.handle(), state).unwrap();
+    }
+
+    #[tokio::test]
+    async fn access_pairing_requires_a_host_id_and_reports_rejection() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        state
+            .runtime()
+            .unwrap()
+            .reconfigure(crate::test_support::INSTALLATION, None, Some("127.0.0.1:1"))
+            .await
+            .unwrap();
+        {
+            let _guard = crate::test_support::env_lock();
+            std::env::set_var("WHALEREIN_HUB_ACCESS", "http://127.0.0.1:1");
+        }
+        let error = super::begin_standalone_pairing(app.handle(), state.clone())
+            .await
+            .map(|_| ())
+            .expect_err("missing host id");
+        assert_eq!(
+            error.message,
+            "WHALEREIN_HUB_HOST_ID is required for Access pairing"
+        );
+
+        let (origin, server) = access_server("500 Internal Server Error", "{}").await;
+        {
+            let _guard = crate::test_support::env_lock();
+            std::env::set_var("WHALEREIN_HUB_ACCESS", &origin);
+            std::env::set_var("WHALEREIN_HUB_HOST_ID", "access-host");
+        }
+        let error = super::begin_standalone_pairing(app.handle(), state)
+            .await
+            .map(|_| ())
+            .expect_err("access rejected");
+        std::env::remove_var("WHALEREIN_HUB_ACCESS");
+        std::env::remove_var("WHALEREIN_HUB_HOST_ID");
+        assert_eq!(error.code, "unavailable");
+        assert_eq!(
+            error.message,
+            "Access could not create the pairing invitation."
+        );
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn pairing_lifecycle_moves_from_idle_to_waiting_and_cancelled() {
         let (app, _runtime) = crate::test_support::standalone_app().await;
@@ -1804,8 +1955,8 @@ mod command_tests {
         let state = app.state();
         let error = super::connect_codex(state.clone(), "missing".to_string())
             .await
-            .err()
-            .expect("missing Codex profile");
+            .map(|_| ())
+            .expect_err("missing Codex profile");
         assert_eq!(
             error.message,
             "This Codex profile is no longer available. Refresh agents and try again."
@@ -1826,8 +1977,8 @@ mod command_tests {
         let state = app.state();
         let error = super::apply_dsh_app_server(state.clone(), "missing".to_string())
             .await
-            .err()
-            .expect("DSH adapter unavailable");
+            .map(|_| ())
+            .expect_err("DSH adapter unavailable");
         assert_eq!(error.message, "The DSH App Server is unavailable.");
 
         let bundle = tempfile::tempdir().unwrap();
@@ -1841,8 +1992,8 @@ mod command_tests {
         state.products().set_dsh(Some(adapter));
         let error = super::apply_dsh_app_server(state.clone(), "missing".to_string())
             .await
-            .err()
-            .expect("DSH profile unavailable");
+            .map(|_| ())
+            .expect_err("DSH profile unavailable");
         assert_eq!(error.message, "This DSH profile is no longer available.");
     }
 
@@ -1974,13 +2125,75 @@ mod command_tests {
         );
     }
 
-    /// Discovery-only adapter fixture for product-specific command branches.
+    /// Discovery and attachment fixture for product-specific command branches.
     struct FixtureAdapter {
         product: &'static str,
         live: bool,
         locator: Option<std::path::PathBuf>,
         descriptor: String,
         store: whalerein_hub::StoreKind,
+        install: InstallState,
+        attachable: bool,
+    }
+
+    struct FixtureConnection {
+        identity: whalerein_hub::InstanceIdentity,
+        capabilities: whalerein_hub::CapabilitySet,
+    }
+
+    #[async_trait::async_trait]
+    impl whalerein_hub::AgentConnection for FixtureConnection {
+        fn identity(&self) -> &whalerein_hub::InstanceIdentity {
+            &self.identity
+        }
+
+        fn capabilities(&self) -> &whalerein_hub::CapabilitySet {
+            &self.capabilities
+        }
+
+        async fn list_sessions(
+            &self,
+            _cursor: Option<String>,
+        ) -> Result<whalerein_hub::SessionPage, whalerein_hub::AdapterError> {
+            Err(whalerein_hub::AdapterError::Internal(
+                "fixture has no session inventory".to_string(),
+            ))
+        }
+
+        async fn read_history(
+            &self,
+            _session: &whalerein_hub::NativeSessionId,
+            _cursor: Option<whalerein_hub::HistoryCursor>,
+            _limit: usize,
+        ) -> Result<whalerein_hub::HistoryPage, whalerein_hub::AdapterError> {
+            Err(whalerein_hub::AdapterError::Internal(
+                "fixture has no history".to_string(),
+            ))
+        }
+
+        async fn read_state(
+            &self,
+            _session: &whalerein_hub::NativeSessionId,
+        ) -> Result<whalerein_hub::RuntimeState, whalerein_hub::AdapterError> {
+            Err(whalerein_hub::AdapterError::Internal(
+                "fixture has no runtime state".to_string(),
+            ))
+        }
+
+        async fn watch(
+            &self,
+            _session: &whalerein_hub::NativeSessionId,
+            _interests: whalerein_hub::Interests,
+        ) -> Result<whalerein_hub::WatchStream, whalerein_hub::AdapterError> {
+            Err(whalerein_hub::AdapterError::Unsupported)
+        }
+
+        async fn execute(
+            &self,
+            _command: whalerein_hub::NativeCommand,
+        ) -> Result<whalerein_hub::ExecutionOutcome, whalerein_hub::AdapterError> {
+            Err(whalerein_hub::AdapterError::Unsupported)
+        }
     }
 
     #[async_trait::async_trait]
@@ -2009,16 +2222,37 @@ mod command_tests {
                     descriptor: self.descriptor.clone(),
                 },
                 store: self.store.clone(),
-                install: InstallState::Installed,
+                install: self.install.clone(),
                 live: self.live,
             }])
         }
 
         async fn attach(
             &self,
-            _candidate: &whalerein_hub::AgentCandidate,
+            candidate: &whalerein_hub::AgentCandidate,
         ) -> Result<whalerein_hub::AttachedInstance, whalerein_hub::AdapterError> {
-            panic!("attachment is not used by these command branches");
+            if !self.attachable {
+                return Err(whalerein_hub::AdapterError::AttachmentRejected(
+                    "fixture is discovery-only".to_string(),
+                ));
+            }
+            let capabilities = whalerein_hub::CapabilitySet::default();
+            let identity = whalerein_hub::InstanceIdentity {
+                product_key: candidate.product.clone(),
+                registration: candidate.registration_key.clone(),
+                incarnation: "fixture-incarnation".to_string(),
+                label: candidate.label.clone(),
+                store: candidate.store.clone(),
+            };
+            Ok(whalerein_hub::AttachedInstance {
+                identity: identity.clone(),
+                capabilities: capabilities.clone(),
+                features: whalerein_hub::SourceFeatures::default(),
+                connection: Arc::new(FixtureConnection {
+                    identity,
+                    capabilities,
+                }),
+            })
         }
     }
 
@@ -2028,6 +2262,27 @@ mod command_tests {
         live: bool,
         locator: Option<std::path::PathBuf>,
         descriptor: &str,
+    ) {
+        register_install_fixture(
+            state,
+            product,
+            live,
+            locator,
+            descriptor,
+            InstallState::Installed,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_install_fixture(
+        state: &AppState,
+        product: &'static str,
+        live: bool,
+        locator: Option<std::path::PathBuf>,
+        descriptor: &str,
+        install: InstallState,
+        attachable: bool,
     ) {
         state
             .hub()
@@ -2041,6 +2296,8 @@ mod command_tests {
                     store_id: "store".to_string(),
                     opt_in: true,
                 },
+                install,
+                attachable,
             }))
             .unwrap();
     }
@@ -2088,8 +2345,8 @@ mod command_tests {
         register_fixture(state.inner(), "codex", false, None, "unix:/tmp/codex.sock");
         let error = super::connect_codex(state.clone(), "codex-registration".to_string())
             .await
-            .err()
-            .expect("profile without a locator");
+            .map(|_| ())
+            .expect_err("profile without a locator");
         assert_eq!(error.message, "The Codex profile is unavailable.");
 
         let (app, _runtime) = crate::test_support::standalone_app().await;
@@ -2104,8 +2361,8 @@ mod command_tests {
         );
         let error = super::connect_codex(state.clone(), "codex-registration".to_string())
             .await
-            .err()
-            .expect("profile without a socket");
+            .map(|_| ())
+            .expect_err("profile without a socket");
         assert_eq!(
             error.message,
             "Hub needs a local App Server socket to connect Codex."
@@ -2127,9 +2384,233 @@ mod command_tests {
         register_fixture(state.inner(), "dsh", false, None, "dsh:endpoint");
         let error = super::apply_dsh_app_server(state.clone(), "dsh-profile:dsh-agent".to_string())
             .await
-            .err()
-            .expect("profile without a locator");
+            .map(|_| ())
+            .expect_err("profile without a locator");
         assert_eq!(error.message, "The DSH profile is unavailable.");
+    }
+
+    #[test]
+    fn quit_and_sign_out_dialog_decisions_are_pure() {
+        assert!(quit_confirmation(0).is_none());
+        let (title, message) = quit_confirmation(1).expect("one device");
+        assert_eq!(title, "Quit WhaleRein Hub?");
+        assert!(message.ends_with("1 connected device will be disconnected."));
+        let (_, message) = quit_confirmation(3).expect("three devices");
+        assert!(message.ends_with("3 connected devices will be disconnected."));
+
+        assert!(sign_out_notice(true).is_none());
+        let (message, title) = sign_out_notice(false).expect("remote warning");
+        assert_eq!(title, "Cloud Host status");
+        assert!(message.contains("could not confirm"));
+    }
+
+    #[test]
+    fn diagnostics_documents_round_trip_and_failures_are_safe() {
+        let app = MockApp::new();
+        let state = app.state();
+        let error = diagnostics_document(&state).expect_err("no runtime yet");
+        assert_eq!(error.code, "operation_failed");
+
+        let dir = tempfile::tempdir().unwrap();
+        let error = save_diagnostics(dir.path(), b"{}").expect_err("directory target");
+        assert_eq!(error.message, "Could not save Hub diagnostics.");
+    }
+
+    #[tokio::test]
+    async fn diagnostics_documents_serialize_the_runtime_snapshot() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        let bytes = diagnostics_document(&state).expect("diagnostics bytes");
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let schema = value["schemaVersion"]
+            .as_u64()
+            .or_else(|| value["schema_version"].as_u64())
+            .expect("schema version");
+        assert!(schema >= 1);
+        assert!(value["cloud"]["state"].is_string());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("diagnostics.json");
+        save_diagnostics(&path, &bytes).expect("saved");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[tokio::test]
+    async fn logs_directory_requires_an_existing_folder() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        let error = logs_directory(&state).expect_err("missing logs folder");
+        assert_eq!(error.message, "The Hub logs folder is unavailable.");
+        let logs = app.state_dir().join("host").join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        assert_eq!(logs_directory(&state).unwrap(), logs);
+    }
+
+    #[tokio::test]
+    async fn quit_with_no_devices_runs_the_bounded_shutdown_then_exits() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&exited);
+        super::quit_hub_with(app.handle(), state.clone(), move |_| {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        })
+        .await
+        .expect("quit");
+        assert!(exited.load(std::sync::atomic::Ordering::Acquire));
+        assert!(state.runtime().is_err());
+    }
+
+    #[tokio::test]
+    async fn connecting_a_live_codex_profile_attaches_and_shares_it() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        register_install_fixture(
+            state.inner(),
+            "codex",
+            true,
+            None,
+            "unix:/tmp/codex.sock",
+            InstallState::Installed,
+            true,
+        );
+        let view = super::connect_codex(state.clone(), "codex-registration".to_string())
+            .await
+            .expect("connected view");
+        let super::CodexConnectionView::Connected { sources } = view else {
+            panic!("a live profile connects instead of showing setup");
+        };
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].product, "codex");
+        assert!(sources[0].read_only);
+        assert!(sources[0].remote_enabled);
+        assert!(state
+            .hub()
+            .unwrap()
+            .owner_catalog()
+            .unwrap()
+            .iter()
+            .any(|instance| instance.checked));
+    }
+
+    #[tokio::test]
+    async fn enabling_a_live_dsh_profile_attaches_it_after_setup() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        register_install_fixture(
+            state.inner(),
+            "dsh",
+            true,
+            None,
+            "dsh:endpoint",
+            InstallState::Installed,
+            true,
+        );
+        super::list_sources(state.clone())
+            .await
+            .expect("cached discovery");
+        let rows = super::set_source_remote_enabled(
+            app.handle(),
+            state.clone(),
+            "dsh-profile:dsh-agent".to_string(),
+            true,
+        )
+        .await
+        .expect("dsh enabled");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].product, "dsh");
+        assert!(rows[0].remote_enabled);
+    }
+
+    #[tokio::test]
+    async fn enabling_a_dsh_profile_without_its_plugin_reports_setup_failure() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        register_install_fixture(
+            state.inner(),
+            "dsh",
+            false,
+            None,
+            "dsh:endpoint",
+            InstallState::InstalledWithoutPlugin,
+            true,
+        );
+        super::list_sources(state.clone())
+            .await
+            .expect("cached discovery");
+        let error = super::set_source_remote_enabled(
+            app.handle(),
+            state,
+            "dsh-profile:dsh-agent".to_string(),
+            true,
+        )
+        .await
+        .expect_err("setup failure");
+        assert_eq!(
+            error.message,
+            "the DSH adapter is not available in this build"
+        );
+    }
+
+    #[tokio::test]
+    async fn enabling_requires_a_live_source_and_a_durable_profile() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        register_install_fixture(
+            state.inner(),
+            "codex",
+            false,
+            None,
+            "unix:/tmp/codex.sock",
+            InstallState::Installed,
+            true,
+        );
+        super::list_sources(state.clone())
+            .await
+            .expect("cached discovery");
+        let error = super::set_source_remote_enabled(
+            app.handle(),
+            state.clone(),
+            "codex-registration".to_string(),
+            true,
+        )
+        .await
+        .expect_err("dormant source");
+        assert_eq!(error.message, "Connect this agent before enabling sharing.");
+
+        // A cached candidate without a durable agent key cannot be enabled.
+        let mut unstable = discovered("dsh", "DSH · unstable", InstallState::Installed, true);
+        unstable.candidate.agent_key.clear();
+        super::cache_sources(state.inner(), std::slice::from_ref(&unstable));
+        let id = super::source_owner_id(&unstable);
+        let error = super::enable_source(state.inner(), &id)
+            .await
+            .expect_err("unstable identity");
+        assert_eq!(
+            error.message,
+            "Open the Agent with a durable profile before enabling remote control."
+        );
+    }
+
+    #[tokio::test]
+    async fn discovered_source_finders_match_ids_and_read_only_profiles() {
+        let (app, _runtime) = crate::test_support::standalone_app().await;
+        let state = app.state();
+        let hub = state.hub().unwrap();
+        register_fixture(state.inner(), "codex", false, None, "unix:/tmp/codex.sock");
+        register_fixture(state.inner(), "dsh", false, None, "dsh:endpoint");
+        let discovered = hub.discover().await.unwrap();
+
+        let codex = codex_source(state.products(), &hub, &discovered, "codex-registration")
+            .expect("codex source");
+        assert_eq!(codex.product_key, "codex");
+        assert!(codex_source(state.products(), &hub, &discovered, "missing").is_none());
+        assert!(codex_source(state.products(), &hub, &discovered, "dsh-registration").is_none());
+
+        let dsh =
+            dsh_source(&hub, discovered.clone(), "dsh-profile:dsh-agent").expect("dsh source");
+        assert_eq!(dsh.product_key, "dsh");
+        assert!(dsh_source(&hub, discovered, "missing").is_none());
     }
 
     #[test]
@@ -2215,8 +2696,8 @@ mod command_tests {
         let state = app.state();
         let error = super::begin_standalone_pairing(app.handle(), state)
             .await
-            .err()
-            .expect("no standalone authority");
+            .map(|_| ())
+            .expect_err("no standalone authority");
         assert_eq!(error.message, "Standalone pairing requires Standalone mode");
     }
 }
