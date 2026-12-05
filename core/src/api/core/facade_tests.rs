@@ -229,3 +229,59 @@ async fn instance_scoped_failure_paths_are_read_only() {
     .unwrap();
     assert_eq!(opened.service_label(), "Standalone");
 }
+
+#[tokio::test]
+async fn a_revoked_access_grant_settles_to_a_revoked_device() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    {
+        let mut host = access.host.lock().unwrap();
+        host.revoked = true;
+    }
+    let error = core.list_hosts().await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            CoreError::Revoked | CoreError::RevokedRetentionUnverified
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        core.local_revocation_state().unwrap(),
+        Some("revocation_pending")
+    );
+}
+
+#[tokio::test]
+async fn revoke_deletes_the_grant_and_clears_the_local_pairing() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    let outcome = core.revoke().await.unwrap();
+    assert!(!outcome.device_id.is_empty());
+    assert!(!core.is_paired());
+}
+
+#[tokio::test]
+async fn revoke_finishes_cleanup_when_access_already_dropped_the_grant() {
+    let access = FakeAccess::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (core, _) = core(dir.path());
+    core.pair(&access.pairing_uri(), |_| PairingDecision::approve())
+        .await
+        .unwrap();
+    access.host.lock().unwrap().revoked = true;
+    let error = core.revoke().await.unwrap_err();
+    assert!(matches!(
+        error,
+        CoreError::Revoked | CoreError::RevokedRetentionUnverified
+    ));
+    assert!(!core.is_paired());
+}
