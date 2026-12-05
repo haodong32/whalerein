@@ -444,6 +444,7 @@ log:
         text = f"""# Generated per-run by tools/ios-stack. Mirrors deploy/mosquitto/mosquitto.conf.
 allow_anonymous false
 persistence false
+retain_available false
 max_packet_size 1048576
 sys_interval 0
 

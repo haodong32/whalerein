@@ -122,6 +122,7 @@ log:
 // reaches the local restored Access process through Docker's host gateway.
 const restoredBrokerConfig = `allow_anonymous false
 persistence false
+retain_available false
 max_packet_size 1048576
 sys_interval 0
 
