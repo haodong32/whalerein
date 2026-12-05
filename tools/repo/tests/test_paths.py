@@ -33,7 +33,7 @@ def test_rejects_search_path_without_repository_markers(tmp_path, monkeypatch):
     [
         ("node_modules/x", True),
         ("target/x", True),
-        ("core/src/lib.rs", False),
+        ("crates/core/src/lib.rs", False),
         (".agents/x", True),
         ("docs/plans/x.md", False),
     ],

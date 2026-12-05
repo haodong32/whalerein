@@ -17,8 +17,10 @@ INPUTS = (
     "Cargo.lock",
     "rust-toolchain.toml",
     ".cargo",
-    "apps/mobile-bindings",
-    "core",
+    "crates/mobile-bindings",
+    "crates/core",
+    "crates/crypto",
+    "contracts/client-environment/catalog.json",
     "proto",
     "apps/ios/scripts/build-catalyst-slice.sh",
 )
@@ -116,7 +118,7 @@ def main():
         if STAMP.exists():
             STAMP.unlink()
         subprocess.run(
-            ["bash", "apps/mobile-bindings/scripts/build-xcframework.sh"],
+            ["bash", "crates/mobile-bindings/scripts/build-xcframework.sh"],
             cwd=ROOT,
             env=environment,
             check=True,

@@ -28,8 +28,6 @@ ANDROID_STATE_INPUTS = (
 # filter unless the run-full-ci label event requests the heavy tier.
 ANDROID_DEVICE_INPUTS = (
     "apps/android/",
-    "core/",
-    "apps/mobile-bindings/",
     "proto/",
     "tools/repo/src/repo/runners/android.py",
     "tools/repo/src/repo/runners/kotlin.py",
@@ -40,8 +38,6 @@ ANDROID_DEVICE_INPUTS = (
 # also reacts to the shared Rust/protocol inputs that feed the XCFramework.
 IOS_BUILD_INPUTS = (
     "apps/ios/",
-    "apps/mobile-bindings/",
-    "core/",
     "proto/",
     "Cargo.toml",
     "Cargo.lock",
@@ -53,8 +49,25 @@ IOS_BUILD_INPUTS = (
 )
 
 
+def _project_entries(root: Path) -> list[dict]:
+    return tomllib.loads((root / "tools/repo/projects.toml").read_text())["projects"]
+
+
+def _mobile_project_inputs(root: Path) -> tuple[str, ...]:
+    entries = {entry["id"]: entry for entry in _project_entries(root)}
+    pending = ["mobile-bindings"]
+    sources = {}
+    while pending:
+        identity = pending.pop()
+        if identity not in sources:
+            entry = entries[identity]
+            sources[identity] = entry["path"] + "/"
+            pending.extend(entry.get("depends_on", []))
+    return tuple(sources.values())
+
+
 def plan(root: Path, paths: list[str]) -> dict:
-    entries = tomllib.loads((root / "tools/repo/projects.toml").read_text())["projects"]
+    entries = _project_entries(root)
     ids = {p["id"] for p in entries}
     # Shared build inputs and unknown configuration keep their conservative
     # all-project behavior, but never schedule Android-only work from unrelated
@@ -92,7 +105,9 @@ def plan(root: Path, paths: list[str]) -> dict:
             owners.add("access")
         elif path in ("package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"):
             owners |= {p["id"] for p in entries if p["kind"] == "node"}
-        elif path.startswith(("tools/repo/", ".github/", "tests/integration/", "deploy/")):
+        elif path.startswith(
+            ("tools/repo/", ".github/", "tests/integration/", "tests/e2e/", "deploy/")
+        ):
             owners |= shared
         elif not owners:
             # Unknown build/configuration inputs must not silently skip validation.
@@ -141,8 +156,15 @@ def native_plan(root: Path, paths: list[str]) -> dict:
         )
         if identity not in bindings
     ]
+    # The standalone Windows workflow owns the pipe's native x64 and ARM64
+    # tests. Here macOS exercises the executable's unsupported-platform path.
+    windows = [identity for identity in rust if identity != "dsh-app-server-pipe"]
     return {
-        "include": [{"os": os, "projects": rust} for os in ("macos-26", "windows-2025") if rust]
+        "include": [
+            {"os": os, "projects": projects}
+            for os, projects in (("macos-26", rust), ("windows-2025", windows))
+            if projects
+        ]
     }
 
 
@@ -150,25 +172,29 @@ def _matches(path: str, inputs: tuple[str, ...]) -> bool:
     return any(path == item or (item.endswith("/") and path.startswith(item)) for item in inputs)
 
 
-def android_device_selected(paths: list[str]) -> bool:
+def android_device_selected(root: Path, paths: list[str]) -> bool:
     """Whether a path set requires the explicit Android device/bridge tier."""
-    return any(_matches(path, ANDROID_DEVICE_INPUTS) for path in paths)
+    inputs = ANDROID_DEVICE_INPUTS + _mobile_project_inputs(root)
+    return any(_matches(path, inputs) for path in paths)
 
 
-def android_device_changes(event: str, action: str, label: str, paths: list[str]) -> bool:
+def android_device_changes(
+    root: Path, event: str, action: str, label: str, paths: list[str]
+) -> bool:
     """Apply the label-versus-push policy to the Android device path filter."""
     if event == "pull_request" and (action != "labeled" or label != "run-full-ci"):
         return False
     if event in ("pull_request", "merge_group"):
-        return android_device_selected(paths)
+        return android_device_selected(root, paths)
     if event in ("workflow_dispatch", "schedule", "push"):
         return True
     return False
 
 
-def ios_build_selected(paths: list[str]) -> bool:
+def ios_build_selected(root: Path, paths: list[str]) -> bool:
     """Whether an iOS path set changes the app, its binding or the workflow."""
-    return any(_matches(path, IOS_BUILD_INPUTS) for path in paths)
+    inputs = IOS_BUILD_INPUTS + _mobile_project_inputs(root)
+    return any(_matches(path, inputs) for path in paths)
 
 
 def ios_matrix(suite: str = "") -> dict:
@@ -199,13 +225,13 @@ def ios_matrix(suite: str = "") -> dict:
 
 
 def ios_changes(
-    event: str, action: str, label: str, suite: str, paths: list[str]
+    root: Path, event: str, action: str, label: str, suite: str, paths: list[str]
 ) -> tuple[bool, bool]:
     """Return ``(build, integration)`` for the iOS workflow event."""
     if event == "pull_request" and (action != "labeled" or label != "run-full-ci"):
         return False, False
     if event in ("pull_request", "merge_group"):
-        build = ios_build_selected(paths)
+        build = ios_build_selected(root, paths)
     elif event in ("workflow_dispatch", "schedule", "push"):
         build = suite != "integration"
     else:
@@ -339,7 +365,7 @@ def main() -> None:
             if args.event in ("pull_request", "merge_group")
             else []
         )
-        build = android_device_changes(args.event, args.action, args.label, paths)
+        build = android_device_changes(root, args.event, args.action, args.label, paths)
         print("build=" + str(build).lower())
     elif args.operation == "ios-plan":
         paths = (
@@ -347,7 +373,9 @@ def main() -> None:
             if args.event in ("pull_request", "merge_group")
             else []
         )
-        build, integration = ios_changes(args.event, args.action, args.label, args.suite, paths)
+        build, integration = ios_changes(
+            root, args.event, args.action, args.label, args.suite, paths
+        )
         matrix = ios_matrix(args.suite) if build else {"include": []}
         print("build=" + str(build).lower())
         print("integration=" + str(integration).lower())

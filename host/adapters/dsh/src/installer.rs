@@ -402,7 +402,7 @@ mod tests {
         std::fs::create_dir_all(&profile).unwrap();
         let installer = PluginInstaller::new(
             home,
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../packages/dsh-app-server"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../host/plugins/dsh-app-server"),
             Some(root.path().join("cache")),
             "fixture-dsh".to_string(),
             runner,

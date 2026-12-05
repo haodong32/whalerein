@@ -69,7 +69,7 @@ curl -sS http://127.0.0.1:8080/readyz
 Compose owns server-stack lifecycle. Run `up -d --build` to check current image
 inputs through Docker's build cache. For native Access debugging, start only
 Mosquitto with `docker compose --env-file deploy/.env -f deploy/compose/stack.yaml up -d mosquitto` and
-follow [Access development](../access/README.md). Project processes are not
+follow [Access development](../services/access/README.md). Project processes are not
 started by the repository task tool.
 
 The published ports are loopback-only:
@@ -94,7 +94,7 @@ decommissioning the node.
 ## Local SQLite
 
 Access owns one versioned schema in
-`access/internal/store/migrations_sqlite/001_schema.sql`.
+`services/access/internal/store/migrations_sqlite/001_schema.sql`.
 `schema_migrations` records the name and checksum. The schema includes Host
 identities, credential hashes, grants, pairing operations, requests, device
 sessions and temporary ciphertext metadata. Access opens the file named by
@@ -444,7 +444,7 @@ Build every artifact below from one release revision:
   topic policy;
 - shared Host runtime and DSH adapter (`host/hub`, `host/adapters/dsh`);
 - Core library and CLI (`core`, `apps/cli`);
-- mobile bindings and any shipped iOS build (`apps/mobile-bindings`,
+- mobile bindings and any shipped iOS build (`crates/mobile-bindings`,
   `apps/ios`);
 - `proto/v1/transport_profiles.json` and the generated Go/Rust/Node profile
   artifacts from the same revision.

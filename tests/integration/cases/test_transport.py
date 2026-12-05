@@ -74,9 +74,9 @@ def test_native_transport(case, postgres, broker):
         ],
     }
     directory = ROOT / (
-        "access/cmd/server"
+        "services/access/cmd/server"
         if case == "identity"
-        else "access/internal/broker"
+        else "services/access/internal/broker"
         if case == "routes"
         else "."
     )

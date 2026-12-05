@@ -2,7 +2,7 @@
 //!
 //! The Host has no metrics registry dependency, so this module owns a small set
 //! of atomic counters and renders Prometheus text. Names and label values match
-//! `tools/e2e/attachment-cos/host-metrics-contract.md`; no label ever carries a
+//! `tests/e2e/attachment-cos/host-metrics-contract.md`; no label ever carries a
 //! host, device, session, attachment, object id, provider key or URL.
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};

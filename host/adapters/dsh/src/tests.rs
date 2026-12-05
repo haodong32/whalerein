@@ -56,7 +56,7 @@ impl TestHome {
 
     fn config(&self) -> DshConfig {
         let mut config = DshConfig::new(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../packages/dsh-app-server"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../host/plugins/dsh-app-server"),
         )
         .with_dsh_home(&self.home);
         config.bundle_cache = Some(self.home.join("cache"));

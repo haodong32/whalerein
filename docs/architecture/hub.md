@@ -4,7 +4,7 @@ WhaleRein Hub is a native tray application that shares several locally
 running agent instances through one Host identity. It is a Rust workspace:
 `apps/hub` owns the tray and utility windows, `host/hub` owns the Host
 service, and `host/adapters/*` own the product connectors. The Svelte
-windows consume the public `packages/ui` package.
+windows consume the public `ui` package.
 
 ## Boundaries
 
@@ -15,7 +15,7 @@ windows consume the public `packages/ui` package.
 | `host/adapters/codex` | Codex App Server transport, thread/turn/item mapping, approvals and questions. |
 | `host/adapters/dsh` | DSH App Server discovery, protocol client, Host operation mapping, and per-profile installation. |
 | `host/adapters/jsonrpc` | Shared bounded line framing and request correlation for the two local adapter protocols. |
-| `packages/dsh-app-server` | Cordis bindings and the local DSH App Server protocol. |
+| `host/plugins/dsh-app-server` | Cordis bindings and the local DSH App Server protocol. |
 | `host/hub/src/adapter.rs` | The only contract between the Host and a product. |
 
 The Host never dispatches on a product key. Adapters receive one exact native

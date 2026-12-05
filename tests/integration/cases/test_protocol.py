@@ -67,7 +67,7 @@ def test_pq_v1_vectors():
         str(peer / "target/debug/whalerein-noise-peer"),
         str(ROOT / "proto/v1/pq_v1_vectors.json"),
     ])
-    check(["go", "test", "./crypto/identity", "-run", "TestPQV1"])
+    check(["go", "test", "./services/access/pkg/identity", "-run", "TestPQV1"])
 
 
 def test_javascript_descriptor():

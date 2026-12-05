@@ -77,7 +77,7 @@ def test_ordinary_pr_never_checks_out_or_builds_ios(tmp_path, action, label):
 
 def test_requested_ios_detects_core_without_requiring_swift_changes(tmp_path):
     git = tmp_path / "git"
-    git.write_text("#!/bin/sh\nprintf 'core/src/lib.rs\\n'\n")
+    git.write_text("#!/bin/sh\nprintf 'crates/core/src/lib.rs\\n'\n")
     git.chmod(0o755)
     code, outputs = execute(
         tmp_path,
@@ -382,8 +382,8 @@ def test_android_heavy_work_skips_unrelated_labeled_changes(tmp_path):
 @pytest.mark.parametrize(
     "path",
     [
-        "core/src/api.rs",
-        "apps/mobile-bindings/src/client.rs",
+        "crates/core/src/api.rs",
+        "crates/mobile-bindings/src/client.rs",
         "proto/v1/whalerein.proto",
     ],
 )

@@ -19,11 +19,11 @@ ROOT = Path(__file__).resolve().parents[3]
         (["docs/testing.md", "README.md", ".local-docs/acceptance/result"], set()),
         (["apps/ios/WhaleRein/App/WhaleReinApp.swift"], set()),
         (["tools/ios-stack/ios_stack.py"], set()),
-        (["core/src/api.rs"], {"core", "cli", "mobile-bindings"}),
+        (["crates/core/src/api.rs"], {"core", "cli", "mobile-bindings"}),
         (["apps/cli/src/main.rs"], {"cli"}),
-        (["apps/mobile-bindings/src/lib.rs"], {"mobile-bindings"}),
+        (["crates/mobile-bindings/src/lib.rs"], {"mobile-bindings"}),
         (
-            ["crates/whalerein-crypto/src/lib.rs"],
+            ["crates/crypto/src/lib.rs"],
             {
                 "crypto",
                 "core",
@@ -35,13 +35,20 @@ ROOT = Path(__file__).resolve().parents[3]
                 "hub-app",
             },
         ),
-        (["packages/dsh-app-server/src/transport.js"], {"dsh-app-server", "hub-dsh", "hub-app"}),
+        (
+            ["host/plugins/dsh-app-server/src/transport.js"],
+            {"dsh-app-server", "hub-dsh", "hub-app"},
+        ),
+        (
+            ["host/plugins/dsh-app-server/native/src/lib.rs"],
+            {"dsh-app-server-pipe", "dsh-app-server", "hub-dsh", "hub-app"},
+        ),
         (["host/adapters/dsh/src/connection.rs"], {"hub-dsh", "hub-app"}),
         (
             ["host/adapters/jsonrpc/src/lib.rs"],
             {"adapter-jsonrpc", "hub-codex", "hub-dsh", "hub-app"},
         ),
-        (["access/internal/config/config.go"], {"access"}),
+        (["services/access/internal/config/config.go"], {"access"}),
         (["go.sum"], {"access"}),
         (
             ["contracts/client-environment/catalog.json"],
@@ -51,6 +58,7 @@ ROOT = Path(__file__).resolve().parents[3]
             ["Cargo.lock"],
             {
                 "adapter-jsonrpc",
+                "dsh-app-server-pipe",
                 "crypto",
                 "core",
                 "cli",
@@ -83,32 +91,33 @@ def test_plan_selects_only_affected_consumers(paths, expected):
     "path",
     [
         "apps/android/core-bridge/src/androidTest/kotlin/NativeBridgeDeviceTest.kt",
-        "core/src/api.rs",
-        "apps/mobile-bindings/src/client.rs",
+        "crates/core/src/api.rs",
+        "crates/crypto/src/lib.rs",
+        "crates/mobile-bindings/src/client.rs",
         "proto/v1/whalerein.proto",
         "tools/repo/src/repo/runners/android.py",
         ".github/workflows/full-ci.yml",
     ],
 )
 def test_android_device_filter_tracks_shared_native_inputs(path):
-    assert ci.android_device_selected([path])
+    assert ci.android_device_selected(ROOT, [path])
 
 
 @pytest.mark.parametrize(
     "path", ["docs/testing.md", "apps/ios/WhaleRein/App/WhaleReinApp.swift", "host/dsh/client.js"]
 )
 def test_android_device_filter_ignores_unrelated_inputs(path):
-    assert not ci.android_device_selected([path])
+    assert not ci.android_device_selected(ROOT, [path])
 
 
 @pytest.mark.parametrize(
     ("event", "action", "label", "paths", "expected"),
     [
-        ("pull_request", "synchronize", "run-full-ci", ["core/src/api.rs"], False),
-        ("pull_request", "labeled", "other", ["core/src/api.rs"], False),
+        ("pull_request", "synchronize", "run-full-ci", ["crates/core/src/api.rs"], False),
+        ("pull_request", "labeled", "other", ["crates/core/src/api.rs"], False),
         ("pull_request", "labeled", "run-full-ci", ["apps/android/app/build.gradle.kts"], True),
-        ("pull_request", "labeled", "run-full-ci", ["core/src/api.rs"], True),
-        ("pull_request", "labeled", "run-full-ci", ["apps/mobile-bindings/src/lib.rs"], True),
+        ("pull_request", "labeled", "run-full-ci", ["crates/core/src/api.rs"], True),
+        ("pull_request", "labeled", "run-full-ci", ["crates/mobile-bindings/src/lib.rs"], True),
         ("pull_request", "labeled", "run-full-ci", ["proto/v1/whalerein.proto"], True),
         ("pull_request", "labeled", "run-full-ci", ["docs/testing.md"], False),
         ("merge_group", "", "", ["proto/v1/whalerein.proto"], True),
@@ -120,15 +129,16 @@ def test_android_device_filter_ignores_unrelated_inputs(path):
 def test_android_device_policy_respects_labels_and_push_tiers(
     event, action, label, paths, expected
 ):
-    assert ci.android_device_changes(event, action, label, paths) is expected
+    assert ci.android_device_changes(ROOT, event, action, label, paths) is expected
 
 
 @pytest.mark.parametrize(
     "path",
     [
         "apps/ios/WhaleRein/App/WhaleReinApp.swift",
-        "apps/mobile-bindings/src/client.rs",
-        "core/src/api.rs",
+        "crates/mobile-bindings/src/client.rs",
+        "crates/core/src/api.rs",
+        "crates/crypto/src/lib.rs",
         "proto/v1/whalerein.proto",
         "Cargo.toml",
         "Cargo.lock",
@@ -140,14 +150,14 @@ def test_android_device_policy_respects_labels_and_push_tiers(
     ],
 )
 def test_ios_build_filter_tracks_app_binding_and_shared_inputs(path):
-    assert ci.ios_build_selected([path])
+    assert ci.ios_build_selected(ROOT, [path])
 
 
 @pytest.mark.parametrize(
     "path", ["docs/testing.md", "apps/android/app/build.gradle.kts", "host/runtime/src/host.js"]
 )
 def test_ios_build_filter_ignores_unrelated_inputs(path):
-    assert not ci.ios_build_selected([path])
+    assert not ci.ios_build_selected(ROOT, [path])
 
 
 def test_ios_matrix_selects_the_requested_suite():
@@ -165,16 +175,16 @@ def test_ios_matrix_selects_the_requested_suite():
         "ios-ui",
     ]
     assert ci.ios_matrix("integration") == {"include": []}
-    assert ci.ios_changes("schedule", "", "", "", []) == (True, True)
-    assert ci.ios_changes("workflow_dispatch", "", "", "integration", []) == (False, True)
-    assert ci.ios_changes("workflow_dispatch", "", "", "full", []) == (True, False)
-    assert ci.ios_changes("workflow_dispatch", "", "", "unit", []) == (True, False)
-    assert ci.ios_changes("pull_request", "synchronize", "run-full-ci", "full", []) == (
+    assert ci.ios_changes(ROOT, "schedule", "", "", "", []) == (True, True)
+    assert ci.ios_changes(ROOT, "workflow_dispatch", "", "", "integration", []) == (False, True)
+    assert ci.ios_changes(ROOT, "workflow_dispatch", "", "", "full", []) == (True, False)
+    assert ci.ios_changes(ROOT, "workflow_dispatch", "", "", "unit", []) == (True, False)
+    assert ci.ios_changes(ROOT, "pull_request", "synchronize", "run-full-ci", "full", []) == (
         False,
         False,
     )
     assert ci.ios_changes(
-        "pull_request", "labeled", "run-full-ci", "full", ["core/src/api.rs"]
+        ROOT, "pull_request", "labeled", "run-full-ci", "full", ["crates/core/src/api.rs"]
     ) == (
         True,
         False,
@@ -182,12 +192,12 @@ def test_ios_matrix_selects_the_requested_suite():
 
 
 def test_unknown_events_do_not_request_heavy_work():
-    assert ci.android_device_changes("unknown", "", "", ["core/src/api.rs"]) is False
-    assert ci.ios_changes("unknown", "", "", "", ["core/src/api.rs"]) == (False, False)
+    assert ci.android_device_changes(ROOT, "unknown", "", "", ["crates/core/src/api.rs"]) is False
+    assert ci.ios_changes(ROOT, "unknown", "", "", "", ["crates/core/src/api.rs"]) == (False, False)
 
 
 def test_cli_android_and_ios_plan_outputs(monkeypatch, capsys):
-    monkeypatch.setattr(ci, "changed_paths", lambda *args: ["core/src/api.rs"])
+    monkeypatch.setattr(ci, "changed_paths", lambda *args: ["crates/core/src/api.rs"])
     monkeypatch.setattr(
         sys,
         "argv",
@@ -247,6 +257,7 @@ def test_shared_inputs_do_not_schedule_android_state():
         "tools/repo/src/repo/testing.py",
         ".github/workflows/ci.yml",
         "tests/integration/cases/test_chain.py",
+        "tests/e2e/attachment-cos/stack.sh",
         "deploy/docker/access.Dockerfile",
         "new-build-config",
     ],
@@ -260,6 +271,7 @@ def test_shared_and_unknown_inputs_select_every_project(path):
         "core",
         "crypto",
         "dsh-app-server",
+        "dsh-app-server-pipe",
         "hub",
         "hub-app",
         "hub-codex",
@@ -277,10 +289,10 @@ def test_diff_preserves_deleted_and_renamed_paths(monkeypatch):
 
     def run(command, **kwargs):
         calls.append(command)
-        return SimpleNamespace(stdout=b"core/old.rs\0apps/cli/new.rs\0")
+        return SimpleNamespace(stdout=b"crates/core/old.rs\0apps/cli/new.rs\0")
 
     monkeypatch.setattr(ci.subprocess, "run", run)
-    assert ci.changed_paths(ROOT, "base", "head") == ["core/old.rs", "apps/cli/new.rs"]
+    assert ci.changed_paths(ROOT, "base", "head") == ["crates/core/old.rs", "apps/cli/new.rs"]
     assert "--no-renames" in calls[0]
     monkeypatch.setattr(ci.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=b""))
     assert ci.changed_paths(ROOT, "base", "head") == []
@@ -322,7 +334,7 @@ def test_cli_plan_and_run(monkeypatch, capsys):
 
 
 def test_native_commands_follow_the_affected_selection():
-    matrix = ci.plan(ROOT, ["core/src/api.rs", "access/internal/config/config.go"])
+    matrix = ci.plan(ROOT, ["crates/core/src/api.rs", "services/access/internal/config/config.go"])
     commands = ci.native_commands(ROOT, matrix)
     assert ["cargo", "test", "--package", "whalerein-core"] in commands
     assert ["cargo", "test", "--package", "whalerein-cli"] in commands
@@ -330,15 +342,13 @@ def test_native_commands_follow_the_affected_selection():
     assert [
         "go",
         "test",
-        "./access/...",
+        "./services/access/...",
         "./proto/v1/bindings/go/...",
-        "./crypto/identity/...",
-        "./proto/v1/routeproof/...",
     ] in commands
 
 
 def test_native_commands_cover_node_and_python_projects():
-    node = ci.plan(ROOT, ["packages/dsh-app-server/src/transport.js"])
+    node = ci.plan(ROOT, ["host/plugins/dsh-app-server/src/transport.js"])
     assert ci.native_commands(ROOT, node) == [
         ["pnpm", "--filter", "@whalerein/dsh-app-server", "test"],
         ["cargo", "test", "--package", "whalerein-hub-dsh"],
@@ -380,15 +390,24 @@ def test_cli_native_passes_the_selected_matrix(monkeypatch):
 
 
 def test_native_plan_schedules_matching_rust_consumers_on_both_systems():
-    jobs = ci.native_plan(ROOT, ["core/src/api.rs"])["include"]
+    jobs = ci.native_plan(ROOT, ["crates/core/src/api.rs"])["include"]
     assert {job["os"] for job in jobs} == {"macos-26", "windows-2025"}
     assert all(set(job["projects"]) == {"core", "cli"} for job in jobs)
-    assert ci.native_plan(ROOT, ["packages/ui/src/index.ts"]) == {"include": []}
+    assert ci.native_plan(ROOT, ["ui/src/index.ts"]) == {"include": []}
     assert ci.native_plan(ROOT, ["docs/testing.md"]) == {"include": []}
     assert all(
         "proto" in job["projects"]
         for job in ci.native_plan(ROOT, [".github/workflows/ci.yml"])["include"]
     )
+
+
+def test_native_plan_leaves_windows_pipe_to_the_dedicated_workflow():
+    jobs = ci.native_plan(ROOT, ["host/plugins/dsh-app-server/native/src/lib.rs"])["include"]
+    by_os = {job["os"]: set(job["projects"]) for job in jobs}
+    assert by_os == {
+        "macos-26": {"dsh-app-server-pipe", "hub-dsh", "hub-app"},
+        "windows-2025": {"hub-dsh", "hub-app"},
+    }
 
 
 def test_quick_checks_never_compile_rust_or_collect_coverage(monkeypatch):

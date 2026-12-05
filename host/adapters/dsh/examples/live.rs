@@ -18,7 +18,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let home = env::var("WHALEREIN_DSH_HOME")?;
     let bundle = env::args()
         .nth(1)
-        .unwrap_or_else(|| "packages/dsh-app-server".into());
+        .unwrap_or_else(|| "host/plugins/dsh-app-server".into());
     let adapter = DshAdapter::new(DshConfig::new(bundle).with_dsh_home(&home))?;
     let candidates = adapter.discover().await?;
     println!("discovered {} candidate(s)", candidates.len());

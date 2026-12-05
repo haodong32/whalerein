@@ -13,7 +13,7 @@ Documentation: [index](docs/README.md), [architecture](docs/architecture.md),
 
 See [the architecture overview](docs/architecture.md) for component boundaries,
 state ownership, request flows, security, and recovery behavior. Detailed guides
-cover [Hub](docs/architecture/hub.md), [DSH App Server](packages/dsh-app-server/README.md),
+cover [Hub](docs/architecture/hub.md), [DSH App Server](host/plugins/dsh-app-server/README.md),
 [Core](docs/architecture/core.md), [CLI](docs/architecture/cli.md),
 [Access](docs/architecture/access.md), and [DSH plugin](docs/architecture/dsh-plugin.md).
 
@@ -37,26 +37,22 @@ Mosquitto 2.1.4 ── WhaleRein Hub (host/hub) ── DSH (@whalerein/dsh-app-s
   routing and transport metadata only.
 
 ## Repository layout
-
 ```text
-repo                     # engineering tasks (bash -> uv -> tools/repo)
-apps/hub/                # native multi-agent Hub tray app + Svelte 5 windows
-apps/cli/                # whalerein product CLI
-apps/ios/, apps/android/ # mobile clients (+ apps/mobile-bindings/)
-core/                    # Rust client core
-access/                  # Go Access service and SQLite/PostgreSQL migrations
-host/
-  hub/                   # Rust Hub Host service (identities, grants, journal, relay)
-  adapters/              # Hub product adapters (dsh, codex)
-packages/
-  dsh-app-server/        # standalone zero-dependency local DSH App Server plugin
-  ui/                    # shared Soft Glass Svelte 5 UI package
-proto/v1/                # wire schema, Go/Rust bindings and fixtures
-deploy/                  # Docker Compose stack for Access (SQLite) and Mosquitto
-tests/integration/       # isolated Docker/pytest suite and native protocol drivers
-tests/fixtures/          # fixed compatibility fixtures
-tools/repo/              # Python monorepo manager (uv)
+apps/                   # CLI, Hub tray, iOS and Android applications
+host/                   # Hub Host, agent adapters and local plugins
+services/               # Access relay and server-side Go packages
+crates/                 # Rust Core, cryptography and mobile bindings
+ui/                     # shared Svelte 5 Soft Glass component library
+proto/                  # wire schemas, fixtures and generated language bindings
+contracts/              # cross-component configuration and observation contracts
+deploy/                 # deployment manifests, images and broker configuration
+tests/                  # integration, acceptance and end-to-end tests
+tools/                  # repository runner, development stacks and peer tools
+docs/                   # architecture, operations and developer documentation
+assets/                 # brand and icon assets
 ```
+
+`./repo` is the root entry point for repository engineering tasks.
 
 The Compose stack lives only in `deploy/`. Run `pnpm install --frozen-lockfile`
 at the repository root for workspace Node.js packages; use `./repo` for builds
@@ -75,7 +71,7 @@ docker compose --env-file deploy/.env -f deploy/compose/stack.yaml ps
 ```
 
 See [deploy/README.md](deploy/README.md) for ports, development configuration,
-readiness probes and shutdown, and [packages/dsh-app-server/README.md](packages/dsh-app-server/README.md)
+readiness probes and shutdown, and [host/plugins/dsh-app-server/README.md](host/plugins/dsh-app-server/README.md)
 for local DSH plugin setup. Repository engineering commands do not start the
 server stack.
 

@@ -8,8 +8,8 @@ operates existing sessions over the existing encrypted transport.
 | Layer | Path | Responsibility |
 | --- | --- | --- |
 | App | `apps/ios/` | SwiftUI screens, conversation presentation, composer, approvals, diagnostics, Keychain adapter, localization, accessibility, test plans. |
-| Binding | `apps/mobile-bindings/` | `whalerein-mobile` crate, UniFFI exports, synchronous Swift facade, event pump, XCFramework assembly. |
-| Core | `core/` | Pairing, watch orchestration, encrypted cache and drafts, command delivery and recovery, redacted diagnostics. |
+| Binding | `crates/mobile-bindings/` | `whalerein-mobile` crate, UniFFI exports, synchronous Swift facade, event pump, XCFramework assembly. |
+| Core | `crates/core/` | Pairing, watch orchestration, encrypted cache and drafts, command delivery and recovery, redacted diagnostics. |
 
 Dependencies run from the app to the binding to Core. Swift owns rendering,
 scroll position, selection and focus, and forwards explicit actions. Core owns
@@ -20,7 +20,7 @@ local encrypted state. See [Core architecture](architecture/core.md) and the
 The presentation layer is being rewritten into per-screen MVI slices: one
 business state value per screen, a pure reducer, and explicit dependencies from
 `AppEnvironment`. The target structure, ownership rules and the "where does this
-belong" table live in [iOS client architecture](ios-architecture.md); the rules
+belong" table live in [iOS client architecture](architecture/ios.md); the rules
 agents must follow live in [`apps/ios/AGENTS.md`](../apps/ios/AGENTS.md). During
 the rewrite `AppRuntime` owns activation and the legacy `AppModel` is a temporary
 bridge that is deleted once every screen has moved.

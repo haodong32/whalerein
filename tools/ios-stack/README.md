@@ -17,7 +17,7 @@ Mosquitto 2.1.4 + repo broker plugin (Docker)
 Host plugin runtime + FakeDSH fixture (Node.js, repo fixtures)
 ```
 
-- Access is the stock server from `access/cmd/server`. It is built from the
+- Access is the stock server from `services/access/cmd/server`. It is built from the
   current worktree on every fresh `up`. Access itself has no SecretStore
   abstraction; the file SecretStore in the contract belongs to the repository
   CLI. The iOS app continues to use its Keychain-backed SecretStore.

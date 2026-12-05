@@ -44,7 +44,7 @@ def _within(path, parent):
 
 
 def _allowed(relative, excluded):
-    if relative == Path("access/config.yaml"):
+    if relative in (Path("services/access/config.yaml"), Path("access/config.yaml")):
         return False
     return not any(_within(relative, entry) for entry in excluded) and all(
         part not in {".git", ".data", ".local-docs", ".venv", "node_modules"}

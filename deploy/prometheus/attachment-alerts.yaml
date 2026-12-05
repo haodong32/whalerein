@@ -13,7 +13,7 @@
 # optional until the Host exposes WHALEREIN_HUB_METRICS_ADDR; rules that use
 # whalerein_hub_* simply evaluate to no data while that endpoint is absent.
 # Metric names for the Host contract are documented in
-# tools/e2e/attachment-cos/host-metrics-contract.md.
+# tests/e2e/attachment-cos/host-metrics-contract.md.
 groups:
   - name: whalerein-attachment-transport
     rules:

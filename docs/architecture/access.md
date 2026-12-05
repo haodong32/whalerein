@@ -1,6 +1,6 @@
 # WhaleRein Access Architecture
 
-[System overview](../architecture.md) · [Plugin](dsh-plugin.md) · [Setup](../../access/README.md)
+[System overview](../architecture.md) · [Plugin](dsh-plugin.md) · [Setup](../../services/access/README.md)
 
 Access is a Go monolith for transport authorization, pairing registration,
 durable command status copies, transient query correlation, and encrypted
@@ -15,7 +15,7 @@ validation. See [the deployment and identity design](access-evolution.md).
 
 ## Modules
 
-| Location under `access/` | Responsibility |
+| Location under `services/access/` | Responsibility |
 |---|---|
 | `cmd/server/` | Configuration, migration, wiring, listeners, workers, shutdown. |
 | `internal/httpapi/` | Public/internal routes, protobuf JSON, safe errors. |
@@ -470,7 +470,7 @@ not the normal host's topic permissions or protocol execution.
 
 `/healthz` reports liveness; `/readyz` requires the local SQLite write probe and subscribed MQTT;
 `/metrics` exposes bounded labels and requires the Access admin bearer. Public routes are defined in
-[`server.go`](../../access/internal/httpapi/server.go); encoding is defined by the
+[`server.go`](../../services/access/internal/httpapi/server.go); encoding is defined by the
 [wire contract](../../proto/v1/WIRE.md).
 
 See the [wire contract](../../proto/v1/WIRE.md#logical-mqtt-transport) for the
