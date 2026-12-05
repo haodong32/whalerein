@@ -4,6 +4,9 @@
 //! Every fixture is an in-process fake App Server or a local temp-dir script;
 //! no test contacts a real Codex build or the network.
 
+// The fake App Server binds a Unix socket, so these cases run on unix only.
+#![cfg(unix)]
+
 mod support;
 
 use std::path::{Path, PathBuf};

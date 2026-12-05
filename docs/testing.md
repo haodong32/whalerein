@@ -84,7 +84,9 @@ Operational rules:
 Gate OS-specific tests (`#[cfg(...)]` / `#[ignore]`, Go build tags / `t.Skip`,
 `pytest.mark.skipif`, `test.skip`) with an explicit platform reason. Never
 emulate another OS or treat a skip as evidence; the Linux container integration
-suite is Linux-only.
+suite is Linux-only. When an entire project's test suite cannot execute on a
+platform, declare `test_platforms` in `tools/repo/projects.toml`: checks and
+builds still run there, while only the listed platforms run tests and coverage.
 
 - **Native OS matrix**: `full-ci.yml` runs affected Rust checks/coverage on
   `ubuntu-26.04`, `macos-26` (including temporary-keychain SecretStore tests)

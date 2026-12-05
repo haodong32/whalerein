@@ -159,9 +159,27 @@ def test_ios_gate_requires_selected_stack_integration(tmp_path, result):
         NATIVE_RESULT="skipped",
         INTEGRATION_REQUIRED="true",
         INTEGRATION_RESULT=result,
+        INTEGRATION_RUNNER="self-hosted-macos",
         ARCHITECTURE_RESULT="success",
     )
     assert (code == 0) == (result == "success")
+
+
+@pytest.mark.parametrize("result", ["success", "failure", "cancelled", "skipped"])
+def test_ios_gate_records_a_missing_stack_runner_as_skipped(tmp_path, result):
+    code, _ = execute(
+        tmp_path,
+        "ios.yml",
+        "Check required results",
+        CHANGES_RESULT="success",
+        NATIVE_REQUIRED="false",
+        NATIVE_RESULT="skipped",
+        INTEGRATION_REQUIRED="true",
+        INTEGRATION_RESULT=result,
+        INTEGRATION_RUNNER="",
+        ARCHITECTURE_RESULT="success",
+    )
+    assert (code == 0) == (result == "skipped")
 
 
 @pytest.mark.parametrize("label,expected", [("run-integration", "true"), ("run-full-ci", "false")])

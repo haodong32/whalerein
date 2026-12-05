@@ -549,6 +549,8 @@ business contents.
 [projects.toml](projects.toml) is the sole project inventory. It registers stable
 IDs, paths, execution kinds, roles and necessary target configuration. Names and
 scripts come from native manifests; new projects require explicit registration.
+`test_platforms` hides the test command on other operating systems so a
+Unix-only suite still gets checks and builds on Windows.
 
 | Module | Owns |
 |---|---|
