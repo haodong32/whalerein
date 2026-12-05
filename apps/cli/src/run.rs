@@ -3043,6 +3043,9 @@ mod instance_command_tests;
 mod coverage_tests;
 
 #[cfg(test)]
+mod coverage_paths_tests;
+
+#[cfg(test)]
 mod session_observation_cli_tests;
 
 #[cfg(test)]

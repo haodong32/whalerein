@@ -151,6 +151,11 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_pipe_also_reports_the_flush_failure() {
+        assert!(ClosedPipe.flush().is_err());
+    }
+
+    #[test]
     fn successful_writes_are_complete() {
         let mut buffer = Buffer::default();
         write_all(&mut buffer, b"line\n").unwrap();
