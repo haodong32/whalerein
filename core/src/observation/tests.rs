@@ -1408,7 +1408,6 @@ async fn session_observation_committed_message_repairs_a_gapped_preview() {
 }
 
 #[tokio::test]
-#[ignore = "pre-existing MQTT harness startup race; flaky on loaded hosts"]
 async fn session_observation_rejects_an_epoch_three_event() {
     let (_dir, core, _access, listener) = setup(true).await;
     let key = core.session_key("session-1").await.unwrap();
