@@ -2282,3 +2282,112 @@ fn transient_host_errors_do_not_end_an_observation() {
         "gone".into()
     )));
 }
+
+#[test]
+fn delivered_bytes_counts_rendered_text_and_reasoning_only() {
+    use crate::conversation::content_block::{
+        Content, NoticeContent, ReasoningContent, TextContent,
+    };
+    use crate::conversation::{AttemptOutcome, AttemptRef, BlockKind, ContentBlock};
+
+    let content = |value: Content| ContentBlock {
+        block_id: "block".into(),
+        content: Some(value),
+    };
+    let message = crate::conversation::ConversationMessage {
+        message_id: "message".into(),
+        role: crate::conversation::MessageRole::Assistant,
+        blocks: vec![
+            content(Content::Text(TextContent {
+                text: "hello".into(),
+            })),
+            content(Content::Reasoning(ReasoningContent { text: "why".into() })),
+            content(Content::Notice(NoticeContent::default())),
+        ],
+        ..Default::default()
+    };
+    let update = ViewUpdate::Message {
+        message,
+        origin: None,
+        preview_prefix: None,
+    };
+    assert_eq!(delivered_bytes(&update), 8);
+    assert_eq!(
+        delivered_bytes(&ViewUpdate::Preview {
+            attempt: AttemptRef::default(),
+            block_id: "block".into(),
+            kind: BlockKind::Text,
+            text: "four".into(),
+            replace: false,
+            incomplete: false,
+        }),
+        4
+    );
+    assert_eq!(
+        delivered_bytes(&ViewUpdate::AttemptEnded {
+            attempt: AttemptRef::default(),
+            outcome: AttemptOutcome::Committed,
+        }),
+        0
+    );
+}
+
+#[tokio::test]
+async fn version_check_failures_are_classified_before_a_lease_tick() {
+    let (_dir, core, access, _listener) = setup(false).await;
+    let key = core.session_key("session-1").await.unwrap();
+    for (code, expected) in [
+        (whalerein_proto::ErrorCode::Expired, "reattach"),
+        (whalerein_proto::ErrorCode::NotFound, "authority_closed"),
+        (whalerein_proto::ErrorCode::Forbidden, "authority_closed"),
+        (whalerein_proto::ErrorCode::Unauthorized, "authority_closed"),
+        (
+            whalerein_proto::ErrorCode::PayloadTooLarge,
+            "payload_too_large",
+        ),
+        (
+            whalerein_proto::ErrorCode::InvalidArgument,
+            "invalid_argument",
+        ),
+        (
+            whalerein_proto::ErrorCode::UnsupportedCapability,
+            "unsupported_capability",
+        ),
+        (
+            whalerein_proto::ErrorCode::ProtocolVersionIncompatible,
+            "protocol_version_incompatible",
+        ),
+        (whalerein_proto::ErrorCode::Unavailable, "retry"),
+        (whalerein_proto::ErrorCode::Internal, "retry"),
+    ] {
+        access.host.lock().unwrap().version_check_error = Some(code);
+        let renewal = check_versions(&core, &key, "watch-1").await;
+        match (expected, renewal) {
+            ("reattach", LeaseRenewal::Reattach) | ("retry", LeaseRenewal::Retry) => {}
+            (expected, LeaseRenewal::Terminal(error)) => {
+                assert_eq!(error.code(), expected, "{code:?}");
+            }
+            (expected, _) => panic!("{code:?} did not classify as {expected}"),
+        }
+    }
+
+    access.host.lock().unwrap().version_check_error = None;
+    let extended = check_versions(&core, &key, "watch-1").await;
+    assert!(matches!(
+        extended,
+        LeaseRenewal::Extended(check) if check.watch_id == "watch-1"
+    ));
+    for checks in [
+        Vec::new(),
+        vec![whalerein_proto::VersionCheck {
+            watch_id: "another-watch".into(),
+            ..Default::default()
+        }],
+    ] {
+        access.host.lock().unwrap().version_checks = Some(checks);
+        assert!(matches!(
+            check_versions(&core, &key, "watch-1").await,
+            LeaseRenewal::Terminal(error) if error.code() == "authority_closed"
+        ));
+    }
+}

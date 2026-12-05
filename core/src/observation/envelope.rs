@@ -742,3 +742,239 @@ pub(super) enum Flow {
     Done,
     Reconnect,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{Core, CoreOptions, MemorySecretStore};
+    use crate::conversation::Conversation;
+    use crate::observation::{ApprovalCache, ObservationInterests};
+    use crate::session::SessionKey as CoreSessionKey;
+    use std::sync::Arc;
+    use whalerein_proto::{
+        session_update, LiveFrame, QuestionAvailability, QuestionDescriptor, SessionKey,
+        SessionState,
+    };
+
+    struct Fixture {
+        core: Core,
+        key: CoreSessionKey,
+        wire_key: SessionKey,
+        epoch: String,
+        state_revision: u64,
+        projection: String,
+        conversation: Conversation,
+        approvals: ApprovalCache,
+        events: mpsc::Receiver<crate::observation::SessionEvent>,
+        sender: mpsc::Sender<crate::observation::SessionEvent>,
+    }
+
+    fn fixture() -> Fixture {
+        let directory = tempfile::tempdir().unwrap();
+        let core = Core::new(CoreOptions {
+            data_dir: directory.path().to_path_buf(),
+            secrets: Arc::new(MemorySecretStore::new()),
+        })
+        .unwrap();
+        std::mem::forget(directory);
+        let wire_key = SessionKey {
+            host_id: "host-1".into(),
+            session_id: "session-1".into(),
+        };
+        let key = CoreSessionKey::new("host-1", "session-1").unwrap();
+        let (sender, events) = mpsc::channel(8);
+        Fixture {
+            core,
+            wire_key,
+            key,
+            epoch: "epoch".into(),
+            state_revision: 0,
+            projection: "projection".into(),
+            conversation: Conversation::default(),
+            approvals: ApprovalCache {
+                items: Vec::new(),
+                stale: false,
+            },
+            events,
+            sender,
+        }
+    }
+
+    async fn dispatch(
+        fixture: &mut Fixture,
+        interests: ObservationInterests,
+        payload: session_update::Payload,
+    ) -> CoreResult<Handling> {
+        handle_update(
+            &fixture.core,
+            &fixture.key,
+            "observation",
+            1,
+            interests,
+            &fixture.wire_key,
+            &fixture.epoch,
+            &mut fixture.state_revision,
+            &mut fixture.projection,
+            &mut fixture.conversation,
+            &mut fixture.approvals,
+            &fixture.sender,
+            None,
+            None,
+            None,
+            1024,
+            payload,
+            "frame",
+        )
+        .await
+    }
+
+    fn descriptor() -> QuestionDescriptor {
+        QuestionDescriptor {
+            availability: QuestionAvailability::Available as i32,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn session_updates_cover_scope_projection_epoch_and_interest_paths() {
+        let mut fixture = fixture();
+        let all = ObservationInterests {
+            conversation: true,
+            questions: true,
+            recent_page: None,
+        };
+        let questions_only = ObservationInterests {
+            conversation: false,
+            questions: true,
+            recent_page: None,
+        };
+
+        let handled = dispatch(
+            &mut fixture,
+            questions_only,
+            session_update::Payload::Questions(descriptor()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(handled.disposition, DequeueDisposition::Applied);
+
+        let handled = dispatch(
+            &mut fixture,
+            questions_only,
+            session_update::Payload::Live(LiveFrame::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(handled.disposition, DequeueDisposition::Applied);
+
+        let handled = dispatch(
+            &mut fixture,
+            questions_only,
+            session_update::Payload::History(Default::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(handled.disposition, DequeueDisposition::Applied);
+
+        let error = match dispatch(
+            &mut fixture,
+            all,
+            session_update::Payload::History(Default::default()),
+        )
+        .await
+        {
+            Ok(_) => panic!("history without a sync service is not trusted"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, CoreError::Internal(_)));
+
+        let wrong_scope = SessionState {
+            session: Some(SessionKey {
+                host_id: "host-2".into(),
+                session_id: "session-1".into(),
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(
+            dispatch(
+                &mut fixture,
+                all,
+                session_update::Payload::State(wrong_scope)
+            )
+            .await,
+            Err(CoreError::Security(_))
+        ));
+
+        let mut state = SessionState {
+            session: Some(fixture.wire_key.clone()),
+            live_epoch: "epoch".into(),
+            revision: 1,
+            projection_id: "projection".into(),
+            questions: Some(descriptor()),
+            ..Default::default()
+        };
+        assert_eq!(
+            dispatch(
+                &mut fixture,
+                questions_only,
+                session_update::Payload::State(state.clone())
+            )
+            .await
+            .unwrap()
+            .disposition,
+            DequeueDisposition::Applied
+        );
+
+        state.projection_id = "changed".into();
+        let handled = dispatch(
+            &mut fixture,
+            all,
+            session_update::Payload::State(state.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(handled.flow, Flow::Reconnect));
+        assert_eq!(handled.reason, Some("projection_changed"));
+        assert_eq!(fixture.projection, "changed");
+
+        state.projection_id = "changed".into();
+        state.live_epoch = "other-epoch".into();
+        let handled = dispatch(&mut fixture, all, session_update::Payload::State(state))
+            .await
+            .unwrap();
+        assert!(matches!(handled.flow, Flow::Reconnect));
+        assert_eq!(handled.reason, Some("epoch_changed"));
+
+        let state = SessionState {
+            session: Some(fixture.wire_key.clone()),
+            live_epoch: "epoch".into(),
+            revision: 2,
+            projection_id: "changed".into(),
+            ..Default::default()
+        };
+        let handled = dispatch(
+            &mut fixture,
+            all,
+            session_update::Payload::State(state.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(handled.disposition, DequeueDisposition::Applied);
+        assert!(fixture.events.try_recv().is_ok());
+        assert_eq!(fixture.state_revision, 2);
+
+        let handled = dispatch(&mut fixture, all, session_update::Payload::State(state))
+            .await
+            .unwrap();
+        assert_eq!(handled.disposition, DequeueDisposition::Duplicate);
+
+        let handled = dispatch(
+            &mut fixture,
+            questions_only,
+            session_update::Payload::Reset(Default::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(handled.disposition, DequeueDisposition::Applied);
+    }
+}

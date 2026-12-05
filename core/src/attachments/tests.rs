@@ -198,3 +198,182 @@ fn limits_reject_invalid_relations() {
     };
     assert!(limits.validate().is_err());
 }
+
+fn metadata_reference() -> AttachmentReference {
+    AttachmentReference::new(
+        crate::api::SessionKey::new("host-1", "session-1").unwrap(),
+        "attach-1",
+    )
+}
+
+fn valid_metadata() -> whalerein_proto::AttachmentMetadata {
+    let policy = whalerein_proto::AttachmentPolicy {
+        max_total_bytes: 1024,
+        max_chunk_bytes: 64,
+        max_concurrent: 1,
+        idle_timeout_ms: 1,
+        overall_timeout_ms: 1,
+    };
+    let object = whalerein_proto::AttachmentObject {
+        object: Some(whalerein_proto::PayloadReference {
+            object_id: "object-1".into(),
+            ..Default::default()
+        }),
+        key: vec![1; 32],
+        nonce: vec![2; 7],
+        plaintext_sha256: vec![3; 32],
+        plaintext_bytes: 10,
+    };
+    whalerein_proto::AttachmentMetadata {
+        session: Some(whalerein_proto::SessionKey {
+            host_id: "host-1".into(),
+            session_id: "session-1".into(),
+        }),
+        attachment_ref: "attach-1".into(),
+        media_type: "image/png".into(),
+        name: "photo.png".into(),
+        size: 10,
+        policy: Some(policy),
+        transfer_id: String::new(),
+        expires_at_unix_ms: crate::util::now_unix_ms() + 60_000,
+        object: Some(object),
+    }
+}
+
+#[test]
+#[allow(clippy::type_complexity)]
+fn metadata_validation_rejects_each_malformed_field() {
+    let reference = metadata_reference();
+    validate_metadata(&valid_metadata(), &reference).unwrap();
+
+    let cases: Vec<(&str, Box<dyn Fn(&mut whalerein_proto::AttachmentMetadata)>)> = vec![
+        ("missing its session", Box::new(|m| m.session = None)),
+        (
+            "does not match the requested scope",
+            Box::new(|m| m.session.as_mut().unwrap().host_id = "host-2".into()),
+        ),
+        (
+            "does not match the requested scope",
+            Box::new(|m| m.session.as_mut().unwrap().session_id = "session-2".into()),
+        ),
+        (
+            "does not match the requested scope",
+            Box::new(|m| m.attachment_ref = "attach-2".into()),
+        ),
+        (
+            "media type from the Host is invalid",
+            Box::new(|m| m.media_type.clear()),
+        ),
+        (
+            "media type from the Host is invalid",
+            Box::new(|m| m.media_type = "x".repeat(257)),
+        ),
+        (
+            "display name from the Host is invalid",
+            Box::new(|m| m.name = "x".repeat(513)),
+        ),
+        (
+            "object from the Host is missing",
+            Box::new(|m| m.object = None),
+        ),
+        (
+            "object key material is invalid",
+            Box::new(|m| {
+                m.object.as_mut().unwrap().key.pop();
+            }),
+        ),
+        (
+            "object key material is invalid",
+            Box::new(|m| {
+                m.object.as_mut().unwrap().nonce.pop();
+            }),
+        ),
+        (
+            "object digest is invalid",
+            Box::new(|m| {
+                m.object.as_mut().unwrap().plaintext_sha256.pop();
+            }),
+        ),
+        (
+            "object reference is missing",
+            Box::new(|m| {
+                m.object.as_mut().unwrap().object = None;
+            }),
+        ),
+        (
+            "transfer expiry is missing",
+            Box::new(|m| m.expires_at_unix_ms = 0),
+        ),
+        ("policy is missing", Box::new(|m| m.policy = None)),
+        (
+            "policy from the Host is invalid",
+            Box::new(|m| m.policy.as_mut().unwrap().max_chunk_bytes = 0),
+        ),
+        (
+            "policy from the Host is invalid",
+            Box::new(|m| m.policy.as_mut().unwrap().max_concurrent = 0),
+        ),
+        (
+            "policy from the Host is invalid",
+            Box::new(|m| m.policy.as_mut().unwrap().idle_timeout_ms = 0),
+        ),
+        (
+            "policy from the Host is invalid",
+            Box::new(|m| m.policy.as_mut().unwrap().overall_timeout_ms = 0),
+        ),
+    ];
+    for (expected, mutate) in cases {
+        let mut metadata = valid_metadata();
+        mutate(&mut metadata);
+        let error = validate_metadata(&metadata, &reference).unwrap_err();
+        assert!(
+            matches!(&error, CoreError::Security(message) if message.contains(expected)),
+            "{expected}: {error:?}"
+        );
+    }
+
+    let mut expired = valid_metadata();
+    expired.expires_at_unix_ms = crate::util::now_unix_ms() - 1;
+    let error = validate_metadata(&expired, &reference).unwrap_err();
+    assert!(matches!(
+        &error,
+        CoreError::Api {
+            code: Some(ErrorCode::Expired),
+            ..
+        }
+    ));
+}
+
+#[test]
+fn attachment_extensions_cover_each_supported_media_type() {
+    for (media_type, extension) in [
+        ("image/png", "png"),
+        ("image/jpeg", "jpg"),
+        ("image/webp", "webp"),
+        ("image/gif", "gif"),
+        ("image/svg+xml", "svg"),
+        ("application/pdf", "pdf"),
+        ("text/plain", "txt"),
+        ("application/octet-stream", "bin"),
+    ] {
+        assert_eq!(attachment_extension(media_type), extension);
+        assert_eq!(
+            default_attachment_name(media_type),
+            format!("attachment.{extension}")
+        );
+    }
+}
+
+#[test]
+fn frame_reader_rejects_incomplete_key_material_and_empty_objects() {
+    let aad = attachment_stream_aad(&[1; 7], 10);
+    assert!(matches!(
+        FrameReader::new(&[1; 31], &[1; 7], aad.clone(), 10, 10),
+        Err(CoreError::Security(message)) if message.contains("key is invalid")
+    ));
+    assert!(matches!(
+        FrameReader::new(&[1; 32], &[1; 6], aad.clone(), 10, 10),
+        Err(CoreError::Security(message)) if message.contains("nonce is invalid")
+    ));
+    assert!(FrameReader::new(&[1; 32], &[1; 7], aad, 0, 0).is_err());
+}

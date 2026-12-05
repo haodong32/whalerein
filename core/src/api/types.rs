@@ -2231,3 +2231,313 @@ impl Cancellation {
         notified.await;
     }
 }
+
+#[cfg(test)]
+mod type_projection_tests {
+    use super::*;
+
+    #[test]
+    fn delivery_and_question_labels_round_trip() {
+        for (mode, label) in [
+            (DeliveryMode::StartIfIdle, "START_IF_IDLE"),
+            (DeliveryMode::EnqueueAfterRun, "ENQUEUE_AFTER_RUN"),
+            (DeliveryMode::Steer, "STEER"),
+        ] {
+            assert_eq!(mode.as_str_name(), label);
+        }
+        for (phase, label) in [
+            (QuestionPhase::Open, "QUESTION_OPEN"),
+            (QuestionPhase::Continued, "QUESTION_CONTINUED"),
+            (QuestionPhase::Settled, "QUESTION_SETTLED"),
+            (QuestionPhase::ReplyQueued, "QUESTION_REPLY_QUEUED"),
+        ] {
+            assert_eq!(QuestionPhase::parse(label), Some(phase));
+            assert_eq!(phase.as_str(), label);
+        }
+        assert_eq!(QuestionPhase::parse("QUESTION_UNKNOWN"), None);
+        assert_eq!(QuestionPhase::Open.receipt_phase(), "QUESTION_SETTLED");
+        for phase in [
+            QuestionPhase::Continued,
+            QuestionPhase::Settled,
+            QuestionPhase::ReplyQueued,
+        ] {
+            assert_eq!(phase.receipt_phase(), "QUESTION_REPLY_QUEUED");
+        }
+    }
+
+    #[test]
+    fn host_capabilities_and_source_availability_project_wire_values() {
+        let capabilities = HostCapabilities::from(whalerein_proto::HostCapabilities {
+            model_catalog: true,
+            model_read: false,
+            ..Default::default()
+        });
+        assert!(capabilities.model_catalog);
+        assert!(!capabilities.model_read);
+
+        for (availability, label) in [
+            (SourceAvailability::Unspecified, "unspecified"),
+            (SourceAvailability::Online, "online"),
+            (SourceAvailability::Offline, "offline"),
+            (SourceAvailability::Stale, "stale"),
+        ] {
+            assert_eq!(availability.as_str(), label);
+        }
+        assert_eq!(
+            SourceAvailability::from(whalerein_proto::SourceAvailability::SourceStale),
+            SourceAvailability::Stale
+        );
+        assert_eq!(
+            SourceAvailability::from(whalerein_proto::SourceAvailability::Unspecified),
+            SourceAvailability::Unspecified
+        );
+    }
+
+    fn source(agent_id: &str, name: &str) -> SourceInstance {
+        SourceInstance {
+            agent_id: agent_id.into(),
+            name: name.into(),
+            product: "dsh".into(),
+            profile: String::new(),
+            status: "ready".into(),
+            conflict: false,
+            sessions: 0,
+            clients: 0,
+            last_seen_unix_ms: 0,
+            current_instance_id: None,
+            availability: SourceAvailability::Online,
+            capabilities: SessionCapabilities::default(),
+            checked: true,
+            store_scope: String::new(),
+        }
+    }
+
+    #[test]
+    fn source_resolution_reports_absent_and_ambiguous_agents() {
+        let catalog = SourceCatalog {
+            instances: vec![source("agent-1", "same"), source("agent-2", "same")],
+            ..Default::default()
+        };
+        assert_eq!(
+            catalog.resolve_agent("agent-1").unwrap().agent_id,
+            "agent-1"
+        );
+        let ambiguous = catalog.resolve_agent("same").unwrap_err();
+        assert_eq!(ambiguous.code(), "selection_required");
+        assert!(
+            matches!(&ambiguous, crate::CoreError::SelectionRequired { candidates }
+                if candidates == "agent-1, agent-2"),
+            "{ambiguous:?}"
+        );
+        let many = SourceCatalog {
+            instances: (1..=5)
+                .map(|index| source(&format!("agent-{index}"), "same"))
+                .collect(),
+            ..Default::default()
+        }
+        .resolve_agent("same")
+        .unwrap_err();
+        assert!(
+            matches!(&many, crate::CoreError::SelectionRequired { candidates }
+                if candidates == "agent-1, agent-2, agent-3, agent-4"),
+            "{many:?}"
+        );
+        let unique = SourceCatalog {
+            instances: vec![source("agent-1", "unique")],
+            ..Default::default()
+        };
+        assert_eq!(unique.resolve_agent("unique").unwrap().agent_id, "agent-1");
+        assert!(matches!(
+            catalog.resolve_agent("missing"),
+            Err(crate::CoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn model_catalog_projects_groups_efforts_and_failures() {
+        let catalog = ModelCatalog::from(whalerein_proto::ModelCatalog {
+            default_selection: Some(whalerein_proto::ModelChoice {
+                provider: "provider".into(),
+                model: "default".into(),
+                effort: Some("low".into()),
+            }),
+            groups: vec![whalerein_proto::ModelProvider {
+                id: "provider".into(),
+                name: "Provider".into(),
+                models: vec![whalerein_proto::ModelEntry {
+                    id: "model".into(),
+                    name: "Model".into(),
+                    efforts: vec![whalerein_proto::ModelEffort {
+                        id: "low".into(),
+                        name: "Low".into(),
+                    }],
+                    default_effort: "low".into(),
+                }],
+            }],
+            failures: vec![whalerein_proto::ModelProviderFailure {
+                id: "broken".into(),
+                name: "Broken".into(),
+                code: whalerein_proto::ErrorCode::Unavailable as i32,
+            }],
+            effect_scope: "session".into(),
+            complete: true,
+        });
+        assert_eq!(
+            catalog
+                .default_selection
+                .as_ref()
+                .map(|choice| choice.model.as_str()),
+            Some("default")
+        );
+        assert_eq!(catalog.groups[0].models[0].efforts[0].id, "low");
+        assert_eq!(catalog.groups[0].models[0].default_effort, "low");
+        assert_eq!(catalog.failures[0].code, "unavailable");
+        assert_eq!(catalog.effect_scope, "session");
+        assert!(catalog.complete);
+    }
+
+    #[test]
+    fn pending_queue_projects_each_block_kind() {
+        let queue = PendingQueue::from(whalerein_proto::PendingQueue {
+            session_id: "session-1".into(),
+            available: true,
+            running: false,
+            items: vec![whalerein_proto::PendingQueueItem {
+                item_id: "item-1".into(),
+                placement: whalerein_proto::QueuePlacement::Queued as i32,
+                delivery_id: "delivery-1".into(),
+                blocks: vec![
+                    whalerein_proto::ContentBlock {
+                        block_id: "text".into(),
+                        content: Some(whalerein_proto::content_block::Content::Text(
+                            whalerein_proto::TextContent {
+                                text: "hello".into(),
+                            },
+                        )),
+                    },
+                    whalerein_proto::ContentBlock {
+                        block_id: "attachment".into(),
+                        content: Some(whalerein_proto::content_block::Content::Attachment(
+                            whalerein_proto::AttachmentContent {
+                                media_type: "image/png".into(),
+                                name: "photo.png".into(),
+                                size: 3,
+                                available: true,
+                                attachment_ref: "attachment-1".into(),
+                            },
+                        )),
+                    },
+                    whalerein_proto::ContentBlock {
+                        block_id: "notice".into(),
+                        content: Some(whalerein_proto::content_block::Content::Notice(
+                            whalerein_proto::NoticeContent::default(),
+                        )),
+                    },
+                ],
+                actions: vec![whalerein_proto::QueueAction::Remove as i32],
+            }],
+        });
+        assert_eq!(queue.session_id, "session-1");
+        assert_eq!(queue.items[0].delivery_id.as_deref(), Some("delivery-1"));
+        assert_eq!(queue.items[0].placement, "QUEUED");
+        assert_eq!(queue.items[0].actions, vec!["REMOVE".to_owned()]);
+        assert!(matches!(
+            queue.items[0].blocks[0],
+            PendingQueueBlock::Text { ref text } if text == "hello"
+        ));
+        assert!(matches!(
+            queue.items[0].blocks[1],
+            PendingQueueBlock::Attachment { size: 3, .. }
+        ));
+        assert!(matches!(
+            queue.items[0].blocks[2],
+            PendingQueueBlock::Unavailable
+        ));
+
+        for (action, wire) in [
+            (PendingQueueAction::Edit, whalerein_proto::QueueAction::Edit),
+            (
+                PendingQueueAction::Remove,
+                whalerein_proto::QueueAction::Remove,
+            ),
+            (
+                PendingQueueAction::Promote,
+                whalerein_proto::QueueAction::Promote,
+            ),
+        ] {
+            assert_eq!(whalerein_proto::QueueAction::from(action), wire);
+        }
+    }
+
+    #[test]
+    fn question_batch_projects_intent_subject_and_translations() {
+        let batch = QuestionBatchInfo::from(whalerein_proto::QuestionBatch {
+            session_id: "session-1".into(),
+            batch_id: "batch-1".into(),
+            source_epoch: "epoch".into(),
+            version: 2,
+            digest: vec![1, 2],
+            phase: whalerein_proto::QuestionPhase::QuestionOpen as i32,
+            questions: vec![whalerein_proto::QuestionItem {
+                id: "question-1".into(),
+                question: "Proceed?".into(),
+                detail: Some("detail".into()),
+                header: Some("Confirm".into()),
+                options: vec![whalerein_proto::QuestionOption {
+                    label: "yes".into(),
+                    description: Some("continue".into()),
+                }],
+                multi_select: false,
+                intent: Some(whalerein_proto::QuestionIntent {
+                    kind: "approval".into(),
+                    approve: "Approve".into(),
+                    reject: Some("Reject".into()),
+                    always: None,
+                    call_id: Some("call-1".into()),
+                    subject: Some(whalerein_proto::QuestionSubject {
+                        name: "bash".into(),
+                        icon: Some("terminal".into()),
+                    }),
+                    display: Some(whalerein_proto::QuestionDisplay {
+                        question: Some(whalerein_proto::QuestionLocalizedText {
+                            translations: [("en".to_owned(), "Proceed?".to_owned())]
+                                .into_iter()
+                                .collect(),
+                        }),
+                        detail: None,
+                        approve: None,
+                    }),
+                }),
+            }],
+            answerable: true,
+            content_unavailable: false,
+        });
+        assert_eq!(batch.phase_value(), Some(QuestionPhase::Open));
+        let intent = batch.questions[0].intent.as_ref().unwrap();
+        assert_eq!(intent.kind, "approval");
+        assert_eq!(intent.approve, "Approve");
+        assert_eq!(intent.reject.as_deref(), Some("Reject"));
+        assert_eq!(intent.always, None);
+        assert_eq!(intent.call_id.as_deref(), Some("call-1"));
+        assert_eq!(
+            intent.subject.as_ref().map(|subject| subject.name.as_str()),
+            Some("bash")
+        );
+        assert_eq!(
+            intent
+                .display
+                .as_ref()
+                .and_then(|display| display.question.as_ref())
+                .map(|translations| translations.len()),
+            Some(1)
+        );
+        assert_eq!(
+            QuestionStamp::from(whalerein_proto::QuestionStamp {
+                observation_epoch: "epoch".into(),
+                revision: 7,
+            })
+            .revision,
+            7
+        );
+    }
+}

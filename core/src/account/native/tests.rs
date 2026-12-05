@@ -1617,3 +1617,312 @@ async fn native_ios_begin_rejects_a_provider_url_without_state_or_a_bad_deadline
         .unwrap()
         .is_none());
 }
+
+#[test]
+fn account_session_states_render_the_stable_wire_names() {
+    assert_eq!(AccountSessionState::Active.as_str(), "active");
+    assert_eq!(AccountSessionState::Pending.as_str(), "pending");
+    assert_eq!(AccountSessionState::Revoked.as_str(), "revoked");
+}
+
+fn stored_session(id: &str, proof_key: &str) -> Session {
+    Session {
+        id: id.into(),
+        credential: "credential".into(),
+        revocation: "revocation".into(),
+        expires: unix_now() + 600,
+        verified: SignedInAccount {
+            account: AccountIdentity {
+                id: "account".into(),
+                email: String::new(),
+                issuer: "https://login.whalerein.com/oidc".into(),
+                subject: "subject".into(),
+            },
+            workspace: AccountWorkspace {
+                id: "workspace".into(),
+            },
+        },
+        regional: None,
+        proof_key: proof_key.into(),
+    }
+}
+
+#[test]
+fn local_session_proof_requires_an_active_complete_session() {
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    assert_eq!(local_session_proof(&secrets).unwrap(), None);
+
+    let mut state = AccountState {
+        active: Some(stored_session("session-1", "proof-key")),
+        ..Default::default()
+    };
+    secrets
+        .save(ACCOUNT_SESSION, &serde_json::to_vec(&state).unwrap())
+        .unwrap();
+    assert_eq!(
+        local_session_proof(&secrets).unwrap(),
+        Some(("session-1".into(), "proof-key".into()))
+    );
+
+    for (id, proof_key) in [("", "proof-key"), ("session-1", "")] {
+        state.active = Some(stored_session(id, proof_key));
+        secrets
+            .save(ACCOUNT_SESSION, &serde_json::to_vec(&state).unwrap())
+            .unwrap();
+        assert_eq!(local_session_proof(&secrets).unwrap(), None);
+    }
+}
+
+#[tokio::test]
+async fn client_installation_revocation_and_key_rotation_use_scoped_routes() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let recorded = seen.clone();
+    let server = MockServer::start(Arc::new(move |request| {
+        recorded
+            .lock()
+            .unwrap()
+            .push((request.method.clone(), request.path.clone()));
+        match request.path.as_str() {
+            "/api/v1/client/clients/client-1/revoke" => {
+                MockResponse::json(200, &json!({"state":"revoked"}))
+            }
+            "/api/v1/client/clients/client-1/keys" => {
+                MockResponse::json(200, &json!({"state":"active"}))
+            }
+            "/api/v1/client/clients/client-bad/revoke" => {
+                MockResponse::json(409, &json!({"code":"intent_conflict"}))
+            }
+            _ => MockResponse::empty(404),
+        }
+    }))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(directory.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    client
+        .save(&AccountState {
+            active: Some(seed_session(&client, "current-session")),
+            ..AccountState::default()
+        })
+        .unwrap();
+
+    assert_eq!(
+        client
+            .revoke_client_installation("client-1", "revoke-operation")
+            .await
+            .unwrap(),
+        "revoked"
+    );
+    assert_eq!(
+        client
+            .rotate_client_installation(
+                "client-1",
+                "rotate-operation",
+                &[7u8; whalerein_crypto::HYBRID_PUBLIC_KEY_LEN],
+            )
+            .await
+            .unwrap(),
+        "active"
+    );
+    assert_eq!(
+        client
+            .revoke_client_installation("client-bad", "revoke-operation")
+            .await
+            .unwrap_err()
+            .code(),
+        "conflict"
+    );
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen.contains(&(
+        "POST".into(),
+        "/api/v1/client/clients/client-1/revoke".into()
+    )));
+    assert!(seen.contains(&("POST".into(), "/api/v1/client/clients/client-1/keys".into())));
+}
+
+#[tokio::test]
+async fn cloud_sign_in_start_maps_rejection_statuses() {
+    for (status, expected) in [
+        (400, "invalid_argument"),
+        (401, "unauthorized"),
+        (403, "unauthorized"),
+        (503, "unavailable"),
+    ] {
+        let server = MockServer::start(Arc::new(move |_request| MockResponse::empty(status))).await;
+        let directory = tempfile::tempdir().unwrap();
+        let (instance, secrets, _) = native_test_instance(directory.path());
+        let client = native_test_client(&instance, &secrets, &server, true).await;
+        let error = match client.auth_start().await {
+            Ok(_) => panic!("status {status} must not start a Cloud sign-in"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), expected, "status {status}");
+    }
+}
+
+#[test]
+fn stored_account_state_and_endpoint_configuration_are_validated() {
+    let directory = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(directory.path());
+    instance.prepare_runtime().unwrap();
+    secrets.save(ACCOUNT_SESSION, b"not account state").unwrap();
+    let error = local_session_proof(&secrets).unwrap_err();
+    assert!(matches!(
+        &error,
+        CoreError::Security(message) if message.contains("stored account state is invalid")
+    ));
+
+    assert!(matches!(configured_url(None), Err(CoreError::Config(_))));
+    assert!(matches!(
+        configured_url(Some("http://localhost:8080")),
+        Err(CoreError::Config(message)) if message.contains("requires HTTPS")
+    ));
+    assert_eq!(
+        configured_url(Some("https://cloud.example"))
+            .unwrap()
+            .as_str(),
+        "https://cloud.example/"
+    );
+}
+
+#[tokio::test]
+async fn account_wide_signout_and_host_listing_reject_foreign_authority() {
+    let server = MockServer::start(Arc::new(|request| match request.path.as_str() {
+        "/api/v1/client/session-revocations" => {
+            MockResponse::json(403, &json!({"code":"forbidden"}))
+        }
+        path if path.starts_with("/api/v1/client/hosts") => MockResponse::json(
+            200,
+            &json!({
+                "workspace": {"id": "another-workspace"},
+                "hosts": [],
+            }),
+        ),
+        _ => MockResponse::empty(404),
+    }))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(directory.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    client
+        .save(&AccountState {
+            active: Some(seed_session(&client, "current-session")),
+            ..AccountState::default()
+        })
+        .unwrap();
+
+    let error = client.revoke_all_sessions().await.unwrap_err();
+    assert_eq!(error.code(), "unauthorized");
+    assert_eq!(
+        AccountClient::local_session_id(&instance, &secrets)
+            .unwrap()
+            .as_deref(),
+        Some("current-session"),
+        "a definitive rejection leaves the locally active session intact"
+    );
+    assert!(matches!(
+        client.hosts_for_device(Some("device-1")).await,
+        Err(CoreError::Unauthorized)
+    ));
+}
+
+fn login_prompt(expires_at: u64) -> LoginPrompt {
+    LoginPrompt {
+        user_code: "ABCD".into(),
+        verification_uri: Url::parse("http://127.0.0.1/device").unwrap(),
+        expires_at,
+        interval_seconds: 1,
+    }
+}
+
+#[tokio::test]
+async fn login_upgrades_a_legacy_proof_key_without_restarting_the_prompt() {
+    let server = MockServer::start(Arc::new(|request| match request.path.as_str() {
+        "/api/v1/client/login/poll" => MockResponse::empty(401),
+        _ => MockResponse::empty(404),
+    }))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(directory.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    let mut state = load_state(&secrets).unwrap();
+    state.attempt = Some(LoginAttempt {
+        credential: "legacy-credential".into(),
+        revocation: "legacy-revocation".into(),
+        token: "legacy-token".into(),
+        prompt: Some(login_prompt(unix_now() + 60)),
+        proof_key: String::new(),
+    });
+    client.save(&state).unwrap();
+
+    let (presented, prompt) = tokio::sync::oneshot::channel();
+    let login = tokio::spawn(async move {
+        client
+            .login(|prompt| assert!(presented.send(prompt).is_ok()))
+            .await
+    });
+    let shown = prompt.await.unwrap();
+    assert_eq!(shown.user_code, "ABCD");
+    assert!(matches!(login.await.unwrap(), Err(CoreError::Unauthorized)));
+    let after = load_state(&secrets).unwrap();
+    assert!(after.attempt.is_none());
+    assert!(after.active.is_none());
+}
+
+#[tokio::test]
+async fn login_restarts_an_expired_prompt_attempt_with_fresh_material() {
+    let server = MockServer::start(Arc::new(|request| {
+        let origin = format!("http://{}", request.headers["host"]);
+        match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/api/v1/client/login") => MockResponse::json(
+                200,
+                &json!({
+                    "verificationUri": format!("{origin}/device"),
+                    "userCode": "ABCD",
+                    "expiresAt": unix_now() + 60,
+                    "intervalSeconds": 1,
+                }),
+            ),
+            ("POST", "/api/v1/client/login/poll") => MockResponse::empty(401),
+            _ => MockResponse::empty(404),
+        }
+    }))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(directory.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    let mut state = load_state(&secrets).unwrap();
+    state.attempt = Some(LoginAttempt {
+        credential: "expired-credential".into(),
+        revocation: "expired-revocation".into(),
+        token: "expired-token".into(),
+        prompt: Some(login_prompt(unix_now() - 1)),
+        proof_key: String::new(),
+    });
+    client.save(&state).unwrap();
+
+    let (presented, prompt) = tokio::sync::oneshot::channel();
+    let login = tokio::spawn(async move {
+        client
+            .login(|prompt| assert!(presented.send(prompt).is_ok()))
+            .await
+    });
+    let shown = prompt.await.unwrap();
+    assert_eq!(shown.verification_uri, server.url().join("device").unwrap());
+    assert!(matches!(login.await.unwrap(), Err(CoreError::Unauthorized)));
+    assert!(load_state(&secrets).unwrap().attempt.is_none());
+}
+
+#[tokio::test]
+async fn logout_without_a_session_leaves_no_pending_local_state() {
+    let server = MockServer::start(Arc::new(|_| MockResponse::empty(404))).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (instance, secrets, _) = native_test_instance(directory.path());
+    let client = native_test_client(&instance, &secrets, &server, true).await;
+    assert!(!AccountClient::local_logout_pending(&secrets).unwrap());
+    assert!(client.logout().await.unwrap());
+    assert!(!AccountClient::local_logout_pending(&secrets).unwrap());
+    assert!(AccountClient::local_status(&instance, &secrets)
+        .unwrap()
+        .is_none());
+}

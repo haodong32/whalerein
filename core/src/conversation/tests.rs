@@ -929,3 +929,52 @@ fn a_first_live_frame_adopts_a_missing_epoch() {
         .unwrap();
     assert!(matches!(view, Some(ViewUpdate::Preview { .. })));
 }
+
+#[test]
+fn tool_state_labels_and_derivation_cover_every_path() {
+    for (state, label) in [
+        (ToolState::Unknown, "unknown"),
+        (ToolState::Preparing, "preparing"),
+        (ToolState::Running, "running"),
+        (ToolState::Succeeded, "succeeded"),
+        (ToolState::Failed, "failed"),
+        (ToolState::Interrupted, "interrupted"),
+        (ToolState::Abandoned, "abandoned"),
+    ] {
+        assert_eq!(state.as_str(), label);
+    }
+
+    let base = || ToolActivity::from(activity("call", &[], WireToolOutcome::Unspecified, "Read"));
+    let with = |stages: &[WireToolStage], outcome: WireToolOutcome| {
+        ToolActivity::from(activity("call", stages, outcome, "Read"))
+    };
+    assert_eq!(base().derived_state(), ToolState::Unknown);
+    assert_eq!(
+        with(&[WireToolStage::Preparation], WireToolOutcome::Unspecified).derived_state(),
+        ToolState::Preparing
+    );
+    assert_eq!(
+        with(&[WireToolStage::Execution], WireToolOutcome::Unspecified).derived_state(),
+        ToolState::Running
+    );
+    let mut progress = base();
+    progress.progress = Some("half".into());
+    assert_eq!(progress.derived_state(), ToolState::Running);
+    assert_eq!(
+        with(&[WireToolStage::Settlement], WireToolOutcome::Unspecified).derived_state(),
+        ToolState::Unknown
+    );
+    let mut result = base();
+    result.result = vec![ToolResultPart::Text("done".into())];
+    assert_eq!(result.derived_state(), ToolState::Unknown);
+    for (outcome, state) in [
+        (WireToolOutcome::Succeeded, ToolState::Succeeded),
+        (WireToolOutcome::Failed, ToolState::Failed),
+        (WireToolOutcome::Interrupted, ToolState::Interrupted),
+    ] {
+        assert_eq!(with(&[], outcome).derived_state(), state);
+    }
+    let mut abandoned = base();
+    abandoned.state = ToolState::Abandoned;
+    assert_eq!(abandoned.derived_state(), ToolState::Abandoned);
+}

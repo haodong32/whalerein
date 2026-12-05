@@ -477,3 +477,56 @@ fn history_page_bytes(batch: &whalerein_proto::HistoryBatch) -> u64 {
         })
         .sum()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_page_bytes_counts_only_rendered_text_and_reasoning() {
+        let content =
+            |value: whalerein_proto::content_block::Content| whalerein_proto::ContentBlock {
+                block_id: "block".into(),
+                content: Some(value),
+            };
+        let message = whalerein_proto::ConversationMessage {
+            message_id: "message".into(),
+            role: whalerein_proto::MessageRole::Assistant as i32,
+            blocks: vec![
+                content(whalerein_proto::content_block::Content::Text(
+                    whalerein_proto::TextContent {
+                        text: "hello".into(),
+                    },
+                )),
+                content(whalerein_proto::content_block::Content::Reasoning(
+                    whalerein_proto::ReasoningContent { text: "why".into() },
+                )),
+                content(whalerein_proto::content_block::Content::Notice(
+                    whalerein_proto::NoticeContent::default(),
+                )),
+                content(whalerein_proto::content_block::Content::ToolActivity(
+                    whalerein_proto::ToolActivity::default(),
+                )),
+            ],
+            ..Default::default()
+        };
+        let batch = whalerein_proto::HistoryBatch {
+            changes: vec![
+                whalerein_proto::MessageUpsert {
+                    message: Some(message),
+                    ..Default::default()
+                },
+                whalerein_proto::MessageUpsert {
+                    message: None,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(history_page_bytes(&batch), 8);
+        assert_eq!(
+            history_page_bytes(&whalerein_proto::HistoryBatch::default()),
+            0
+        );
+    }
+}
