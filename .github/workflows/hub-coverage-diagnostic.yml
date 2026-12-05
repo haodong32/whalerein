@@ -14,6 +14,10 @@ jobs:
   coverage:
     runs-on: windows-2025
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        flags: ['-C codegen-units=1', '-C link-arg=/OPT:NOREF -C link-arg=/OPT:NOICF', '-C codegen-units=1 -C link-arg=/OPT:NOREF -C link-arg=/OPT:NOICF']
     defaults:
       run:
         shell: bash
@@ -52,6 +56,8 @@ jobs:
           Join-Path $env:ProgramFiles 'Mosquitto' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Compare the coverage exports
         shell: pwsh
+        env:
+          RUSTFLAGS: ${{ matrix.flags }}
         run: |
           $output = New-Item -ItemType Directory -Force .data/coverage-diagnostic
           foreach ($project in @("whalerein-hub-app")) {
@@ -59,8 +65,11 @@ jobs:
             $env:CARGO_LLVM_COV_TARGET_DIR = $target
             $env:CARGO_LLVM_COV_BUILD_DIR = $target
             $runLog = Join-Path $env:RUNNER_TEMP "diagnostic-$project.log"
-            cargo llvm-cov --package $project --no-report -- --test-threads=1 *> $runLog
+            cargo llvm-cov --package $project --no-report -vv -- --test-threads=1 *> $runLog
             if ($LASTEXITCODE -ne 0) { throw "Instrumented tests failed for $project" }
+            Select-String -Path $runLog -Pattern 'rustc.*--crate-name whalerein_hub_app' | ForEach-Object {
+              "Hub compilation: test=$($_.Line -match '--test') instrumented=$($_.Line -match 'instrument-coverage') flags=$env:RUSTFLAGS"
+            }
             cargo llvm-cov report --package $project --json --summary-only --output-path (Join-Path $output "$project.json")
             if ($LASTEXITCODE -ne 0) { throw "Default coverage export failed for $project" }
             cargo llvm-cov report --package $project --no-default-ignore-filename-regex --json --summary-only --output-path (Join-Path $output "$project-unfiltered.json")
@@ -86,7 +95,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: native-coverage-diagnostic
+          name: native-coverage-diagnostic-${{ strategy.job-index }}
           path: .data/coverage-diagnostic
           include-hidden-files: true
           retention-days: 1
