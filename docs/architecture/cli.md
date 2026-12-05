@@ -3,8 +3,12 @@
 The CLI selects a named profile or explicit configuration path and SecretStore,
 then opens Core and formats typed outcomes. The login command can initialize a
 named profile with the shared typed config writer. The active profile changes
-only on successful login or explicit profile selection. The system keyring is the default. On Unix
-`--secrets-dir` selects owner-only local files for that invocation. Core owns
+only on successful login or explicit profile selection. On Windows, Core
+protects new secrets with current-user DPAPI and stores the encrypted values
+under `%LOCALAPPDATA%\whalerein\secrets`. Existing Credential Manager entries
+remain readable and credential deletion clears both stores. On Unix, the
+system keyring is the default and `--secrets-dir` selects owner-only local
+files for that invocation. Core owns
 TOML validation, endpoint selection, authority binding, credential storage and
 the client instance lifecycle.
 

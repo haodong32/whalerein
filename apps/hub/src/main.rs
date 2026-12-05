@@ -158,8 +158,10 @@ mod harness_tests {
         let _guard = env_lock();
         let saved = std::env::var_os("WHALEREIN_HUB_STATE_DIR");
         std::env::remove_var("WHALEREIN_HUB_STATE_DIR");
-        let built = configure(tauri::test::mock_builder())
-            .build(tauri::test::mock_context(tauri::test::noop_assets()));
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        // The Linux plugin derives its D-Bus name from this identifier.
+        context.config_mut().identifier = "com.whalerein.hub.tests".into();
+        let built = configure(tauri::test::mock_builder()).build(context);
         match saved {
             Some(value) => std::env::set_var("WHALEREIN_HUB_STATE_DIR", value),
             None => std::env::remove_var("WHALEREIN_HUB_STATE_DIR"),

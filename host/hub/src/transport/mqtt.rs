@@ -634,6 +634,15 @@ mod tests {
 
     async fn try_read_packet(socket: &mut TcpStream, buffer: &mut BytesMut) -> Option<Packet> {
         loop {
+            // rumqttc writes this valid short DISCONNECT but its packet reader
+            // rejects zero-length frames other than PING packets.
+            if buffer.starts_with(&[0xe0, 0]) {
+                use rumqttc::v5::mqttbytes::v5::{Disconnect, DisconnectReasonCode};
+                let _ = buffer.split_to(2);
+                return Some(Packet::Disconnect(Disconnect::new(
+                    DisconnectReasonCode::NormalDisconnection,
+                )));
+            }
             match Packet::read(buffer, None) {
                 Ok(packet) => return Some(packet),
                 Err(Error::InsufficientBytes(_)) => match socket.read_buf(buffer).await {
@@ -928,7 +937,7 @@ mod tests {
     #[tokio::test]
     async fn graceful_shutdown_publishes_the_route_close_and_disconnects() {
         use rumqttc::v5::mqttbytes::v5::{
-            ConnAck, ConnectReturnCode, PubAck, SubAck, SubscribeReasonCode,
+            ConnAck, ConnectReturnCode, PubAck, Publish, SubAck, SubscribeReasonCode,
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -999,11 +1008,24 @@ mod tests {
             }
         }
 
+        // The acknowledgement of this probe confirms that the Host consumed the
+        // earlier subscription and publish acknowledgements before shutdown.
+        let mut probe = Publish::new(
+            Topics::new("host-1").presence,
+            QoS::AtLeastOnce,
+            b"{}".as_slice(),
+            None,
+        );
+        probe.pkid = 77;
+        write_packet(&mut socket, Packet::Publish(probe)).await;
+        let ack = read_packet(&mut socket, &mut buffer).await;
+        assert!(matches!(ack, Packet::PubAck(ack) if ack.pkid == 77));
         shutdown.send(true).unwrap();
 
         // The documented graceful-shutdown contract publishes
         // HostReady{route_closing=true} and then closes the MQTT session.
         let mut closing = false;
+        let mut disconnected = false;
         for _ in 0..8 {
             let Some(packet) = tokio::time::timeout(
                 Duration::from_secs(3),
@@ -1025,11 +1047,15 @@ mod tests {
                         closing = true;
                     }
                 }
-                Packet::Disconnect(..) => break,
+                Packet::Disconnect(..) => {
+                    disconnected = true;
+                    break;
+                }
                 _ => {}
             }
         }
         assert!(closing, "graceful shutdown did not publish route_closing");
+        assert!(disconnected, "graceful shutdown did not send DISCONNECT");
         tokio::time::timeout(Duration::from_secs(10), transport)
             .await
             .expect("transport shutdown")

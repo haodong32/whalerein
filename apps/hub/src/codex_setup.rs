@@ -143,7 +143,7 @@ fn has_codex_client(terminal_only: bool) -> bool {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 fn is_client_command(executable: &str, command: &str) -> bool {
     let desktop = executable.contains("/ChatGPT.app/Contents/Resources/codex-cli/");
     let command = command.trim();

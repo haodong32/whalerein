@@ -12,8 +12,8 @@
 package acceptance
 
 import (
-	"bufio"
 	"context"
+	"crypto/ed25519"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +30,8 @@ import (
 	"github.com/eclipse/paho.golang/packets"
 	"github.com/eclipse/paho.golang/paho"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
+	"github.com/whalerein/whalerein/services/access/pkg/identity/testfixture"
+	"github.com/whalerein/whalerein/services/access/pkg/routeproof"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -147,6 +150,7 @@ type stack struct {
 	accessURL       string
 	databasePath    string
 	hostToken       string
+	hostSigningKey  ed25519.PrivateKey
 	adminToken      string
 	hostID          string
 	devices         []string
@@ -189,6 +193,7 @@ func newStack(t *testing.T) *stack {
 		accessURL:       get("WHALEREIN_ACCEPTANCE_ACCESS", "http://127.0.0.1:8080"),
 		databasePath:    databasePath(t),
 		hostToken:       get("WHALEREIN_HOST_PROVISIONING_TOKEN", "dev-host-token"),
+		hostSigningKey:  newHostSigningKey(t),
 		adminToken:      get("WHALEREIN_ADMIN_TOKEN", "dev-admin-token"),
 		hostID:          hostID,
 		restartAccess:   requiredEnv(t, "WHALEREIN_ACCEPTANCE_RESTART_ACCESS"),
@@ -245,24 +250,7 @@ func (s *stack) hostClient(t *testing.T) *mqttClient {
 	if err := c.subscribe(t, topic+"/request"); err != nil {
 		t.Fatalf("host request subscription: %v", err)
 	}
-	now := time.Now().UnixMilli()
-	ready, err := proto.Marshal(&whalereinv1.HostReady{
-		HostId:            s.hostID,
-		ConnectedAtUnixMs: now,
-		Receive:           acceptanceAdvertisement(1),
-		RelayVersion:      relayEpochV6,
-	})
-	if err != nil {
-		t.Fatalf("encode HostReady: %v", err)
-	}
-	result, err := proto.Marshal(&whalereinv1.HostResult{
-		HostId:            s.hostID,
-		Status:            whalereinv1.OnlineStatus_succeeded,
-		ResultBody:        ready,
-		CompletedAtUnixMs: now,
-		ProtocolVersion:   1,
-		RelayVersion:      relayEpochV6,
-	})
+	result, err := proto.Marshal(hostReadyResult(t, s.hostID, s.hostSigningKey))
 	if err != nil {
 		t.Fatalf("encode HostReady result: %v", err)
 	}
@@ -270,6 +258,49 @@ func (s *stack) hostClient(t *testing.T) *mqttClient {
 		t.Fatalf("publish HostReady: %v", err)
 	}
 	return c
+}
+
+func newHostSigningKey(t *testing.T) ed25519.PrivateKey {
+	t.Helper()
+	_, private, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("generate fixture Host identity: %v", err)
+	}
+	return private
+}
+
+func hostReadyResult(t *testing.T, hostID string, signingKey ed25519.PrivateKey) *whalereinv1.HostResult {
+	t.Helper()
+	now := time.Now()
+	signingPublicKey := signingKey.Public().(ed25519.PublicKey)
+	pqKey := testfixture.PQKey(signingPublicKey)
+	summary := routeproof.Summary{AuthorityID: hostID, AtUnixMs: now.UnixMilli()}
+	message := routeproof.Canonical("", "", hostID, "", "", "", 0, pqKey, now, summary)
+	signature := testfixture.Sign(signingKey, []byte(message))
+	ready, err := proto.Marshal(&whalereinv1.HostReady{
+		HostId:                   hostID,
+		AuthorityId:              summary.AuthorityID,
+		ConnectedAtUnixMs:        now.UnixMilli(),
+		SummaryAtUnixMs:          summary.AtUnixMs,
+		RouteSignedAtUnixMs:      now.UnixMilli(),
+		RouteSignature:           signature[:ed25519.SignatureSize],
+		RoutePqSignature:         signature[ed25519.SignatureSize:],
+		IdentityEd25519PublicKey: signingPublicKey,
+		IdentityPqPublicKey:      pqKey,
+		Receive:                  acceptanceAdvertisement(1),
+		RelayVersion:             relayEpochV6,
+	})
+	if err != nil {
+		t.Fatalf("encode HostReady: %v", err)
+	}
+	return &whalereinv1.HostResult{
+		HostId:            hostID,
+		Status:            whalereinv1.OnlineStatus_succeeded,
+		ResultBody:        ready,
+		CompletedAtUnixMs: now.UnixMilli(),
+		ProtocolVersion:   1,
+		RelayVersion:      relayEpochV6,
+	}
 }
 
 func (s *stack) deviceClient(t *testing.T, index int) *mqttClient {
@@ -341,27 +372,25 @@ func (s *stack) waitOnline(t *testing.T, index int, want bool) bool {
 	return false
 }
 
-func (s *stack) metrics(t *testing.T) map[string]float64 {
+func (s *stack) metrics(t *testing.T, names ...string) map[string]float64 {
 	t.Helper()
-	response, err := http.Get(s.accessURL + "/metrics")
-	if err != nil {
-		t.Fatalf("metrics: %v", err)
+	status, body := s.request(t, http.MethodGet, "/metrics", s.adminToken)
+	if status != http.StatusOK {
+		t.Fatalf("metrics status = %d, want 200", status)
 	}
-	defer response.Body.Close()
-	values := map[string]float64{}
-	scanner := bufio.NewScanner(response.Body)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.HasPrefix(line, "#") {
-			continue
-		}
+	values := make(map[string]float64)
+	for _, line := range strings.Split(string(body), "\n") {
 		fields := strings.Fields(line)
 		if len(fields) != 2 {
 			continue
 		}
-		var value float64
-		if _, err := fmt.Sscanf(fields[1], "%g", &value); err == nil {
+		if value, err := strconv.ParseFloat(fields[1], 64); err == nil {
 			values[fields[0]] = value
+		}
+	}
+	for _, name := range names {
+		if _, ok := values[name]; !ok {
+			t.Fatalf("metrics response is missing %s", name)
 		}
 	}
 	return values
@@ -502,7 +531,9 @@ func TestMosquittoLineAcceptance(t *testing.T) {
 	})
 
 	t.Run("AC-01 warm events make no per-event grant loads", func(t *testing.T) {
-		before := s.metrics(t)
+		const hitsMetric = "grant_admission_hits_total"
+		const loadsMetric = "grant_admission_loads_total"
+		before := s.metrics(t, hitsMetric, loadsMetric)
 		const events = 20
 		for i := 0; i < events; i++ {
 			payload := eventPayload(s.hostID, s.devices[0])
@@ -513,9 +544,9 @@ func TestMosquittoLineAcceptance(t *testing.T) {
 				t.Fatalf("event %d not delivered", i)
 			}
 		}
-		after := s.metrics(t)
-		hits := after["grant_admission_hits_total"] - before["grant_admission_hits_total"]
-		loads := after["grant_admission_loads_total"] - before["grant_admission_loads_total"]
+		after := s.metrics(t, hitsMetric, loadsMetric)
+		hits := after[hitsMetric] - before[hitsMetric]
+		loads := after[loadsMetric] - before[loadsMetric]
 		if hits < events {
 			t.Fatalf("admission hits = %v, want >= %d", hits, events)
 		}

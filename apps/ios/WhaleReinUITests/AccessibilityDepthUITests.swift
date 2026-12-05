@@ -27,14 +27,19 @@ final class AccessibilityDepthUITests: WhaleReinUITestCase {
     }
 
     func testUnreadCountMeaningWhileStreaming() {
-        launchAndOpenConversation(scenario: "conversation.streaming")
-        _ = waitFor("conversation.preview")
+        launchAndOpenConversation(scenario: "conversation.reply-without-echo")
+        let composer = waitFor("composer.field")
+        tap(composer)
+        composer.typeText("Fixture reply")
 
         scrollConversationUp(times: 4)
-        let jump = waitFor("conversation.jumpToLatest")
-        let unread = jump.value as? String ?? ""
-        XCTAssertTrue(unread.contains("unread"), "Expected an unread meaning, got: \(unread)")
-        XCTAssertTrue(unread.contains("message"))
+        waitFor("conversation.jumpToLatest")
+        tap(waitFor("composer.send"))
+
+        let unread = app.buttons.matching(identifier: "conversation.jumpToLatest")
+            .matching(NSPredicate(format: "value MATCHES %@", "[1-9][0-9]* unread messages?"))
+            .firstMatch
+        XCTAssertTrue(unread.waitForExistence(timeout: 20), "Expected a positive unread count")
     }
 
     func testHostQualifiedSessionRows() {

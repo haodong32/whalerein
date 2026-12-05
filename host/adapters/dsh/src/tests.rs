@@ -1,11 +1,17 @@
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::NamedPipeServer;
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinHandle;
 use whalerein_hub::{
@@ -16,7 +22,9 @@ use whalerein_hub::{
 
 use crate::adapter::{AppServerState, DshAdapter, DshConfig};
 use crate::connection::DshConnection;
-use crate::discovery::{connect, instances};
+use crate::discovery::connect;
+#[cfg(unix)]
+use crate::discovery::instances;
 use crate::paths::PLUGIN_PACKAGE;
 use crate::protocol::MAX_FRAME_BYTES;
 
@@ -34,14 +42,25 @@ struct TestHome {
 impl TestHome {
     fn new() -> Self {
         // Match the production short-directory requirement regardless of TMPDIR.
+        #[cfg(unix)]
         let temp = tempfile::Builder::new()
             .prefix("wr-dsh-")
             .tempdir_in("/tmp")
             .unwrap();
-        let base = temp.path().canonicalize().unwrap();
+        #[cfg(windows)]
+        let temp = tempfile::tempdir().unwrap();
+        let base = crate::paths::canonical_profile_path(temp.path()).unwrap();
         let run = base.join("run");
-        std::fs::create_dir(&run).unwrap();
-        permissions(&run, 0o700);
+        #[cfg(unix)]
+        {
+            std::fs::create_dir(&run).unwrap();
+            permissions(&run, 0o700);
+        }
+        #[cfg(windows)]
+        dsh_app_server_pipe::OwnerAccess::current()
+            .unwrap()
+            .ensure_directory(&run)
+            .unwrap();
         let home = base.join("dsh").join("custom");
         let profile = home.join("profiles").join("work");
         std::fs::create_dir_all(profile.join("run")).unwrap();
@@ -67,9 +86,62 @@ impl TestHome {
         DshAdapter::with_runtime(self.config(), Some(self.run.clone())).unwrap()
     }
 
-    fn socket_path(&self, incarnation: &str) -> PathBuf {
+    #[cfg(unix)]
+    fn endpoint_id(&self, incarnation: &str) -> String {
+        format!("12345678-{}", &incarnation[..8])
+    }
+
+    #[cfg(windows)]
+    fn endpoint_id(&self, incarnation: &str) -> String {
+        use sha2::{Digest, Sha256};
+
+        let scope = hex::encode(Sha256::digest(self.run.as_os_str().as_encoded_bytes()));
+        format!("{}-{}", &scope[..8], &incarnation[..8])
+    }
+
+    #[cfg(unix)]
+    fn endpoint_path(&self, incarnation: &str) -> PathBuf {
         self.run
-            .join(format!("12345678-{}.sock", &incarnation[..8]))
+            .join(format!("{}.sock", self.endpoint_id(incarnation)))
+    }
+
+    #[cfg(windows)]
+    fn endpoint_path(&self, incarnation: &str) -> PathBuf {
+        self.run
+            .join(format!("{}.pipe", self.endpoint_id(incarnation)))
+    }
+
+    #[cfg(unix)]
+    fn endpoint(&self, incarnation: &str) -> String {
+        format!("unix://{}", self.endpoint_path(incarnation).display())
+    }
+
+    #[cfg(windows)]
+    fn endpoint(&self, incarnation: &str) -> String {
+        format!("pipe://{}", self.endpoint_id(incarnation))
+    }
+
+    #[cfg(unix)]
+    fn listen(&self, incarnation: &str) -> FixtureListener {
+        let path = self.endpoint_path(incarnation);
+        let listener = UnixListener::bind(&path).unwrap();
+        permissions(&path, 0o600);
+        FixtureListener(listener)
+    }
+
+    #[cfg(windows)]
+    fn listen(&self, incarnation: &str) -> FixtureListener {
+        let name = format!(
+            "{}{}",
+            dsh_app_server_pipe::PIPE_BASE,
+            self.endpoint_id(incarnation)
+        );
+        let owner = dsh_app_server_pipe::OwnerAccess::current().unwrap();
+        let listener = owner.create_pipe(&name, true).unwrap();
+        owner
+            .publish_pointer(&self.endpoint_path(incarnation), &name)
+            .unwrap();
+        FixtureListener { listener, name }
     }
 
     fn previous_installed(&self) {
@@ -79,6 +151,19 @@ impl TestHome {
             .join("@whalerein")
             .join(concat!("hub-dsh", "-bridge"));
         std::fs::create_dir_all(path).unwrap();
+    }
+
+    fn dsh_script(&self, unix: &str, windows: &str) -> PathBuf {
+        let (name, source) = if cfg!(windows) {
+            ("fixture-dsh.cmd", windows.replace('\n', "\r\n"))
+        } else {
+            ("fixture-dsh", unix.to_owned())
+        };
+        let path = self.home.join(name);
+        std::fs::write(&path, source).unwrap();
+        #[cfg(unix)]
+        permissions(&path, 0o700);
+        path
     }
 
     fn package_installed(&self) {
@@ -92,9 +177,7 @@ impl TestHome {
     }
 
     fn serve(&self, incarnation: &'static str) -> JoinHandle<()> {
-        let path = self.socket_path(incarnation);
-        let listener = UnixListener::bind(&path).unwrap();
-        permissions(&path, 0o600);
+        let mut listener = self.listen(incarnation);
         let hello = json!({
             "protocol_version": 1, "server_version": "9.8.7", "dsh_version": "fixture",
             "profile": "work", "profile_id": PROFILE_ID, "profile_dir": self.profile,
@@ -113,13 +196,42 @@ impl TestHome {
             }
         });
         tokio::spawn(async move {
-            while let Ok((socket, _)) = listener.accept().await {
+            while let Some(socket) = listener.accept().await {
                 tokio::spawn(serve_client(socket, hello.clone()));
             }
         })
     }
 }
 
+#[cfg(unix)]
+struct FixtureListener(UnixListener);
+
+#[cfg(unix)]
+impl FixtureListener {
+    async fn accept(&mut self) -> Option<UnixStream> {
+        self.0.accept().await.ok().map(|(socket, _)| socket)
+    }
+}
+
+#[cfg(windows)]
+struct FixtureListener {
+    listener: NamedPipeServer,
+    name: String,
+}
+
+#[cfg(windows)]
+impl FixtureListener {
+    async fn accept(&mut self) -> Option<NamedPipeServer> {
+        self.listener.connect().await.ok()?;
+        let next = dsh_app_server_pipe::OwnerAccess::current()
+            .unwrap()
+            .create_pipe(&self.name, false)
+            .unwrap();
+        Some(std::mem::replace(&mut self.listener, next))
+    }
+}
+
+#[cfg(unix)]
 fn permissions(path: &Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
@@ -152,8 +264,8 @@ fn event() -> Value {
     })
 }
 
-async fn serve_client(socket: UnixStream, hello: Value) {
-    let (reader, mut writer) = socket.into_split();
+async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value) {
+    let (reader, mut writer) = tokio::io::split(socket);
     let mut lines = BufReader::new(reader).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let request: Value = serde_json::from_str(&line).unwrap();
@@ -558,13 +670,13 @@ async fn socket_rpc_round_trip_and_mutation_fences() {
 }
 
 #[tokio::test]
-async fn discovery_ignores_stale_sockets_and_reports_two_incarnations() {
+async fn discovery_ignores_stale_endpoints_and_reports_two_incarnations() {
     let home = TestHome::new();
     home.package_installed();
     let initial = home.serve(INCARNATION);
-    let stale_path = home.run.join("old.sock");
-    drop(UnixListener::bind(&stale_path).unwrap());
-    permissions(&stale_path, 0o600);
+    let stale = "44444444444444444444444444444444";
+    drop(home.listen(stale));
+    let stale_path = home.endpoint_path(stale);
     let adapter = home.adapter();
     assert_eq!(adapter.discover().await.unwrap().len(), 1);
     let second = home.serve(SECOND);
@@ -587,7 +699,7 @@ async fn discovery_ignores_stale_sockets_and_reports_two_incarnations() {
     assert!(initial.await.unwrap_err().is_cancelled());
     assert!(second.await.unwrap_err().is_cancelled());
 
-    assert!(home.socket_path(INCARNATION).exists());
+    assert!(home.endpoint_path(INCARNATION).exists());
     let stopped = adapter
         .app_server_healths(&[&rows[0], &rows[1]])
         .await
@@ -600,7 +712,7 @@ async fn discovery_ignores_stale_sockets_and_reports_two_incarnations() {
 }
 
 #[tokio::test]
-async fn discovery_fails_closed_on_previous_plugin_and_untrusted_paths() {
+async fn discovery_fails_closed_on_previous_plugin() {
     let home = TestHome::new();
     let adapter = home.adapter();
     home.previous_installed();
@@ -616,13 +728,21 @@ async fn discovery_fails_closed_on_previous_plugin_and_untrusted_paths() {
     let health = adapter.app_server_health(&rows[0]).await.unwrap();
     assert_eq!(health.state, AppServerState::Conflict);
     assert!(health.repairable);
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn discovery_fails_closed_on_untrusted_unix_paths() {
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
     permissions(&home.run, 0o755);
     assert!(instances(Some(&home.run)).await.is_err());
     permissions(&home.run, 0o700);
     let link = home.home.join("run-link");
     std::os::unix::fs::symlink(&home.run, &link).unwrap();
     assert!(instances(Some(&link)).await.is_err());
-    permissions(&home.socket_path(INCARNATION), 0o660);
+    permissions(&home.endpoint_path(INCARNATION), 0o660);
     assert!(instances(Some(&home.run)).await.unwrap().is_empty());
     server.abort();
 }
@@ -630,12 +750,10 @@ async fn discovery_fails_closed_on_previous_plugin_and_untrusted_paths() {
 #[tokio::test]
 async fn rejects_incompatible_handshake_and_oversize_response() {
     let home = TestHome::new();
-    let path = home.socket_path(INCARNATION);
-    let listener = UnixListener::bind(&path).unwrap();
-    permissions(&path, 0o600);
+    let mut listener = home.listen(INCARNATION);
     let server = tokio::spawn(async move {
-        let (socket, _) = listener.accept().await.unwrap();
-        let (reader, mut writer) = socket.into_split();
+        let socket = listener.accept().await.unwrap();
+        let (reader, mut writer) = tokio::io::split(socket);
         let _ = BufReader::new(reader).lines().next_line().await.unwrap();
         send(
             &mut writer,
@@ -643,12 +761,12 @@ async fn rejects_incompatible_handshake_and_oversize_response() {
         )
         .await;
 
-        let (socket, _) = listener.accept().await.unwrap();
-        let (reader, mut writer) = socket.into_split();
+        let socket = listener.accept().await.unwrap();
+        let (reader, mut writer) = tokio::io::split(socket);
         let _ = BufReader::new(reader).lines().next_line().await.unwrap();
         let _ = writer.write_all(&vec![b' '; MAX_FRAME_BYTES + 2]).await;
     });
-    let endpoint = format!("unix://{}", path.display());
+    let endpoint = home.endpoint(INCARNATION);
     assert!(connect(&home.run, &endpoint).await.is_err());
     assert!(connect(&home.run, &endpoint).await.is_err());
     server.await.unwrap();
@@ -659,9 +777,7 @@ async fn apply_dual_plugin_repair_requires_a_new_incarnation() {
     let home = TestHome::new();
     home.package_installed();
     let old = home.serve(INCARNATION);
-    let runner = home.home.join("fixture-dsh");
-    std::fs::write(
-        &runner,
+    let runner = home.dsh_script(
         r#"#!/bin/sh
 set -eu
 test "$1" = plugin
@@ -670,9 +786,16 @@ test "$3" = work
 test "$4" = remove
 rmdir "$DSH_HOME/profiles/$3/node_modules/$5"
 "#,
-    )
-    .unwrap();
-    permissions(&runner, 0o700);
+        r#"@echo off
+setlocal
+if not "%~1"=="plugin" exit /b 2
+if not "%~2"=="--profile" exit /b 2
+if not "%~3"=="work" exit /b 2
+if not "%~4"=="remove" exit /b 2
+rmdir "%DSH_HOME%\profiles\%~3\node_modules\%~5"
+exit /b %errorlevel%
+"#,
+    );
     let config = home.config().with_dsh_bin(runner.to_str().unwrap());
     let adapter = DshAdapter::with_runtime(config.clone(), Some(home.run.clone())).unwrap();
     let initial = adapter.discover().await.unwrap().remove(0);
@@ -912,9 +1035,7 @@ async fn malformed_attachment_results_cannot_escape_handle_and_chunk_bounds() {
 async fn offline_profile_setup_reports_missing_incompatible_and_unreadable_packages() {
     let home = TestHome::new();
     std::fs::remove_file(home.profile.join("run/profile-id")).unwrap();
-    let runner = home.home.join("fixture-dsh");
-    std::fs::write(
-        &runner,
+    let runner = home.dsh_script(
         r#"#!/bin/sh
 set -eu
 test "$1" = plugin
@@ -931,9 +1052,22 @@ case "$4" in
   *) exit 1 ;;
 esac
 "#,
-    )
-    .unwrap();
-    permissions(&runner, 0o700);
+        r#"@echo off
+setlocal
+if not "%~1"=="plugin" exit /b 2
+if not "%~2"=="--profile" exit /b 2
+if not "%~3"=="work" exit /b 2
+set "target=%DSH_HOME%\profiles\%~3\node_modules\@whalerein\dsh-app-server"
+if "%~4"=="remove" goto remove
+if not "%~4"=="add" exit /b 2
+if exist "%target%" rmdir /s /q "%target%"
+xcopy "%~5\*" "%target%\" /e /i /y >nul
+exit /b %errorlevel%
+:remove
+rmdir /s /q "%target%"
+exit /b %errorlevel%
+"#,
+    );
     let config = home.config().with_dsh_bin(runner.to_str().unwrap());
     let adapter = DshAdapter::with_runtime(config.clone(), Some(home.run.clone())).unwrap();
     let row = adapter.discover().await.unwrap().remove(0);

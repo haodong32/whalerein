@@ -105,9 +105,17 @@ final class ConversationViewportUITests: WhaleReinUITestCase {
         // The committed echo can be below the realised accessibility subtree.
         assertRetained(anchor, settledFor: 5)
         capture("\(evidencePrefix)-settled")
-        tap(waitFor("conversation.jumpToLatest"))
-        _ = waitFor("message.msg-echo-cmd-0001")
-        XCTAssertTrue(waitForDisappearance("conversation.jumpToLatest"))
+        let jump = "conversation.jumpToLatest"
+        tap(waitFor(jump))
+        let echo = waitFor("message.msg-echo-cmd-0001")
+        let viewport = waitFor("conversation.scroll")
+        XCTAssertGreaterThan(echo.frame.intersection(viewport.frame).height, 8)
+        // The first jump can coincide with the keyboard or transcript settling.
+        // Re-query the affordance before tapping it again on a settled layout.
+        if !waitForDisappearance(jump, timeout: 3) {
+            tap(waitFor(jump))
+        }
+        XCTAssertTrue(waitForDisappearance(jump))
     }
 
     private struct ReadingAnchor {

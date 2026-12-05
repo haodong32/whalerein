@@ -415,6 +415,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         {
             let _home = EnvGuard::set("HOME", directory.path());
+            let _xdg = EnvGuard::unset("XDG_DATA_HOME");
             let root = default_data_root();
             #[cfg(target_os = "macos")]
             assert_eq!(

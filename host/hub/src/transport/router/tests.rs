@@ -42,44 +42,9 @@ fn take_envelope(outbound: super::Outbound) -> whalerein_proto::EventEnvelope {
     }
 }
 
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
-
-/// Read one complete HTTP/1.1 request, including its declared body bytes.
-///
-/// The attachment PUT carries binary ciphertext, so the fake Access server below
-/// must not round-trip the request through UTF-8.
-async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
-    let mut request = Vec::new();
-    let mut chunk = vec![0u8; 16 * 1024];
-    loop {
-        let read = stream.read(&mut chunk).await.ok()?;
-        if read == 0 {
-            return None;
-        }
-        request.extend_from_slice(&chunk[..read]);
-        let Some(headers_end) = find_bytes(&request, b"\r\n\r\n") else {
-            continue;
-        };
-        let headers = String::from_utf8_lossy(&request[..headers_end]);
-        let content_length = headers
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                if !name.eq_ignore_ascii_case("content-length") {
-                    return None;
-                }
-                value.trim().parse::<usize>().ok()
-            })
-            .unwrap_or(0);
-        if request.len() >= headers_end + 4 + content_length {
-            return Some(request);
-        }
-    }
-}
+#[path = "../../../../../tests/fixtures/http.rs"]
+mod http;
+use http::{find_bytes, read_http_request};
 
 fn request_body_bytes(request: &[u8]) -> &[u8] {
     let body_start = find_bytes(request, b"\r\n\r\n").expect("request headers") + 4;
@@ -5164,6 +5129,46 @@ async fn retired_approval_and_question_aliases_are_not_readable_by_public_id() {
         ),
         "an unchecked instance retires its question alias"
     );
+}
+
+#[tokio::test]
+async fn host_rejects_out_of_scope_and_unavailable_control_requests() {
+    use whalerein_proto::{ErrorCode, OnlineStatus, ScopedAuthority};
+
+    let (_hub, router, device) = fixture().await;
+    let valid = request("scope-check", RequestKind::HostClients, &device, Vec::new());
+    let mut wrong_host = valid.clone();
+    wrong_host.host_id = "other-host".into();
+    let mut invalid_device = valid.clone();
+    invalid_device.device_id = "invalid device".into();
+    let mut unspecified = valid;
+    unspecified.kind = RequestKind::Unspecified as i32;
+    let authority_without_cloud = request(
+        "scope-authority",
+        RequestKind::Authority,
+        &device,
+        ScopedAuthority::default().encode_to_vec(),
+    );
+    let malformed_proof = request(
+        "scope-proof",
+        RequestKind::SessionProof,
+        &device,
+        vec![0xff],
+    );
+
+    for (request, code) in [
+        (wrong_host, ErrorCode::Forbidden),
+        (invalid_device, ErrorCode::InvalidArgument),
+        (unspecified, ErrorCode::InvalidArgument),
+        (authority_without_cloud, ErrorCode::Unavailable),
+        (malformed_proof, ErrorCode::InvalidArgument),
+    ] {
+        let request_id = request.request_id.clone();
+        let result = router.handle(request).await.expect("typed rejection");
+        assert_eq!(result.request_id, request_id);
+        assert_eq!(result.status, OnlineStatus::Rejected as i32);
+        assert_eq!(result.error_code, code as i32);
+    }
 }
 
 #[tokio::test]

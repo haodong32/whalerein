@@ -16,15 +16,18 @@ esac
 
 fetch() {
   curl --fail --location --silent --show-error --retry 4 --retry-all-errors \
-    --connect-timeout 20 --output "$2" "$1"
+    --connect-timeout 20 --output "$2" "$1" || return
   printf '%s  %s\n' "$3" "$2" | sha256sum --check
 }
 
 compiler=$(mktemp)
 descriptor=$(mktemp)
 trap 'rm "$compiler" "$descriptor"' EXIT
-fetch "https://repo.maven.apache.org/maven2/com/google/protobuf/protoc/4.${version}/protoc-4.${version}-linux-${arch}.exe" \
-  "$compiler" "$checksum"
+artifact="com/google/protobuf/protoc/4.${version}/protoc-4.${version}-linux-${arch}.exe"
+# Hosted runners can hit Maven Central's rate limit. The mirror serves the
+# same pinned artifact and must pass the same checksum before installation.
+fetch "https://repo.maven.apache.org/maven2/$artifact" "$compiler" "$checksum" ||
+  fetch "https://maven-central.storage-download.googleapis.com/maven2/$artifact" "$compiler" "$checksum"
 fetch "https://raw.githubusercontent.com/protocolbuffers/protobuf/v${version}/src/google/protobuf/descriptor.proto" \
   "$descriptor" c96db5406336ebcc82523c1dfb122721986a1f43c4aaed45a4a4ad6996efacc2
 

@@ -1413,10 +1413,13 @@ fn managed_profiles_reject_conflicting_selection_and_invalid_names() {
     let login = managed(&["login", "--environment", "local"]);
     let value = outcome(&login, 2);
     assert_eq!(value["error"]["code"], "invalid_configuration");
-    assert!(value["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("profiles/local/config.toml"));
+    assert!(value["error"]["message"].as_str().unwrap().contains(
+        Path::new("profiles")
+            .join("local")
+            .join("config.toml")
+            .to_string_lossy()
+            .as_ref()
+    ));
 }
 
 #[test]

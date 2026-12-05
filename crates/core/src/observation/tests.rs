@@ -1408,34 +1408,215 @@ async fn session_observation_committed_message_repairs_a_gapped_preview() {
 }
 
 #[tokio::test]
-async fn session_observation_rejects_an_epoch_three_event() {
-    let (_dir, core, _access, listener) = setup(true).await;
-    let key = core.session_key("session-1").await.unwrap();
-    let peer_core = core.clone();
-    let peer = tokio::spawn(async move {
-        let mut stream = subscribe(&listener).await;
-        let mut event = delta_event(&peer_core, "session-1", "watch-1", 1, "old");
-        event.relay_version = crate::access::transport::RELAY_EPOCH_V6 - 1;
-        // The one-shot event can race the observer's subscription on a loaded
-        // host. Repeating the same protocol violation keeps the fixture
-        // deterministic; the first received copy still ends the observation.
-        for _ in 0..20 {
-            publish_control(&mut stream, event.clone()).await;
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    });
-    let mut observation = core
-        .observe_session(
-            &key,
-            ObservationInterests::conversation(),
-            Cancellation::new(),
+async fn session_observation_rejects_a_previous_relay_epoch_on_each_inbound_lane() {
+    use whalerein_proto::RequestStateNotice;
+
+    for lane in ["event", "live", "notice", "reply"] {
+        let (_dir, core, _access, listener) = setup(true).await;
+        let key = core.session_key("session-1").await.unwrap();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let mut stream = subscribe(&listener).await;
+            let (topic, payload): (String, Vec<u8>) = receive.await.unwrap();
+            let packet = Publish::new(topic, QoS::AtMostOnce, payload, None);
+            let mut bytes = BytesMut::new();
+            packet.write(&mut bytes).unwrap();
+            stream.write_all(&bytes).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let mut observation = core
+            .observe_session(
+                &key,
+                ObservationInterests::conversation(),
+                Cancellation::new(),
+            )
+            .await
+            .unwrap();
+        // Bootstrap queries need the socket. Wait for the watch baseline
+        // before sending a frame that deliberately closes the transport.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = observation.next_event().await {
+                if matches!(
+                    event.payload,
+                    SessionEventPayload::Conversation(ViewUpdate::State(_))
+                ) {
+                    return;
+                }
+            }
+            panic!("observation ended before its baseline");
+        })
+        .await
+        .expect("observation baseline");
+        let mut event = state_event(&core, "session-1", "watch-1", 2);
+        let previous = crate::access::transport::RELAY_EPOCH_V6 - 1;
+        event.relay_version = previous;
+        let payload = match lane {
+            "notice" => RequestStateNotice {
+                relay_version: previous,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            "reply" => whalerein_proto::HostResult {
+                relay_version: previous,
+                ..Default::default()
+            }
+            .encode_to_vec(),
+            _ => event.encode_to_vec(),
+        };
+        send.send((
+            format!(
+                "whalerein/v1/h/{}/d/{}/{lane}",
+                event.host_id, event.device_id
+            ),
+            payload,
+        ))
+        .unwrap();
+
+        let error = drain_terminal_error(&mut observation).await;
+        assert_eq!(error.code(), "protocol_version_incompatible", "{lane} lane");
+        peer.abort();
+    }
+}
+
+#[tokio::test]
+async fn mqtt_messages_require_valid_frames_and_reply_metadata() {
+    use crate::access::mqtt::{DeviceMqttClient, MqttSettings, TARGET_PROPERTY};
+    use crate::access::transport::RELAY_EPOCH_V6;
+    use crate::access::AccessErrorKind;
+    use rumqttc::v5::mqttbytes::v5::PublishProperties;
+
+    let reply_id = bytes::Bytes::from_static(b"query-1");
+    let reply = whalerein_proto::HostResult {
+        request_id: "query-1".into(),
+        relay_version: RELAY_EPOCH_V6,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let event = EventEnvelope {
+        relay_version: RELAY_EPOCH_V6,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let notice = whalerein_proto::RequestStateNotice {
+        relay_version: RELAY_EPOCH_V6,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let undecodable = vec![0xff];
+    for (lane, payload, properties, refusal) in [
+        (
+            "event",
+            undecodable.clone(),
+            None,
+            Some("invalid MQTT event envelope"),
+        ),
+        (
+            "event",
+            event.clone(),
+            None,
+            Some("invalid MQTT event envelope"),
+        ),
+        (
+            "live",
+            undecodable.clone(),
+            None,
+            Some("invalid MQTT live envelope"),
+        ),
+        ("live", event, None, Some("invalid MQTT live envelope")),
+        (
+            "notice",
+            undecodable.clone(),
+            None,
+            Some("invalid MQTT result notice"),
+        ),
+        ("notice", notice, None, Some("invalid MQTT result notice")),
+        ("reply", undecodable, None, Some("invalid MQTT query reply")),
+        (
+            "reply",
+            reply.clone(),
+            Some(PublishProperties {
+                correlation_data: Some(bytes::Bytes::from_static(b"wrong")),
+                ..Default::default()
+            }),
+            Some("MQTT query reply correlation does not match its request"),
+        ),
+        (
+            "reply",
+            reply.clone(),
+            Some(PublishProperties {
+                correlation_data: Some(reply_id.clone()),
+                response_topic: Some("unexpected-response".into()),
+                ..Default::default()
+            }),
+            Some("MQTT query reply must not carry a response topic"),
+        ),
+        (
+            "reply",
+            reply.clone(),
+            Some(PublishProperties {
+                correlation_data: Some(reply_id.clone()),
+                message_expiry_interval: Some(0),
+                ..Default::default()
+            }),
+            None,
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let settings =
+            MqttSettings::parse(&format!("mqtt://{}", listener.local_addr().unwrap())).unwrap();
+        let client = DeviceMqttClient::new(settings, "host", "device", "fixture");
+        let topic = format!("whalerein/v1/h/host/d/device/{lane}");
+        let current_reply = reply.clone();
+        let current_id = reply_id.clone();
+        let peer = tokio::spawn(async move {
+            let mut socket = subscribe(&listener).await;
+            let mut bytes = BytesMut::new();
+            Publish::new(&topic, QoS::AtMostOnce, payload, properties)
+                .write(&mut bytes)
+                .unwrap();
+            if refusal.is_none() {
+                let current = PublishProperties {
+                    correlation_data: Some(current_id),
+                    message_expiry_interval: Some(1),
+                    user_properties: vec![(TARGET_PROPERTY.into(), "current".into())],
+                    ..Default::default()
+                };
+                Publish::new(topic, QoS::AtMostOnce, current_reply, Some(current))
+                    .write(&mut bytes)
+                    .unwrap();
+            }
+            socket.write_all(&bytes).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.run(
+                || false,
+                |_| panic!("unexpected control event"),
+                |_| panic!("unexpected live event"),
+                |_| panic!("unexpected request notice"),
+                |reply| {
+                    assert!(refusal.is_none(), "malformed reply reached the caller");
+                    assert_eq!(reply.result.request_id, "query-1");
+                    assert_eq!(reply.target.as_deref(), Some("current"));
+                    false
+                },
+                |_| {},
+                None,
+            ),
         )
         .await
-        .unwrap();
-    let error = drain_terminal_error(&mut observation).await;
-    assert_eq!(error.code(), "protocol_version_incompatible");
-    peer.abort();
+        .expect("MQTT test peer did not complete");
+
+        if let Some(message) = refusal {
+            let error = result.expect_err("malformed frame must end the connection");
+            assert_eq!(error.kind, AccessErrorKind::Protocol);
+            assert_eq!(error.message, message);
+        } else {
+            result.expect("only the unexpired reply should reach the caller");
+        }
+        peer.abort();
+    }
 }
 
 #[test]
