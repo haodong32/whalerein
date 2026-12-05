@@ -5280,6 +5280,12 @@ mod test_support;
 mod tests;
 
 #[cfg(test)]
+mod coverage_tests;
+
+#[cfg(test)]
+mod facade_tests;
+
+#[cfg(test)]
 mod queue_tests;
 
 #[cfg(test)]

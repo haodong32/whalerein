@@ -1121,3 +1121,17 @@ mod retryable_transport_tests {
         assert!(!CoreError::AuthorizationExpired.is_retryable_transport());
     }
 }
+
+#[cfg(test)]
+mod classification_tests {
+    use super::*;
+
+    #[test]
+    fn error_code_classification_is_case_insensitive_and_unknown_safe() {
+        let info = classify_error_code("UNAVAILABLE").unwrap();
+        assert_eq!(info.name, "unavailable");
+        assert_eq!(info.action, error_code_action(ErrorCode::Unavailable));
+        assert_eq!(info.exit_code, error_code_exit_code(ErrorCode::Unavailable));
+        assert_eq!(classify_error_code("not_a_wire_code"), None);
+    }
+}

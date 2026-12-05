@@ -1598,3 +1598,538 @@ fn config_env_ac_19_select_environment_still_resolves_official_builtins() {
         Some(local.profile.id)
     );
 }
+
+fn valid_account_record(id: &str, name: &str, environment: &str) -> ProfileRecord {
+    ProfileRecord {
+        id: id.into(),
+        name: name.into(),
+        mode: ProfileMode::Account,
+        legacy: false,
+        environment: environment.into(),
+        authority: None,
+        service: Some(ServiceDescriptor::official_production()),
+        account: None,
+        created_unix_ms: 1,
+    }
+}
+
+fn valid_registry() -> ProfilesRegistry {
+    let id = "0123456789abcdef0123456789abcdef";
+    ProfilesRegistry::new(
+        id.into(),
+        vec![valid_account_record(id, "work", "production")],
+    )
+}
+
+#[test]
+#[allow(clippy::type_complexity)]
+fn registry_validation_rejects_each_malformed_field() {
+    let cases: Vec<(&str, Box<dyn Fn(&mut ProfilesRegistry)>)> = vec![
+        (
+            "unsupported profile registry schema",
+            Box::new(|r| r.schema = "whalerein/v2/profiles".into()),
+        ),
+        (
+            "invalid profile registry revision",
+            Box::new(|r| r.revision = 0),
+        ),
+        (
+            "profile registry has no active profile",
+            Box::new(|r| r.active.clear()),
+        ),
+        (
+            "profile registry has no profiles",
+            Box::new(|r| r.profiles.clear()),
+        ),
+        (
+            "invalid profile identity",
+            Box::new(|r| r.profiles[0].id = "short".into()),
+        ),
+        (
+            "invalid profile name",
+            Box::new(|r| r.profiles[0].name = "two words".into()),
+        ),
+        (
+            "invalid profile name",
+            Box::new(|r| r.profiles[0].name = "x".repeat(65)),
+        ),
+        (
+            "invalid profile environment identity",
+            Box::new(|r| r.profiles[0].environment = "Production".into()),
+        ),
+        (
+            "duplicate profile name",
+            Box::new(|r| {
+                let mut copy = r.profiles[0].clone();
+                copy.id = "fedcba9876543210fedcba9876543210".into();
+                copy.name = "WORK".into();
+                r.profiles.push(copy);
+            }),
+        ),
+        (
+            "profile authority fingerprint is invalid",
+            Box::new(|r| r.profiles[0].authority = Some("abc".into())),
+        ),
+        (
+            "profile authority fingerprint is invalid",
+            Box::new(|r| r.profiles[0].authority = Some("z".repeat(64))),
+        ),
+        (
+            "legacy profile must keep its reserved identity",
+            Box::new(|r| {
+                r.profiles[0].legacy = true;
+            }),
+        ),
+        (
+            "legacy profile must remain standalone",
+            Box::new(|r| {
+                let mut legacy = legacy_record();
+                legacy.mode = ProfileMode::Account;
+                r.active = legacy.id.clone();
+                r.profiles = vec![legacy];
+            }),
+        ),
+        (
+            "standalone profile cannot select an account service",
+            Box::new(|r| {
+                r.profiles[0].mode = ProfileMode::Standalone;
+            }),
+        ),
+        (
+            "account profile requires a service description",
+            Box::new(|r| {
+                r.profiles[0].service = None;
+            }),
+        ),
+        (
+            "official profile environment does not match its service",
+            Box::new(|r| {
+                r.profiles[0].environment = "staging".into();
+            }),
+        ),
+        (
+            "reserved profile name does not match its service",
+            Box::new(|r| {
+                r.profiles[0].name = PRODUCTION_PROFILE_NAME.into();
+                r.profiles[0].environment = "local".into();
+                r.profiles[0].service = Some(ServiceDescriptor::official_local());
+            }),
+        ),
+        (
+            "active profile is not present in the registry",
+            Box::new(|r| r.active = "fedcba9876543210fedcba9876543210".into()),
+        ),
+        (
+            "invalid profile environment identity",
+            Box::new(|r| {
+                r.active_by_environment
+                    .insert("Not-Valid".into(), r.active.clone());
+            }),
+        ),
+        (
+            "environment-scoped active identity is not registered",
+            Box::new(|r| {
+                r.active_by_environment
+                    .insert("staging".into(), "fedcba9876543210fedcba9876543210".into());
+            }),
+        ),
+        (
+            "environment-scoped active identity belongs to another environment",
+            Box::new(|r| {
+                r.active_by_environment
+                    .insert("staging".into(), r.active.clone());
+            }),
+        ),
+    ];
+    for (expected, mutate) in cases {
+        let mut registry = valid_registry();
+        mutate(&mut registry);
+        let error = registry.validate().expect_err(expected);
+        assert!(
+            matches!(&error, CoreError::Config(message) if message.contains(expected)),
+            "{expected}: {error:?}"
+        );
+    }
+    valid_registry().validate().unwrap();
+}
+
+#[test]
+fn registry_load_rejects_corrupt_documents_and_preserves_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(PROFILES_FILE);
+    std::fs::write(&path, b"{not json").unwrap();
+    let profiles = profiles_at(&dir);
+    let secrets = memory();
+    let error = profiles.current(&secrets).unwrap_err();
+    assert!(
+        matches!(&error, CoreError::Config(message) if message.contains("not valid JSON")),
+        "{error:?}"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
+
+    let mut document = serde_json::to_value(valid_registry()).unwrap();
+    document["schema"] = serde_json::json!("whalerein/v2/profiles");
+    std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+    assert!(matches!(
+        profiles.current(&secrets),
+        Err(CoreError::Config(_))
+    ));
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(serde_json::from_slice::<serde_json::Value>(&bytes).is_ok());
+}
+
+#[test]
+fn resolve_active_in_environment_reports_virtual_and_missing_identities() {
+    let dir = tempfile::tempdir().unwrap();
+    let profiles = profiles_at(&dir);
+    let secrets = memory();
+    let production = profiles
+        .resolve_active_in_environment("production", &secrets)
+        .unwrap();
+    assert!(production.virtual_default);
+    assert_eq!(production.id, None);
+    assert_eq!(
+        production
+            .service
+            .as_ref()
+            .map(ServiceDescriptor::kind_name),
+        Some("official-production")
+    );
+    assert_eq!(production.state_dir, dir.path());
+    for environment in ["staging", "local"] {
+        assert!(matches!(
+            profiles.resolve_active_in_environment(environment, &secrets),
+            Err(CoreError::NotFound(_))
+        ));
+    }
+    assert!(matches!(
+        profiles.resolve_active_in_environment("Bad Key", &secrets),
+        Err(CoreError::Config(_))
+    ));
+
+    // Legacy standalone state satisfies only the environments that accept it.
+    std::fs::write(dir.path().join("config.json"), b"{}").unwrap();
+    for environment in ["production", "standalone"] {
+        let context = profiles
+            .resolve_active_in_environment(environment, &secrets)
+            .unwrap();
+        assert!(context.legacy);
+        assert_eq!(context.id.as_deref(), Some(LEGACY_PROFILE_ID));
+    }
+    assert!(matches!(
+        profiles.resolve_active_in_environment("staging", &secrets),
+        Err(CoreError::NotFound(_))
+    ));
+}
+
+#[test]
+fn deterministic_profile_names_avoid_existing_identities() {
+    let mut registry = valid_registry();
+    registry.profiles[0].name = PRODUCTION_PROFILE_NAME.into();
+    assert_eq!(
+        deterministic_profile_name(&registry, "production"),
+        "official-production-2"
+    );
+    registry.profiles[0].name = PRODUCTION_PROFILE_NAME.into();
+    let mut reserved = registry.profiles[0].clone();
+    reserved.id = "fedcba9876543210fedcba9876543210".into();
+    reserved.name = "official-production-2".into();
+    registry.profiles.push(reserved);
+    assert_eq!(
+        deterministic_profile_name(&registry, "production"),
+        "official-production-3"
+    );
+    assert_eq!(
+        deterministic_profile_name(&registry, "local"),
+        "official-local"
+    );
+    assert_eq!(deterministic_profile_name(&registry, "team"), "team");
+}
+
+#[test]
+fn environment_profiles_filters_testing_identities_and_reads_legacy_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = memory();
+    let profiles = profiles_at(&dir);
+    profiles
+        .add_official_staging("official-staging", true, &secrets)
+        .unwrap();
+    let visible = profiles
+        .environment_profiles("staging", false, &secrets)
+        .unwrap();
+    assert!(visible.is_empty());
+    let all = profiles
+        .environment_profiles("staging", true, &secrets)
+        .unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].name, "official-staging");
+    assert!(matches!(
+        profiles.environment_profiles("Bad Key", true, &secrets),
+        Err(CoreError::Config(_))
+    ));
+
+    let legacy_dir = tempfile::tempdir().unwrap();
+    std::fs::write(legacy_dir.path().join("config.json"), b"{}").unwrap();
+    let legacy = profiles_at(&legacy_dir);
+    let listed = legacy
+        .environment_profiles("standalone", false, &secrets)
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].legacy);
+    assert!(legacy
+        .environment_profiles("production", false, &secrets)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn use_profile_in_environment_is_idempotent_for_the_same_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = memory();
+    let profiles = profiles_at(&dir);
+    let resolution = account_resolution("local", "", "");
+    let local = profiles
+        .resolve_environment_identity(&resolution, &secrets, true)
+        .unwrap()
+        .unwrap();
+    let first = profiles
+        .use_profile_in_environment(&resolution, &local.name)
+        .unwrap();
+    assert_eq!(first.previous, None);
+    let generation = profiles.load().unwrap().unwrap().activation_generation;
+    let second = profiles
+        .use_profile_in_environment(&resolution, &local.name)
+        .unwrap();
+    assert_eq!(second.previous.as_deref(), Some(local.id.as_str()));
+    assert_eq!(
+        profiles.load().unwrap().unwrap().activation_generation,
+        generation
+    );
+}
+
+#[test]
+fn managed_directories_are_private_and_never_follow_foreign_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let state = root
+        .join(PROFILES_DIR)
+        .join("0123456789abcdef0123456789abcdef");
+    prepare_managed_dir(&state).unwrap();
+    assert!(state.is_dir());
+    std::fs::remove_dir(&state).unwrap();
+    std::fs::write(&state, b"not a directory").unwrap();
+    assert!(matches!(
+        prepare_managed_dir(&state),
+        Err(CoreError::Config(message)) if message.contains("not a plain directory")
+    ));
+    assert!(matches!(
+        remove_managed_dir(root, "default"),
+        Err(CoreError::Config(_))
+    ));
+    assert!(matches!(
+        remove_managed_dir(root, "not-hex"),
+        Err(CoreError::Config(_))
+    ));
+    assert!(matches!(
+        remove_managed_dir(root, "0123456789abcdef0123456789abcdef"),
+        Err(CoreError::Config(message)) if message.contains("not a plain directory")
+    ));
+    std::fs::remove_file(&state).unwrap();
+    prepare_managed_dir(&state).unwrap();
+    require_managed_dir(&state).unwrap();
+    remove_managed_dir(root, "0123456789abcdef0123456789abcdef").unwrap();
+    assert!(!root.join(PROFILES_DIR).exists());
+}
+
+#[test]
+fn registry_lock_times_out_while_another_writer_holds_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock_path = dir.path().join("profiles.lock");
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    held.try_lock().unwrap();
+    let error = acquire_registry_lock(dir.path()).unwrap_err();
+    assert!(
+        matches!(&error, CoreError::Conflict(message) if message.contains("busy")),
+        "{error:?}"
+    );
+    drop(held);
+    let guard = acquire_registry_lock(dir.path()).unwrap();
+    drop(guard);
+}
+
+#[test]
+fn environment_profile_mode_rejects_a_definition_without_mode() {
+    let definition = EnvironmentDefinition {
+        id: "custom".into(),
+        mode: None,
+        label: None,
+        api_origin: None,
+        issuer: None,
+        native_client_id: None,
+        environment: None,
+        tls: None,
+    };
+    assert!(environment_profile_mode(&definition).is_err());
+}
+
+#[test]
+fn removing_an_account_profile_deletes_its_saved_account_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = memory();
+    let profiles = profiles_at(&dir);
+    let company = account_resolution(
+        "company",
+        "https://api.corp.example",
+        "https://id.corp.example",
+    );
+    let summary = profiles
+        .add_environment_profile(&company, "work-laptop", &secrets)
+        .unwrap();
+    let slot =
+        crate::account::native::account_secret_slot(&profiles.managed_dir(&summary.id)).unwrap();
+    secrets.save(&slot, b"issued-token").unwrap();
+
+    let removed = profiles.remove("work-laptop", &secrets).unwrap();
+    assert_eq!(removed.removed.id, summary.id);
+    assert_eq!(secrets.load(&slot).unwrap(), None);
+    assert!(!profiles.managed_dir(&summary.id).exists());
+}
+
+#[test]
+fn duplicate_environment_profile_labels_are_rejected_before_state_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = memory();
+    let profiles = profiles_at(&dir);
+    let company = account_resolution(
+        "company",
+        "https://api.corp.example",
+        "https://id.corp.example",
+    );
+    profiles
+        .add_environment_profile(&company, "work-laptop", &secrets)
+        .unwrap();
+    let error = profiles
+        .add_environment_profile(&company, "work-laptop", &secrets)
+        .unwrap_err();
+    assert!(matches!(error, CoreError::Conflict(_)), "{error:?}");
+    assert_eq!(
+        profiles
+            .environment_profiles("company", true, &secrets)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn selecting_a_non_legacy_profile_with_legacy_files_warns_about_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = memory();
+    std::fs::write(dir.path().join("config.json"), b"{}").unwrap();
+    let profiles = profiles_at(&dir);
+    let company = account_resolution(
+        "company",
+        "https://api.corp.example",
+        "https://id.corp.example",
+    );
+    profiles
+        .add_environment_profile(&company, "work-laptop", &secrets)
+        .unwrap();
+    let outcome = profiles
+        .use_profile_in_environment(&company, "work-laptop")
+        .unwrap();
+    assert!(outcome.rollback_warning.is_some());
+}
+
+#[test]
+fn environment_resolution_reports_absence_and_legacy_identities() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = memory();
+    let profiles = profiles_at(&dir);
+    let company = account_resolution(
+        "company",
+        "https://api.corp.example",
+        "https://id.corp.example",
+    );
+    assert!(profiles
+        .resolve_environment_identity(&company, &secrets, false)
+        .unwrap()
+        .is_none());
+
+    std::fs::write(dir.path().join("config.json"), b"{}").unwrap();
+    let standalone = account_resolution(
+        "standalone",
+        "https://api.corp.example",
+        "https://id.corp.example",
+    );
+    let legacy = profiles
+        .resolve_environment_identity(&standalone, &secrets, false)
+        .unwrap()
+        .unwrap();
+    assert!(legacy.legacy);
+    assert_eq!(legacy.environment_id, "standalone");
+
+    profiles
+        .add_environment_profile(&company, "work-laptop", &secrets)
+        .unwrap();
+    profiles
+        .add_environment_profile(&company, "personal-laptop", &secrets)
+        .unwrap();
+    assert!(profiles
+        .resolve_environment_identity(&company, &secrets, true)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn saving_an_inconsistent_registry_is_rejected_before_the_file_is_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = memory();
+    let profiles = profiles_at(&dir);
+    profiles
+        .add_official_staging("official-staging", true, &secrets)
+        .unwrap();
+    let before = std::fs::read(dir.path().join(PROFILES_FILE)).unwrap();
+    let mut registry = profiles.load().unwrap().unwrap();
+    registry.active = "missing-profile".into();
+    let error = profiles.save(&mut registry).unwrap_err();
+    assert!(matches!(error, CoreError::Config(_)), "{error:?}");
+    assert_eq!(
+        std::fs::read(dir.path().join(PROFILES_FILE)).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn environment_resolution_creates_one_deterministic_identity_without_selecting_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = memory();
+    let profiles = profiles_at(&dir);
+    let company = account_resolution(
+        "company",
+        "https://api.corp.example",
+        "https://id.corp.example",
+    );
+    let created = profiles
+        .resolve_environment_identity(&company, &secrets, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(created.environment_id, "company");
+    assert!(!created.active);
+    let again = profiles
+        .resolve_environment_identity(&company, &secrets, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.id, created.id);
+    let selection = profiles.current(&secrets).unwrap();
+    assert_ne!(
+        selection.active.as_ref().map(|profile| profile.id.as_str()),
+        Some(created.id.as_str())
+    );
+}

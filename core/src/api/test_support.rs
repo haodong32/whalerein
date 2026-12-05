@@ -465,6 +465,8 @@ pub struct FakeHost {
     /// Error returned for every read-only `CheckVersions` query. Used to prove
     /// that a version-check failure is classified instead of looping.
     pub version_check_error: Option<ErrorCode>,
+    /// Exact version-check rows returned when the query succeeds.
+    pub version_checks: Option<Vec<whalerein_proto::VersionCheck>>,
     handshake_request_ids: HashSet<String>,
     pending_source_error: Option<ErrorCode>,
     pub wait_ids: Vec<String>,
@@ -846,6 +848,7 @@ impl FakeHost {
             fail_handshake_polls_after_replacement: false,
             fail_handshake_polls: false,
             version_check_error: None,
+            version_checks: None,
             handshake_request_ids: HashSet::new(),
             pending_source_error: None,
             wait_ids: Vec::new(),
@@ -2110,22 +2113,23 @@ impl FakeHost {
                         ..Default::default()
                     });
                 }
+                let checks = self.version_checks.clone().unwrap_or_else(|| {
+                    vec![whalerein_proto::VersionCheck {
+                        watch_id: "watch-1".into(),
+                        revision: 1,
+                        run_phase: whalerein_proto::RunPhase::Idle as i32,
+                        live_epoch: "epoch".into(),
+                        history_head: self.history_cut.clone(),
+                        projection_id: self
+                            .history_watch_projection
+                            .clone()
+                            .unwrap_or_else(|| "projection-1".into()),
+                        questions: Some(self.question_descriptor.clone()),
+                    }]
+                });
                 ResponsePayload {
                     payload: Some(whalerein_proto::response_payload::Payload::VersionChecks(
-                        whalerein_proto::VersionChecks {
-                            checks: vec![whalerein_proto::VersionCheck {
-                                watch_id: "watch-1".into(),
-                                revision: 1,
-                                run_phase: whalerein_proto::RunPhase::Idle as i32,
-                                live_epoch: "epoch".into(),
-                                history_head: self.history_cut.clone(),
-                                projection_id: self
-                                    .history_watch_projection
-                                    .clone()
-                                    .unwrap_or_else(|| "projection-1".into()),
-                                questions: Some(self.question_descriptor.clone()),
-                            }],
-                        },
+                        whalerein_proto::VersionChecks { checks },
                     )),
                     ..Default::default()
                 }

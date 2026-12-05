@@ -151,3 +151,31 @@ async fn pending_pairing_rejects_changed_device_key_and_corrupt_secret() {
         Err(CoreError::Security(_))
     ));
 }
+
+#[tokio::test]
+async fn empty_pairing_state_and_corrupt_receipts_are_explicit() {
+    let directory = tempfile::tempdir().unwrap();
+    let (core, _) = super::super::test_support::core(directory.path());
+    assert!(core.pending_standalone_pairing().unwrap().is_none());
+    assert!(core.pairing_history().unwrap().is_empty());
+    let operation = Core::new_command_id();
+    assert!(!core.has_standalone_pairing_operation(&operation).unwrap());
+    assert!(!core.has_standalone_pairing_operation("bad-id").unwrap());
+    assert!(matches!(
+        core.recover_standalone_pairing(&operation).await,
+        Err(CoreError::NotFound(_))
+    ));
+
+    core.options
+        .secrets
+        .save(&standalone_receipt(&operation), b"not a receipt")
+        .unwrap();
+    let error = core
+        .recover_standalone_pairing(&operation)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        &error,
+        CoreError::Security(message) if message.contains("invalid Standalone pairing receipt")
+    ));
+}

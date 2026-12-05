@@ -971,3 +971,108 @@ mod profile_tests {
         assert!(TransportBudget::from_advertisement(&epoch).is_err());
     }
 }
+
+#[cfg(test)]
+mod representation_validation_tests {
+    use super::*;
+
+    fn reference() -> PayloadReference {
+        PayloadReference {
+            object_id: "a".repeat(32),
+            ciphertext_bytes: 3,
+            sha256: crate::util::sha256(b"abc").to_vec(),
+            ..Default::default()
+        }
+    }
+
+    fn request(kind: RequestKind) -> HostRequest {
+        HostRequest {
+            request_id: "r".into(),
+            relay_version: RELAY_EPOCH_V6,
+            kind: kind as i32,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn internal_notices_and_inline_commands_reject_references() {
+        for kind in [
+            RequestKind::PairingAuthorize,
+            RequestKind::Revocation,
+            RequestKind::HostClients,
+        ] {
+            let mut notice = request(kind);
+            notice.body_reference = Some(reference());
+            assert!(validate_request_representation(&notice).is_err());
+        }
+        let mut command = request(RequestKind::Command);
+        command.body = b"cmd".to_vec();
+        assert!(validate_request_representation(&command).is_err());
+    }
+
+    #[test]
+    fn query_replies_require_one_valid_representation() {
+        let valid = whalerein_proto::HostResult {
+            request_id: "r".into(),
+            relay_version: RELAY_EPOCH_V6,
+            result_body: b"body".to_vec(),
+            ..Default::default()
+        };
+        assert!(validate_host_result_representation(&valid).is_ok());
+        let mut both = valid.clone();
+        both.result_reference = Some(reference());
+        assert!(validate_host_result_representation(&both).is_err());
+        let mut missing_identity = valid.clone();
+        missing_identity.request_id.clear();
+        assert!(validate_host_result_representation(&missing_identity).is_err());
+        let mut bad_reference = valid.clone();
+        bad_reference.result_body.clear();
+        bad_reference.result_reference = Some(reference());
+        assert!(validate_host_result_representation(&bad_reference).is_ok());
+        for mutate in [
+            Box::new(|r: &mut PayloadReference| r.object_id = "z".repeat(32))
+                as Box<dyn Fn(&mut PayloadReference)>,
+            Box::new(|r| r.object_id = "a".repeat(31)),
+            Box::new(|r| {
+                r.sha256.pop();
+            }),
+            Box::new(|r| r.ciphertext_bytes = 0),
+        ] {
+            let mut reference = reference();
+            mutate(&mut reference);
+            let mut result = valid.clone();
+            result.result_body.clear();
+            result.result_reference = Some(reference);
+            assert!(validate_host_result_representation(&result).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn reference_resolution_rejects_invalid_declarations_before_fetch() {
+        let access =
+            crate::access::AccessClient::new(url::Url::parse("http://127.0.0.1:1").unwrap(), None)
+                .unwrap();
+        for mutate in [
+            Box::new(|r: &mut PayloadReference| r.object_id = "z".repeat(32))
+                as Box<dyn Fn(&mut PayloadReference)>,
+            Box::new(|r| {
+                r.sha256.pop();
+            }),
+            Box::new(|r| r.ciphertext_bytes = 1024),
+        ] {
+            let mut reference = reference();
+            mutate(&mut reference);
+            assert!(resolve_reference(&access, &reference, 1).await.is_err());
+        }
+        let envelope = whalerein_proto::EventEnvelope {
+            ciphertext: b"inline".to_vec(),
+            nonce: vec![1; 12],
+            relay_version: RELAY_EPOCH_V6,
+            ..Default::default()
+        };
+        let resolved = resolve_event_envelope(&access, &envelope, 1024)
+            .await
+            .unwrap();
+        assert_eq!(resolved.ciphertext, b"inline");
+    }
+}

@@ -777,3 +777,129 @@ async fn cache_pages_are_local_do_not_touch_the_host_and_are_fenced_on_replaceme
         .unwrap_err();
     assert_eq!(error.code(), "snapshot_required");
 }
+
+#[tokio::test]
+#[allow(clippy::type_complexity)]
+async fn normalized_pages_reject_scope_source_and_continuation_mismatches() {
+    let (_directory, core, _access) = paired().await;
+    let session = key(&core);
+    let valid_page = || whalerein_proto::HistoryPage {
+        session: Some(whalerein_proto::SessionKey {
+            host_id: "host-1".into(),
+            session_id: "session-1".into(),
+        }),
+        source: whalerein_proto::HistorySource::Online as i32,
+        projection_id: "projection".into(),
+        cut_cursor: "cut".into(),
+        complete: true,
+        batch: Some(whalerein_proto::HistoryBatch {
+            from_cursor: "older".into(),
+            to_cursor: "cut".into(),
+            batch_id: "batch".into(),
+            projection_id: "projection".into(),
+            changes: vec![whalerein_proto::MessageUpsert {
+                message: Some(history_message("message-1", "fixture")),
+                ..Default::default()
+            }],
+        }),
+        ..Default::default()
+    };
+    let page = core
+        .normalize_page(&session, &valid_page(), None, 10)
+        .unwrap();
+    assert_eq!(page.projection, "projection");
+    assert_eq!(page.messages.len(), 1);
+    assert!(page.complete);
+    assert!(page.continuation.is_none());
+
+    let cases: Vec<(&str, Box<dyn Fn(&mut whalerein_proto::HistoryPage)>)> = vec![
+        (
+            "security_error",
+            Box::new(|p| {
+                p.session.as_mut().unwrap().host_id = "host-2".into();
+            }),
+        ),
+        ("security_error", Box::new(|p| p.source = 0)),
+        (
+            "security_error",
+            Box::new(|p| {
+                p.source = whalerein_proto::HistorySource::Cache as i32;
+            }),
+        ),
+        ("snapshot_required", Box::new(|p| p.projection_id.clear())),
+        (
+            "snapshot_required",
+            Box::new(|p| p.projection_id = "x".repeat(129)),
+        ),
+        ("security_error", Box::new(|p| p.batch = None)),
+        (
+            "snapshot_required",
+            Box::new(|p| {
+                p.batch.as_mut().unwrap().projection_id = "other".into();
+            }),
+        ),
+        ("security_error", Box::new(|p| p.cut_cursor.clear())),
+        (
+            "security_error",
+            Box::new(|p| p.cut_cursor = "x".repeat(4097)),
+        ),
+    ];
+    for (expected, mutate) in cases {
+        let mut page = valid_page();
+        mutate(&mut page);
+        let error = core.normalize_page(&session, &page, None, 10).unwrap_err();
+        assert_eq!(error.code(), expected, "{error}");
+    }
+    assert!(core
+        .normalize_page(&session, &valid_page(), None, 0)
+        .unwrap_err()
+        .to_string()
+        .contains("exceeded its bound"));
+
+    let mut open = valid_page();
+    open.complete = false;
+    assert!(core
+        .normalize_page(&session, &open, None, 10)
+        .unwrap()
+        .continuation
+        .is_some());
+    let binding = || ContinuationBinding {
+        projection: "projection".into(),
+        cut: "cut".into(),
+        next: "older".into(),
+        source: HistorySource::Online,
+        generation: 0,
+        install: String::new(),
+    };
+    let mut cached_binding = binding();
+    cached_binding.source = HistorySource::Cache;
+    assert_eq!(
+        core.normalize_page(&session, &open, Some(cached_binding), 10)
+            .unwrap_err()
+            .code(),
+        "snapshot_required"
+    );
+    let mut changed_projection = binding();
+    changed_projection.projection = "other".into();
+    assert_eq!(
+        core.normalize_page(&session, &open, Some(changed_projection), 10)
+            .unwrap_err()
+            .code(),
+        "snapshot_required"
+    );
+    let mut changed_cut = binding();
+    changed_cut.cut = "other".into();
+    assert_eq!(
+        core.normalize_page(&session, &open, Some(changed_cut), 10)
+            .unwrap_err()
+            .code(),
+        "snapshot_required"
+    );
+    let no_progress = binding();
+    assert_eq!(
+        core.normalize_page(&session, &open, Some(no_progress), 10)
+            .unwrap_err()
+            .code(),
+        "snapshot_required"
+    );
+}

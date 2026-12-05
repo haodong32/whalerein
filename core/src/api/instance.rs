@@ -921,4 +921,61 @@ mod tests {
         assert!(Core::open(&file, backend.clone()).is_err());
         assert!(backend.is_empty());
     }
+
+    #[test]
+    fn configuration_paths_and_fields_are_validated_before_state_is_written() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = ClientConfig::new(ClientService::Standalone, "state");
+        assert!(matches!(
+            Core::validate_client_config(Path::new(""), &config),
+            Err(CoreError::Config(_))
+        ));
+
+        let path = root.path().join("client.toml");
+        config.version = 2;
+        let error = Core::validate_client_config(&path, &config).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("unsupported configuration version"));
+        config.version = crate::api::instance::VERSION;
+        config.data_dir = PathBuf::new();
+        let error = Core::validate_client_config(&path, &config).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("data_dir must be a nonempty path"));
+
+        config.data_dir = PathBuf::from(".");
+        let nested = root.path().join("state");
+        fs::create_dir_all(&nested).unwrap();
+        let inside = nested.join("client.toml");
+        let error = Core::validate_client_config(&inside, &config).unwrap_err();
+        assert!(error.to_string().contains("data_dir must not contain"));
+        config.data_dir = PathBuf::from("./state");
+        Core::validate_client_config(&inside, &config).unwrap();
+
+        let mut cloud = ClientConfig::new(ClientService::WhaleReinCloud, "state");
+        cloud.cloud_environment = Some(Environment::Production);
+        cloud.cloud_ca_certificate = Some(PathBuf::from("ca.pem"));
+        let error = Core::validate_client_config(&path, &cloud).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("only supported for the local Cloud environment"));
+        cloud.cloud_environment = None;
+        cloud.standalone_ca_certificate = Some(PathBuf::from("ca.pem"));
+        let error = Core::validate_client_config(&path, &cloud).unwrap_err();
+        assert!(error.to_string().contains("requires standalone service"));
+
+        let mut standalone = ClientConfig::new(ClientService::Standalone, "state");
+        standalone.standalone_ca_certificate = Some(PathBuf::new());
+        let error = Core::validate_client_config(&path, &standalone).unwrap_err();
+        assert!(error.to_string().contains("must be a nonempty path"));
+        standalone.standalone_ca_certificate = Some(PathBuf::from("missing-ca.pem"));
+        let error = Core::validate_client_config(&path, &standalone).unwrap_err();
+        assert!(error.to_string().contains("readable PEM CA bundle"));
+        fs::write(root.path().join("bad-ca.pem"), b"not a certificate").unwrap();
+        standalone.standalone_ca_certificate = Some(PathBuf::from("bad-ca.pem"));
+        let error = Core::validate_client_config(&path, &standalone).unwrap_err();
+        assert!(error.to_string().contains("readable PEM CA bundle"));
+        assert!(!root.path().join("client.toml").exists());
+    }
 }

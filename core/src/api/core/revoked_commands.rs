@@ -1051,3 +1051,24 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"sentinel");
     }
 }
+
+#[cfg(test)]
+mod marker_validation_tests {
+    use super::*;
+
+    #[test]
+    fn oversized_or_malformed_markers_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = crate::security::device::ProfileLock::acquire_admission(dir.path()).unwrap();
+        std::fs::write(dir.path().join("admission-revoked"), "x".repeat(65)).unwrap();
+        assert!(marker_in(guard.directory()).is_err());
+        std::fs::write(dir.path().join("admission-revoked"), b"not-a-marker").unwrap();
+        assert!(marker_in(guard.directory()).is_err());
+
+        std::fs::write(dir.path().join("pairing-epoch"), b"not-a-valid-epoch").unwrap();
+        assert!(pairing_epoch_in(guard.directory()).is_err());
+        std::fs::remove_file(dir.path().join("pairing-epoch")).unwrap();
+        std::fs::create_dir(dir.path().join("pairing-epoch")).unwrap();
+        assert!(pairing_epoch_in(guard.directory()).is_err());
+    }
+}

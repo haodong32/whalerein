@@ -1639,3 +1639,34 @@ mod recovery_tests {
         assert!(!directory.path().join("cache.sqlite3.quarantine").exists());
     }
 }
+
+#[cfg(test)]
+mod storage_error_tests {
+    use super::*;
+
+    #[test]
+    fn cache_errors_and_quarantine_paths_are_explicit() {
+        assert!(matches!(
+            CacheError::from(rusqlite::Error::QueryReturnedNoRows),
+            CacheError::Database
+        ));
+        let cache = Cache::open_in_memory([1; 32]).unwrap();
+        assert_eq!(format!("{cache:?}"), "Cache(..)");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.sqlite3");
+        assert!(matches!(Cache::quarantine(&path), Err(CacheError::Missing)));
+        std::fs::write(&path, b"database").unwrap();
+        Cache::quarantine(&path).unwrap();
+        assert!(dir.path().join("cache.sqlite3.quarantine").is_file());
+        assert!(!path.exists());
+
+        std::fs::write(&path, b"database").unwrap();
+        std::fs::write(dir.path().join("cache.sqlite3.quarantine"), b"old").unwrap();
+        Cache::quarantine(&path).unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("cache.sqlite3.quarantine")).unwrap(),
+            b"database"
+        );
+    }
+}
