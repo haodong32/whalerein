@@ -143,6 +143,7 @@ fn has_codex_client(terminal_only: bool) -> bool {
     }
 }
 
+#[cfg(unix)]
 fn is_client_command(executable: &str, command: &str) -> bool {
     let desktop = executable.contains("/ChatGPT.app/Contents/Resources/codex-cli/");
     let command = command.trim();
@@ -348,6 +349,7 @@ mod tests {
         assert!(!custom.cli_command.contains("daemon start"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn restart_detection_counts_cli_and_desktop_but_not_shared_daemons() {
         let desktop = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex";
