@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import tomllib
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -19,6 +20,16 @@ MANIFESTS = {
     "kotlin": "build.gradle.kts",
 }
 
+TEST_PLATFORMS = ("linux", "macos", "windows")
+
+
+def current_platform() -> str:
+    if sys.platform == "win32":
+        return "windows"
+    if sys.platform == "darwin":
+        return "macos"
+    return "linux"
+
 
 @dataclass(frozen=True)
 class Project:
@@ -32,6 +43,7 @@ class Project:
     sources: tuple[str, ...] = ()
     binary: str = ""
     coverage_source: str = ""
+    test_platforms: tuple[str, ...] = ()
 
     @property
     def rel(self) -> str:
@@ -43,6 +55,8 @@ class Project:
             # The standalone state build compiles Kotlin and runs JUnit. It has
             # no formatter or packaging step, and coverage is not measured.
             return ["check", "test"]
+        if self.test_platforms and current_platform() not in self.test_platforms:
+            return ["fmt", "check"] + ([] if self.kind == "python" else ["build"])
         if self.kind == "node":
             scripts = json.loads(self.manifest.read_text()).get("scripts", {})
             return [
@@ -110,6 +124,11 @@ def load_projects(root: Path) -> list[Project]:
                 raise ValueError("invalid source directories")
             if kind == "python" and not entry.get("coverage_source"):
                 raise ValueError("Python projects require coverage_source")
+            test_platforms = entry.get("test_platforms", [])
+            if not isinstance(test_platforms, list) or any(
+                platform not in TEST_PLATFORMS for platform in test_platforms
+            ):
+                raise ValueError("invalid test platforms")
             projects.append(
                 Project(
                     name,
@@ -122,6 +141,7 @@ def load_projects(root: Path) -> list[Project]:
                     tuple(sources),
                     entry.get("binary", ""),
                     entry.get("coverage_source", ""),
+                    tuple(test_platforms),
                 )
             )
             identities.add(identity)

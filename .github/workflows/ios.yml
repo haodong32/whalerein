@@ -209,10 +209,11 @@ jobs:
   integration:
     name: iOS stack integration
     needs: changes
-    if: needs.changes.outputs.integration == 'true'
-    # The fixture stack runs Docker, Go, Node and pnpm next to Xcode. Hosted
-    # macOS runners do not provide a Docker daemon, so the repository defines
-    # WHALEREIN_IOS_STACK_RUNNER for a self-hosted macOS runner with Docker.
+    # The fixture stack needs a Docker daemon, which hosted macOS runners do
+    # not provide. Run only when the repository defines the self-hosted macOS
+    # runner; otherwise the gate records an unavailable prerequisite instead of
+    # a red nightly.
+    if: needs.changes.outputs.integration == 'true' && vars.WHALEREIN_IOS_STACK_RUNNER != ''
     runs-on: ${{ vars.WHALEREIN_IOS_STACK_RUNNER || 'macos-15' }}
     timeout-minutes: 120
     env:
@@ -295,6 +296,7 @@ jobs:
           NATIVE_RESULT: ${{ needs.native.result }}
           INTEGRATION_REQUIRED: ${{ needs.changes.outputs.integration }}
           INTEGRATION_RESULT: ${{ needs.integration.result }}
+          INTEGRATION_RUNNER: ${{ vars.WHALEREIN_IOS_STACK_RUNNER }}
           ARCHITECTURE_RESULT: ${{ needs.architecture.result }}
         run: |
           set -euo pipefail
@@ -306,7 +308,14 @@ jobs:
             *) exit 1 ;;
           esac
           case "$INTEGRATION_REQUIRED" in
-            true) test "$INTEGRATION_RESULT" = success ;;
+            true)
+              if [ -n "$INTEGRATION_RUNNER" ]; then
+                test "$INTEGRATION_RESULT" = success
+              else
+                test "$INTEGRATION_RESULT" = skipped
+                echo "::notice::iOS stack integration needs WHALEREIN_IOS_STACK_RUNNER with a Docker-capable macOS runner."
+              fi
+              ;;
             false) test "$INTEGRATION_RESULT" = skipped ;;
             *) exit 1 ;;
           esac

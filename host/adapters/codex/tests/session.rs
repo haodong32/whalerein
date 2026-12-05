@@ -1,5 +1,8 @@
 //! AC-14/AC-15 session, history and turn behavior against a fake App Server.
 
+// The fake App Server binds a Unix socket, so these cases run on unix only.
+#![cfg(unix)]
+
 mod support;
 
 use std::sync::Arc;

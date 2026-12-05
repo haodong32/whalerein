@@ -21,6 +21,7 @@ pub(crate) enum Client {
     Desktop,
 }
 
+#[cfg(target_os = "macos")]
 const DESKTOP_APP: &str = "/Applications/ChatGPT.app";
 const DESKTOP_BINARY: &str =
     "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex";

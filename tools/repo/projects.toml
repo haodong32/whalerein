@@ -61,6 +61,9 @@ id = "hub-codex"
 depends_on = ["hub", "adapter-jsonrpc"]
 path = "host/adapters/codex"
 kind = "rust"
+# The connector's test doubles speak WebSocket over a Unix socket, so the
+# cases have no Windows counterpart; Windows still checks and builds the crate.
+test_platforms = ["linux", "macos"]
 
 [[projects]]
 id = "dsh-app-server"

@@ -60,6 +60,29 @@ def test_registry_exact_ids_and_capabilities(registry):
     assert projects[-1].as_dict()["operations"] == ["fmt", "check", "test"]
 
 
+def test_registry_hides_tests_on_other_platforms(registry, monkeypatch):
+    path = registry / "tools/repo/projects.toml"
+    path.write_text(
+        path.read_text().replace(
+            'id = "core"\npath = "core"\nkind = "rust"',
+            'id = "core"\npath = "core"\nkind = "rust"\ntest_platforms = ["linux"]',
+        )
+    )
+    monkeypatch.setattr("repo.projects.current_platform", lambda: "windows")
+    assert load_projects(registry)[0].capabilities == ["fmt", "check", "build"]
+    monkeypatch.setattr("repo.projects.current_platform", lambda: "linux")
+    assert load_projects(registry)[0].capabilities == ["fmt", "check", "test", "build"]
+
+
+def test_registry_rejects_unknown_test_platform(registry):
+    path = registry / "tools/repo/projects.toml"
+    path.write_text(
+        path.read_text().replace('kind = "go"', 'kind = "go"\ntest_platforms = ["plan9"]')
+    )
+    with pytest.raises(RepoError):
+        load_projects(registry)
+
+
 @pytest.mark.parametrize(
     "change",
     [
