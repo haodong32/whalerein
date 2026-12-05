@@ -1,6 +1,5 @@
 //! Non-secret service settings and environment-scoped broker provisioning.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -400,6 +399,7 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 #[cfg(unix)]
 fn write_and_rename(temporary: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     let mut options = std::fs::OpenOptions::new();
