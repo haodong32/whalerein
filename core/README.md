@@ -57,6 +57,6 @@ The `test-support` feature exposes a fake Access/host fixture for integration
 tests. It is not enabled by default.
 
 The separate `protocol-testing` feature exports low-level crypto and MQTT
-drivers through `testing`. It is used by `tools/noise-peer` and the
-`mqtt_transport_driver` example, not by client applications. The example requires
+drivers through `testing`. It is used by the `mqtt_transport_driver` example,
+not by client applications. The example requires
 this feature explicitly.
