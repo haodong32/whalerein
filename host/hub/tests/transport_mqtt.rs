@@ -1,6 +1,6 @@
 //! End-to-end MQTT plumbing against a local Mosquitto broker.
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -19,7 +19,6 @@ use whalerein_proto::{HostReady, HostRequest, HostResult, RequestKind};
 struct Broker {
     child: Child,
     port: u16,
-    _config: tempfile::TempDir,
 }
 
 impl Drop for Broker {
@@ -40,24 +39,14 @@ fn free_port() -> u16 {
 fn start_broker() -> Broker {
     for attempt in 1..=3 {
         let port = free_port();
-        let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("mosquitto.conf");
-        let mut file = std::fs::File::create(&config).unwrap();
-        writeln!(file, "listener {port} 127.0.0.1").unwrap();
-        writeln!(file, "allow_anonymous true").unwrap();
-        writeln!(file, "persistence false").unwrap();
-        drop(file);
+        // Mosquitto 2.x uses loopback-only mode without a configuration file.
         let child = Command::new("mosquitto")
-            .arg("-c")
-            .arg(&config)
+            .arg("-p")
+            .arg(port.to_string())
             .stderr(Stdio::piped())
             .spawn()
             .expect("mosquitto");
-        let mut broker = Broker {
-            child,
-            port,
-            _config: dir,
-        };
+        let mut broker = Broker { child, port };
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let Some(status) = broker.child.try_wait().unwrap() {
