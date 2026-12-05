@@ -127,7 +127,7 @@ def changed_paths(root: Path, base: str, head: str) -> list[str]:
 
 def native_plan(root: Path, paths: list[str]) -> dict:
     # Mobile bindings are exercised on Linux and by the iOS build; the native
-    # jobs target Core/CLI/proto/noise-peer instead.
+    # jobs target Core/CLI/proto instead.
     bindings = {"mobile-bindings"}
     rust = [
         identity

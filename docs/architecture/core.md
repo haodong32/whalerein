@@ -31,7 +31,7 @@ Core enums; the versioned wire enums are converted at the protocol boundary.
 | `api` | Pairing, commands and the typed session-observation interface; one overall deadline. |
 | `observation` | One private observation owner: profile lease, transport pump, independent Conversation and Questions reconciliation. |
 | `runtime` | Channels, connection state and reconnect policy. |
-| `security`, `pairing` | Persistent device identity, Noise and authenticated payloads. |
+| `security`, `pairing` | Persistent device identity, SIGMA-I handshakes and authenticated payloads. |
 | `commands` | Idempotent submission/result recovery and command projection writes. |
 | `sync` | Typed payload/scope validation and committed-view/cursor writes. |
 | `conversation` | Bounded provisional Attempts, typed blocks, one tool activity per call, order, resets and final-message precedence. |

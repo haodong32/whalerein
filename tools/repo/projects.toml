@@ -29,13 +29,6 @@ path = "apps/mobile-bindings"
 kind = "rust"
 role = "bindings"
 
-[[projects]]
-id = "noise-peer"
-depends_on = ["core", "crypto"]
-path = "tools/noise-peer"
-kind = "rust"
-role = "tool"
-
 # The Android JVM state module is a standalone JDK-only Gradle build. It never
 # configures an Android plugin, so ordinary PR checks need no Android SDK, NDK
 # or device. Android instrumentation suites are explicit `./repo test` targets,

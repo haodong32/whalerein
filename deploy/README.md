@@ -442,7 +442,7 @@ Build every artifact below from one release revision:
 - Mosquitto image and WhaleRein plugin (`deploy/docker/mosquitto.Dockerfile`,
   `deploy/mosquitto/`), including the epoch-6 control, query and direct-preview
   topic policy;
-- shared Host runtime and DSH adapter (`host/runtime`, `host/dsh`);
+- shared Host runtime and DSH adapter (`host/hub`, `host/adapters/dsh`);
 - Core library and CLI (`core`, `apps/cli`);
 - mobile bindings and any shipped iOS build (`apps/mobile-bindings`,
   `apps/ios`);
@@ -630,7 +630,7 @@ administrator, Host provisioning, broker and callback credentials using a secret
 manager or `openssl rand -hex 32`. Store them outside Git, protect the configuration
 files, configure TLS and replace the matching broker and Access credentials.
 The Host provisioning credential authorizes first registration in this local
-installation. Confirm the Host's Noise fingerprint when pairing each client.
+installation. Confirm the Host's identity fingerprint when pairing each client.
 
 If a FINISH response is lost, keep the same client data directory and SecretStore
 and run `whalerein operation recover <id>` before `pairing.claim_ttl` expires. This never needs

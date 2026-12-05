@@ -3068,18 +3068,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "noise-peer"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "getrandom 0.3.4",
- "hex",
- "whalerein-core",
- "whalerein-crypto",
- "zeroize",
-]
-
-[[package]]
 name = "nom"
 version = "7.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6424,7 +6412,6 @@ dependencies = [
  "clap",
  "hex",
  "libc",
- "rumqttc",
  "serde",
  "serde_json",
  "tempfile",
@@ -6443,7 +6430,6 @@ dependencies = [
  "fs4",
  "getrandom 0.3.4",
  "hex",
- "hkdf",
  "hmac",
  "keyring",
  "libc",

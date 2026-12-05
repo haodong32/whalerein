@@ -38,8 +38,4 @@ pub mod history;
 #[cfg(feature = "protocol-testing")]
 pub mod testing {
     pub use crate::access::{DeviceMqttClient, MqttConnectionEvent, MqttSettings};
-    pub use crate::security::channel::{
-        decode_nonce, encode_nonce, open_with_key, seal_with_key, ChannelKeys, SecureChannel,
-    };
-    pub use crate::security::{fingerprint, HandshakeSession, StaticIdentity};
 }

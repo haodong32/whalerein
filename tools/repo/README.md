@@ -82,7 +82,7 @@ all affected projects except the Android-only state project. Missing history
 fails selection rather than silently skipping.
 
 `projects.toml` remains the project inventory. Its `depends_on` relationships
-expand affected consumers: Core changes include CLI and noise-peer; Hub
+expand affected consumers: Core changes include CLI; Hub
 changes include `hub-codex`, `hub-dsh`, and `hub-app`; `dsh-app-server` changes
 include `hub-dsh` and `hub-app`. Rust/Node root manifests and lockfiles select their ecosystem;
 protocol, fixtures, shared tooling, workflow, deployment and integration changes

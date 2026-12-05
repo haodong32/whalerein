@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[3]
         (["docs/testing.md", "README.md", ".local-docs/acceptance/result"], set()),
         (["apps/ios/WhaleRein/App/WhaleReinApp.swift"], set()),
         (["tools/ios-stack/ios_stack.py"], set()),
-        (["core/src/api.rs"], {"core", "cli", "noise-peer", "mobile-bindings"}),
+        (["core/src/api.rs"], {"core", "cli", "mobile-bindings"}),
         (["apps/cli/src/main.rs"], {"cli"}),
         (["apps/mobile-bindings/src/lib.rs"], {"mobile-bindings"}),
         (
@@ -29,7 +29,6 @@ ROOT = Path(__file__).resolve().parents[3]
                 "core",
                 "cli",
                 "mobile-bindings",
-                "noise-peer",
                 "hub",
                 "hub-codex",
                 "hub-dsh",
@@ -46,7 +45,7 @@ ROOT = Path(__file__).resolve().parents[3]
         (["go.sum"], {"access"}),
         (
             ["contracts/client-environment/catalog.json"],
-            {"core", "cli", "noise-peer", "mobile-bindings"},
+            {"core", "cli", "mobile-bindings"},
         ),
         (
             ["Cargo.lock"],
@@ -56,7 +55,6 @@ ROOT = Path(__file__).resolve().parents[3]
                 "core",
                 "cli",
                 "proto",
-                "noise-peer",
                 "mobile-bindings",
                 "hub",
                 "hub-codex",
@@ -268,7 +266,6 @@ def test_shared_and_unknown_inputs_select_every_project(path):
         "hub-dsh",
         "hub-ui",
         "mobile-bindings",
-        "noise-peer",
         "proto",
         "repo",
         "ui",
@@ -329,7 +326,6 @@ def test_native_commands_follow_the_affected_selection():
     commands = ci.native_commands(ROOT, matrix)
     assert ["cargo", "test", "--package", "whalerein-core"] in commands
     assert ["cargo", "test", "--package", "whalerein-cli"] in commands
-    assert ["cargo", "test", "--package", "noise-peer"] in commands
     assert ["cargo", "test", "--package", "whalerein-mobile"] in commands
     assert [
         "go",
@@ -386,7 +382,7 @@ def test_cli_native_passes_the_selected_matrix(monkeypatch):
 def test_native_plan_schedules_matching_rust_consumers_on_both_systems():
     jobs = ci.native_plan(ROOT, ["core/src/api.rs"])["include"]
     assert {job["os"] for job in jobs} == {"macos-26", "windows-2025"}
-    assert all(set(job["projects"]) == {"core", "cli", "noise-peer"} for job in jobs)
+    assert all(set(job["projects"]) == {"core", "cli"} for job in jobs)
     assert ci.native_plan(ROOT, ["packages/ui/src/index.ts"]) == {"include": []}
     assert ci.native_plan(ROOT, ["docs/testing.md"]) == {"include": []}
     assert all(
