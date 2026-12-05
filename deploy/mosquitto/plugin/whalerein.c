@@ -1770,6 +1770,14 @@ static int message_in_callback(int event, void *event_data, void *userdata)
 		pthread_mutex_unlock(&lock);
 		return MOSQ_ERR_ACL_DENIED;
 	}
+	/* Relay topics carry one live message. A retained PUBLISH would make the
+	 * broker replay a query/result/event to a future subscriber and outlive
+	 * the connection that sent it, so it is never part of the contract. */
+	if (ed->retain) {
+		mosquitto_log_printf(MOSQ_LOG_WARNING, "whalerein: retained relay publish from %s", client_id);
+		pthread_mutex_unlock(&lock);
+		return MOSQ_ERR_ACL_DENIED;
+	}
 	connection_ref(client, ref, sizeof(ref));
 	if (mosquitto_property_add_string_pair(&ed->properties, MQTT_PROP_USER_PROPERTY,
 					       PROP_CONNECTION, ref) != MOSQ_ERR_SUCCESS) {

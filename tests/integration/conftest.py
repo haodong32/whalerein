@@ -196,6 +196,7 @@ class Broker:
                 "set_tcp_nodelay true",
                 "allow_anonymous false",
                 "persistence false",
+                "retain_available false",
                 "max_packet_size 1048576",
                 "log_dest stdout",
                 "log_type error",
