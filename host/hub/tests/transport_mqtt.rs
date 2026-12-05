@@ -1,7 +1,7 @@
 //! End-to-end MQTT plumbing against a local Mosquitto broker.
 
 use std::io::Write;
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +14,7 @@ use whalerein_hub::transport::crypto::HostIdentity;
 use whalerein_hub::transport::mqtt::{self, MqttConfig};
 use whalerein_hub::transport::router::{HostRouter, RELAY_VERSION};
 use whalerein_hub::{AuthorityId, Hub, HubConfig, ServiceMode};
-use whalerein_proto::{HostRequest, HostResult, RequestKind};
+use whalerein_proto::{HostReady, HostRequest, HostResult, RequestKind};
 
 struct Broker {
     child: Child,
@@ -50,14 +50,14 @@ fn start_broker() -> Broker {
         .arg(&config)
         .spawn()
         .expect("mosquitto");
-    std::mem::forget(dir);
+    let broker = Broker { child, port };
     for _ in 0..100 {
-        if TcpListener::bind(("127.0.0.1", port)).is_err() {
-            break;
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return broker;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    Broker { child, port }
+    panic!("Mosquitto did not start listening");
 }
 
 async fn next_result(
@@ -101,8 +101,6 @@ async fn host_publishes_ready_and_answers_over_mqtt() {
         keep_alive: Duration::from_secs(5),
         tls: None,
     };
-    let task = tokio::spawn(mqtt::run(Arc::new(router), config, shutdown_rx));
-
     let mut options = MqttOptions::new("device-test", "127.0.0.1", broker.port);
     options.set_keep_alive(Duration::from_secs(5));
     let (client, mut eventloop) = AsyncClient::new(options, 16);
@@ -110,7 +108,27 @@ async fn host_publishes_ready_and_answers_over_mqtt() {
         .subscribe("whalerein/v1/h/host-1/result", QoS::AtLeastOnce)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Event::Incoming(Incoming::SubAck(ack)) = eventloop.poll().await.unwrap() {
+                assert_eq!(
+                    ack.return_codes,
+                    vec![rumqttc::v5::mqttbytes::v5::SubscribeReasonCode::Success(
+                        QoS::AtLeastOnce
+                    )]
+                );
+                break;
+            }
+        }
+    })
+    .await
+    .expect("result subscription");
+
+    let task = tokio::spawn(mqtt::run(Arc::new(router), config, shutdown_rx));
+    let announcement = next_result(&mut eventloop, "").await.expect("HostReady");
+    let ready = HostReady::decode(announcement.result_body.as_slice()).unwrap();
+    assert_eq!(ready.host_id, "host-1");
+    assert!(ready.receive.is_some());
 
     let request = HostRequest {
         request_id: "mqtt-1".into(),
