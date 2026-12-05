@@ -6,7 +6,7 @@ use super::*;
 async fn attachment_open_stages_one_encrypted_object() {
     use crate::synthetic::{session as synthetic_session, SyntheticAdapter, SyntheticInstanceSpec};
     use crate::StoreKind;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     let dir = tempfile::tempdir().unwrap();
     let hub = Hub::open(HubConfig::new(dir.path().join("hub"))).unwrap();
@@ -71,9 +71,10 @@ async fn attachment_open_stages_one_encrypted_object() {
         let mut requests = Vec::new();
         for index in 0..4 {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buffer = vec![0u8; 65536];
-            let read = stream.read(&mut buffer).await.unwrap();
-            requests.push(String::from_utf8_lossy(&buffer[..read]).to_string());
+            let request = read_http_request(&mut stream)
+                .await
+                .expect("complete request");
+            requests.push(String::from_utf8_lossy(&request).into_owned());
             let response = match index {
                 0 => {
                     let body = r#"{"objectId":"0123456789abcdef0123456789abcdef","ownerNodeId":"access","uploadPath":"/v1/relay/objects/0123456789abcdef0123456789abcdef","maxBytes":5,"expiresAtUnixMs":"99"}"#;
@@ -508,9 +509,10 @@ async fn serve_recorded_attachment_access(
         let mut requests = Vec::new();
         for index in 0..count {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buffer = vec![0u8; 65536];
-            let read = stream.read(&mut buffer).await.unwrap();
-            requests.push(String::from_utf8_lossy(&buffer[..read]).to_string());
+            let request = read_http_request(&mut stream)
+                .await
+                .expect("complete request");
+            requests.push(String::from_utf8_lossy(&request).into_owned());
             stream
                 .write_all(attachment_access_response(index).as_bytes())
                 .await
@@ -612,8 +614,9 @@ async fn serve_counting_attachment_access(
                 return;
             };
             let index = accepted.fetch_add(1, Ordering::SeqCst);
-            let mut buffer = vec![0u8; 65536];
-            let _ = stream.read(&mut buffer).await;
+            if read_http_request(&mut stream).await.is_none() {
+                return;
+            }
             tokio::time::sleep(delay).await;
             if stream
                 .write_all(attachment_access_response(index).as_bytes())
@@ -2831,7 +2834,7 @@ async fn an_undecodable_cached_attachment_metadata_is_evicted_and_reuploaded() {
 
 #[tokio::test]
 async fn a_rejected_attachment_upload_is_unavailable() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     let fixture = attachment_fixture().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2839,8 +2842,9 @@ async fn a_rejected_attachment_upload_is_unavailable() {
     let server = tokio::spawn(async move {
         for _ in 0..2 {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buffer = vec![0u8; 65536];
-            let _ = stream.read(&mut buffer).await.unwrap();
+            read_http_request(&mut stream)
+                .await
+                .expect("complete request");
             stream
                 .write_all(
                     b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",

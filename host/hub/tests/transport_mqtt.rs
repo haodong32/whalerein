@@ -1,10 +1,10 @@
 //! End-to-end MQTT plumbing against a local Mosquitto broker.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use prost::Message as _;
 use rumqttc::v5::mqttbytes::QoS;
@@ -19,6 +19,7 @@ use whalerein_proto::{HostReady, HostRequest, HostResult, RequestKind};
 struct Broker {
     child: Child,
     port: u16,
+    _config: tempfile::TempDir,
 }
 
 impl Drop for Broker {
@@ -37,27 +38,54 @@ fn free_port() -> u16 {
 }
 
 fn start_broker() -> Broker {
-    let port = free_port();
-    let dir = tempfile::tempdir().unwrap();
-    let config = dir.path().join("mosquitto.conf");
-    let mut file = std::fs::File::create(&config).unwrap();
-    writeln!(file, "listener {port} 127.0.0.1").unwrap();
-    writeln!(file, "allow_anonymous true").unwrap();
-    writeln!(file, "persistence false").unwrap();
-    drop(file);
-    let child = Command::new("mosquitto")
-        .arg("-c")
-        .arg(&config)
-        .spawn()
-        .expect("mosquitto");
-    let broker = Broker { child, port };
-    for _ in 0..100 {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return broker;
+    for attempt in 1..=3 {
+        let port = free_port();
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("mosquitto.conf");
+        let mut file = std::fs::File::create(&config).unwrap();
+        writeln!(file, "listener {port} 127.0.0.1").unwrap();
+        writeln!(file, "allow_anonymous true").unwrap();
+        writeln!(file, "persistence false").unwrap();
+        drop(file);
+        let child = Command::new("mosquitto")
+            .arg("-c")
+            .arg(&config)
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("mosquitto");
+        let mut broker = Broker {
+            child,
+            port,
+            _config: dir,
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = broker.child.try_wait().unwrap() {
+                let mut log = String::new();
+                broker
+                    .child
+                    .stderr
+                    .take()
+                    .unwrap()
+                    .read_to_string(&mut log)
+                    .unwrap();
+                // The OS can assign the port to another process before Mosquitto binds.
+                if attempt < 3 && log.contains("Address already in use") {
+                    break;
+                }
+                panic!("Mosquitto exited before listening ({status}): {log}");
+            }
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                return broker;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Mosquitto did not open port {port}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
         }
-        std::thread::sleep(Duration::from_millis(20));
     }
-    panic!("Mosquitto did not start listening");
+    unreachable!("the final broker startup attempt reports its error");
 }
 
 async fn next_result(
