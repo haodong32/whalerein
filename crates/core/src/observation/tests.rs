@@ -1479,34 +1479,85 @@ async fn session_observation_rejects_a_previous_relay_epoch_on_each_inbound_lane
 }
 
 #[tokio::test]
-async fn mqtt_query_replies_require_valid_metadata_and_a_live_deadline() {
+async fn mqtt_messages_require_valid_frames_and_reply_metadata() {
     use crate::access::mqtt::{DeviceMqttClient, MqttSettings, TARGET_PROPERTY};
     use crate::access::transport::RELAY_EPOCH_V6;
     use crate::access::AccessErrorKind;
     use rumqttc::v5::mqttbytes::v5::PublishProperties;
 
-    for (properties, refusal) in [
+    let reply_id = bytes::Bytes::from_static(b"query-1");
+    let reply = whalerein_proto::HostResult {
+        request_id: "query-1".into(),
+        relay_version: RELAY_EPOCH_V6,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let event = EventEnvelope {
+        relay_version: RELAY_EPOCH_V6,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let notice = whalerein_proto::RequestStateNotice {
+        relay_version: RELAY_EPOCH_V6,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let undecodable = vec![0xff];
+    for (lane, payload, properties, refusal) in [
         (
-            PublishProperties {
+            "event",
+            undecodable.clone(),
+            None,
+            Some("invalid MQTT event envelope"),
+        ),
+        (
+            "event",
+            event.clone(),
+            None,
+            Some("invalid MQTT event envelope"),
+        ),
+        (
+            "live",
+            undecodable.clone(),
+            None,
+            Some("invalid MQTT live envelope"),
+        ),
+        ("live", event, None, Some("invalid MQTT live envelope")),
+        (
+            "notice",
+            undecodable.clone(),
+            None,
+            Some("invalid MQTT result notice"),
+        ),
+        ("notice", notice, None, Some("invalid MQTT result notice")),
+        ("reply", undecodable, None, Some("invalid MQTT query reply")),
+        (
+            "reply",
+            reply.clone(),
+            Some(PublishProperties {
                 correlation_data: Some(bytes::Bytes::from_static(b"wrong")),
                 ..Default::default()
-            },
+            }),
             Some("MQTT query reply correlation does not match its request"),
         ),
         (
-            PublishProperties {
-                correlation_data: Some(bytes::Bytes::from_static(b"query-1")),
+            "reply",
+            reply.clone(),
+            Some(PublishProperties {
+                correlation_data: Some(reply_id.clone()),
                 response_topic: Some("unexpected-response".into()),
                 ..Default::default()
-            },
+            }),
             Some("MQTT query reply must not carry a response topic"),
         ),
         (
-            PublishProperties {
-                correlation_data: Some(bytes::Bytes::from_static(b"query-1")),
+            "reply",
+            reply.clone(),
+            Some(PublishProperties {
+                correlation_data: Some(reply_id.clone()),
                 message_expiry_interval: Some(0),
                 ..Default::default()
-            },
+            }),
             None,
         ),
     ] {
@@ -1514,31 +1565,23 @@ async fn mqtt_query_replies_require_valid_metadata_and_a_live_deadline() {
         let settings =
             MqttSettings::parse(&format!("mqtt://{}", listener.local_addr().unwrap())).unwrap();
         let client = DeviceMqttClient::new(settings, "host", "device", "fixture");
-        let topic = client.reply_topic();
+        let topic = format!("whalerein/v1/h/host/d/device/{lane}");
+        let current_reply = reply.clone();
+        let current_id = reply_id.clone();
         let peer = tokio::spawn(async move {
             let mut socket = subscribe(&listener).await;
-            let reply = whalerein_proto::HostResult {
-                request_id: "query-1".into(),
-                relay_version: RELAY_EPOCH_V6,
-                ..Default::default()
-            };
             let mut bytes = BytesMut::new();
-            Publish::new(
-                &topic,
-                QoS::AtMostOnce,
-                reply.encode_to_vec(),
-                Some(properties),
-            )
-            .write(&mut bytes)
-            .unwrap();
+            Publish::new(&topic, QoS::AtMostOnce, payload, properties)
+                .write(&mut bytes)
+                .unwrap();
             if refusal.is_none() {
                 let current = PublishProperties {
-                    correlation_data: Some(bytes::Bytes::from_static(b"query-1")),
+                    correlation_data: Some(current_id),
                     message_expiry_interval: Some(1),
                     user_properties: vec![(TARGET_PROPERTY.into(), "current".into())],
                     ..Default::default()
                 };
-                Publish::new(topic, QoS::AtMostOnce, reply.encode_to_vec(), Some(current))
+                Publish::new(topic, QoS::AtMostOnce, current_reply, Some(current))
                     .write(&mut bytes)
                     .unwrap();
             }
@@ -1566,7 +1609,7 @@ async fn mqtt_query_replies_require_valid_metadata_and_a_live_deadline() {
         .expect("MQTT test peer did not complete");
 
         if let Some(message) = refusal {
-            let error = result.expect_err("malformed reply must end the connection");
+            let error = result.expect_err("malformed frame must end the connection");
             assert_eq!(error.kind, AccessErrorKind::Protocol);
             assert_eq!(error.message, message);
         } else {
