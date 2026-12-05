@@ -1520,3 +1520,59 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    #[test]
+    fn delivery_modes_map_onto_the_wire_modes() {
+        use whalerein_core::api::DeliveryMode;
+        assert_eq!(
+            DeliveryMode::from(Delivery::StartIfIdle),
+            DeliveryMode::StartIfIdle
+        );
+        assert_eq!(
+            DeliveryMode::from(Delivery::EnqueueAfterRun),
+            DeliveryMode::EnqueueAfterRun
+        );
+        assert_eq!(DeliveryMode::from(Delivery::Steer), DeliveryMode::Steer);
+    }
+
+    #[test]
+    fn login_environments_map_onto_the_core_environments() {
+        use whalerein_core::api::Environment;
+        assert_eq!(
+            Environment::from(LoginEnvironment::Production),
+            Environment::Production
+        );
+        assert_eq!(
+            Environment::from(LoginEnvironment::Staging),
+            Environment::Staging
+        );
+        assert_eq!(
+            Environment::from(LoginEnvironment::Local),
+            Environment::Local
+        );
+    }
+
+    #[test]
+    fn cloud_account_subcommands_keep_their_stable_names() {
+        for (args, name) in [
+            (vec!["whalerein", "account", "sessions"], "account.sessions"),
+            (
+                vec!["whalerein", "account", "revoke-session", "s-1"],
+                "account.revoke-session",
+            ),
+            (
+                vec!["whalerein", "account", "revoke-all-sessions"],
+                "account.revoke-all-sessions",
+            ),
+        ] {
+            let cli = Cli::try_parse_from(args).expect("fixture arguments parse");
+            let (command, host) = cli.into_command();
+            assert_eq!(command.name(), name);
+            assert!(host.is_none());
+        }
+    }
+}
