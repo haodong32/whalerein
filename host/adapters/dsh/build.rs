@@ -1,7 +1,7 @@
 use std::fs;
 
 fn main() {
-    let path = "../../../packages/dsh-app-server/package.json";
+    let path = "../../../host/plugins/dsh-app-server/package.json";
     println!("cargo:rerun-if-changed={path}");
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(path).expect("read the DSH App Server manifest"))

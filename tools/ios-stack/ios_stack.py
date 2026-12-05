@@ -53,7 +53,7 @@ CURRENT_DIR = DATA_DIR / "current"
 RUN_MARKER_ARG = "--ios-stack-run"
 
 ACCESS_BIN = BIN_DIR / "whalerein-access"
-ACCESS_SOURCE = "access/cmd/server"
+ACCESS_SOURCE = "services/access/cmd/server"
 
 MOSQUITTO_IMAGE = os.environ.get("WHALEREIN_IOS_BROKER_IMAGE", "whalerein-mosquitto:local")
 MOSQUITTO_DOCKERFILE = ROOT / "deploy" / "docker" / "mosquitto.Dockerfile"

@@ -15,8 +15,9 @@ on:
       - main
     paths:
       - "apps/ios/**"
-      - "apps/mobile-bindings/**"
-      - "core/**"
+      - "crates/mobile-bindings/**"
+      - "crates/core/**"
+      - "crates/crypto/**"
       - "proto/**"
       - "Cargo.toml"
       - "Cargo.lock"

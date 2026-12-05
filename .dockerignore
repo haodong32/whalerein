@@ -18,4 +18,4 @@ tools/repo/.venv
 **/.ruff_cache
 .local-docs
 AGENTS.md
-access/config.yaml
+services/access/config.yaml

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Adds a Mac Catalyst slice to the generated WhaleReinMobile XCFramework.
 #
-# The shared apps/mobile-bindings/scripts/build-xcframework.sh invocation
+# The shared crates/mobile-bindings/scripts/build-xcframework.sh invocation
 # documented for iOS produces device and Simulator slices only. Mac Catalyst
 # needs a fourth slice built for the Rust aarch64-apple-ios-macabi target.
 # This script rebuilds only that slice, reuses the generated Swift binding and
@@ -34,7 +34,7 @@ WORK_DIR="${REPO_ROOT}/target/ios-catalyst-slice"
 
 if [[ ! -d "${XCFRAMEWORK}" ]]; then
   echo "error: ${XCFRAMEWORK} is missing" >&2
-  echo "error: run: bash apps/mobile-bindings/scripts/build-xcframework.sh" >&2
+  echo "error: run: bash crates/mobile-bindings/scripts/build-xcframework.sh" >&2
   exit 1
 fi
 if [[ "${PROFILE}" == "release" ]]; then
@@ -58,7 +58,7 @@ SIM_FRAMEWORK=$(find "${XCFRAMEWORK}" -maxdepth 2 -type d -name "${FRAMEWORK_NAM
   -path '*simulator*' | head -n 1)
 if [[ ! -d "${DEVICE_FRAMEWORK}" || -z "${SIM_FRAMEWORK}" ]]; then
   echo "error: the existing XCFramework does not contain the expected iOS slices" >&2
-  echo "error: run: bash apps/mobile-bindings/scripts/build-xcframework.sh" >&2
+  echo "error: run: bash crates/mobile-bindings/scripts/build-xcframework.sh" >&2
   exit 1
 fi
 

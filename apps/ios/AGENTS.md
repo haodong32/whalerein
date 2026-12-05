@@ -3,7 +3,7 @@
 `apps/ios` is the SwiftUI client. It talks to Core through the
 `WhaleReinMobile` UniFFI binding and must not reimplement Core policy.
 
-Architecture and rationale: [docs/ios-architecture.md](../../docs/ios-architecture.md).
+Architecture and rationale: [docs/architecture/ios.md](../../docs/architecture/ios.md).
 
 ## Layers
 

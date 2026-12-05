@@ -16,7 +16,7 @@
 //! WHALEREIN_HUB_ACCESS=http://127.0.0.1:8080 \
 //! WHALEREIN_HUB_INVITATION_DIR=/tmp/wr-invitations \
 //! WHALEREIN_DSH_HOME=/tmp/wr-dsh-home \
-//! WHALEREIN_DSH_BUNDLE=/path/to/repo/packages/dsh-app-server \
+//! WHALEREIN_DSH_BUNDLE=/path/to/repo/host/plugins/dsh-app-server \
 //! cargo run -p whalerein-hub-dsh --example relay_host -- --invitations 2
 //! ```
 //!
@@ -29,7 +29,7 @@
 //! | `WHALEREIN_HUB_MQTT` | Broker `host:port` (TLS is not used by this harness). |
 //! | `WHALEREIN_HUB_MQTT_PASSWORD` | Broker credential; empty is allowed by a test broker. |
 //! | `WHALEREIN_DSH_HOME` | Isolated DSH home containing the installed App Server package. |
-//! | `WHALEREIN_DSH_BUNDLE` | Path to `packages/dsh-app-server`. |
+//! | `WHALEREIN_DSH_BUNDLE` | Path to `host/plugins/dsh-app-server`. |
 //! | `WHALEREIN_HUB_ACCESS` | Access public base URL, for example `http://127.0.0.1:8080`. |
 //! | `WHALEREIN_HUB_INVITATION_DIR` | Existing private output directory for one-time invitation files. |
 //!

@@ -1,7 +1,7 @@
 {
   "schema": "whalerein/ios-surface/v1",
   "swiftModule": "WhaleReinMobile",
-  "swiftErrorFile": "apps/mobile-bindings/swift/WhaleReinMobileError.swift",
+  "swiftErrorFile": "crates/mobile-bindings/swift/WhaleReinMobileError.swift",
   "generatedSwiftFile": "apps/ios/Vendor/WhaleReinMobile/WhaleReinMobile.swift",
   "requiredGeneratedSymbols": [
     "MobileError"

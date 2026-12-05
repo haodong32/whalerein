@@ -14,8 +14,8 @@ pytestmark = pytest.mark.protocol
 )
 def test_hybrid_host_signer_matches_the_shared_vectors():
     for package, selector in (
-        ("./crypto/identity", "TestPQV1ProofVector"),
-        ("./access/internal/auth", "TestHostAuthClockWindowBoundariesAreInclusive"),
+        ("./services/access/pkg/identity", "TestPQV1ProofVector"),
+        ("./services/access/internal/auth", "TestHostAuthClockWindowBoundariesAreInclusive"),
     ):
         result = subprocess.run(
             ["go", "test", package, "-run", selector],

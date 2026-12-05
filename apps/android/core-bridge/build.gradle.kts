@@ -8,7 +8,7 @@ plugins {
 }
 
 val repoRoot = rootProject.projectDir.parentFile.parentFile
-val crateDir = repoRoot.resolve("apps/mobile-bindings")
+val crateDir = repoRoot.resolve("crates/mobile-bindings")
 val androidTarget = "aarch64-linux-android"
 val ndkVersion = "28.2.13676358"
 
@@ -127,8 +127,10 @@ val rustInputs = files(
     repoRoot.resolve("rust-toolchain.toml"),
     crateDir.resolve("Cargo.toml"),
     crateDir.resolve("uniffi.toml"),
-    fileTree(repoRoot.resolve("core/src")) { include("**/*.rs") },
-    repoRoot.resolve("core/Cargo.toml"),
+    fileTree(repoRoot.resolve("crates/core/src")) { include("**/*.rs") },
+    repoRoot.resolve("crates/core/Cargo.toml"),
+    fileTree(repoRoot.resolve("crates/crypto")) { include("src/**/*.rs", "Cargo.toml") },
+    repoRoot.resolve("contracts/client-environment/catalog.json"),
     fileTree(repoRoot.resolve("proto")) { include("**/*.rs", "**/*.proto", "Cargo.toml") },
     fileTree(crateDir.resolve("src")) { include("**/*.rs") },
     fileTree(crateDir.resolve("build.rs")),

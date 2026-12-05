@@ -765,8 +765,8 @@ fn dsh_bundle_dir<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<std::p
             return Some(path);
         }
     }
-    let development =
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packages/dsh-app-server");
+    let development = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../host/plugins/dsh-app-server");
     if development.join("package.json").exists() {
         return Some(development);
     }
@@ -1216,7 +1216,7 @@ mod harness_tests {
         let empty = tempfile::tempdir().unwrap();
         std::env::set_var("WHALEREIN_DSH_BUNDLE", empty.path());
         let development = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../packages/dsh-app-server");
+            .join("../../host/plugins/dsh-app-server");
         assert_eq!(
             dsh_bundle_dir(&handle),
             development

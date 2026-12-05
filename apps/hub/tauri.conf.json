@@ -16,12 +16,12 @@
     "active": true,
     "targets": ["app"],
     "resources": {
-      "../../packages/dsh-app-server/package.json": "dsh-app-server/package.json",
-      "../../packages/dsh-app-server/index.js": "dsh-app-server/index.js",
-      "../../packages/dsh-app-server/cordis.patch.yml": "dsh-app-server/cordis.patch.yml",
-      "../../packages/dsh-app-server/icon.svg": "dsh-app-server/icon.svg",
-      "../../packages/dsh-app-server/locale": "dsh-app-server/locale",
-      "../../packages/dsh-app-server/src": "dsh-app-server/src"
+      "../../host/plugins/dsh-app-server/package.json": "dsh-app-server/package.json",
+      "../../host/plugins/dsh-app-server/index.js": "dsh-app-server/index.js",
+      "../../host/plugins/dsh-app-server/cordis.patch.yml": "dsh-app-server/cordis.patch.yml",
+      "../../host/plugins/dsh-app-server/icon.svg": "dsh-app-server/icon.svg",
+      "../../host/plugins/dsh-app-server/locale": "dsh-app-server/locale",
+      "../../host/plugins/dsh-app-server/src": "dsh-app-server/src"
     },
     "category": "Utility",
     "shortDescription": "WhaleRein Hub",

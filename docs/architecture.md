@@ -22,12 +22,12 @@ flowchart LR
 | Component | Code | Architecture |
 |---|---|---|
 | Hub | `apps/hub/`, `host/hub/`, `host/adapters/` | [Tray, Host, adapters](architecture/hub.md) |
-| DSH App Server | `packages/dsh-app-server/` | [Local Cordis protocol](architecture/dsh-plugin.md#dsh-app-server) |
-| Shared UI | `packages/ui/` | [Soft Glass Svelte 5 package](../packages/ui/README.md) |
-| Core | `core/` | [Client protocol, cache, synchronization](architecture/core.md) |
+| DSH App Server | `host/plugins/dsh-app-server/` | [Local Cordis protocol](architecture/dsh-plugin.md#dsh-app-server) |
+| Shared UI | `ui/` | [Soft Glass Svelte 5 package](../ui/README.md) |
+| Core | `crates/core/` | [Client protocol, cache, synchronization](architecture/core.md) |
 | CLI | `apps/cli/` | [Arguments, dispatch, output](architecture/cli.md) |
-| Mobile | `apps/ios/`, `apps/android/`, `apps/mobile-bindings/` | [iOS guide](ios.md) |
-| Access | `access/` | [Authorization, persistence, relay](architecture/access.md) |
+| Mobile | `apps/ios/`, `apps/android/`, `crates/mobile-bindings/` | [iOS guide](ios.md) |
+| Access | `services/access/` | [Authorization, persistence, relay](architecture/access.md) |
 | Benchmark observation | `contracts/latency/` | [Boundaries, outlets, joins](architecture/latency-observation.md) |
 
 Core is self-contained Rust. Clients provide a `SecretStore` and can register
@@ -36,6 +36,25 @@ All product APIs, credentials, projections, and subscriptions stay behind the
 adapter boundary (`host/hub/src/adapter.rs`). Access is a Go monolith backed by
 node-local SQLite and uses the same database for forwarding work. Deployment configuration
 stays in `deploy/`.
+
+## Repository boundaries
+
+Dependencies flow from verification and deployment to applications, then to
+host runtimes and services, shared libraries, and cross-component contracts.
+
+| Role | Directories |
+| --- | --- |
+| Verification, deployment and engineering | `tests/`, `deploy/`, `tools/` |
+| Deliverable applications | `apps/` |
+| Host runtimes, adapters and plugins | `host/` |
+| Server processes and their shared Go packages | `services/` |
+| Shared Rust libraries, FFI and UI | `crates/`, `ui/` |
+| Wire schemas and cross-component contracts | `proto/`, `contracts/` |
+| Maintained documentation and brand assets | `docs/`, `assets/` |
+
+Keep protocol bindings independent of Access. Access and Cloud share the Go
+identity and route-proof packages under `services/access/pkg/`. Access
+implementation packages stay under `services/access/internal/`.
 
 ## State ownership
 
@@ -92,7 +111,7 @@ unconfirmed outcome. `host_offline`, `rejected`, `succeeded`, and `failed` are f
 
 ## Security and recovery
 
-Core and Hub share `crates/whalerein-crypto` for hybrid identities,
+Core and Hub share `crates/crypto` for hybrid identities,
 SIGMA-I, records, replay windows and attachment STREAM framing. Protocol v1
 uses ephemeral X25519 and ML-KEM-768, with Ed25519 and ML-DSA-65
 authentication. Pairing confirms the fingerprint of the authenticated hybrid

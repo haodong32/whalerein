@@ -3,15 +3,14 @@ FROM golang:1.27.4-alpine3.24@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fb
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
-COPY access ./access
-COPY crypto/identity ./crypto/identity
+COPY services/access ./services/access
 COPY proto ./proto
 RUN CGO_ENABLED=0 GOOS=linux go build \
     -trimpath -ldflags="-s -w" \
-    -o /out/whalerein-access ./access/cmd/server && \
+    -o /out/whalerein-access ./services/access/cmd/server && \
     CGO_ENABLED=0 GOOS=linux go build \
     -trimpath -ldflags="-s -w" \
-    -o /out/whalerein-access-backup ./access/cmd/backup
+    -o /out/whalerein-access-backup ./services/access/cmd/backup
 
 # The runtime needs no package installation: CA trust comes from the build
 # stage and BusyBox provides the healthcheck wget applet.

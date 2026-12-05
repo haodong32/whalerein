@@ -1,11 +1,11 @@
 # WhaleRein for DSH Architecture
 
 [Overview](../architecture.md) · [Host](../../host/README.md) ·
-[Contract](harness-contract.md) · [DSH App Server](../../packages/dsh-app-server/README.md)
+[Contract](harness-contract.md) · [DSH App Server](../../host/plugins/dsh-app-server/README.md)
 
 ## DSH App Server
 
-[`@whalerein/dsh-app-server`](../../packages/dsh-app-server/README.md) is a
+[`@whalerein/dsh-app-server`](../../host/plugins/dsh-app-server/README.md) is a
 standalone, zero-dependency Node.js 26 LTS Cordis plugin exposing DSH sessions,
 watches, models, pending queues, approvals, interactive questions and chunked
 attachment reads over one local duplex NDJSON JSON-RPC 2.0 stream (`8 MiB` frame
@@ -28,7 +28,7 @@ limit).
   departing client's resources, and attachment pulls stream bounded chunks with
   last-offset retry and terminal SHA-256.
 
-See the [package README](../../packages/dsh-app-server/README.md) for
+See the [package README](../../host/plugins/dsh-app-server/README.md) for
 installation and Windows packaging, and [WhaleRein Hub](hub.md) for Hub's Rust
 DSH adapter. The direct DSH Host connector below runs as a separate entry point.
 
@@ -213,7 +213,7 @@ parameters. `service` selects `whalerein_cloud`, `custom`, or `standalone`.
 `cloud_environment` is an internal deployment selector defaulting to production;
 ordinary settings expose no staging/local picker. `custom` contains a strict
 account-service definition and scoped system/file TLS settings. Standalone keeps its manual connection fields; see [Host](../../host/README.md)
-and [DSH App Server](../../packages/dsh-app-server/README.md).
+and [DSH App Server](../../host/plugins/dsh-app-server/README.md).
 
 `src/service-config.js` validates these values and constructs an immutable
 in-memory snapshot for the shared Host resolver and packaged official catalog.

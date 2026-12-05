@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/whalerein/whalerein/crypto/identity"
 	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
+	"github.com/whalerein/whalerein/services/access/pkg/identity"
 	"google.golang.org/protobuf/proto"
 )
 

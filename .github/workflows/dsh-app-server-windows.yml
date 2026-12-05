@@ -3,7 +3,7 @@ name: DSH App Server Windows
 on:
   pull_request:
     paths:
-      - 'packages/dsh-app-server/**'
+      - 'host/plugins/dsh-app-server/**'
       - 'host/adapters/dsh/**'
       - 'host/adapters/jsonrpc/**'
       - 'apps/hub/tauri.windows.conf.json'
@@ -14,7 +14,7 @@ on:
   push:
     branches: [main]
     paths:
-      - 'packages/dsh-app-server/**'
+      - 'host/plugins/dsh-app-server/**'
       - 'host/adapters/dsh/**'
       - 'host/adapters/jsonrpc/**'
       - 'apps/hub/tauri.windows.conf.json'
@@ -65,12 +65,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --locked --release -p dsh-app-server-pipe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $bundle = "packages/dsh-app-server/bin/win32-$expected"
+          $bundle = "host/plugins/dsh-app-server/bin/win32-$expected"
           New-Item -ItemType Directory -Force $bundle
           Copy-Item target/release/dsh-app-server-pipe.exe $bundle
 
       - name: Check the standalone plugin pipe
-        run: node --test packages/dsh-app-server/test/windows-pipe.test.js
+        run: node --test host/plugins/dsh-app-server/test/windows-pipe.test.js
 
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         if: matrix.arch == 'x64'
@@ -88,7 +88,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dsh-app-server-pipe-win32-${{ matrix.arch }}
-          path: packages/dsh-app-server/bin/win32-${{ matrix.arch }}/dsh-app-server-pipe.exe
+          path: host/plugins/dsh-app-server/bin/win32-${{ matrix.arch }}/dsh-app-server-pipe.exe
           if-no-files-found: error
 
   package:
@@ -104,13 +104,13 @@ jobs:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: dsh-app-server-pipe-win32-x64
-          path: packages/dsh-app-server/bin/win32-x64
+          path: host/plugins/dsh-app-server/bin/win32-x64
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: dsh-app-server-pipe-win32-arm64
-          path: packages/dsh-app-server/bin/win32-arm64
+          path: host/plugins/dsh-app-server/bin/win32-arm64
       - name: Pack and verify Windows files
-        working-directory: packages/dsh-app-server
+        working-directory: host/plugins/dsh-app-server
         run: |
           npm run pack:release
           archive=$(find . -maxdepth 1 -name 'whalerein-dsh-app-server-*.tgz')
@@ -120,5 +120,5 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dsh-app-server-npm
-          path: packages/dsh-app-server/whalerein-dsh-app-server-*.tgz
+          path: host/plugins/dsh-app-server/whalerein-dsh-app-server-*.tgz
           if-no-files-found: error

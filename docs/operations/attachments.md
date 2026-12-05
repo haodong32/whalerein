@@ -8,7 +8,7 @@ end-to-end harness.
 
 Background: [attachment object design](../architecture/hub.md) and
 [deployment](../deploy.md). The executable evidence is
-`tools/e2e/attachment-cos/run.sh`; its README lists what each scenario proves.
+`tests/e2e/attachment-cos/run.sh`; its README lists what each scenario proves.
 
 ## Routes
 
@@ -34,7 +34,7 @@ transient verify error as proof that the object exists.
 
 ## Access settings
 
-The relevant `access/config.yaml` block:
+The relevant `services/access/config.yaml` block:
 
 ```yaml
 storage:
@@ -119,7 +119,7 @@ ListMultipartUploads   # prove a killed upload left no incomplete multipart
 Grant the two list actions only to the test/operator principal if you want the
 runtime principal narrower. `ListObjectsV2` alone cannot see an unfinished
 multipart upload. The provider acceptance probe in
-`access/internal/s3payload` should be run once per target bucket.
+`services/access/internal/s3payload` should be run once per target bucket.
 
 The bucket must allow the deployment's clock skew. An Access node with a clock
 more than the presign window ahead/behind the provider will fail signature
@@ -165,7 +165,7 @@ payload_reconcile_actions_total{action}
 ```
 
 The Host contract (when `WHALEREIN_HUB_METRICS_ADDR` is enabled) is documented
-in `tools/e2e/attachment-cos/host-metrics-contract.md`: cache hits/misses,
+in `tests/e2e/attachment-cos/host-metrics-contract.md`: cache hits/misses,
 verify outcomes, re-uploads, upload failures and active flights.
 
 Load the alert rules:
@@ -219,7 +219,7 @@ RELAY_BIN="$PWD/target/debug/examples/relay_host" \
 WHALEREIN_E2E_NO_BUILD=1 \
 WHALEREIN_E2E_TOTAL_TIMEOUT=1800 \
 MOSQUITTO_INCLUDE=/usr/local/include \
-tools/e2e/attachment-cos/run.sh --backend files --no-build --strict
+tests/e2e/attachment-cos/run.sh --backend files --no-build --strict
 ```
 
 The job has a 75-minute bound; the harness's own deadline is 30 minutes. On

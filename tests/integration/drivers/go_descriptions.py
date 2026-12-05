@@ -30,10 +30,10 @@ def _test_names(binary):
 
 def export(root, products):
     packages = {
-        "store": "access/internal/store",
-        "store-support": "access/internal/store/storetest",
-        "external": "access/internal/external",
-        "server": "access/cmd/server",
+        "store": "services/access/internal/store",
+        "store-support": "services/access/internal/store/storetest",
+        "external": "services/access/internal/external",
+        "server": "services/access/cmd/server",
     }
     output = products / "tests/integration/fixtures"
     with tempfile.TemporaryDirectory() as scratch:

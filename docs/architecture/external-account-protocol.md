@@ -40,8 +40,8 @@ acceptance claim.
 - **Host enrollment routes exist**: `POST /v1/enrollments/hosts`,
   `GET /v1/enrollments/hosts/{host_id}` and `GET /v1/operations/{operation_id}`
   are wired and verify issuer, audience, purpose, region, key window, signature,
-  expiry and Host proof of possession. See `access/internal/external/` and
-  `access/internal/httpapi/external_handlers.go`.
+  expiry and Host proof of possession. See `services/access/internal/external/` and
+  `services/access/internal/httpapi/external_handlers.go`.
 - **Enrollment is operational** in `mode: external`: the broker accepts the
   per-enrollment credential hash, `HostReady` advances the enrollment to ready
   and records the operation outcome, and monitored readiness is what the console

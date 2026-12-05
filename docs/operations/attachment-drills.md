@@ -12,7 +12,7 @@ Acceptance harness `results.json` with the drill record.
 
 ## Access restart
 
-Automated by `tools/e2e/attachment-cos/run.sh --scenario restart` (files or COS
+Automated by `tests/e2e/attachment-cos/run.sh --scenario restart` (files or COS
 backend). It restarts both processes and downloads with a fresh sealed
 reference; no new reservation may appear.
 
@@ -186,7 +186,7 @@ rejects parameters with `UNSUPPORTED_IMAGE_TYPE`. That variant belongs to a
 legacy/foreign history projection. Unit-test pointers:
 
 - `host/adapters/dsh/src/events.rs` (`safe_media_type`, file fallback);
-- `core/src/attachments.rs` (media-type validation).
+- `crates/core/src/attachments.rs` (media-type validation).
 
 Manual legacy-history drill (disposable `DSH_HOME` only): stop DSH, edit the
 session log so an image attachment's `mediaType` is
@@ -223,7 +223,7 @@ COS_BUCKET=whalerein-test COS_REGION=us-east-1 \
 COS_ENDPOINT=http://127.0.0.1:9000 \
 COS_SECRET_ID=test COS_SECRET_KEY=testtest \
 WHALEREIN_E2E_S3_FORCE_PATH_STYLE=1 \
-tools/e2e/attachment-cos/run.sh --backend cos --scenario baseline
+tests/e2e/attachment-cos/run.sh --backend cos --scenario baseline
 ```
 
 Expected: baseline upload/download/cache-hit/self-heal pass with path style.
@@ -238,7 +238,7 @@ false pass.
 COS_BUCKET=... COS_SECRET_ID=... COS_SECRET_KEY=... \
 COS_ENDPOINT=https://cos.ap-beijing.myqcloud.com \
 WHALEREIN_E2E_S3_FORCE_PATH_STYLE=1 \
-tools/e2e/attachment-cos/run.sh --backend cos
+tests/e2e/attachment-cos/run.sh --backend cos
 ```
 
 Expected: the harness refuses before any network call with
@@ -270,7 +270,7 @@ are rejected; that is the dependency, not a test failure.
 
 For every drill record:
 
-- Access/Host binary SHAs and git revision (`tools/e2e/.../run.sh` prints
+- Access/Host binary SHAs and git revision (`tests/e2e/.../run.sh` prints
   `PROVENANCE` lines);
 - the command, start/end time and the typed error;
 - Access `/metrics` before/after (relative deltas);

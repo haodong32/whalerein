@@ -275,7 +275,7 @@ covered by the store fault-injection tests.
 
 The conservative restore procedure and the Standalone manifest rules are in
 [Backup and restore](../deploy/README.md#backup-and-restore) and
-`access/internal/standalone`. A trusted backup must be quiesced, signed by the
+`services/access/internal/standalone`. A trusted backup must be quiesced, signed by the
 original installation credential and cover the final committed authorization
 revision. A stale, unprovable or missing backup must start a fresh authority and
 require explicit pairing; Central is never consulted.

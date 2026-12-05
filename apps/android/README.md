@@ -180,7 +180,7 @@ installs no Android SDK/NDK, packages nothing, starts no emulator and runs no
 device or performance suite. The `run-full-ci` label event, manual dispatch and
 the full workflow request the Android device suites and the Core bridge JVM
 suite; a push that merely keeps the label attached stays on the quick path. The
-full workflow treats `core/`, `apps/mobile-bindings/` and `proto/` changes as
+full workflow treats mobile binding dependencies and `proto/` changes as
 native Android inputs, so a labeled run tests the bridge suites those inputs
 feed. Performance runs are manual and need a physical-device runner.
 

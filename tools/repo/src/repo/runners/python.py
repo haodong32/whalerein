@@ -92,4 +92,13 @@ def steps(project, action):
         if action == "fmt"
         else [(*prefix, "format", "--check", "src", "tests"), (*prefix, "check", "src", "tests")]
     )
-    return [Step(f"{project.id}: ruff", command, project.path) for command in commands]
+    checks = [Step(f"{project.id}: ruff", command, project.path) for command in commands]
+    if action == "check" and project.id == "repo":
+        checks.append(
+            Step(
+                "repo: top-level component directories",
+                ("uv", "run", "--project", str(project.path), "-m", "repo.layout"),
+                project.root,
+            )
+        )
+    return checks

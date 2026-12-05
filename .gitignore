@@ -54,11 +54,11 @@ certs/
 #   deploy/**/*.example and *.template
 
 # Local Access backup binary built during acceptance.
-/access/backup
+/services/access/backup
 
 # Native plugin build output.
 deploy/mosquitto/plugin/*.so
-/packages/dsh-app-server/bin/
+/host/plugins/dsh-app-server/bin/
 
 # Generated iOS project, XCFramework, and Swift bindings.
 apps/ios/WhaleRein.xcodeproj/

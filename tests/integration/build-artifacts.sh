@@ -19,7 +19,7 @@ for artifact in "$@"; do
     case "$artifact" in
         access)
             mkdir -p /products/.verification/bin
-            go build -o /products/.verification/bin/whalerein-access ./access/cmd/server ;;
+            go build -o /products/.verification/bin/whalerein-access ./services/access/cmd/server ;;
         broker-plugin)
             mkdir -p /cache/plugin
             rsync -c deploy/mosquitto/plugin/{Makefile,*.c,*.h} /cache/plugin
@@ -44,9 +44,9 @@ for artifact in "$@"; do
         broker-tests|server-tests)
             mkdir -p /products/.verification/bin
             if [[ "$artifact" == broker-tests ]]; then
-                go_tests broker access/internal/broker
+                go_tests broker services/access/internal/broker
             else
-                go_tests server access/cmd/server
+                go_tests server services/access/cmd/server
             fi ;;
         storage-tests)
             mkdir -p /products/.verification/bin /products/tests/integration/fixtures

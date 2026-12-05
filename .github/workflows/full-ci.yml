@@ -81,7 +81,7 @@ jobs:
             exit 0
           fi
           # The helper owns the label-versus-push policy and the shared native
-          # build inputs (core/, apps/mobile-bindings/, proto/).
+          # build inputs from the project inventory and wire contracts.
           build=$(python3 tools/repo/src/repo/ci.py android-plan \
             --event "$EVENT" \
             --action "$ACTION" \
@@ -613,8 +613,8 @@ jobs:
         if: runner.os == 'Windows' && contains(matrix.projects, 'hub-app')
         run: |
           cargo build --locked --release -p dsh-app-server-pipe
-          mkdir -p packages/dsh-app-server/bin/win32-x64
-          cp target/release/dsh-app-server-pipe.exe packages/dsh-app-server/bin/win32-x64/
+          mkdir -p host/plugins/dsh-app-server/bin/win32-x64
+          cp target/release/dsh-app-server-pipe.exe host/plugins/dsh-app-server/bin/win32-x64/
 
       - name: Install Mosquitto for macOS Hub tests
         if: runner.os == 'macOS' && contains(matrix.projects, 'hub')

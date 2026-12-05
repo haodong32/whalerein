@@ -1,0 +1,157 @@
+package relay
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"testing"
+	"time"
+
+	whalereinv1 "github.com/whalerein/whalerein/proto/v1/bindings/go"
+	"github.com/whalerein/whalerein/services/access/internal/broker"
+	"github.com/whalerein/whalerein/services/access/internal/payload"
+	"github.com/whalerein/whalerein/services/access/internal/store"
+)
+
+func TestStagerS3StagePublishesThroughBackend(t *testing.T) {
+	ciphertext := bytes.Repeat([]byte{0x5a}, stagerS3PartBytes+1)
+	digest := sha256.Sum256(ciphertext)
+	finished := testObject()
+	finished.Backend = store.ObjectBackendS3
+	finished.Purpose = "PAYLOAD_PURPOSE_EVENT"
+	finished.Length = int64(len(ciphertext))
+	finished.Digest = digest[:]
+	finished.ExpiresAt = time.Now().UTC().Add(time.Hour)
+
+	backend := &fakeBackend{mode: BackendS3, finishObject: finished}
+	metadata := &fakeStore{objects: map[string]store.PayloadObject{}, grant: testGrant()}
+	stager, err := NewStagerWithBackend(metadata, backend, StagerConfig{
+		Enabled: true, Backend: string(BackendS3), NodeID: "node-1", OwnerID: "owner-1",
+		Retention: 10 * time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reference, err := stager.Stage(context.Background(), broker.StageRequest{
+		HostID: "host-1", DeviceID: "device-1", ChannelID: "channel-1",
+		Purpose:   whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_EVENT,
+		MessageID: "message-1", Ciphertext: ciphertext,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reference.GetObjectId() != finished.ObjectID || reference.GetOwnerNodeId() != "owner-1" ||
+		reference.GetCiphertextBytes() != uint64(len(ciphertext)) ||
+		!bytes.Equal(reference.GetSha256(), digest[:]) ||
+		reference.GetPurpose() != whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_EVENT {
+		t.Fatalf("reference = %+v", reference)
+	}
+	if len(backend.reservedParts) != 2 {
+		t.Fatalf("reserved parts = %+v", backend.reservedParts)
+	}
+	if backend.reservedParts[0].Number != 1 || backend.reservedParts[0].Bytes != stagerS3PartBytes ||
+		backend.reservedParts[1].Number != 2 || backend.reservedParts[1].Bytes != 1 {
+		t.Fatalf("reserved part geometry = %+v", backend.reservedParts)
+	}
+	if backend.uploadCalls != 2 || len(backend.uploaded) != 2 || backend.uploaded[0] != 1 || backend.uploaded[1] != 2 {
+		t.Fatalf("upload calls = %d parts=%v", backend.uploadCalls, backend.uploaded)
+	}
+	if len(backend.finishParts) != 2 || backend.finishParts[0].ETag == "" || backend.finishParts[1].Bytes != 1 {
+		t.Fatalf("finish parts = %+v", backend.finishParts)
+	}
+	if backend.written != nil {
+		t.Fatal("s3 staging must not use the access-http whole-body write")
+	}
+}
+
+func TestStagerCheckPayloadWorksInS3Mode(t *testing.T) {
+	backend := &fakeBackend{mode: BackendS3}
+	metadata := &fakeStore{objects: map[string]store.PayloadObject{}, grant: testGrant()}
+	stager, err := NewStagerWithBackend(metadata, backend, StagerConfig{
+		Enabled: true, Backend: string(BackendS3), NodeID: "node-1", OwnerID: "owner-1",
+		Retention: 10 * time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reference := &whalereinv1.PayloadReference{
+		ObjectId:        "0123456789abcdef0123456789abcdef",
+		OwnerNodeId:     "owner-1",
+		CiphertextBytes: 4,
+		Sha256:          digestOf([]byte("body")),
+		Purpose:         whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_EVENT,
+	}
+	object := testObject()
+	object.ObjectID = reference.GetObjectId()
+	object.Backend = store.ObjectBackendS3
+	object.Purpose = "PAYLOAD_PURPOSE_EVENT"
+	object.ExpiresAt = time.Now().UTC().Add(time.Hour)
+	metadata.objects[object.ObjectID] = object
+
+	scope := store.PayloadCheckScope{
+		HostID: "host-1", DeviceID: "device-1", ChannelID: "channel-1",
+		Purpose: whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_EVENT,
+	}
+	if err := stager.CheckPayload(context.Background(), reference, scope); err != nil {
+		t.Fatalf("s3 check: %v", err)
+	}
+
+	// The same row under the other backend must never be claimed by this
+	// deployment, even when every other field matches.
+	object.Backend = store.ObjectBackendHTTP
+	metadata.objects[object.ObjectID] = object
+	if err := stager.CheckPayload(context.Background(), reference, scope); err != payload.ErrForbidden {
+		t.Fatalf("foreign backend check = %v", err)
+	}
+}
+
+func TestNewStagerValidatesBackendMode(t *testing.T) {
+	metadata := &fakeStore{objects: map[string]store.PayloadObject{}}
+	_, err := NewStagerWithBackend(metadata, NewAccessHTTPBackend(&stagerPayloads{}), StagerConfig{
+		Enabled: true, Backend: string(BackendS3), NodeID: "node-1", Retention: 10 * time.Minute,
+	})
+	if err == nil {
+		t.Fatal("s3 config with an access-http payload service must fail")
+	}
+	_, err = NewStagerWithBackend(metadata, &fakeBackend{mode: BackendAccessHTTP}, StagerConfig{
+		Enabled: true, Backend: string(BackendS3), NodeID: "node-1", Retention: 10 * time.Minute,
+	})
+	if err == nil {
+		t.Fatal("configured and injected stager backend mismatch must fail")
+	}
+	_, err = NewStagerWithBackend(metadata, &fakeBackend{mode: BackendS3}, StagerConfig{
+		Enabled: true, Backend: string(BackendS3), NodeID: "node-1", Retention: 10 * time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStagerS3PendingCompletionIsNotAborted(t *testing.T) {
+	ciphertext := []byte("pending-body")
+	backend := &fakeBackend{mode: BackendS3, finishErr: ErrPendingVerification}
+	metadata := &fakeStore{objects: map[string]store.PayloadObject{}, grant: testGrant()}
+	stager, err := NewStagerWithBackend(metadata, backend, StagerConfig{
+		Enabled: true, Backend: string(BackendS3), NodeID: "node-1", OwnerID: "owner-1",
+		Retention: 10 * time.Minute,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reference, err := stager.Stage(context.Background(), broker.StageRequest{
+		HostID: "host-1", DeviceID: "device-1", ChannelID: "channel-1",
+		Purpose:   whalereinv1.PayloadPurpose_PAYLOAD_PURPOSE_EVENT,
+		MessageID: "message-1", Ciphertext: ciphertext,
+	})
+	if err == nil || !errors.Is(err, broker.ErrPeerTransportUnsupported) {
+		t.Fatalf("pending staging must fail, got %v", err)
+	}
+	if reference != nil {
+		t.Fatalf("pending staging published a reference: %+v", reference)
+	}
+	if backend.cancelCalls != 0 {
+		t.Fatal("pending completion must stay charged for reconciliation")
+	}
+}

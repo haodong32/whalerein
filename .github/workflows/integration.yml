@@ -10,7 +10,7 @@ name: Integration
 #
 # The attachment E2E job follows the same gates. It needs no COS credentials and
 # builds the files-backend stack on the runner; see
-# tools/e2e/attachment-cos/README.md for the prerequisites and evidence.
+# tests/e2e/attachment-cos/README.md for the prerequisites and evidence.
 
 on:
   pull_request:
@@ -311,7 +311,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p .data/bin
-          go build -o .data/bin/whalerein-access ./access/cmd/server
+          go build -o .data/bin/whalerein-access ./services/access/cmd/server
           cargo build -p whalerein-cli
           cargo build -p whalerein-hub-dsh --example relay_host
 
@@ -323,7 +323,7 @@ jobs:
           CLI_BIN: ${{ github.workspace }}/target/debug/whalerein
           RELAY_BIN: ${{ github.workspace }}/target/debug/examples/relay_host
           WHALEREIN_E2E_NO_BUILD: '1'
-        run: tools/e2e/attachment-cos/run.sh --backend files --no-build --strict
+        run: tests/e2e/attachment-cos/run.sh --backend files --no-build --strict
 
       - name: Verify Agent routing through the native relay
         id: agent-routing
@@ -333,7 +333,7 @@ jobs:
           CLI_BIN: ${{ github.workspace }}/target/debug/whalerein
           RELAY_BIN: ${{ github.workspace }}/target/debug/examples/relay_host
           WHALEREIN_E2E_NO_BUILD: '1'
-        run: tools/e2e/attachment-cos/run.sh --backend files --scenario agent-identity --no-build --strict
+        run: tests/e2e/attachment-cos/run.sh --backend files --scenario agent-identity --no-build --strict
 
       - name: Upload Agent routing evidence
         if: always() && steps.agent-routing.outcome != 'skipped'
@@ -354,7 +354,7 @@ jobs:
           ACCESS_BIN: ${{ github.workspace }}/.data/bin/whalerein-access
           CLI_BIN: ${{ github.workspace }}/target/debug/whalerein
           RELAY_BIN: ${{ github.workspace }}/target/debug/examples/relay_host
-        run: tools/e2e/attachment-cos/run.sh --backend files --scenario pairing --no-build --strict
+        run: tests/e2e/attachment-cos/run.sh --backend files --scenario pairing --no-build --strict
 
       - name: Upload Standalone pairing evidence
         if: always() && steps.standalone-pairing.outcome != 'skipped'

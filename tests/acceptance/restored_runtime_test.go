@@ -228,7 +228,7 @@ func startRestoredRuntimeFor(t *testing.T, s *stack, databasePath string) *resto
 	binary := strings.TrimSpace(os.Getenv("WHALEREIN_ACCEPTANCE_ACCESS_BINARY"))
 	if binary == "" {
 		binary = filepath.Join(workDir, "whalerein-access")
-		build := exec.Command("go", "build", "-o", binary, "./access/cmd/server")
+		build := exec.Command("go", "build", "-o", binary, "./services/access/cmd/server")
 		build.Dir = repositoryRoot()
 		build.Env = append(os.Environ(), "CGO_ENABLED=0")
 		if output, err := build.CombinedOutput(); err != nil {

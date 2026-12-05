@@ -42,7 +42,7 @@ def test_export_rejects_compiled_case_without_authored_description(
         "_test_names",
         lambda path: {"TestMissingDescription"} if path.name == "store-tests" else set(),
     )
-    source = tmp_path / "access/internal/store"
+    source = tmp_path / "services/access/internal/store"
     source.mkdir(parents=True)
     (source / "fixture_test.go").write_text(
         "package store\nfunc TestMissingDescription(t *testing.T) {}\n"

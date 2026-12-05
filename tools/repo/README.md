@@ -52,7 +52,7 @@ directory from the primary checkout. This command works with plain Git and
 with Worktrunk.
 
 ```bash
-uv run tools/worktree-cache.py
+uv run tools/repo/worktree-cache.py
 ```
 
 After approval, Worktrunk's `pre-start` hook runs the same command on creation
@@ -74,6 +74,11 @@ store can also reuse cacheable dependency install-script output. Application
 build output and local development caches stay within each worktree.
 
 ## CI project selection
+
+`./repo check repo` enforces the twelve top-level component directories
+documented in [repository boundaries](../../docs/architecture.md#repository-boundaries).
+It considers tracked and unignored files, leaving hidden tool metadata and
+ignored build output outside this check.
 
 GitHub CI compares the PR base with the tested merge revision, or a main push's
 previous revision with its new revision. Deleted/renamed paths participate in
@@ -109,16 +114,18 @@ main pushes, merge queue and nightly schedule. Leaving the label attached does
 not rerun heavy jobs on later pushes. Full verification runs checks, supported
 builds and unit coverage, plus deployment acceptance when `access` is selected,
 protocol contracts when `proto` is selected, and the Android device and Core
-bridge JVM suites when Android-facing paths changed. `core/`,
-`apps/mobile-bindings/` and `proto/` count as native Android inputs on an
-explicitly requested run. A manual dispatch can additionally request the
+bridge JVM suites when Android-facing paths changed. Mobile binding dependencies
+registered in `projects.toml` and `proto/` count as native Android inputs on
+an explicitly requested run. A manual dispatch can additionally request the
 physical-device Macrobenchmark. Android device work is never part of the
 ordinary quick `CI gate`. Protocol generation is checked
 once in the contract job rather than again in the Node job. `Full CI gate` requires every selected job; it is distinct
 from the required quick `CI gate`.
 
 Affected Rust projects additionally run on `macos-26` and `windows-2025` native
-runners, with checks, builds and per-crate coverage gates. The native matrix uses
+runners, with checks, builds and per-crate coverage gates. The DSH pipe has a
+[dedicated Windows workflow](../../.github/workflows/dsh-app-server-windows.yml)
+for x64 and ARM64 tests. The native matrix uses
 the same project inventory and consumer expansion as Linux. Native failures
 block `Full CI gate`. Client-environment contract files select Core and
 its consumers, without scheduling unrelated Access or repository tooling.

@@ -9,4 +9,4 @@ license = "AGPL-3.0-only"
 [workspace]
 
 [dependencies]
-whalerein-crypto = { path = "../../../../../crates/whalerein-crypto", features = ["protocol-testing"] }
+whalerein-crypto = { path = "../../../../../crates/crypto", features = ["protocol-testing"] }
