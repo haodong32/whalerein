@@ -5132,6 +5132,46 @@ async fn retired_approval_and_question_aliases_are_not_readable_by_public_id() {
 }
 
 #[tokio::test]
+async fn host_rejects_out_of_scope_and_unavailable_control_requests() {
+    use whalerein_proto::{ErrorCode, OnlineStatus, ScopedAuthority};
+
+    let (_hub, router, device) = fixture().await;
+    let valid = request("scope-check", RequestKind::HostClients, &device, Vec::new());
+    let mut wrong_host = valid.clone();
+    wrong_host.host_id = "other-host".into();
+    let mut invalid_device = valid.clone();
+    invalid_device.device_id = "invalid device".into();
+    let mut unspecified = valid;
+    unspecified.kind = RequestKind::Unspecified as i32;
+    let authority_without_cloud = request(
+        "scope-authority",
+        RequestKind::Authority,
+        &device,
+        ScopedAuthority::default().encode_to_vec(),
+    );
+    let malformed_proof = request(
+        "scope-proof",
+        RequestKind::SessionProof,
+        &device,
+        vec![0xff],
+    );
+
+    for (request, code) in [
+        (wrong_host, ErrorCode::Forbidden),
+        (invalid_device, ErrorCode::InvalidArgument),
+        (unspecified, ErrorCode::InvalidArgument),
+        (authority_without_cloud, ErrorCode::Unavailable),
+        (malformed_proof, ErrorCode::InvalidArgument),
+    ] {
+        let request_id = request.request_id.clone();
+        let result = router.handle(request).await.expect("typed rejection");
+        assert_eq!(result.request_id, request_id);
+        assert_eq!(result.status, OnlineStatus::Rejected as i32);
+        assert_eq!(result.error_code, code as i32);
+    }
+}
+
+#[tokio::test]
 async fn expired_queries_and_commands_are_rejected_before_dispatch() {
     let (_hub, router, mut device) = fixture().await;
     establish(&router, &mut device).await;
