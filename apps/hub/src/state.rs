@@ -472,6 +472,21 @@ impl AppState {
             runtime.shutdown();
         }
     }
+
+    /// Quit-path variant that awaits the bounded transport close before the
+    /// process exits. The synchronous `shutdown` remains for non-interactive
+    /// process exit and tests, where blocking on the runtime is unsafe.
+    pub async fn shutdown_gracefully(&self) {
+        self.cancel_cloud_sign_in();
+        let runtime = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(runtime) = runtime {
+            runtime.shutdown_gracefully().await;
+        }
+    }
 }
 
 fn changed(app: &AppHandle) {
