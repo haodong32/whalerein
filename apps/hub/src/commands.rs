@@ -1019,6 +1019,7 @@ pub async fn quit_hub(
         )
         .await?
     {
+        state.shutdown_gracefully().await;
         app.exit(0);
     }
     Ok(())
