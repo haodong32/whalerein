@@ -90,11 +90,74 @@ func dial(t *testing.T, address, id, username, password string) (*client, *paho.
 	return c, connack, nil
 }
 
+func dialWithRetainedWill(t *testing.T, address, id, username, password, willTopic string, willPayload []byte, retain bool) (*client, *paho.Connack, error) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", address, 5*time.Second)
+	if err != nil {
+		return nil, nil, err
+	}
+	c := &client{id: id, conn: conn, msgs: make(chan paho.PublishReceived, 64), closed: make(chan struct{})}
+	c.paho = paho.NewClient(paho.ClientConfig{
+		ClientID: id,
+		Conn:     packets.NewThreadSafeConn(conn),
+		OnPublishReceived: []func(paho.PublishReceived) (bool, error){
+			func(received paho.PublishReceived) (bool, error) {
+				select {
+				case c.msgs <- received:
+				default:
+				}
+				return true, nil
+			},
+		},
+		OnClientError: func(err error) { close(c.closed) },
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	connack, err := c.paho.Connect(ctx, &paho.Connect{
+		ClientID:     id,
+		CleanStart:   true,
+		KeepAlive:    30,
+		UsernameFlag: username != "",
+		Username:     username,
+		PasswordFlag: password != "",
+		Password:     []byte(password),
+		WillMessage: &paho.WillMessage{
+			Retain:  retain,
+			QoS:     1,
+			Topic:   willTopic,
+			Payload: willPayload,
+		},
+	})
+	if err != nil {
+		c.close()
+		return c, connack, err
+	}
+	if connack.ReasonCode != 0 {
+		c.close()
+		return c, connack, fmt.Errorf("connack reason %d", connack.ReasonCode)
+	}
+	return c, connack, nil
+}
+
 func (c *client) publish(t *testing.T, topic string, payload []byte) error {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	response, err := c.paho.Publish(ctx, &paho.Publish{Topic: topic, QoS: 1, Payload: payload})
+	if err != nil {
+		return err
+	}
+	if response != nil && response.ReasonCode >= 0x80 {
+		return fmt.Errorf("publish rejected with reason %d", response.ReasonCode)
+	}
+	return nil
+}
+
+func (c *client) publishRetained(t *testing.T, topic string, payload []byte) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	response, err := c.paho.Publish(ctx, &paho.Publish{Topic: topic, QoS: 1, Payload: payload, Retain: true})
 	if err != nil {
 		return err
 	}
@@ -244,6 +307,7 @@ func startBroker(t *testing.T, port int, authURL string, ttl time.Duration) *bro
 	config := fmt.Sprintf(`per_listener_settings false
 allow_anonymous false
 persistence false
+retain_available false
 max_packet_size 1048576
 sys_interval 0
 listener %d 127.0.0.1
@@ -473,6 +537,106 @@ func waitFor(t *testing.T, timeout time.Duration, condition func() bool) bool {
 		time.Sleep(20 * time.Millisecond)
 	}
 	return false
+}
+
+func TestWillCannotPublishOutsideItsPolicy(t *testing.T) {
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("C compiler not available")
+	}
+	policy := newAuthPolicy()
+	auth := httptest.NewServer(policy)
+	t.Cleanup(auth.Close)
+	policy.set("host:host1", hostPolicy(1))
+	policy.set("device:dev1", devicePolicy(1))
+
+	port := freePort(t)
+	b := startBroker(t, port, auth.URL+"/internal/broker/connect", 3*time.Second)
+	host, _, err := dial(t, b.address, "whalerein-host-host1", "host:host1", "host-token")
+	if err != nil {
+		t.Fatalf("host connect: %v", err)
+	}
+	defer host.close()
+	if err := host.subscribe(t, "whalerein/v1/h/host1/request"); err != nil {
+		t.Fatalf("request subscribe: %v", err)
+	}
+	// The Device has no write grant on the Host result lane. A non-retained
+	// Will must not become an ACL bypass on abrupt disconnect.
+	device, _, err := dialWithRetainedWill(t, b.address, "whalerein-device-dev1", "device:dev1", "device-token",
+		"whalerein/v1/h/host1/request", []byte("forged-request"), false)
+	if err != nil {
+		t.Fatalf("device connect with foreign will: %v", err)
+	}
+	_ = device.conn.Close()
+	host.expectNoMessage(t, "whalerein/v1/h/host1/request", 700*time.Millisecond)
+}
+
+func TestRetainedWillIsDenied(t *testing.T) {
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("C compiler not available")
+	}
+	policy := newAuthPolicy()
+	auth := httptest.NewServer(policy)
+	t.Cleanup(auth.Close)
+	policy.set("host:host1", hostPolicy(1))
+	policy.set("device:dev1", devicePolicy(1))
+
+	port := freePort(t)
+	b := startBroker(t, port, auth.URL+"/internal/broker/connect", 3*time.Second)
+	control := controlClient(t, b)
+	if err := control.subscribe(t, "whalerein/v1/presence/device/dev1"); err != nil {
+		t.Fatalf("presence subscribe: %v", err)
+	}
+	device, connack, err := dialWithRetainedWill(t, b.address, "whalerein-device-dev1", "device:dev1", "device-token",
+		"whalerein/v1/presence/device/dev1", []byte("offline"), true)
+	if err != nil {
+		// MQTT 5 refuses a retained Will when retain is unavailable. Any other
+		// refusal would mean the fixture, not the policy, rejected the connect.
+		if connack != nil && connack.ReasonCode != 0x9a {
+			t.Fatalf("retained will connack reason = %d, want 0x9a", connack.ReasonCode)
+		}
+		return
+	}
+	// Drop the connection without DISCONNECT so the broker publishes the Will.
+	_ = device.conn.Close()
+	select {
+	case received := <-control.msgs:
+		t.Fatalf("retained Will was accepted and delivered: %q", received.Packet.Payload)
+	case <-time.After(700 * time.Millisecond):
+	}
+}
+
+func TestRetainedRelayPublishIsDenied(t *testing.T) {
+	if _, err := exec.LookPath("cc"); err != nil {
+		t.Skip("C compiler not available")
+	}
+	policy := newAuthPolicy()
+	auth := httptest.NewServer(policy)
+	t.Cleanup(auth.Close)
+	policy.set("host:host1", hostPolicy(1))
+	policy.set("device:dev1", devicePolicy(1))
+
+	port := freePort(t)
+	b := startBroker(t, port, auth.URL+"/internal/broker/connect", 3*time.Second)
+	host, _, err := dial(t, b.address, "whalerein-host-host1", "host:host1", "host-token")
+	if err != nil {
+		t.Fatalf("host connect: %v", err)
+	}
+	defer host.close()
+	device, _, err := dial(t, b.address, "whalerein-device-dev1", "device:dev1", "device-token")
+	if err != nil {
+		t.Fatalf("device connect: %v", err)
+	}
+	defer device.close()
+
+	// Relay topics carry one live message. A retained PUBLISH would make the
+	// broker replay it to a future subscriber (a reconnecting Host or Device),
+	// so the broker must reject it at the authenticated ingress.
+	if err := host.publishRetained(t, "whalerein/v1/h/host1/result", []byte("stale-result")); err == nil {
+		t.Fatal("retained host result was accepted")
+	}
+	if err := device.publishRetained(t, "whalerein/v1/h/host1/d/dev1/ready", []byte("whalerein/1")); err == nil {
+		t.Fatal("retained device ready was accepted")
+	}
 }
 
 func TestNativeBrokerCapabilities(t *testing.T) {
