@@ -2,7 +2,7 @@
 
 pub mod channel;
 pub(crate) mod device;
-#[cfg(any(test, feature = "test-support", feature = "protocol-testing"))]
+#[cfg(any(test, feature = "test-support"))]
 mod handshake_fixture;
 pub mod identity;
 pub mod secrets;
@@ -10,7 +10,7 @@ pub mod secrets;
 pub use channel::{
     approval_digest, decode_frame, encode_frame, EventAad, RequestAad, SecureChannel,
 };
-#[cfg(any(test, feature = "test-support", feature = "protocol-testing"))]
+#[cfg(any(test, feature = "test-support"))]
 pub use handshake_fixture::HandshakeSession;
 pub use identity::{
     load_device_identity, load_device_token, load_or_create_cache_key, store_device_identity,
