@@ -153,7 +153,10 @@ def check_approval_result_recovery(fault, scenario, device, session):
         assert receipt["status"] == "succeeded"
         request_id, command_id = receipt["request_id"], receipt["command_id"]
         forget_command_receipt(device, request_id)
-    scenario.restart_source()
+    # Keep the same DSH instance, as the original fault affects the Host
+    # journal and result path. Its native effect tally stays live across recovery.
+    scenario.plugin.close()
+    scenario.start_plugin()
     code, envelopes = device.invoke("operation", "recover", request_id, success=False)
     if fault == "journal":
         assert code == 7 and envelopes[-1]["error"]["code"] == "unknown"

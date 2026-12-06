@@ -99,7 +99,10 @@ def _recover_late_commit(scenario, device, proxy, address, ack_pending):
             assert commit_state() is not None
             wait(lambda: commit_state()[0] in {"succeeded", "rejected", "failed", "expired"},
                  timeout=20, process=scenario.access)
-            assert commit_state() == ("succeeded", 1, 1)
+            status, confirmed, verified = commit_state()
+            assert status == "succeeded", f"The late COMMIT reached terminal status {status}"
+            assert confirmed == 1
+            assert verified == 1
             with access:
                 access.execute("DELETE FROM pairing_operations WHERE host_id = ?", (other.host,))
                 access.execute("DELETE FROM pairing_tokens WHERE host_id = ?", (other.host,))

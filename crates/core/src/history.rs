@@ -792,8 +792,16 @@ impl Core {
         max_messages: u32,
         max_bytes: u32,
     ) -> CoreResult<HistoryPage> {
-        self.read_full_cache_window(request, max_messages, max_bytes)
-            .map(|(page, _)| page)
+        let (page, cursor) = self.read_full_cache_window(request, max_messages, max_bytes)?;
+        // A watch persists a recent window independently of full history.
+        // Make that window available offline without issuing a continuation
+        // into older rows that the watch never synchronized.
+        if cursor.is_none() {
+            if let Some(recent) = self.cache()?.recent_history(&request.session)? {
+                return self.cached_recent_page(request, &recent);
+            }
+        }
+        Ok(page)
     }
 
     /// Read a cache snapshot with its consistent forward cut in a single

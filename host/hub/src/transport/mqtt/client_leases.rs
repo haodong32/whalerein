@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use tokio::sync::watch;
@@ -29,7 +30,7 @@ struct StaleRequest {
 
 impl StaleRequest {
     fn scope(self) -> Option<LeaseScope> {
-        if self.event != "request_stale" || self.digest.len() != 64 {
+        if self.event != "request_stale" || self.command_id.is_empty() || self.digest.len() != 64 {
             return None;
         }
         let mut digest = [0; 32];
@@ -48,28 +49,45 @@ impl StaleRequest {
 #[derive(Default)]
 pub(super) struct ClientLeases(HashMap<LeaseScope, Weak<watch::Sender<bool>>>);
 
+pub(super) enum LeaseRegistration {
+    Tracked(Arc<watch::Sender<bool>>),
+    InFlight,
+    Untracked,
+}
+
 impl ClientLeases {
-    pub(super) fn track(&mut self, request: &HostRequest) -> Option<Arc<watch::Sender<bool>>> {
-        if request.kind != RequestKind::Command as i32 || request.command_id.is_empty() {
-            return None;
-        }
+    pub(super) fn track(&mut self, request: &HostRequest) -> LeaseRegistration {
+        let digest = match RequestKind::try_from(request.kind) {
+            Ok(RequestKind::Command) if !request.command_id.is_empty() => {
+                let Ok(digest) = request.payload_digest.as_slice().try_into() else {
+                    return LeaseRegistration::Untracked;
+                };
+                digest
+            }
+            // A durable pairing COMMIT can also be forwarded while Access
+            // waits for the first acknowledgement. It has no client lease.
+            Ok(RequestKind::PairingAuthorize) if request.request_id.starts_with("pair-commit-") => {
+                Sha256::digest(&request.body).into()
+            }
+            _ => return LeaseRegistration::Untracked,
+        };
         let scope = LeaseScope {
             request: request.request_id.clone(),
             host: request.host_id.clone(),
             device: request.device_id.clone(),
             command: request.command_id.clone(),
-            digest: request.payload_digest.as_slice().try_into().ok()?,
+            digest,
             expires_at: request.expires_at_unix_ms,
         };
         self.0.retain(|_, sender| sender.strong_count() > 0);
         let active = self.0.entry(scope).or_default();
-        if let Some(sender) = active.upgrade() {
-            return Some(sender);
+        if active.strong_count() > 0 {
+            return LeaseRegistration::InFlight;
         }
         let (sender, _) = watch::channel(false);
         let sender = Arc::new(sender);
         *active = Arc::downgrade(&sender);
-        Some(sender)
+        LeaseRegistration::Tracked(sender)
     }
 
     pub(super) fn expire(&self, bytes: &[u8]) {
@@ -107,16 +125,23 @@ mod tests {
             request_id: "sibling".into(),
             ..request.clone()
         };
-        let first = leases.track(&request).unwrap();
-        let same = leases.track(&request).unwrap();
-        let independent = leases.track(&sibling).unwrap();
-        assert!(Arc::ptr_eq(&first, &same));
-        assert!(leases
-            .track(&HostRequest {
+        let LeaseRegistration::Tracked(first) = leases.track(&request) else {
+            panic!("first lease")
+        };
+        let LeaseRegistration::Tracked(independent) = leases.track(&sibling) else {
+            panic!("sibling lease")
+        };
+        assert!(matches!(
+            leases.track(&request),
+            LeaseRegistration::InFlight
+        ));
+        assert!(matches!(
+            leases.track(&HostRequest {
                 kind: RequestKind::Query as i32,
                 ..request.clone()
-            })
-            .is_none());
+            }),
+            LeaseRegistration::Untracked
+        ));
         let expiry = json!({"event":"request_stale", "request_id":"request", "host_id":"host",
             "device_id":"device", "command_id":"command", "digest":hex::encode([7; 32]),
             "expires_at_unix_ms":1234});
@@ -138,8 +163,38 @@ mod tests {
         assert!(*first.borrow());
         assert!(!*independent.borrow());
         drop(first);
-        drop(same);
-        let replacement = leases.track(&request).unwrap();
+        let LeaseRegistration::Tracked(replacement) = leases.track(&request) else {
+            panic!("replacement lease")
+        };
         assert!(!*replacement.borrow());
+    }
+
+    #[test]
+    fn an_in_flight_pairing_commit_is_coalesced_until_its_original_reply() {
+        let mut leases = ClientLeases::default();
+        let commit = HostRequest {
+            request_id: "pair-commit-fixture".into(),
+            host_id: "host".into(),
+            device_id: "device".into(),
+            kind: RequestKind::PairingAuthorize as i32,
+            body: b"commit body".to_vec(),
+            ..Default::default()
+        };
+        let LeaseRegistration::Tracked(first) = leases.track(&commit) else {
+            panic!("first pairing result")
+        };
+        assert!(matches!(leases.track(&commit), LeaseRegistration::InFlight));
+        assert!(matches!(
+            leases.track(&HostRequest {
+                request_id: "pairing-authorize".into(),
+                ..commit.clone()
+            }),
+            LeaseRegistration::Untracked
+        ));
+        drop(first);
+        assert!(matches!(
+            leases.track(&commit),
+            LeaseRegistration::Tracked(_)
+        ));
     }
 }

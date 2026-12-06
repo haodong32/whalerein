@@ -525,40 +525,68 @@ def test_approval(decision, rust_scenario, rust_paired_device, rust_session_id):
     assert device.approvals(session) == []
 
 
-def test_interrupt(scenario, paired_device, session_id):
-    """When interrupt is acknowledged, FakeDSH eventually becomes idle and commits one interruption for the same session."""
-    scenario.dsh.start_running(session_id)
-    assert paired_device.interrupt(session_id)["status"] in (
-        "host_accepted",
-        "succeeded",
-    )
-    wait(lambda: not scenario.dsh.snapshot(session_id)["summary"]["running"])
-    snapshot = scenario.dsh.snapshot(session_id)
-    assert not snapshot["summary"]["running"]
-    assert sum(event["type"] == "session/interrupted" for event in snapshot["events"]) == 1
-    assert snapshot["summary"]["sessionId"] == session_id
+def test_interrupt(rust_scenario, rust_paired_device, rust_session_id):
+    """The acknowledged interrupt ends exactly the held native turn."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    scenario.model.plan(hold=True)
+    try:
+        device.send_confirmed(session, "synthetic chain interrupt", delivery="start-if-idle")
+        assert scenario.model.started.wait(timeout=15)
+        receipt = device.interrupt(session)
+        assert receipt["status"] in ("host_accepted", "succeeded")
+        scenario.wait_for_idle(native)
+        history = scenario.request("session.history", session_id=native)["events"]
+        turn, = [event["data"] for event in history if event["type"] == "turn/end"]
+        assert turn["reason"]["kind"] == "aborted"
+        assert scenario.only_native_session() == native
+        assert not scenario.request("session.state", session_id=native)["state"]["running"]
+        assert scenario.model.calls == 1
+    finally:
+        scenario.model.release.set()
 
 
-def test_sync(scenario, paired_device, session_id):
-    """When one session gains two committed Messages, sync installs only that session's new identities and opaque cursor; reattaching preserves committed identities and cursor."""
-    other = scenario.dsh.create_session()
-    paired_device.observe_history(session_id)
-    paired_device.observe_history(other)
-    before = paired_device.cached_history_state(scenario.host, session_id)
-    other_before = paired_device.cached_history_state(scenario.host, other)
-    paired_device.send(other, "unselected fixture message")
-    paired_device.send(session_id, "selected sync fixture message")
-    result = paired_device.observe_history(session_id)
-    assert result["session"] == {"host_id": scenario.host, "session_id": session_id}
-    installed = paired_device.cached_history_state(scenario.host, session_id)
-    assert installed[0] and installed[0] != before[0], "Sync did not advance the opaque committed cursor"
-    assert len(installed[1]) == 2 and len(set(installed[1])) == 2
-    assert paired_device.cached_history_state(scenario.host, other) == other_before, "Sync crossed the session boundary"
-    repeated = paired_device.observe_history(session_id)
-    assert repeated["session"] == {"host_id": scenario.host, "session_id": session_id}
-    assert paired_device.cached_history_state(scenario.host, session_id) == installed, "Idempotent sync changed committed identities or cursor"
-    paired_device.observe_history(other)
-    assert len(paired_device.cached_history_state(scenario.host, other)[1]) == 2
+def test_sync(rust_scenario, rust_paired_device, rust_session_id):
+    """Refreshing one native watch cache advances only its own committed window."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    other = device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]["session_id"]
+    other_native, = {row["sessionId"] for row in scenario.native_sessions()} - {native}
+    host = scenario.host
+
+    def cached(session_id):
+        return device.call("session", "history", session_id, "--cache", "--host", host)
+
+    device.observe_history(session, host)
+    device.observe_history(other, host)
+    before = device.cached_recent_history_digest(host, session)
+    other_before = device.cached_recent_history_digest(host, other)
+    assert before and other_before
+    assert cached(session)["messages"] == cached(other)["messages"] == []
+
+    for public, source, text in ((other, other_native, "unselected fixture message"),
+                                 (session, native, "selected sync fixture message")):
+        device.send_confirmed(public, text, delivery="start-if-idle")
+        assert len(scenario.wait_for_assistant(source)) == 1
+        scenario.wait_for_idle(source)
+
+    result = device.observe_history(session, host)
+    assert result["session"] == {"host_id": host, "session_id": session}
+    installed = cached(session)
+    assert installed["source"] == "cache" and installed["projection"]
+    assert device.cached_recent_history_digest(host, session) != before
+    selected = [row for row in installed["messages"] if row["role"] in {"USER", "ASSISTANT"}]
+    assert [row["role"] for row in selected] == ["USER", "ASSISTANT"]
+    assert len({row["message_id"] for row in selected}) == 2
+    assert device.cached_recent_history_digest(host, other) == other_before
+    assert cached(other)["messages"] == []
+    repeated = device.observe_history(session, host)
+    assert repeated["session"] == result["session"]
+    assert cached(session) == installed
+    device.observe_history(other, host)
+    unselected = [row for row in cached(other)["messages"] if row["role"] in {"USER", "ASSISTANT"}]
+    assert len(unselected) == 2
+    assert {row["message_id"] for row in unselected}.isdisjoint(row["message_id"] for row in selected)
 
 
 def test_revoke(rust_scenario, rust_paired_device):
@@ -1663,26 +1691,20 @@ def test_send_queued_behind_unrelated_input_never_claims_input(rust_scenario, ru
     assert user_turns() == before
 
 
-def test_history_cache_returns_the_synced_page(scenario, paired_device, session_id):
-    """After a watch syncs, an explicit cache read returns the same typed committed page without another observation."""
-    paired_device.send(session_id, "cache fixture message")
-    paired_device.observe_history(session_id)
-    pages = []
-
-    def cached_page():
-        page = paired_device.call("session", "history", session_id, "--cache", "--json")
-        pages.append(page)
-        return bool(page.get("messages"))
-
-    wait(cached_page, timeout=20)
-    page = pages[-1]
-    assert page["source"] == "cache"
-    assert page["projection"]
-    texts = [
-        block.get("text")
-        for message in page["messages"]
-        for block in message["blocks"]
-        if block.get("type") == "text"
-    ]
-    assert "cache fixture message" in texts
+def test_history_cache_returns_the_synced_page(rust_scenario, rust_paired_device, rust_session_id):
+    """An explicit cache read returns the typed window already installed by a native watch."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    receipt = device.send_confirmed(session, "cache fixture message", delivery="start-if-idle")
+    assistant, = scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    device.observe_history(session, scenario.host)
+    online = device.history(session)
+    page = device.call("session", "history", session, "--cache", "--host", scenario.host)
+    assert page["source"] == "cache" and page["projection"] == online["projection"]
+    assert page["messages"] == online["messages"]
+    expected = {receipt["delivery_id"], assistant["data"]["message"]["id"]}
+    messages = {message["message_id"]: message for message in page["messages"]}
+    assert expected <= messages.keys()
+    assert any(block.get("text") == "cache fixture message" for block in messages[receipt["delivery_id"]]["blocks"])
     assert page["continuation"] is None or isinstance(page["continuation"], str)

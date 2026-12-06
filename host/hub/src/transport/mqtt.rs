@@ -21,7 +21,7 @@ use crate::observe::logging::{self, LogFields};
 use super::router::HostRouter;
 
 mod client_leases;
-use client_leases::ClientLeases;
+use client_leases::{ClientLeases, LeaseRegistration};
 
 const RECEIVE_PACKET_BYTES: u32 = 64 * 1024;
 
@@ -466,7 +466,14 @@ pub async fn run(
                                 let publish_pair_commit = request.kind == RequestKind::PairingAuthorize as i32;
                                 // Track before spawning so expiry also covers a command
                                 // that is still waiting for a handler permit.
-                                let lease = client_leases.track(&request);
+                                let lease = match client_leases.track(&request) {
+                                    LeaseRegistration::Tracked(active) => Some(active),
+                                    // Keep the original result authoritative. A replayed
+                                    // ciphertext fails its nonce check, and a repeated COMMIT
+                                    // can arrive while its first acknowledgement is in flight.
+                                    LeaseRegistration::InFlight => continue,
+                                    LeaseRegistration::Untracked => None,
+                                };
                                 requests.spawn(async move {
                                     let changed = lease.as_ref().map(|active| active.subscribe());
                                     let Some(result) = run_with_permit(

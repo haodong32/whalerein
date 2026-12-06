@@ -356,7 +356,7 @@ func TestSQLiteExpiresOnlyTheElapsedClientLease(t *testing.T) {
 		if _, err := data.CreateRequest(ctx, store.Request{
 			RequestID: id, HostID: "host", DeviceID: "device", CommandID: id,
 			PayloadDigest: bytes.Repeat([]byte{3}, 32), Kind: whalereinv1.RequestKind_REQUEST_KIND_COMMAND,
-			ProtocolVersion: 1, RelayVersion: 6, Status: whalereinv1.OnlineStatus_host_accepted,
+			ProtocolVersion: 1, RelayVersion: 6, Status: whalereinv1.OnlineStatus_received,
 			ExpiresAt: now.Add(time.Hour), CreatedAt: now, UpdatedAt: now,
 			ClientLeaseUntil: &lease, ClientLeaseState: store.ClientLeaseLive,
 			Stamp: &store.GrantStamp{ResultLimitBytes: 1 << 20},
@@ -367,6 +367,10 @@ func TestSQLiteExpiresOnlyTheElapsedClientLease(t *testing.T) {
 	expired, err := data.ExpireClientLeases(ctx, 4)
 	if err != nil || len(expired) != 1 || expired[0].RequestID != "elapsed" {
 		t.Fatalf("expire exact client lease: %v, count %d", err, len(expired))
+	}
+	due, err := data.ClaimDueRequests(ctx, now, 4, time.Second)
+	if err != nil || len(due) != 1 || due[0].RequestID != "live" {
+		t.Fatalf("expired request remains eligible for forwarding: %v, count %d", err, len(due))
 	}
 	pending, err := data.PendingCancelRequests(ctx, 4)
 	if err != nil || len(pending) != 1 || pending[0].RequestID != "elapsed" || !pending[0].CancelPending {

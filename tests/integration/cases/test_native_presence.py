@@ -20,7 +20,7 @@ def _lease(scenario, command):
     """Read exact lease metadata without fetching the command or answer payload."""
     with closing(sqlite3.connect(scenario.env["WHALEREIN_DATABASE_PATH"])) as access:
         return access.execute(
-            "SELECT client_lease_state, client_lease_until, cancel_published_at IS NOT NULL "
+            "SELECT client_lease_state, client_lease_until, cancel_published_at IS NOT NULL, status "
             "FROM requests WHERE command_id = ?",
             (command,),
         ).fetchone()
@@ -28,8 +28,14 @@ def _lease(scenario, command):
 
 def _assert_expired_claim(scenario, device, session, command, held, batch, started):
     deadline = started + 15
-    wait(lambda: _lease(scenario, command)[0] == "expired", timeout=max(0.1, deadline - time.monotonic()),
-         process=scenario.access)
+    def expired():
+        state, _, _, status = _lease(scenario, command)
+        if state == "expired":
+            return True
+        assert status in {"received", "host_accepted"}, f"Access ended an owned request before lease expiry ({status})"
+        return False
+
+    wait(expired, timeout=max(0.1, deadline - time.monotonic()), process=scenario.access)
     wait(lambda: _lease(scenario, command)[2], timeout=max(0.1, deadline - time.monotonic()), process=scenario.access)
     wait(lambda: not held.exists(), timeout=max(0.1, deadline - time.monotonic()), process=scenario.source_process)
     assert time.monotonic() < deadline
