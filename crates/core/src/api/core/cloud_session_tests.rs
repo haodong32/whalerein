@@ -69,7 +69,22 @@ impl RegionalFixture {
                 request.path.rsplit('/').next(),
                 self.original_operation.as_deref()
             );
+            if self.outcome == "missing" {
+                return MockResponse::empty(404);
+            }
             return MockResponse::json(200, &json!({"state": self.outcome}));
+        }
+        if request
+            .path
+            .starts_with("/v1/external/hosts/host-2/pairings/")
+        {
+            assert_eq!(
+                request.path.rsplit('/').next(),
+                self.failed_hello
+                    .as_ref()
+                    .map(|(operation, _)| operation.as_str())
+            );
+            return MockResponse::empty(404);
         }
         self.host.handle(request)
     }
@@ -313,6 +328,16 @@ async fn cloud_session_connect_recovers_original_pairing_after_logout_and_route_
         Err(CoreError::Unavailable(_))
     ));
     let pending_before_move = core.pending_cloud_pairings().unwrap();
+    regional.lock().unwrap().failed_hello = Some((pending_before_move[0].0.clone(), 503));
+    cloud.lock().unwrap().host_unavailable = false;
+    assert!(matches!(
+        core.connect_cloud("host-2").await,
+        Err(CoreError::Api {
+            code: Some(whalerein_proto::ErrorCode::Unavailable),
+            ..
+        })
+    ));
+    cloud.lock().unwrap().host_unavailable = true;
     let session_before_move = core.cloud_session_id().unwrap();
     let device_before_move = core.device_identity().unwrap().device_id.clone();
     drop(core);
@@ -328,12 +353,16 @@ async fn cloud_session_connect_recovers_original_pairing_after_logout_and_route_
         core.device_identity().unwrap().device_id,
         device_before_move
     );
+    assert!(!core.logout().await.unwrap());
+    core.login(|_| {}).await.unwrap();
+    assert_ne!(core.cloud_session_id().unwrap(), session_before_move);
     assert!(matches!(
         core.connect_cloud("host-2").await,
         Err(CoreError::Unavailable(_))
     ));
-    assert_eq!(core.pending_cloud_pairings().unwrap(), pending_before_move);
-    assert_eq!(core.cloud_session_id().unwrap(), session_before_move);
+    let pending_after_move = core.pending_cloud_pairings().unwrap();
+    assert_eq!(pending_after_move.len(), 1);
+    assert_ne!(pending_after_move[0].0, pending_before_move[0].0);
     assert_eq!(
         core.device_identity().unwrap().device_id,
         device_before_move
@@ -348,10 +377,20 @@ async fn cloud_session_connect_recovers_original_pairing_after_logout_and_route_
     );
     let session = core.cloud_session_id().unwrap().unwrap();
 
-    assert!(!core.logout().await.unwrap());
+    core.logout().await.unwrap();
     assert!(core.account_status().unwrap().is_none());
     core.login(|_| {}).await.unwrap();
     assert_ne!(core.cloud_session_id().unwrap().as_ref(), Some(&session));
+    regional.lock().unwrap().outcome = "missing";
+    assert!(matches!(
+        core.recover_cloud_pairing(partial).await,
+        Err(CoreError::Api {
+            code: Some(whalerein_proto::ErrorCode::NotFound),
+            ..
+        })
+    ));
+    assert_eq!(core.pending_cloud_pairings().unwrap(), pending);
+    regional.lock().unwrap().outcome = "pending";
     assert!(matches!(
         core.recover_cloud_pairing(partial).await,
         Err(CoreError::Conflict(_))

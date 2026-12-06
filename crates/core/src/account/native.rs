@@ -263,7 +263,7 @@ struct Session {
 pub(crate) struct RegionalSession {
     pub id: String,
     pub token: String,
-    device_id: String,
+    pub(crate) device_id: String,
     #[zeroize(skip)]
     pub permission: Option<RegionalPermission>,
 }

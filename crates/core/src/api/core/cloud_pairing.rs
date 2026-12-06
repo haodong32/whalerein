@@ -8,7 +8,7 @@ use whalerein_proto::{ErrorCode, ExternalAuthorization, PairingClaimRequest, Pai
 
 use super::*;
 use crate::{
-    access::AccessErrorKind,
+    access::{http::CloudPairingState, AccessError, AccessErrorKind},
     account::native::AccountClient,
     pairing::{PairingReplay, PairingUri},
     security::device::DeviceIdentity,
@@ -227,9 +227,10 @@ impl Core {
         if identity.device_id == operation.device || self.current_config().is_some() {
             return Ok(identity);
         }
-        let region =
-            AccountClient::local_regional_session(&self.options.secrets, Some(&operation.device))?;
-        if !region.is_some_and(|region| operation.session_id.as_ref() == Some(&region.id)) {
+        let region = AccountClient::local_regional_session(&self.options.secrets, None)?;
+        if operation.session_id.as_ref().is_none_or(String::is_empty)
+            || region.is_some_and(|region| region.device_id != operation.device)
+        {
             return Ok(identity);
         }
         let admission =
@@ -240,8 +241,9 @@ impl Core {
         {
             return Err(CoreError::PairingFenced);
         }
-        // An app-container move can change the path-keyed profile slot. Restore
-        // only the installation bound to both this operation and its session.
+        // An app-container move can change the path-keyed profile slot even
+        // across sign-in. The instance binds the account, the retained
+        // operation pins the device key, and a bound session cannot change devices.
         let restored = Arc::new(crate::security::device::restore_pairing_identity(
             &self.options.secrets,
             self.data_dir(),
@@ -789,19 +791,32 @@ impl Core {
             ));
         }
         let access = self.regional_access(route.access.clone(), region)?;
-        match access
+        let state = match access
             .cloud_pairing_outcome(&operation.host, &operation.id)
-            .await?
+            .await
         {
-            crate::access::http::CloudPairingState::Pending => Err(CoreError::Conflict(
+            Err(AccessError {
+                kind: AccessErrorKind::Http,
+                status: Some(404),
+                code: Some(ErrorCode::NotFound),
+                ..
+            }) if operation.finish.is_none() => {
+                // A failed HELLO may leave no Access record. With no retained
+                // FINISH there is no grant whose outcome we need to recover.
+                CloudPairingState::Terminal
+            }
+            outcome => outcome?,
+        };
+        match state {
+            CloudPairingState::Pending => Err(CoreError::Conflict(
                 "Previous connection attempt is still being reconciled".into(),
             )),
-            crate::access::http::CloudPairingState::Terminal => {
+            CloudPairingState::Terminal => {
                 let _identity = self.identity_lock()?;
                 self.clear_pending_cloud_pairing(&operation.host)?;
                 Err(CoreError::PairingFenced)
             }
-            crate::access::http::CloudPairingState::Ready => {
+            CloudPairingState::Ready => {
                 let hosts = access.list_hosts().await?;
                 if !hosts.iter().any(|host| {
                     host.host_id == operation.host && host.fingerprint == route.host_fingerprint
