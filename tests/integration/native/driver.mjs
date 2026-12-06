@@ -54,7 +54,6 @@ export function apply(ctx) {
     let gxHeldQuestion = null
     let gxHeldContinued = null
     let gxStaleWait = null
-    let channelQueueMutationCounter
     let replayCommitCounter
 let channelQueueBarrier = null
     let deliveryPromptReplacement = null
@@ -1187,15 +1186,6 @@ let channelQueueBarrier = null
             await host().adapter.sendUserMessage(sessionId, 'pending fixture')
             return {accepted:true}
           }
-          if (method === 'count-queue-mutations') {
-            const adapter=host().adapter
-            const original=adapter.updatePendingQueue.bind(adapter)
-            const counter={calls:0}
-            channelQueueMutationCounter=counter
-            adapter.updatePendingQueue=async (...args)=>{counter.calls++;return original(...args)}
-            return {armed:true}
-          }
-          if (method === 'queue-mutation-count') return {calls:channelQueueMutationCounter?.calls ?? 0}
           if (method === 'arm-channel-queue-barrier') {
             const adapter=host().adapter
             const beforeNative=config?.phase === 'pre-native'
