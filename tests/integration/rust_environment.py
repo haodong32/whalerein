@@ -116,20 +116,34 @@ class RustScenario(Scenario):
             raise AssertionError("Unexpected pending claim before fixture pairing")
         with ThreadPoolExecutor(max_workers=1) as executor:
             paired = executor.submit(device.pair, invitation)
-
-            def pending():
-                if paired.done():
-                    paired.result()
-                    raise AssertionError("Pairing completed before the fixture owner decided")
-                return self.owner("snapshot")["pairing_requests"]
-
-            wait(pending, timeout=20, process=self.plugin)
-            requests = self.owner("snapshot")["pairing_requests"]
-            if len(requests) != 1:
-                raise AssertionError("Expected one claim for the isolated pairing")
-            self.owner("decide", claim_id=requests[0]["claim_id"], approve=True)
+            self.approve_pending_pairing(paired)
             paired.result(timeout=20)
         return device
+
+    def approve_pending_pairing(self, paired):
+        """Approve one real owner claim, including connects that lose their final response."""
+        def pending():
+            if paired.done():
+                paired.result()
+                raise AssertionError("Pairing completed before the fixture owner decided")
+            return self.owner("snapshot")["pairing_requests"]
+
+        wait(pending, timeout=20, process=self.plugin)
+        requests = self.owner("snapshot")["pairing_requests"]
+        if len(requests) != 1:
+            raise AssertionError("Expected one claim for the isolated pairing")
+        self.owner("decide", claim_id=requests[0]["claim_id"], approve=True)
+
+    def active_grant(self, device_id):
+        from contextlib import closing
+        import sqlite3
+
+        with closing(sqlite3.connect(self.hub_database)) as connection:
+            row = connection.execute(
+                "SELECT grant_id FROM grants WHERE device_id=? AND revoked_at IS NULL",
+                (device_id,),
+            ).fetchone()
+        return row[0] if row else None
 
     def revoke_from_host(self, device):
         self.owner("revoke", device_id=device.identity["device_id"])

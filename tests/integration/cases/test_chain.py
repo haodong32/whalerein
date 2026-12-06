@@ -74,12 +74,13 @@ def test_open_question_client_cancel(rust_scenario, rust_paired_device, rust_ses
         assert pending["state"] == "open"
 
 
-def test_invitation_directory_discloses_display_metadata_before_pairing(scenario):
+def test_invitation_directory_discloses_display_metadata_before_pairing(rust_scenario):
     """A valid invitation can discover the Host display name and OS family without creating a grant."""
     import urllib.parse
 
-    from environment import Device, http
+    from environment import http
 
+    scenario = rust_scenario
     invitation = scenario.create_invitation()
     token = urllib.parse.parse_qs(urllib.parse.urlparse(invitation["pairingUri"]).query)["token"][0]
     directory = http(f"/v1/hosts/{scenario.host}/directory", token=token)
@@ -87,8 +88,7 @@ def test_invitation_directory_discloses_display_metadata_before_pairing(scenario
     assert directory["displayName"], "HostReady carried no display name"
     assert directory["osFamily"] == "Linux"
     # The directory read is not consumption: the same invitation still pairs.
-    device = Device(scenario.directory, "directory-device")
-    device.pair(invitation["pairingUri"])
+    device = scenario.pair("directory-device", invitation=invitation["pairingUri"])
     assert device.sessions(scenario.host) == []
 
 
@@ -228,10 +228,11 @@ def test_question_answer_replay_across_plugin_restart(rust_scenario, rust_paired
         scenario.model.release.set()
 
 
-def test_pair(scenario):
+def test_pair(rust_scenario):
     """When an unpaired device accepts a valid invitation, its host-bound credentials authorize a session query."""
     import sqlite3
 
+    scenario = rust_scenario
     device = scenario.pair()
     assert device.identity["device_id"]
     assert any(
@@ -248,32 +249,28 @@ def test_pair(scenario):
             "SELECT grant_id, host_confirmed FROM pairing_outcomes WHERE device_id=?",
             (device.identity["device_id"],),
         ).fetchone()
-    with sqlite3.connect(scenario.directory / "plugin/state.sqlite") as connection:
-        host_grant = connection.execute(
-            "SELECT grant_id FROM peer_keys WHERE device_id=?",
-            (device.identity["device_id"],),
-        ).fetchone()
+    host_grant = scenario.active_grant(device.identity["device_id"])
     assert access_grant is not None and access_grant[1] == 1, "Access did not keep the confirmed outcome"
-    assert host_grant is not None and host_grant[0], "Host did not store the committed grant"
-    assert access_grant[0] == host_grant[0], "Access outcome and Host grant disagree"
+    assert host_grant, "Host did not store the committed grant"
+    assert access_grant[0] == host_grant, "Access outcome and Host grant disagree"
     assert access_grant[0].startswith("grant_") and access_grant[0].strip() == access_grant[0]
 
 
-def test_hosts(scenario, paired_device):
+def test_hosts(rust_scenario, rust_paired_device):
     """When a device is paired with a connected host, hosts lists that host as online."""
     assert any(
-        host.get("host_id", host.get("hostId")) == scenario.host and host["online"]
-        for host in paired_device.hosts()
+        host["host_id"] == rust_scenario.host and host["online"]
+        for host in rust_paired_device.hosts()
     )
 
 
-def test_sessions(scenario, paired_device, session_id):
+def test_sessions(rust_scenario, rust_paired_device, rust_session_id):
     """When a paired device queries a host containing a session, the result includes that
     session ID.
     """
     assert any(
-        session.get("session_id", session.get("sessionId")) == session_id
-        for session in paired_device.sessions(scenario.host)
+        session["session_id"] == rust_session_id
+        for session in rust_paired_device.sessions(rust_scenario.host)
     )
 
 
@@ -586,19 +583,23 @@ def test_sync(scenario, paired_device, session_id):
     assert len(paired_device.cached_history_state(scenario.host, other)[1]) == 2
 
 
-def test_revoke(scenario, paired_device):
+def test_revoke(rust_scenario, rust_paired_device):
     """When the paired device is revoked, Access rejects its old token and authenticated remote
     session queries fail.
     """
-    paired_device.revoke()
-    assert paired_device.cli_access_denied()
-    assert paired_device.sessions_exit(scenario.host) != 0
+    rust_paired_device.revoke()
+    wait(rust_paired_device.cli_access_denied, timeout=25)
+    assert rust_paired_device.sessions_exit(rust_scenario.host) != 0
 
 
-def test_host_offline(scenario, paired_device, session_id):
+def test_host_offline(rust_scenario, rust_paired_device, rust_session_id):
     """When the plugin is stopped, sending to its session returns host-offline exit code 5."""
-    scenario.plugin.close()
-    assert paired_device.send_exit(session_id) == 5
+    rust_scenario.plugin.close()
+    wait(lambda: any(
+        host["host_id"] == rust_scenario.host and not host["online"]
+        for host in rust_paired_device.hosts()
+    ), timeout=25)
+    assert rust_paired_device.send_exit(rust_session_id) == 5
 
 
 @pytest.mark.parametrize(
@@ -607,49 +608,63 @@ def test_host_offline(scenario, paired_device, session_id):
         pytest.param(
             "access",
             marks=pytest.mark.description(
-                "When Access restarts without new source commits, session queries recover and the FakeDSH cursor is unchanged."
+                "When Access restarts without new source commits, session queries recover and the DSH history head is unchanged."
             ),
         ),
         pytest.param(
             "plugin",
             marks=pytest.mark.description(
-                "When the plugin restarts without new source commits, session queries recover and the FakeDSH cursor is unchanged."
+                "When the Rust Host restarts without new source commits, session queries recover and the DSH history head is unchanged."
             ),
         ),
     ],
 )
-def test_restart(target, scenario, paired_device, session_id):
+def test_restart(target, rust_scenario, rust_paired_device, rust_session_id):
     """Preserves session history and serves queries after process restart."""
-    paired_device.send(session_id, "fixture message")
-    before = scenario.dsh.snapshot(session_id)["cursor"]
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    committed_native_send(scenario, device, session, native)
+    before = scenario.request("session.history", session_id=native)["head_seq"]
     getattr(scenario, target).close()
     getattr(scenario, "start_" + target)()
-    assert any(session.get("session_id", session.get("sessionId")) == session_id for session in paired_device.sessions(scenario.host)), "Restart lost the selected session"
-    assert scenario.dsh.snapshot(session_id)["cursor"] == before
+    assert any(row["session_id"] == session for row in device.sessions(scenario.host))
+    assert scenario.request("session.history", session_id=native)["head_seq"] == before
 
 
-def test_duplicate_command(scenario, paired_device, session_id):
+def committed_native_send(scenario, device, session, native):
+    """Wait for a real committed turn before sampling the history head."""
+    receipt = device.send_confirmed(session, "synthetic recorded turn", delivery="start-if-idle")
+    scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    return receipt
+
+
+def test_duplicate_command(rust_scenario, rust_paired_device, rust_session_id):
     """When the same command ID, digest and body are submitted again, Access returns the
     original receipt without adding DSH events.
     """
-    original = paired_device.call("session", "send", session_id, "fixture message", "--timeout", "15")["receipt"]
-    before = scenario.dsh.snapshot(session_id)["cursor"]
-    status, receipt = scenario.replay_command(paired_device)
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    original = committed_native_send(scenario, device, session, native)
+    before = scenario.request("session.history", session_id=native)["head_seq"]
+    status, receipt = scenario.replay_command(device)
     assert status in (200, 202)
     assert receipt["requestId"] == original["request_id"]
     assert receipt["commandId"] == original["command_id"]
-    assert scenario.dsh.snapshot(session_id)["cursor"] == before
+    assert scenario.request("session.history", session_id=native)["head_seq"] == before
 
 
-def test_digest_conflict(scenario, paired_device, session_id):
+def test_digest_conflict(rust_scenario, rust_paired_device, rust_session_id):
     """When an existing command ID has a changed body and digest, Access returns HTTP 409
     without adding DSH events.
     """
-    paired_device.call("session", "send", session_id, "fixture message", "--timeout", "15")
-    before = scenario.dsh.snapshot(session_id)["cursor"]
-    status, conflict = scenario.replay_command(paired_device, changed=True, include_conflict_code=True)
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    committed_native_send(scenario, device, session, native)
+    before = scenario.request("session.history", session_id=native)["head_seq"]
+    status, conflict = scenario.replay_command(device, changed=True, include_conflict_code=True)
     assert status == 409 and conflict["code"] == "payload_digest_mismatch"
-    assert scenario.dsh.snapshot(session_id)["cursor"] == before
+    assert scenario.request("session.history", session_id=native)["head_seq"] == before
 
 
 @pytest.mark.parametrize(
@@ -865,18 +880,20 @@ def test_lost_final_notification_refreshes_without_subsequent_events(scenario, p
         live.close()
 
 
-def test_host_scoped_revocation_clears_the_committed_host_peer(scenario, paired_device):
+def test_host_scoped_revocation_clears_the_committed_host_peer(rust_scenario, rust_paired_device):
     """When the host revokes its grant, Access denies the old token and the matching peer is removed by its bound notice."""
-    identity = paired_device.identity["device_id"]
-    assert scenario.host_peer_exists(identity)
-    scenario.revoke_from_host(paired_device)
-    wait(lambda: not scenario.host_peer_exists(identity))
-    assert paired_device.cli_access_denied()
+    scenario, device = rust_scenario, rust_paired_device
+    identity = device.identity["device_id"]
+    assert scenario.active_grant(identity)
+    scenario.revoke_from_host(device)
+    wait(lambda: not scenario.active_grant(identity), timeout=25)
+    wait(device.cli_access_denied, timeout=25)
 
 
-def test_pairing_receipt_survives_lost_response_and_both_restarts(scenario):
+def test_pairing_receipt_survives_lost_response_and_both_restarts(rust_scenario):
     """When FINISH commits but its HTTP response is lost, a fresh CLI resumes through restarted Access and Host without re-pairing or leaking credentials into server receipts."""
     from http.client import HTTPConnection
+    from concurrent.futures import ThreadPoolExecutor
     import json
     import socket
     import threading
@@ -884,6 +901,7 @@ def test_pairing_receipt_survives_lost_response_and_both_restarts(scenario):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from environment import Device, http
 
+    scenario = rust_scenario
     lost = threading.Event()
     allow_finish = threading.Event()
     errors = []
@@ -930,7 +948,13 @@ def test_pairing_receipt_survives_lost_response_and_both_restarts(scenario):
         query["access"] = f"http://127.0.0.1:{proxy.server_port}"
         invitation_uri = urllib.parse.urlunsplit(uri._replace(query=urllib.parse.urlencode(query)))
         device = Device(scenario.directory)
-        code, values = device.invoke("host", "connect", "--invite-stdin", "--yes", stdin_text=invitation_uri, success=False)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            connecting = executor.submit(
+                device.invoke, "host", "connect", "--invite-stdin", "--yes",
+                stdin_text=invitation_uri, success=False,
+            )
+            scenario.approve_pending_pairing(connecting)
+            code, values = connecting.result(timeout=45)
         assert lost.is_set(), "FINISH did not reach committed activation"
         assert code != 0, "lost response did not preserve an uncertain client operation"
         scenario.access.close()
@@ -940,12 +964,11 @@ def test_pairing_receipt_survives_lost_response_and_both_restarts(scenario):
         allow_finish.set()
         operation_id = values[-1]["data"]["operation_id"]
         device.identity = device.call("operation", "recover", operation_id)["connection"]
-        assert scenario.host_peer_exists(device.identity["device_id"])
+        assert scenario.active_grant(device.identity["device_id"])
         assert device.sessions(scenario.host) == []
         # Check stored receipts against the registered hash without reading the
         # native secret store or writing the credential to diagnostics.
         import hashlib
-        from journey_helpers import sql
 
         digest, hello, finish = scenario.sql(
             "SELECT hex(auth_hash) || '|' || hex(hello_response) "
@@ -961,7 +984,7 @@ def test_pairing_receipt_survives_lost_response_and_both_restarts(scenario):
                 for start in range(len(body) - token_bytes + 1)
             ), "plaintext credential persisted in pairing receipt"
         scenario.revoke_from_host(device)
-        assert device.cli_access_denied()
+        wait(device.cli_access_denied, timeout=25)
         assert not errors, "pairing proxy failed before the intended response loss"
     finally:
         proxy.shutdown()
