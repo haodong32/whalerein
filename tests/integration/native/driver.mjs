@@ -40,7 +40,6 @@ export function apply(ctx) {
     let heldQuestionClaims = 0
     let effects = 0
     let gxOriginalSessionList = null
-    let creationHistoryFault = null
     let gxHeldPairCommitResult = null
     let gxOriginal = null
     let gxWaitActive = 0
@@ -721,111 +720,6 @@ export function apply(ctx) {
             const original = entity.attachSession
             entity.attachSession = async (...args) => { entity.attachSession = original; throw new Error('synthetic attachment failure') }
             return {armed:true}
-          }
-          if (method === 'workspace-has-session') {
-            const {workspace} = await ctx.workspaceController.create({path:process.cwd()})
-            return {attached:ctx.workspaceRegistry.get(workspace.workspaceId).sessionIds.includes(sessionId)}
-          }
-          if (method === 'workspace-native-create') {
-            const {workspace} = await ctx.workspaceController.create({path:process.cwd()})
-            const receipt = await host().adapter.executeHost({create_session:{workspace_id:workspace.workspaceId}})
-            const sessionId = receipt.identity?.session_id ?? ''
-            return {receipt, attached: Boolean(sessionId) && ctx.workspaceRegistry.get(workspace.workspaceId).sessionIds.includes(sessionId)}
-          }
-          if (method === 'workspace-attach-fail') {
-            const {workspace} = await ctx.workspaceController.create({path:process.cwd()})
-            const entity = ctx.workspaceRegistry.get(workspace.workspaceId)
-            const original = entity.attachSession
-            entity.attachSession = async () => { throw new Error('synthetic attachment fault') }
-            try { return {result:await host().adapter.executeHost({create_session:{workspace_id:workspace.workspaceId, ...(sessionId ? {preferred_session_id:sessionId} : {})}})} }
-            catch (error) { return {code:error.code, definitive:error.constructor.name === 'DefinitiveExecutionError'} }
-            finally { entity.attachSession = original }
-          }
-          if (method === 'default-preset-info') {
-            const presets = ctx.get('agentPresets')
-            if (!presets) return {available:false}
-            return {available:true, presetId:(await presets.resolve()).id}
-          }
-          if (method === 'session-has-default-preset') {
-            const presets = ctx.get('agentPresets')
-            return {matches:!!presets && presets.presetForSession(ctx.sessions.get(sessionId)) === (await presets.resolve()).id}
-          }
-          if (method === 'create-explicit-preset') {
-            const presets = ctx.get('agentPresets')
-            if (!presets) return {available:false}
-            const preset = (await presets.resolve()).id
-            const result = await host().adapter.executeHost({create_session:{agent_preset:preset}})
-            const sessionId = result.identity?.session_id ?? ''
-            return {available:true, confirmed:Boolean(sessionId) && preset === presets.presetForSession(ctx.sessions.get(sessionId)), receipt:result}
-          }
-          if (method === 'create-missing-preset') {
-            try { return {result:await host().adapter.executeHost({create_session:{agent_preset:'fixture-nonexistent-preset'}})} }
-            catch (error) { return {code:error.code, definitive:error.constructor.name === 'DefinitiveExecutionError'} }
-          }
-          if (method === 'archive-session') {
-            const result = await ctx.workspaceController.archiveSession({sessionId})
-            return {archived:result.archivedSessionIds.includes(sessionId)}
-          }
-          if (method === 'workspace-warning-after-persist') {
-            const presets = ctx.get('agentPresets')
-            const query = ctx.get('sessionQuery')
-            const {workspace} = await ctx.workspaceController.create({path:process.cwd()})
-            const preset = (await presets.resolve()).id
-            const original = presets.mount
-            let outcome, caught
-            presets.mount = async () => { throw Object.assign(new Error('synthetic nested attachment failure'), {isDSHRemoteError:true, code:'session/workspace-attach-failed', details:{sessionId:'fixture-other-session',workspaceId:workspace.workspaceId}}) }
-            try { outcome = await host().adapter.executeHost({create_session:{preferred_session_id:sessionId,workspace_id:workspace.workspaceId,agent_preset:preset}}) }
-            catch (error) { caught = error }
-            finally { presets.mount = original }
-            let persisted = false
-            try {
-              const observation = await query.observeSession(sessionId)
-              persisted = observation.header.id === sessionId
-              await observation[Symbol.asyncDispose]()
-            } catch {}
-            return {reportedSession:outcome?.identity?.session_id ?? null, outcome, code:caught?.code, definitive:caught?.constructor.name === 'DefinitiveExecutionError', persisted}
-          }
-          if (method === 'workspace-error-after-persist') {
-            const presets = ctx.get('agentPresets')
-            const query = ctx.get('sessionQuery')
-            const {workspace} = await ctx.workspaceController.create({path:process.cwd()})
-            const preset = (await presets.resolve()).id
-            const original = presets.mount
-            let caught
-            presets.mount = async () => { throw Object.assign(new Error('synthetic nested workspace failure'), {isDSHRemoteError:true, code:'workspace/not-found', details:{workspaceId:workspace.workspaceId}}) }
-            let outcome
-            try { outcome = await host().adapter.executeHost({create_session:{preferred_session_id:sessionId,workspace_id:workspace.workspaceId,agent_preset:preset}}) }
-            catch (error) { caught = error }
-            finally { presets.mount = original }
-            let persisted = false
-            try {
-              const observation = await query.observeSession(sessionId)
-              persisted = observation.header.id === sessionId
-              await observation[Symbol.asyncDispose]()
-            } catch {}
-            return {code:caught?.code ?? outcome?.failure_code, outcome, identity:outcome?.identity?.session_id ?? null, definitive:caught?.constructor.name === 'DefinitiveExecutionError', persisted}
-          }
-          if (method === 'create-adapter') return host().adapter.executeHost({create_session:{}})
-          if (method === 'create-native-default') return ctx.sessionController.create({})
-          if (method === 'creation-hold-history-failure') {
-            if (creationHistoryFault) throw new Error('history fault already armed')
-            const adapter = host().adapter
-            const original = adapter.readHistory
-            const fault = {adapter, original, attempts: 0}
-            creationHistoryFault = fault
-            adapter.readHistory = async function(target, ...args) {
-              if (target !== sessionId) return original.call(this, target, ...args)
-              fault.attempts++
-              throw new Error('synthetic history read failure')
-            }
-            return {armed:true}
-          }
-          if (method === 'creation-release-history-failure') {
-            const fault = creationHistoryFault
-            if (!fault) throw new Error('history fault not armed')
-            fault.adapter.readHistory = fault.original
-            creationHistoryFault = null
-            return {restored:true, attempts:fault.attempts}
           }
           if (method === 'create-preferred') return host().adapter.executeHost({create_session:{preferred_session_id:sessionId}})
           if (method === 'create') return ctx.sessionController.create({ cwd: process.cwd() })

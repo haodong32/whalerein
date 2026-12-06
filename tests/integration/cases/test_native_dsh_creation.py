@@ -1,10 +1,18 @@
 """Native DSH integration scenarios for creation."""
 
+import json
 from subprocess import CalledProcessError
 
 import pytest
 
 from native_app_server import native_app_server
+from native_creation_helpers import (
+    arm_creation_fault,
+    native_creation_facts,
+    native_session_ids,
+    native_workspace,
+    public_session_ids,
+)
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
@@ -27,17 +35,30 @@ def test_native_adapter_create_default_and_reuse(rust_scenario, rust_paired_devi
     assert scenario.model.calls == 0
 
 
-def test_native_adapter_workspace_attachment_and_failure(scenario, paired_device):
+@pytest.mark.source_creation_probe
+def test_native_adapter_workspace_attachment_and_failure(rust_scenario, rust_paired_device):
     """An unproven native attachment failure remains unknown after create and reuse."""
-    successful = scenario.request("workspace-native-create")
-    existing = (successful["receipt"].get("identity") or {}).get("session_id", "")
-    assert existing and successful["attached"]
-    attached = scenario.request("workspace-attach-fail", sessionId=existing)
-    assert attached.get("result", {}).get("attach_error") == "workspace_attach_failed"
-    before = len(paired_device.sessions(scenario.host))
-    fresh = scenario.request("workspace-attach-fail")
-    assert fresh.get("result", {}).get("attach_error") == "workspace_attach_failed"
-    assert len(paired_device.sessions(scenario.host)) == before + 1
+    scenario, device = rust_scenario, rust_paired_device
+    workspace = native_workspace(scenario)["workspaceId"]
+    attached = scenario.request("session.create", workspace_id=workspace)
+    existing = attached["session_id"]
+    assert native_creation_facts(scenario) == [
+        {"sessionId": existing, "attached": True, "presetId": native_workspace(scenario)["presetId"]},
+    ]
+    scenario.owner("refresh_inventory")
+    before = public_session_ids(device, scenario)
+    for preferred in (existing, None):
+        before_native = native_session_ids(scenario)
+        facts = arm_creation_fault(scenario, "attach")
+        params = {"preferred_session_id": preferred} if preferred is not None else {}
+        with pytest.raises(CalledProcessError) as failure:
+            scenario.request("session.create", workspace_id=workspace, **params)
+        assert "probe failed: -32012 " in failure.value.stderr
+        assert json.loads(facts.read_text(encoding="utf-8")) == {"attachmentEntered": True}
+        delta = native_session_ids(scenario) - before_native
+        assert len(delta) == int(preferred is None)
+    scenario.owner("refresh_inventory")
+    assert len(public_session_ids(device, scenario) - before) == 1
     assert scenario.model.calls == 0
 
 
@@ -125,88 +146,119 @@ def test_native_remote_session_create_and_reuse(rust_scenario, rust_paired_devic
     assert scenario.model.calls == 1
 
 
-def test_native_remote_workspace_creation(scenario, paired_device):
+@pytest.mark.source_creation_probe
+def test_native_remote_workspace_creation(rust_scenario, rust_paired_device):
     """An isolated CLI creates a native session attached to the requested workspace."""
-    assert scenario.request("test-enable-create")["enabled"]
-    workspace = scenario.request("workspace-id")["workspaceId"]
-    created = paired_device.call("session", "create", "--host", scenario.host, "--workspace", workspace)["lifecycle_receipt"]
+    scenario, device = rust_scenario, rust_paired_device
+    workspace = native_workspace(scenario)["workspaceId"]
+    created = device.call("session", "create", "--host", scenario.host, "--workspace", workspace)["lifecycle_receipt"]
     assert created["disposition"] == "READY"
-    assert scenario.request("workspace-has-session", sessionId=created["session_id"])["attached"]
+    facts, = native_creation_facts(scenario)
+    assert facts["attached"] and facts["sessionId"] == scenario.only_native_session()
+    assert public_session_ids(device, scenario) == {created["session_id"]}
     assert scenario.model.calls == 0
 
 
-def test_native_create_falls_back_from_started_and_archived_identity(scenario):
+@pytest.mark.source_creation_probe
+def test_native_create_falls_back_from_started_and_archived_identity(rust_scenario, rust_paired_device):
     """Preferred identities that have started or are archived use native fallback identities."""
-    started = scenario.request("create-adapter")["identity"]["session_id"]
+    scenario, device = rust_scenario, rust_paired_device
+    started = device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]["session_id"]
+    native = scenario.only_native_session()
     scenario.model.plan()
-    scenario.request("start", sessionId=started)
-    scenario.wait_idle(started)
-    fallback = scenario.request("create-preferred", sessionId=started)
-    fallback_id = (fallback.get("identity") or {}).get("session_id", "")
-    assert fallback_id and fallback_id != started
-    workspace = scenario.request("workspace-native-create")["receipt"]["identity"]["session_id"]
-    assert scenario.request("archive-session", sessionId=workspace)["archived"]
-    archived = scenario.request("create-preferred", sessionId=workspace)
-    archived_id = (archived.get("identity") or {}).get("session_id", "")
-    assert archived_id and archived_id != workspace
+    device.send_confirmed(started, "synthetic fixture", delivery="start-if-idle")
+    scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    fallback = scenario.request("session.create", preferred_session_id=native)
+    assert fallback["session_id"] != native
+
+    workspace = native_workspace(scenario)["workspaceId"]
+    archived = scenario.request("session.create", workspace_id=workspace)["session_id"]
+    probe = scenario.directory / "source" / "creation-probe"
+    probe.with_name("creation-probe.archive").write_text(archived, encoding="utf-8")
+    scenario.native_sessions()
+    assert json.loads(probe.with_name("creation-probe.archive-facts").read_text(encoding="utf-8")) == {"archived": True}
+    result = scenario.request("session.create", preferred_session_id=archived)
+    assert result["session_id"] != archived
+    assert len({native, fallback['session_id'], archived, result['session_id']}) == 4
     assert scenario.model.calls == 1
 
 
-def test_native_create_explicit_and_missing_preset(scenario, paired_device):
+@pytest.mark.source_creation_probe
+def test_native_create_explicit_and_missing_preset(rust_scenario, rust_paired_device):
     """An available native preset is applied; absent presets do not produce a claimed identity."""
-    before = len(paired_device.sessions(scenario.host))
-    missing = scenario.request("create-missing-preset")
-    facts = missing.get("result", {})
-    assert facts.get("failure_code") in ("not_found", "invalid_argument") or facts.get("entered") is False
-    assert len(paired_device.sessions(scenario.host)) == before
-    created = scenario.request("create-explicit-preset")
-    assert created["available"] and created["confirmed"]
-    assert created["receipt"].get("identity", {}).get("session_id")
-    assert len(paired_device.sessions(scenario.host)) == before + 1
+    scenario, device = rust_scenario, rust_paired_device
+    preset = native_workspace(scenario)["presetId"]
+    before = public_session_ids(device, scenario)
+    native_before = native_session_ids(scenario)
+    with pytest.raises(CalledProcessError) as failure:
+        scenario.request("session.create", preset="fixture-nonexistent-preset")
+    assert "probe failed:" in failure.value.stderr
+    assert public_session_ids(device, scenario) == before and native_session_ids(scenario) == native_before
+    created = scenario.request("session.create", preset=preset)
+    facts, = native_creation_facts(scenario)
+    assert facts["sessionId"] == created["session_id"] and facts["presetId"] == preset
+    scenario.owner("refresh_inventory")
+    assert len(public_session_ids(device, scenario) - before) == 1
     assert scenario.model.calls == 0
 
 
-def test_native_remote_workspace_attachment_unknown(scenario, paired_device):
+@pytest.mark.capture_delivery_replay
+@pytest.mark.source_creation_probe
+@pytest.mark.source_create_counter
+def test_native_remote_workspace_attachment_unknown(rust_scenario, rust_paired_device):
     """An unproven native attachment failure reports unknown without retrying create."""
-    assert scenario.request("test-enable-create")["enabled"]
-    workspace = scenario.request("workspace-id")["workspaceId"]
-    before = len(paired_device.sessions(scenario.host))
-    assert scenario.request("test-fail-next-attachment")["armed"]
-    exit_code, envelopes = paired_device.invoke("session", "create", "--host", scenario.host, "--workspace", workspace, success=False)
-    assert len(paired_device.sessions(scenario.host)) == before + 1
-    receipt = envelopes[-1].get("data", {}).get("lifecycle_receipt")
-    if receipt:
-        # The native create proved a real identity; only the follow-up
-        # workspace attachment failed.
-        assert receipt["disposition"] == "READY_WITH_WARNING"
-        assert receipt["warning_code"] == "workspace_attach_failed"
-        assert exit_code == 0
-    else:
-        assert exit_code == 7 and envelopes[-1]["error"]["code"] == "unknown"
-    assert scenario.model.calls == 0
+    scenario, device = rust_scenario, rust_paired_device
+    workspace = native_workspace(scenario)["workspaceId"]
+    before = public_session_ids(device, scenario)
+    facts = arm_creation_fault(scenario, "attach")
+    code, envelopes = device.invoke("session", "create", "--host", scenario.host, "--workspace", workspace, success=False)
+    assert code == 7 and envelopes[-1]["error"]["code"] == "unknown"
+    assert not envelopes[-1].get("data", {}).get("lifecycle_receipt")
+    assert json.loads(facts.read_text(encoding="utf-8")) == {"attachmentEntered": True}
+    scenario.owner("refresh_inventory")
+    after = public_session_ids(device, scenario)
+    assert len(after - before) == 1
+    native = scenario.only_native_session()
+    pending, = device.call("operation", "list")["pending_commands"]
+    command = pending["command_id"]
+    status, result = scenario.delivery_replay.replay(command)
+    assert status in (200, 202) and result["commandId"] == command
+    code, values = device.invoke("operation", "recover", pending["request_id"], success=False)
+    assert code == 7 and values[-1]["error"]["code"] == "unknown"
+    assert public_session_ids(device, scenario) == after and scenario.only_native_session() == native
+    assert scenario.source_create_calls() == 1 and scenario.model.calls == 0
 
 
-def test_native_remote_workspace_with_preset_and_independent_creations(scenario, paired_device):
+@pytest.mark.source_creation_probe
+def test_native_remote_workspace_with_preset_and_independent_creations(rust_scenario, rust_paired_device):
     """Distinct native create commands at one workspace retain distinct IDs and the requested preset."""
-    assert scenario.request("test-enable-create")["enabled"]
-    workspace = scenario.request("workspace-id")["workspaceId"]
-    preset = scenario.request("default-preset-info")
-    assert preset["available"]
-    first = paired_device.call("session", "create", "--host", scenario.host, "--workspace", workspace, "--preset", preset["presetId"])["lifecycle_receipt"]
-    second = paired_device.call("session", "create", "--host", scenario.host, "--workspace", workspace, "--preset", preset["presetId"])["lifecycle_receipt"]
+    scenario, device = rust_scenario, rust_paired_device
+    placement = native_workspace(scenario)
+    args = (
+        "session", "create", "--host", scenario.host,
+        "--workspace", placement["workspaceId"], "--preset", placement["presetId"],
+    )
+    first, second = [device.call(*args)["lifecycle_receipt"] for _ in range(2)]
     assert first["session_id"] != second["session_id"]
-    for receipt in (first, second):
-        assert receipt["disposition"] == "READY"
-        assert scenario.request("workspace-has-session", sessionId=receipt["session_id"])["attached"]
-        assert scenario.request("session-has-default-preset", sessionId=receipt["session_id"])["matches"]
+    assert all(receipt["disposition"] == "READY" for receipt in (first, second))
+    facts = native_creation_facts(scenario)
+    assert len(facts) == 2 and {fact["sessionId"] for fact in facts} == native_session_ids(scenario)
+    assert all(fact["attached"] and fact["presetId"] == placement["presetId"] for fact in facts)
     assert scenario.model.calls == 0
 
 
-def test_native_workspace_error_can_occur_after_session_persistence(scenario):
+@pytest.mark.source_creation_probe
+def test_native_workspace_error_can_occur_after_session_persistence(rust_scenario):
     """Detect whether the same workspace error can arise inside preset setup after persistence."""
-    result = scenario.request("workspace-error-after-persist", sessionId="fixture-workspace-race")
-    assert result["persisted"] is True
-    # A structured nested workspace error entered native but never proved which
-    # session it created; the adapter reports facts without a claimed identity.
-    assert result["identity"] is None
+    scenario = rust_scenario
+    placement = native_workspace(scenario)
+    facts = arm_creation_fault(scenario, "nested-workspace")
+    with pytest.raises(CalledProcessError) as failure:
+        scenario.request(
+            "session.create", preferred_session_id="fixture-workspace-race",
+            workspace_id=placement["workspaceId"], preset=placement["presetId"],
+        )
+    assert "probe failed: -32012 " in failure.value.stderr
+    assert json.loads(facts.read_text(encoding="utf-8")) == {"persisted": True}
     assert scenario.model.calls == 0

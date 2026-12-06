@@ -1,23 +1,32 @@
 """Native DSH integration scenarios for lifecycle."""
 
 import hashlib
+import json
+from subprocess import CalledProcessError
 
 import pytest
 
 from environment import http, wait
+from native_creation_helpers import arm_creation_fault, native_workspace
 
 from _native_dsh_support import events, text_fields
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
-def test_native_nested_attachment_error_never_confirms_wrong_identity(scenario):
-    """Detect a nested structured attachment failure after a different native session is persisted."""
-    result = scenario.request("workspace-warning-after-persist", sessionId="fixture-actual-session")
-    # The error names a different session than the one actually persisted, so no
-    # identity is claimed and no READY_WITH_WARNING is fabricated.
-    assert result["persisted"] is True
-    assert result["reportedSession"] is None
+@pytest.mark.source_creation_probe
+def test_native_nested_attachment_error_never_confirms_wrong_identity(rust_scenario):
+    """An attachment failure naming a different session cannot confirm an identity."""
+    scenario = rust_scenario
+    placement = native_workspace(scenario)
+    facts = arm_creation_fault(scenario, "nested-attachment")
+    with pytest.raises(CalledProcessError) as failure:
+        scenario.request(
+            "session.create", preferred_session_id="fixture-actual-session",
+            workspace_id=placement["workspaceId"], preset=placement["presetId"],
+        )
+    assert "probe failed: -32012 " in failure.value.stderr
+    assert json.loads(facts.read_text(encoding="utf-8")) == {"persisted": True}
     assert scenario.model.calls == 0
 
 

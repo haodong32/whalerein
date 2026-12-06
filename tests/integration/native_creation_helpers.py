@@ -39,3 +39,9 @@ def public_session_ids(device, scenario):
 
 def native_session_ids(scenario):
     return {item["sessionId"] for item in scenario.native_sessions()}
+
+
+def arm_creation_fault(scenario, kind):
+    probe = scenario.directory / "source" / "creation-probe"
+    probe.with_name("creation-probe.fault").write_text(kind, encoding="utf-8")
+    return probe.with_name("creation-probe.fault-facts")
