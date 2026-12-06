@@ -14,7 +14,14 @@ import pytest
 
 from environment import wait
 from native_delivery_receipt_helpers import assert_unconfirmed_delivery_recovery
-from native_queue_helpers import held_native_queue, native_user_messages, retained_native_queue
+from native_queue_helpers import (
+    arm_queue_fault,
+    held_native_queue,
+    native_user_messages,
+    queue_journal_state,
+    queue_update_count,
+    retained_native_queue,
+)
 
 from _native_dsh_support import events
 
@@ -529,38 +536,35 @@ def test_native_queue_splice_preserves_live_history_continuity(rust_scenario, ru
         watcher.close()
 
 
-def test_native_queue_unknown_survives_restart(scenario, paired_device):
+@pytest.mark.capture_delivery_replay
+@pytest.mark.source_queue_probe
+def test_native_queue_unknown_survives_restart(rust_scenario, rust_paired_device, rust_session_id):
     """A lost queue-edit receipt stays unknown across DSH restart and is never resubmitted."""
-    import sqlite3
-
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add", sessionId=session)
-    source=scenario.request("queue-read", sessionId=session)
-    item=source["items"][0]["id"]
-    paired_device.sessions(scenario.host)
-    scenario.request("arm-queue-receipt-loss")
-    code, outcome = paired_device.invoke("session", "queue", "edit", "--session", session, "--item", item, "replacement fixture", success=False)
-    assert code != 0 and outcome[-1]["error"]["code"] == "unknown"
-    assert scenario.request("queue-read", sessionId=session)["items"][0]["fixtureText"]
-    with sqlite3.connect(scenario.directory / "plugin/state.sqlite") as db:
-        row=db.execute("SELECT command_id, status FROM commands ORDER BY created_at DESC LIMIT 1").fetchone()
-    assert row and row[1] == "unknown"
-    calls=scenario.model.calls
-    scenario.native.close()
-    scenario.start_native()
-    with sqlite3.connect(scenario.directory / "plugin/state.sqlite") as db:
-        recovered=db.execute("SELECT status FROM commands WHERE command_id=?",(row[0],)).fetchone()
-    assert recovered == ("unknown",)
-    assert scenario.request("count-queue-mutations")["armed"]
-    status, receipt = scenario.replay_command(paired_device)
-    assert status in (200,202) and receipt["commandId"] == row[0]
-    assert scenario.request("queue-mutation-count")["calls"] == 0
-    assert not scenario.request("queue-read", sessionId=session)["available"]
-    assert scenario.model.calls == calls
-    scenario.model.release.set()
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_queue(scenario, device, session, "synthetic queued prompt") as (native, [queued]):
+        count = queue_update_count(scenario)
+        arm_queue_fault(scenario, "receipt")
+        code, outcome = device.invoke(
+            "session", "queue", "edit", session, "--item", queued["id"], "replacement fixture", success=False,
+        )
+        assert code == 7 and outcome[-1]["error"]["code"] == "unknown"
+        edited, = scenario.request("queue.read", session_id=native)["items"]
+        assert edited["id"] == queued["id"]
+        assert edited["content"] == [{"type": "text", "text": "replacement fixture"}]
+        assert queue_update_count(scenario) == count + 1
+        pending, = device.call("operation", "list")["pending_commands"]
+        command = pending["command_id"]
+        assert queue_journal_state(scenario, command) == [("unknown",)]
+        calls = scenario.model.calls
+        scenario.restart_source()
+        assert queue_journal_state(scenario, command) == [("unknown",)]
+        status, receipt = scenario.delivery_replay.replay(command)
+        assert status in (200, 202) and receipt["commandId"] == command
+        code, outcome = device.invoke("operation", "recover", pending["request_id"], success=False)
+        assert code == 7 and outcome[-1]["error"]["code"] == "unknown"
+        assert not device.call("session", "queue", "list", session)["available"]
+        assert queue_update_count(scenario) == count + 1
+        assert scenario.model.calls == calls
 
 
 def test_native_queue_privileged_next_turn_is_readonly(scenario, paired_device):
@@ -632,24 +636,21 @@ def test_native_pending_queue_attachment_remote_replacement(scenario, paired_dev
     scenario.model.release.set()
 
 
-def test_native_queue_refresh_failure_keeps_receipt(scenario, paired_device):
-    """A confirmed native edit remains successful if its next refresh fails, and a later refresh is current."""
-    session=scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start",sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add",sessionId=session)
-    source=scenario.request("queue-read",sessionId=session)
-    item=source["items"][0]["id"]
-    paired_device.sessions(scenario.host)
-    assert scenario.request("arm-queue-refresh-failure")["armed"]
-    result=paired_device.call("session", "queue","edit","--session",session,"--item",item,"replacement fixture")
-    assert result["command"]["status"] == "succeeded" and result["refresh"] == "unavailable"
-    assert "replacement fixture" not in str(result)
-    current=paired_device.call("session", "queue","list","--session",session)
-    assert current["available"] and current["items"][0]["item_id"] == item
-    assert scenario.request("queue-read",sessionId=session)["items"][0]["fixtureText"]
-    scenario.model.release.set()
+@pytest.mark.source_queue_probe
+def test_native_queue_refresh_failure_keeps_receipt(rust_scenario, rust_paired_device, rust_session_id):
+    """A confirmed native edit remains successful if its next refresh fails."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_queue(scenario, device, session, "synthetic queued prompt") as (native, [queued]):
+        arm_queue_fault(scenario, "refresh")
+        result = device.call("session", "queue", "edit", session, "--item", queued["id"], "replacement fixture")
+        assert result["command"]["status"] == "succeeded" and result["refresh"] == "unavailable"
+        assert "replacement fixture" not in str(result)
+        counters = scenario.directory / "source" / "source-counters"
+        assert counters.read_text(encoding="utf-8").splitlines().count("queue-refresh-failed") == 1
+        remote = device.call("session", "queue", "list", session)
+        assert remote["available"] and [item["item_id"] for item in remote["items"]] == [queued["id"]]
+        native_item, = scenario.request("queue.read", session_id=native)["items"]
+        assert native_item["content"] == [{"type": "text", "text": "replacement fixture"}]
 
 
 def test_native_queue_live_empty_and_cold_passive(rust_scenario, rust_paired_device, rust_session_id):

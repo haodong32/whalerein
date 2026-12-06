@@ -18,6 +18,8 @@ export function apply(ctx) {
     const updateQueue = controller.updateQueue;
     const failList = file + ".fail-list";
     const holdHistory = file + ".hold-history";
+    const queueFault = file + '.queue-fault';
+    let refreshFault;
     appendFileSync(file, '', { mode: 0o600 });
     const observedCreate = function (...args) {
       appendFileSync(file, 'create\n');
@@ -50,6 +52,11 @@ export function apply(ctx) {
     controller.events = observedEvents;
     const observedState = async function (...args) {
       appendFileSync(file, 'read-state\n');
+      if (refreshFault && args[0]?.sessionId === refreshFault.sessionId && --refreshFault.reads === 0) {
+        refreshFault = undefined;
+        appendFileSync(file, 'queue-refresh-failed\n');
+        throw new Error('Fixture queue refresh failed');
+      }
       const value = await state.apply(this, args);
       const idleSample = file + '.hold-idle-sample';
       if (value.running === false && existsSync(idleSample)) {
@@ -75,7 +82,17 @@ export function apply(ctx) {
           await delay(20);
         }
       }
-      return updateQueue.apply(this, args);
+      if (!existsSync(queueFault)) return updateQueue.apply(this, args);
+      const kind = readFileSync(queueFault, 'utf8');
+      unlinkSync(queueFault);
+      const receipt = await updateQueue.apply(this, args);
+      if (receipt?.accepted !== true) throw new Error('Fixture expected a native queue mutation');
+      if (kind === 'receipt') throw new Error('Fixture lost the queue acknowledgement');
+      if (kind !== 'refresh') throw new Error('Unknown fixture queue fault');
+      // The App Server reads state to complete the mutation response first.
+      // The CLI then issues its own inventory refresh as a separate RPC.
+      refreshFault = { sessionId: args[0].sessionId, reads: 2 };
+      return receipt;
     };
     if (typeof state === 'function') controller.state = observedState;
     const observedPrompt = async function (...args) {

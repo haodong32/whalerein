@@ -50,3 +50,9 @@ def queue_journal_state(scenario, command):
             "SELECT state FROM journal WHERE operation_id = ? AND kind IN ('queue_edit', 'queue_remove', 'queue_promote')",
             (command,),
         ).fetchall()
+
+
+def arm_queue_fault(scenario, kind):
+    marker = scenario.directory / "source" / "source-counters.queue-fault"
+    with marker.open("x", encoding="utf-8") as fault:
+        fault.write(kind)

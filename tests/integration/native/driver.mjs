@@ -1414,17 +1414,6 @@ let channelQueueBarrier = null
             return {armed:true}
           }
           if (method === 'queue-privileged-add') { const agent=ctx.agents.get(sessionId);if (!agent) throw new Error('agent unavailable');const message=createSystemMessage('synthetic privileged content');agent.inbox.append('next-turn',message);return {id:message.id} }
-          if (method === 'arm-queue-refresh-failure') {
-            const adapter=host().adapter
-            const update=adapter.updatePendingQueue.bind(adapter),read=adapter.readPendingQueue.bind(adapter)
-            adapter.updatePendingQueue=async (...args)=>{
-              const result=await update(...args)
-              adapter.updatePendingQueue=update
-              adapter.readPendingQueue=async()=>{adapter.readPendingQueue=read;throw new Error('synthetic refresh failure')}
-              return result
-            }
-            return {armed:true}
-          }
           if (method === 'queue-context-add') {
             const agent = ctx.agents.get(sessionId)
             if (!agent) throw new Error('agent unavailable')
