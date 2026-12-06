@@ -314,6 +314,8 @@ struct IOSAttempt {
     state: String,
     expires: u64,
     #[serde(default)]
+    proof_key: String,
+    #[serde(default)]
     #[zeroize(skip)]
     platform: CloudAuthPlatform,
     #[serde(default)]
@@ -423,7 +425,7 @@ impl AccountClient {
         let Some(session) = load_state(secrets)?.active else {
             return Ok(None);
         };
-        if session.expires <= unix_now() {
+        if session.expires <= unix_now() || session.proof_key.is_empty() {
             return Ok(None);
         }
         let account = session.verified.clone();
@@ -472,7 +474,7 @@ impl AccountClient {
                 .active
                 .as_mut()
                 .ok_or(CoreError::AuthenticationRequired)?;
-            if active.expires <= unix_now() {
+            if active.expires <= unix_now() || active.proof_key.is_empty() {
                 return Err(CoreError::AuthenticationRequired);
             }
             verify_bound_scope(&self.instance, &active.verified)?;
@@ -848,6 +850,9 @@ impl AccountClient {
         let session = load_state(&self.secrets)?
             .active
             .ok_or(CoreError::Unauthorized)?;
+        if session.proof_key.is_empty() {
+            return Err(CoreError::AuthenticationRequired);
+        }
         let active: ActiveSession = self
             .get("api/v1/client/me", Some(&session.credential))
             .await?;
@@ -1191,7 +1196,7 @@ fn new_proof_key() -> String {
 }
 
 fn session_proof_public_key(proof_key: &str) -> Option<String> {
-    let document = URL_SAFE_NO_PAD.decode(proof_key).ok()?;
+    let document = Zeroizing::new(URL_SAFE_NO_PAD.decode(proof_key).ok()?);
     let pair = Ed25519KeyPair::from_pkcs8(&document).ok()?;
     Some(URL_SAFE_NO_PAD.encode(pair.public_key().as_ref()))
 }

@@ -28,6 +28,7 @@ impl AccountClient {
         let credential = new_token();
         let revocation = new_token();
         let verifier = new_token();
+        let proof_key = new_proof_key();
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
 
         #[derive(Serialize)]
@@ -39,6 +40,7 @@ impl AccountClient {
             code_challenge: &'a str,
             code_challenge_method: &'a str,
             redirect_uri: &'a str,
+            proof_public_key: String,
             /// Android Cloud routes bind the attempt to the app instance.
             /// iOS keeps its existing body.
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -64,6 +66,8 @@ impl AccountClient {
                 code_challenge: &challenge,
                 code_challenge_method: "S256",
                 redirect_uri: platform.redirect_uri(self.cloud_environment()),
+                proof_public_key: session_proof_public_key(&proof_key)
+                    .ok_or_else(|| CoreError::InvalidInput("session proof key".into()))?,
                 instance_id: android_instance,
             })
             .send()
@@ -107,6 +111,7 @@ impl AccountClient {
             challenge,
             state: cloud_state,
             expires: begin.expires_at,
+            proof_key,
             platform,
             exchange_started: false,
         });
@@ -128,6 +133,9 @@ impl AccountClient {
             let _lock = self.lock("account.lock").await?;
             let mut state = load_state(&self.secrets)?;
             let attempt = state.ios.as_mut().ok_or(CoreError::Unauthorized)?;
+            if attempt.proof_key.is_empty() {
+                return Err(CoreError::AuthenticationRequired);
+            }
             let parsed = Url::parse(callback_url)
                 .map_err(|_| CoreError::InvalidInput("invalid Cloud sign-in callback".into()))?;
             if !attempt
@@ -244,17 +252,13 @@ impl AccountClient {
             self.save(&state)?;
             return Err(error);
         }
-        state.ios = None;
-        state.active = Some(Session {
-            id: active.session_id,
-            credential: std::mem::take(&mut attempt.credential),
-            revocation: std::mem::take(&mut attempt.revocation),
-            expires: active.expires_at,
-            verified: verified.clone(),
-            regional: None,
-            proof_key: String::new(),
-        });
-        self.save(&state)?;
+        self.install_native_session(
+            &mut state,
+            &mut attempt,
+            active.session_id,
+            active.expires_at,
+            &verified,
+        )?;
         Ok(verified)
     }
 
@@ -270,6 +274,9 @@ impl AccountClient {
             if attempt.expires <= unix_now() {
                 self.save(&state)?;
                 return Err(CoreError::Unauthorized);
+            }
+            if attempt.proof_key.is_empty() {
+                return Err(CoreError::AuthenticationRequired);
             }
             attempt
         };
@@ -307,18 +314,43 @@ impl AccountClient {
         self.check_native_attempt(&mut state, &attempt, &active.session_id)?;
         let verified = active.account;
         self.instance.bind_account(&verified.scope())?;
+        self.install_native_session(
+            &mut state,
+            &mut attempt,
+            active.session_id,
+            active.expires_at,
+            &verified,
+        )?;
+        Ok(verified)
+    }
+
+    fn install_native_session(
+        &self,
+        state: &mut AccountState,
+        attempt: &mut IOSAttempt,
+        id: String,
+        expires: u64,
+        verified: &SignedInAccount,
+    ) -> CoreResult<()> {
         state.ios = None;
+        if let Some(mut previous) = state.active.take() {
+            if previous.id != id {
+                state.logouts.push(Logout {
+                    id: std::mem::take(&mut previous.id),
+                    revocation: std::mem::take(&mut previous.revocation),
+                });
+            }
+        }
         state.active = Some(Session {
-            id: active.session_id,
+            id,
             credential: std::mem::take(&mut attempt.credential),
             revocation: std::mem::take(&mut attempt.revocation),
-            expires: active.expires_at,
+            expires,
             verified: verified.clone(),
             regional: None,
-            proof_key: String::new(),
+            proof_key: std::mem::take(&mut attempt.proof_key),
         });
-        self.save(&state)?;
-        Ok(verified)
+        self.save(state)
     }
 
     fn check_native_attempt(
