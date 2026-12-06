@@ -52,8 +52,17 @@ export function apply(ctx) {
       const value = await state.apply(this, args);
       return existsSync(file + '.queue-idle') ? { ...value, running: false } : value;
     };
-    const observedUpdate = function (...args) {
+    const observedUpdate = async function (...args) {
       appendFileSync(file, 'update-queue\n');
+      const gate = file + '.hold-promotion';
+      if (args[0]?.action?.kind === 'steer' && existsSync(gate)) {
+        appendFileSync(file, 'promotion-held\n');
+        const deadline = Date.now() + 15_000;
+        while (existsSync(gate)) {
+          if (Date.now() >= deadline) throw new Error('Fixture promotion gate timed out');
+          await delay(20);
+        }
+      }
       return updateQueue.apply(this, args);
     };
     if (typeof state === 'function') controller.state = observedState;

@@ -78,56 +78,64 @@ def test_native_interrupt_releases_an_open_question_claim(scenario, paired_devic
 
 
 @pytest.mark.description("The next native turn after model set reports the selected model as used.")
-def test_native_model_set_is_used_by_the_next_turn(scenario, paired_device):
-    session = scenario.create()
-    paired_device.sessions(scenario.host)
-    catalog = scenario.request("model-catalog")
-    group = next(group for group in catalog["groups"] if len(group.get("models", [])) >= 2)
+def test_native_model_set_is_used_by_the_next_turn(
+    rust_scenario, rust_paired_device, rust_session_id,
+):
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    catalog = scenario.request("model.list")
+    group = next(group for group in catalog["groups"] if len(group["models"]) >= 2)
     selected = group["models"][1]
-    paired_device.call("session", "model", "set", "--session", session, "--provider", group["id"], "--model", selected["id"])
+    receipt = device.call(
+        "session", "model", "set", session, "--provider", group["id"], "--model", selected["id"],
+    )
+    assert receipt["model_selection"]["selected"]["model"] == selected["id"]
     scenario.model.plan()
-    paired_device.send_confirmed(session, "synthetic model turn", delivery="start-if-idle")
-    scenario.wait_idle(session)
-    observed = scenario.request("model-read", sessionId=session)
+    device.send_confirmed(session, "synthetic model turn", delivery="start-if-idle")
+    scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    observed = scenario.request("model.read", session_id=native)
     assert observed["last_used"]["model"] == selected["id"]
     assert observed["pending"] is None
     assert observed["next"]["model"] == selected["id"]
 
 
+@pytest.mark.source_queue_probe
 @pytest.mark.description("A queue promotion whose session goes idle before the native update never claims a silent success.")
-def test_native_queue_promotion_state_race_is_observable(scenario, paired_device):
-    session = scenario.create()
-    paired_device.sessions(scenario.host)
+def test_native_queue_promotion_state_race_is_observable(
+    rust_scenario, rust_paired_device, rust_session_id,
+):
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
     scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add", sessionId=session)
-    item = scenario.request("queue-read", sessionId=session)["items"][0]["id"]
-    assert scenario.request("gx-hold-native-operation", config={"operation": "queue_promote"})["armed"]
-    process = _cli(paired_device, "session", "queue", "steer", "--session", session, "--item", item)
+    counters = scenario.directory / "source" / "source-counters"
+    gate = counters.with_suffix(".hold-promotion")
+    process = None
     try:
-        # The adapter observed a running session and reached the native update.
-        wait(lambda: scenario.request("gx-held-native-status")["entered"], timeout=15, process=scenario.native)
-        # The turn ends before the held native update is applied.
+        device.send_confirmed(session, "synthetic active queue turn", delivery="start-if-idle")
+        assert scenario.model.started.wait(timeout=15)
+        scenario.request("session.send", session_id=native, mode="queue", content="synthetic queued turn")
+
+        def queue():
+            return device.call("session", "queue", "list", session)["items"]
+
+        wait(queue, timeout=10)
+        pending, = queue()
+        gate.touch(exist_ok=False)
+        process = _cli(device, "session", "queue", "steer", session, "--item", pending["item_id"])
+        wait(lambda: "promotion-held" in counters.read_text(encoding="utf-8").splitlines(), timeout=12)
         scenario.model.release.set()
-        scenario.wait_idle(session)
-        assert scenario.request("gx-release-native-operation")["released"]
-        output, error = process.communicate(timeout=30)
-        assert scenario.request("gx-held-native-status")["calls"] == 1
-        code = process.returncode
-        result = json.loads(output) if output.strip() else {}
-        assert code in (0, 7, 8), (code, output, error)
-        items = paired_device.call("session", "queue", "list", "--session", session)["items"]
-        placement = items[0]["placement"] if items else ""
-        if code == 0:
-            assert result["data"]["command"]["status"] == "succeeded"
-            assert placement == "STEERING"
-        else:
-            # Unconfirmed or conflict, but never a success claim without the change.
-            assert result.get("error", {}).get("code") in ("unknown", "conflict")
-            assert placement in ("QUEUED", "STEERING", "")
+        assert len(scenario.wait_for_assistant(native, count=2)) == 2
+        scenario.wait_for_idle(native)
+        gate.unlink()
+        output, _ = process.communicate(timeout=20)
+        assert process.returncode in (7, 8)
+        assert json.loads(output)["error"]["code"] in ("unknown", "conflict")
+        assert counters.read_text(encoding="utf-8").splitlines().count("update-queue") == 1
+        assert queue() == []
     finally:
-        if process.poll() is None:
+        gate.unlink(missing_ok=True)
+        scenario.model.release.set()
+        if process and process.poll() is None:
             process.kill()
-        try: scenario.request("gx-reset-native-operation")
-        except Exception: pass
+            process.communicate(timeout=5)

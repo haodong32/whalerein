@@ -264,6 +264,12 @@ impl DshConnection {
         }
         let outcome = match self.mutate("queue.update", params).await {
             Ok(value) => command_outcome(&value, format!("queue:{item}")),
+            Err(ExecutionOutcome::Rejected {
+                code: RejectCode::NotFound,
+                ..
+            }) if op == "promote" => {
+                reject(RejectCode::Conflict, "queued item changed before promotion")
+            }
             Err(outcome) => outcome,
         };
         Ok(outcome)
