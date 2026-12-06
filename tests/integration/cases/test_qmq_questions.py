@@ -12,7 +12,7 @@ def test_question_unicode_content_round_trips(rust_scenario, rust_paired_device,
     text = "第一行\n第二行\t😀 café  "
     try:
         scenario.start_question(device, session, [{"id": "q1", "question": text, "options": [{"label": "Yes"}]}])
-        batch, = device.call("session", "question", "list", "--session", session)["batches"]
+        batch, = device.call("session", "question", "list", session)["batches"]
         question, = batch["questions"]
         assert question["id"] == "q1" and question["question"] == text
         assert len(text.encode("utf-8")) > len(text)

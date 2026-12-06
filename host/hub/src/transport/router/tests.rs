@@ -7195,7 +7195,8 @@ async fn a_revocation_during_native_question_resolution_prevents_mutation() {
 #[tokio::test]
 async fn question_inventory_read_keeps_source_errors_and_scope_distinct() {
     use crate::{AdapterError, HubError, NativeSessionId};
-    let errors: [(fn() -> AdapterError, fn(HubError) -> bool); 3] = [
+    type ReadFailure = (fn() -> AdapterError, fn(HubError) -> bool);
+    let errors: [ReadFailure; 3] = [
         (
             || AdapterError::Unsupported,
             |error| matches!(error, HubError::Unsupported),
