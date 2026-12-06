@@ -8,6 +8,7 @@ import subprocess
 import pytest
 
 from environment import ROOT, wait
+from native_queue_helpers import native_user_messages
 
 pytestmark = pytest.mark.chain
 
@@ -23,12 +24,17 @@ def _listening(port=18080):
 @pytest.mark.description(
     "A send submitted while Access presence is unavailable is queued and delivered after recovery instead of becoming host_offline."
 )
-def test_send_during_unavailable_presence_is_queued_and_delivered(
-    scenario, paired_device
-):
-    """Access must distinguish 'presence not reconciled' from 'host offline'."""
-    session = scenario.dsh.create_session()
-    before = scenario.dsh.process.control("gx_effect_counts")["sendUserMessage"]
+def test_send_during_unavailable_presence_is_queued_and_delivered(rust_scenario, rust_paired_device, rust_session_id):
+    """A command queued during presence recovery is delivered once to the native source."""
+    scenario, paired_device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    assert native_user_messages(scenario, native) == []
+    command_query = "SELECT request_id, status FROM requests WHERE command_id <> ''"
+    previous = {request for request, _ in scenario.query(command_query)}
+
+    def submitted():
+        return {request: status for request, status in scenario.query(command_query) if request not in previous}
+
     original = scenario.config.read_text()
     # The same Device process keeps its established Noise channel. A fresh
     # CLI would need the offline Access query lane before it could submit.
@@ -50,19 +56,18 @@ def test_send_during_unavailable_presence_is_queued_and_delivered(
             wait(_listening, timeout=20, process=scenario.access)
             sender.stdin.write("presence-window message\n")
             sender.stdin.flush()
-            commands = "FROM requests WHERE command_id <> ''"
-            wait(lambda: scenario.sql("SELECT count(*) " + commands + " AND status='received'") == "1",
-                 timeout=20)
-            assert scenario.dsh.process.control("gx_effect_counts")["sendUserMessage"] == before
+            wait(lambda: list(submitted().values()) == ["received"], timeout=20)
+            request, = submitted()
+            assert native_user_messages(scenario, native) == [] and scenario.model.calls == 0
             scenario.access.close()
             scenario.config.write_text(original)
             scenario.start_access()
-            wait(lambda: scenario.dsh.process.control("gx_effect_counts")["sendUserMessage"] == before + 1,
-                 timeout=30)
             output, _ = sender.communicate(timeout=40)
             assert sender.returncode == 0 and json.loads(output)["status"] == "succeeded"
-            assert scenario.sql("SELECT count(*) " + commands) == "1"
-            assert scenario.sql("SELECT status " + commands) == "succeeded"
+            assert submitted() == {request: "succeeded"}
+            assert len(scenario.wait_for_assistant(native)) == 1
+            scenario.wait_for_idle(native)
+            assert len(native_user_messages(scenario, native)) == 1 and scenario.model.calls == 1
         finally:
             if sender.poll() is None:
                 sender.kill()
