@@ -14,19 +14,11 @@ import signal
 import sqlite3
 import subprocess
 import threading
-import time
 import urllib.parse
-import uuid
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 
-from environment import DATABASE_BY_SCHEMA, ROOT, Process, wait, approval_card
-
-DSH_FIXTURE = ROOT / "tests/integration/fixtures/dsh.mjs"
-PLUGIN_FIXTURE = ROOT / "tests/integration/fixtures/plugin.mjs"
-JOURNEY_BROWSER = ROOT / "tests/integration/native/journey-browser.mjs"
-
+from environment import DATABASE_BY_SCHEMA, wait
 
 # --- PostgreSQL facts -------------------------------------------------------
 
@@ -84,11 +76,6 @@ def row_count(schema, table):
     return int(sql(schema, f"SELECT count(*) FROM {table}"))
 
 
-def command_request_rows(schema):
-    """Control command identities retained for recovery (command_id <> '')."""
-    return int(sql(schema, "SELECT count(*) FROM requests WHERE command_id <> ''"))
-
-
 def rewind_for_next_day(schema):
     """Move every retained record 25 hours into the past.
 
@@ -125,10 +112,6 @@ def wait_online(device, host, online=True, timeout=30):
 
 
 # --- invitations and pairing interruption ----------------------------------
-
-
-def invitation(scenario, host=None):
-    return scenario.create_invitation(host)["pairingUri"]
 
 
 def rewrite_invitation(uri, access_url):
@@ -242,110 +225,6 @@ class PairingInterruption:
         self.thread.join(timeout=5)
 
 
-# --- additional Host --------------------------------------------------------
-
-
-class SecondHost:
-    """A second independently enrolled Host on the same Access and broker."""
-
-    def __init__(self, scenario, suffix="2"):
-        self.scenario = scenario
-        self.directory = scenario.directory / f"host-{suffix}"
-        self.directory.mkdir()
-        self.socket = self.directory / "dsh.sock"
-        self.host = "host-" + uuid.uuid4().hex[:16]
-        self.authority = Process(
-            ["node", str(DSH_FIXTURE)],
-            self.directory,
-            {"WHALEREIN_DSH_SOCKET": str(self.socket)},
-            control=True,
-        )
-        wait(lambda: self.socket.exists(), process=self.authority)
-        env = {
-            "WHALEREIN_DSH_SOCKET": str(self.socket),
-            "WHALEREIN_MQTT_URL": getattr(scenario, "tls_url", "mqtt://127.0.0.1:1883"),
-            "WHALEREIN_ACCESS_URL": getattr(scenario, "access_url", "http://127.0.0.1:18080"),
-            "WHALEREIN_HOST_ID": self.host,
-            "WHALEREIN_HOST_TOKEN": scenario.env["WHALEREIN_HOST_PROVISIONING_TOKEN"],
-            "WHALEREIN_STATE_DIR": str(self.directory / "plugin"),
-            "WHALEREIN_HOST_CREDENTIAL_FILE": str(self.directory / "credentials.json"),
-        }
-        if getattr(scenario, "tls_ca", None):
-            env.update(
-                {
-                    "WHALEREIN_CA_FILE": scenario.tls_ca,
-                    "WHALEREIN_ALLOW_INSECURE_MQTT": "0",
-                }
-            )
-        owner_socket = self.directory / "owner.sock"
-        scenario.owner_sockets[self.host] = owner_socket
-        env["WHALEREIN_FIXTURE_OWNER_SOCKET"] = str(owner_socket)
-        self.plugin = Process(
-            ["node", str(PLUGIN_FIXTURE)],
-            self.directory,
-            env,
-            control=False,
-        )
-        wait(
-            lambda: "plugin ready" in Path(self.plugin.output.name).read_text(),
-            process=self.plugin,
-        )
-
-    def pair(self, device):
-        device.pair(invitation(self.scenario, self.host))
-        return self
-
-    def create_session(self, session_id):
-        self.authority.control("create_session", session_id=session_id)
-        return session_id
-
-    def start_running(self, session_id):
-        return self.authority.control("running", session_id=session_id)
-
-    def snapshot(self, session_id):
-        return self.authority.control("snapshot", session_id=session_id)
-
-    def effects(self, method):
-        return self.authority.control("gx_effect_counts")[method]
-
-    def peer_exists(self, device_id):
-        return host_peer_exists(self.directory, device_id)
-
-    def close(self):
-        for process in (self.plugin, self.authority):
-            try:
-                process.close()
-            except Exception:  # noqa: BLE001 - release every owned process
-                pass
-
-
-def host_peer_exists(directory, device_id):
-    state = Path(directory) / "plugin/state.sqlite"
-    if not state.exists():
-        return False
-    with sqlite3.connect(state) as connection:
-        return (
-            connection.execute(
-                "SELECT 1 FROM peer_keys WHERE device_id=?", (device_id,)
-            ).fetchone()
-            is not None
-        )
-
-
-# --- fixture controls -------------------------------------------------------
-
-
-def request_approval(scenario, session_id, ttl_ms=None):
-    fields = {"session_id": session_id}
-    if ttl_ms is not None:
-        fields["ttl_ms"] = ttl_ms
-    return approval_card(scenario.dsh.process.control("request_approval", **fields))
-
-
-def effects(scenario, method):
-    return scenario.dsh.process.control("gx_effect_counts")[method]
-
-
 def approval_args(approval):
     return [
         approval["approval_id"],
@@ -358,33 +237,6 @@ def approval_args(approval):
 
 def invoke_approval(device, decision, approval, success=False):
     return device.invoke("session", "approval", decision, *approval_args(approval), success=success)
-
-
-def answer_question(device, session, batch, payload=None):
-    path = device.directory / f"journey-answer-{device.namespace}.json"
-    path.write_text(
-        json.dumps(
-            payload
-            or {"answers": [{"id": "q1", "selected": ["Yes"]}]}
-        )
-    )
-    return device.call(
-        "session", "question", "answer",
-        "--session",
-        session,
-        "--batch",
-        batch["batch_id"],
-        "--epoch",
-        batch["source_epoch"],
-        "--version",
-        str(batch["version"]),
-        "--digest",
-        batch["digest"],
-        "--phase",
-        batch["phase"],
-        "--input",
-        str(path),
-    )
 
 
 def event_messages(values):
@@ -438,26 +290,6 @@ def restart_access(scenario):
     scenario.start_access()
 
 
-def relocate_access(scenario, upstream_port=18082):
-    """Move Access' listener while keeping its advertised public URL.
-
-    An already-paired client refuses an invitation whose Access URL differs from
-    the stored one, so a transparent proxy must keep `public_url` (18080) and
-    forward to the moved listener. The caller starts the proxy on 18080 and then
-    starts Access, whose readiness probe travels through the proxy.
-    """
-    text = scenario.config.read_text()
-    updated = text.replace(
-        'listen: "127.0.0.1:18080"',
-        f'listen: "127.0.0.1:{upstream_port}"',
-        1,
-    )
-    assert updated != text, "the scenario must listen on the default port"
-    scenario.config.write_text(updated)
-    scenario.access.close()
-    return upstream_port
-
-
 def restart_plugin(scenario, extra_env=None):
     scenario.plugin.close()
     options = {} if extra_env is None else {"extra_env": extra_env}
@@ -505,48 +337,3 @@ def rewrite_config(device, mutate):
     config = json.loads(path.read_text())
     mutate(config)
     path.write_text(json.dumps(config))
-
-
-# --- native browser journeys ------------------------------------------------
-
-
-def browser_journey(scenario, action, **values):
-    """Run the JRNY browser script against the native Web launch URL."""
-    data = {"action": action, "url": scenario.web_url(), **values}
-    child = subprocess.Popen(
-        ["node", str(JOURNEY_BROWSER)],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        output, _ = child.communicate(json.dumps(data), timeout=90)
-    except subprocess.TimeoutExpired:
-        raise AssertionError("Journey browser deadline exceeded") from None
-    finally:
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        child.communicate(timeout=5)
-    try:
-        reply = json.loads(output)
-    except ValueError:
-        raise AssertionError("Journey browser failed during launch") from None
-    assert child.returncode == 0, (
-        "Journey browser stage failed: "
-        + str(reply.get("stage", "unknown"))
-    )
-    assert reply.get("ok"), "Journey browser assertion failed"
-    return reply
-
-
-def sleep_until(predicate, timeout=15):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(0.02)
-    return False

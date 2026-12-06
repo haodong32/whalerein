@@ -1,6 +1,5 @@
 """Isolated native DSH journeys; no personal profile, external model or host runtime."""
 
-import concurrent.futures
 import hashlib
 import json
 import socket
@@ -311,43 +310,6 @@ class NativeScenario(Scenario):
 
     def web_url(self):
         return native_web_url(self.native, self.http_port)
-
-    def browser_claim(self, device):
-        self.request("workspace")
-        paths = {
-            name + "File": str(self.directory / (name + ".signal"))
-            for name in ("ready", "pending", "checked", "done")
-        }
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-            browser = executor.submit(self.browser, "claim-owner", **paths)
-            try:
-                wait(
-                    lambda: Path(paths["readyFile"]).exists() or browser.done(),
-                    timeout=30,
-                )
-                if browser.done():
-                    browser.result()
-                session = json.loads(Path(paths["readyFile"]).read_text())["sessionId"]
-                self.model.plan("tool")
-                device.send(session, "native browser ownership fixture", delivery="start-if-idle")
-                wait(lambda: bool(device.approvals(session)), process=self.native)
-                Path(paths["pendingFile"]).touch(mode=0o600)
-                wait(
-                    lambda: Path(paths["checkedFile"]).exists() or browser.done(),
-                    timeout=25,
-                )
-                if browser.done():
-                    browser.result()
-                approval = device.approvals(session)[0]
-                device.resolve("approve", approval)
-                self.wait_idle(session)
-            finally:
-                Path(paths["doneFile"]).touch(mode=0o600)
-            browser.result(timeout=30)
-        assert self.request("events", sessionId=session)["decisions"] == [
-            "allowed-once"
-        ]
-        assert self.request("effects")["count"] == 1
 
     def browser(self, action, **values):
         return run_browser(self.web_url(), action, **values)

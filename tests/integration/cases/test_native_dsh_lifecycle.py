@@ -320,7 +320,7 @@ def test_native_browser_claim_ownership(rust_scenario, rust_paired_device):
         return marker
 
     with ThreadPoolExecutor(max_workers=1) as executor:
-        browser = executor.submit(run_browser, url, "claim-owner", sharedApproval=True, **files)
+        browser = executor.submit(run_browser, url, "claim-owner", **files)
         try:
             native = json.loads(stage("ready", browser).read_text())["sessionId"]
             row, = device.sessions(scenario.host)
