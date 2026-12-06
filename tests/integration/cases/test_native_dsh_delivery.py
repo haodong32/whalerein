@@ -720,6 +720,10 @@ def test_native_queue_context_is_readonly(scenario, paired_device):
 def test_native_queue_targeted_removal(rust_scenario, rust_paired_device, rust_session_id):
     """Withdrawing one occurrence keeps other work and committed conversation unchanged."""
     scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    device.send_confirmed(session, "synthetic completed baseline", delivery="start-if-idle")
+    scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
 
     def committed_fingerprint(native):
         rows = [
@@ -732,12 +736,12 @@ def test_native_queue_targeted_removal(rust_scenario, rust_paired_device, rust_s
     def cached_ids():
         return [message["message_id"] for message in device.history(session, cache=True)["messages"]]
 
-    def observe_cached_ids():
+    def observe_cached_ids(expected):
         watcher = device.start_watch("session", "watch", session, "--host", scenario.host, "--timeout", "20")
         try:
             watcher.wait_for_baseline(session, host=scenario.host)
             # The state baseline can precede the conversation-cache write.
-            wait(cached_ids, timeout=15)
+            wait(lambda: cached_ids() == expected, timeout=15)
             return cached_ids()
         finally:
             watcher.close()
@@ -747,12 +751,14 @@ def test_native_queue_targeted_removal(rust_scenario, rust_paired_device, rust_s
         first, second = [item["id"] for item in source]
         assert first != second
         before = committed_fingerprint(native)
-        message_ids = observe_cached_ids()
+        expected = [message["message_id"] for message in device.history(session)["messages"]]
+        assert expected
+        message_ids = observe_cached_ids(expected)
         result = device.call("session", "queue", "remove", session, "--item", first)
         assert result["command"]["status"] == "succeeded"
         assert [item["id"] for item in scenario.request("queue.read", session_id=native)["items"]] == [second]
         assert committed_fingerprint(native) == before
-        assert observe_cached_ids() == message_ids
+        assert observe_cached_ids(expected) == message_ids
 
 
 def test_native_steer_during_abort_targets_next_turn(scenario, paired_device):
