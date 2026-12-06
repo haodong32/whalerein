@@ -1084,50 +1084,52 @@ def test_delivery_denied_for_unpaired_and_revoked_devices(scenario, paired_devic
     assert scenario.dsh.snapshot(session_id)["cursor"] == accepted
 
 
-def test_wait_two_sessions_cancellation_isolation(scenario, paired_device, session_id):
-    """Two sessions wait alongside one tail through one Core; cancelling one leaves the other wait and tail active without interrupting Agents."""
-    import json
-    import subprocess
-    from pathlib import Path
-    from environment import ROOT
-
-    second = scenario.dsh.create_session()
-    scenario.dsh.start_running(session_id)
-    scenario.dsh.start_running(second)
-    observations = scenario.directory / "plugin" / "test-wait-observations.json"
+@pytest.mark.source_wait_probe
+def test_wait_two_sessions_cancellation_isolation(rust_scenario, rust_paired_device, rust_session_id):
+    """Cancelling one of two waits on one Core leaves the other wait, tail and Agents active."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    receipt = device.call("session", "create", "--host", scenario.host)["lifecycle_receipt"]
+    assert receipt["disposition"] == "READY"
+    second = receipt["session_id"]
+    assert second != session
+    native = [item["session_id"] for item in scenario.native_sessions()]
+    assert len(native) == 2
+    scenario.model.plan(hold=True)
     release = scenario.directory / "release-wait"
+    observations = scenario.directory / "source" / "wait-probe.observations"
+
+    def active():
+        return {row["session_id"]: row["channel"] for row in scenario.owner("active_waits")}
+
+    for target in (session, second):
+        device.send_confirmed(target, "synthetic concurrent wait", delivery="start-if-idle")
     process = subprocess.Popen([
         str(ROOT / "target/debug/examples/wait_concurrency_driver"),
-        str(paired_device.config_path),
-        session_id, second, str(release),
-    ], cwd=ROOT, env=paired_device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    def records():
-        return json.loads(observations.read_text())
+        str(device.config_path), session, second, str(release),
+    ], cwd=ROOT, env=device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
-        wait(lambda: release.with_suffix(".tail-ready").exists()
-             and {r["sessionId"] for r in records() if r["status"] == "active"} >= {session_id, second}, timeout=12)
+        wait(lambda: scenario.model.calls == 2, timeout=10)
+        wait(lambda: release.with_suffix(".tail-ready").exists() and set(active()) == {session, second},
+             timeout=12)
+        channels = active()
+        assert set(channels) == {session, second} and len(set(channels.values())) == 1
         release.touch()
-        wait(lambda: any(r["sessionId"] == session_id and r["status"] == "aborted" for r in records())
-             and any(r["sessionId"] == second and r["status"] == "active" for r in records()), timeout=5)
+        wait(lambda: set(active()) == {second} and "cancelled" in observations.read_text().splitlines(),
+             timeout=5)
         stdout, _ = process.communicate(timeout=15)
         assert process.returncode == 0
-        assert json.loads(stdout) == {"first_cancelled": True, "tail_active": True, "tail_resets": 1, "second_reason": "Timeout", "second_running": True}
-        for session in (session_id, second):
-            assert not any(event["type"] == "session/interrupted" for event in scenario.dsh.snapshot(session)["events"])
-    except Exception as error:
-        if process.poll() is None:
-            process.kill()
-        stdout, _ = process.communicate(timeout=5)
-        try:
-            state = records()
-            summary = {status: sum(row["status"] == status for row in state) for status in ("active", "aborted", "completed")}
-        except (OSError, ValueError):
-            summary = {}
-        Path('/reports/wait-concurrency-diagnostic.json').write_text(json.dumps({
-            'driver': stdout.strip(), 'tail_ready': release.with_suffix('.tail-ready').exists(), 'records': summary,
-        }))
-        raise AssertionError(f"wait fixture failed: driver={stdout.strip()}, tail_ready={release.with_suffix('.tail-ready').exists()}, records={summary}") from error
+        assert json.loads(stdout) == {
+            "first_cancelled": True, "tail_active": True, "tail_resets": 1,
+            "second_reason": "Timeout", "second_running": True,
+        }
+        assert all(scenario.request("session.state", session_id=item)["state"]["running"] for item in native)
+        assert all(
+            not any(event["type"] == "session/interrupted"
+                    for event in scenario.request("session.history", session_id=item)["events"])
+            for item in native
+        )
     finally:
+        scenario.model.release.set()
         if process.poll() is None:
             process.kill()
             process.communicate(timeout=5)

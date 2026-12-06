@@ -45,7 +45,6 @@ export function apply(ctx) {
     let gxHeldPairCommitResult = null
     let gxOriginal = null
     let gxWaitActive = 0
-    let gxNativeWaitTimeouts = 0
     let gxDropped = 0
     let gxHeldCreate = null
     let gxHeldInterrupt = null
@@ -63,7 +62,6 @@ export function apply(ctx) {
     let gxHeldQuestion = null
     let gxHeldContinued = null
     let gxStaleWait = null
-    let waitRemoteFixture = null
     let channelQueueMutationCounter
     let replayCommitCounter
     let channelQueueReadCounter
@@ -826,23 +824,6 @@ let channelQueueBarrier = null
             return {enabled:true}
           }
           if (method === 'gx-wait-active') return {active:gxWaitActive}
-          if (method === 'gx-arm-short-native-wait') {
-            const adapter = host().adapter
-            if (gxOriginal) throw new Error('GX wait already armed')
-            gxOriginal = {describe:adapter.describe, waitSession:adapter.waitSession}
-            const describe = adapter.describe.bind(adapter), waitSession = adapter.waitSession.bind(adapter)
-            adapter.describe = () => { const value = describe(); return {...value, capabilities:[...new Set([...(value.capabilities ?? []), 'wait'])]} }
-            adapter.waitSession = async (id, timeout, signal) => {
-              gxWaitActive++
-              try {
-                const result = await waitSession(id, Math.min(timeout, 500), signal)
-                if (result.reason === 'timeout') gxNativeWaitTimeouts++
-                return result
-              } finally { gxWaitActive-- }
-            }
-            return {enabled:true}
-          }
-          if (method === 'gx-native-wait-timeouts') return {count:gxNativeWaitTimeouts}
           if (method === 'gx-disable-wait-capability') {
             if (!gxOriginal) throw new Error('GX wait not armed')
             const adapter = host().adapter
@@ -1408,40 +1389,6 @@ let channelQueueBarrier = null
                 active: broker.list(sessionId).length, claimed: handles.listActive(sessionId).length }
             } finally { lifetime.abort(); broker.close(); intercept(); passthrough(); fallback() }
           }
-          if (method === 'question-future-request-probe') {
-            const agent = ctx.agents.get(sessionId), handles = new QuestionHandles()
-            const broker = new OpenQuestionBroker({ agents: ctx.agents, userQuestions: ctx.userQuestions, handles })
-            const firstLocal = Promise.withResolvers(), secondLocal = Promise.withResolvers()
-            const fallback = ctx.on('user-questions/request', (request, next) => {
-              if (request.agent !== agent || request.wait?.callId !== 'reused-call') return next()
-              return request.questions[0].id === 'first' ? firstLocal.promise : secondLocal.promise
-            }, { global: true, prepend: true })
-            const intercept = ctx.on('user-questions/request', (request, next) =>
-              request.agent === agent && request.wait?.callId === 'reused-call' ? broker.capture(request, next) : next(),
-              { global: true, prepend: true })
-            try {
-              const first = ctx.userQuestions.askTimed({ agent, questions: [{ id: 'first', question: 'Fixture',
-                options: [{ label: 'Yes' }] }] }, 'reused-call', 5000)
-              await new Promise(resolve => setImmediate(resolve))
-              const [old] = broker.list(sessionId)
-              const stale = { session_id: sessionId, batch_id: old.batch_id, source_epoch: old.source_epoch,
-                expected_version: old.version, expected_digest: old.digest, expected_phase: old.phase,
-                answers: [{ id: 'first', selected: ['Yes'] }] }
-              await broker.answer(stale)
-              await first
-              const second = ctx.userQuestions.askTimed({ agent, questions: [{ id: 'second', question: 'Fixture',
-                options: [{ label: 'No' }] }] }, 'reused-call', 5000)
-              await new Promise(resolve => setImmediate(resolve))
-              const [fresh] = broker.list(sessionId)
-              let staleCode = ''
-              try { await broker.answer(stale) } catch (error) { staleCode = error?.code ?? 'internal' }
-              secondLocal.resolve({ answers: [{ id: 'second', selected: ['No'] }] })
-              const result = await second
-              firstLocal.resolve({ answers: [] })
-              return { distinct: fresh.batch_id !== old.batch_id, staleCode, selected: result.answers[0].selected[0],
-                active: broker.list(sessionId).length, claimed: handles.listActive(sessionId).length }
-            } finally { broker.close(); intercept(); fallback() }
-          }
           if (method === 'question-deadline-probe') {
             const agent = ctx.agents.get(sessionId), handles = new QuestionHandles(), local = Promise.withResolvers()
             let now = 100, nativeClaims = 0
@@ -1927,128 +1874,10 @@ let channelQueueBarrier = null
             const value = await ctx.sessionController.state({ sessionId }, signal)
             return { running: value.running, active: value.active, queueKnown: value.queue !== null, queueCount: value.queue?.length ?? null, pendingInputCount: value.pendingInput?.length ?? 0 }
           }
-          if (method === 'adapter-wait') return host().adapter.waitSession(sessionId, timeoutMs, signal)
-          if (method === 'adapter-wait-state') return host().adapter.readWaitState(sessionId, signal)
-          if (method === 'wait-remote-question-start') {
-            const abort = new AbortController(), gateway = ctx.get('typertGateway')
-            const peer = {principal:{kind:'owner'}, interactions:'answer', signal:abort.signal}
-            const stream = gateway.openRemoteEvents({args:{}}, abort.signal, peer)
-            const first = await stream.next()
-            if (first.value?.type !== 'ready') throw new Error('owner stream unavailable')
-            const request = {agent:ctx.agents.get(sessionId), questions:[{id:'wait-gateway-fixture', question:'Fixture', options:[{label:'Yes'}]}]}
-            const pending = config?.timed ? ctx.userQuestions.askTimed(request, 'wait-expiry-fixture', 2500) : ctx.userQuestions.ask(request)
-            pending.catch(() => {})
-            const event = await stream.next()
-            if (event.value?.type !== 'waterfall') throw new Error('question event unavailable')
-            waitRemoteFixture = {abort, stream, pending, gateway, peer, clientId:first.value.clientId, eventId:event.value.eventId}
-            return { pending: gateway.getPendingRemoteEvents().filter(item => String(item.agentId) === sessionId).length }
-          }
-          if (method === 'wait-remote-question-settle') {
-            const fixture = waitRemoteFixture
-            const response = await fixture.gateway.dispatchRpc('$events/result', {args:{clientId:fixture.clientId,
-              eventId:fixture.eventId, outcome:{kind:'result', value:{answers:[{id:'wait-gateway-fixture', selected:['Yes']}]}}}}, signal, fixture.peer)
-            const result = await fixture.pending
-            return {ok:response.ok, answered:result?.answers?.[0]?.selected?.[0] === 'Yes', pending:fixture.gateway.getPendingRemoteEvents().length}
-          }
-          if (method === 'wait-remote-question-expired') {
-            const result = await waitRemoteFixture.pending
-            return {expired:result?.pending === true, pending:waitRemoteFixture.gateway.getPendingRemoteEvents().length}
-          }
-          if (method === 'wait-remote-question-stop') {
-            const fixture = waitRemoteFixture
-            waitRemoteFixture = null
-            fixture.abort.abort()
-            await fixture.stream.return().catch(() => {})
-            return { stopped: true }
-          }
-          if (method === 'native-output-abort') {
-            const history = ctx.sessionController.stateController?.historyController
-            if (!history || typeof history.assistantOutput !== 'function') throw new Error('native history seam unavailable')
-            const original = history.assistantOutput
-            const abort = new AbortController()
-            let entered = false
-            history.assistantOutput = async (...args) => {
-              entered = true
-              const outputSignal = args.at(-1)
-              setTimeout(() => abort.abort(), 50)
-              return new Promise((_resolve, reject) => {
-                outputSignal.addEventListener('abort', () => reject(outputSignal.reason), { once: true })
-                if (outputSignal.aborted) reject(outputSignal.reason)
-              })
-            }
-            try {
-              await ctx.sessionController.wait({ sessionId, timeoutMs: 3000 }, abort.signal)
-              return { entered, aborted: false }
-            } catch (error) {
-              if (abort.signal.aborted) return { entered, aborted: true }
-              throw error
-            } finally { history.assistantOutput = original }
-          }
-          if (method === 'native-output-failure') {
-            const history = ctx.sessionController.stateController?.historyController
-            if (!history || typeof history.assistantOutput !== 'function') throw new Error('native history seam unavailable')
-            const original = history.assistantOutput
-            const marker = new Error('synthetic native output failure')
-            history.assistantOutput = async () => { throw marker }
-            try {
-              await ctx.sessionController.wait({ sessionId, timeoutMs: 3000 }, signal)
-              return { propagated: false }
-            } catch (error) { return { propagated: error === marker } }
-            finally { history.assistantOutput = original }
-          }
-          if (method === 'arm-native-wait-output-failure') {
-            const history = ctx.sessionController.stateController?.historyController
-            if (!history || typeof history.assistantOutput !== 'function') throw new Error('native history seam unavailable')
-            const original = history.assistantOutput
-            history.assistantOutput = async function (...args) {
-              history.assistantOutput = original
-              throw new Error('synthetic-private-output-marker')
-            }
-            return { armed: true }
-          }
-          if (method === 'native-no-first-state') {
-            const controller = ctx.sessionController.stateController
-            if (!controller || typeof controller.readState !== 'function') throw new Error('native state seam unavailable')
-            const original = controller.readState
-            controller.readState = async (_id, stateSignal) => new Promise((_resolve, reject) => {
-              stateSignal.addEventListener('abort', () => reject(stateSignal.reason), { once: true })
-              if (stateSignal.aborted) reject(stateSignal.reason)
-            })
-            try {
-              await ctx.sessionController.wait({ sessionId, timeoutMs: 100 }, signal)
-              return { failed: false }
-            } catch (error) { return { failed: true, waitTimeout: error?.code === 'session/wait-timeout' } }
-            finally { controller.readState = original }
-          }
-          if (method === 'native-maintenance') {
-            const agent = ctx.sessionController.stateController?.ctx?.agents?.get(sessionId)
-            if (!agent || typeof agent.runMaintenance !== 'function') throw new Error('native maintenance unavailable')
-            let release
-            const maintenance = agent.runMaintenance(() => new Promise(resolve => { release = resolve }))
-            try {
-              const current = await ctx.sessionController.state({ sessionId }, signal)
-              let settled = false
-              const waiting = ctx.sessionController.wait({ sessionId, timeoutMs: 3000 }, signal)
-                .then(result => { settled = true; return result })
-              await new Promise(resolve => setTimeout(resolve, 150))
-              const premature = settled
-              release()
-              const result = await waiting
-              await maintenance
-              return { active: current.active, running: current.running, premature, reason: result.reason }
-            } finally { release?.(); await maintenance }
-          }
-          if (method === 'native-wait' || method === 'native-wait-abort') {
-            const abort = new AbortController()
-            const timer = method === 'native-wait-abort' ? setTimeout(() => abort.abort(), 100) : null
-            try {
-              const result = await ctx.sessionController.wait({ sessionId, timeoutMs }, abort.signal)
-              return { reason: result.reason, active: result.state.active, running: result.state.running,
-                queueAvailable: result.state.queue !== null, pendingInput: result.state.pendingInput }
-            } catch (error) {
-              if (abort.signal.aborted) return { aborted: true }
-              throw error
-            } finally { if (timer) clearTimeout(timer) }
+          if (method === 'native-wait') {
+            const result = await ctx.sessionController.wait({ sessionId, timeoutMs }, signal)
+            return { reason: result.reason, active: result.state.active, running: result.state.running,
+              queueAvailable: result.state.queue !== null, pendingInput: result.state.pendingInput }
           }
           if (method === 'tool-overlap') {
             if (!toolRuns.length) return { runs: [] }

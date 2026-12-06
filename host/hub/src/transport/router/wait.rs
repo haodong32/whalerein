@@ -236,11 +236,19 @@ impl HostRouter {
     }
 
     /// Inspect active waits in the isolated relay fixture without exposing the
-    /// device identity, public session, or any native input.
+    /// device identity or any native input.
     pub fn fixture_active_waits(&self) -> Vec<serde_json::Value> {
-        self.waits.active().iter().map(|(key, entry)| {
-            serde_json::json!({"channel": key.channel, "timeout_ms": entry.timeout_ms})
-        }).collect()
+        self.waits
+            .active()
+            .iter()
+            .map(|(key, entry)| {
+                serde_json::json!({
+                    "channel": key.channel,
+                    "session_id": key.session.as_str(),
+                    "timeout_ms": entry.timeout_ms,
+                })
+            })
+            .collect()
     }
 
     /// Replace the channel carrying the only active wait in the fixture.
