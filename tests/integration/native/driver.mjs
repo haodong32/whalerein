@@ -44,7 +44,6 @@ export function apply(ctx) {
     let gxHeldPairCommitResult = null
     let gxOriginal = null
     let gxWaitActive = 0
-    let gxDropped = 0
     let gxHeldCreate = null
     let gxHeldInterrupt = null
     let gxHeldNativeOperation = null
@@ -465,19 +464,6 @@ let channelQueueBarrier = null
             workspace.attachSession = async (...args) => { workspace.attachSession = attach; throw new Error('injected fixture fault') }
             return {armed:true}
           }
-          if (method === 'arm-fork-journal-fault') {
-            const store = host().store
-            const update = store.setCommandStatus
-            store.setCommandStatus = function(fields) {
-              if (fields.status === 'succeeded') { store.setCommandStatus = update; throw new Error('injected fixture fault') }
-              return update.call(store, fields)
-            }
-            return {armed:true}
-          }
-          if (method === 'gx-user-delivery-count') {
-            const snapshot = await host().adapter.getSessionSnapshot(sessionId)
-            return { count:snapshot.events.filter(event => event.type === 'user/message' && JSON.stringify(event.data).includes('synthetic delivery')).length }
-          }
           if (method === 'same-cwd') {
             const rows = (await ctx.sessionController.list({}, signal)).items
             const left = rows.find(row => row.sessionId === sessionId)
@@ -718,16 +704,6 @@ let channelQueueBarrier = null
             state.release.resolve()
             return {released:true}
           }
-          if (method === 'gx-drop-next-command-success') {
-            const access = host().access, publish = access.publishResult, protocol = codec()
-            access.publishResult = async function(bytes) {
-              const result = protocol.decode('whalerein.v1.HostResult', bytes)
-              if (result.command_id && result.status === 'succeeded') { access.publishResult = publish; gxDropped++; return }
-              return publish.call(access, bytes)
-            }
-            return {armed:true}
-          }
-          if (method === 'gx-drop-status') return {count:gxDropped}
           if (method === 'gx-arm-wait-capability') {
             const adapter = host().adapter
             if (gxOriginal) throw new Error('GX wait already armed')
