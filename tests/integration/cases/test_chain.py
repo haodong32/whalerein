@@ -272,20 +272,20 @@ def test_model_selection(rust_scenario, rust_paired_device, rust_session_id):
         if (group["id"], model["id"]) != (fallback["provider"], fallback["model"])
     )
     before = scenario.request("session.history", session_id=native)
-    assert device.call("session", "model", "get", "--session", session)["pending"] is None
+    assert device.call("session", "model", "get", session)["pending"] is None
     receipt = device.call(
-        "session", "model", "set", "--session", session, "--provider", provider, "--model", model,
+        "session", "model", "set", session, "--provider", provider, "--model", model,
     )
     assert receipt["status"] == "succeeded"
     assert receipt["model_selection"]["default_persistence"] == "unconfirmed"
-    assert device.call("session", "model", "get", "--session", session)["pending"]["model"] == model
+    assert device.call("session", "model", "get", session)["pending"]["model"] == model
     assert scenario.request("model.read", session_id=native)["pending"]["model"] == model
     code, values = device.invoke(
-        "session", "model", "set", "--session", session, "--provider", "invalid", "--model", "invalid",
+        "session", "model", "set", session, "--provider", "invalid", "--model", "invalid",
         success=False,
     )
     assert code != 0 and values[-1]["error"]["code"] == "invalid_argument"
-    assert device.call("session", "model", "get", "--session", session)["pending"]["model"] == model
+    assert device.call("session", "model", "get", session)["pending"]["model"] == model
     # DSH writes model-selection metadata even when no conversation starts.
     after = scenario.request("session.history", session_id=native)
     messages = {"user/message", "assistant/message", "turn/start"}
