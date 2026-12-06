@@ -15,6 +15,7 @@ import pytest
 from environment import Device, ROOT, wait
 from journey_helpers import PairingInterruption
 from native_history_helpers import observe_cached_window, wait_for_cached_window
+from native_queue_helpers import held_native_queue, native_user_messages, queue_update_count
 from native_question_helpers import (
     continued_page_question, guarded_answer_args, held_native_answer, native_answer_count,
     question_tool_result, start_tool_question,
@@ -973,14 +974,17 @@ def test_pairing_receipt_survives_lost_response_and_both_restarts(rust_scenario)
         fault.close()
 
 
-def test_delivery_queue_while_running(scenario, paired_device, session_id):
-    """A remote queued command is accepted once while the current FakeDSH turn remains active."""
-    scenario.dsh.start_running(session_id)
-    paired_device.send_confirmed(session_id, "synthetic queued fixture")
-    snapshot = scenario.dsh.snapshot(session_id)
-    assert snapshot["summary"]["running"]
-    assert snapshot["summary"]["queuedPrompts"] == 1
-    assert not any(event["type"] == "user/message" for event in snapshot["events"])
+def test_delivery_queue_while_running(rust_scenario, rust_paired_device, rust_session_id):
+    """A remote queued command is accepted once while the current native turn remains active."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_queue(scenario, device, session, "synthetic queued fixture") as (native, items):
+        assert len(items) == 1
+        accepted, = native_user_messages(scenario, native)
+        assert accepted["source"]["rpcId"] != items[0]["rpcId"]
+        current, = device.call("session", "queue", "list", session)["items"]
+        assert current["item_id"] == items[0]["id"] and current["delivery_id"] == items[0]["rpcId"]
+
+
 @pytest.mark.relay_directory
 def test_queue_edit_encoded_envelope_budget_and_complete_response(scenario, paired_device):
     """Queue edit enforces the encrypted request boundary and refuses an oversized complete response without mutating source."""
@@ -1059,55 +1063,62 @@ def test_queue_complete_response_exact_encrypted_boundary(scenario, paired_devic
             assert wire["status"] == "failed" and wire["bodySize"] == 0
 
 
-def test_queue_denied_for_unpaired_and_revoked_token(scenario, paired_device):
+@pytest.mark.capture_delivery_replay
+@pytest.mark.source_queue_probe
+def test_queue_denied_for_unpaired_and_revoked_token(rust_scenario, rust_paired_device, rust_session_id):
     """Unpaired clients and a revoked transport token cannot execute pending queue mutations."""
-    from environment import Device
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    counters = scenario.directory / "source" / "source-counters"
 
-    session = "queue-auth-fixture"
-    scenario.dsh.process.control("create_queue_session", session_id=session)
-    before = scenario.dsh.process.control("gx_effect_counts")["updatePendingQueue"]
-    reads_before = scenario.dsh.process.control("queue_read_count")
-    stranger = Device(scenario.directory / "unpaired-queue")
-    for args in (("session", "queue","list","--session",session),("session", "queue","remove","--session",session,"--item","queue-fixture")):
-        code, _ = stranger.invoke(*args,success=False)
-        assert code != 0
-    assert scenario.dsh.process.control("gx_effect_counts")["updatePendingQueue"] == before
-    assert scenario.dsh.process.control("queue_read_count") == reads_before
-    paired_device.sessions(scenario.host)
-    queue = paired_device.call("session", "queue","list","--session",session)
-    item=queue["items"][0]["item_id"]
-    result=paired_device.call("session", "queue","edit","--session",session,"--item",item,"synthetic authorized edit")
-    assert result["command"]["status"] == "succeeded"
-    accepted=scenario.dsh.process.control("gx_effect_counts")["updatePendingQueue"]
-    assert accepted == before + 1
-    with scenario.fixture_bearer(paired_device) as bearer:
-        scenario.revoke_from_host(paired_device)
-        reads = scenario.dsh.process.control("queue_read_count")
-        code, envelopes = paired_device.invoke("session", "queue", "list", "--session", session, success=False)
-        assert code == 4 and envelopes[-1].get("error")
-        assert scenario.dsh.process.control("queue_read_count") == reads
-        with pytest.raises(RuntimeError, match="HTTP (401|403)"):
-            scenario.replay_command(paired_device, token_override=bearer)
-    assert scenario.dsh.process.control("gx_effect_counts")["updatePendingQueue"] == accepted
+    def reads():
+        return counters.read_text(encoding="utf-8").splitlines().count("read-state")
+
+    with held_native_queue(scenario, device, session, "synthetic queued fixture") as (native, source_queue):
+        item = source_queue[0]["id"]
+        before_updates, before_reads = queue_update_count(scenario), reads()
+        stranger = Device(scenario.directory, "unpaired-queue")
+        assert stranger.invoke("session", "queue", "list", session, success=False)[0] != 0
+        assert stranger.invoke("session", "queue", "remove", session, "--item", item, success=False)[0] != 0
+        assert queue_update_count(scenario) == before_updates and reads() == before_reads
+        result = device.call("session", "queue", "edit", session, "--item", item, "synthetic authorized edit")
+        assert result["command"]["status"] == "succeeded"
+        accepted = queue_update_count(scenario)
+        assert accepted == before_updates + 1
+        updated, = scenario.request("queue.read", session_id=native)["items"]
+        assert updated["id"] == item and updated["content"] == [{"type": "text", "text": "synthetic authorized edit"}]
+        with scenario.fixture_bearer(device) as bearer:
+            scenario.revoke_from_host(device)
+            device_id = device.identity["device_id"]
+            wait(lambda: scenario.sql(
+                f"SELECT revoked_at IS NOT NULL FROM grants WHERE host_id='{scenario.host}' AND device_id='{device_id}'"
+            ) == "1", timeout=20)
+            before_reads = reads()
+            code, envelopes = device.invoke("session", "queue", "list", session, success=False)
+            assert code != 0 and envelopes[-1].get("error")
+            assert reads() == before_reads
+            with pytest.raises(RuntimeError, match="HTTP (401|403)"):
+                scenario.replay_command(device, token_override=bearer)
+        assert queue_update_count(scenario) == accepted
 
 
-def test_pending_queue_chain(scenario, paired_device):
+def test_pending_queue_chain(rust_scenario, rust_paired_device, rust_session_id):
     """Queue observations and explicit edits use the encrypted remote path."""
-    session = "queue-fixture-session"
-    scenario.dsh.process.control("create_queue_session", session_id=session)
-    paired_device.sessions(scenario.host)
-    queue = paired_device.call("session", "queue", "list", "--session", session)
-    assert queue["available"] and len(queue["items"]) == 1
-    item = queue["items"][0]["item_id"]
-    edit = paired_device.call(
-        "session", "queue", "edit", "--session", session, "--item", item, "replacement fixture"
-    )
-    assert edit["command"]["status"] == "succeeded" and edit["refresh"] == "current"
-    refreshed = paired_device.call("session", "queue", "list", "--session", session)
-    assert refreshed["items"][0]["item_id"] == item
-    removed = paired_device.call("session", "queue", "remove", "--session", session, "--item", item)
-    assert removed["command"]["status"] == "succeeded"
-    assert paired_device.call("session", "queue", "list", "--session", session)["items"] == []
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_queue(scenario, device, session, "synthetic queued fixture") as (native, source_queue):
+        queue = device.call("session", "queue", "list", session)
+        assert queue["available"]
+        queued, = queue["items"]
+        item = queued["item_id"]
+        assert item == source_queue[0]["id"]
+        edit = device.call("session", "queue", "edit", session, "--item", item, "replacement fixture")
+        assert edit["command"]["status"] == "succeeded" and edit["refresh"] == "current"
+        refreshed, = device.call("session", "queue", "list", session)["items"]
+        assert refreshed["item_id"] == item
+        assert refreshed["blocks"] == [{"type": "text", "text": "replacement fixture"}]
+        removed = device.call("session", "queue", "remove", session, "--item", item)
+        assert removed["command"]["status"] == "succeeded"
+        assert device.call("session", "queue", "list", session)["items"] == []
+        assert scenario.request("queue.read", session_id=native)["items"] == []
 
 
 @pytest.mark.relay_directory

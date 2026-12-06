@@ -38,9 +38,10 @@ def _texts(event):
 @pytest.mark.description(
     "A client suspended longer than its transport keepalive rebuilds the native watch on resume and shows the reply committed during the suspension exactly once."
 )
-def test_journey_suspended_client_resumes_native_stream(scenario, paired_device):
-    """A background suspension behaves like a warm resume, not a cold start."""
-    session = scenario.create()
+def test_journey_suspended_client_resumes_native_stream(rust_scenario, rust_paired_device, rust_session_id):
+    """A background suspension retains each committed native message."""
+    scenario, paired_device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
     watch = paired_device.start_watch("session", "watch", session, "--timeout", "90")
     try:
         target = {"host_id": scenario.host, "session_id": session}
@@ -57,7 +58,7 @@ def test_journey_suspended_client_resumes_native_stream(scenario, paired_device)
         stop_process(watch.process)
         try:
             scenario.model.release.set()
-            scenario.wait_idle(session)
+            scenario.wait_for_idle(native)
             # Longer than the 10 second device keepalive, so the broker dropped
             # the half-open session while the client was suspended.
             time.sleep(17)
@@ -99,33 +100,30 @@ def test_journey_suspended_client_resumes_native_stream(scenario, paired_device)
 @pytest.mark.description(
     "When one operator interrupts a native task while a second operator watches and holds the approval card, the second operator sees an idle session, a rejected approval and no source effect."
 )
+@pytest.mark.source_approval_probe
 def test_journey_interrupt_while_another_operator_holds_the_approval(
-    scenario, paired_device
+    rust_scenario, rust_paired_device, rust_session_id,
 ):
     """Cross-operator interruption cannot leave the second view running and pending."""
-    session = scenario.create()
-    second = scenario.pair_second()
-    scenario.model.plan("tool")
-    paired_device.send(session, "cross operator interrupt fixture", delivery="start-if-idle")
-    wait(lambda: bool(paired_device.approvals(session)), process=scenario.native)
-    card = second.approvals(session)[0]
+    scenario, paired_device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    second = scenario.pair("interrupt-watch-operator")
+    original = scenario.start_approval(paired_device, session)
+    card, = second.approvals(session)
+    assert card == original
     view = second.start_watch("session", "watch", session, "--timeout", "60")
     try:
-        wait(lambda: scenario.request("watches") > 0, process=scenario.native)
+        view.wait_for_baseline(session, host=scenario.host)
         paired_device.interrupt(session)
-        wait(
-            lambda: not second.approvals(session),
-            timeout=20,
-            process=scenario.native,
-        )
+        scenario.wait_for_idle(native)
+        wait(lambda: not second.approvals(session), timeout=20, process=scenario.plugin)
         observation = second.call("session", "wait", session, "--timeout", "3")
         assert observation["reason"] == "idle"
         assert observation["state"]["pending_input"] == []
 
         code, values = second.invoke("session", "approval", "approve", *approval_args(card), success=False)
         assert code != 0 and values[-1].get("data") is None
-        assert scenario.request("effects")["count"] == 0
-        assert scenario.request("events", sessionId=session)["decisions"] == ["cancelled"]
+        assert scenario.approval_facts() == [{"decision": "cancelled", "effect": False}]
 
         # The watching operator's stream is still usable for the next turn.
         scenario.model.plan()
