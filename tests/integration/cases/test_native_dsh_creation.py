@@ -1,5 +1,7 @@
 """Native DSH integration scenarios for creation."""
 
+from subprocess import CalledProcessError
+
 import pytest
 
 from native_app_server import native_app_server
@@ -55,16 +57,23 @@ def test_native_adapter_creation_concurrency_and_restart(native_app_server):
     assert model.calls == 0
 
 
-def test_native_adapter_explicit_directory_and_missing_workspace(scenario, paired_device):
+def test_native_adapter_explicit_directory_and_missing_workspace(rust_scenario, rust_paired_device):
     """Native create ensures a requested directory and rejects a missing workspace before mutation."""
-    before = len(paired_device.sessions(scenario.host))
-    missing = scenario.request("create-missing-workspace")
-    facts = missing.get("result", {})
-    assert facts.get("failure_code") in ("not_found", "invalid_argument") or facts.get("entered") is False
-    assert len(paired_device.sessions(scenario.host)) == before
-    created = scenario.request("create-explicit-directory")
-    assert created["directory_created"] and (created["receipt"].get("identity") or {}).get("session_id")
-    assert len(paired_device.sessions(scenario.host)) == before + 1
+    scenario, device = rust_scenario, rust_paired_device
+    before = {row["session_id"] for row in device.sessions(scenario.host)}
+    with pytest.raises(CalledProcessError) as failure:
+        scenario.request("session.create", workspace_id="fixture-missing-workspace")
+    assert "probe failed: -32012 " in failure.value.stderr
+    assert scenario.native_sessions() == []
+    assert {row["session_id"] for row in device.sessions(scenario.host)} == before
+
+    cwd = scenario.directory / "explicit-native-cwd"
+    assert not cwd.exists()
+    created = scenario.request("session.create", cwd=str(cwd))
+    assert cwd.is_dir() and created["session_id"] == scenario.only_native_session()
+    scenario.owner("refresh_inventory")
+    after = {row["session_id"] for row in device.sessions(scenario.host)}
+    assert len(after - before) == 1
     assert scenario.model.calls == 0
 
 
