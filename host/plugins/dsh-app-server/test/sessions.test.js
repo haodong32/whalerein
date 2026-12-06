@@ -232,6 +232,12 @@ test('models publish route data and accurately report pending and default resolu
     selected: normalized, effect_scope: 'session_and_source_default_attempt', default_persistence: 'unconfirmed',
   })
   assert.equal(trace.at(-1)[1].reasoningEffort, 'high')
+  const priorCalls = trace.length
+  await assert.rejects(
+    call('model.select', { ...session, provider: selection.provider, model: 'missing-model' }),
+    { code: ERROR.INVALID_PARAMS },
+  )
+  assert.equal(trace.length, priorCalls)
   controller.projections = async () => ({ kind: 'sequenced', values: { modelSelection: { next: null, lastUsed: null } } })
   assert.equal((await call('model.read', session)).default_is_fallback, true)
   controller.projections = async () => null

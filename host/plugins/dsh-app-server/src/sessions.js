@@ -291,6 +291,14 @@ export function createSessions(ctx, { pendingQueueEnabled = true } = {}) {
     if (catalog?.failures?.some(failure => failure.id === provider)) {
       throw rpcError(ERROR.INVALID_PARAMS, 'model provider is unavailable')
     }
+    // The source reports both missing choices and provider outages as
+    // model-unavailable. A complete catalog can prove invalid input before
+    // attempting the mutation.
+    if (Array.isArray(catalog?.groups) && (catalog.failures?.length ?? 0) === 0 &&
+        !(catalog.default?.provider === provider && catalog.default?.model === model) &&
+        !catalog.groups.some(group => group.id === provider && group.models.some(item => item.id === model))) {
+      throw rpcError(ERROR.INVALID_PARAMS, 'unknown model selection')
+    }
     const value = await controller.selectModel({
       sessionId,
       provider,
