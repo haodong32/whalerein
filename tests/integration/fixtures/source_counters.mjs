@@ -68,8 +68,19 @@ export function apply(ctx) {
       }
       return page;
     };
-    const observedFork = function (...args) {
+    async function holdNativeCall(name) {
+      const gate = file + '.hold-' + name;
+      if (!existsSync(gate)) return;
+      appendFileSync(file, name + '-held\n');
+      const deadline = Date.now() + 20_000;
+      while (existsSync(gate)) {
+        if (Date.now() >= deadline) throw new Error('Fixture native operation gate timed out');
+        await delay(20);
+      }
+    }
+    const observedFork = async function (...args) {
       appendFileSync(file, 'fork\n');
+      await holdNativeCall('fork');
       return fork.apply(this, args);
     };
     const observedCancel = async function (...args) {
@@ -85,8 +96,9 @@ export function apply(ctx) {
       }
       return cancel.apply(this, args);
     };
-    const observedSelect = function (...args) {
+    const observedSelect = async function (...args) {
       appendFileSync(file, 'select-model\n');
+      await holdNativeCall('select-model');
       return select.apply(this, args);
     };
     controller.create = observedCreate;

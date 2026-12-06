@@ -32,9 +32,6 @@ impl Hub {
         if !self.inventory.is_visible(authority, &instance, &session)? {
             return Err(HubError::ScopeDenied);
         }
-        if !instance.capabilities.contains(&OperationKind::Wait) {
-            return Err(HubError::Unsupported);
-        }
         let attached = self.registry.fence(
             &binding.authority,
             &instance.public_id,
@@ -56,6 +53,7 @@ impl Hub {
         session: &PublicSessionId,
     ) -> HubResult<WaitState> {
         let target = self.wait_target(device, session)?;
+        target.admit()?;
         let _permit = self
             .isolation
             .try_begin_operation(&target.instance.public_id)?;
@@ -79,6 +77,7 @@ impl Hub {
         cancel: oneshot::Receiver<()>,
     ) -> HubResult<WaitObservation> {
         let target = self.wait_target(device, session)?;
+        target.admit()?;
         let _permit = self
             .isolation
             .try_begin_operation(&target.instance.public_id)?;
@@ -99,6 +98,15 @@ impl Hub {
 }
 
 impl WaitTarget {
+    fn admit(&self) -> HubResult<()> {
+        if !self.instance.capabilities.contains(&OperationKind::Wait) {
+            return Err(HubError::Unsupported);
+        }
+        Ok(())
+    }
+
+    // Capability withdrawal applies to new waits. The existing result still
+    // has to match its grant and source incarnation before it can leave Hub.
     fn check(&self, current: Self) -> HubResult<()> {
         if self.binding != current.binding
             || self.grant.grant_id != current.grant.grant_id

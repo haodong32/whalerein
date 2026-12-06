@@ -64,6 +64,7 @@ export function createQuestions(ctx, controller) {
   const inventories = new Map()
   const pendingAnswers = new WeakMap()
   const owners = new WeakMap()
+  let nextOwnerVersion = 1
   const epoch = randomUUID()
   let closed = false
   let nextOrder = 0
@@ -74,7 +75,10 @@ export function createQuestions(ctx, controller) {
 
   function ownerId(agent) {
     if (!isRoot(agent)) return null
-    if (!owners.has(agent)) owners.set(agent, randomUUID())
+    if (!owners.has(agent)) {
+      owners.set(agent, { guard: randomUUID(), version: nextOwnerVersion })
+      nextOwnerVersion += 2
+    }
     return owners.get(agent)
   }
 
@@ -91,7 +95,9 @@ export function createQuestions(ctx, controller) {
       source_epoch: epoch,
       answerable: owner !== null && state !== 'reply_queued',
       guard: fingerprint([epoch, questionId, state, questions, owner]),
-      version: state === 'reply_queued' ? 2 : 1,
+      // A continued question retains its public ID across native root
+      // replacement. Reserve both phases before allocating the next owner.
+      version: (owner?.version ?? 1) + Number(state === 'reply_queued'),
       state,
       questions,
     }

@@ -92,3 +92,23 @@ test('tracks local wins, subscriber disconnects, aborts and expiry separately', 
   arbiter.close()
   assert.equal(await arbiter.requestApproval(request(), () => 'rejected'), 'rejected')
 })
+
+test('expiry closes the downstream local approval without aborting the tool', async () => {
+  const arbiter = createArbiter({ ttlMs: 20 })
+  const original = new AbortController()
+  const requestEvent = request(original.signal)
+  const localClosed = Promise.withResolvers()
+  const result = arbiter.requestApproval(requestEvent, () => {
+    const signal = requestEvent.signal
+    assert.notEqual(signal, original.signal)
+    return new Promise(resolve => signal.addEventListener('abort', () => {
+      localClosed.resolve()
+      resolve('cancelled')
+    }, { once: true }))
+  })
+  const [outcome] = await Promise.all([result, localClosed.promise, delay(25)])
+  assert.equal(outcome, 'unavailable')
+  assert.equal(original.signal.aborted, false)
+  assert.equal(requestEvent.signal, original.signal)
+  arbiter.close()
+})

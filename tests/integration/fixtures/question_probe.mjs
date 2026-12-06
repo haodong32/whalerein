@@ -152,7 +152,18 @@ export function apply(ctx) {
   };
   ctx.userQuestions.answer = function (...args) {
     appendFileSync(marker + '.answer-calls', 'continued\n', { mode: 0o600 });
-    return answer.apply(this, args);
+    const gate = marker + '.hold-continued';
+    if (!existsSync(gate)) return answer.apply(this, args);
+    return (async () => {
+      const held = marker + '.continued-held';
+      writeFileSync(held, '', { mode: 0o600 });
+      try {
+        while (existsSync(gate)) await delay(20, undefined, { signal: stop.signal });
+        return answer.apply(this, args);
+      } finally {
+        if (existsSync(held)) unlinkSync(held);
+      }
+    })();
   };
   const dispose = ctx.on('user-questions/request', (request, next) => {
     const local = marker + '.local-timed';

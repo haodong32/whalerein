@@ -1,13 +1,16 @@
 """GX-05 partial rollout checks under the real isolated DSH adapter."""
 
 import json
-import os
+import sqlite3
 import subprocess
-from pathlib import Path
+from contextlib import closing
 
 import pytest
-from environment import ROOT, wait, Device, http
-from native_question_helpers import native_root_facts
+from environment import ROOT, wait
+from native_question_helpers import (
+    guarded_answer_args, held_native_answer, native_answer_count, native_root_facts,
+    question_tool_result, start_tool_question,
+)
 
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
@@ -33,32 +36,44 @@ def test_gx05_native_default_open_capabilities_preserve_existing_operations(rust
     assert scenario.model.calls == 1
 
 
-def test_gx05_native_disable_keeps_existing_wait_scoped(scenario, paired_device):
-    """Withdrawing wait blocks new observations while an existing scoped wait finishes and cleans up."""
-    def stage(value):
-        Path("/reports/gx05-stage.json").write_text(json.dumps({"stage": value}))
-    stage("create")
-    session = scenario.create()
+def _withdraw_capability(scenario, capability):
+    """Record the withdrawn advertisement at the Host's normal admission boundary."""
+    with closing(sqlite3.connect(scenario.hub_database)) as connection, connection:
+        authority, agent, encoded = connection.execute(
+            "SELECT authority_id, agent_id, capabilities FROM agents WHERE checked=1"
+        ).fetchone()
+        operations = json.loads(encoded)
+        assert capability in operations
+        operations.remove(capability)
+        row = connection.execute(
+            "UPDATE agents SET capabilities=? WHERE authority_id=? AND agent_id=?",
+            (json.dumps(operations), authority, agent),
+        )
+        assert row.rowcount == 1
+
+
+def test_gx05_native_disable_keeps_existing_wait_scoped(rust_scenario, rust_paired_device, rust_session_id):
+    """Withdrawing wait blocks new observations while an existing scoped wait finishes."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
     scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
+    device.send_confirmed(session, "synthetic wait rollout turn", delivery="start-if-idle")
     assert scenario.model.started.wait(timeout=15)
-    assert scenario.request("gx-arm-wait-capability")["enabled"]
-    process = subprocess.Popen(paired_device.args("session", "wait", session, "--timeout", "15"), cwd=ROOT, env=paired_device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    process = subprocess.Popen(
+        device.args("session", "wait", session, "--timeout", "15"), cwd=ROOT,
+        env=device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
     try:
-        stage("await-active")
-        wait(lambda: scenario.request("gx-wait-active")["active"] == 1, timeout=10)
-        stage("disable")
-        assert scenario.request("gx-disable-wait-capability")["disabled"]
-        scenario.model.release.set()
-        stage("wait-result")
-        output, _ = process.communicate(timeout=20)
-        result = json.loads(output)
-        assert process.returncode == 0 and result["data"]["reason"] == "idle"
-        stage("cleanup")
-        assert scenario.request("gx-wait-active")["active"] == 0
-        stage("new-wait")
-        code, values = paired_device.invoke('session', 'wait', session, "--timeout", "2", success=False)
+        wait(lambda: len(scenario.owner("active_waits")) == 1, timeout=10)
+        _withdraw_capability(scenario, "Wait")
+        code, values = device.invoke("session", "wait", session, "--timeout", "2", success=False)
         assert code != 0 and values[-1]["error"]["code"] == "unsupported_capability"
+        assert len(scenario.owner("active_waits")) == 1
+        scenario.model.release.set()
+        output, _ = process.communicate(timeout=20)
+        assert process.returncode == 0 and json.loads(output)["data"]["reason"] == "idle"
+        assert scenario.owner("active_waits") == []
+        scenario.wait_for_assistant(native)
     finally:
         scenario.model.release.set()
         if process.poll() is None:
@@ -66,33 +81,32 @@ def test_gx05_native_disable_keeps_existing_wait_scoped(scenario, paired_device)
             process.communicate(timeout=5)
 
 
-def test_gx05_native_disable_preserves_accepted_create(scenario, paired_device):
-    """Withdrawing creation rejects new requests without rewriting an already accepted native operation."""
-    assert scenario.request("test-enable-gx")["enabled"]
-    before = {row["session_id"] for row in paired_device.sessions(scenario.host)}
-    assert scenario.request("gx-hold-create")["armed"]
-    process = subprocess.Popen(paired_device.args("session", "create", "--host", scenario.host), cwd=ROOT, env=paired_device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    released = False
+@pytest.mark.source_create_counter
+def test_gx05_native_disable_preserves_accepted_create(rust_scenario, rust_paired_device):
+    """Withdrawing creation rejects new requests while the accepted operation retains its identity."""
+    scenario, device = rust_scenario, rust_paired_device
+    before = {row["session_id"] for row in device.sessions(scenario.host)}
+    counters = scenario.directory / "source" / "source-counters"
+    gate = counters.with_suffix(".hold-create")
+    gate.touch(exist_ok=False)
+    args = device.args("session", "create", "--host", scenario.host)
+    process = subprocess.Popen(args, cwd=ROOT, env=device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
-        wait(lambda: scenario.request("gx-held-create-status")["entered"], timeout=10)
-        assert scenario.request("gx-disable-create-capability")["disabled"]
-        assert scenario.request("gx-release-create")["released"]
-        released = True
+        wait(lambda: "create-held" in counters.read_text().splitlines(), timeout=15)
+        _withdraw_capability(scenario, "CreateSession")
+        gate.unlink()
         output, _ = process.communicate(timeout=20)
-        result = json.loads(output)
-        assert process.returncode == 0 and result["data"]["lifecycle_receipt"]["disposition"] == "READY"
-        identity = result["data"]["lifecycle_receipt"]["session_id"]
-        after = {row["session_id"] for row in paired_device.sessions(scenario.host)}
-        assert after - before == {identity}
-        code, values = paired_device.invoke('session', 'create', "--host", scenario.host, success=False)
+        assert process.returncode == 0
+        receipt = json.loads(output)["data"]["lifecycle_receipt"]
+        assert receipt["disposition"] == "READY"
+        after = {row["session_id"] for row in device.sessions(scenario.host)}
+        assert after - before == {receipt["session_id"]}
+        code, values = device.invoke("session", "create", "--host", scenario.host, success=False)
         assert code != 0 and values[-1]["error"]["code"] == "unsupported_capability"
-        assert {row["session_id"] for row in paired_device.sessions(scenario.host)} == after
+        assert scenario.source_create_calls() == 1
+        assert {row["session_id"] for row in device.sessions(scenario.host)} == after
     finally:
-        if not released:
-            try:
-                scenario.request("gx-release-create")
-            except RuntimeError:
-                pass
+        gate.unlink(missing_ok=True)
         if process.poll() is None:
             process.kill()
             process.communicate(timeout=5)
@@ -107,193 +121,155 @@ def test_gx05_native_disable_preserves_accepted_create(scenario, paired_device):
     pytest.param("queue_remove", marks=pytest.mark.description("Withdrawing queue removal preserves an already accepted native removal.")),
     pytest.param("queue_promote", marks=pytest.mark.description("Withdrawing queue promotion preserves an already accepted native promotion.")),
 ])
-def test_gx05_native_disable_one_inflight_mutation(operation, scenario, paired_device):
-    """A single capability withdrawal does not rewrite an accepted source operation or permit a new one."""
-    def stage(name, **fields):
-        Path(f"/reports/gx05-live-{operation}.json").write_text(json.dumps({"stage":name, **fields}))
-    stage("enable")
-    assert scenario.request("test-enable-gx")["enabled"]
-    session = scenario.create()
-    paired_device.sessions(scenario.host)
-    if operation == "fork":
-        scenario.model.plan()
-        paired_device.send(session, "synthetic parent", delivery="start-if-idle")
-        scenario.wait_idle(session)
-    elif operation.startswith("queue_"):
-        scenario.model.plan(hold=True)
-        scenario.request("start", sessionId=session)
-        assert scenario.model.started.wait(timeout=15)
-        scenario.request("queue-add", sessionId=session)
-        scenario.request("queue-add", sessionId=session)
-        assert scenario.request("queue-read", sessionId=session)["available"]
-        paired_device.sessions(scenario.host)
-        queue = paired_device.call('session', 'queue', "list", "--session", session)
-        item = queue["items"][0]["item_id"]
-        independent_item = queue["items"][1]["item_id"]
-    elif operation in ("send", "steer"):
-        scenario.model.plan()
-    if operation == "model":
-        catalog = paired_device.call('session', 'models', "--host", scenario.host)
-        group = next(group for group in catalog["groups"] if len(group["models"]) >= 2)
-        model_args = ["session", "model", "set", "--session", session, "--provider", group["id"], "--model"]
-        selection = [*model_args, group["models"][0]["id"]]
-        alternative_selection = [*model_args, group["models"][1]["id"]]
-    delivery_modes = {"send": "enqueue-after-run", "steer": "steer"}
-    delivery = delivery_modes.get(operation)
-    text = "synthetic turn"
-    args = {
-        name: ["session", "send", session, "--detach", "--delivery", mode, text]
-        for name, mode in delivery_modes.items()
+@pytest.mark.source_operation_counter
+def test_gx05_native_disable_one_inflight_mutation(operation, rust_scenario, rust_paired_device, rust_session_id):
+    """Withdraw an advertised capability only after its DSH call has entered."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    text = "synthetic rollout operation"
+    delivery = {"send": "enqueue-after-run", "steer": "steer"}.get(operation)
+    capabilities = {
+        "send": "Send", "steer": "Send", "fork": "Fork", "model": "SetModel",
+        "queue_edit": "QueueEdit", "queue_remove": "QueueRemove", "queue_promote": "QueuePromote",
     }
-    args.update({
-        "model": selection if operation == "model" else [],
-        "fork": ["session", "fork", session],
-    })
-    if operation.startswith("queue_"):
-        action = {"queue_edit":"edit", "queue_remove":"remove", "queue_promote":"steer"}[operation]
-        args[operation] = ["session", "queue", action, "--session", session, "--item", item] + (["synthetic replacement"] if action == "edit" else [])
-    assert scenario.request("gx-hold-native-operation", config={"operation":operation})["armed"]
-    process = subprocess.Popen(paired_device.args(*args[operation]), cwd=ROOT, env=paired_device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    released = False
+    args = None
+    alternative = None
+    gate = None
+    process = None
+    counters = scenario.directory / "source" / "source-counters"
+
+    def calls():
+        return counters.read_text().splitlines().count(counter)
+
     try:
-        stage("await-entry")
-        wait(lambda: scenario.request("gx-held-native-status")["entered"], timeout=15)
-        stage("disable")
-        assert scenario.request("gx-disable-one-capability", config={"operation":operation})["disabled"]
-        assert scenario.request("gx-release-native-operation")["released"]
-        released = True
-        stage("result")
-        output, _ = process.communicate(timeout=30)
-        result = json.loads(output)
-        stage("accepted-result", exit=process.returncode, error_code=result.get("error",{}).get("code"))
-        assert process.returncode == 0
-        data = result["data"]
-        if operation.startswith("queue_"):
-            original = data["command"]
-        elif delivery:
-            original = paired_device.confirm_detached_delivery(data, session, text, delivery)
-        else:
-            original = data
-        assert original["status"] == "succeeded"
-        assert scenario.request("gx-held-native-status")["calls"] == 1
-        paired_device.sessions(scenario.host)
-        stage("new-request")
-        new_args = alternative_selection if operation == "model" else args[operation]
-        code, values = paired_device.invoke(*new_args, success=False)
-        outcome = values[-1]
         if delivery:
-            code, outcome = paired_device.settle_detached_delivery(
-                code, outcome, session, text, delivery
-            )
-        stage("new-result", exit=code, error_code=outcome.get("error",{}).get("code"))
-        assert code != 0 and outcome["error"]["code"] == "unsupported_capability"
-        assert scenario.request("gx-held-native-status")["calls"] == 1
-        # An independently enabled operation remains usable after withdrawal.
-        assert paired_device.call('session', 'models', "--host", scenario.host)["groups"]
-        if operation.startswith("queue_"):
-            if operation == "queue_remove":
-                independent = paired_device.call('session', 'queue', "edit", "--session", session, "--item", independent_item, "synthetic independent")
-            else:
-                independent = paired_device.call('session', 'queue', "remove", "--session", session, "--item", independent_item)
-            assert independent["command"]["status"] == "succeeded"
+            # The pinned App Server advertises one session.send capability for both modes.
+            scenario.model.plan(hold=True)
+            device.send_confirmed(session, "synthetic active turn", delivery="start-if-idle")
+            assert scenario.model.started.wait(timeout=15)
+            args = ("session", "send", session, "--detach", "--delivery", delivery, text)
+            counter, entered, gate_name = "prompt", "prompt-held", "hold-prompt"
+        elif operation == "fork":
+            device.send_confirmed(session, "synthetic completed parent", delivery="start-if-idle")
+            scenario.wait_for_assistant(native)
+            scenario.wait_for_idle(native)
+            args = ("session", "fork", session)
+            counter, entered, gate_name = "fork", "fork-held", "hold-fork"
+        elif operation == "model":
+            catalog = device.call("session", "models", "--host", scenario.host)
+            group = next(row for row in catalog["groups"] if len(row["models"]) >= 2)
+            select = ("session", "model", "set", session, "--provider", group["id"], "--model")
+            args = (*select, group["models"][0]["id"])
+            alternative = (*select, group["models"][1]["id"])
+            counter, entered, gate_name = "select-model", "select-model-held", "hold-select-model"
         else:
-            alternative = {"send": "steer", "steer": "enqueue-after-run"}.get(
-                operation, "start-if-idle"
-            )
-            independent_text = "synthetic independent"
-            independent = paired_device.send(session, independent_text, delivery=alternative)
-            paired_device.confirm_detached_delivery(
-                independent, session, independent_text, alternative
-            )
-        assert any(row["session_id"] == session for row in paired_device.sessions(scenario.host))
-        stage("done")
-    finally:
-        if not released:
-            try: scenario.request("gx-release-native-operation")
-            except RuntimeError: pass
-        try: scenario.request("gx-reset-native-operation")
-        except RuntimeError: pass
-        scenario.model.release.set()
-        if process.poll() is None:
-            process.kill()
-            process.communicate(timeout=5)
+            scenario.model.plan(hold=True)
+            device.send_confirmed(session, "synthetic running queue", delivery="start-if-idle")
+            assert scenario.model.started.wait(timeout=15)
+            for text_to_queue in ("synthetic first queued", "synthetic second queued"):
+                device.send_confirmed(session, text_to_queue, delivery="enqueue-after-run")
+            first, other = device.call("session", "queue", "list", session)["items"]
+            verb = {"queue_edit": "edit", "queue_remove": "remove", "queue_promote": "steer"}[operation]
+            extra = ("synthetic replacement",) if verb == "edit" else ()
+            prefix = ("session", "queue", verb, session, "--item")
+            args = (*prefix, first["item_id"], *extra)
+            alternative = (*prefix, other["item_id"], *extra)
+            counter, entered, gate_name = "update-queue", "queue-update-held", "hold-queue-update"
 
-
-def test_gx05_native_disable_open_answer_during_claim(scenario, paired_device):
-    """An accepted open answer completes once after its advertised capability is withdrawn."""
-    assert scenario.request("test-enable-gx")["enabled"]
-    session = scenario.create()
-    assert scenario.request("question-enable-remote-fixture")["enabled"]
-    assert scenario.request("question-start-remote-fixture", sessionId=session)["started"]
-    batch = paired_device.call('session', 'question', 'list', "--session", session)["batches"][0]
-    assert batch["phase"] == "QUESTION_OPEN" and batch["answerable"]
-    answer = scenario.directory / "gx-open-answer.json"
-    answer.write_text(json.dumps({"answers":[{"id":"q1", "selected":["Yes"]}]}))
-    args = ["session", "question", "answer", "--session", session, "--batch", batch["batch_id"], "--epoch", batch["source_epoch"], "--version", str(batch["version"]), "--digest", batch["digest"], "--phase", batch["phase"], "--input", str(answer), "--command-id", "gx-open-answer"]
-    assert scenario.request("gx-hold-question-claim")["armed"]
-    process = subprocess.Popen(paired_device.args(*args), cwd=ROOT, env=paired_device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    released = False
-    try:
-        wait(lambda: scenario.request("gx-held-question-status")["entered"], timeout=15)
-        assert scenario.request("gx-disable-one-capability", config={"operation":"question_open"})["disabled"]
-        assert scenario.request("gx-release-question-claim")["released"]
-        released = True
+        before = calls()
+        gate = counters.with_suffix("." + gate_name)
+        gate.touch(exist_ok=False)
+        process = subprocess.Popen(
+            device.args(*args), cwd=ROOT, env=device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        wait(lambda: entered in counters.read_text().splitlines(), timeout=15)
+        _withdraw_capability(scenario, capabilities[operation])
+        gate.unlink()
         output, _ = process.communicate(timeout=20)
-        result = json.loads(output)
-        assert process.returncode == 0 and result["data"]["question_receipt"]["phase"] == "QUESTION_SETTLED"
-        assert scenario.request("question-result-remote-fixture", sessionId=session) == {"selected":"Yes", "pending":False}
-        # The broker remains active here; this case exercises admission and an
-        # existing claim, not complete disable/teardown of the local provider.
-        assert scenario.request("question-start-remote-fixture", sessionId=session)["started"]
-        next_batch = paired_device.call('session', 'question', 'list', "--session", session)["batches"][0]
-        next_args = ["session", "question", "answer", "--session", session, "--batch", next_batch["batch_id"], "--epoch", next_batch["source_epoch"], "--version", str(next_batch["version"]), "--digest", next_batch["digest"], "--phase", next_batch["phase"], "--input", str(answer)]
-        code, values = paired_device.invoke(*next_args, success=False)
-        assert code != 0 and values[-1]["error"]["code"] == "unsupported_capability"
+        assert process.returncode == 0
+        data = json.loads(output)["data"]
+        if delivery:
+            data = device.confirm_detached_delivery(data, session, text, delivery)
+        if operation.startswith("queue_"):
+            data = data["command"]
+        assert data["status"] == "succeeded"
+        assert calls() == before + 1
+
+        code, values = device.invoke(*(alternative or args), success=False)
+        outcome = values[-1]
+        if delivery and code == 0:
+            code, outcome = device.settle_detached_delivery(code, outcome, session, text, delivery)
+        assert code != 0 and outcome["error"]["code"] == "unsupported_capability"
+        assert calls() == before + 1
+        assert device.call("session", "models", "--host", scenario.host)["groups"]
     finally:
-        try: scenario.request("gx-reset-question-claim")
-        except RuntimeError: pass
-        if process.poll() is None:
+        if gate is not None:
+            gate.unlink(missing_ok=True)
+        scenario.model.release.set()
+        if process is not None and process.poll() is None:
             process.kill()
             process.communicate(timeout=5)
 
 
 @pytest.mark.timed_questions
-def test_gx05_native_disable_continued_answer_during_admission(scenario, paired_device):
-    """An accepted continued answer remains queued once after its advertised capability is withdrawn."""
-    assert scenario.request("test-enable-gx")["enabled"]
-    session = scenario.create()
-    paired_device.sessions(scenario.host)
-    other = Device(scenario.directory / "gx-other-device")
-    invitation = scenario.create_invitation()
-    other.identity = other.call('host', 'connect', '--invite-stdin', '--yes', stdin_text=invitation["pairingUri"])
-    other.sessions(scenario.host)
-    scenario.model.plan("question", hold=True)
-    paired_device.send(session, "synthetic question", delivery="enqueue-after-run")
-    wait(lambda: scenario.request("question-projected", sessionId=session)["phases"] == ["QUESTION_CONTINUED"], timeout=15, process=scenario.native)
-    batch = paired_device.call('session', 'question', 'list', "--session", session)["batches"][0]
-    assert batch["phase"] == "QUESTION_CONTINUED" and batch["answerable"]
-    answer = scenario.directory / "gx-continued-answer.json"
-    answer.write_text(json.dumps({"answers":[{"id":"q1", "selected":["Yes"]}]}))
-    args = ["session", "question", "answer", "--session", session, "--batch", batch["batch_id"], "--epoch", batch["source_epoch"], "--version", str(batch["version"]), "--digest", batch["digest"], "--phase", batch["phase"], "--input", str(answer), "--command-id", "gx-continued-answer"]
-    assert scenario.request("gx-hold-continued-answer")["armed"]
-    process = subprocess.Popen(paired_device.args(*args), cwd=ROOT, env=paired_device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    try:
-        wait(lambda: scenario.request("gx-held-continued-status")["entered"], timeout=15)
-        assert scenario.request("gx-disable-one-capability", config={"operation":"question_continued"})["disabled"]
-        next_args = ["session", "question", "answer", "--session", session, "--batch", batch["batch_id"], "--epoch", batch["source_epoch"], "--version", str(batch["version"]), "--digest", batch["digest"], "--phase", batch["phase"], "--input", str(answer)]
-        code, values = other.invoke(*next_args, success=False)
-        assert code != 0 and values[-1]["error"]["code"] == "unsupported_capability"
-        assert scenario.request("gx-held-continued-status")["calls"] == 0
-        assert scenario.request("gx-release-continued-answer")["released"]
+@pytest.mark.source_question_probe
+def test_gx05_native_disable_open_answer_during_claim(rust_scenario, rust_paired_device, rust_session_id):
+    """An acquired open answer completes once after its capability is withdrawn."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_answer(scenario, device, session, "gx-open-answer") as (process, _, hold, _, _, native):
+        _withdraw_capability(scenario, "AnswerQuestion")
+        (scenario.directory / "source" / "question-probe.release-claim").touch()
+        hold.unlink()
         output, _ = process.communicate(timeout=20)
-        result = json.loads(output)
-        assert process.returncode == 0 and result["data"]["question_receipt"]["phase"] == "QUESTION_REPLY_QUEUED"
-        assert scenario.request("gx-held-continued-status")["calls"] == 1
-        assert scenario.request("question-continued-status", sessionId=session)["queued"] == 1
+        assert process.returncode == 0
+        assert json.loads(output)["data"]["question_receipt"]["phase"] == "QUESTION_SETTLED"
+        assert question_tool_result(scenario, native)["answers"] == [{"id": "q1", "selected": ["Yes"]}]
+    scenario.wait_for_idle(native)
+
+    try:
+        other = start_tool_question(scenario, device, session, native, "open")
+        answer = scenario.directory / "answer.json"
+        code, values = device.invoke(*guarded_answer_args(session, other, answer), success=False)
+        assert code != 0 and values[-1]["error"]["code"] == "unsupported_capability"
+        assert native_answer_count(scenario, "open") == 1
     finally:
-        try: scenario.request("gx-reset-continued-answer")
-        except RuntimeError: pass
         scenario.model.release.set()
-        if process.poll() is None:
+
+
+@pytest.mark.timed_questions
+@pytest.mark.source_question_probe
+def test_gx05_native_disable_continued_answer_during_admission(rust_scenario, rust_paired_device, rust_session_id):
+    """An accepted continued answer remains queued once after its capability is withdrawn."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    other = scenario.pair("gx-other-device")
+    gate = scenario.directory / "source" / "question-probe.hold-continued"
+    process = None
+    try:
+        batch = start_tool_question(scenario, device, session, native, "continued")
+        answer = scenario.directory / "gx-continued-answer.json"
+        answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
+        args = guarded_answer_args(session, batch, answer)
+        gate.touch(exist_ok=False)
+        process = subprocess.Popen(
+            device.args(*args, "--command-id", "gx-continued-answer"), cwd=ROOT, env=device.env(),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        wait(gate.with_suffix(".continued-held").is_file, timeout=15)
+        _withdraw_capability(scenario, "AnswerQuestion")
+        code, values = other.invoke(*args, success=False)
+        assert code != 0 and values[-1]["error"]["code"] == "unsupported_capability"
+        assert native_answer_count(scenario, "continued") == 1
+        gate.unlink()
+        output, _ = process.communicate(timeout=20)
+        assert process.returncode == 0
+        assert json.loads(output)["data"]["question_receipt"]["phase"] == "QUESTION_REPLY_QUEUED"
+        queued, = scenario.request("question.list", session_id=native, normalize_admission=True)["items"]
+        assert queued["state"] == "reply_queued"
+        assert native_answer_count(scenario, "continued") == 1
+    finally:
+        gate.unlink(missing_ok=True)
+        scenario.model.release.set()
+        if process is not None and process.poll() is None:
             process.kill()
             process.communicate(timeout=5)

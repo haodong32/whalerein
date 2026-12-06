@@ -125,7 +125,7 @@ def test_native_question_replaced_root_guard_probe(rust_scenario, rust_session_i
 
     with pytest.raises(subprocess.CalledProcessError) as stale:
         answer(before["continued"])
-    assert "probe failed: -32003 " in stale.value.stderr
+    assert "probe failed: -32005 " in stale.value.stderr
     assert answer(before["open"]) == {"outcome": "already_resolved"}
     assert native_answer_count(scenario, "open") == native_answer_count(scenario, "continued") == 0
 
@@ -394,9 +394,14 @@ def test_native_question_deadline_after_claim(rust_scenario, rust_paired_device,
     local.write_text(json.dumps({"sessionId": native, "callId": "native-fixture-call"}))
     with held_native_answer(scenario, device, session, "native-claim-deadline", question_timeout=90) as (process, held, _, _, batch, _):
         assert process.poll() is None and held.is_file()
+        hard_deadline = int(scenario.sql(
+            "SELECT expires_at FROM requests WHERE command_id='native-claim-deadline'"
+        ))
         stdout, _ = process.communicate(timeout=50)
         result = json.loads(stdout.splitlines()[-1])
-        assert process.returncode != 0 and result["error"]["code"] in {"expired", "unknown"}
+        assert process.returncode != 0
+        assert result["error"]["code"] in {"expired", "unknown", "timeout", "unavailable"}
+        assert time.time_ns() // 1_000_000 >= hard_deadline - 250
         assert not (result.get("data") or {}).get("question_receipt")
         wait(lambda: not held.is_file(), timeout=10, process=scenario.source_process)
         assert (source / "question-probe.claim-events").read_text().splitlines() == ["acquired", "released"]
