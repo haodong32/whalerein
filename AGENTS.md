@@ -3,7 +3,7 @@
 - Use English for code, comments, and developer docs; `WhaleRein` for display names, `whalerein` for packages, paths, and keys.
 - Start every new task, including reviews and documentation, in a fresh, dedicated worktree on a unique `codex/` branch from the intended base. Resume an existing task in its own worktree.
 - Read-only questions, such as explaining code or answering a how-to, need no worktree; create one before the first edit.
-- Module-specific rules live in the nearest `AGENTS.md` under `crates/`, `services/`, `host/`, `ui/`, `apps/` and `tools/repo/`. Read it before editing that directory.
+- Module-specific rules live in the nearest `AGENTS.md` under `crates/`, `services/`, `host/`, `apps/` and `tools/repo/`. Read it before editing that directory.
 - Run `./repo plan` to find the affected projects and the smallest validation commands for the current change.
 - Prefer Worktrunk when `wt --version` identifies it. Create the worktree with `wt switch --create "$task_branch" --base "$base"`, and use `wt list` and `wt remove` to manage worktrees. When Worktrunk is unavailable, use `git worktree add -b "$task_branch" "$worktree_path" "$base"`. Run task commands from the new worktree path. Use `wt merge` only when the task authorizes its commit, merge, and cleanup steps.
 - Worktrunk's `pre-start` hook asks for approval, which a non-interactive agent cannot give. If `wt switch` prompts, do not approve it on the user's behalf; use `git worktree add` and tell the user.
