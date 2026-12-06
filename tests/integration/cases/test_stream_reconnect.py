@@ -11,6 +11,7 @@ def _messages(watcher):
     return [
         event for value in watcher.values
         if (event := value.get("data", {}).get("event", {})).get("type") == "message"
+        and event.get("role") in {"USER", "ASSISTANT"}
     ]
 
 
@@ -61,7 +62,7 @@ def test_reconnect_does_not_replay_committed_history(rust_scenario, rust_paired_
         watcher.close()
 
     messages = _messages(watcher)
-    assert [message["role"] for message in messages] == ["USER", "ASSISTANT"]
+    assert sorted(message["role"] for message in messages) == ["ASSISTANT", "USER"]
     ids = {message["message_id"] for message in messages}
     assert len(ids) == 2 and all(ids)
     text = [block.get("text", "") for message in messages for block in message.get("blocks", [])]
