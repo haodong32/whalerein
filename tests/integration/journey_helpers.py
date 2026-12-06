@@ -460,7 +460,8 @@ def relocate_access(scenario, upstream_port=18082):
 
 def restart_plugin(scenario, extra_env=None):
     scenario.plugin.close()
-    scenario.start_plugin(extra_env=extra_env)
+    options = {} if extra_env is None else {"extra_env": extra_env}
+    scenario.start_plugin(**options)
 
 
 def restart_broker(scenario):

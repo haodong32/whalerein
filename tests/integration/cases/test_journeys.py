@@ -17,22 +17,21 @@ import uuid
 import pytest
 
 from environment import Device, ROOT, wait
+from native_creation_helpers import second_native_host, shared_session_alias
 from native_pairing_helpers import lost_secondary_finish
+from native_question_helpers import native_answer_count, question_tool_result, start_tool_question
 from native_queue_helpers import native_user_messages
 from native_history_helpers import observe_cached_window, wait_for_cached_window
 
 from journey_helpers import (
     PairingInterruption,
-    SecondHost,
     answer_question,
-    assistant_texts,
     effects,
     host_online,
     invitation,
     invoke_approval,
     live_grants,
     pending_commands,
-    request_approval,
     restart_access,
     restart_broker,
     restart_plugin,
@@ -439,11 +438,13 @@ def test_journey_access_upgrade_during_pairing_and_requests(scenario):
 @pytest.mark.description(
     "After a Host identity change the pinned fingerprint stops the channel with host_fingerprint_mismatch, keeps local authorization, and the documented local recovery path still works."
 )
-def test_journey_host_identity_loss_guidance(scenario, paired_device):
-    """A changed Host identity is not a dead end, but its guidance is incomplete."""
-    session = _session(scenario)
-    paired_device.send(session, "before the identity change")
-    before = effects(scenario, "sendUserMessage")
+def test_journey_host_identity_loss_guidance(rust_scenario, rust_paired_device, rust_session_id):
+    """A fingerprint mismatch fences delivery and leaves explicit recovery available."""
+    scenario, paired_device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    paired_device.send_confirmed(session, "before the identity change", delivery="start-if-idle")
+    scenario.wait_for_idle(native)
+    before = native_user_messages(scenario, native)
 
     rewrite_config(
         paired_device, lambda config: config.__setitem__("host_fingerprint", "00" * 32)
@@ -453,7 +454,7 @@ def test_journey_host_identity_loss_guidance(scenario, paired_device):
     )
     assert code == 8 and values[-1]["error"]["code"] == "host_fingerprint_mismatch"
     assert values[-1]["data"]["target"] == {"host_id": scenario.host, "session_id": session}
-    assert effects(scenario, "sendUserMessage") == before
+    assert native_user_messages(scenario, native) == before
     mismatch_message = values[-1]["error"]["message"]
     # Local authorization is preserved, so recovery does not silently log the user out.
     assert scenario.host in {row["host_id"] for row in paired_device.hosts()}
@@ -670,10 +671,15 @@ def test_journey_pairing_interrupted_after_commit_resumes(rust_scenario):
 @pytest.mark.description(
     "Rotating the deployment credentials and the broker leaf certificate keeps an existing device grant working without re-pairing while the old administrator token is rejected."
 )
-def test_journey_token_and_certificate_rotation_keeps_grants(scenario, paired_device):
-    """Rotation replaces operator material, not user grants."""
-    session = _session(scenario)
-    paired_device.send(session, "before rotation")
+def test_journey_token_and_certificate_rotation_keeps_grants(rust_scenario, rust_paired_device, rust_session_id):
+    """Rotation changes operator credentials while preserving the existing Device grant."""
+    scenario, paired_device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    before = paired_device.send_confirmed(session, "before rotation", delivery="start-if-idle")
+    reply, = scenario.wait_for_assistant(native)
+    scenario.wait_for_idle(native)
+    grant = scenario.active_grant(paired_device.identity["device_id"])
+    assert grant
     device_id = paired_device.identity["device_id"]
     assert live_grants(scenario.schema, device_id) == 1
     old_admin = scenario.admin
@@ -686,24 +692,21 @@ def test_journey_token_and_certificate_rotation_keeps_grants(scenario, paired_de
     restart_plugin(scenario)
     wait_online(paired_device, scenario.host, timeout=45)
 
-    # The existing grant and its encrypted channel keep working.
     assert live_grants(scenario.schema, device_id) == 1
+    assert scenario.active_grant(device_id) == grant
     assert host_online(paired_device, scenario.host) is True
-    # STREAM-01: synchronize the committed cut before observing new output.
-    paired_device.observe_history(session)
-    watch = paired_device.start_watch("session", "watch", session, "--timeout", "30")
+    watch = paired_device.start_watch("session", "watch", session, "--host", scenario.host, "--timeout", "35")
     try:
-        watch.wait(lambda value: _event(value).get("type") == "state", timeout=20)
-        sent = paired_device.send_confirmed(session, "after rotation")
+        watch.wait_for_baseline(session, host=scenario.host)
+        wait_for_cached_window(paired_device, scenario.host, session, (before["delivery_id"], reply["data"]["message"]["id"]))
+        sent = paired_device.send_confirmed(session, "after rotation", delivery="start-if-idle")
         assert sent["status"] == "succeeded"
-        watch.wait(
-            lambda value: _event(value).get("role") == "ASSISTANT"
-            and any("after rotation" in text for text in _texts(_event(value))),
-            timeout=25,
-        )
+        replies = scenario.wait_for_assistant(native, count=2)
+        reply_id = replies[-1]["data"]["message"]["id"]
+        watch.wait(lambda value: _event(value).get("message_id") == reply_id, timeout=25)
+        assert sum(_event(value).get("message_id") == reply_id for value in watch.values) == 1
     finally:
         watch.close()
-    assert any("after rotation" in text for text in assistant_texts(watch.values))
 
     # Operator authentication is still used for Access's administrative
     # device recovery route. Exercise it with a case-local nonexistent device.
@@ -731,42 +734,42 @@ def test_journey_token_and_certificate_rotation_keeps_grants(scenario, paired_de
 @pytest.mark.description(
     "A Host frozen through a network change reconnects without waiting out a full backoff schedule and an approval whose lifetime elapsed during the gap is expired instead of resurrected."
 )
-def test_journey_frozen_host_clock_and_backoff(scenario, paired_device):
+@pytest.mark.source_approval_probe(ttl_ms=5_000)
+def test_journey_frozen_host_clock_and_backoff(rust_scenario, rust_paired_device, rust_session_id):
     """A long gap expires approvals and bounds the reconnect delay."""
-    session = _session(scenario)
-    request_approval(scenario, session, ttl_ms=5000)
-    card = paired_device.approvals(session)[0]
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    card = scenario.start_approval(device, session)
 
     stop_process(scenario.plugin)
+    stop_process(scenario.source_process)
     try:
         restart_broker(scenario)
-        wait_online(paired_device, scenario.host, online=False, timeout=30)
-        # The approval lifetime passes while the Host process timers are frozen.
-        time.sleep(max(0, card["expires_at_unix_ms"] / 1000 - time.time()))
+        wait_online(device, scenario.host, online=False, timeout=30)
+        delay = card["expires_at_unix_ms"] / 1000 - time.time()
+        if delay > 0:
+            time.sleep(delay)
     finally:
+        continue_process(scenario.source_process)
         continue_process(scenario.plugin)
 
     started = time.monotonic()
-    wait_online(paired_device, scenario.host, timeout=25)
+    wait_online(device, scenario.host, timeout=25)
     elapsed = time.monotonic() - started
     assert elapsed < 20, f"reconnect after a long gap took {elapsed:.1f}s"
-
-    assert paired_device.approvals(session) == []
-    code, values = invoke_approval(paired_device, "approve", card)
+    scenario.wait_for_idle(native)
+    assert device.approvals(session) == []
+    code, values = invoke_approval(device, "approve", card)
     assert code == 8 and values[-1]["error"]["code"] == "approval_expired"
-    assert effects(scenario, "resolveApproval") == 0
+    assert scenario.approval_facts() == [{"decision": "unavailable", "effect": False}]
 
-    fresh = request_approval(scenario, session)
-    decided = paired_device.resolve("approve", fresh)
-    # A decision acknowledged during a reconnect can still be reported as the
-    # non-terminal host_accepted copy; the native approval must nevertheless
-    # settle exactly once.
-    assert decided["status"] in {"host_accepted", "succeeded"}
-    wait(
-        lambda: scenario.dsh.approval(fresh["approval_id"])["state"] == "approved",
-        timeout=15,
-    )
-    assert effects(scenario, "resolveApproval") == 1
+    fresh = scenario.start_approval(device, session)
+    assert device.resolve("approve", fresh)["status"] in {"host_accepted", "succeeded"}
+    scenario.wait_for_idle(native)
+    assert scenario.approval_facts() == [
+        {"decision": "unavailable", "effect": False},
+        {"decision": "allowed-once", "effect": True},
+    ]
 
 
 # --- JRNY-20 ----------------------------------------------------------------
@@ -775,36 +778,19 @@ def test_journey_frozen_host_clock_and_backoff(scenario, paired_device):
 @pytest.mark.description(
     "With two Hosts exposing the same session id, explicit selection routes to each Host and an unqualified operation uses the selected default."
 )
-def test_journey_multihost_same_named_session_selection(scenario, paired_device):
+def test_journey_multihost_same_named_session_selection(rust_scenario, rust_paired_device):
     """Default and explicit targets remain Host-qualified."""
-    other = SecondHost(scenario)
-    try:
-        other.pair(paired_device)
-        shared = "journey-shared-session"
-        scenario.dsh.process.control("create_session", session_id=shared)
-        other.create_session(shared)
-        assert any(
-            row["session_id"] == shared for row in paired_device.sessions(scenario.host)
-        )
-        assert any(
-            row["session_id"] == shared for row in paired_device.sessions(other.host)
-        )
-
-        # Explicit routing selects the intended Host.
-        first = paired_device.call(
-            "session", "interrupt", shared, "--host", scenario.host
-        )
-        assert first["status"] == "succeeded"
-        second = paired_device.call(
-            "session", "interrupt", shared, "--host", other.host
-        )
-        assert second["status"] == "succeeded"
-
-        assert paired_device.call("status")["default_host"] == other.host
-        default = paired_device.call("session", "interrupt", shared)
-        assert default["target"] == {"host_id": other.host, "session_id": shared}
-    finally:
-        other.close()
+    scenario, device = rust_scenario, rust_paired_device
+    with second_native_host(scenario, "journey-default-host") as other:
+        other.pair_device(device, other.create_invitation()["pairingUri"])
+        shared = shared_session_alias(scenario, other, device, "journey-shared-session")
+        for host in (scenario.host, other.host):
+            value = device.call("session", "send", shared, "--host", host, "--detach", "scoped journey turn")
+            assert value["target"] == {"host_id": host, "session_id": shared}
+            assert device.confirm_detached_delivery(value, shared, "scoped journey turn", None)["status"] == "succeeded"
+        assert device.call("status")["default_host"] == other.host
+        value = device.call("session", "interrupt", shared)
+        assert value["target"] == {"host_id": other.host, "session_id": shared}
 
 
 # --- JRNY-21 ----------------------------------------------------------------
@@ -813,16 +799,18 @@ def test_journey_multihost_same_named_session_selection(scenario, paired_device)
 @pytest.mark.description(
     "Two operators answer the same open question: the first receipt settles it, the second receives a definitive conflict and the source consumes one answer."
 )
-def test_journey_two_operators_answer_one_question(scenario, paired_device):
+@pytest.mark.timed_questions
+@pytest.mark.source_question_probe
+def test_journey_two_operators_answer_one_question(rust_scenario, rust_paired_device, rust_session_id):
     """Only one of two identical answers is consumed."""
-    session = _session(scenario)
-    second = scenario.pair_second()
-    scenario.dsh.process.control("request_question_open", session_id=session)
-    first_card = paired_device.call("session", "question", "list", "--session", session)["batches"][0]
+    scenario, paired_device, session = rust_scenario, rust_paired_device, rust_session_id
+    native = scenario.only_native_session()
+    second = scenario.pair("second-question-operator")
+    first_card = start_tool_question(scenario, paired_device, session, native, "open")
     second_card = second.call("session", "question", "list", "--session", session)["batches"][0]
     assert first_card["batch_id"] == second_card["batch_id"]
     assert first_card["digest"] == second_card["digest"]
-    before = effects(scenario, "answerOpenQuestion")
+    before = native_answer_count(scenario, "open")
 
     settled = answer_question(paired_device, session, first_card)
     assert settled["question_receipt"]["phase"] == "QUESTION_SETTLED"
@@ -847,5 +835,7 @@ def test_journey_two_operators_answer_one_question(scenario, paired_device):
         success=False,
     )
     assert code == 8 and values[-1]["error"]["code"] == "conflict"
-    assert effects(scenario, "answerOpenQuestion") == before + 1
+    assert native_answer_count(scenario, "open") == before + 1
     assert paired_device.call("session", "question", "list", "--session", session)["batches"] == []
+    assert question_tool_result(scenario, native)["answers"] == [{"id": "q1", "selected": ["Yes"]}]
+    scenario.model.release.set()
