@@ -625,6 +625,7 @@ impl AgentConnection for SyntheticConnection {
                 .preferred_session
                 .unwrap_or_else(|| NativeSessionId(format!("created-{}", request.request_id))),
             title: "Created session".into(),
+            warning: None,
         })
     }
 

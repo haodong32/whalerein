@@ -720,6 +720,12 @@ pub struct ModelSelectionReceipt {
     pub default_persistence: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleWarning {
+    WorkspaceAttachFailed,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     pub native_receipt: String,
@@ -737,6 +743,8 @@ pub struct Receipt {
     /// change the effective model. Recovery carries this same evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_selection: Option<Box<ModelSelectionReceipt>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle_warning: Option<LifecycleWarning>,
 }
 
 impl Receipt {
@@ -747,6 +755,7 @@ impl Receipt {
             source_locator: None,
             projection_id: None,
             model_selection: None,
+            lifecycle_warning: None,
         }
     }
 

@@ -383,6 +383,7 @@ pub struct CreateRequest {
 pub struct CreatedSession {
     pub native_id: NativeSessionId,
     pub title: String,
+    pub warning: Option<crate::LifecycleWarning>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 
 import { ERROR, rpcError } from './constants.js'
+import { observeLifecycle } from './lifecycle.js'
 import { createQuestions } from './questions.js'
 import { createSessionWatches } from './session-watches.js'
 import {
@@ -63,6 +64,7 @@ function sessionSummary(row) {
 export function createSessions(ctx, { pendingQueueEnabled = true } = {}) {
   const controller = ctx.get?.('sessionController') ?? ctx.sessionController
   const methods = {}
+  const lifecycle = observeLifecycle(ctx)
   const waits = new WeakMap()
   const queueOperations = new Map()
 
@@ -121,7 +123,8 @@ export function createSessions(ctx, { pendingQueueEnabled = true } = {}) {
     // Classify missing placement before calling create. The same native
     // errors can occur inside attachment or preset setup after a write.
     const workspaces = ctx.get?.('workspaceRegistry')
-    if (request.workspaceId !== undefined && typeof workspaces?.get === 'function' && !workspaces.get(request.workspaceId)) {
+    const workspace = request.workspaceId === undefined ? undefined : workspaces?.get?.(request.workspaceId)
+    if (request.workspaceId !== undefined && typeof workspaces?.get === 'function' && !workspace) {
       throw rpcError(ERROR.CREATE_WORKSPACE_NOT_FOUND, 'requested workspace not found')
     }
     const presets = ctx.get?.('agentPresets')
@@ -141,20 +144,25 @@ export function createSessions(ctx, { pendingQueueEnabled = true } = {}) {
       ? (await nativeList(AbortSignal.any([client.signal, AbortSignal.timeout(5_000)]))).items.some(row => row.sessionId === request.sessionId)
       : null
     client.signal.throwIfAborted()
-    const result = await controller.create(request)
-    return {
-      session_id: result.sessionId,
-      disposition: result.sessionId === request.sessionId
-        ? prior === null ? 'accepted' : prior ? 'reused' : 'created'
-        : 'created',
-    }
+    return lifecycle.run(workspace, async () => {
+      const result = await controller.create(request)
+      return {
+        session_id: result.sessionId,
+        disposition: result.sessionId === request.sessionId
+          ? prior === null ? 'accepted' : prior ? 'reused' : 'created'
+          : 'created',
+      }
+    }, sessionId => ({ session_id: sessionId, disposition: 'created' }))
   })
 
   bind('session.fork', ['fork'], async params => {
     const sessionId = sessionIdOf(params)
     const atSeq = optionalNumber(params.at_seq, 'at_seq')
-    const value = await controller.fork({ sessionId, atSeq })
-    return { session_id: value.sessionId, parent_session_id: sessionId }
+    const workspace = ctx.get?.('workspaceRegistry')?.list?.().find(row => row.sessionIds.includes(sessionId))
+    return lifecycle.run(workspace, async () => {
+      const value = await controller.fork({ sessionId, atSeq })
+      return { session_id: value.sessionId, parent_session_id: sessionId }
+    }, child => ({ session_id: child, parent_session_id: sessionId }))
   })
 
   const readState = async (params, client) => ({
@@ -444,6 +452,9 @@ export function createSessions(ctx, { pendingQueueEnabled = true } = {}) {
     methods,
     capabilities,
     features: { live_text: live, live_reasoning: live, tool_activity: live, conversation_notices: live },
-    close: questions.close,
+    close() {
+      questions.close()
+      lifecycle.close()
+    },
   }
 }

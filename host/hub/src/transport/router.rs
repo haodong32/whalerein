@@ -406,33 +406,42 @@ fn lifecycle_result_payload(row: &crate::store::JournalRow) -> Option<Vec<u8>> {
         _ => return None,
     };
     let result: serde_json::Value = serde_json::from_str(row.result.as_deref()?).ok()?;
-    let session_id = result
-        .get("session_id")
-        .and_then(|value| value.as_str())
-        .filter(|value| !value.is_empty())?
-        .to_string();
-    let parent_session_id = result
-        .get("parent_session_id")
-        .and_then(|value| value.as_str())
-        .unwrap_or_default()
-        .to_string();
-    Some(
-        ResponsePayload {
-            payload: Some(response_payload::Payload::LifecycleReceipt(
-                whalerein_proto::LifecycleReceipt {
-                    session_id,
-                    operation: operation.into(),
-                    disposition: whalerein_proto::LifecycleDisposition::Ready as i32,
-                    phase: "COMPLETE".into(),
-                    parent_session_id,
-                    operation_id: row.operation_id.clone(),
-                    ..Default::default()
-                },
-            )),
-            ..Default::default()
-        }
-        .encode_to_vec(),
-    )
+    Some(lifecycle_response(operation, &row.operation_id, &result)?.encode_to_vec())
+}
+
+fn lifecycle_response(
+    operation: &str,
+    operation_id: &str,
+    result: &serde_json::Value,
+) -> Option<ResponsePayload> {
+    use whalerein_proto::LifecycleDisposition;
+
+    let session_id = result["session_id"]
+        .as_str()
+        .filter(|value| !value.is_empty())?;
+    let warning = result["warning"].as_str().unwrap_or_default();
+    let (disposition, phase) = match warning {
+        "workspace_attach_failed" => (LifecycleDisposition::ReadyWithWarning, "ATTACH"),
+        _ => (LifecycleDisposition::Ready, "COMPLETE"),
+    };
+    Some(ResponsePayload {
+        payload: Some(response_payload::Payload::LifecycleReceipt(
+            whalerein_proto::LifecycleReceipt {
+                session_id: session_id.into(),
+                operation: operation.into(),
+                disposition: disposition as i32,
+                phase: phase.into(),
+                warning_code: warning.into(),
+                parent_session_id: result["parent_session_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .into(),
+                operation_id: operation_id.into(),
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    })
 }
 
 fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
@@ -3076,34 +3085,14 @@ impl HostRouter {
                     }
                 }
                 if is_create || is_fork {
-                    let session_id = receipt
+                    let operation = if is_fork { "fork" } else { "create" };
+                    return receipt
                         .result
                         .as_ref()
-                        .and_then(|value| value.get("session_id"))
-                        .and_then(|value| value.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    let parent_session_id = receipt
-                        .result
-                        .as_ref()
-                        .and_then(|value| value.get("parent_session_id"))
-                        .and_then(|value| value.as_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    return Ok(ResponsePayload {
-                        payload: Some(response_payload::Payload::LifecycleReceipt(
-                            whalerein_proto::LifecycleReceipt {
-                                session_id,
-                                operation: if is_fork { "fork" } else { "create" }.into(),
-                                disposition: whalerein_proto::LifecycleDisposition::Ready as i32,
-                                phase: "COMPLETE".into(),
-                                parent_session_id,
-                                operation_id: receipt.operation_id.clone(),
-                                ..Default::default()
-                            },
-                        )),
-                        ..Default::default()
-                    });
+                        .and_then(|result| {
+                            lifecycle_response(operation, &receipt.operation_id, result)
+                        })
+                        .ok_or((ErrorCode::Internal, "missing lifecycle receipt".into()));
                 }
                 if is_models {
                     let catalog: crate::ModelCatalog = receipt

@@ -425,6 +425,11 @@ fn required_str<'a>(value: &'a Value, field: &str) -> Result<&'a str, AdapterErr
         .ok_or_else(|| AdapterError::Protocol(format!("missing DSH App Server {field}")))
 }
 
+fn lifecycle_warning(value: &Value) -> Option<whalerein_hub::LifecycleWarning> {
+    (value["warning_code"].as_str() == Some("workspace_attach_failed"))
+        .then_some(whalerein_hub::LifecycleWarning::WorkspaceAttachFailed)
+}
+
 fn confirm(receipt: impl Into<String>) -> ExecutionOutcome {
     ExecutionOutcome::Confirmed(Receipt::new(receipt.into()))
 }
@@ -543,6 +548,7 @@ impl AgentConnection for DshConnection {
         Ok(CreatedSession {
             native_id: NativeSessionId(required_str(&value, "session_id")?.into()),
             title: value["title"].as_str().unwrap_or_default().into(),
+            warning: lifecycle_warning(&value),
         })
     }
 
@@ -1064,7 +1070,11 @@ impl AgentConnection for DshConnection {
         };
         Ok(match method {
             "session.fork" => match required_str(&value, "session_id") {
-                Ok(child) => confirm(child),
+                Ok(child) => {
+                    let mut receipt = Receipt::new(child);
+                    receipt.lifecycle_warning = lifecycle_warning(&value);
+                    ExecutionOutcome::Confirmed(receipt)
+                }
                 Err(_) => uncertain("DSH did not identify the resulting fork"),
             },
             "model.select" => {

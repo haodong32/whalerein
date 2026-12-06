@@ -4,6 +4,8 @@ import json
 
 import pytest
 
+from native_creation_helpers import arm_creation_fault, arm_fork_probe, native_workspace
+
 pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
@@ -67,19 +69,21 @@ def test_native_lifecycle_missing_preset_fails_before_native_call(rust_scenario,
     assert scenario.source_create_calls() == scenario.model.calls == 0
 
 
-def test_native_lifecycle_attach_failure_keeps_identity_with_warning(scenario, paired_device):
-    """A verified attach failure after persistence is READY_WITH_WARNING, not a failure."""
-    workspace = scenario.request("workspace-id")["workspaceId"]
-    before = len(paired_device.sessions(scenario.host))
-    assert scenario.request("test-fail-next-attachment")["armed"]
-    created = paired_device.call("session", "create", "--host", scenario.host, "--workspace", workspace)
-    receipt = created["lifecycle_receipt"]
+@pytest.mark.source_creation_probe
+def test_native_lifecycle_attach_failure_keeps_identity_with_warning(rust_scenario, rust_paired_device):
+    """The actual native Session stays usable when workspace attachment fails after creation."""
+    scenario, device = rust_scenario, rust_paired_device
+    workspace = native_workspace(scenario)["workspaceId"]
+    assert scenario.native_sessions() == []
+    facts = arm_creation_fault(scenario, "attach")
+    receipt = device.call("session", "create", "--host", scenario.host, "--workspace", workspace)["lifecycle_receipt"]
     assert receipt["disposition"] == "READY_WITH_WARNING"
     assert receipt["warning_code"] == "workspace_attach_failed"
     assert receipt["session_id"] and receipt["phase"] == "ATTACH"
-    assert receipt.get("retryable") in (None, False)
-    assert len(paired_device.sessions(scenario.host)) == before + 1
-    assert any(item["session_id"] == receipt["session_id"] for item in paired_device.sessions(scenario.host))
+    assert not receipt.get("retryable")
+    assert json.loads(facts.read_text()) == {"attachmentEntered": True}
+    assert scenario.only_native_session()
+    assert [item["session_id"] for item in device.sessions(scenario.host)] == [receipt["session_id"]]
 
 
 def test_native_lifecycle_empty_fork_source_fails_before_native_call(
@@ -101,21 +105,24 @@ def test_native_lifecycle_empty_fork_source_fails_before_native_call(
     assert scenario.model.calls == 0
 
 
-def test_native_lifecycle_fork_attach_failure_keeps_child_identity(scenario, paired_device):
-    """A verified fork attach failure retains parent and child identities."""
-    parent = scenario.create()
-    scenario.model.plan()
-    paired_device.send(parent, "synthetic lifecycle turn", delivery="start-if-idle")
-    scenario.wait_idle(parent)
-    assert scenario.request("test-enable-fork")["enabled"]
-    assert scenario.request("arm-fork-attach-fault", sessionId=parent)["armed"]
-    before = {item["session_id"] for item in paired_device.sessions(scenario.host)}
-    forked = paired_device.call("session", "fork", parent)
-    receipt = forked["lifecycle_receipt"]
+@pytest.mark.source_creation_probe
+@pytest.mark.source_fork_probe
+def test_native_lifecycle_fork_attach_failure_keeps_child_identity(rust_scenario, rust_paired_device):
+    """A verified native attachment failure reports both public Session identities."""
+    scenario, device = rust_scenario, rust_paired_device
+    workspace = native_workspace(scenario)["workspaceId"]
+    parent = device.call("session", "create", "--host", scenario.host, "--workspace", workspace)["lifecycle_receipt"]["session_id"]
+    native_parent = scenario.only_native_session()
+    device.send_confirmed(parent, "synthetic lifecycle turn", delivery="start-if-idle")
+    scenario.wait_for_assistant(native_parent)
+    scenario.wait_for_idle(native_parent)
+    facts = arm_fork_probe(scenario, "attached-workspace")
+    receipt = device.call("session", "fork", parent)["lifecycle_receipt"]
+    child = receipt["session_id"]
     assert receipt["disposition"] == "READY_WITH_WARNING"
     assert receipt["warning_code"] == "workspace_attach_failed"
-    assert receipt["parent_session_id"] == parent
-    assert receipt["session_id"] and receipt["session_id"] != parent
+    assert child and child != parent and receipt["parent_session_id"] == parent
     assert receipt["phase"] == "ATTACH"
-    after = {item["session_id"] for item in paired_device.sessions(scenario.host)}
-    assert after - before == {receipt["session_id"]}
+    assert json.loads(facts.read_text()) == {"entered": True, "attachFailed": True}
+    assert {item["session_id"] for item in device.sessions(scenario.host)} == {parent, child}
+    assert len(scenario.native_sessions()) == 2

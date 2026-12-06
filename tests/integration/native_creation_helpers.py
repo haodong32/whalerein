@@ -48,6 +48,13 @@ def arm_creation_fault(scenario, kind):
     return probe.with_name("creation-probe.fault-facts")
 
 
+def arm_fork_probe(scenario, mode, **fields):
+    control = scenario.directory / "source" / "fork-probe"
+    control.with_suffix(".facts").unlink(missing_ok=True)
+    control.write_text(json.dumps({"mode": mode, **fields}), encoding="utf-8")
+    return control.with_suffix(".facts")
+
+
 def shared_session_alias(primary, other, device, native_id):
     """Give two isolated inventories an identical alias to exercise ambiguous routing."""
     for source in (primary, other):

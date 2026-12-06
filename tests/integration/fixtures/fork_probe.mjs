@@ -28,10 +28,16 @@ export function apply(ctx) {
       process.stderr.write('Fixture native fork completed\n');
       return result;
     }
-    if (mode === 'workspace') {
-      const result = await ctx.workspaceController.create({ path: process.cwd() });
-      const workspace = ctx.workspaceRegistry.get(result.workspace.workspaceId);
-      await workspace.attachSession(request.sessionId);
+    if (mode === 'workspace' || mode === 'attached-workspace') {
+      let workspace;
+      if (mode === 'workspace') {
+        const result = await ctx.workspaceController.create({ path: process.cwd() });
+        workspace = ctx.workspaceRegistry.get(result.workspace.workspaceId);
+        await workspace.attachSession(request.sessionId);
+      } else {
+        workspace = ctx.workspaceRegistry.list().find(row => row.sessionIds.includes(request.sessionId));
+        if (!workspace) throw new Error('Fixture parent has no workspace');
+      }
       const attach = workspace.attachSession;
       workspace.attachSession = async () => {
         observe({ entered: true, attachFailed: true });

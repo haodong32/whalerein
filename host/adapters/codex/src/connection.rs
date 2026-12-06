@@ -1118,6 +1118,7 @@ impl crate::AgentConnection for CodexConnection {
                 Ok(whalerein_hub::CreatedSession {
                     native_id: NativeSessionId(start.thread.id),
                     title,
+                    warning: None,
                 })
             }
             Err(error) => Err(AdapterError::Protocol(error.message)),

@@ -3024,6 +3024,7 @@ impl Hub {
                 serde_json::json!({
                     "session_id": public,
                     "agent_id": resolved.instance.public_id,
+                    "warning": created.warning,
                 }),
             );
         }
@@ -3047,8 +3048,10 @@ impl Hub {
                 Ok(Err(error)) => return NativeCallOutcome::from_error(error),
                 Ok(Ok(outcome)) => outcome,
             };
-            let child = match outcome {
-                crate::types::ExecutionOutcome::Confirmed(receipt) => receipt.native_receipt,
+            let (child, warning) = match outcome {
+                crate::types::ExecutionOutcome::Confirmed(receipt) => {
+                    (receipt.native_receipt, receipt.lifecycle_warning)
+                }
                 crate::types::ExecutionOutcome::Rejected { code, detail } => {
                     return NativeCallOutcome::Rejected(code, detail)
                 }
@@ -3108,6 +3111,7 @@ impl Hub {
                     "session_id": public,
                     "parent_session_id": parent.public_id,
                     "instance_id": resolved.instance.public_id,
+                    "warning": warning,
                 }),
             );
         }

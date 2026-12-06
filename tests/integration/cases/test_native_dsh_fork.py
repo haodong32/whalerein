@@ -10,6 +10,7 @@ from subprocess import CalledProcessError, run
 
 import pytest
 
+from native_creation_helpers import arm_fork_probe
 from environment import ROOT, http, wait
 
 from _native_dsh_support import events
@@ -142,13 +143,6 @@ def test_native_fork_cold_parent(rust_scenario, rust_paired_device, rust_session
     assert history_types(native_child) == child_types
 
 
-def _arm_fork_probe(scenario, mode, **fields):
-    control = scenario.directory / "source" / "fork-probe"
-    control.with_suffix(".facts").unlink(missing_ok=True)
-    control.write_text(json.dumps({"mode": mode, **fields}), encoding="utf-8")
-    return control.with_suffix(".facts")
-
-
 def _expect_fork_unknown(device, parent):
     code, envelopes = device.invoke("session", "fork", parent, success=False)
     assert code == 7 and envelopes[-1]["error"]["code"] == "unknown"
@@ -174,7 +168,7 @@ def completed_fork_parent(rust_scenario, rust_paired_device, rust_session_id):
 def test_native_fork_workspace_attach_fault(completed_fork_parent):
     """An unproven native workspace fault remains unknown even when a child was created."""
     scenario, device, parent, native_parent = completed_fork_parent
-    facts = _arm_fork_probe(scenario, "workspace")
+    facts = arm_fork_probe(scenario, "workspace")
     with pytest.raises(CalledProcessError) as failure:
         scenario.request("session.fork", session_id=native_parent)
     assert "DSH App Server probe failed: -32012 " in failure.value.stderr
@@ -231,7 +225,7 @@ def test_native_remote_fork_running_queue_replay_and_recovery(
 def test_native_remote_fork_safety_workspace_unknown(completed_fork_parent):
     """An unproven native workspace fault stays unknown through encrypted transport."""
     scenario, device, parent, native_parent = completed_fork_parent
-    facts = _arm_fork_probe(scenario, "workspace")
+    facts = arm_fork_probe(scenario, "workspace")
     _expect_fork_unknown(device, parent)
     assert json.loads(facts.read_text()) == {"entered": True, "attachFailed": True}
     native_ids = {row["sessionId"] for row in scenario.native_sessions()}
@@ -412,7 +406,7 @@ def test_native_remote_fork_new_missing_source(rust_scenario, rust_paired_device
 def test_native_remote_fork_new_postchange_fault(completed_fork_parent):
     """A fault after native child creation is reported as unknown and never replayed."""
     scenario, device, parent, native_parent = completed_fork_parent
-    facts = _arm_fork_probe(scenario, "postchange")
+    facts = arm_fork_probe(scenario, "postchange")
     _expect_fork_unknown(device, parent)
     assert json.loads(facts.read_text()) == {"entered": True, "created": True}
     native_ids = {row["sessionId"] for row in scenario.native_sessions()}
@@ -436,7 +430,7 @@ def test_native_remote_fork_safety_nested_warning_spoof(completed_fork_parent):
     before = {row["sessionId"] for row in scenario.native_sessions()}
     assert native_parent in before and len(before) == 2 and victim != parent
     native_victim, = before - {native_parent}
-    facts = _arm_fork_probe(scenario, "preset-spoof", victim=native_victim)
+    facts = arm_fork_probe(scenario, "preset-spoof", victim=native_victim)
     receipt = _expect_fork_unknown(device, parent)
     assert receipt.get("parent_session_id") != victim
     assert json.loads(facts.read_text()) == {"entered": True, "presetFailed": True}
@@ -523,7 +517,7 @@ def test_native_fork_proven_context_prefix(running_fork_source):
 def test_native_fork_proven_default_model_and_preset(completed_fork_parent):
     """Native fork inherits recorded selection and preset while using current defaults as fallback."""
     scenario, device, parent, native_parent = completed_fork_parent
-    facts = _arm_fork_probe(scenario, "inheritance")
+    facts = arm_fork_probe(scenario, "inheritance")
     receipt = device.call("session", "fork", parent)["lifecycle_receipt"]
     assert receipt["session_id"] != parent and receipt["parent_session_id"] == parent
     assert json.loads(facts.read_text()) == {
@@ -684,7 +678,7 @@ def test_native_remote_fork_privacy_in_cli_access_dsh_logs(
     history = scenario.request("session.history", session_id=native_parent)["events"]
     assert all(marker in json.dumps(history) for marker in markers)
 
-    _arm_fork_probe(scenario, "privacy-observe")
+    arm_fork_probe(scenario, "privacy-observe")
     access_log = Path(scenario.access.output.name)
     host_log = Path(scenario.plugin.output.name)
     source_log = Path(scenario.source_process.output.name)
