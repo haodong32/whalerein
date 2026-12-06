@@ -1601,7 +1601,7 @@ fn queue_entries(items: Vec<WireQueuedItem>, running: bool) -> Vec<QueueEntry> {
                 !id.is_empty()
                     && matches!(placement, QueuePlacement::Queued | QueuePlacement::Steering)
             });
-            let (actions, blocks) = if delivery_id.is_some() {
+            let (actions, mut blocks) = if delivery_id.is_some() {
                 let mut actions = vec![QueueAction::Edit, QueueAction::Remove];
                 if running && placement == QueuePlacement::Queued {
                     actions.push(QueueAction::Promote);
@@ -1617,6 +1617,14 @@ fn queue_entries(items: Vec<WireQueuedItem>, running: bool) -> Vec<QueueEntry> {
                     })],
                 )
             };
+            // A queued attachment is visible as metadata. Only a committed
+            // message can issue a reference that survives editing or withdrawal.
+            for block in &mut blocks {
+                if let HistoryBlock::Attachment(attachment) = block {
+                    attachment.available = false;
+                    attachment.native = None;
+                }
+            }
             let text = blocks
                 .iter()
                 .filter_map(|block| match block {
@@ -1697,7 +1705,10 @@ mod tests {
             {"id":"native:steering","rpcId":"m1","placement":"steering","content":[{"type":"text","text":"fixture"}]},
             {"id":"native:context","rpcId":"m2","placement":"context","content":[{"type":"text","text":"private fixture"}]},
             {"id":"native:unknown"},
-            {"id":"native:queued","rpcId":"m3","placement":"queued","content":[{"type":"text","text":"fixture"}]},
+            {"id":"native:queued","rpcId":"m3","placement":"queued","content":[
+                {"type":"text","text":"fixture"},
+                {"type":"image","attachment":{"attachmentId":"native-image","mediaType":"image/png","bytes":12}}
+            ]},
         ]);
         let idle = queue_entries(serde_json::from_value(items.clone()).unwrap(), false);
         assert_eq!(idle[3].actions.len(), 2);
@@ -1709,6 +1720,12 @@ mod tests {
         assert_eq!(entries[0].delivery_id.as_deref(), Some("m1"));
         assert_eq!(entries[0].actions.len(), 2);
         assert_eq!(entries[3].delivery_id.as_deref(), Some("m3"));
+        assert!(matches!(
+            &entries[3].blocks[1],
+            whalerein_hub::HistoryBlock::Attachment(attachment)
+                if !attachment.available && attachment.native.is_none() && attachment.size == 12
+        ));
+
         assert!(entries[3]
             .actions
             .contains(&whalerein_hub::QueueAction::Promote));

@@ -87,3 +87,49 @@ def assert_readonly_queue_entry(scenario, device, session, *, kind, actions):
         assert scenario.request("queue.read", session_id=native)["items"] == [original]
     finally:
         scenario.model.release.set()
+
+
+def assert_queued_image_replaced(scenario, device, session, *, remote_edit):
+    native = scenario.only_native_session()
+    catalog = scenario.request("model.list")
+    provider = next(group["id"] for group in catalog["groups"] if any(
+        model["id"] == "deepseek-flash" for model in group["models"]
+    ))
+    scenario.request("model.select", session_id=native, provider=provider, model="deepseek-flash")
+    scenario.model.plan(hold=True)
+    try:
+        device.send_confirmed(session, "synthetic running turn", delivery="start-if-idle")
+        assert scenario.model.started.wait(timeout=15)
+        local = scenario.request(
+            "session.send", session_id=native, request_id="queue-image-fixture", content="fixture text",
+            attachments=[{
+                "type": "image", "mediaType": "image/png", "name": "fixture.png",
+                "data": "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==",
+            }],
+        )
+        assert local["outcome"] == "accepted"
+        original, = scenario.request("queue.read", session_id=native)["items"]
+        queue = device.call("session", "queue", "list", session)
+        queued, = queue["items"]
+        assert queue["available"] and queued["item_id"] == original["id"]
+        assert queued["delivery_id"] == original["rpcId"] == local["message_id"]
+        image, = [block for block in queued["blocks"] if block["type"] == "attachment"]
+        assert image["media_type"] == "image/png" and image["size"] > 0 and not image["available"]
+        assert "attachment_ref" not in image
+        if remote_edit:
+            result = device.call("session", "queue", "edit", session, "--item", queued["item_id"], "replacement fixture")
+            assert result["command"]["status"] == "succeeded"
+        else:
+            result = scenario.request(
+                "queue.update", session_id=native, item_id=queued["item_id"], op="edit", content="replacement fixture",
+            )
+            assert result["outcome"] == "accepted"
+        updated, = scenario.request("queue.read", session_id=native)["items"]
+        assert updated["content"] == [{"type": "text", "text": "replacement fixture"}]
+        assert (updated["id"], updated["placement"], updated["rpcId"]) == (
+            original["id"], original["placement"], original["rpcId"],
+        )
+        updated_remote, = device.call("session", "queue", "list", session)["items"]
+        assert updated_remote["blocks"] == [{"type": "text", "text": "replacement fixture"}]
+    finally:
+        scenario.model.release.set()

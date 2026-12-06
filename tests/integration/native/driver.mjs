@@ -1383,7 +1383,6 @@ let channelQueueBarrier = null
             adapter.updatePendingQueue=async (...args)=>{adapter.updatePendingQueue=original;await original(...args);throw new Error('synthetic receipt loss')}
             return {armed:true}
           }
-          if (method === 'queue-native-meta') { const state=await ctx.sessionController.state({sessionId},signal);return {items:(state.queue ?? []).map(item=>({id:item.id,placement:item.placement,rpcId:item.rpcId ?? ''}))} }
           if (method === 'queue-native-ids') { const state=await ctx.sessionController.state({sessionId},signal);return {ids:(state.queue ?? []).map(item=>item.id)} }
           if (method === 'queue-context-add') {
             const agent = ctx.agents.get(sessionId)
@@ -1393,13 +1392,6 @@ let channelQueueBarrier = null
             return {id:message.id}
           }
           if (method === 'queue-remove-direct') { await ctx.sessionController.updateQueue({sessionId,itemId,action:{kind:'remove'}},signal);return {accepted:true} }
-          if (method === 'queue-add-image') {
-            await ctx.sessionController.prompt({sessionId, requestId:'queue-image-fixture', mode:'queue', content:[
-              {type:'text',text:'fixture text'},
-              {type:'image',mediaType:'image/png',data:'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==',name:'fixture.png'},
-            ]}, signal)
-            return {accepted:true}
-          }
           if (method === 'queue-read') {
             host().adapter.config.pendingQueueEnabled = true
             const queue = await host().adapter.readPendingQueue(sessionId)

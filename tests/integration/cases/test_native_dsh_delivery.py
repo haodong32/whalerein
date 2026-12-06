@@ -17,6 +17,7 @@ from environment import wait
 from native_delivery_receipt_helpers import assert_unconfirmed_delivery_recovery
 from native_queue_helpers import (
     arm_queue_fault,
+    assert_queued_image_replaced,
     assert_readonly_queue_entry,
     held_native_queue,
     native_user_messages,
@@ -210,27 +211,11 @@ def test_native_pending_queue_remote(rust_scenario, rust_paired_device, rust_ses
         assert scenario.request("queue.read", session_id=native)["items"] == []
 
 
-def test_native_pending_queue_attachment_replacement(scenario):
-    """A native queued image exposes metadata, and an explicit edit replaces the whole item."""
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add-image", sessionId=session)
-    before = scenario.request("queue-read", sessionId=session)
-    assert before["available"] and len(before["items"]) == 1
-    item = before["items"][0]
-    assert item["attachments"] and item["attachments"][0]["mediaType"] == "image/png"
-    assert item["attachments"][0]["size"] > 0 and not item["attachments"][0]["available"]
-    identity = item["id"]
-    metadata = scenario.request("queue-native-meta", sessionId=session)["items"][0]
-    assert metadata["id"] == identity and metadata["rpcId"]
-    assert scenario.request("queue-edit", sessionId=session)["id"] == identity
-    after = scenario.request("queue-read", sessionId=session)
-    assert after["items"][0]["id"] == identity and after["items"][0]["fixtureText"]
-    assert after["items"][0]["attachments"] == []
-    assert scenario.request("queue-native-meta", sessionId=session)["items"][0] == metadata
-    scenario.model.release.set()
+def test_native_pending_queue_attachment_replacement(rust_scenario, rust_paired_device, rust_session_id):
+    """A local App Server edit replaces the whole image item while retaining its identity."""
+    assert_queued_image_replaced(
+        rust_scenario, rust_paired_device, rust_session_id, remote_edit=False,
+    )
 
 
 def test_native_pending_queue_concurrent_mutations(rust_scenario, rust_paired_device, rust_session_id):
@@ -611,29 +596,11 @@ def test_native_queue_interrupt_retains_all_pending(rust_scenario, rust_paired_d
         assert identities - {target} <= queued | committed
 
 
-def test_native_pending_queue_attachment_remote_replacement(scenario, paired_device):
-    """An encrypted remote edit replaces the complete native image item while preserving source identity."""
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add-image", sessionId=session)
-    before = scenario.request("queue-read", sessionId=session)
-    assert before["available"] and len(before["items"]) == 1
-    item = before["items"][0]
-    assert item["attachments"] and item["attachments"][0]["mediaType"] == "image/png"
-    assert item["attachments"][0]["size"] > 0 and not item["attachments"][0]["available"]
-    identity = item["id"]
-    metadata = scenario.request("queue-native-meta", sessionId=session)["items"][0]
-    assert metadata["id"] == identity and metadata["rpcId"]
-    paired_device.sessions(scenario.host)
-    result=paired_device.call("session", "queue","edit","--session",session,"--item",identity,"replacement fixture")
-    assert result["command"]["status"] == "succeeded"
-    after = scenario.request("queue-read", sessionId=session)
-    assert after["items"][0]["id"] == identity and after["items"][0]["fixtureText"]
-    assert after["items"][0]["attachments"] == []
-    assert scenario.request("queue-native-meta", sessionId=session)["items"][0] == metadata
-    scenario.model.release.set()
+def test_native_pending_queue_attachment_remote_replacement(rust_scenario, rust_paired_device, rust_session_id):
+    """An encrypted remote edit replaces the whole native image item while retaining its identity."""
+    assert_queued_image_replaced(
+        rust_scenario, rust_paired_device, rust_session_id, remote_edit=True,
+    )
 
 
 @pytest.mark.source_queue_probe
