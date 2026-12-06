@@ -1014,132 +1014,117 @@ def test_native_queue_unknown_nested_block_is_redacted(scenario, paired_device):
     scenario.model.release.set()
 
 
-def test_native_queue_unknown_receipt_is_bound_to_origin_device(scenario, paired_device):
+@pytest.mark.capture_delivery_replay
+@pytest.mark.source_queue_probe
+def test_native_queue_unknown_receipt_is_bound_to_origin_device(rust_scenario, rust_paired_device, rust_session_id):
     """A second paired device cannot recover another device's uncertain queue command."""
-    from environment import Device, http
-
-    other_dir = scenario.directory / "queue-recovery-other"
-    other_dir.mkdir()
-    other = Device(other_dir)
-    invitation = scenario.create_invitation()
-    other.pair(invitation["pairingUri"])
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add", sessionId=session)
-    assert scenario.request("queue-read", sessionId=session)["available"]
-    paired_device.sessions(scenario.host)
-    other.sessions(scenario.host)
-    item = paired_device.call("session", "queue", "list", "--session", session)["items"][0]["item_id"]
-    assert scenario.request("count-queue-mutations")["armed"]
-    assert scenario.request("arm-queue-receipt-loss")["armed"]
-    code, result = paired_device.invoke("session", "queue", "edit", "--session", session, "--item", item, "replacement fixture", success=False)
-    assert code != 0 and result[-1]["error"]["code"] == "unknown"
-    pending = paired_device.call("operation", "list")["pending_commands"]
-    assert len(pending) == 1
-    request_id = pending[0]["request_id"]
-    assert scenario.request("queue-mutation-count")["calls"] == 1
-    with scenario.fixture_bearer(other) as bearer:
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    replay = scenario.delivery_replay
+    invitation = replay.proxy.route(scenario.create_invitation()["pairingUri"])
+    other = scenario.pair("queue-recovery-other", invitation=invitation)
+    other_id = other.identity["device_id"]
+    assert any(item["session_id"] == session for item in other.sessions(scenario.host))
+    with held_native_queue(scenario, device, session, "synthetic queued prompt") as (native, [queued]):
+        count = queue_update_count(scenario)
+        arm_queue_fault(scenario, "receipt")
+        code, result = device.invoke(
+            "session", "queue", "edit", session, "--item", queued["id"], "replacement fixture", success=False,
+        )
+        assert code == 7 and result[-1]["error"]["code"] == "unknown"
+        pending, = device.call("operation", "list")["pending_commands"]
+        request, command = pending["request_id"], pending["command_id"]
+        assert queue_update_count(scenario) == count + 1
         with pytest.raises(RuntimeError, match="HTTP (403|404)"):
-            http("/v1/requests/" + request_id, token=bearer)
+            replay.read_receipt(request, as_device=other_id)
         with pytest.raises(RuntimeError, match="HTTP (401|403|404)"):
-            scenario.replay_command(paired_device, token_override=bearer)
-    other_code, other_result = other.invoke("operation", "recover", request_id, success=False)
-    assert other_code != 0
-    assert other_result[-1]["error"]["code"] in ("not_found", "unauthorized", "forbidden")
-    assert other.call("operation", "list")["pending_commands"] == []
-    assert paired_device.call("operation", "list")["pending_commands"][0]["request_id"] == request_id
-    assert scenario.request("queue-mutation-count")["calls"] == 1
-    assert scenario.request("queue-read", sessionId=session)["items"][0]["fixtureText"]
-    scenario.model.release.set()
+            replay.replay(command, as_device=other_id)
+        code, result = other.invoke("operation", "recover", request, success=False)
+        assert code != 0 and result[-1]["error"]["code"] in {"not_found", "unauthorized", "forbidden"}
+        assert other.call("operation", "list")["pending_commands"] == []
+        retained, = device.call("operation", "list")["pending_commands"]
+        assert retained["request_id"] == request and retained["command_id"] == command
+        assert queue_update_count(scenario) == count + 1
+        edited, = scenario.request("queue.read", session_id=native)["items"]
+        assert edited["content"] == [{"type": "text", "text": "replacement fixture"}]
 
 
-def test_native_queue_unpaired_and_revoked_wire_do_not_reach_source(scenario, paired_device):
+@pytest.mark.capture_delivery_replay
+@pytest.mark.source_queue_probe
+def test_native_queue_unpaired_and_revoked_wire_do_not_reach_source(rust_scenario, rust_paired_device, rust_session_id):
     """Unpaired clients and revoked encrypted queue requests never reach the native source."""
-    import base64
-    import uuid
-    from environment import Device, http
+    from environment import Device
 
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add", sessionId=session)
-    assert scenario.request("queue-read", sessionId=session)["available"]
-    paired_device.sessions(scenario.host)
-    item = paired_device.call("session", "queue", "list", "--session", session)["items"][0]["item_id"]
-    query = f"""SELECT json_build_object(
-      'requestId',request_id,'hostId',host_id,'deviceId',device_id,'commandId',command_id,
-      'kind',kind,'protocolVersion',protocol_version,'channelId',channel_id,
-      'relayVersion',relay_version,'body',encode(request_body,'base64'),
-      'payloadDigest',encode(payload_digest,'base64')) FROM {scenario.schema}.requests
-      WHERE kind=3 AND device_id='{paired_device.identity["device_id"]}' ORDER BY created_at DESC LIMIT 1"""
-    row = subprocess.run(["psql", "-h", "127.0.0.1", "-p", "55432", "-U", "postgres", "-d", "whalerein_test", "-tAc", query], capture_output=True, text=True, timeout=5, check=True)
-    saved = json.loads(row.stdout)
-    for field in ("body", "payloadDigest"):
-        saved[field] = base64.b64encode(base64.b64decode(saved[field] or "")).decode()
-    saved["requestId"] = uuid.uuid4().hex
-    saved["expiresAtUnixMs"] = str(int((time.time() + 60) * 1000))
-    assert paired_device.call("session", "queue", "edit", "--session", session, "--item", item, "replacement fixture")["command"]["status"] == "succeeded"
-    assert scenario.request("count-queue-reads")["armed"]
-    assert scenario.request("count-queue-mutations")["armed"]
-    with scenario.fixture_bearer(paired_device) as bearer:
-        assert any(host["hostId"] == scenario.host for host in http("/v1/hosts", token=bearer)["hosts"])
-        paired_device.revoke()
-
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    with held_native_queue(scenario, device, session, "synthetic queued prompt") as (_, [queued]):
+        item = queued["id"]
+        receipt = device.call("session", "queue", "edit", session, "--item", item, "replacement fixture")["command"]
+        assert receipt["status"] == "succeeded"
+        device.revoke()
+        wait(device.cli_access_denied, timeout=25)
+        counters = scenario.directory / "source" / "source-counters"
+        before = counters.read_text(encoding="utf-8").splitlines()
         stranger = Device(scenario.directory / "unpaired-native-queue")
-        for args in (("session", "queue", "list", "--session", session), ("session", "queue", "remove", "--session", session, "--item", item)):
-            code, _ = stranger.invoke(*args, success=False)
+        for args in (("list", session), ("remove", session, "--item", item)):
+            code, _ = stranger.invoke("session", "queue", *args, success=False)
             assert code != 0
-        with pytest.raises(RuntimeError, match="HTTP (401|403)"):
-            http("/v1/hosts/" + scenario.host + "/requests", saved, bearer)
-        with pytest.raises(RuntimeError, match="HTTP (401|403)"):
-            scenario.replay_command(paired_device, token_override=bearer)
-    assert scenario.request("queue-read-count")["calls"] == 0
-    assert scenario.request("queue-mutation-count")["calls"] == 0
-    scenario.model.release.set()
+        for anonymous in (True, False):
+            with pytest.raises(RuntimeError, match="HTTP (401|403)"):
+                scenario.delivery_replay.replay(receipt["command_id"], anonymous=anonymous)
+        after = counters.read_text(encoding="utf-8").splitlines()[len(before):]
+        assert "read-state" not in after and "update-queue" not in after
 
 
-@pytest.mark.privacy_debug_logging
-def test_native_queue_concurrent_replays_and_private_receipts(scenario, paired_device):
+@pytest.mark.privacy_access_info_logging
+@pytest.mark.capture_delivery_replay
+@pytest.mark.source_queue_probe
+def test_native_queue_concurrent_replays_and_private_receipts(rust_scenario, rust_paired_device, rust_session_id):
     """Concurrent encrypted replays execute once and do not publish content in logs or receipts."""
-    import sqlite3
-    import uuid
-    from concurrent.futures import ThreadPoolExecutor
+    from uuid import uuid4
 
-    marker = "synthetic-private-" + uuid.uuid4().hex
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add", sessionId=session)
-    assert scenario.request("queue-read", sessionId=session)["available"]
-    paired_device.sessions(scenario.host)
-    item = paired_device.call("session", "queue", "list", "--session", session)["items"][0]["item_id"]
-    assert scenario.request("count-queue-mutations")["armed"]
-    assert scenario.request("arm-channel-queue-barrier", config={"phase":"pre-native"})["armed"]
-    with ThreadPoolExecutor(max_workers=3) as executor:
-        original = executor.submit(paired_device.invoke, "session", "queue", "edit", "--session", session, "--item", item, marker)
-        try:
-            wait(lambda: scenario.request("channel-queue-barrier")["entered"], timeout=15, process=scenario.native)
-            replays = [executor.submit(scenario.replay_command, paired_device) for _ in range(2)]
-            outcomes = [future.result(timeout=15) for future in replays]
-            assert all(status in (200, 202) for status, _ in outcomes)
-            assert outcomes[0][1]["commandId"] == outcomes[1][1]["commandId"]
-        finally:
-            scenario.request("release-channel-queue-barrier")
-        code, result = original.result(timeout=25)
-    assert code == 0 and result[-1]["data"]["command"]["status"] == "succeeded"
-    assert scenario.request("queue-mutation-count")["calls"] == 1
-    assert paired_device.call("session", "queue", "list", "--session", session)["items"][0]["blocks"][0]["text"] == marker
-    with sqlite3.connect(scenario.directory / "plugin/state.sqlite") as db:
-        receipt = db.execute("SELECT result_payload FROM commands WHERE command_id=?", (outcomes[0][1]["commandId"],)).fetchone()
-    assert receipt and marker.encode() not in (receipt[0] or b"")
-    assert any("mqtt_publish_started" in Path(process.output.name).read_text(errors="replace") for process in scenario.processes)
-    for process in scenario.processes:
-        assert marker not in Path(process.output.name).read_text(errors="replace")
-    scenario.model.release.set()
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    marker = "synthetic-private-" + uuid4().hex
+    replay = scenario.delivery_replay
+    counters = scenario.directory / "source" / "source-counters"
+    gate = counters.with_name("source-counters.hold-queue-update")
+    access_log = Path(scenario.access.output.name)
+    with held_native_queue(scenario, device, session, "synthetic queued prompt") as (native, [queued]):
+        offset = access_log.stat().st_size
+        count = queue_update_count(scenario)
+        seen_commands = []
+        replay.before_next_command(seen_commands.append)
+        gate.touch(exist_ok=False)
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            original = executor.submit(device.invoke, "session", "queue", "edit", session, "--item", queued["id"], marker)
+            try:
+                wait(lambda: "queue-update-held" in counters.read_text(encoding="utf-8").splitlines(), timeout=12)
+                command, = seen_commands
+                replays = [executor.submit(replay.replay, command) for _ in range(2)]
+                receipts = [future.result(timeout=10) for future in replays]
+                assert all(status in (200, 202) and receipt["commandId"] == command for status, receipt in receipts)
+            finally:
+                gate.unlink(missing_ok=True)
+            code, result = original.result(timeout=30)
+        original_receipt = result[-1]["data"]["command"]
+        assert code == 0 and original_receipt["status"] == "succeeded"
+        assert original_receipt["command_id"] == command and queue_update_count(scenario) == count + 1
+        native_item, = scenario.request("queue.read", session_id=native)["items"]
+        assert native_item["id"] == queued["id"] and native_item["content"][0]["text"] == marker
+        with closing(sqlite3.connect(scenario.hub_database.as_uri() + "?mode=ro", uri=True)) as db:
+            durable, = db.execute("SELECT result FROM journal WHERE operation_id = ?", (command,)).fetchone()
+        if not durable or marker in durable:
+            pytest.fail("Queue receipt lacks a redacted durable result", pytrace=False)
+
+        def logged_since_submit():
+            with access_log.open("rb") as log:
+                log.seek(offset)
+                return log.read()
+
+        wait(lambda: b"host result stored" in logged_since_submit(), timeout=10, process=scenario.access)
+        assert b"host request accepted" in logged_since_submit()
+        if marker in str(result) or any(
+            marker.encode() in Path(process.output.name).read_bytes() for process in [*scenario.processes, scenario.source_process]
+        ):
+            pytest.fail("Queue replacement appeared in diagnostics", pytrace=False)
 
 
 @pytest.mark.privacy_debug_logging

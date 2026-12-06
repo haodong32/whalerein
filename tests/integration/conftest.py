@@ -488,6 +488,7 @@ def rust_scenario(tmp_path, broker_control, shared_broker, request):
             value.metrics_address = "127.0.0.1:19464"
         if fork_privacy:
             value.metrics_address = "127.0.0.1:19464"
+        if fork_privacy or request.node.get_closest_marker("privacy_access_info_logging") is not None:
             config = value.config.read_text()
             value.config.write_text(config.replace("log:\n  level: error", "log:\n  level: info", 1))
         broker = shared_broker if shared_broker is not None else broker_control

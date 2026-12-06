@@ -73,9 +73,12 @@ export function apply(ctx) {
     };
     const observedUpdate = async function (...args) {
       appendFileSync(file, 'update-queue\n');
-      const gate = file + '.hold-promotion';
-      if (args[0]?.action?.kind === 'steer' && existsSync(gate)) {
-        appendFileSync(file, 'promotion-held\n');
+      const queueGate = file + '.hold-queue-update';
+      const promotionGate = file + '.hold-promotion';
+      const holdUpdate = existsSync(queueGate);
+      const gate = holdUpdate ? queueGate : promotionGate;
+      if (holdUpdate || (args[0]?.action?.kind === 'steer' && existsSync(promotionGate))) {
+        appendFileSync(file, holdUpdate ? 'queue-update-held\n' : 'promotion-held\n');
         const deadline = Date.now() + 15_000;
         while (existsSync(gate)) {
           if (Date.now() >= deadline) throw new Error('Fixture promotion gate timed out');

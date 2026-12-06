@@ -18,6 +18,7 @@ class DeliveryReplay:
     def __init__(self, host):
         self.path = f"/v1/hosts/{host}/requests"
         self.requests = {}
+        self.credentials = {}
         self.lock = Lock()
         self.next_command = None
         self.proxy = PairingInterruption(observe_request=self._capture)
@@ -32,22 +33,35 @@ class DeliveryReplay:
         if method != "POST" or path != self.path:
             return
         payload = json.loads(body)
-        command = payload.get("commandId")
-        if command:
-            authorization = headers.get("Authorization", "")
-            if not authorization.startswith("Bearer "):
+        device, command = payload.get("deviceId"), payload.get("commandId")
+        authorization = headers.get("Authorization", "")
+        if not device or not authorization.startswith("Bearer "):
+            if command:
                 raise ValueError("Command replay requires a paired Authorization header")
-            with self.lock:
-                self.requests[command] = (payload, authorization.removeprefix("Bearer "))
-                callback, self.next_command = self.next_command, None
-            if callback is not None:
-                callback(command)
+            return
+        credential = authorization.removeprefix("Bearer ")
+        with self.lock:
+            self.credentials[device] = credential
+            if not command:
+                return
+            self.requests[command] = (payload, credential)
+            callback, self.next_command = self.next_command, None
+        if callback is not None:
+            callback(command)
 
-    def replay(self, command):
+    def read_receipt(self, request, *, as_device):
+        with self.lock:
+            credential = self.credentials[as_device]
+        return http(f"/v1/requests/{request}", token=credential)
+
+    def replay(self, command, *, as_device=None, anonymous=False):
         with self.lock:
             original, credential = self.requests[command]
+            if as_device is not None:
+                credential = self.credentials[as_device]
         copied = {**original, "requestId": uuid4().hex, "expiresAtUnixMs": str(int((time.time() + 60) * 1000))}
-        return http(self.path, copied, credential, return_status=True)
+        return http(self.path, copied, None if anonymous else credential, return_status=True)
+
 
 
 def assert_unconfirmed_delivery_recovery(scenario, device, session, kind, *, delivery):

@@ -61,7 +61,6 @@ export function apply(ctx) {
     let gxStaleWait = null
     let channelQueueMutationCounter
     let replayCommitCounter
-    let channelQueueReadCounter
 let channelQueueBarrier = null
     let deliveryBarrier = null
     let deliveryPromptReplacement = null
@@ -1348,15 +1347,6 @@ let channelQueueBarrier = null
             return {armed:true}
           }
           if (method === 'queue-mutation-count') return {calls:channelQueueMutationCounter?.calls ?? 0}
-          if (method === 'count-queue-reads') {
-            const adapter=host().adapter
-            const original=adapter.readPendingQueue.bind(adapter)
-            const counter={calls:0}
-            channelQueueReadCounter=counter
-            adapter.readPendingQueue=async (...args)=>{counter.calls++;return original(...args)}
-            return {armed:true}
-          }
-          if (method === 'queue-read-count') return {calls:channelQueueReadCounter?.calls ?? 0}
           if (method === 'arm-channel-queue-barrier') {
             const adapter=host().adapter
             const beforeNative=config?.phase === 'pre-native'
