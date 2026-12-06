@@ -40,6 +40,19 @@ def test_reconnect_does_not_replay_committed_history(rust_scenario, rust_paired_
         scenario.wait_for_assistant(native, count=2)
         try:
             watcher.wait(lambda _: len(_messages(watcher)) >= 2, timeout=35)
+        except TimeoutError:
+            baselines = [
+                value for value in watcher.values
+                if value.get("data", {}).get("event", {}).get("type") == "state"
+            ]
+            roles = {event["role"] for event in _messages(watcher)}
+            if len(baselines) < 2:
+                pytest.fail("watch did not receive a second source baseline")
+            if roles == {"USER"}:
+                pytest.fail("watch repaired only the user message")
+            if roles == {"ASSISTANT"}:
+                pytest.fail("watch repaired only the assistant message")
+            pytest.fail("watch reattached without repairing conversation output")
         except AssertionError:
             envelope = watcher.values[-1]
             code = envelope.get("error", {}).get("code")

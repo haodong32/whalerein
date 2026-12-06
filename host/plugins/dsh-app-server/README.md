@@ -26,6 +26,20 @@ An App Server advertising `session.wait_ids` accepts independently scoped
 waits through `session.wait`. To stop one observation, call
 `session.cancel_wait` on the same connection with its session and wait IDs.
 Cancellation leaves the native turn running.
+
+A client recovering a missing history interval can use `session.history`
+with `after_seq` when the server advertises `session.history_forward`.
+Preserve the returned `head_seq` as `through_seq` for every continuation.
+A forward `next_cursor` has the form `seq:<number>`. Pass that sequence as
+`after_seq` on the next call. The normal `cursor` parameter is for older
+pages.
+
+A client that handles continued questions can send `admission_receipt: true`
+with `question.answer` when the server advertises
+`question.answer_admission`. The `reply_queued` outcome confirms that DSH
+queued the complete reply. The question stays in the projection until the
+Agent admits it. Omitting the option retains settlement verification.
+
 Set `pendingQueueEnabled: false` to omit queue listing and mutation RPCs
 from the profile's App Server without disabling native queue behavior.
 Set `approvalTtlMs` in the plugin configuration to change the decision window
