@@ -408,13 +408,15 @@ class Device:
     def sessions(self, host):
         return self.call("session", "list", "--host", host)["sessions"]
 
-    def send(self, session, message, delivery=None):
+    def send(self, session, message, delivery=None, *, host=None):
         options = ["--delivery", delivery] if delivery else []
+        if host is not None:
+            options.extend(("--host", host))
         return self.call("session", "send", session, "--detach", *options, "--", message)
 
-    def send_confirmed(self, session, message, delivery=None):
+    def send_confirmed(self, session, message, delivery=None, *, host=None):
         """Wait for a terminal acceptance from the original detached send."""
-        submission = self.send(session, message, delivery=delivery)
+        submission = self.send(session, message, delivery=delivery, host=host)
         return self.confirm_detached_delivery(submission, session, message, delivery)
 
     def settle_detached_delivery(self, code, envelope, session, text, delivery):

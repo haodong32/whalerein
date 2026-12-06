@@ -1,103 +1,79 @@
-"""Two independent native Hosts and one authenticated device."""
+"""Two independent native Hosts and one authenticated Device."""
+
 import pytest
-import os
-import subprocess
-import json
-from environment import ROOT, wait
-from native_environment import NativeScenario
 
-pytestmark = pytest.mark.__getattr__('native-dsh')
+from environment import wait
+from native_creation_helpers import native_session_ids, public_session_ids, second_native_host, shared_session_alias
+from native_history_helpers import wait_for_cached_window
+
+pytestmark = pytest.mark.__getattr__("native-dsh")
 
 
-def test_two_native_hosts_colliding_session_ids_require_explicit_routing(scenario, paired_device):
-    """Identical source IDs across two native Hosts are ambiguous unless an authorized Host is selected."""
-    directory = scenario.directory / 'second-native'
-    directory.mkdir()
-    other = NativeScenario(directory, scenario.schema)
-    other.host = 'host-integration-2'
-    other.http_port = 3110
-    other.env = scenario.env.copy()
-    try:
-        other.start_native()
-        invitation = other.create_invitation()
-        paired_device.call('host', 'connect', '--invite-stdin', '--yes', stdin_text=invitation['pairingUri'])
-        assert scenario.request('test-enable-create')['enabled']
-        assert other.request('test-enable-create')['enabled']
-        assert scenario.request('test-enable-gx')['enabled']
-        assert other.request('test-enable-gx')['enabled']
-        assert scenario.request('gx-enable-multihost-queue')['enabled']
-        assert other.request('gx-enable-multihost-queue')['enabled']
-        shared = 'fixture-shared-session'
-        first = paired_device.call('session', 'create', '--host', scenario.host, '--session-id', shared)['lifecycle_receipt']['session_id']
-        second = paired_device.call('session', 'create', '--host', other.host, '--session-id', shared)['lifecycle_receipt']['session_id']
-        assert first == second == shared
-        assert any(x['session_id'] == shared for x in paired_device.sessions(scenario.host))
-        assert any(x['session_id'] == shared for x in paired_device.sessions(other.host))
-        assert paired_device.call("status")["default_host"] == other.host
-        # With no saved default, identical Session IDs cannot select a Host.
-        (paired_device.data_dir / "default-host.json").unlink()
-        code, values = paired_device.invoke('session', 'interrupt', shared, success=False)
-        assert code != 0 and values[-1]['error']['code'] == 'conflict'
-        scenario.model.plan()
-        result = paired_device.call('session', 'send', shared, '--delivery', 'start-if-idle', 'synthetic route', '--host', scenario.host, "--detach")
-        assert result["target"] == {"host_id": scenario.host, "session_id": shared}
-        paired_device.confirm_detached_delivery(result, shared, "synthetic route", "start-if-idle")
-        scenario.wait_idle(shared)
-        assert scenario.model.calls == 1 and other.model.calls == 0
-        other.model.plan()
-        result = paired_device.call('session', 'send', shared, '--delivery', 'start-if-idle', 'synthetic route', '--host', other.host, "--detach")
-        assert result["target"] == {"host_id": other.host, "session_id": shared}
-        paired_device.confirm_detached_delivery(result, shared, "synthetic route", "start-if-idle")
-        other.wait_idle(shared)
-        assert scenario.model.calls == 1 and other.model.calls == 1
-        for host in (scenario.host, other.host):
-            assert 'default_is_fallback' in paired_device.call('session', 'model', 'get', '--session', shared, '--host', host)
-            code, output = paired_device.invoke('session', 'queue', 'list', '--session', shared, '--host', host, success=False)
-            assert code == 0 and output[-1]['data']['session_id'] == shared
-            assert paired_device.call('session', 'wait', shared, '--timeout', '3', '--host', host)['reason'] == 'idle'
-            assert paired_device.call('session', 'show', shared, '--host', host)['session']['session_id'] == shared
-            assert isinstance(paired_device.call('session', 'question', 'list', '--session', shared, '--host', host)['batches'], list)
-        for target in (scenario, other):
+def test_two_native_hosts_colliding_session_ids_require_explicit_routing(rust_scenario, rust_paired_device):
+    """A fixture alias collision requires Host selection even after restart or inventory failure."""
+    scenario, device = rust_scenario, rust_paired_device
+    native = "fixture-shared-session"
+    with second_native_host(scenario, "second-native-routing", observe_source=True) as other:
+        other.pair_device(device, other.create_invitation()["pairingUri"])
+        shared = shared_session_alias(scenario, other, device, native)
+        assert device.call("status")["default_host"] == other.host
+        (device.data_dir / "default-host.json").unlink()
+
+        def ambiguous():
+            code, values = device.invoke("session", "interrupt", shared, success=False)
+            assert code == 8 and values[-1]["error"]["code"] == "conflict"
+
+        ambiguous()
+        for target, peer in ((scenario, other), (other, scenario)):
+            peer_calls = peer.model.calls
             target.model.plan()
-            process = subprocess.Popen(
-                paired_device.args("session", "watch", shared, "--host", target.host,
-                                   "--once", "--timeout", "15"),
-                cwd=ROOT, env=paired_device.env(), stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, text=True)
+            result = device.call("session", "send", shared, "synthetic route", "--delivery", "start-if-idle",
+                                 "--host", target.host, "--detach")
+            assert result["target"] == {"host_id": target.host, "session_id": shared}
+            sent = device.confirm_detached_delivery(result, shared, "synthetic route", "start-if-idle")
+            assistant, = target.wait_for_assistant(native)
+            target.wait_for_idle(native)
+            assert target.model.calls == 1 and peer.model.calls == peer_calls
+
+            scope = ("--host", target.host)
+            assert "default_is_fallback" in device.call("session", "model", "get", shared, *scope)
+            assert device.call("session", "queue", "list", shared, *scope)["session_id"] == shared
+            assert device.call("session", "wait", shared, "--timeout", "3", *scope)["reason"] == "idle"
+            assert device.call("session", "show", shared, *scope)["session"]["session_id"] == shared
+            assert device.call("session", "question", "list", shared, *scope)["batches"] == []
+
+            watch = device.start_watch("session", "watch", shared, *scope, "--once", "--timeout", "20")
             try:
-                wait(lambda: target.request('watches') > 0, timeout=10)
-                target.request('start', sessionId=shared)
-                output, _ = process.communicate(timeout=20)
-                assert process.returncode == 0
-                envelopes = [json.loads(line) for line in output.splitlines() if line.strip()]
-                assert any(value.get('data', {}).get('event', {}).get('session', {}).get('host_id') == target.host for value in envelopes)
+                watch.wait_for_baseline(shared, host=target.host)
+                wait_for_cached_window(device, target.host, shared, (sent["delivery_id"], assistant["data"]["message"]["id"]))
+                assert target.request("session.send", session_id=native, request_id="routing-watch-turn",
+                                      content="synthetic scoped watch")["outcome"] == "accepted"
+                assert watch.wait_exit(timeout=20) == 0
+                events = [value.get("data", {}).get("event", {}) for value in watch.values]
+                assert any(event.get("type") in {"message", "preview"} for event in events)
+                assert all(event["session"] == {"host_id": target.host, "session_id": shared} for event in events if event)
+                target.wait_for_idle(native)
+                assert peer.model.calls == peer_calls
             finally:
-                if process.poll() is None:
-                    process.kill()
-                    process.communicate(timeout=5)
-        assert other.request('gx-fail-session-list')['armed']
-        code, values = paired_device.invoke('session', 'interrupt', shared, success=False)
-        assert code != 0 and values[-1]['error']['code'] == 'conflict'
-        assert paired_device.call('session', 'wait', shared, '--timeout', '3', '--host', scenario.host)['reason'] == 'idle'
-        assert other.request('gx-restore-session-list')['restored']
-        fork = paired_device.call('session', 'fork', shared, '--host', other.host)['lifecycle_receipt']
-        assert fork['parent_session_id'] == shared and fork['session_id'] != shared
-        assert any(row['session_id'] == fork['session_id'] for row in paired_device.sessions(other.host))
-        assert all(row['session_id'] != fork['session_id'] for row in paired_device.sessions(scenario.host))
-        code, values = paired_device.invoke('session', 'interrupt', shared, '--host', 'fixture-unauthorized', success=False)
-        assert code != 0 and values[-1]['error']['code'] == 'not_found'
-        scenario.native.close()
-        scenario.start_native()
-        other.native.close()
-        other.start_native()
-        code, values = paired_device.invoke('session', 'interrupt', shared, success=False)
-        assert code != 0 and values[-1]['error']['code'] == 'conflict'
-        assert other.request('gx-revoke-host-grant', deviceId=paired_device.identity['device_id'])['revoked']
-        wait(lambda: other.host not in {row['host_id'] for row in paired_device.hosts()}, timeout=20)
-        code, values = paired_device.invoke('session', 'interrupt', shared, '--host', other.host, success=False)
-        assert code == 4 and values[-1]['error']['code'] == 'forbidden'
-        scenario.model.plan()
-        accepted = paired_device.call('session', 'send', shared, '--delivery', 'start-if-idle', 'synthetic route', "--detach")
-        assert accepted['receipt']['status'] == 'succeeded'
-    finally:
-        other.close()
+                watch.close()
+
+        other.fail_next_inventory_read()
+        ambiguous()
+        assert device.call("session", "wait", shared, "--timeout", "3", "--host", scenario.host)["reason"] == "idle"
+        fork = device.call("session", "fork", shared, "--host", other.host)["lifecycle_receipt"]
+        child = fork["session_id"]
+        assert fork["parent_session_id"] == shared and child and child != shared
+        assert public_session_ids(device, other) == {shared, child}
+        assert public_session_ids(device, scenario) == {shared}
+        assert len(native_session_ids(other)) == 2 and native_session_ids(scenario) == {native}
+        code, values = device.invoke("session", "interrupt", shared, "--host", "fixture-unauthorized", success=False)
+        assert code != 0 and values[-1]["error"]["code"] == "not_found"
+
+        scenario.restart_source()
+        other.restart_source()
+        ambiguous()
+        other.revoke_from_host(device)
+        wait(lambda: other.host not in {row["host_id"] for row in device.hosts()}, timeout=20)
+        code, values = device.invoke("session", "interrupt", shared, "--host", other.host, success=False)
+        assert code == 4 and values[-1]["error"]["code"] == "forbidden"
+        assert device.send_confirmed(shared, "synthetic route after scoped revoke", delivery="start-if-idle")["status"] == "succeeded"

@@ -14,11 +14,12 @@ pytestmark = pytest.mark.chain
 # HostRequest deadline is 30 seconds. Allow time for the Linux runner to
 # reschedule the source and for Access to reconnect through the fault proxy.
 DEADLINE_MARGIN = 15
+METRICS_ADDRESS = "127.0.0.1:18081"
 
 
 def _counter(name):
     """Read one counter from Access' existing Prometheus endpoint."""
-    with urllib.request.urlopen("http://127.0.0.1:18080/metrics", timeout=5) as response:
+    with urllib.request.urlopen(f"http://{METRICS_ADDRESS}/metrics", timeout=5) as response:
         text = response.read().decode()
     for line in text.splitlines():
         if line.startswith((name + " ", name + "{")):
@@ -32,7 +33,9 @@ def _counter(name):
 @pytest.mark.description(
     "A failed request_stale publication releases the real native claim by its deadline and a later answer settles exactly once."
 )
-def test_failed_stale_presence_publish_releases_by_deadline_and_recovers(rust_scenario, rust_paired_device, rust_session_id):
+def test_failed_stale_presence_publish_releases_by_deadline_and_recovers(
+    rust_scenario, rust_paired_device, rust_session_id, monkeypatch,
+):
     scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
     scenario.access.close()
     proxy = PresencePublishFault(scenario.host)
@@ -41,7 +44,9 @@ def test_failed_stale_presence_publish_releases_by_deadline_and_recovers(rust_sc
     assert updated != original
     scenario.config.write_text(updated)
     try:
-        scenario.start_access()
+        with monkeypatch.context() as env:
+            env.setitem(scenario.env, "WHALEREIN_INTERNAL_ADDR", METRICS_ADDRESS)
+            scenario.start_access()
         wait(lambda: proxy.connections >= 1, timeout=20)
         before_claims = native_answer_count(scenario, "open")
         with held_native_answer(scenario, device, session, "stale-fault-answer") as (process, held, hold, args, batch, native):

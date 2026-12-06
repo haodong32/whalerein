@@ -78,7 +78,7 @@ def test_journey_first_self_hosted_message(rust_scenario):
     code, values = device.invoke("host", "list", success=False)
     assert code == 4 and values[-1]["error"]["code"] == "not_paired"
 
-    scenario.pair_device(device, invitation(scenario))
+    scenario.pair_device(device, scenario.create_invitation()["pairingUri"])
     wait_online(device, scenario.host)
     hosts = device.hosts()
     assert [row["host_id"] for row in hosts] == [scenario.host] and hosts[0]["online"]
@@ -261,7 +261,7 @@ def test_journey_cross_day_cleanup_and_recovery(rust_scenario, rust_paired_devic
     reply, = scenario.wait_for_assistant(native)
     scenario.wait_for_idle(native)
     observe_cached_window(device, scenario.host, session, (first["delivery_id"], reply["data"]["message"]["id"]))
-    assert invitation(scenario)
+    assert scenario.create_invitation()["pairingUri"]
 
     command = uuid.uuid4().hex
     scenario.owner("drop_command_reply", command_id=command)
