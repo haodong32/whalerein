@@ -129,6 +129,10 @@ class RustScenario(Scenario):
     def revoke_from_host(self, device):
         self.owner("revoke", device_id=device.identity["device_id"])
 
+    def source_create_calls(self):
+        counters = self.directory / "source" / "source-counters"
+        return counters.read_text(encoding="utf-8").splitlines().count("create")
+
     def native_sessions(self):
         return self.request("session.list")["items"]
 

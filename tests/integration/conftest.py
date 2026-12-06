@@ -463,7 +463,10 @@ def rust_scenario(tmp_path, broker_control, shared_broker, request):
 
     with ExitStack() as cleanup:
         start_source, _, source_request, model, runtime = cleanup.enter_context(
-            app_server(tmp_path / "source")
+            app_server(
+                tmp_path / "source",
+                observe_source=request.node.get_closest_marker("source_create_counter") is not None,
+            )
         )
         value = RustScenario(tmp_path, start_source, runtime, source_request, model)
         broker = shared_broker if shared_broker is not None else broker_control

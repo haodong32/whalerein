@@ -19,7 +19,7 @@ PROBE = ROOT / "tests" / "integration" / "fixtures" / "dsh_app_server.mjs"
 
 
 @contextmanager
-def app_server(tmp_path):
+def app_server(tmp_path, *, observe_source=False):
     tmp_path.mkdir(parents=True, exist_ok=True)
     with ExitStack() as cleanup:
         model = Model()
@@ -52,6 +52,16 @@ def app_server(tmp_path):
 """,
             encoding="utf-8",
         )
+        counters = tmp_path / "source-counters"
+        if observe_source:
+            environment["WHALEREIN_FIXTURE_SOURCE_COUNTERS"] = str(counters)
+            fixture = ROOT / "tests/integration/fixtures/source_counters.mjs"
+            with patch.open("a", encoding="utf-8") as overlay:
+                overlay.write(
+                    "- insert:\n"
+                    "    - id: whalerein-source-counters\n"
+                    f"      name: {json.dumps(fixture.as_uri())}\n"
+                )
         env = {**os.environ, **environment}
         installed = subprocess.run(
             [DSH, "plugin", "--profile", "web", "add", str(BUNDLE)],
@@ -90,7 +100,8 @@ def app_server(tmp_path):
             )
             try:
                 wait(
-                    lambda: any(Path(runtime).glob("*.sock"))
+                    lambda: (not observe_source or counters.is_file())
+                    and any(Path(runtime).glob("*.sock"))
                     and probe("1", check=False).returncode == 0,
                     timeout=30,
                     process=process,
