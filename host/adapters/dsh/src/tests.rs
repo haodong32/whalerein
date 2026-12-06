@@ -383,7 +383,10 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
                 response
             }
             "queue.update" if params["session_id"] == "queue-race" => {
-                if params["expected_version"] != queue_revision.to_string() {
+                let requested = params["expected_version"]
+                    .as_str()
+                    .and_then(|version| version.parse::<u64>().ok());
+                if requested != Some(queue_revision) {
                     send(&mut writer, json!({
                         "jsonrpc":"2.0","id":request["id"],"error":{"code":-32005,"message":"queue_version_changed"},
                     })).await;
