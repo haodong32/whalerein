@@ -86,11 +86,48 @@ def test_native_question_resumed_root_probe(rust_scenario, rust_paired_device, r
     assert scenario.request("question.list", session_id=child)["items"] == []
 
 
-def test_native_question_replaced_root_guard_probe(scenario):
-    """Real native root replacement changes the guard for an isolated synthetic projection."""
-    result = scenario.request("question-replaced-root-guard-probe")
-    assert result == {"differentAgent": True, "stableRead": True, "changedGuard": True,
-                      "continuedCode": "conflict", "openCode": "conflict", "newAnswerable": True}
+def _manage_root(scenario, trigger, native, action, *, synthetic=False):
+    control = scenario.directory / "source" / "question-probe.managed"
+    facts = control.with_suffix(".managed-facts")
+    facts.unlink(missing_ok=True)
+    control.write_text(json.dumps({"trigger": trigger, "sessionId": native, "action": action, "synthetic": synthetic}))
+    scenario.request("session.state", session_id=trigger)
+    return json.loads(facts.read_text())
+
+
+@pytest.mark.source_question_probe
+def test_native_question_replaced_root_guard_probe(rust_scenario, rust_session_id):
+    """Real native root replacement invalidates open and projected App Server guards."""
+    scenario = rust_scenario
+    trigger = scenario.only_native_session()
+    native = "fixture-replaced-root"
+    assert _manage_root(scenario, trigger, native, "create", synthetic=True) == {"created": True}
+    probe = scenario.directory / "source" / "question-probe.ask"
+    probe.write_text(json.dumps({"prompts": simple_open_prompt()}))
+    scenario.request("session.state", session_id=native)
+
+    def batches():
+        return {item["state"]: item for item in scenario.request("question.list", session_id=native)["items"]}
+
+    before = batches()
+    assert set(before) == {"open", "continued"}
+    assert batches() == before
+    assert _manage_root(scenario, trigger, native, "replace") == {"replaced": True}
+    after = batches()
+    assert set(after) == {"continued"}
+    assert after["continued"]["answerable"]
+    assert after["continued"]["question_id"] == before["continued"]["question_id"]
+    assert after["continued"]["guard"] != before["continued"]["guard"]
+
+    def answer(batch):
+        return scenario.request("question.answer", question_id=batch["question_id"], guard=batch["guard"],
+                                answer={"answers": simple_answer()})
+
+    with pytest.raises(subprocess.CalledProcessError) as stale:
+        answer(before["continued"])
+    assert "probe failed: -32003 " in stale.value.stderr
+    assert answer(before["open"]) == {"outcome": "already_resolved"}
+    assert native_answer_count(scenario, "open") == native_answer_count(scenario, "continued") == 0
 
 
 @pytest.mark.source_question_probe
@@ -346,11 +383,27 @@ def test_native_question_stale_handle_cannot_capture_later_request(
         scenario.model.release.set()
 
 
-def test_native_question_deadline_after_claim(scenario):
-    """A deadline reached during actual native attachWait prevents remote settlement and releases its claim."""
-    session = scenario.create()
-    result = scenario.request("question-deadline-probe", sessionId=session)
-    assert result == {"code": "expired", "definitive": True, "selected": "No", "nativeClaims": 0, "claimed": 0}
+@pytest.mark.timed_questions
+@pytest.mark.source_question_probe
+def test_native_question_deadline_after_claim(rust_scenario, rust_paired_device, rust_session_id):
+    """The Host request deadline releases an acquired native claim without settling remotely."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    source = scenario.directory / "source"
+    native = scenario.only_native_session()
+    local = source / "question-probe.local-timed"
+    local.write_text(json.dumps({"sessionId": native, "callId": "native-fixture-call"}))
+    with held_native_answer(scenario, device, session, "native-claim-deadline", question_timeout=90) as (process, held, _, _, batch, _):
+        assert process.poll() is None and held.is_file()
+        stdout, _ = process.communicate(timeout=50)
+        result = json.loads(stdout.splitlines()[-1])
+        assert process.returncode != 0 and result["error"]["code"] in {"expired", "unknown"}
+        assert not (result.get("data") or {}).get("question_receipt")
+        wait(lambda: not held.is_file(), timeout=10, process=scenario.source_process)
+        assert (source / "question-probe.claim-events").read_text().splitlines() == ["acquired", "released"]
+        assert device.call("session", "question", "list", session)["batches"] == [batch]
+        local.with_suffix(".local-timed.release").touch()
+        assert question_tool_result(scenario, native)["answers"] == [{"id": "q1", "selected": ["No"]}]
+        assert device.call("session", "question", "list", session)["batches"] == []
 
 
 @pytest.mark.timed_questions
@@ -721,30 +774,38 @@ def test_native_question_remote_answer_shape_roundtrip(
 
 
 @pytest.mark.timed_questions
-def test_native_question_continued_replaced_root(scenario, paired_device):
-    """A real continued native question cannot be answered using its previous runtime owner's guard."""
-    assert scenario.request("question-enable-continued-subclass-fixture")["enabled"]
-    session = scenario.request("question-managed-root-create")["sessionId"]
+@pytest.mark.timed_questions
+@pytest.mark.source_question_probe
+def test_native_question_continued_replaced_root(rust_scenario, rust_paired_device, rust_session_id):
+    """A continued native question cannot be answered by a retired runtime owner's guard."""
+    scenario, device = rust_scenario, rust_paired_device
+    trigger = scenario.only_native_session()
+    before = {row["session_id"] for row in device.sessions(scenario.host)}
+    native = "fixture-managed-root"
+    assert _manage_root(scenario, trigger, native, "create") == {"created": True}
+    session, = {row["session_id"] for row in device.sessions(scenario.host)} - before
     scenario.model.plan("question", hold=True)
-    scenario.request("start", sessionId=session)
-    wait(lambda: scenario.model.calls >= 2, timeout=15, process=scenario.native)
-    wait(lambda: scenario.request("question-projected", sessionId=session)["phases"] == ["QUESTION_CONTINUED"], timeout=5, process=scenario.native)
-    old = paired_device.call("session", "question", "list", "--session", session)["batches"][0]
-    reread = paired_device.call("session", "question", "list", "--session", session)["batches"][0]
-    assert old["digest"] == reread["digest"] and old["version"] == reread["version"]
-    scenario.model.release.set()
-    wait(lambda: scenario.request("state", sessionId=session).get("running") is False, timeout=15, process=scenario.native)
-    assert scenario.request("question-managed-root-replace", sessionId=session)["replaced"]
-    new = paired_device.call("session", "question", "list", "--session", session)["batches"][0]
-    assert new["answerable"] and new["digest"] != old["digest"] and new["version"] > old["version"]
+    try:
+        device.send_confirmed(session, "synthetic continued root", delivery="start-if-idle")
+        wait(lambda: scenario.model.calls >= 2 and continued_question(scenario, native), timeout=20)
+        old, = device.call("session", "question", "list", session)["batches"]
+        assert old["phase"] == "QUESTION_CONTINUED" and old["answerable"]
+        assert device.call("session", "question", "list", session)["batches"] == [old]
+    finally:
+        scenario.model.release.set()
+    scenario.wait_for_idle(native)
+    assert _manage_root(scenario, trigger, native, "replace") == {"replaced": True}
+    new, = device.call("session", "question", "list", session)["batches"]
+    assert new["batch_id"] == old["batch_id"] and new["answerable"]
+    assert new["digest"] != old["digest"] and new["version"] > old["version"]
     answer = scenario.directory / "answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    def args(batch):
-        return ["session", "question", "answer", "--session", session, "--batch", batch["batch_id"], "--epoch", batch["source_epoch"],
-                "--version", str(batch["version"]), "--digest", batch["digest"], "--phase", batch["phase"], "--input", str(answer)]
-    code, result = paired_device.invoke(*args(old), success=False)
+    answer.write_text(json.dumps({"answers": simple_answer()}))
+    code, result = device.invoke(*guarded_answer_args(session, old, answer), success=False)
     assert code == 8 and result[-1]["error"]["code"] == "conflict"
-    assert paired_device.call(*args(new))["question_receipt"]["phase"] == "QUESTION_REPLY_QUEUED"
+    assert native_answer_count(scenario, "continued") == 0
+    receipt = device.call(*guarded_answer_args(session, new, answer))["question_receipt"]
+    assert receipt["phase"] == "QUESTION_REPLY_QUEUED"
+    assert native_answer_count(scenario, "continued") == 1
 
 
 def simple_open_prompt():

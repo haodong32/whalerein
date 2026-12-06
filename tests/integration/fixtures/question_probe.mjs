@@ -45,11 +45,55 @@ export function apply(ctx) {
   const marker = process.env.WHALEREIN_FIXTURE_QUESTION_PROBE;
   const controller = ctx.sessionController;
   const state = controller.state;
+  const projections = controller.projections;
   const attachWait = ctx.userQuestions.attachWait;
   const answer = ctx.userQuestions.answer;
   const stop = new AbortController();
   const requests = new WeakMap();
   const retainedAgents = [];
+  const managedRoots = new Map();
+  function managedProjection(query, signal) {
+    const entry = managedRoots.get(query.sessionId);
+    if (!entry?.synthetic) return projections.call(this, query, signal);
+    return Promise.resolve({ kind: 'sequenced', values: { userQuestions: {
+      active: [{ callId: 'fixture-continued', state: 'continued',
+        questions: [{ id: 'q1', question: 'Fixture', options: [{ label: 'Yes' }] }] }],
+      settled: [],
+    } } });
+  }
+  controller.projections = managedProjection;
+
+  async function manageRoot(command) {
+    const sessionId = command.sessionId;
+    if (command.action === 'replace') {
+      const entry = managedRoots.get(sessionId);
+      const before = entry.handle.agent;
+      await entry.handle.dispose();
+      entry.handle = await ctx.agents.resume({
+        resumeSessionId: sessionId, agentOptions: entry.options, setup: entry.setup,
+      });
+      return { replaced: before !== entry.handle.agent && ctx.agents.roots().includes(entry.handle.agent) };
+    }
+    const installed = createRequire(realpathSync(process.argv[1]));
+    const { installModelSelection } = await import(installed.resolve('@deepseek-ai/dsh-agent'));
+    const defaults = ctx.get('agentDefaultModel');
+    const presets = ctx.get('agentPresets');
+    const preset = (await presets.resolve()).id;
+    const options = {
+      get provider() { return defaults.currentSelection().provider; },
+      get model() { return defaults.currentSelection().model; },
+      get reasoningEffort() { return defaults.currentSelection().reasoningEffort; },
+    };
+    const setup = async agentCtx => {
+      installModelSelection(agentCtx);
+      await presets.mount(agentCtx, preset);
+    };
+    const handle = await ctx.agents.create({
+      sessionId, agentOptions: options, setup, meta: { cwd: process.cwd(), agentPreset: preset },
+    });
+    managedRoots.set(sessionId, { handle, options, setup, synthetic: command.synthetic });
+    return { created: ctx.agents.roots().includes(handle.agent) };
+  }
   async function probeLineage(parent, mode) {
     const sessionId = `fixture-lineage-${randomUUID()}`;
     const created = await ctx.agents.create({
@@ -144,6 +188,15 @@ export function apply(ctx) {
   }, { global: true, prepend: true });
 
   controller.state = async function (...args) {
+    const control = marker + '.managed';
+    if (existsSync(control)) {
+      const command = JSON.parse(readFileSync(control, 'utf8'));
+      if (command.trigger === args[0]?.sessionId) {
+        unlinkSync(control);
+        const result = await manageRoot(command);
+        writeFileSync(control + '-facts', JSON.stringify(result), { mode: 0o600 });
+      }
+    }
     const root = marker + '.root';
     if (existsSync(root) && readFileSync(root, 'utf8') === args[0]?.sessionId) {
       unlinkSync(root);
@@ -240,8 +293,10 @@ export function apply(ctx) {
     stop.abort();
     dispose();
     controller.state = state;
+    if (controller.projections === managedProjection) controller.projections = projections;
     ctx.userQuestions.attachWait = attachWait;
     ctx.userQuestions.answer = answer;
+    for (const entry of managedRoots.values()) await entry.handle.dispose();
     for (const handle of retainedAgents.reverse()) await handle.dispose();
   };
 }
