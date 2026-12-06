@@ -19,6 +19,8 @@ class Model:
         self.started = threading.Event()
         self.release = threading.Event()
         self.release.set()
+        self.preview_release = threading.Event()
+        self.preview_release.set()
         owner = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -291,13 +293,16 @@ class Model:
                             index=0,
                             delta={"type": "text_delta", "text": "native "},
                         )
-                        if not owner.release.wait(timeout=25):
+                        preview_gate = owner.preview_release if kind == "staggered-preview" else owner.release
+                        if not preview_gate.wait(timeout=25):
                             return
                         emit(
                             "content_block_delta",
                             index=0,
                             delta={"type": "text_delta", "text": "fixture "},
                         )
+                        if not owner.release.wait(timeout=25):
+                            return
                         emit(
                             "content_block_delta",
                             index=0,
@@ -333,10 +338,12 @@ class Model:
         self.calls = 0
         self.bulk_calls = 120 if bulk_calls is None else bulk_calls
         self.started.clear()
+        self.preview_release.clear() if kind == "staggered-preview" else self.preview_release.set()
         self.release.clear() if hold else self.release.set()
 
     def close(self):
         self.release.set()
+        self.preview_release.set()
         self.question_release.set()
         self.server.shutdown()
         self.server.server_close()

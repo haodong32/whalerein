@@ -345,3 +345,83 @@ func TestSQLiteApprovedPairingCredentialWaitsForItsOwnHostAck(t *testing.T) {
 		t.Fatalf("confirmed credential not active = %v", err)
 	}
 }
+
+func TestSQLiteExpiresOnlyTheElapsedClientLease(t *testing.T) {
+	data, ctx := openSQLite(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	if err := data.CreatePairedDevice(ctx, "host", "device", "fingerprint", []byte("fixture-auth"), now); err != nil {
+		t.Fatal(err)
+	}
+	for id, lease := range map[string]time.Time{"elapsed": now.Add(-time.Second), "live": now.Add(time.Minute)} {
+		if _, err := data.CreateRequest(ctx, store.Request{
+			RequestID: id, HostID: "host", DeviceID: "device", CommandID: id,
+			PayloadDigest: bytes.Repeat([]byte{3}, 32), Kind: whalereinv1.RequestKind_REQUEST_KIND_COMMAND,
+			ProtocolVersion: 1, RelayVersion: 6, Status: whalereinv1.OnlineStatus_host_accepted,
+			ExpiresAt: now.Add(time.Hour), CreatedAt: now, UpdatedAt: now,
+			ClientLeaseUntil: &lease, ClientLeaseState: store.ClientLeaseLive,
+			Stamp: &store.GrantStamp{ResultLimitBytes: 1 << 20},
+		}); err != nil {
+			t.Fatalf("create request: %v", err)
+		}
+	}
+	expired, err := data.ExpireClientLeases(ctx, 4)
+	if err != nil || len(expired) != 1 || expired[0].RequestID != "elapsed" {
+		t.Fatalf("expire exact client lease: %v, count %d", err, len(expired))
+	}
+	pending, err := data.PendingCancelRequests(ctx, 4)
+	if err != nil || len(pending) != 1 || pending[0].RequestID != "elapsed" || !pending[0].CancelPending {
+		t.Fatalf("pending exact cancellation: %v, count %d", err, len(pending))
+	}
+	if err := data.MarkCancelPublished(ctx, "elapsed"); err != nil {
+		t.Fatalf("record cancellation: %v", err)
+	}
+	stored, err := data.GetRequest(ctx, "elapsed")
+	if err != nil || stored.ClientLeaseState != store.ClientLeaseExpired || stored.CancelPending || stored.CancelPublishedAt == nil {
+		t.Fatalf("expiry or cancellation was not retained: %v", err)
+	}
+	sibling, err := data.GetRequest(ctx, "live")
+	if err != nil || sibling.ClientLeaseState != store.ClientLeaseLive || sibling.CancelPending || sibling.CancelPublishedAt != nil {
+		t.Fatalf("live sibling lease changed: %v", err)
+	}
+}
+
+func TestSQLiteLatePairingCommitAcknowledgementSurvivesCleanup(t *testing.T) {
+	data, ctx := openSQLite(t)
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	const host, device, claim, grant = "host", "device", "claim", "approved-grant"
+	if _, err := data.EnsureHost(ctx, host); err != nil {
+		t.Fatal(err)
+	}
+	fingerprint, operation, notice := sqliteCommittedPairingFixture(t, data, ctx, host, device, claim, now)
+	response := &whalereinv1.PairingClaimResponse{}
+	if err := proto.Unmarshal(operation.FinishResponse, response); err != nil {
+		t.Fatal(err)
+	}
+	response.GrantId = grant
+	operation.FinishResponse, _ = proto.Marshal(response)
+	if accepted, err := data.CommitPairing(ctx, operation.TokenHash, host, device, fingerprint, bytes.Repeat([]byte{4}, 32), now, notice, &operation); err != nil || !accepted {
+		t.Fatalf("admit commit: %v %v", accepted, err)
+	}
+	body, err := proto.Marshal(&whalereinv1.PairingClaimResult{Authorized: true, DeviceId: device, GrantId: grant})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The transient waiter has finished. Apply the MQTT receipt on the
+	// durable request path while the authenticated COMMIT is still live.
+	if applied, err := data.ApplyHostResult(ctx, store.HostResultUpdate{
+		RequestID: notice.RequestId, HostID: host, DeviceID: device,
+		Status: whalereinv1.OnlineStatus_succeeded, ResultBody: body, At: now.Add(time.Second),
+	}); err != nil || !applied {
+		t.Fatalf("apply late acknowledgement: %v %v", applied, err)
+	}
+	if _, err := data.DeleteExpiredPairingTokens(ctx, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := data.ClearExpiredBodies(ctx, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	outcome, err := data.PairingOutcome(ctx, claim, device)
+	if err != nil || !outcome.Active || !outcome.HostConfirmed || outcome.GrantID != grant {
+		t.Fatalf("late confirmation was not retained: %v", err)
+	}
+}
