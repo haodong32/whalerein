@@ -111,6 +111,8 @@ pub struct SyntheticInstanceSpec {
     pub sessions: Vec<SessionSummary>,
     pub approvals: Vec<ApprovalRequest>,
     pub questions: Vec<QuestionRequest>,
+    #[cfg(test)]
+    pub question_inventory: Option<crate::question::NativeQuestionInventory>,
     pub model_read: Option<crate::SessionModel>,
     pub wait_state: Option<crate::WaitState>,
     #[cfg(test)]
@@ -136,6 +138,8 @@ impl SyntheticInstanceSpec {
             sessions: Vec::new(),
             approvals: Vec::new(),
             questions: Vec::new(),
+            #[cfg(test)]
+            question_inventory: None,
             model_read: None,
             wait_state: None,
             #[cfg(test)]
@@ -808,6 +812,52 @@ impl AgentConnection for SyntheticConnection {
         _session: Option<&NativeSessionId>,
     ) -> Result<Vec<QuestionRequest>, AdapterError> {
         Ok(self.runtime.spec.questions.clone())
+    }
+
+    #[cfg(test)]
+    fn supports_question_batches(&self) -> bool {
+        self.runtime.spec.question_inventory.is_some()
+    }
+
+    #[cfg(test)]
+    async fn question_batches(
+        &self,
+        session: &NativeSessionId,
+    ) -> Result<crate::question::NativeQuestionInventory, AdapterError> {
+        let mut inventory = self
+            .runtime
+            .spec
+            .question_inventory
+            .clone()
+            .ok_or(AdapterError::Unsupported)?;
+        inventory.batches.retain(|batch| &batch.session == session);
+        Ok(inventory)
+    }
+
+    #[cfg(test)]
+    async fn answer_question_batch(
+        &self,
+        batch: &crate::question::NativeQuestionBatch,
+        answers: &[crate::question::BatchAnswerItem],
+    ) -> Result<ExecutionOutcome, AdapterError> {
+        let mut answered = self.runtime.answered.lock().unwrap();
+        if !answered.insert(batch.native_id.clone()) {
+            return Ok(ExecutionOutcome::Rejected {
+                code: crate::types::RejectCode::Conflict,
+                detail: "batch already answered".into(),
+            });
+        }
+        assert_eq!(
+            answers
+                .iter()
+                .map(|answer| answer.id.as_str())
+                .collect::<Vec<_>>(),
+            ["second", "first"]
+        );
+        self.runtime.answer_count.fetch_add(1, Ordering::SeqCst);
+        Ok(ExecutionOutcome::Confirmed(Receipt::new(
+            "synthetic native question receipt",
+        )))
     }
 
     async fn execute(&self, command: NativeCommand) -> Result<ExecutionOutcome, AdapterError> {

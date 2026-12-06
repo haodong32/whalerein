@@ -5,15 +5,19 @@ import pytest
 pytestmark = pytest.mark.chain
 
 
+@pytest.mark.source_question_probe
 @pytest.mark.description("Question content with Unicode, newlines and tabs round-trips without loss.")
-def test_question_unicode_content_round_trips(scenario, paired_device, session_id):
+def test_question_unicode_content_round_trips(rust_scenario, rust_paired_device, rust_session_id):
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
     text = "第一行\n第二行\t😀 café  "
-    assert scenario.dsh.process.control("request_question_custom", session_id=session_id, text=text)
-    batches = paired_device.call("session", "question", "list", "--session", session_id)["batches"]
-    assert len(batches) == 1
-    assert batches[0]["questions"][0]["question"] == text
-    # The exact UTF-8 content is what the source holds; no truncation happened.
-    assert len(text.encode("utf-8")) > len(text)
+    try:
+        scenario.start_question(device, session, [{"id": "q1", "question": text, "options": [{"label": "Yes"}]}])
+        batch, = device.call("session", "question", "list", "--session", session)["batches"]
+        question, = batch["questions"]
+        assert question["id"] == "q1" and question["question"] == text
+        assert len(text.encode("utf-8")) > len(text)
+    finally:
+        scenario.model.release.set()
 
 
 @pytest.mark.description("Adding or answering a batch mid-pagination never turns a valid cursor into a conflict.")

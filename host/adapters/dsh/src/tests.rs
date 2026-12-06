@@ -187,6 +187,7 @@ impl TestHome {
                 "session.send", "session.cancel", "session.fork", "session.wait", "session.wait_state",
                 "session.cancel_wait", "session.wait_ids", "model.read", "model.list", "model.select", "queue.read",
                 "queue.update", "question.list", "question.answer", "question.cancel",
+                "question.answer_admission", "question.list_stamp",
                 "approval.list", "approval.subscribe", "approval.decide", "attachment.open",
                 "attachment.pull", "attachment.close"
             ],
@@ -420,6 +421,19 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
             "question.list" if params["session_id"] == "unsupported" => {
                 json!({"availability":"unsupported","items":[]})
             }
+            "question.list" if params["session_id"] == "batch-questions" => {
+                assert_eq!(params["normalize_admission"], true);
+                json!({
+                    "availability":"available","stamp":{"observation_epoch":"inventory","revision":3},
+                    "items":[{
+                        "question_id":"native-batch","session_id":"batch-questions",
+                        "source_epoch":"broker","guard":"guard","version":1,
+                        "answerable":true,"state":"continued",
+                        "questions":[{"id":"q1","question":"First"},
+                                     {"id":"q2","question":"Second","multiSelect":true}]
+                    }]
+                })
+            }
             "question.list" if params["session_id"] == "wait-question" => {
                 json!({"availability":"available","items":[{
                     "question_id":"test-open","session_id":"wait-question","guard":"fixture-guard","version":1,
@@ -430,6 +444,18 @@ async fn serve_client(socket: impl AsyncRead + AsyncWrite + Unpin, hello: Value)
                 "question_id":"batch","session_id":"session","guard":"question-guard","version":1,
                 "questions":[{"id":"q","question":"Fixture","options":[{"label":"Yes"}]},{"id":"q2","question":"Optional"}]
             }]}),
+            "question.answer" if params["question_id"] == "native-batch" => {
+                assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
+                assert_eq!(params["admission_receipt"], true);
+                assert_eq!(params["guard"], "guard");
+                assert_eq!(
+                    params["answer"],
+                    json!({"answers": [
+                        {"id":"q2","selected":["B","A"]}, {"id":"q1","selected":[],"custom":"fixture"}
+                    ]})
+                );
+                json!({"outcome":"reply_queued"})
+            }
             "question.answer" => {
                 assert_eq!(params["expected_incarnation_id"], hello["incarnation_id"]);
                 assert_eq!(params["question_id"], "batch");
@@ -1278,4 +1304,70 @@ async fn typed_wait_keeps_native_reasons_and_discovers_broker_input() {
         )
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn native_question_batches_keep_order_and_verify_admission() {
+    use whalerein_hub::question::{BatchAnswerItem, NativeQuestionPhase};
+    let home = TestHome::new();
+    let server = home.serve(INCARNATION);
+    let adapter = home.adapter();
+    let row = adapter.discover().await.unwrap().remove(0);
+    let connection = adapter.attach(&row).await.unwrap().connection;
+    assert!(connection.supports_question_batches());
+    let fetched = connection
+        .question_batches(&NativeSessionId("batch-questions".into()))
+        .await
+        .unwrap();
+    assert_eq!(fetched.stamp.revision, 3);
+    let [batch] = fetched.batches.as_slice() else {
+        panic!("expected one native batch")
+    };
+    assert_eq!(batch.phase, NativeQuestionPhase::Continued);
+    assert_eq!(
+        batch
+            .questions
+            .iter()
+            .map(|item| (&*item.id, item.multi_select))
+            .collect::<Vec<_>>(),
+        [("q1", false), ("q2", true)]
+    );
+    let answers = [
+        BatchAnswerItem {
+            id: "q2".into(),
+            selected: vec!["B".into(), "A".into()],
+            custom: None,
+        },
+        BatchAnswerItem {
+            id: "q1".into(),
+            selected: vec![],
+            custom: Some("fixture".into()),
+        },
+    ];
+    assert!(matches!(
+        connection
+            .answer_question_batch(batch, &answers)
+            .await
+            .unwrap(),
+        ExecutionOutcome::Confirmed(_)
+    ));
+    let mut already_queued = batch.clone();
+    already_queued.phase = NativeQuestionPhase::ReplyQueued;
+    assert!(matches!(
+        connection
+            .answer_question_batch(&already_queued, &answers)
+            .await
+            .unwrap(),
+        ExecutionOutcome::Rejected {
+            code: RejectCode::Conflict,
+            ..
+        }
+    ));
+    assert!(matches!(
+        connection
+            .question_batches(&NativeSessionId("session".into()))
+            .await,
+        Err(AdapterError::Protocol(_))
+    ));
+    server.abort();
 }

@@ -659,49 +659,65 @@ def test_native_question_invalid_remote_answers_do_not_settle(scenario, paired_d
     assert scenario.request("question-result-remote-fixture", sessionId=session) == {"selected": "Yes", "pending": False}
 
 
-def test_native_question_stale_remote_guards_do_not_settle(scenario, paired_device):
+@pytest.mark.source_question_probe
+def test_native_question_stale_remote_guards_do_not_settle(rust_scenario, rust_paired_device, rust_session_id):
     """Stale epoch, version, and digest fail before a real native open question settles."""
-    assert scenario.request("question-enable-remote-fixture")["enabled"]
-    session = scenario.create()
-    assert scenario.request("question-start-remote-fixture", sessionId=session)["started"]
-    batch = paired_device.call("session", "question", "list", "--session", session)["batches"][0]
-    answer = scenario.directory / "stale-question-answer.json"
-    answer.write_text(json.dumps({"answers": [{"id": "q1", "selected": ["Yes"]}]}))
-    def args(b):
-        return ["session", "question", "answer", "--session", session, "--batch", b["batch_id"], "--epoch", b["source_epoch"],
-                "--version", str(b["version"]), "--digest", b["digest"], "--phase", b["phase"], "--input", str(answer)]
-    bad_digest = ("0" if batch["digest"][0] != "0" else "1") + batch["digest"][1:]
-    for changes in [{"source_epoch": "stale-epoch"}, {"version": batch["version"] + 1}, {"digest": bad_digest}]:
-        code, result = paired_device.invoke(*args({**batch, **changes}), success=False)
-        assert code != 0 and result[-1]["error"]["code"] == "conflict"
-        current = paired_device.call("session", "question", "list", "--session", session)["batches"]
-        assert len(current) == 1 and current[0]["batch_id"] == batch["batch_id"] and current[0]["answerable"]
-    assert paired_device.call(*args(batch))["question_receipt"]["phase"] == "QUESTION_SETTLED"
-    assert scenario.request("question-result-remote-fixture", sessionId=session) == {"selected": "Yes", "pending": False}
-
-
-def test_native_question_multiple_answers_are_atomic_and_preserve_labels(scenario, paired_device):
-    """A native multi-question batch rejects partial answers and preserves explicit multiple selections."""
-    assert scenario.request("question-enable-remote-fixture")["enabled"]
-    session = scenario.create()
-    assert scenario.request("question-multiple-native-start", sessionId=session)["started"]
-    batch = paired_device.call("session", "question", "list", "--session", session)["batches"][0]
-    assert [(q["id"], q["multi_select"]) for q in batch["questions"]] == [("q1", True), ("q2", False)]
-    answer = scenario.directory / "multiple-native-answer.json"
-    args = ["session", "question", "answer", "--session", session, "--batch", batch["batch_id"], "--epoch", batch["source_epoch"],
-            "--version", str(batch["version"]), "--digest", batch["digest"], "--phase", batch["phase"], "--input", str(answer)]
-    for values in [[{"id": "q1", "selected": ["A", "C"]}],
-                   [{"id": "q1", "selected": []}, {"id": "q1", "selected": []}],
-                   [{"id": "q1", "selected": []}, {"id": "other", "selected": []}]]:
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    values = [{"id": "q1", "selected": ["Yes"]}]
+    try:
+        facts = scenario.start_question(device, session, [{
+            "id": "q1", "question": "Fixture", "options": [{"label": "Yes"}],
+        }], values)
+        batch, = device.call("session", "question", "list", "--session", session)["batches"]
+        assert batch["answerable"] and batch["phase"] == "QUESTION_OPEN"
+        answer = scenario.directory / "stale-question-answer.json"
         answer.write_text(json.dumps({"answers": values}))
-        code, result = paired_device.invoke(*args, success=False)
-        assert code != 0 and result[-1]["error"]["code"] == "invalid_argument"
-        current = paired_device.call("session", "question", "list", "--session", session)["batches"]
-        assert len(current) == 1 and current[0]["batch_id"] == batch["batch_id"] and current[0]["answerable"]
+        bad_digest = ("0" if batch["digest"][0] != "0" else "1") + batch["digest"][1:]
+        for changes in [{"source_epoch": "stale-epoch"}, {"version": batch["version"] + 1}, {"digest": bad_digest}]:
+            code, result = device.invoke(*guarded_answer_args(session, {**batch, **changes}, answer), success=False)
+            assert code == 8 and result[-1]["error"]["code"] == "conflict"
+            current, = device.call("session", "question", "list", "--session", session)["batches"]
+            assert current == batch and not facts.exists()
+        assert device.call(*guarded_answer_args(session, batch, answer))["question_receipt"]["phase"] == "QUESTION_SETTLED"
+        wait(facts.is_file, timeout=5)
+        assert json.loads(facts.read_text())["answersMatch"]
+    finally:
+        scenario.model.release.set()
+
+
+@pytest.mark.source_question_probe
+def test_native_question_multiple_answers_are_atomic_and_preserve_labels(rust_scenario, rust_paired_device, rust_session_id):
+    """A native multi-question batch rejects partial answers and preserves explicit multiple selections."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    prompts = [
+        {"id": "q1", "question": "First fixture", "multiSelect": True,
+         "options": [{"label": "A"}, {"label": "B"}, {"label": "C"}]},
+        {"id": "q2", "question": "Second fixture", "options": [{"label": "Yes"}, {"label": "No"}]},
+    ]
     values = [{"id": "q2", "selected": ["No"], "custom": "Fixture custom"}, {"id": "q1", "selected": ["C", "A"]}]
-    answer.write_text(json.dumps({"answers": values}))
-    assert paired_device.call(*args)["question_receipt"]["phase"] == "QUESTION_SETTLED"
-    assert scenario.request("question-multiple-native-result", sessionId=session) == {"answers": values, "pending": False}
+    try:
+        facts = scenario.start_question(device, session, prompts, values)
+        batch, = device.call("session", "question", "list", "--session", session)["batches"]
+        assert [(q["id"], q["multi_select"]) for q in batch["questions"]] == [("q1", True), ("q2", False)]
+        answer = scenario.directory / "multiple-native-answer.json"
+        args = guarded_answer_args(session, batch, answer)
+        for rejected in [
+            [{"id": "q1", "selected": ["A", "C"]}],
+            [{"id": "q1", "selected": []}, {"id": "q1", "selected": []}],
+            [{"id": "q1", "selected": []}, {"id": "other", "selected": []}],
+        ]:
+            answer.write_text(json.dumps({"answers": rejected}))
+            code, result = device.invoke(*args, success=False)
+            assert code != 0 and result[-1]["error"]["code"] == "invalid_argument"
+            current, = device.call("session", "question", "list", "--session", session)["batches"]
+            assert current == batch and not facts.exists()
+        answer.write_text(json.dumps({"answers": values}))
+        assert device.call(*args)["question_receipt"]["phase"] == "QUESTION_SETTLED"
+        wait(facts.is_file, timeout=5)
+        assert json.loads(facts.read_text())["answersMatch"]
+        assert device.call("session", "question", "list", "--session", session)["batches"] == []
+    finally:
+        scenario.model.release.set()
 
 
 @pytest.mark.timed_questions

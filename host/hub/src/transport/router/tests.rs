@@ -6867,3 +6867,186 @@ async fn wait_rejects_expired_requests_and_sources_without_the_wait_capability()
         .unwrap_err();
     assert_eq!(error.0, ErrorCode::Expired);
 }
+
+#[tokio::test]
+async fn native_question_batch_views_guard_a_single_recoverable_answer() {
+    use crate::question::{
+        NativeQuestionBatch, NativeQuestionInventory, NativeQuestionPhase, QuestionInventoryStamp,
+    };
+    use whalerein_proto::{
+        AnswerQuestion, GetCommandResult, GetQuestion, ListQuestions, QuestionAnswerItem,
+        QuestionPhase,
+    };
+
+    let (hub, router, mut device) = fixture().await;
+    let mut source = crate::synthetic::SyntheticInstanceSpec::new(
+        "batch",
+        "Batch",
+        "batch",
+        crate::StoreKind::Isolated,
+    )
+    .with_send()
+    .with_session(crate::synthetic::session(
+        "native-batch",
+        "Batch",
+        true,
+        true,
+        None,
+    ));
+    let items = serde_json::from_value(serde_json::json!([
+        {
+            "id": "first", "question": "Pick one", "detail": "Fixture detail", "header": "Fixture header",
+            "options": [{"label": "One", "description": "First option"}], "multiSelect": false,
+            "intent": {"kind": "approval", "approve": "One", "reject": "No",
+                "subject": {"name":"Fixture","icon":"local"},
+                "display":{"question":{"en":"Display"}, "detail":{"en":"Detail"}, "approve":{"en":"Approve"}}}
+        },
+        {"id": "second", "question": "Pick two", "multiSelect": true, "options":[{"label":"A"},{"label":"B"}]}
+    ])).unwrap();
+    source.question_inventory = Some(NativeQuestionInventory {
+        stamp: QuestionInventoryStamp {
+            observation_epoch: "inventory".into(),
+            revision: 3,
+        },
+        batches: vec![NativeQuestionBatch {
+            native_id: "actual-native-batch".into(),
+            session: crate::NativeSessionId("native-batch".into()),
+            source_epoch: "broker".into(),
+            native_guard: "native-guard".into(),
+            version: 1,
+            phase: NativeQuestionPhase::Continued,
+            answerable: true,
+            questions: items,
+        }],
+    });
+    let adapter = Arc::new(SyntheticAdapter::new(vec![source]));
+    let candidate = adapter.candidate("batch").unwrap();
+    hub.register_adapter(adapter.clone()).unwrap();
+    let instance = hub.attach_candidate("synthetic", &candidate).await.unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    establish(&router, &mut device).await;
+    let session = only_session(&router, &mut device).await;
+
+    let list = |cursor: &str| RequestPayload {
+        payload: Some(request_payload::Payload::ListQuestions(ListQuestions {
+            session_id: session.clone(),
+            cursor: cursor.into(),
+        })),
+    };
+    let response = query(&router, &mut device, "batch-list", list("")).await;
+    let Some(response_payload::Payload::QuestionPage(page)) = response.payload else {
+        panic!("native batch collection");
+    };
+    assert_eq!(page.stamp.unwrap().revision, 3);
+    let [batch] = page.batches.as_slice() else {
+        panic!("one batch expected")
+    };
+    assert_eq!(batch.phase, QuestionPhase::QuestionContinued as i32);
+    assert_eq!(batch.source_epoch, "broker");
+    assert_ne!(batch.digest, b"native-guard");
+    assert_eq!(batch.questions.len(), 2);
+    assert_eq!(
+        batch.questions[0].options[0].description.as_deref(),
+        Some("First option")
+    );
+    let display = batch.questions[0]
+        .intent
+        .as_ref()
+        .unwrap()
+        .display
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        display.question.as_ref().unwrap().translations["en"],
+        "Display"
+    );
+
+    let get = |id: String| RequestPayload {
+        payload: Some(request_payload::Payload::GetQuestion(GetQuestion {
+            session_id: session.clone(),
+            batch_id: id,
+        })),
+    };
+    let response = query(
+        &router,
+        &mut device,
+        "batch-get",
+        get(batch.batch_id.clone()),
+    )
+    .await;
+    assert_eq!(
+        response.payload,
+        Some(response_payload::Payload::QuestionBatch(batch.clone()))
+    );
+    let missing = query_host(&router, &mut device, "batch-missing", get("00".repeat(16))).await;
+    assert_eq!(missing.error_code, ErrorCode::NotFound as i32);
+    let invalid = query_host(&router, &mut device, "batch-cursor", list("bad")).await;
+    assert_eq!(invalid.error_code, ErrorCode::InvalidArgument as i32);
+
+    let answer = AnswerQuestion {
+        session_id: session.clone(),
+        batch_id: batch.batch_id.clone(),
+        source_epoch: batch.source_epoch.clone(),
+        expected_version: batch.version,
+        expected_digest: batch.digest.clone(),
+        expected_phase: batch.phase,
+        answers: vec![
+            QuestionAnswerItem {
+                id: "second".into(),
+                selected: vec!["B".into(), "A".into()],
+                custom: None,
+            },
+            QuestionAnswerItem {
+                id: "first".into(),
+                selected: vec!["One".into()],
+                custom: None,
+            },
+        ],
+    };
+    let submit = |answer| RequestPayload {
+        payload: Some(request_payload::Payload::AnswerQuestion(answer)),
+    };
+    let bad_guard = AnswerQuestion {
+        expected_digest: vec![0; 32],
+        ..answer.clone()
+    };
+    let bad_guard = query_host(&router, &mut device, "batch-bad-guard", submit(bad_guard)).await;
+    assert_eq!(bad_guard.error_code, ErrorCode::Conflict as i32);
+    let incomplete = AnswerQuestion {
+        answers: answer.answers[..1].to_vec(),
+        ..answer.clone()
+    };
+    let incomplete = query_host(&router, &mut device, "batch-incomplete", submit(incomplete)).await;
+    assert_eq!(incomplete.error_code, ErrorCode::InvalidArgument as i32);
+
+    let response = query(&router, &mut device, "batch-answer", submit(answer)).await;
+    let Some(response_payload::Payload::QuestionReceipt(receipt)) = response.payload else {
+        panic!("admission receipt");
+    };
+    assert_eq!(receipt.batch_id, batch.batch_id);
+    assert_eq!(receipt.phase, QuestionPhase::QuestionReplyQueued as i32);
+    let recovered = query(
+        &router,
+        &mut device,
+        "batch-recover",
+        RequestPayload {
+            payload: Some(request_payload::Payload::GetCommandResult(
+                GetCommandResult {
+                    command_id: "batch-answer".into(),
+                },
+            )),
+        },
+    )
+    .await;
+    let Some(response_payload::Payload::CommandResult(result)) = recovered.payload else {
+        panic!("command result");
+    };
+    assert!(result.found);
+    let restored = ResponsePayload::decode(result.result_payload.as_slice()).unwrap();
+    assert_eq!(
+        restored.payload,
+        Some(response_payload::Payload::QuestionReceipt(receipt))
+    );
+    assert_eq!(adapter.answer_count("batch"), 1);
+}
