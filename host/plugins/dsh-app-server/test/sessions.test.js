@@ -121,8 +121,9 @@ test('binds native create, fork, state, and fixed-cut chronological history', as
   const first = await call('session.history', session)
   assert.deepEqual(first.events.map(event => event.seq), [8, 9])
   assert.equal(first.has_more, true)
+  assert.equal(first.head_seq, 9)
   assert.deepEqual(await call('session.history', { ...session, cursor: first.next_cursor }), {
-    events: [event(7).event], has_more: false,
+    events: [event(7).event], head_seq: 9, has_more: false,
   })
   assert.equal(trace.at(-1)[1].throughSeq, 9)
   assert.equal(trace.at(-1)[1].beforeSeq, 8)

@@ -158,6 +158,7 @@ export function createSessions(ctx) {
     }
     return {
       events,
+      head_seq: throughSeq ?? page.cursor,
       ...(hasMore ? { next_cursor: cursorFor(['history', sessionId, throughSeq ?? page.cursor, events[0].seq]) } : {}),
       has_more: hasMore,
     }

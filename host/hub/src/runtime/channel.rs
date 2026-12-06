@@ -64,6 +64,7 @@ struct Watch {
     /// Watches this entry superseded when it was installed. Matches the
     /// replacement count reported in snapshots.
     replacements: u64,
+    history_head: Option<String>,
     cancel: oneshot::Sender<()>,
 }
 
@@ -338,6 +339,7 @@ impl ChannelRegistry {
                 started_unix_ms: now,
                 expires_at_unix_ms: now.saturating_add(CHANNEL_IDLE_TTL_MS),
                 replacements,
+                history_head: None,
                 cancel,
             },
         );
@@ -367,6 +369,16 @@ impl ChannelRegistry {
                 channel.last_activity_unix_ms = channel.last_activity_unix_ms.max(now);
             }
         }
+    }
+
+    pub(crate) fn note_watch_history(&self, watch_id: &str, head: String) {
+        if let Some(watch) = self.lock().watches.get_mut(watch_id) {
+            watch.history_head = Some(head);
+        }
+    }
+
+    pub(crate) fn watch_history_head(&self, watch_id: &str) -> Option<String> {
+        self.lock().watches.get(watch_id)?.history_head.clone()
     }
 
     pub(crate) fn connected_client_count(&self) -> usize {

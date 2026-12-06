@@ -95,6 +95,7 @@ pub(crate) struct RpcError {
 #[derive(Debug, Deserialize)]
 pub(crate) struct HistoryResult {
     pub events: Vec<WireSessionEvent>,
+    pub head_seq: Option<i64>,
     pub next_cursor: Option<String>,
     pub has_more: bool,
 }

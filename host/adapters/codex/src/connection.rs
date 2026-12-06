@@ -966,6 +966,7 @@ impl crate::AgentConnection for CodexConnection {
             Err(error) => {
                 if error.message.contains("not materialized") {
                     return Ok(HistoryPage {
+                        head_cursor: None,
                         messages: Vec::new(),
                         next_cursor: None,
                         complete: true,
@@ -1489,6 +1490,7 @@ impl CodexConnection {
             .to_vec();
         let next = (end < total).then(|| HistoryCursor(format!("read:{end}")));
         Ok(HistoryPage {
+            head_cursor: None,
             messages: page_messages,
             complete: next.is_none(),
             next_cursor: next,
@@ -1507,6 +1509,7 @@ fn history_page(page: TurnsListResult) -> HistoryPage {
     }
     let next_cursor = page.next_cursor.map(HistoryCursor);
     HistoryPage {
+        head_cursor: None,
         messages,
         complete: next_cursor.is_none(),
         next_cursor,

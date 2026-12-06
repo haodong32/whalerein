@@ -2149,9 +2149,6 @@ impl HostRouter {
                     request,
                     device,
                     request_payload::Payload::ReadPendingQueue(read),
-                    false,
-                    100,
-                    0,
                 )
                 .await
             }
@@ -2165,30 +2162,13 @@ impl HostRouter {
             }
             request_payload::Payload::GetQuestion(get) => self.get_question(device, get),
             request_payload::Payload::GetApproval(get) => self.get_approval(device, get),
-            other => {
-                let (snapshot, limit, max_bytes) = match &other {
-                    request_payload::Payload::ReadHistory(read) => (
-                        read.snapshot,
-                        if read.max_messages == 0 {
-                            100
-                        } else {
-                            read.max_messages as usize
-                        },
-                        read.max_bytes as usize,
-                    ),
-                    _ => (false, 100, 0),
-                };
-                match other {
-                    request_payload::Payload::OpenAttachment(open) => {
-                        self.attachment_open(device, &request.channel_id, &request.trace_id, open)
-                            .await
-                    }
-                    other => {
-                        self.operation(request, device, other, snapshot, limit, max_bytes)
-                            .await
-                    }
+            other => match other {
+                request_payload::Payload::OpenAttachment(open) => {
+                    self.attachment_open(device, &request.channel_id, &request.trace_id, open)
+                        .await
                 }
-            }
+                other => self.operation(request, device, other).await,
+            },
         }
     }
 
@@ -2662,10 +2642,7 @@ impl HostRouter {
         &self,
         receipt: &crate::OperationReceipt,
         device: &str,
-        snapshot: bool,
-        history_limit: usize,
-        max_bytes: usize,
-        exact: Option<&str>,
+        read: &whalerein_proto::HistoryRead,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
         let value = receipt
             .result
@@ -2673,13 +2650,18 @@ impl HostRouter {
             .ok_or((ErrorCode::Internal, "history result missing".into()))?;
         let mut page: crate::HistoryPage = serde_json::from_value(value)
             .map_err(|_| (ErrorCode::Internal, "history result invalid".into()))?;
-        if let Some(exact) = exact {
-            page.messages.retain(|message| message.message_id == exact);
+        if let Some(exact) = &read.exact {
+            page.messages
+                .retain(|message| message.message_id == exact.message_id);
             if page.messages.is_empty() {
                 return Err((ErrorCode::NotFound, "message is not committed".into()));
             }
         } else {
-            page.messages.truncate(history_limit.max(1));
+            page.messages.truncate(if read.max_messages == 0 {
+                100
+            } else {
+                read.max_messages as usize
+            });
         }
         let session_id = receipt
             .session
@@ -2714,29 +2696,37 @@ impl HostRouter {
                 }
             })
             .collect::<Vec<_>>();
-        let from = page
-            .next_cursor
+        let continuation = page.next_cursor.map(|cursor| cursor.0);
+        let end = continuation
+            .as_deref()
+            .or(page.head_cursor.as_ref().map(|head| head.0.as_str()))
+            .unwrap_or("history-end");
+        let cut = page
+            .head_cursor
             .as_ref()
-            .map(|cursor| cursor.0.clone())
-            .unwrap_or_else(|| "history-end".to_string());
-        let start = "history-start".to_string();
+            .map_or(end, |head| head.0.as_str());
+        let start = if read.after_cursor.is_empty() {
+            "history-start"
+        } else {
+            read.after_cursor.as_str()
+        };
         let mut response = whalerein_proto::HistoryPage {
             session: Some(session),
             batch: Some(whalerein_proto::HistoryBatch {
-                from_cursor: start,
-                to_cursor: from.clone(),
+                from_cursor: start.into(),
+                to_cursor: end.into(),
                 batch_id: receipt.operation_id.clone(),
                 changes,
-                projection_id: "whalerein/hub/v1".into(),
+                projection_id: WATCH_PROJECTION.into(),
             }),
-            cut_cursor: from.clone(),
+            cut_cursor: cut.into(),
             complete: page.complete,
-            snapshot,
-            continuation: from,
-            projection_id: "whalerein/hub/v1".into(),
+            snapshot: read.snapshot,
+            continuation: continuation.unwrap_or_default(),
+            projection_id: WATCH_PROJECTION.into(),
             source: whalerein_proto::HistorySource::Online as i32,
         };
-        fit_history_page(&mut response, max_bytes);
+        fit_history_page(&mut response, read.max_bytes as usize);
         Ok(ResponsePayload {
             payload: Some(response_payload::Payload::HistoryPage(response)),
             ..Default::default()
@@ -2900,20 +2890,29 @@ impl HostRouter {
         request: &HostRequest,
         device: &DeviceId,
         payload: request_payload::Payload,
-        snapshot: bool,
-        history_limit: usize,
-        max_bytes: usize,
     ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        let history = match &payload {
+            request_payload::Payload::ReadHistory(read) => Some(read.clone()),
+            _ => None,
+        };
         let (kind, target, payload) = map_operation(payload)?;
+        if let Some(read) = &history {
+            if !read.snapshot && !read.after_cursor.is_empty() {
+                // Adapter history reads are recent/backward pages, not deltas.
+                // A guessed predecessor would silently bridge a missing range.
+                self.hub
+                    .session_instance(device.as_str(), &read.session_id)
+                    .map_err(hub_error)?;
+                return Err((
+                    ErrorCode::SnapshotRequired,
+                    "forward history requires a fresh snapshot".into(),
+                ));
+            }
+        }
         let metric_kind = kind.clone();
-        let is_history = kind == OperationKind::ReadHistory;
         let is_queue_list = kind == OperationKind::QueueList;
         let queue_session = match &target {
             OperationTarget::Session(session) => Some(session.clone()),
-            _ => None,
-        };
-        let exact = match &payload {
-            OperationPayload::ReadHistory { exact, .. } => exact.clone(),
             _ => None,
         };
         let is_answer = kind == OperationKind::AnswerQuestion;
@@ -2959,15 +2958,8 @@ impl HostRouter {
                 if is_queue_list {
                     return self.queue_response(&receipt, device.as_str(), queue_session.as_ref());
                 }
-                if is_history {
-                    return self.history_response(
-                        &receipt,
-                        device.as_str(),
-                        snapshot,
-                        history_limit,
-                        max_bytes,
-                        exact.as_deref(),
-                    );
+                if let Some(read) = &history {
+                    return self.history_response(&receipt, device.as_str(), read);
                 }
                 if is_answer {
                     if let Some(batch_id) = answer_batch {
@@ -3915,6 +3907,7 @@ async fn run_watch(
                         }, false) {
                             return;
                         }
+                        registry.note_watch_history(&watch_id, cursor.0);
                     }
                     Some(crate::RoutedEvent::Live { attempt, update, .. }) => {
                         live_seq += 1;

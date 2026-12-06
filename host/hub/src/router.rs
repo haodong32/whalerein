@@ -2937,6 +2937,7 @@ impl Hub {
                         Err(_) => return NativeCallOutcome::Unknown("deadline exceeded".into()),
                         Ok(Ok(message)) => {
                             let page = crate::HistoryPage {
+                                head_cursor: None,
                                 messages: message.into_iter().collect(),
                                 next_cursor: None,
                                 complete: true,

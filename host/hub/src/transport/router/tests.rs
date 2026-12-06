@@ -4718,10 +4718,32 @@ async fn exact_history_returns_one_matching_message_or_not_found() {
         })),
     };
     assert!(router
-        .history_response(&receipt, "device", false, 10, 0, Some("m1"))
+        .history_response(
+            &receipt,
+            "device",
+            &whalerein_proto::HistoryRead {
+                max_messages: 10,
+                exact: Some(whalerein_proto::CommittedMessageRef {
+                    message_id: "m1".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
         .is_ok());
     assert!(router
-        .history_response(&receipt, "device", false, 10, 0, Some("missing"))
+        .history_response(
+            &receipt,
+            "device",
+            &whalerein_proto::HistoryRead {
+                max_messages: 10,
+                exact: Some(whalerein_proto::CommittedMessageRef {
+                    message_id: "missing".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
         .is_err());
 }
 
@@ -5037,7 +5059,16 @@ async fn history_attachments_are_rewritten_to_opaque_tokens() {
         })),
     };
     let response = router
-        .history_response(&receipt, "device", true, 10, 0, None)
+        .history_response(
+            &receipt,
+            "device",
+            &whalerein_proto::HistoryRead {
+                snapshot: true,
+                max_messages: 10,
+                max_bytes: 0,
+                ..Default::default()
+            },
+        )
         .unwrap();
     let response_payload::Payload::HistoryPage(page) = response.payload.unwrap() else {
         panic!("history");
@@ -5052,6 +5083,79 @@ async fn history_attachments_are_rewritten_to_opaque_tokens() {
     assert_ne!(attachment.attachment_ref, "{\"attachmentId\":\"private\"}");
     assert!(!attachment.attachment_ref.is_empty());
     assert!(!attachment.attachment_ref.contains("private"));
+}
+
+#[tokio::test]
+async fn an_unprovable_forward_history_range_requires_a_snapshot() {
+    let (hub, router, mut device) = fixture().await;
+    attach_shared(&hub, "reg-a").await;
+    establish(&router, &mut device).await;
+    let session_id = only_session(&router, &mut device).await;
+    let result = query_host(
+        &router,
+        &mut device,
+        "forward-gap",
+        RequestPayload {
+            payload: Some(request_payload::Payload::ReadHistory(
+                whalerein_proto::HistoryRead {
+                    session_id,
+                    after_cursor: "seq:8".into(),
+                    ..Default::default()
+                },
+            )),
+        },
+    )
+    .await;
+    assert_eq!(
+        result.error_code,
+        whalerein_proto::ErrorCode::SnapshotRequired as i32
+    );
+}
+
+#[tokio::test]
+async fn history_response_keeps_source_cut_separate_from_page_token() {
+    let (_hub, router, _device) = fixture().await;
+    let mut receipt = crate::OperationReceipt {
+        operation_id: "op".into(),
+        state: crate::ReceiptState::Confirmed,
+        instance: None,
+        session: Some(crate::PublicSessionId::generate()),
+        detail: None,
+        result: Some(serde_json::json!({
+            "messages": [],
+            "head_cursor": "seq:12",
+            "next_cursor": "older",
+            "complete": false
+        })),
+    };
+    let mut read = whalerein_proto::HistoryRead {
+        snapshot: true,
+        ..Default::default()
+    };
+    let page = |receipt: &crate::OperationReceipt, read: &whalerein_proto::HistoryRead| {
+        let response = router.history_response(receipt, "device", read).unwrap();
+        let response_payload::Payload::HistoryPage(page) = response.payload.unwrap() else {
+            panic!("history");
+        };
+        page
+    };
+    let first = page(&receipt, &read);
+    assert_eq!(first.cut_cursor, "seq:12");
+    assert_eq!(first.continuation, "older");
+    assert_eq!(first.batch.unwrap().to_cursor, "older");
+    read.after_cursor = first.continuation;
+    receipt.result = Some(serde_json::json!({
+        "messages": [],
+        "head_cursor": "seq:12",
+        "next_cursor": null,
+        "complete": true
+    }));
+    let last = page(&receipt, &read);
+    assert_eq!(last.cut_cursor, first.cut_cursor);
+    assert!(last.continuation.is_empty());
+    let batch = last.batch.unwrap();
+    assert_eq!(batch.from_cursor, "older");
+    assert_eq!(batch.to_cursor, "seq:12");
 }
 
 #[tokio::test]
@@ -5076,7 +5180,16 @@ async fn history_response_honors_the_byte_budget() {
         })),
     };
     let response = router
-        .history_response(&receipt, "device", true, 10, 128, None)
+        .history_response(
+            &receipt,
+            "device",
+            &whalerein_proto::HistoryRead {
+                snapshot: true,
+                max_messages: 10,
+                max_bytes: 128,
+                ..Default::default()
+            },
+        )
         .unwrap();
     let response_payload::Payload::HistoryPage(page) = response.payload.unwrap() else {
         panic!("history");

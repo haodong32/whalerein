@@ -198,7 +198,10 @@ impl HostRouter {
                         revision: 0,
                         run_phase: whalerein_proto::RunPhase::Idle as i32,
                         live_epoch: format!("watch:{watch_id}"),
-                        history_head: "history-end".into(),
+                        history_head: self
+                            .channel_registry
+                            .watch_history_head(&watch_id)
+                            .unwrap_or_else(|| "history-end".into()),
                         projection_id: WATCH_PROJECTION.into(),
                         questions: None,
                     }],

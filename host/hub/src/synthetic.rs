@@ -648,6 +648,7 @@ impl AgentConnection for SyntheticConnection {
             gate.wait_release().await;
         }
         Ok(HistoryPage {
+            head_cursor: None,
             messages: self
                 .history
                 .lock()

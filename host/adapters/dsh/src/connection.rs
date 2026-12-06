@@ -365,6 +365,7 @@ impl AgentConnection for DshConnection {
             ));
         }
         Ok(HistoryPage {
+            head_cursor: page.head_seq.map(history_cursor),
             messages: page
                 .events
                 .iter()
@@ -438,6 +439,7 @@ impl AgentConnection for DshConnection {
             scope: self.identity.incarnation.clone(),
             approval_id: None,
             projection: Projection::default(),
+            history_head: None,
             live_revisions: HashMap::new(),
             interests,
         };
@@ -938,8 +940,13 @@ struct Watch {
     scope: String,
     approval_id: Option<String>,
     projection: Projection,
+    history_head: Option<HistoryCursor>,
     live_revisions: HashMap<String, i64>,
     interests: Interests,
+}
+
+fn history_cursor(sequence: i64) -> HistoryCursor {
+    HistoryCursor(format!("seq:{sequence}"))
 }
 
 impl Watch {
@@ -1013,6 +1020,7 @@ impl Watch {
             }
             "session.gap" if self.matches(&params) => {
                 self.projection = Projection::default();
+                self.history_head = None;
                 self.live_revisions.clear();
                 vec![self.gap("app-server-watch-gap")]
             }
@@ -1043,16 +1051,16 @@ impl Watch {
                         }
                     }
                 }
-                if messages.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![SourceEvent::HistoryBatch {
-                        session: self.session.clone(),
-                        from: None,
-                        messages,
-                        cursor: HistoryCursor(format!("seq:{cursor}")),
-                    }]
-                }
+                // Even an empty snapshot establishes a Source cursor for
+                // the first subsequent committed batch.
+                let cursor = history_cursor(cursor);
+                self.history_head = Some(cursor.clone());
+                vec![SourceEvent::HistoryBatch {
+                    session: self.session.clone(),
+                    from: None,
+                    messages,
+                    cursor,
+                }]
             }
             Some("event") => {
                 let Ok(event) = serde_json::from_value::<WireSessionEvent>(frame["event"].clone())
@@ -1063,11 +1071,13 @@ impl Watch {
                 if messages.is_empty() {
                     Vec::new()
                 } else {
+                    let cursor = history_cursor(event.seq);
+                    let from = self.history_head.replace(cursor.clone());
                     vec![SourceEvent::HistoryBatch {
                         session: self.session.clone(),
-                        from: None,
+                        from,
                         messages,
-                        cursor: HistoryCursor(format!("seq:{}", event.seq)),
+                        cursor,
                     }]
                 }
             }
@@ -1248,6 +1258,46 @@ mod tests {
     }
 
     #[test]
+    fn committed_watch_batches_use_the_previous_delivered_cursor() {
+        let mut watch = Watch {
+            id: "watch".into(),
+            session: NativeSessionId("session".into()),
+            scope: "scope".into(),
+            approval_id: None,
+            projection: Projection::default(),
+            history_head: None,
+            live_revisions: HashMap::new(),
+            interests: Interests {
+                conversation: true,
+                questions: false,
+                approvals: false,
+            },
+        };
+        assert!(matches!(
+            watch.follow(&json!({"type":"snapshot","cursor":2,"records":[]})).as_slice(),
+            [SourceEvent::HistoryBatch { messages, cursor, .. }]
+                if messages.is_empty() && cursor.0 == "seq:2"
+        ));
+        assert!(watch
+            .follow(&json!({"type":"event","event":{"type":"turn/start","seq":3,"data":{}}}))
+            .is_empty());
+        for (seq, previous) in [(4, 2), (6, 4)] {
+            let events = watch.follow(&json!({
+                "type":"event",
+                "event":{
+                    "type":"user/message","seq":seq,
+                    "data":{"id":format!("message-{seq}"),"role":"user","source":{"kind":"user","rpcId":format!("source-{seq}")},"content":[{"type":"text","text":"fixture"}]}
+                }
+            }));
+            let [SourceEvent::HistoryBatch { from, cursor, .. }] = events.as_slice() else {
+                panic!("one committed batch expected");
+            };
+            assert_eq!(*from, Some(HistoryCursor(format!("seq:{previous}"))));
+            assert_eq!(cursor.0, format!("seq:{seq}"));
+        }
+    }
+
+    #[test]
     fn interleaved_assistant_stream_preserves_live_order_and_committed_history() {
         let mut watch = Watch {
             id: "watch".into(),
@@ -1255,6 +1305,7 @@ mod tests {
             scope: "scope".into(),
             approval_id: None,
             projection: Projection::default(),
+            history_head: None,
             live_revisions: HashMap::new(),
             interests: Interests {
                 conversation: true,

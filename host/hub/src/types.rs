@@ -455,6 +455,9 @@ pub struct NativeAttachmentRef {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryPage {
     pub messages: Vec<HistoryMessage>,
+    /// Source head at this read's fixed cut, distinct from the older-page token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_cursor: Option<HistoryCursor>,
     pub next_cursor: Option<HistoryCursor>,
     pub complete: bool,
 }
