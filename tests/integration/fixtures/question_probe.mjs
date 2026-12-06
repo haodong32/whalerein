@@ -21,6 +21,15 @@ export function apply(ctx) {
     const facts = requests.get(request.agent);
     if (!facts || request.questions?.[0]?.id !== 'fixture-context') return next();
     facts.localCalls++;
+    if (facts.shape) {
+      const choices = {
+        unknown: { selected: ['Unknown'] },
+        duplicate: { selected: ['Yes', 'Yes'] },
+        multiple: { selected: ['Yes', 'No'] },
+        'approval-custom': { selected: [], custom: 'Fixture custom' },
+      };
+      return Promise.resolve({ answers: [{ id: request.questions[0].id, ...choices[facts.shape] }] });
+    }
     return new Promise((_, reject) => {
       function aborted() {
         facts.localAborted++;
@@ -34,10 +43,10 @@ export function apply(ctx) {
   controller.state = async function (...args) {
     const kindFile = marker + '.ask';
     if (existsSync(kindFile)) {
-      const kind = readFileSync(kindFile, 'utf8');
+      const { kind, shape } = JSON.parse(readFileSync(kindFile, 'utf8'));
       unlinkSync(kindFile);
       const agent = ctx.agents.get(args[0].sessionId);
-      const facts = { localCalls: 0, localAborted: 0, nativeClaims: 0 };
+      const facts = { shape, localCalls: 0, localAborted: 0, nativeClaims: 0 };
       requests.set(agent, facts);
       const intent = kind === 'approval'
         ? { kind, approve: 'Allow', reject: 'Deny', subject: { name: 'Fixture' },
@@ -54,12 +63,19 @@ export function apply(ctx) {
         ],
         intent,
       };
-      function complete(selected) {
+      function complete(answer) {
         requests.delete(agent);
-        writeFileSync(marker + '.facts', JSON.stringify({ selected, ...facts }), { mode: 0o600 });
+        const result = shape
+          ? { accepted: Boolean(answer), selectedCount: answer?.selected.length, customPresent: answer?.custom !== undefined }
+          : { selected: answer?.selected[0] ?? null, ...facts };
+        writeFileSync(marker + '.facts', JSON.stringify(result), { mode: 0o600 });
+      }
+      if (shape) {
+        question.options = [{ label: 'Yes' }, { label: 'No' }];
+        question.intent = shape === 'approval-custom' ? { kind: 'approval', approve: 'Yes', reject: 'No' } : undefined;
       }
       void ctx.userQuestions.ask({ agent, signal: stop.signal, questions: [question] }).then(
-        result => complete(result.answers?.[0]?.selected?.[0] ?? null),
+        result => complete(result.answers?.[0]),
         () => complete(null),
       );
     }

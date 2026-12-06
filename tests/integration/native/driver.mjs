@@ -1464,23 +1464,6 @@ let channelQueueBarrier = null
             try { return { accepted: ctx.userQuestions.answer(agent, question.callId, { answers: [value] }) } }
             catch (error) { return { code: error?.code ?? 'internal' } }
           }
-          if (method === 'question-native-open-shape') {
-            const agent = ctx.agents.get(sessionId)
-            const shape = config?.shape
-            const value = shape === 'unknown' ? { id: 'q1', selected: ['Unknown'] }
-              : shape === 'duplicate' ? { id: 'q1', selected: ['Yes', 'Yes'] }
-              : shape === 'multiple' ? { id: 'q1', selected: ['Yes', 'No'] }
-              : { id: 'q1', selected: [], custom: 'Fixture custom' }
-            const question = { id: 'q1', question: 'Fixture', options: [{ label: 'Yes' }, { label: 'No' }],
-              ...(shape === 'approval-custom' ? { detail: 'Fixture scope', intent: { kind: 'approval', approve: 'Yes', reject: 'No' } } : {}) }
-            const dispose = ctx.on('user-questions/request', (request, next) => request.agent === agent
-              ? Promise.resolve({ answers: [value] }) : next(), { global: true, prepend: true })
-            try {
-              const result = await ctx.userQuestions.ask({ agent, questions: [question] })
-              return { accepted: result.answers.length === 1, selectedCount: result.answers[0].selected.length,
-                customPresent: result.answers[0].custom !== undefined }
-            } finally { dispose() }
-          }
           if (method === 'start') return host().adapter.sendUserMessage(sessionId, 'native integration fixture')
           if (method === 'arm-precheck-running-race') {
             const adapter = host().adapter

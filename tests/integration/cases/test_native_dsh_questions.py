@@ -221,7 +221,7 @@ def test_native_question_context_probe(rust_scenario, rust_paired_device, rust_s
     try:
         device.send_confirmed(rust_session_id, "synthetic question context", delivery="start-if-idle")
         assert scenario.model.started.wait(timeout=15)
-        (source / "question-probe.ask").write_text(kind)
+        (source / "question-probe.ask").write_text(json.dumps({"kind": kind}))
         scenario.request("session.state", session_id=native)
 
         def questions():
@@ -455,11 +455,24 @@ def test_native_question_answer_shape_probe(scenario, shape):
     pytest.param("multiple", 2, False, marks=pytest.mark.description("Native open answer accepts two labels from a single-select question.")),
     pytest.param("approval-custom", 0, True, marks=pytest.mark.description("Native blocking approval service accepts a provider's custom answer shape.")),
 ])
-def test_native_question_open_answer_shape_probe(scenario, shape, count, custom):
-    session = scenario.create()
-    assert scenario.request("question-native-open-shape", sessionId=session, config={"shape": shape}) == {
-        "accepted": True, "selectedCount": count, "customPresent": custom,
-    }
+@pytest.mark.source_question_probe
+def test_native_question_open_answer_shape_probe(rust_scenario, rust_paired_device, rust_session_id, shape, count, custom):
+    """The native local provider can return the source's original answer shape."""
+    scenario, device = rust_scenario, rust_paired_device
+    native = scenario.only_native_session()
+    source = scenario.directory / "source"
+    scenario.model.plan(hold=True)
+    try:
+        device.send_confirmed(rust_session_id, "synthetic local question provider", delivery="start-if-idle")
+        assert scenario.model.started.wait(timeout=15)
+        (source / "question-probe.ask").write_text(json.dumps({"shape": shape}))
+        scenario.request("session.state", session_id=native)
+        facts = source / "question-probe.facts"
+        wait(facts.is_file, timeout=5)
+        assert json.loads(facts.read_text()) == {"accepted": True, "selectedCount": count, "customPresent": custom}
+        assert scenario.request("question.list", session_id=native)["items"] == []
+    finally:
+        scenario.model.release.set()
 
 
 @pytest.mark.parametrize("shape,selected,custom", [
