@@ -25,19 +25,21 @@ def test_native_delivery_queue_and_steer(rust_scenario, rust_paired_device, rust
         receipt = device.send_confirmed(session, "synthetic steering delivery", delivery="steer")
         steer_id = receipt["delivery_id"]
         assert steer_id != queued["rpcId"]
-        assert steer_id != receipt["command_id"]
         pending = scenario.request("queue.read", session_id=native)["items"]
         by_rpc_id = {item["rpcId"]: item for item in pending}
         assert by_rpc_id[queued["rpcId"]] == queued
         assert by_rpc_id[steer_id]["placement"] == "steering"
         assert by_rpc_id[steer_id]["id"] != queued["id"]
-        expected = {queued["rpcId"], steer_id}
-        assert expected.isdisjoint({message["source"].get("rpcId") for message in native_user_messages(scenario, native)})
-    wait(lambda: expected <= {message["source"].get("rpcId") for message in native_user_messages(scenario, native)}, timeout=30)
+        expected = {rpc_id: by_rpc_id[rpc_id]["id"] for rpc_id in (queued["rpcId"], steer_id)}
+        assert set(expected).isdisjoint({message["source"].get("rpcId") for message in native_user_messages(scenario, native)})
+    wait(lambda: set(expected) <= {message["source"].get("rpcId") for message in native_user_messages(scenario, native)}, timeout=30)
     scenario.wait_for_idle(native)
     committed = [message for message in native_user_messages(scenario, native) if message["source"].get("rpcId") in expected]
     assert len(committed) == 2 and len({message["id"] for message in committed}) == 2
-    assert all(message["id"] != message["source"]["rpcId"] for message in committed)
+    # The command may supply the native RPC identity. The DSH occurrence
+    # still has its own identity, preserved from the queue into history.
+    assert all(native_id != rpc_id for rpc_id, native_id in expected.items())
+    assert {message["source"]["rpcId"]: message["id"] for message in committed} == expected
 
 
 def test_native_idle_steer(rust_scenario, rust_paired_device, rust_session_id):
