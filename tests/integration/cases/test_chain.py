@@ -109,7 +109,11 @@ def test_self_status_answers_from_the_live_host(rust_scenario, rust_paired_devic
         assert removed.rowcount > 0
 
     def observed_status(expected):
-        code, values, stderr = device.invoke_captured("--verbose", "host", "list", success=False)
+        # Session admission runs the authenticated bootstrap check after an
+        # Access rejection. The read-only Host directory deliberately skips it.
+        code, values, stderr = device.invoke_captured(
+            "--verbose", "session", "list", "--host", scenario.host, success=False,
+        )
         if code != 4:
             return False
         assert values[-1]["error"]["code"] in {"revoked", "unauthorized", "forbidden"}
