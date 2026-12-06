@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { readFileSync } from 'node:fs'
-import { lstat, readdir, realpath } from 'node:fs/promises'
+import { lstat, readdir, realpath, writeFile } from 'node:fs/promises'
 import net from 'node:net'
 import { resolve } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -314,10 +314,23 @@ async function cancelHistory(client, params) {
   return { aborted: true }
 }
 
+async function watchAssistantFacts(client, { session_id, ready }) {
+  const { watch_id } = await client.request('session.watch', { session_id })
+  await client.notification('session.event', value =>
+    value.watch_id === watch_id && value.event?.type === 'snapshot')
+  await writeFile(ready, '', { flag: 'wx', mode: 0o600 })
+  const frame = await client.notification('session.event', value =>
+    value.watch_id === watch_id && value.event?.event?.type === 'assistant/message')
+  const message = frame.event.event.data.message
+  const text = message.content.filter(part => part.type === 'text').map(part => part.text).join('')
+  return { bytes: Buffer.byteLength(text), sha256: createHash('sha256').update(text).digest('hex') }
+}
+
 async function request(endpoint, method, params) {
   const client = await connectAppServer(endpoint)
   try {
     const identity = await initialize(client)
+    if (method === 'fixture.watch-assistant-facts') return await watchAssistantFacts(client, params)
     if (method === 'fixture.source-turns') return await sourceTurns(client, params)
     if (method === 'fixture.history-facts') return await historyFacts(client, params)
     if (method === 'fixture.cancel-history') return await cancelHistory(client, params)

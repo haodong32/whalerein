@@ -2,13 +2,13 @@
 
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 from subprocess import CalledProcessError
 
 import pytest
 
 from environment import http, wait
 from native_creation_helpers import arm_creation_fault, native_workspace
-from native_history_helpers import public_cut_facts, public_history_page
 from native_history_helpers import public_cut_facts, public_history_page
 
 from _native_dsh_support import events, text_fields
@@ -58,25 +58,32 @@ def test_native_stream_prefix_and_fixed_cut(rust_scenario, rust_paired_device, r
     native = scenario.only_native_session()
     scenario.model.plan("large", hold=True)
     watcher = device.start_watch("session", "watch", session, "--host", scenario.host, "--timeout", "45")
-    try:
-        watcher.wait_for_baseline(session, host=scenario.host)
-        device.send_confirmed(session, "synthetic large transcript", delivery="start-if-idle")
-        assert scenario.model.started.wait(timeout=15)
+    ready = scenario.directory / "source-watch-ready"
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        try:
+            watcher.wait_for_baseline(session, host=scenario.host)
+            source_watch = executor.submit(
+                scenario.request, "fixture.watch-assistant-facts", session_id=native, ready=str(ready),
+            )
+            wait(ready.is_file, timeout=8)
+            device.send_confirmed(session, "synthetic large transcript", delivery="start-if-idle")
+            assert scenario.model.started.wait(timeout=15)
 
-        def preview(value):
-            return value.get("data", {}).get("event", {}).get("type") == "preview"
+            def preview(value):
+                return value.get("data", {}).get("event", {}).get("type") == "preview"
 
-        watcher.wait(preview, timeout=15)
-        scenario.model.release.set()
+            watcher.wait(preview, timeout=15)
+            scenario.model.release.set()
 
-        def assistant(value):
-            event = value.get("data", {}).get("event", {})
-            return event.get("type") == "message" and event.get("role") == "ASSISTANT"
+            def assistant(value):
+                event = value.get("data", {}).get("event", {})
+                return event.get("type") == "message" and event.get("role") == "ASSISTANT"
 
-        watcher.wait(assistant, timeout=25)
-    finally:
-        scenario.model.release.set()
-        watcher.close()
+            watcher.wait(assistant, timeout=25)
+        finally:
+            scenario.model.release.set()
+            watcher.close()
+        source_facts = source_watch.result(timeout=10)
 
     observed = events(watcher.values)
     final = [item for item in observed if item.get("type") == "message" and item.get("role") == "ASSISTANT"]
@@ -88,7 +95,12 @@ def test_native_stream_prefix_and_fixed_cut(rust_scenario, rust_paired_device, r
     native_body = max(text_fields(native_message["data"]["message"]["content"]), key=len)
     assert len(native_body) == 80015
     assert hashlib.sha256(native_body.encode()).hexdigest() == "a2f5e1b62155cd7b3d1a2736527c8ac8273767af6a0985291a605681868e163c"
-    assert len(body) == len(native_body), "The Watch must publish a complete committed block"
+    assert source_facts["bytes"] == len(native_body)
+    assert source_facts["sha256"] == hashlib.sha256(native_body.encode()).hexdigest()
+    assert all(block["block_id"] != "truncated" for item in final for block in item["blocks"])
+    assert len(body) > 0
+    assert len(body) >= 65536
+    assert len(body) == len(native_body)
     assert hashlib.sha256(body.encode()).digest() == hashlib.sha256(native_body.encode()).digest()
 
     prefixes = {}
