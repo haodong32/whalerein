@@ -101,6 +101,7 @@ def test_self_status_answers_from_the_live_host(rust_scenario, rust_paired_devic
     device_id = device.identity["device_id"]
     grant = scenario.active_grant(device_id)
     assert grant and any(host["host_id"] == scenario.host for host in device.hosts())
+    assert device.has_secret("device-identity")
 
     # Remove only the case-owned Access credential. The device retains its
     # signing identity, and the Rust Host still owns the original grant.

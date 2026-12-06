@@ -111,10 +111,12 @@ def fixture_secret_username(device, key):
     instance_id = manifest["id"]
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", instance_id):
         raise AssertionError("Unexpected fixture instance identity")
-    if key != "device-identity":
-        device_id = device.identity["device_id"]
-        if not re.fullmatch(r"[a-zA-Z0-9_-]+", device_id):
-            raise AssertionError("Unexpected fixture Device identity")
+    device_id = device.identity["device_id"]
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", device_id):
+        raise AssertionError("Unexpected fixture Device identity")
+    if key == "device-identity":
+        key = f"whalerein:pq-v1:identity-seed:{device_id}"
+    else:
         key = f"whalerein:v1:{key}:{device_id}"
     return f"whalerein:instance:{instance_id}:{key}"
 
