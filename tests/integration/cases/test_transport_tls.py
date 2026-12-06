@@ -92,15 +92,15 @@ def test_tls_transport_carries_pairing_and_messages(rust_scenario, rust_paired_d
     session = paired_device.call('session', 'create', "--host", scenario.host)
     identity = session["lifecycle_receipt"]["session_id"]
     assert session["status"] == "succeeded"
-    # Establish the committed cut before attaching: snapshot history is not
-    # replayed as new output (STREAM-01). The live turn then crosses the TLS
-    # MQTT session that the CLI/Core opens for tail.
-    paired_device.observe_history(identity)
-    watch = paired_device.start_watch('session', 'watch', identity, "--timeout", "30")
+    # The same watch must prove its baseline before the send and then carry
+    # the committed messages. A separate short-lived watch can race teardown.
+    native_id = scenario.only_native_session()
+    watch = paired_device.start_watch("session", "watch", identity, "--timeout", "60")
     try:
         watch.wait_for_baseline(identity, host=scenario.host)
         scenario.model.plan()
         paired_device.send_confirmed(identity, "tls fixture message", delivery="start-if-idle")
+        assert len(scenario.wait_for_assistant(native_id)) == 1
         watch.wait(lambda value: "ASSISTANT" in _message_roles([value]), timeout=25)
     finally:
         watch.close()
