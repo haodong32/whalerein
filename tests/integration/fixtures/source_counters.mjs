@@ -20,6 +20,7 @@ export function apply(ctx) {
     const holdHistory = file + ".hold-history";
     const queueFault = file + '.queue-fault';
     let refreshFault;
+    let preflightPaused = false;
     appendFileSync(file, '', { mode: 0o600 });
     const observedCreate = function (...args) {
       appendFileSync(file, 'create\n');
@@ -58,6 +59,20 @@ export function apply(ctx) {
         throw new Error('Fixture queue refresh failed');
       }
       const value = await state.apply(this, args);
+      const preflight = file + '.hold-queue-preflight';
+      if (!preflightPaused && existsSync(preflight)) {
+        preflightPaused = true;
+        appendFileSync(file, 'queue-preflight-held\n');
+        try {
+          const deadline = Date.now() + 25_000;
+          while (existsSync(preflight)) {
+            if (Date.now() >= deadline) throw new Error('Fixture queue preflight timed out');
+            await delay(20, undefined, { signal: args[1] });
+          }
+        } finally {
+          preflightPaused = false;
+        }
+      }
       const idleSample = file + '.hold-idle-sample';
       if (value.running === false && existsSync(idleSample)) {
         // The delivery adapter already sampled idle. Let a native prompt
@@ -91,6 +106,18 @@ export function apply(ctx) {
           if (Date.now() >= deadline) throw new Error('Fixture promotion gate timed out');
           await delay(20);
         }
+      }
+      const resultGate = file + '.hold-queue-result';
+      if (existsSync(resultGate)) {
+        const result = await updateQueue.apply(this, args);
+        if (result?.accepted !== true) throw new Error('Fixture expected a native queue removal');
+        appendFileSync(file, 'queue-result-held\n');
+        const deadline = Date.now() + 25_000;
+        while (existsSync(resultGate)) {
+          if (Date.now() >= deadline) throw new Error('Fixture queue result timed out');
+          await delay(20);
+        }
+        return result;
       }
       if (!existsSync(queueFault)) return updateQueue.apply(this, args);
       const kind = readFileSync(queueFault, 'utf8');

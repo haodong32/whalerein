@@ -168,11 +168,13 @@ impl HostRouter {
         if binding.mode != ServiceMode::Standalone {
             return Err(HubError::RightDenied);
         }
-        self.hub.store().enqueue_owner_revocation(
+        if self.hub.store().enqueue_owner_revocation(
             binding.authority.as_str(),
             device_id,
             crate::util::now_unix_ms(),
-        )?;
+        )? {
+            self.hub.notify_grant_revocation();
+        }
         self.disconnect_device(device_id);
         Ok(())
     }

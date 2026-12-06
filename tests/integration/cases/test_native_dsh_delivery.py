@@ -887,53 +887,54 @@ def test_native_delivery_unknown_after_completion_race(rust_scenario, rust_paire
         scenario.model.release.set()
 
 
-def _native_queue_revocation_barrier(scenario, paired_device, phase):
-    """Run a test-only barrier without recording native queue content."""
-    import sqlite3
-    import time
-    from concurrent.futures import ThreadPoolExecutor
+def _native_queue_revocation_barrier(scenario, device, session, *, before_mutation):
+    counters = scenario.directory / "source" / "source-counters"
+    stage = "queue-preflight" if before_mutation else "queue-result"
+    gate = counters.with_name(f"source-counters.hold-{stage}")
+    replay = scenario.delivery_replay
+    with held_native_queue(scenario, device, session, "synthetic pending") as (native, [queued]):
+        item = queued["id"]
+        original_updates = queue_update_count(scenario)
 
-    session=scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start",sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    scenario.request("queue-add",sessionId=session)
-    source=scenario.request("queue-read",sessionId=session)
-    item=source["items"][0]["id"]
-    paired_device.sessions(scenario.host)
-    assert scenario.request("arm-channel-queue-barrier",config={"phase":phase})["armed"]
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        future=executor.submit(paired_device.invoke,"session","queue","remove","--session",session,"--item",item,success=False)
-        try:
-            wait(lambda:scenario.request("channel-queue-barrier")["entered"],timeout=15,process=scenario.native)
-            before=scenario.request("queue-native-ids",sessionId=session)["ids"]
-            assert (item in before) == (phase == "pre-native")
-            # Allow the client to enter its accepted-command result polling path.
-            time.sleep(1)
-            assert scenario.request("channel-revoke-peer",deviceId=paired_device.identity["device_id"])["revoked"]
-            code, outcome=future.result(timeout=25)
-            assert code != 0
-            assert outcome[-1]["error"]["code"] == "unknown"
-        finally:
-            scenario.request("release-channel-queue-barrier")
-    after=scenario.request("queue-native-ids",sessionId=session)["ids"]
-    assert (item in after) == (phase == "pre-native")
-    with sqlite3.connect(scenario.directory / "plugin/state.sqlite") as db:
-        row=db.execute("SELECT command_id,status FROM commands ORDER BY created_at DESC LIMIT 1").fetchone()
-    assert row and row[1] == "unknown"
-    pending=paired_device.call("operation", "list")["pending_commands"]
-    assert len(pending) == 1 and pending[0]["command_id"] == row[0] and pending[0]["request_id"]
-    scenario.model.release.set()
+        def native_ids():
+            return [entry["id"] for entry in scenario.request("queue.read", session_id=native)["items"]]
+
+        submitted = []
+        replay.before_next_command(submitted.append)
+        gate.touch(exist_ok=False)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            removal = executor.submit(device.invoke, "session", "queue", "remove", session, "--item", item, success=False)
+            try:
+                wait(lambda: f"{stage}-held" in counters.read_text(encoding="utf-8").splitlines(), timeout=12)
+                command, = submitted
+                assert queue_journal_state(scenario, command) == [("admitted",)]
+                assert (item in native_ids()) == before_mutation
+                assert queue_update_count(scenario) == original_updates + int(not before_mutation)
+                scenario.revoke_from_host(device)
+                wait(lambda: queue_journal_state(scenario, command) == [("unknown",)], timeout=10)
+            finally:
+                gate.unlink(missing_ok=True)
+            code, outcome = removal.result(timeout=45)
+        assert code == 7 and outcome[-1]["error"]["code"] == "unknown"
+        assert (item in native_ids()) == before_mutation
+        assert queue_update_count(scenario) == original_updates + int(not before_mutation)
+        assert queue_journal_state(scenario, command) == [("unknown",)]
+        pending, = device.call("operation", "list")["pending_commands"]
+        assert pending["command_id"] == command and pending["request_id"]
 
 
-def test_native_queue_revoked_before_native_does_not_mutate(scenario, paired_device):
+@pytest.mark.capture_delivery_replay
+@pytest.mark.source_queue_probe
+def test_native_queue_revoked_before_native_does_not_mutate(rust_scenario, rust_paired_device, rust_session_id):
     """Revocation during the queue precheck stops before DSH mutation and retains an uncertain receipt."""
-    _native_queue_revocation_barrier(scenario,paired_device,"pre-native")
+    _native_queue_revocation_barrier(rust_scenario, rust_paired_device, rust_session_id, before_mutation=True)
 
 
-def test_native_queue_revoked_after_native_keeps_unknown(scenario, paired_device):
+@pytest.mark.capture_delivery_replay
+@pytest.mark.source_queue_probe
+def test_native_queue_revoked_after_native_keeps_unknown(rust_scenario, rust_paired_device, rust_session_id):
     """Revocation after native queue removal does not claim rollback and retains an unknown receipt."""
-    _native_queue_revocation_barrier(scenario,paired_device,"post-native")
+    _native_queue_revocation_barrier(rust_scenario, rust_paired_device, rust_session_id, before_mutation=False)
 
 
 @pytest.mark.source_queue_probe

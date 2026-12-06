@@ -456,6 +456,7 @@ pub struct Hub {
     closed: AtomicBool,
     agent_changes: tokio::sync::broadcast::Sender<String>,
     open_answers: question::OpenAnswers,
+    grant_revocations: tokio::sync::watch::Sender<()>,
 }
 
 impl fmt::Debug for Hub {
@@ -515,6 +516,7 @@ impl Hub {
             closed: AtomicBool::new(false),
             agent_changes: tokio::sync::broadcast::channel(32).0,
             open_answers: question::OpenAnswers::default(),
+            grant_revocations: tokio::sync::watch::channel(()).0,
         }))
     }
 
@@ -1709,6 +1711,7 @@ impl Hub {
         let binding = self.authority.require()?;
         let revoked = self.grants.revoke(&binding, grant_id, reason)?;
         if revoked {
+            self.notify_grant_revocation();
             self.open_answers.cancel_where(|key| key.grant == grant_id);
             if let Some(grant) = self
                 .store
@@ -2015,8 +2018,17 @@ impl Hub {
                     .unwrap_or_else(|_| NativeCallOutcome::Unknown("deadline exceeded".into()))
             }
             _ => {
-                self.invoke(&authority, &operation, &resolved, &attached, deadline)
-                    .await
+                let invoke = self.invoke(&authority, &operation, &resolved, &attached, deadline);
+                if matches!(
+                    &operation.kind,
+                    OperationKind::QueueEdit
+                        | OperationKind::QueueRemove
+                        | OperationKind::QueuePromote
+                ) {
+                    self.with_queue_grant(&authority, &grant, invoke).await
+                } else {
+                    invoke.await
+                }
             }
         };
         drop(permit);
@@ -2029,6 +2041,38 @@ impl Hub {
             session_public,
         )?;
         Ok(receipt)
+    }
+
+    pub(crate) fn notify_grant_revocation(&self) {
+        self.grant_revocations.send_replace(());
+    }
+
+    async fn with_queue_grant(
+        &self,
+        authority: &str,
+        grant: &Grant,
+        operation: impl std::future::Future<Output = NativeCallOutcome>,
+    ) -> NativeCallOutcome {
+        let active = || {
+            self.store
+                .grant_by_id(authority, &grant.grant_id)
+                .is_ok_and(|row| row.is_some_and(|row| row.revoked_at.is_none()))
+        };
+        // Subscribe before reading the grant so a revocation between setup
+        // and the first poll still takes priority over the adapter future.
+        let mut changes = self.grant_revocations.subscribe();
+        let revoked = async { while active() && changes.changed().await.is_ok() {} };
+        let outcome = tokio::select! {
+            biased;
+            _ = revoked => None,
+            outcome = operation => Some(outcome),
+        };
+        match outcome {
+            Some(outcome) if active() => outcome,
+            // Dropping the adapter future stops a pending preflight. If the
+            // mutation already crossed the source boundary it cannot be undone.
+            _ => NativeCallOutcome::Unknown("grant revoked during queue mutation".into()),
+        }
     }
 
     /// Test-only: drop live adapter handles without touching stored instance

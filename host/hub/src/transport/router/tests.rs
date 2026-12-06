@@ -4926,6 +4926,77 @@ fn exact_history_request_maps_the_message_id() {
 }
 
 #[tokio::test]
+async fn revoking_the_queue_commands_grant_cancels_pending_dispatch() {
+    let (hub, router, mut device) = fixture().await;
+    let held = crate::Gate::new();
+    let source = crate::synthetic::SyntheticInstanceSpec::new(
+        "held-queue",
+        "Queue fixture",
+        "held-queue",
+        crate::StoreKind::Isolated,
+    )
+    .with_send()
+    .with_execute_gate(held.clone())
+    .with_session(crate::synthetic::session(
+        "native", "Session", true, true, None,
+    ));
+    let adapter = Arc::new(SyntheticAdapter::new(vec![source]));
+    hub.register_adapter(adapter.clone()).unwrap();
+    let instance = hub
+        .attach_candidate("synthetic", &adapter.candidate("held-queue").unwrap())
+        .await
+        .unwrap();
+    hub.set_checked(&instance.public_id, true).unwrap();
+    hub.refresh_inventory(&instance.public_id).await.unwrap();
+    establish(&router, &mut device).await;
+    let session =
+        crate::PublicSessionId::from_hex(only_session(&router, &mut device).await).unwrap();
+    let owner = DeviceId::parse(PHONE).unwrap();
+    let other = hub
+        .admit_cloud_device(
+            &DeviceId::parse("other-queue-device").unwrap(),
+            crate::PublicKeyRef::from_public_key(&Device::new().public),
+            Rights::FULL,
+        )
+        .unwrap();
+    let command = "held-queue-removal";
+    let operation = crate::RoutedOperation {
+        operation_id: command.into(),
+        protocol_version: crate::CURRENT_PROTOCOL_VERSION,
+        target: crate::OperationTarget::Session(session),
+        kind: crate::OperationKind::QueueRemove,
+        payload: crate::OperationPayload::QueueRemove {
+            item: "occurrence".into(),
+        },
+        deadline_ms: 30_000,
+    };
+    let descriptor = hub.authority().unwrap();
+    let journal = || {
+        hub.store()
+            .journal_entry(descriptor.authority.as_str(), &device.grant_id, command)
+            .unwrap()
+            .unwrap()
+            .state
+    };
+    let dispatch = hub.dispatch(&owner, operation);
+    let revoke = async {
+        held.wait_entered().await;
+        assert!(hub.revoke_grant(&other.grant_id, "fixture").unwrap());
+        tokio::task::yield_now().await;
+        assert_eq!(journal(), crate::store::JournalState::Admitted);
+        assert!(hub.revoke_grant(&device.grant_id, "fixture").unwrap());
+    };
+    let (receipt, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(dispatch, revoke)
+    })
+    .await
+    .unwrap();
+    assert_eq!(receipt.unwrap().state, crate::ReceiptState::Unknown);
+    assert_eq!(journal(), crate::store::JournalState::Unknown);
+    assert_eq!(adapter.execute_count("held-queue"), 0);
+}
+
+#[tokio::test]
 async fn queue_response_carries_blocks_placement_and_actions() {
     let (_hub, router, _device) = fixture().await;
     let session = crate::PublicSessionId::from_hex("0123456789abcdef0123456789abcdef").unwrap();
