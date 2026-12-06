@@ -205,9 +205,11 @@ export function createSessions(ctx) {
 
   bind('session.wait', ['wait'], async (params, client) => {
     const sessionId = sessionIdOf(params)
+    const waitId = params.wait_id === undefined ? '' : requiredString(params.wait_id, 'wait_id')
+    const key = JSON.stringify([sessionId, waitId])
     let pending = waits.get(client)
     if (!pending) waits.set(client, pending = new Map())
-    if (pending.has(sessionId)) throw rpcError(ERROR.LIMIT_EXCEEDED, 'wait already open for session')
+    if (pending.has(key) || pending.size >= 64) throw rpcError(ERROR.LIMIT_EXCEEDED, 'wait limit exceeded')
     const request = {
       sessionId,
       timeoutMs: optionalNumber(params.timeout_ms, 'timeout_ms', { min: 1, max: 60_000 }),
@@ -215,18 +217,19 @@ export function createSessions(ctx) {
       maxMessages: optionalNumber(params.limit, 'limit', { min: 1, max: MAX_PAGE }),
     }
     const stop = new AbortController()
-    pending.set(sessionId, stop)
+    pending.set(key, stop)
     try {
       return await controller.wait(request, callSignal(client, stop))
     } finally {
-      pending.delete(sessionId)
+      pending.delete(key)
     }
   })
 
   bind('session.wait_state', ['state'], readState)
 
   bind('session.cancel_wait', ['wait'], (params, client) => {
-    const stop = waits.get(client)?.get(sessionIdOf(params))
+    const waitId = params.wait_id === undefined ? '' : requiredString(params.wait_id, 'wait_id')
+    const stop = waits.get(client)?.get(JSON.stringify([sessionIdOf(params), waitId]))
     if (!stop || stop.signal.aborted) return { outcome: 'not_pending' }
     stop.abort()
     return { outcome: 'cancelled' }
@@ -349,6 +352,7 @@ export function createSessions(ctx) {
   const registered = Object.keys(methods)
   const capabilities = ['session', 'model', 'queue', 'question'].filter(group =>
     registered.some(method => method.startsWith(`${group}.`)))
+  if (methods['session.wait']) capabilities.push('session.wait_ids')
   const live = Boolean(methods['session.watch'])
   return {
     methods,

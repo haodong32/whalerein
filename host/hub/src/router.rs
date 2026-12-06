@@ -55,6 +55,7 @@ use crate::types::{
 };
 use crate::util::{now_unix_ms, random_hex};
 
+mod wait;
 mod watch;
 
 /// Hub configuration.

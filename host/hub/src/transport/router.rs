@@ -19,6 +19,7 @@ mod attachments;
 mod handshake;
 mod owner;
 mod pairing;
+mod wait;
 mod watch;
 
 pub use owner::OwnerSnapshot;
@@ -748,6 +749,7 @@ pub struct HostRouter {
     pairing_pending: Mutex<HashMap<String, PairingPending>>,
     completed_pairings: Mutex<HashMap<String, CompletedPairing>>,
     channel_registry: Arc<ChannelRegistry>,
+    waits: wait::ScopedWaits,
     channel_authority: Mutex<Option<crate::AuthorityId>>,
     /// Process diagnostics ring, installed by the app runtime. Optional so an
     /// embedded router can run without observation.
@@ -943,6 +945,7 @@ impl HostRouter {
             pairing_pending: Mutex::new(HashMap::new()),
             completed_pairings: Mutex::new(HashMap::new()),
             channel_registry: Arc::new(ChannelRegistry::new()),
+            waits: wait::ScopedWaits::default(),
             channel_authority: Mutex::new(channel_authority),
             diagnostics: Mutex::new(None),
             hub_metrics: Mutex::new(None),
@@ -2135,6 +2138,15 @@ impl HostRouter {
             request_payload::Payload::ListSessions(list) => self.list_sessions(device, list).await,
             request_payload::Payload::WatchSession(watch) => {
                 self.watch_session(request, device, watch).await
+            }
+            request_payload::Payload::WaitSession(wait) => {
+                self.wait_session(request, device, wait).await
+            }
+            request_payload::Payload::ReadWaitState(read) => {
+                self.read_wait_state(device, read).await
+            }
+            request_payload::Payload::CancelSessionWait(cancel) => {
+                self.cancel_session_wait(request, cancel)
             }
             request_payload::Payload::UnwatchSession(unwatch) => {
                 self.unwatch_session(request, &unwatch)

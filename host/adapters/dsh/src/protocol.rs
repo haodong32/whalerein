@@ -45,6 +45,7 @@ impl Initialize {
             ("session.create", CreateSession),
             ("session.history", ReadHistory),
             ("session.state", ReadState),
+            ("session.wait_ids", Wait),
             ("session.watch", Watch),
             ("session.send", Send),
             ("session.cancel", Interrupt),
@@ -120,6 +121,8 @@ pub(crate) struct QuestionItem {
     pub session_id: String,
     pub guard: String,
     pub version: i64,
+    #[serde(default)]
+    pub state: String,
     pub expires_at_unix_ms: Option<i64>,
     pub questions: Vec<WireQuestionItem>,
 }
@@ -167,6 +170,21 @@ pub struct WireSessionState {
     pub running: bool,
     #[serde(rename = "turnId", default)]
     pub turn_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireWaitState {
+    pub active: bool,
+    pub running: bool,
+    pub queue: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "pendingInput", default)]
+    pub pending_input: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct WireWaitResult {
+    pub state: WireWaitState,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]

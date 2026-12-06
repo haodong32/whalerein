@@ -16,7 +16,8 @@ use whalerein_hub::{
     Interests, ModelCatalog, ModelGroup, ModelOption, NativeAttachmentRef, NativeCommand,
     NativeSessionId, NativeTurnId, QuestionAnswer, QuestionOption, QuestionRequest, QueueEntry,
     QueueSnapshot, Receipt, RejectCode, RuntimeState, ScopeProof, SessionPage, SessionSummary,
-    SourceAttachment, SourceAttachmentChunk, SourceEvent, TurnInput, WatchStream,
+    SourceAttachment, SourceAttachmentChunk, SourceEvent, TurnInput, WaitInput, WaitObservation,
+    WaitReason, WaitState, WatchStream,
 };
 
 use crate::discovery::Instance;
@@ -24,7 +25,7 @@ use crate::events::{content_blocks, live_from_native_frame, Projection};
 use crate::protocol::{
     ApprovalItem, HistoryResult, Initialize, Notification, QuestionItem, WireModelCatalog,
     WireModelSelection, WireQueuedItem, WireSessionEvent, WireSessionList, WireSessionState,
-    WireSessionSummary,
+    WireSessionSummary, WireWaitResult, WireWaitState,
 };
 use crate::transport::{RpcFailure, Transport};
 
@@ -82,6 +83,11 @@ struct QuestionList {
     items: Vec<QuestionItem>,
 }
 
+#[derive(Deserialize)]
+struct WaitStateReply {
+    state: WireWaitState,
+}
+
 impl DshConnection {
     pub(crate) fn new(
         identity: InstanceIdentity,
@@ -137,6 +143,94 @@ impl DshConnection {
             _ => Err(AdapterError::Transport(
                 "DSH question inventory is unavailable".into(),
             )),
+        }
+    }
+
+    async fn project_wait_state(
+        &self,
+        session: &NativeSessionId,
+        state: WireWaitState,
+    ) -> Result<WaitState, AdapterError> {
+        let mut pending_input = Vec::new();
+        for input in state.pending_input {
+            let kind = match input.as_str() {
+                "approval" => WaitInput::Approval,
+                "question" => WaitInput::Question,
+                _ => WaitInput::Other,
+            };
+            if !pending_input.contains(&kind) {
+                pending_input.push(kind);
+            }
+        }
+        // The App Server can own a pending approval or an open question
+        // without that input being visible in the native local wait state.
+        if state.running {
+            let (approvals, questions) = tokio::try_join!(
+                self.approvals(Some(session)),
+                self.question_items(Some(session)),
+            )?;
+            if !approvals.is_empty() && !pending_input.contains(&WaitInput::Approval) {
+                pending_input.push(WaitInput::Approval);
+            }
+            if questions.iter().any(|question| question.state == "open")
+                && !pending_input.contains(&WaitInput::Question)
+            {
+                pending_input.push(WaitInput::Question);
+            }
+        }
+        Ok(WaitState {
+            active: state.active,
+            running: state.running,
+            queue_available: state.queue.is_some(),
+            pending_input,
+        })
+    }
+
+    async fn observe_wait(
+        &self,
+        session: &NativeSessionId,
+        wait_id: &str,
+        timeout: Duration,
+    ) -> Result<WaitObservation, AdapterError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            // Native state changes wake the original wait. Short slices also
+            // bound the time to discover broker-only input.
+            let timeout_ms = remaining.min(Duration::from_millis(500)).as_millis().max(1) as u32;
+            let response: WireWaitResult = self
+                .call(
+                    "session.wait",
+                    json!({
+                        "session_id": session.0, "wait_id": wait_id, "timeout_ms": timeout_ms,
+                    }),
+                )
+                .await?;
+            if !matches!(
+                response.reason.as_str(),
+                "idle" | "input-required" | "timeout"
+            ) {
+                return Err(AdapterError::Protocol("invalid source wait reason".into()));
+            }
+            let state = self.project_wait_state(session, response.state).await?;
+            if !state.pending_input.is_empty() {
+                return Ok(WaitObservation {
+                    reason: WaitReason::InputRequired,
+                    state,
+                });
+            }
+            if !state.running {
+                return Ok(WaitObservation {
+                    reason: WaitReason::Idle,
+                    state,
+                });
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(WaitObservation {
+                    reason: WaitReason::Timeout,
+                    state,
+                });
+            }
         }
     }
 
@@ -436,6 +530,33 @@ impl AgentConnection for DshConnection {
             selected_effort,
             model_read,
         })
+    }
+
+    async fn read_wait_state(&self, session: &NativeSessionId) -> Result<WaitState, AdapterError> {
+        let response: WaitStateReply = self
+            .call("session.wait_state", session_filter(Some(session)))
+            .await?;
+        self.project_wait_state(session, response.state).await
+    }
+
+    async fn wait_session(
+        &self,
+        session: &NativeSessionId,
+        wait_id: &str,
+        timeout: Duration,
+        cancel: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<WaitObservation, AdapterError> {
+        tokio::select! {
+            biased;
+            result = self.observe_wait(session, wait_id, timeout) => result,
+            _ = cancel => {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(250),
+                    self.call::<Value>("session.cancel_wait", json!({"session_id": session.0, "wait_id": wait_id})),
+                ).await;
+                Err(AdapterError::Transport("source wait cancelled".into()))
+            }
+        }
     }
 
     async fn watch(

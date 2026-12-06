@@ -73,111 +73,126 @@ def test_native_wait_refreshes_silent_input(rust_scenario, rust_paired_device, r
         scenario.model.release.set()
 
 
-def test_native_wait_output_failure_over_encrypted_chain(scenario, paired_device):
+@pytest.mark.source_wait_probe
+def test_native_wait_output_failure_over_encrypted_chain(
+    rust_scenario, rust_paired_device, rust_session_id
+):
     """A native output-read failure remains an error and does not expose its contents."""
-    session = scenario.create()
-    paired_device.sessions(scenario.host)
-    assert scenario.request("gx-arm-wait-capability")["enabled"]
-    assert scenario.request("arm-native-wait-output-failure")["armed"]
-    code, envelopes = paired_device.invoke("session", "wait", session, "--timeout", "3", success=False)
-    assert code != 0
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    fault = scenario.directory / "source" / "wait-probe.fail-output"
+    fault.touch(exist_ok=False)
+    code, envelopes = device.invoke("session", "wait", session, "--timeout", "3", success=False)
+    assert code != 0 and not fault.exists()
     assert envelopes[-1]["data"] == {"target": {"host_id": scenario.host, "session_id": session}}
     assert "synthetic-private-output-marker" not in json.dumps(envelopes)
-    assert paired_device.call("session", "wait", session, "--timeout", "3")["reason"] == "idle"
+    assert device.call("session", "wait", session, "--timeout", "3")["reason"] == "idle"
 
 
-def native_wait_remote_question_over_encrypted_chain(outcome, scenario, paired_device):
-    """Native Remote input disappears after actual answer or native expiry."""
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
-    assert scenario.model.started.wait(timeout=15)
-    paired_device.sessions(scenario.host)
-    assert scenario.request("gx-arm-wait-capability")["enabled"]
-    pending = scenario.request("wait-remote-question-start", sessionId=session, config={"timed": outcome == "expire"})
+def native_wait_remote_question_over_encrypted_chain(outcome, scenario, device, session):
+    """Native question input disappears after an actual answer or native expiry."""
+    native_id = scenario.only_native_session()
+    scenario.model.plan("question-held", hold=True, question_timeout=8 if outcome == "expire" else 30)
     try:
-        assert pending["pending"] > 0
-        result = paired_device.call("session", "wait", session, "--timeout", "3")
+        device.send_confirmed(session, "synthetic waiting question", delivery="start-if-idle")
+
+        def questions():
+            return scenario.request("question.list", session_id=native_id)["items"]
+
+        wait(questions, timeout=15)
+        question, = questions()
+        result = device.call("session", "wait", session, "--timeout", "3")
         assert result["reason"] == "input_required"
         assert "question" in result["state"]["pending_input"]
-        assert scenario.request("state", sessionId=session)["running"]
-        settled = scenario.request("wait-remote-question-settle" if outcome == "settle" else "wait-remote-question-expired")
-        assert settled["pending"] == 0
-        assert settled["answered" if outcome == "settle" else "expired"]
-        result = paired_device.call("session", "wait", session, "--timeout", "1")
+        assert result["state"]["running"]
+        if outcome == "settle":
+            result = scenario.request(
+                "question.answer", question_id=question["question_id"], guard=question["guard"],
+                answer={"answers": [{"id": question["questions"][0]["id"], "selected": ["Yes"]}]},
+            )
+            assert result["outcome"] == "confirmed"
+        wait(lambda: scenario.model.calls >= 2, timeout=18)
+        assert all(item["state"] != "open" for item in questions())
+        result = device.call("session", "wait", session, "--timeout", "2")
         assert result["reason"] == "timeout" and result["state"]["pending_input"] == []
     finally:
-        scenario.request("wait-remote-question-stop")
         scenario.model.release.set()
 
 
-def test_native_wait_remote_question_settled(scenario, paired_device):
+def test_native_wait_remote_question_settled(rust_scenario, rust_paired_device, rust_session_id):
     """An answered native Remote question disappears from the encrypted wait state."""
-    native_wait_remote_question_over_encrypted_chain("settle", scenario, paired_device)
+    native_wait_remote_question_over_encrypted_chain(
+        "settle", rust_scenario, rust_paired_device, rust_session_id,
+    )
 
 
-def test_native_wait_remote_question_expired(scenario, paired_device):
+def test_native_wait_remote_question_expired(rust_scenario, rust_paired_device, rust_session_id):
     """An expired native Remote foreground question disappears from encrypted wait state."""
-    native_wait_remote_question_over_encrypted_chain("expire", scenario, paired_device)
+    native_wait_remote_question_over_encrypted_chain(
+        "expire", rust_scenario, rust_paired_device, rust_session_id,
+    )
 
 
-def native_wait_after_intermediate_slices(outcome, scenario, paired_device):
-    """Real native slices time out before a later Agent stop or Remote input."""
-    session = scenario.create()
-    scenario.model.plan(hold=True)
-    scenario.request("start", sessionId=session)
+def native_wait_after_intermediate_slices(outcome, scenario, device, session):
+    """Native slices time out before a later Agent stop or Remote input."""
+    native_id = scenario.only_native_session()
+    question = outcome == "input"
+    scenario.model.plan(
+        "question-held" if question else "text", hold=True, question_gated=question,
+    )
+    device.send_confirmed(session, "synthetic multi-slice wait", delivery="start-if-idle")
     assert scenario.model.started.wait(timeout=15)
-    paired_device.sessions(scenario.host)
-    assert scenario.request("gx-arm-short-native-wait")["enabled"]
-    process = subprocess.Popen(paired_device.args("session", 'wait', session, "--timeout", "10"), cwd=ROOT, env=paired_device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    remote = False
+    timeouts = scenario.directory / "source" / "wait-probe.timeouts"
+    process = subprocess.Popen(
+        device.args("session", "wait", session, "--timeout", "10"),
+        cwd=ROOT, env=device.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
     try:
-        wait(lambda: scenario.request("gx-native-wait-timeouts")["count"] >= 2, timeout=8, process=scenario.native)
+        wait(lambda: len(timeouts.read_text().splitlines()) >= 2, timeout=8, process=scenario.source_process)
         assert process.poll() is None
-        assert scenario.request("state", sessionId=session)["running"]
-        if outcome == "input":
-            started = scenario.request("wait-remote-question-start", sessionId=session)
-            remote = True
-            assert started["pending"] > 0
+        assert scenario.request("session.state", session_id=native_id)["state"]["running"]
+        if question:
+            scenario.model.question_release.set()
         else:
             scenario.model.release.set()
-        output, _ = process.communicate(timeout=10)
+        output, _ = process.communicate(timeout=12)
         assert process.returncode == 0
         result = json.loads(output)["data"]
-        assert result["reason"] == ("input_required" if outcome == "input" else "idle")
-        if outcome == "input":
-            assert "question" in result["state"]["pending_input"]
-            assert scenario.request("state", sessionId=session)["running"]
+        assert result["reason"] == ("input_required" if question else "idle")
+        if question:
+            assert "question" in result["state"]["pending_input"] and result["state"]["running"]
+            device.interrupt(session)
+            scenario.wait_for_idle(native_id)
     finally:
-        if remote:
-            scenario.request("wait-remote-question-stop")
+        scenario.model.question_release.set()
         scenario.model.release.set()
         if process.poll() is None:
             process.kill()
             process.communicate(timeout=5)
 
 
-def test_native_wait_slices_then_idle(scenario, paired_device):
+@pytest.mark.source_wait_probe
+def test_native_wait_slices_then_idle(rust_scenario, rust_paired_device, rust_session_id):
     """Two native slice timeouts do not end a wait before the Agent becomes idle."""
-    native_wait_after_intermediate_slices("idle", scenario, paired_device)
+    native_wait_after_intermediate_slices("idle", rust_scenario, rust_paired_device, rust_session_id)
 
 
-def test_native_wait_slices_then_remote_input(scenario, paired_device):
+@pytest.mark.source_wait_probe
+def test_native_wait_slices_then_remote_input(rust_scenario, rust_paired_device, rust_session_id):
     """Two native slice timeouts do not hide a later native Remote input."""
-    native_wait_after_intermediate_slices("input", scenario, paired_device)
+    native_wait_after_intermediate_slices("input", rust_scenario, rust_paired_device, rust_session_id)
 
 
-def test_native_wait_claimed_approval_probe(scenario, paired_device):
-    """When the adapter claims a native approval, native wait and the adapter projection expose their separate input ownership."""
-    session = scenario.create()
-    scenario.model.plan("tool")
-    scenario.request("start", sessionId=session)
-    wait(lambda: bool(paired_device.approvals(session)), process=scenario.native)
-    native = scenario.request("native-wait", sessionId=session, timeoutMs=300)
+@pytest.mark.source_approval_probe
+def test_native_wait_claimed_approval_probe(rust_scenario, rust_paired_device, rust_session_id):
+    """An App Server approval remains observable over the encrypted wait even when native wait has no input."""
+    scenario, device, session = rust_scenario, rust_paired_device, rust_session_id
+    native_id = scenario.only_native_session()
+    approval = scenario.start_approval(device, session)
+    native = scenario.request("session.wait", session_id=native_id, timeout_ms=300)
     assert native["reason"] == "timeout"
-    assert "approval" not in native["pendingInput"]
-    assert paired_device.approvals(session)
-    adapted = scenario.request("adapter-wait", sessionId=session, timeoutMs=1000)
-    assert adapted["reason"] == "input-required" and adapted["state"]["pendingInput"] == ["approval"]
-    paired_device.resolve("reject", paired_device.approvals(session)[0])
-    scenario.wait_idle(session)
+    assert "approval" not in native["state"]["pendingInput"]
+    assert device.approvals(session) == [approval]
+    adapted = device.call("session", "wait", session, "--timeout", "3")
+    assert adapted["reason"] == "input_required" and adapted["state"]["pending_input"] == ["approval"]
+    device.resolve("reject", approval)
+    scenario.wait_for_idle(native_id)

@@ -1,0 +1,178 @@
+//! Scope remote wait cancellation to the exact authenticated observation.
+
+use super::*;
+use std::time::Duration;
+use tokio::sync::oneshot;
+use whalerein_proto::{
+    CancelSessionWait, ReadWaitState, SessionWaitResult, SessionWaitState, SessionWaitStateResult,
+    WaitSession,
+};
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct WaitKey {
+    device: String,
+    channel: String,
+    session: crate::PublicSessionId,
+    wait: String,
+}
+
+impl WaitKey {
+    fn new(
+        request: &HostRequest,
+        session: String,
+        wait: String,
+    ) -> Result<Self, (ErrorCode, String)> {
+        if wait.is_empty() || wait.len() > 128 {
+            return Err((ErrorCode::InvalidArgument, "invalid wait id".into()));
+        }
+        Ok(Self {
+            device: request.device_id.clone(),
+            channel: request.channel_id.clone(),
+            session: parse_session(session)?,
+            wait,
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ScopedWaits {
+    active: Mutex<HashMap<WaitKey, Option<oneshot::Sender<()>>>>,
+}
+
+struct WaitPermit<'a> {
+    waits: &'a ScopedWaits,
+    key: WaitKey,
+}
+
+impl Drop for WaitPermit<'_> {
+    fn drop(&mut self) {
+        self.waits.active().remove(&self.key);
+    }
+}
+
+impl ScopedWaits {
+    fn active(&self) -> MutexGuard<'_, HashMap<WaitKey, Option<oneshot::Sender<()>>>> {
+        self.active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn begin(
+        &self,
+        key: WaitKey,
+    ) -> Result<(WaitPermit<'_>, oneshot::Receiver<()>), (ErrorCode, String)> {
+        let mut active = self.active();
+        if active.len() >= 128 || active.contains_key(&key) {
+            return Err((
+                ErrorCode::Conflict,
+                "wait is already active or the limit was reached".into(),
+            ));
+        }
+        let (cancel, receiver) = oneshot::channel();
+        active.insert(key.clone(), Some(cancel));
+        Ok((WaitPermit { waits: self, key }, receiver))
+    }
+
+    fn cancel(&self, key: &WaitKey) {
+        if let Some(sender) = self.active().get_mut(key).and_then(Option::take) {
+            let _ = sender.send(());
+        }
+    }
+}
+
+impl HostRouter {
+    pub(super) async fn wait_session(
+        &self,
+        request: &HostRequest,
+        device: &DeviceId,
+        wait: WaitSession,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        if wait.timeout_ms == 0 || wait.timeout_ms > 60_000 {
+            return Err((ErrorCode::InvalidArgument, "invalid wait timeout".into()));
+        }
+        let remaining = request
+            .expires_at_unix_ms
+            .saturating_sub(crate::util::now_unix_ms());
+        if remaining <= 0 {
+            return Err((ErrorCode::Expired, "wait request expired".into()));
+        }
+        let key = WaitKey::new(request, wait.session_id, wait.wait_id)?;
+        let (_permit, cancel) = self.waits.begin(key.clone())?;
+        let timeout = Duration::from_millis(u64::from(wait.timeout_ms).min(remaining as u64));
+        let result = self
+            .hub
+            .wait_session(device, &key.session, timeout, cancel)
+            .await
+            .map_err(hub_error)?;
+        let reason = match result.reason {
+            crate::WaitReason::Idle => whalerein_proto::WaitReason::WaitIdle,
+            crate::WaitReason::InputRequired => whalerein_proto::WaitReason::WaitInputRequired,
+            crate::WaitReason::Timeout => whalerein_proto::WaitReason::WaitTimeout,
+        };
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::SessionWaitResult(
+                SessionWaitResult {
+                    session_id: key.session.as_str().into(),
+                    wait_id: key.wait,
+                    reason: reason as i32,
+                    state: Some(wire_state(result.state)),
+                },
+            )),
+            ..Default::default()
+        })
+    }
+
+    pub(super) fn cancel_session_wait(
+        &self,
+        request: &HostRequest,
+        cancel: CancelSessionWait,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        self.waits
+            .cancel(&WaitKey::new(request, cancel.session_id, cancel.wait_id)?);
+        Ok(ResponsePayload::default())
+    }
+
+    pub(super) async fn read_wait_state(
+        &self,
+        device: &DeviceId,
+        read: ReadWaitState,
+    ) -> Result<ResponsePayload, (ErrorCode, String)> {
+        let session = parse_session(read.session_id)?;
+        let state = self
+            .hub
+            .read_wait_state(device, &session)
+            .await
+            .map_err(hub_error)?;
+        Ok(ResponsePayload {
+            payload: Some(response_payload::Payload::SessionWaitStateResult(
+                SessionWaitStateResult {
+                    session_id: session.as_str().into(),
+                    state: Some(wire_state(state)),
+                },
+            )),
+            ..Default::default()
+        })
+    }
+}
+
+fn parse_session(id: String) -> Result<crate::PublicSessionId, (ErrorCode, String)> {
+    crate::PublicSessionId::from_hex(id)
+        .map_err(|_| (ErrorCode::InvalidArgument, "invalid session id".into()))
+}
+
+fn wire_state(state: crate::WaitState) -> SessionWaitState {
+    SessionWaitState {
+        active: state.active,
+        running: state.running,
+        queue_available: state.queue_available,
+        pending_input: state
+            .pending_input
+            .into_iter()
+            .map(|input| match input {
+                crate::WaitInput::Approval => whalerein_proto::InputKind::InputApproval as i32,
+                crate::WaitInput::Question => whalerein_proto::InputKind::InputQuestion as i32,
+                crate::WaitInput::Other => whalerein_proto::InputKind::InputOther as i32,
+            })
+            .collect(),
+    }
+}

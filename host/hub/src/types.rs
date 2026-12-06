@@ -179,6 +179,7 @@ pub enum OperationKind {
     ReadHistory,
     ReadMessageReply,
     ReadState,
+    Wait,
     ReadModel,
     Watch,
     Send,
@@ -206,6 +207,7 @@ impl OperationKind {
             | Self::ReadHistory
             | Self::ReadMessageReply
             | Self::ReadState
+            | Self::Wait
             | Self::ReadModel => Some(Right::Read),
             Self::CreateSession => Some(Right::Command),
             Self::Watch => Some(Right::Watch),
@@ -233,6 +235,7 @@ impl OperationKind {
             Self::ReadHistory => "read_history",
             Self::ReadMessageReply => "read_message_reply",
             Self::ReadState => "read_state",
+            Self::Wait => "wait",
             Self::ReadModel => "read_model",
             Self::Watch => "watch",
             Self::Send => "send",
@@ -476,6 +479,34 @@ pub struct RuntimeState {
     /// report the projection separately from the effective runtime label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_read: Option<SessionModel>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitState {
+    pub active: bool,
+    pub running: bool,
+    pub queue_available: bool,
+    pub pending_input: Vec<WaitInput>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitInput {
+    Approval,
+    Question,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitReason {
+    Idle,
+    InputRequired,
+    Timeout,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitObservation {
+    pub reason: WaitReason,
+    pub state: WaitState,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

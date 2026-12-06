@@ -218,6 +218,24 @@ pub trait AgentConnection: Send + Sync {
 
     async fn read_state(&self, session: &NativeSessionId) -> Result<RuntimeState, AdapterError>;
 
+    async fn read_wait_state(
+        &self,
+        _session: &NativeSessionId,
+    ) -> Result<crate::WaitState, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+
+    /// Cancellation stops this observation, never the native turn.
+    async fn wait_session(
+        &self,
+        _session: &NativeSessionId,
+        _wait_id: &str,
+        _timeout: std::time::Duration,
+        _cancel: tokio::sync::oneshot::Receiver<()>,
+    ) -> Result<crate::WaitObservation, AdapterError> {
+        Err(AdapterError::Unsupported)
+    }
+
     async fn watch(
         &self,
         session: &NativeSessionId,
